@@ -697,7 +697,7 @@ def _render_html(md: str) -> str:
 # tool output carries them (direnv's `\x1b[m`). Drop ANSI CSI sequences whole,
 # then any stray C0 control (bar tab/LF/CR), lone surrogate or U+FFFE/U+FFFF.
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_XML_ILLEGAL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
+_XML_ILLEGAL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
 def _strip_control_chars(md: str) -> str:
