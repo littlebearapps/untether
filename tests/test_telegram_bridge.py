@@ -2773,21 +2773,31 @@ async def test_model_clear_names_the_configured_default(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_model_clear_without_a_default_suggests_new(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("engine", "wording"),
+    [
+        # #1445: Claude Code documents that a resumed session keeps its model.
+        ("claude", "resumed session stays on the model it was using"),
+        (CODEX_ENGINE, "resumed session may stay on the model it was using"),
+    ],
+)
+async def test_model_clear_without_a_default_suggests_new(
+    tmp_path: Path, engine: str, wording: str
+) -> None:
     """#998: no configured model means Untether passes none, and a resumed
     session can keep the cleared model (Claude, Pi) — the reply says so."""
     transport = FakeTransport()
-    cfg = make_cfg(transport)
+    cfg = make_cfg(transport, engine_id=engine)
     chat_prefs = ChatPrefsStore(tmp_path / "telegram_chat_prefs_state.json")
     await chat_prefs.set_engine_override(
-        123, CODEX_ENGINE, EngineOverrides(model="gpt-4.1-mini", reasoning=None)
+        123, engine, EngineOverrides(model="gpt-4.1-mini", reasoning=None)
     )
 
     await _clear_model(cfg, chat_prefs=chat_prefs)
 
     text = transport.send_calls[-1]["message"].text
-    assert "chat model override cleared for codex." in text
-    assert "resumed session may stay on the model it was using" in text
+    assert f"chat model override cleared for {engine}." in text
+    assert wording in text
     assert "/new" in text
     assert "configured default" not in text
 
