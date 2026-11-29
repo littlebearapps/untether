@@ -313,7 +313,9 @@ async def _handle_codex(ctx: CommandContext, config_path) -> CommandResult:
     from .config import _codex_pm_label, _codex_transport
 
     args = ctx.args_text.strip().lower()
-    if _codex_transport(ctx) != "app-server":
+    transport = _codex_transport(ctx)
+    # #1444: off / clear / show still work on exec (dropping a stale override).
+    if transport != "app-server" and args not in {"off", "clear", "show"}:
         return CommandResult(
             text=CODEX_NEEDS_APP_SERVER, notify=True, parse_mode="HTML"
         )
@@ -346,9 +348,9 @@ async def _handle_codex(ctx: CommandContext, config_path) -> CommandResult:
             engine="codex",
         )
         prefix = "applies from your next message. permission mode for this chat: "
-    label, hint = _CODEX_MODE_TEXT.get(
-        mode or "", (_codex_pm_label(mode, "app-server"), "no plan phase")
-    )
+    # #1444: exec has no Plan first, so no plan hint there.
+    text = _CODEX_MODE_TEXT.get(mode or "") if transport == "app-server" else None
+    label, hint = text or (_codex_pm_label(mode, transport), "no plan phase")
     return CommandResult(
         text=f"{prefix}<b>{label}</b>: {hint}.", notify=True, parse_mode="HTML"
     )

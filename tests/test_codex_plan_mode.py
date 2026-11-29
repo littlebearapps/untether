@@ -507,6 +507,22 @@ async def test_planmode_command_codex(tmp_path: Path) -> None:
     exec_text = await _planmode(tmp_path, "on", transport="exec")
     assert "Plan mode needs the app-server transport" in exec_text
     assert await _stored(tmp_path) is None
+    # #1444: a bare toggle is refused on exec too.
+    exec_text = await _planmode(tmp_path, "", transport="exec")
+    assert "Plan mode needs the app-server transport" in exec_text
+    assert await _stored(tmp_path) is None
+    # #1444: show / off / clear work on exec — a Plan first override left
+    # from app-server is named as needing it (no Plan-first hint) and drops.
+    await _planmode(tmp_path, "on")
+    shown = await _planmode(tmp_path, "show", transport="exec")
+    assert "plan first (needs app-server)" in shown
+    assert "Codex plans" not in shown and "no plan phase" in shown
+    off = await _planmode(tmp_path, "off", transport="exec")
+    assert "app-server transport" not in off and "full auto" in off
+    assert await _stored(tmp_path) is None
+    await _planmode(tmp_path, "on")
+    await _planmode(tmp_path, "clear", transport="exec")
+    assert await _stored(tmp_path) is None
 
 
 @pytest.mark.anyio

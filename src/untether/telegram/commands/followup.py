@@ -59,10 +59,21 @@ def followup_state_text(
                 " on the host (`untether agy-gate install`); until then its runs"
                 " queue follow-ups."
             )
+    elif mode == "steer" and engine == "codex":
+        from ...live_sessions import live_backend
+
+        # #1444: Codex steers on the app-server transport only (#964).
+        backend = live_backend("codex")
+        if backend is None or not backend.supports_steer:
+            lines.append(
+                "note: Codex steers on the app-server transport"
+                ' (`transport = "app-server"` under `[engines.codex]`); on exec'
+                " its runs queue follow-ups."
+            )
     elif mode == "steer" and engine is not None and engine != "claude":
         lines.append(
-            "note: steer works on Claude Code and Antigravity only —"
-            f" {engine} runs still queue follow-ups."
+            "note: steer works on Claude Code, Codex (app-server) and Antigravity"
+            f" only — {engine} runs still queue follow-ups."
         )
     return "\n\n".join(lines)
 

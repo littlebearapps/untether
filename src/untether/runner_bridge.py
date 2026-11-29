@@ -7524,6 +7524,7 @@ _PLAIN_PRESPAWN_BLOCKS = frozenset(
         "gate_foreign_config",
         "gate_self_protect",
         "compact_no_conversation",
+        "codex_mode_needs_app_server",  # #1444
     }
 )
 
@@ -9582,6 +9583,7 @@ async def handle_message(
         error. One send — it runs under the run-end shielded timeout."""
         if ctx.delivery["sent"]:
             return
+        ctx.delivery["cancel_tried"] = True
         # #890: a cancelled turn ends a run of capped repeats too.
         capped_wake_error.clear()
         state = _close_cancelled_actions(
@@ -9619,7 +9621,16 @@ async def handle_message(
         from .schemas.claude import CLAUDE_ABORTED_TERMINAL_REASONS
 
         terminal_reason = (completed.usage or {}).get("terminal_reason")
-        if terminal_reason in CLAUDE_ABORTED_TERMINAL_REASONS:
+        # #1443: other engines (Codex, Antigravity) end a cancelled turn as
+        # an error — the same /cancel gate the first turn uses. Once a
+        # ``cancelled`` render has failed, ``aclose``'s fallback final stays.
+        user_cancelled = (
+            not completed.ok
+            and not ctx.delivery.get("cancel_tried")
+            and running_task is not None
+            and running_task.cancel_requested.is_set()
+        )
+        if terminal_reason in CLAUDE_ABORTED_TERMINAL_REASONS or user_cancelled:
             # #806: the CLI reported the turn as interrupted.
             logger.info(
                 "live_turn.cancelled",

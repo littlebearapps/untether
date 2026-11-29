@@ -1146,6 +1146,105 @@ async def test_806_aborted_terminal_reason_turn_renders_cancelled() -> None:
     assert not any(TURN_COMPLETE_MARKER in t and "cancelled" in t for t in texts)
 
 
+async def _run_errored_turn(
+    monkeypatch: pytest.MonkeyPatch, *, cancel: bool
+) -> list[str]:
+    """#1443: a live follow-up turn whose engine ends it as an error
+    (``ok=False``, no Claude ``terminal_reason``) — Codex's interrupted
+    ``turn/completed``. With ``cancel`` the user's /cancel lands first and the
+    engine's native interrupt lets that error reach the bridge."""
+    from untether.runners.mock import Wait
+
+    release = anyio.Event()
+
+    class _Live:
+        supports_steer = False
+        log_ns = "codex"
+
+        def add_listener(self, sid: str, cb) -> bool:
+            return False
+
+        async def interrupt_pending_turn(self, sid: str, **kw) -> bool:
+            release.set()
+            return True
+
+        async def close(self, *a, **kw) -> bool:
+            return False
+
+    monkeypatch.setattr(rb, "live_backend", lambda engine: _Live())
+    first = CompletedEvent(engine="claude", resume=_TOKEN, ok=True, answer="FIRST")
+    transport = FakeTransport()
+    runner = ScriptRunner(
+        [
+            Emit(StartedEvent(engine="claude", resume=_TOKEN)),
+            Emit(first),
+            Emit(_turn("started", reason="followup")),
+            Emit(_action()),
+            *([Wait(release)] if cancel else []),
+            Emit(
+                _turn(
+                    "completed",
+                    reason="followup",
+                    ok=False,
+                    answer="",
+                    error="Codex turn interrupted",
+                )
+            ),
+            Return(answer="FIRST"),
+        ],
+        engine="claude",
+        resume_value=_TOKEN.value,
+    )
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    running: dict[MessageRef, rb.RunningTask] = {}
+
+    async def cancel_when_turn_open() -> None:
+        with anyio.fail_after(5):
+            while not any("FIRST" in c["message"].text for c in transport.send_calls):
+                await anyio.sleep(0.01)
+            await anyio.sleep(0.05)
+        (_, task), *_ = rb.unique_running_tasks(running)
+        task.cancel_requested.set()
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            if cancel:
+                tg.start_soon(cancel_when_turn_open)
+            await handle_message(
+                cfg,
+                runner=runner,
+                incoming=IncomingMessage(channel_id=1, message_id=10, text="go"),
+                resume_token=None,
+                running_tasks=running,
+            )
+    return [c["message"].text for c in (*transport.send_calls, *transport.edit_calls)]
+
+
+async def test_1443_cancelled_errored_turn_renders_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1443: /cancel during a later Codex turn renders ``cancelled``, not
+    ``error · codex`` with the "send again" line."""
+    from untether.error_hints import FALLBACK_HINT
+
+    texts = await _run_errored_turn(monkeypatch, cancel=True)
+    assert any("cancelled" in t for t in texts)
+    assert not any("Codex turn interrupted" in t for t in texts)
+    assert not any(FALLBACK_HINT in t for t in texts)
+
+
+async def test_1443_errored_turn_without_cancel_still_renders_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1443: the cancelled branch needs a /cancel — an engine error alone
+    keeps its error final."""
+    texts = await _run_errored_turn(monkeypatch, cancel=False)
+    assert any("Codex turn interrupted" in t for t in texts)
+    assert not any("`cancelled`" in t for t in texts)
+
+
 async def test_806_aborted_turn_still_accounts_its_cost(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

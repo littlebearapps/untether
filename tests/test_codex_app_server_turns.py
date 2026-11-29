@@ -398,6 +398,28 @@ async def test_cancel_during_an_approval_in_the_second_turn(
     assert _interrupts(fake) == [{"threadId": THREAD, "turnId": "turn-2"}]
 
 
+def test_card_stop_in_the_second_turn_is_user_stopped() -> None:
+    """#1443: Stop on a later turn's approval card is a deliberate stop, as
+    on the first turn — ``user_stopped`` keeps the "send again" line off."""
+    runner = _bare_runner()
+    state = _app_state(runner)
+    state.live_mode = True
+    state.completed_turns = 1
+    turn = {"id": "turn-2", "status": "inProgress", "items": []}
+    _translate(runner, state, "turn/started", {"threadId": THREAD, "turn": turn})
+    state.card_stop = True
+    events = _translate(
+        runner,
+        state,
+        "turn/completed",
+        {"threadId": THREAD, "turn": {**turn, "status": "interrupted"}},
+    )
+    (done,) = [e for e in events if isinstance(e, TurnEvent)]
+    assert done.ok is False
+    assert done.error == gate._STOPPED_BY_CARD
+    assert done.usage == {"user_stopped": True}
+
+
 @pytest.mark.anyio
 async def test_cancel_in_the_pending_start_window(
     tmp_path: Path, project: Path, gate_calls: list[str]

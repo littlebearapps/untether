@@ -919,21 +919,36 @@ async def test_bare_steer_in_topic_sets_topic_default(
     assert "this topic" in _texts(cfg)[0]
 
 
-async def test_bare_steer_on_non_claude_engine_notes_claude_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("app_server", [True, False])
+async def test_bare_steer_codex_note_follows_the_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, app_server: bool
 ) -> None:
+    """#1444: Codex steers on app-server (#964), so only exec gets a note."""
+    from untether.runners import codex_app_server
     from untether.telegram import engine_defaults
 
     async def fake_resolve(**_kw: Any) -> Any:
         return MagicMock(engine="codex")
 
     monkeypatch.setattr(engine_defaults, "resolve_engine_for_message", fake_resolve)
+    monkeypatch.setattr(codex_app_server, "APP_SERVER_ACTIVE", app_server)
     prefs = ChatPrefsStore(tmp_path / "prefs.json")
     cfg = _command_cfg("codex")
     await handle_followup_default_command(
         cfg, _cmd_msg("/steer"), "steer", None, None, prefs
     )
-    assert "Claude Code and Antigravity only" in _texts(cfg)[0]
+    (sent,) = _texts(cfg)
+    if app_server:
+        assert "note:" not in sent
+    else:
+        assert "Codex steers on the app-server transport" in sent
+        assert "on exec its runs queue follow-ups" in sent
+
+
+def test_steer_note_names_every_steering_engine() -> None:
+    text = followup_state_text("steer", scope="this chat", engine="pi")
+    assert "Claude Code, Codex (app-server) and Antigravity only" in text
+    assert "pi runs still queue" in text
 
 
 @pytest.mark.parametrize(

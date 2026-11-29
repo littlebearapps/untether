@@ -2189,6 +2189,8 @@ async def test_1047_other_prespawn_blocks_keep_the_error_card(
         "gate_self_protect",
         # #1114: Antigravity /compact with no conversation to compact.
         "compact_no_conversation",
+        # #1444: Codex Plan mode refused on the exec transport.
+        "codex_mode_needs_app_server",
     ],
 )
 async def test_1047_continue_refusal_is_plain_on_the_bridge(blocked: str) -> None:
