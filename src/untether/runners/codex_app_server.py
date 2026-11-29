@@ -2881,6 +2881,9 @@ class CodexAppServerRunner(CodexRunner):
             error = _STOPPED_BY_CARD
         code = codex_error_code(turn.error.codex_error_info) if turn.error else None
         usage = {"codex_error_info": code} if code else None
+        if error == _STOPPED_BY_CARD:
+            # #1443: as on the first turn — a deliberate stop, no "send again".
+            usage = {**(usage or {}), "user_stopped": True}
         return [
             *rows,
             self._turn_completed_event(

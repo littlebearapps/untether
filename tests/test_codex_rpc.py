@@ -141,18 +141,24 @@ async def test_known_server_requests_get_the_schema_shaped_decline(
     assert out is None
     assert sink.messages == [{"id": 0, "result": result}]
     assert seen == [method]
-    assert any(
-        e["event"] == "codex.app_server.unexpected_request" and e["method"] == method
-        for e in logs
-    )
+    # #1444: a by-design decline is routine — INFO, not a WARNING.
+    (event,) = [e for e in logs if e["event"] == "codex.app_server.unexpected_request"]
+    assert event["method"] == method
+    assert event["log_level"] == "info"
+    assert event["handled"] is True
 
 
 async def test_unknown_server_request_gets_method_not_found() -> None:
     sink = Sink()
     peer = CodexRpcPeer(sink.send)
-    await peer.feed(_line({"id": 3, "method": "item/tool/call"}))
+    with capture_logs() as logs:
+        await peer.feed(_line({"id": 3, "method": "item/tool/call"}))
     assert sink.messages[0]["id"] == 3
     assert sink.messages[0]["error"]["code"] == METHOD_NOT_FOUND
+    # #1444: a request nothing handles stays a WARNING.
+    (event,) = [e for e in logs if e["event"] == "codex.app_server.unexpected_request"]
+    assert event["log_level"] == "warning"
+    assert event["handled"] is False
 
 
 async def test_handler_exception_gets_internal_error() -> None:

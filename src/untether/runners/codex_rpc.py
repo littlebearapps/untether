@@ -283,8 +283,13 @@ class CodexRpcPeer:
             if verdict is DEFER and isinstance(rid, int | str):
                 self.deferred[rid] = method
                 return ServerRequest(rid, method, params)
-        logger.warning("codex.app_server.unexpected_request", method=method)
         handler = self._handlers.get(method)
+        # #1444: a handled request is a by-design decline; only unknown ones warn.
+        (logger.warning if handler is None else logger.info)(
+            "codex.app_server.unexpected_request",
+            method=method,
+            handled=handler is not None,
+        )
         reply: dict[str, Any]
         if handler is None:
             reply = {

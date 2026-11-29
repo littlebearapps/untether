@@ -137,12 +137,15 @@
 - **fix(guard):** the release guard no longer blocks an unrelated command (a `sed` or `echo` whose text mentions "push" next to an unbalanced quote) with an internal error: it reads push arguments only from a real `git … push` and no longer trims them with `xargs` [#1236](https://github.com/littlebearapps/untether/issues/1236)
 - **security(codex):** `[engines.codex] extra_args` now refuses `--remote` and `--remote-auth-token-env`. From codex-cli 0.171.0 they run the turn on another app server, outside Untether's approval policy and env filter [#1394](https://github.com/littlebearapps/untether/issues/1394)
 - **fix(codex):** Codex footers no longer show `codex-mini-latest`. Exec runs show the model Codex actually runs (from Codex's own config), or no model when it isn't known; app-server follows `model/rerouted` [#1360](https://github.com/littlebearapps/untether/issues/1360)
+- **fix(codex):** `/cancel` during a later turn of a live Codex session (for example while an approval is waiting) now ends `cancelled`, not as an error with the "send again" line, and Stop on a later turn's approval card no longer adds that line either [#1443](https://github.com/littlebearapps/untether/issues/1443)
+- **fix(codex):** on the exec transport, the Plan mode refusal is a plain message without the generic "send again" line, `/planmode off`, `clear` and `show` work, and bare `/steer` says Codex steers on app-server (no note there). A request Untether declines by design (such as an unattended question) logs `codex.app_server.unexpected_request` at INFO with `handled=True`; only unhandled ones stay a warning [#1444](https://github.com/littlebearapps/untether/issues/1444)
 
 ### docs
 
 - integration row R362-1121a now checks log lines the journal actually shows [#1382](https://github.com/littlebearapps/untether/issues/1382)
 - FAQ and Claude runner notes on the Codex plugin's shared per-repo helper: when any Claude session in a repo ends, the plugin stops every other session's background Codex job there (an upstream bug, openai/codex-plugin-cc#671). The workaround is one git repo per project, or `codex exec` for long jobs [#1253](https://github.com/littlebearapps/untether/issues/1253)
 - upgrade notes for v0.36.2, troubleshooting entries for a resent or lost reply and the config-permission warning, and webhook Full access / own-mode statements brought up to date across the guides [#1122](https://github.com/littlebearapps/untether/issues/1122), [#1207](https://github.com/littlebearapps/untether/issues/1207), [#1219](https://github.com/littlebearapps/untether/issues/1219)
+- the integration-testing log sweeps now match structlog's lower-case levels (`grep -iE "\[warning|\[error|traceback"`), and the 0.36.2rc8 scenarios are added [#1444](https://github.com/littlebearapps/untether/issues/1444)
 
 ## v0.36.1 (2026-11-16)
 

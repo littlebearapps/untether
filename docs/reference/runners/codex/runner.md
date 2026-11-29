@@ -34,7 +34,7 @@ switch transport without losing its session.
 | `/cancel` | SIGTERM | `turn/interrupt`, SIGTERM after 3 s; an idle live session is closed (stdin) |
 | `% ctx` / 🗜️ row | none | `thread/tokenUsage/updated` / `contextCompaction` item (#832) |
 | `/steer`, `/compact` | queued ("Steer isn't supported on codex") / sent as text | native `turn/steer` / `thread/compact/start` (#964) |
-| Plan mode, questions ([#965](https://github.com/littlebearapps/untether/issues/965)) | `/planmode` says "Plan mode needs the app-server transport"; a stored `plan` / `plan-auto` is refused before spawn | Codex's own Plan mode, a plan card and question buttons; see [Plan mode and questions](#plan-mode-and-questions-965) |
+| Plan mode, questions ([#965](https://github.com/littlebearapps/untether/issues/965)) | `/planmode on` says "Plan mode needs the app-server transport" (`off` / `clear` / `show` still work, [#1444](https://github.com/littlebearapps/untether/issues/1444)); a stored `plan` / `plan-auto` is refused before spawn with a plain message | Codex's own Plan mode, a plan card and question buttons; see [Plan mode and questions](#plan-mode-and-questions-965) |
 | Before spawning | nothing | the #961 support gate (below) |
 
 Every `thread/start` and `thread/resume` sends the tier's `approvalPolicy` and `approvalsReviewer` (`never` + `user`
@@ -231,8 +231,10 @@ App-server only; exec is unchanged. Kill switches: `[watchdog] live_sessions = f
 
 App-server only. Checked against codex-cli 0.171.0 (schema, the P7 frames in
 `tests/fixtures/codex_app_server/p7-plan-frames-0.171.0.jsonl` and `p7-question-frames-0.171.0.jsonl`, and dev-bot
-runs, 2026-11-28). Exec has no mode control: `/planmode` there answers "Plan mode needs the app-server transport", and
-a stored `plan` / `plan-auto` is refused before spawn (`codex_mode_needs_app_server`, session kept).
+runs, 2026-11-28). Exec has no mode control: `/planmode on` (or a bare toggle) there answers "Plan mode needs the
+app-server transport", while `off`, `clear` and `show` still work so a leftover override can be dropped
+([#1444](https://github.com/littlebearapps/untether/issues/1444)). A stored `plan` / `plan-auto` is refused before spawn
+as a plain message (`codex_mode_needs_app_server`, session kept).
 
 - **Modes.** `/planmode on` (or `/config` → Approval policy → **Plan first**) stores `plan`, `/planmode plan-auto`
   stores `plan-auto`, `/planmode off` clears the override (back to the TOML default), `show` names the mode and a bare
