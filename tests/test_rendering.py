@@ -274,25 +274,6 @@ def test_1250_file_link_in_code_and_bare_untouched() -> None:
     assert text == "[k](file:///x) and bare file:///home/x/a.py here"
 
 
-def test_1250_agy_fixture_answer_has_no_file_scheme() -> None:
-    import json
-    from pathlib import Path
-
-    fixture = Path(__file__).parent / "fixtures/antigravity/subagent.jsonl"
-    line = fixture.read_text(encoding="utf-8").splitlines()[12]
-    response = json.loads(line)["result"]["response"]
-    assert "](file://" in response  # the fixture still carries agy's link
-
-    text, entities = render_markdown(response)
-
-    assert "file://" not in text
-    assert "spawned the subagent to read notes.txt." in text
-    assert not any(
-        e.get("type") == "text_link" and e.get("url", "").startswith("file:")
-        for e in entities
-    )
-
-
 # ---------------------------------------------------------------------------
 # #786 — model-emitted <br> renders as a line break, not literally
 # ---------------------------------------------------------------------------

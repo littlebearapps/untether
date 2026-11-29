@@ -66,8 +66,7 @@ from ..schemas.codex_app_server import (
     CODEX_APP_SERVER_USED,
     MIN_TESTED_APP_SERVER_VERSION,
 )
-from ..utils.antigravity_argv import COMPACT_COMMAND, native_compact_prompt
-from ..utils.antigravity_context import context_pct
+from ..utils.engine_argv import COMPACT_COMMAND, native_compact_prompt
 from ..utils.error_display import redact_url_secrets
 from ..utils.paths import get_run_base_dir, get_run_channel_id, relativize_path
 from ..utils.streams import _MAX_LINE_BYTES
@@ -1426,9 +1425,9 @@ class CodexAppServerRunner(CodexRunner):
         if state.superseded_cards:
             # #965: a failed replacement plan still retires the older cards
             # (supersede() already made them unanswerable).
-            from ..utils import antigravity_plan
+            from ..utils import plan_card
 
-            retired = antigravity_plan.retire(state.superseded_cards)
+            retired = plan_card.retire(state.superseded_cards)
             state.superseded_cards = []
             if retired:
                 usage = {**(usage or {}), RETIRED_CARDS_KEY: retired}
@@ -1976,7 +1975,7 @@ class CodexAppServerRunner(CodexRunner):
             selected = messages[-1].text
         return selected or ""
 
-    # --- 965-2 plan card (reuses ``utils/antigravity_plan``, D4) ---------------
+    # --- 965-2 plan card (uses ``utils/plan_card``, D4) ------------------------
 
     @staticmethod
     def _plan_card_bookkeeping(
@@ -1989,20 +1988,20 @@ class CodexAppServerRunner(CodexRunner):
         """At spawn: a plan run retires the thread's older cards (their plan
         is being rewritten, #1074); the run an Approve queued takes the
         approval (its ``📋 Plan (approved)`` header)."""
-        from ..utils import antigravity_plan
+        from ..utils import plan_card
 
         state.plan_auto = mode == "plan-auto"
         if state.plan and state.unattended is not None:
-            state.plan_hint = antigravity_plan.unattended_hint(
+            state.plan_hint = plan_card.unattended_hint(
                 state.unattended, permission_mode_source(run_options), engine=ENGINE
             )
         if resume is None or resume.is_continue:
             return
         if state.plan:
-            state.superseded_cards = antigravity_plan.supersede(resume.value)
-        elif prompt.rstrip().endswith(antigravity_plan.CODEX_APPROVE_PROMPT):
+            state.superseded_cards = plan_card.supersede(resume.value)
+        elif prompt.rstrip().endswith(plan_card.CODEX_APPROVE_PROMPT):
             # endswith: a preamble may come first.
-            plan = antigravity_plan.take_approved(resume.value)
+            plan = plan_card.take_approved(resume.value)
             state.approved_plan = plan.name if plan is not None else None
 
     def _plan_outcome(
@@ -2013,7 +2012,7 @@ class CodexAppServerRunner(CodexRunner):
         card already approved, ``auto_approve`` for the bridge to queue the
         run); unattended ones a 🔒 footer instead (#835). No plan item: no
         card and no note (Codex may just answer)."""
-        from ..utils import antigravity_plan
+        from ..utils import plan_card
         from ..utils.paths import (
             get_run_channel_id,
             get_run_context,
@@ -2023,12 +2022,12 @@ class CodexAppServerRunner(CodexRunner):
 
         usage: dict[str, Any] = {}
         if state.approved_plan is not None:
-            header = antigravity_plan.approved_header(state.approved_plan)
+            header = plan_card.approved_header(state.approved_plan)
             answer = f"{header}\n\n{answer}" if answer else header
             state.approved_plan = None
         if state.plan and state.plan_text and state.thread_id:
             if state.unattended is not None:
-                label = antigravity_plan.UNATTENDED_DENIED_LABEL
+                label = plan_card.UNATTENDED_DENIED_LABEL
                 state.unattended_denied.append(label)  # the 🔒 footer's count
                 logger.warning(
                     "permission.unattended_deny",
@@ -2041,7 +2040,7 @@ class CodexAppServerRunner(CodexRunner):
             else:
                 base = get_run_base_dir()
                 name = _plan_name(state.plan_text)
-                pending = antigravity_plan.register(
+                pending = plan_card.register(
                     engine=ENGINE,
                     conversation_id=state.thread_id,
                     name=name,
@@ -2054,14 +2053,12 @@ class CodexAppServerRunner(CodexRunner):
                 state.superseded_cards.extend(pending.extra.get("superseded", ()))
                 card: dict[str, Any] = {
                     "id": pending.request_id,
-                    "text": antigravity_plan.card_text(name, engine=ENGINE),
-                    "buttons": antigravity_plan.keyboard(
-                        pending.request_id, engine=ENGINE
-                    ),
+                    "text": plan_card.card_text(name, engine=ENGINE),
+                    "buttons": plan_card.keyboard(pending.request_id, engine=ENGINE),
                 }
                 if state.plan_auto:
-                    antigravity_plan.resolve(pending.request_id, "approve")
-                    card["text"] = antigravity_plan.card_text(
+                    plan_card.resolve(pending.request_id, "approve")
+                    card["text"] = plan_card.card_text(
                         name, "approve_auto", engine=ENGINE
                     )
                     card["buttons"] = []
@@ -2079,7 +2076,7 @@ class CodexAppServerRunner(CodexRunner):
                 )
                 usage[REVIEW_CARD_KEY] = card
         if state.superseded_cards:
-            retired = antigravity_plan.retire(state.superseded_cards)
+            retired = plan_card.retire(state.superseded_cards)
             state.superseded_cards = []
             if retired:
                 usage[RETIRED_CARDS_KEY] = retired
@@ -2739,7 +2736,7 @@ class CodexAppServerRunner(CodexRunner):
         if not window or window <= 0:
             return []
         used = usage.last.total_tokens
-        pct = context_pct(used, window)  # half up, clamped to 100, as the other engines
+        pct = min(100, (used * 200 + window) // (2 * window)) if used > 0 else 0
         state.context = (pct, used, window)
         if state.ctx_emitted == (pct, window):
             return []

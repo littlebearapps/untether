@@ -544,7 +544,7 @@ def test_token_ledger_empty_run_tokens_fall_back_to_the_difference() -> None:
     assert r.source == "ledger" and r.delta == _tok(150, 20)
 
 
-def test_apply_token_delta_antigravity_footer_is_the_run_not_the_thread() -> None:
+def test_apply_token_delta_codex_footer_is_the_run_not_the_thread() -> None:
     """The footer after a cancelled run reads as that run's own use, with no
     `` · thread total`` label."""
     usage = {
@@ -552,7 +552,7 @@ def test_apply_token_delta_antigravity_footer_is_the_run_not_the_thread() -> Non
         "output_tokens": 915,
         "run_tokens": {"input_tokens": 14513, "output_tokens": 41},
     }
-    out = rb._apply_token_delta("antigravity", "c", usage, resumed=True)
+    out = rb._apply_token_delta("codex", "c", usage, resumed=True)
     assert out is not None
     assert (out["input_tokens"], out["output_tokens"]) == (14513, 41)
     assert out["token_delta_source"] == "engine_run"
@@ -568,7 +568,6 @@ def test_apply_token_delta_antigravity_footer_is_the_run_not_the_thread() -> Non
     [
         ("claude", {"cost": "session_cumulative"}),
         ("codex", {"tokens": "thread_cumulative"}),
-        ("antigravity", {"tokens": "thread_cumulative"}),
         ("opencode", {"tokens": "per_run"}),
         ("pi", {}),
         ("no-such-engine", {}),

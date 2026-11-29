@@ -13,22 +13,63 @@ Cron and webhook runs post the plan with a 🔒 footer and no card.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from structlog.testing import capture_logs
 
 from tests import test_codex_app_server_runner as _rt
-from tests.test_antigravity_plan import _ctx, _Executor
 from tests.test_codex_app_server_runner import THREAD, Fake, _completed, _run, _runner
 from tests.test_codex_plan_mode import _fake, _plan_item_frame
 from untether.model import ResumeToken
 from untether.runner import RETIRED_CARDS_KEY, REVIEW_CARD_KEY, review_card
 from untether.runners import codex_app_server as gate
 from untether.runners.run_options import EngineRunOptions
-from untether.telegram.commands.antigravity_plan import AntigravityPlanCommand
+from untether.telegram.commands.plan_card import PlanCardCommand
 from untether.telegram.loop import _apply_trigger_overrides
-from untether.utils import antigravity_plan as plan_mod
+from untether.transport import RenderedMessage
+from untether.utils import plan_card as plan_mod
+
+
+class _Executor:
+    def __init__(self, *, with_enqueue: bool = True) -> None:
+        self.edits: list[tuple[Any, RenderedMessage]] = []
+        self.enqueued: list[dict[str, Any]] = []
+        if not with_enqueue:
+            self.enqueue_resume = None  # type: ignore[assignment]
+
+    async def edit(self, ref: Any, message: RenderedMessage) -> Any:
+        self.edits.append((ref, message))
+        return ref
+
+    async def send(self, *args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the plan card is edited, never answered anew")
+
+    async def enqueue_resume(self, prompt: str, resume: ResumeToken, **kw: Any) -> None:
+        self.enqueued.append({"prompt": prompt, "resume": resume, **kw})
+
+
+def _ctx(
+    action: str,
+    rid: str,
+    *,
+    executor: _Executor | None = None,
+    channel: int = 4242,
+    cwd: str | None = "/work/demo",
+    query: str | None = "q-1",
+) -> Any:
+    runtime = SimpleNamespace(
+        resolve_run_cwd=lambda context: Path(cwd) if cwd is not None else None
+    )
+    return SimpleNamespace(
+        args_text=f"{action}:{rid}",
+        message=SimpleNamespace(channel_id=channel, message_id=555, thread_id=None),
+        callback_query_id=query,
+        executor=executor or _Executor(),
+        runtime=runtime,
+    )
+
 
 project = _rt.project
 gate_calls = _rt.gate_calls
@@ -76,7 +117,7 @@ async def test_plan_turn_posts_card(
     labels = [b["text"] for row in card["buttons"] for b in row]
     assert labels == ["✅ Approve Plan", "❌ Deny", "💬 Keep planning"]
     datas = [b["callback_data"] for row in card["buttons"] for b in row]
-    assert all(d.startswith("agy_plan:") and len(d.encode()) <= 64 for d in datas)
+    assert all(d.startswith("plan_card:") and len(d.encode()) <= 64 for d in datas)
     pending = plan_mod.peek(card["id"], None)
     assert pending is not None
     assert pending.engine == "codex" and pending.conversation_id == THREAD
@@ -106,7 +147,7 @@ async def test_non_plan_run_with_plan_item_has_no_card(
 
 async def _approve(project: Path, rid: str, **kw: Any) -> tuple[Any, _Executor]:
     executor = _Executor()
-    result = await AntigravityPlanCommand().handle(
+    result = await PlanCardCommand().handle(
         _ctx("approve", rid, executor=executor, channel=None, **kw)  # type: ignore[arg-type]
     )
     return result, executor
@@ -179,14 +220,14 @@ async def test_deny_and_keep_planning(
 ) -> None:
     rid = _card_id(await _plan_run(tmp_path))
     executor = _Executor()
-    result = await AntigravityPlanCommand().handle(
+    result = await PlanCardCommand().handle(
         _ctx(action, rid, executor=executor, channel=None)  # type: ignore[arg-type]
     )
     assert result is None
     assert executor.enqueued == []
     assert words in executor.edits[0][1].text
     assert plan_mod.take_approved(THREAD) is None
-    toast = AntigravityPlanCommand.early_answer_toast(f"{action}:{rid}")
+    toast = PlanCardCommand.early_answer_toast(f"{action}:{rid}")
     if action == "discuss":
         # Keep planning leaves the card answerable.
         assert toast == "Keep planning…"
@@ -405,7 +446,7 @@ async def test_plan_auto_enqueue_refuses_a_moved_project(
     with capture_logs() as logs:
         assert await plan_mod.enqueue_approved(plan.request_id, reply_to=1) is queued
     assert bool(calls) is queued
-    moved = [e for e in logs if e["event"] == "antigravity.plan.cwd_changed"]
+    moved = [e for e in logs if e["event"] == "plan_card.cwd_changed"]
     assert bool(moved) is not queued
 
 

@@ -299,10 +299,9 @@ class TriggerRunOptions(BaseModel):
 # true` (they skip every approval, and a webhook's prompt is built from its
 # request payload). Codex `auto` (Full auto) uses the user's own sandbox
 # setting; its app-server tiers (#421) run `never` unattended and at most
-# `workspace-write`, like Antigravity's Workspace, so they aren't listed.
+# `workspace-write`, so they aren't listed.
 UNSAFE_WEBHOOK_PERMISSION_MODES: dict[str, frozenset[str]] = {
     "claude": frozenset({"bypassPermissions"}),
-    "antigravity": frozenset({"full"}),
     "codex": frozenset({"auto"}),
 }
 
@@ -388,7 +387,7 @@ class WebhookConfig(TriggerRunOptions):
     notify_on_success: bool = False
     notify_on_failure: bool = False
     # #1118: lets this webhook's own permission_mode skip approvals (Claude
-    # bypassPermissions, Antigravity full, Codex auto).
+    # bypassPermissions, Codex auto).
     allow_unsafe_permission_mode: StrictBool = False
 
     @model_validator(mode="after")
@@ -451,8 +450,7 @@ class WebhookConfig(TriggerRunOptions):
         if self.allow_unsafe_permission_mode and not unsafe:
             raise ValueError(
                 "allow_unsafe_permission_mode needs an explicit engine and an "
-                "unsafe permission_mode (Claude bypassPermissions, Antigravity "
-                "full, Codex auto)"
+                "unsafe permission_mode (Claude bypassPermissions, Codex auto)"
             )
         return self
 
@@ -679,11 +677,10 @@ def strict_webhook_changes(webhook: WebhookConfig) -> tuple[str, ...]:
             None,
             "claude",
             "codex",
-            "antigravity",
         ):
             changes.append(
-                "runs in the engine's safe mode (Claude default, Codex safe, "
-                "Antigravity Workspace) instead of the chat's"
+                "runs in the engine's safe mode (Claude default, Codex safe) "
+                "instead of the chat's"
             )
         if webhook.allowed_tools is None and webhook.engine in (None, "claude"):
             changes.append("no tools pre-approved for Claude")

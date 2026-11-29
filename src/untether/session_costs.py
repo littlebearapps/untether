@@ -86,10 +86,9 @@ def _backend_usage_scope(engine: str) -> UsageScope:
 
 
 # #1062: ``CompletedEvent.usage`` key under which a thread-cumulative engine
-# that can also tell its own run's use (Antigravity: the sum of the run's
-# model calls) reports it. ``record_tokens`` then uses it as the run's figure:
-# the difference of two running totals also counts any run in between that
-# never reported a result (a cancelled one).
+# that can also tell its own run's use reports it. ``record_tokens`` then uses
+# it as the run's figure: the difference of two running totals also counts any
+# run in between that never reported a result (a cancelled one).
 RUN_TOKENS_KEY = "run_tokens"
 
 # Token fields understood across engines. Codex (flat): input/cached_input/

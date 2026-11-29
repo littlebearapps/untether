@@ -39,8 +39,6 @@ def _all_hints() -> list[str]:
         eh.SESSION_NOT_LOADED_HINT,
         eh.SESSION_NOT_FOUND_HINT,
         eh.FALLBACK_HINT,
-        eh._needs_effort_hint("--model m requires --effort (available: low, high)"),
-        eh._needs_effort_hint("--model m requires --effort"),
         eh._claude_logged_out_hint(),
         eh.codex_error_info_hint("usageLimitExceeded", 1_900_000_000) or "",
         rb._STALE_RESUME_HINT,
@@ -90,14 +88,6 @@ def test_connection_refused_names_an_action() -> None:
     assert hint is not None
     assert "running" in hint.lower()
     assert "send your message again" in hint
-
-
-def test_not_signed_in_says_how_to_sign_in() -> None:
-    from untether.runners.antigravity import AUTH_TEXT
-
-    hint = eh.get_error_hint(AUTH_TEXT)
-    assert hint is not None
-    assert "`agy`" in hint
 
 
 @pytest.mark.parametrize(

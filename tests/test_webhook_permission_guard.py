@@ -435,20 +435,6 @@ def test_audit_spent_run_once_cron_is_skipped() -> None:
     assert _events(risks, "trigger.cron.inherits_bypass") == []
 
 
-def test_audit_antigravity_cron_inheriting_full() -> None:
-    risks = _audit(
-        _triggers([_cron()]),
-        defaults=TriggerEngineDefaults(antigravity_mode="full"),
-        engine="antigravity",
-    )
-    (risk,) = _events(risks, "trigger.cron.inherits_bypass")
-    assert risk.engine == "antigravity"
-    assert risk.mode == "full"
-    assert risk.origin == "engine_config"
-    # agy's own guard already runs it as Workspace (REVIEW M3).
-    assert risk.outcome == "runs_as_workspace"
-
-
 def test_audit_claude_cron_outcome_keeps_bypass() -> None:
     (risk,) = _audit(
         _triggers([_cron()]),

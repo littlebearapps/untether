@@ -29,8 +29,7 @@ RESERVED_COMMAND_IDS = RESERVED_CLI_COMMANDS | RESERVED_CHAT_COMMANDS
 # `/config` and the docs; no removal is scheduled, but they may be removed in a
 # future release (#722, #947). Deliberately a simple
 # id set rather than an `EngineBackend.status` field; richer registry metadata
-# may become an `EngineBackend.status` field later. The Antigravity engine
-# (#558) ships as a separate, supported `antigravity` id and doesn't need it.
+# may become an `EngineBackend.status` field later.
 #
 # NOT a blacklist: a third-party entry point supplying one of these ids is still
 # honoured. This only drives presentation.

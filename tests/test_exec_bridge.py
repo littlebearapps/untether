@@ -1072,7 +1072,7 @@ async def test_approval_push_waits_for_the_buttons_1083() -> None:
     ("engine", "expected"),
     [
         ("claude", "Question from Claude Code"),
-        ("antigravity", "Question from Antigravity"),
+        ("codex", "Question from Codex"),
     ],
 )
 async def test_progress_edits_question_push_names_the_engine(
@@ -2181,13 +2181,6 @@ async def test_1047_other_prespawn_blocks_keep_the_error_card(
 @pytest.mark.parametrize(
     "blocked",
     [
-        "continue_unresolved",
-        # #980: Ask me refused because Telegram approvals aren't ready.
-        "gate_missing",
-        "gate_not_ready",
-        "gate_foreign_config",
-        "gate_self_protect",
-        # #1114: Antigravity /compact with no conversation to compact.
         "compact_no_conversation",
         # #1444: Codex Plan mode refused on the exec transport.
         "codex_mode_needs_app_server",
@@ -2225,71 +2218,6 @@ async def test_1047_continue_refusal_is_plain_on_the_bridge(blocked: str) -> Non
     assert summary["prespawn_blocked"] == blocked
 
 
-async def _plain_refusal_with(buttons: Any) -> tuple[Any, list[Any]]:
-    from structlog.testing import capture_logs
-
-    from untether.runner import PRESPAWN_BUTTONS_KEY
-
-    transport = FakeTransport()
-    runner = ScriptRunner(
-        [
-            ErrorReturn(
-                error="Ask me isn't available in this project.",
-                usage={
-                    "prespawn_blocked": "gate_foreign_config",
-                    PRESPAWN_BUTTONS_KEY: buttons,
-                },
-            )
-        ],
-        engine="antigravity",
-    )
-    with capture_logs() as logs:
-        await handle_message(
-            ExecBridgeConfig(
-                transport=transport, presenter=MarkdownPresenter(), final_notify=True
-            ),
-            runner=runner,
-            incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
-            resume_token=None,
-        )
-    return transport.send_calls[-1]["message"], logs
-
-
-@pytest.mark.anyio
-async def test_1032_plain_refusal_renders_prespawn_buttons() -> None:
-    """#1032: Ask me's foreign-config refusal carries its Trust button."""
-    button = {
-        "text": "🔓 Trust current config…",
-        "callback_data": "agy_trust:ask:ab12cd34",
-    }
-    message, _ = await _plain_refusal_with([[button]])
-    assert message.text == "Ask me isn't available in this project."
-    assert message.extra["reply_markup"] == {"inline_keyboard": [[button]]}
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "buttons",
-    [
-        [[{"text": "x", "callback_data": "config:gt:rv"}]],  # other prefix
-        [[{"text": "x", "callback_data": "agy_trust:ask:" + "a" * 60}]],  # > 64 B
-        [[{"text": "x", "callback_data": "agy_trust:ask:1", "url": "https://e"}]],
-        [[{"text": "", "callback_data": "agy_trust:ask:1"}]],
-        [[{"text": "x", "callback_data": 5}]],
-        [{"text": "x", "callback_data": "agy_trust:ask:1"}],  # not a row
-        "agy_trust:ask:1",
-    ],
-)
-async def test_1032_plain_refusal_drops_buttons_with_foreign_prefix_or_long_data(
-    buttons: Any,
-) -> None:
-    """Only ``agy_trust:`` buttons of ``{text, callback_data}`` within
-    Telegram's 64 bytes are rendered; anything else is dropped and logged."""
-    message, logs = await _plain_refusal_with(buttons)
-    assert message.extra["reply_markup"] == {"inline_keyboard": []}
-    assert [r for r in logs if r.get("event") == "handle.prespawn_buttons_dropped"]
-
-
 @pytest.mark.anyio
 async def test_plain_refusal_shows_commands_as_code() -> None:
     """#1080 (AG-56): the refusal's `agy plugin enable …` showed literal
@@ -2300,7 +2228,11 @@ async def test_plain_refusal_shows_commands_as_code() -> None:
         "project: agy has the plugin disabled (`agy plugin enable untether-gate`)."
     )
     runner = ScriptRunner(
-        [ErrorReturn(error=error, usage={"prespawn_blocked": "gate_not_ready"})],
+        [
+            ErrorReturn(
+                error=error, usage={"prespawn_blocked": "codex_mode_needs_app_server"}
+            )
+        ],
         engine="antigravity",
     )
     await handle_message(
@@ -2320,60 +2252,6 @@ async def test_plain_refusal_shows_commands_as_code() -> None:
         message.text[start : start + entity["length"]]
         == "agy plugin enable untether-gate"
     )
-
-
-@pytest.mark.anyio
-async def test_agy_plugin_hold_renders_its_commands_as_code_1083(
-    tmp_path: Any,
-) -> None:
-    """#1083: a cron held by an edited agy plugin showed literal backticks
-    (the text sat in the error card's code block). The runner sends it as
-    the answer too, so the card shows it once, as markdown: the commands and
-    the folder are code, and a file name someone added is escaped."""
-    from untether.antigravity.gate_plugin import InstallState
-    from untether.runners import antigravity as agy
-    from untether.telegram.render import render_markdown
-
-    install = InstallState(
-        path=tmp_path / "untether-gate",
-        present=True,
-        manifest={"files": {}},
-        files={"hooks.json": "modified", "*x*_y": "modified"},
-    )
-    held = agy._plugin_held(install, None)
-    assert held.answer == held.error
-    transport = FakeTransport()
-    runner = ScriptRunner(
-        [
-            ErrorReturn(
-                error=held.error or "", answer=held.answer, usage=dict(held.usage)
-            )
-        ],
-        engine="antigravity",
-    )
-    await handle_message(
-        ExecBridgeConfig(
-            transport=transport, presenter=MarkdownPresenter(), final_notify=True
-        ),
-        runner=runner,
-        incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
-        resume_token=None,
-    )
-    final = transport.send_calls[-1]["message"].text
-    assert final.startswith("error · antigravity")
-    assert "```" not in final
-    assert final.count("so this scheduled run is held") == 1
-    text, entities = render_markdown(final)
-    assert "`" not in text
-    assert "*x*_y" in text
-    utf16 = text.encode("utf-16-le")
-    codes = {
-        utf16[2 * e["offset"] : 2 * (e["offset"] + e["length"])].decode("utf-16-le")
-        for e in entities
-        if e["type"] == "code"
-    }
-    assert "untether agy-gate install --force" in codes
-    assert str(tmp_path / "untether-gate") in codes
 
 
 @pytest.mark.anyio
@@ -2873,191 +2751,9 @@ async def test_codex_usage_accounted_once_per_run() -> None:
 AGY_ENGINE = "antigravity"
 
 
-def _agy_usage(inp: int, out: int, *, duration_ms: int = 5600) -> dict:
-    # The flat shape AntigravityRunner._usage reports (no num_turns).
-    return {
-        "input_tokens": inp,
-        "output_tokens": out,
-        "cache_read_tokens": 0,
-        "reasoning_tokens": 0,
-        "duration_ms": duration_ms,
-    }
-
-
-async def _run_agy_usage(
-    usage: dict, *, session_id: str, resume: bool, transport: "FakeTransport"
-) -> None:
-    runner = ScriptRunner(
-        [Return(answer="done", usage=usage)],
-        engine=AGY_ENGINE,
-        resume_value=session_id,
-    )
-    cfg = ExecBridgeConfig(
-        transport=transport, presenter=MarkdownPresenter(), final_notify=True
-    )
-    await handle_message(
-        cfg,
-        runner=runner,
-        incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
-        resume_token=(
-            ResumeToken(engine=AGY_ENGINE, value=session_id) if resume else None
-        ),
-    )
-
-
-@pytest.mark.anyio
-async def test_antigravity_token_delta_thread_cumulative() -> None:
-    sid = f"agy-558-{uuid.uuid4().hex[:8]}"
-    transport = FakeTransport()
-    with structlog.testing.capture_logs() as logs:
-        await _run_agy_usage(
-            _agy_usage(13604, 40), session_id=sid, resume=False, transport=transport
-        )
-        await _run_agy_usage(
-            _agy_usage(27495, 89), session_id=sid, resume=True, transport=transport
-        )
-    deltas = [
-        e
-        for e in logs
-        if e["event"] == "usage.token_delta" and e["engine"] == AGY_ENGINE
-    ]
-    assert [e["source"] for e in deltas] == ["new_session", "ledger"]
-    assert deltas[1]["input_delta"] == 13891
-    assert deltas[1]["output_delta"] == 49
-    assert deltas[1]["runs"] == 2
-    completed = [e for e in logs if e["event"] == "runner.completed"]
-    assert completed[-1]["input_tokens"] == 13891
-
-
-@pytest.mark.anyio
-async def test_antigravity_footer_no_num_turns_and_per_run_duration(
-    monkeypatch,
-) -> None:
-    _force_show_api_cost(monkeypatch)
-    sid = f"agy-558-{uuid.uuid4().hex[:8]}"
-    await _run_agy_usage(
-        _agy_usage(13604, 40), session_id=sid, resume=False, transport=FakeTransport()
-    )
-    transport = FakeTransport()
-    await _run_agy_usage(
-        _agy_usage(27495, 89, duration_ms=4200),
-        session_id=sid,
-        resume=True,
-        transport=transport,
-    )
-    final_text = transport.send_calls[-1]["message"].text
-    assert "4.2s · 13.9k/49" in final_text
-    assert " tn" not in final_text
-    assert "thread total" not in final_text
-
-
-@pytest.mark.anyio
-async def test_antigravity_unseen_resume_labelled_thread_total(monkeypatch) -> None:
-    _force_show_api_cost(monkeypatch)
-    transport = FakeTransport()
-    await _run_agy_usage(
-        _agy_usage(27495, 89),
-        session_id=f"agy-558-{uuid.uuid4().hex[:8]}",
-        resume=True,
-        transport=transport,
-    )
-    assert "27.5k/89 · thread total" in transport.send_calls[-1]["message"].text
-
-
-@pytest.mark.anyio
-async def test_antigravity_run_never_spawns_quota_fetch(monkeypatch, tmp_path) -> None:
-    """D5 / REVIEW M8: no ``agy -p /usage`` before, during or after a run."""
-    from pathlib import Path
-
-    from untether.runners.antigravity import AntigravityRunner
-    from untether.utils import antigravity_quota
-    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
-
-    async def boom(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("an agy run must never fetch the quota")
-
-    monkeypatch.setattr(antigravity_quota, "run_agy_slash", boom)
-    monkeypatch.setattr(antigravity_quota, "get_quota", boom)
-    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCENARIO", "ok")
-    _force_show_api_cost(monkeypatch)
-    fake = Path(__file__).parent / "fake_clis" / "fake_agy.py"
-    project = tmp_path / "proj"
-    project.mkdir()
-    token = set_run_base_dir(project)
-    transport = FakeTransport()
-    try:
-        with structlog.testing.capture_logs() as logs:
-            await handle_message(
-                ExecBridgeConfig(
-                    transport=transport,
-                    presenter=MarkdownPresenter(),
-                    final_notify=True,
-                ),
-                runner=AntigravityRunner(antigravity_cmd=str(fake)),
-                incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
-                resume_token=None,
-            )
-    finally:
-        reset_run_base_dir(token)
-    final_text = transport.send_calls[-1]["message"].text
-    assert "OK" in final_text
-    assert not [e for e in logs if str(e["event"]).startswith("antigravity.quota")]
-
-
 # ===========================================================================
 # #979: Antigravity `~N% ctx` end to end (fake agy → header → log)
 # ===========================================================================
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("scenario", "header_tail", "logged"),
-    [
-        # agy echoed --model in init → 7,102 of the published 1,048,576
-        ("context_model_flag", " · ~1% ctx", 1),
-        # no model named in the stream → no percentage at all
-        ("context_turn", None, None),
-    ],
-)
-async def test_antigravity_final_header_context_pct(
-    monkeypatch, tmp_path, scenario: str, header_tail: str | None, logged: int | None
-) -> None:
-    from pathlib import Path
-
-    from untether.runners.antigravity import AntigravityRunner
-    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
-
-    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCENARIO", scenario)
-    fake = Path(__file__).parent / "fake_clis" / "fake_agy.py"
-    project = tmp_path / "proj"
-    project.mkdir()
-    token = set_run_base_dir(project)
-    transport = FakeTransport()
-    try:
-        with structlog.testing.capture_logs() as logs:
-            await handle_message(
-                ExecBridgeConfig(
-                    transport=transport,
-                    presenter=MarkdownPresenter(),
-                    final_notify=True,
-                ),
-                runner=AntigravityRunner(antigravity_cmd=str(fake)),
-                incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
-                resume_token=None,
-            )
-    finally:
-        reset_run_base_dir(token)
-    header = transport.send_calls[-1]["message"].text.splitlines()[0]
-    assert header.startswith("done · antigravity · ")
-    (completed,) = [e for e in logs if e["event"] == "runner.completed"]
-    if header_tail is None:
-        assert "ctx" not in header
-        assert "context_pct" not in completed
-    else:
-        assert header.endswith(header_tail)
-        assert completed["context_pct"] == logged
-    # the summed result figure still feeds the token ledger, untouched
-    assert completed["input_tokens"] == (7102 if logged else 42593)
 
 
 # ===========================================================================
@@ -3072,65 +2768,6 @@ def _force_subscription_footer(monkeypatch, *, show: bool) -> None:
         "untether.runner_bridge._load_footer_settings",
         lambda: FooterSettings(show_api_cost=False, show_subscription_usage=show),
     )
-
-
-def _agy_quota_data(*, five_hour_left: float = 1.0, weekly_left: float = 1.0) -> dict:
-    return {
-        "groups": [
-            {
-                "name": "Gemini Models",
-                "buckets": [
-                    {
-                        "id": "gemini-weekly",
-                        "window": "weekly",
-                        "remaining_fraction": weekly_left,
-                        "reset_time": "2099-01-08T00:00:00Z",
-                    },
-                    {
-                        "id": "gemini-5h",
-                        "window": "5h",
-                        "remaining_fraction": five_hour_left,
-                        "reset_time": "2099-01-01T00:00:00Z",
-                    },
-                ],
-            }
-        ]
-    }
-
-
-async def _seed_agy_quota(monkeypatch, data: dict) -> None:
-    """Fill agy's quota cache the way ``/usage`` does, then make every
-    further agy spawn an assertion failure."""
-    from untether.utils import antigravity_quota
-
-    async def seed(runner: Any, command: str, **kwargs: Any) -> dict:
-        return data
-
-    monkeypatch.setattr(antigravity_quota, "run_agy_slash", seed)
-    await antigravity_quota.get_quota(SimpleNamespace(command=lambda: "agy"))
-
-    async def boom(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("a final must never start agy for the footer")
-
-    monkeypatch.setattr(antigravity_quota, "run_agy_slash", boom)
-    monkeypatch.setattr(antigravity_quota, "get_quota", boom)
-    monkeypatch.setattr(antigravity_quota, "get_credits", boom)
-
-
-async def _agy_final_text(*, error: bool = False) -> str:
-    transport = FakeTransport()
-    step = Raise(RuntimeError("boom")) if error else Return(answer="done")
-    await handle_message(
-        ExecBridgeConfig(
-            transport=transport, presenter=MarkdownPresenter(), final_notify=True
-        ),
-        runner=ScriptRunner(
-            [step], engine=AGY_ENGINE, resume_value=f"agy-979-{uuid.uuid4().hex[:8]}"
-        ),
-        incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
-        resume_token=None,
-    )
-    return _last_final_text(transport, error=error)
 
 
 def _last_final_text(transport: "FakeTransport", *, error: bool) -> str:
@@ -3215,7 +2852,6 @@ async def test_subscription_footer_other_engines_get_none(monkeypatch) -> None:
         raise AssertionError("no subscription footer for this engine")
 
     monkeypatch.setattr(rb, "_maybe_append_usage_footer", boom)
-    monkeypatch.setattr(rb, "_maybe_append_antigravity_quota_footer", boom)
     monkeypatch.setattr(rb, "_maybe_append_codex_quota_footer", boom)
     _force_subscription_footer(monkeypatch, show=True)
     transport = FakeTransport()
@@ -3230,72 +2866,6 @@ async def test_subscription_footer_other_engines_get_none(monkeypatch) -> None:
         resume_token=None,
     )
     assert "done" in transport.send_calls[-1]["message"].text
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("error", [False, True])
-async def test_antigravity_footer_peek_only_never_spawns(
-    monkeypatch, error: bool
-) -> None:
-    """REVIEW M8: the agy footer shows what ``/usage`` cached and never
-    waits on a spawn."""
-    await _seed_agy_quota(monkeypatch, _agy_quota_data(five_hour_left=0.88))
-    _force_subscription_footer(monkeypatch, show=True)
-    text = await _agy_final_text(error=error)
-    assert "⚡ Gemini Models 5h: 12% | wk: 0%" in text
-
-
-@pytest.mark.anyio
-async def test_antigravity_footer_nothing_cached_leaves_the_final_alone(
-    monkeypatch,
-) -> None:
-    from untether.utils import antigravity_quota
-
-    async def boom(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("a final must never start agy for the footer")
-
-    monkeypatch.setattr(antigravity_quota, "run_agy_slash", boom)
-    _force_subscription_footer(monkeypatch, show=True)
-    text = await _agy_final_text()
-    assert "5h:" not in text and "⚡" not in text
-
-
-@pytest.mark.anyio
-async def test_antigravity_footer_ignores_a_stale_cache(monkeypatch) -> None:
-    from untether.utils import antigravity_quota
-
-    await _seed_agy_quota(monkeypatch, _agy_quota_data(five_hour_left=0.1))
-    cmd, fetched_at, groups = antigravity_quota._QUOTA_CACHE._value
-    antigravity_quota._QUOTA_CACHE._value = (
-        cmd,
-        fetched_at - antigravity_quota.FOOTER_MAX_AGE_S - 1,
-        groups,
-    )
-    _force_subscription_footer(monkeypatch, show=True)
-    text = await _agy_final_text()
-    assert "5h:" not in text
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("five_hour_left", "expected"),
-    [
-        (0.5, None),
-        (0.28, "⚡ Gemini Models 5h: 72% ("),
-        (0.05, "⚠️ Gemini Models 5h: 95% ("),
-        (0.0, "\U0001f6d1 Gemini Models 5h limit hit — resets in "),
-    ],
-)
-async def test_antigravity_footer_warns_at_claudes_thresholds(
-    monkeypatch, five_hour_left: float, expected: str | None
-) -> None:
-    await _seed_agy_quota(monkeypatch, _agy_quota_data(five_hour_left=five_hour_left))
-    _force_subscription_footer(monkeypatch, show=False)
-    text = await _agy_final_text()
-    if expected is None:
-        assert "Gemini Models" not in text
-    else:
-        assert expected in text
 
 
 # ===========================================================================
@@ -15399,127 +14969,6 @@ async def test_929_session_summary_counts_surfaces() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _agy_step(step_type: str, state: str = "DONE", **extra: Any) -> dict:
-    su = {"conversation_id": "c1", "step_index": 1, "state": state}
-    su["step_type"] = step_type
-    su.update(extra)
-    return {"event": "step_update", "step_update": su}
-
-
-class TestAntigravityEnvelopeClassifier:
-    """08 §1: agy's ``{"event": …}`` envelope reaches the #322 detector."""
-
-    def test_classify_antigravity_step_update_shapes(self) -> None:
-        from untether.runner import _classify_jsonl_event
-
-        tool = {"tool_name": "run_command"}
-        assert _classify_jsonl_event(_agy_step("tool", "DONE", **tool)) == (
-            "tool_result"
-        )
-        assert _classify_jsonl_event(_agy_step("tool", "ERROR", **tool)) == (
-            "tool_result"
-        )
-        assert _classify_jsonl_event(_agy_step("tool", "ACTIVE", **tool)) == "other"
-        assert _classify_jsonl_event(_agy_step("agent_response", "ACTIVE")) == (
-            "assistant"
-        )
-        assert _classify_jsonl_event({"event": "result", "result": {}}) == ("assistant")
-        for step_type in ("user_input", "system_message", "subagent", "finish"):
-            assert _classify_jsonl_event(_agy_step(step_type)) == "other"
-        assert _classify_jsonl_event({"event": "init"}) == "other"
-        assert _classify_jsonl_event({"event": "step_update"}) == "other"
-
-    @pytest.mark.parametrize(
-        ("fixture", "expected"),
-        [
-            ("claude_stream_json_session.jsonl", "ooattaoooo"),
-            ("codex_exec_json_all_formats.jsonl", "oooooototttotottoaooooo"),
-            ("opencode_run_json.jsonl", "ooooo"),
-            ("opencode_stream_success.jsonl", "oooooo"),
-            ("pi_stream_success.jsonl", "oooooooo"),
-            ("pi_print_mode_events.jsonl", "o" * 50),
-        ],
-    )
-    def test_classify_existing_engine_shapes_unchanged(
-        self, fixture: str, expected: str
-    ) -> None:
-        """Snapshot taken before the agy branch was added (HEAD 70c4315)."""
-        import json
-        from pathlib import Path
-
-        from untether.runner import _classify_jsonl_event
-
-        letters = {"assistant": "a", "other": "o", "tool_result": "t"}
-        path = Path(__file__).parent / "fixtures" / fixture
-        got = ""
-        for line in path.read_text().splitlines():
-            if not line.strip():
-                continue
-            got += letters[_classify_jsonl_event(json.loads(line))]
-        assert got == expected
-
-    def test_event_type_prefers_type_then_event(self) -> None:
-        from untether.runner import _event_type
-
-        assert _event_type({"type": "result", "event": "x"}) == "result"
-        assert _event_type({"event": "step_update"}) == "step_update"
-        assert _event_type({"type": 3, "event": "result"}) == "result"
-        assert _event_type({"event": None}) == "unknown"
-        assert _event_type({}) == "unknown"
-        # #1386: Codex app-server JSON-RPC frames
-        assert _event_type({"method": "turn/completed", "params": {}}) == (
-            "turn/completed"
-        )
-        assert _event_type({"id": 2, "result": {}}) == "response"
-        assert _event_type({"id": 2, "error": {"code": -1}}) == "response"
-        assert _event_type({"id": 2}) == "unknown"
-
-    def test_line_handler_labels_agy_steps_and_latches_result(self) -> None:
-        import json
-
-        from untether.runner import JsonlStreamState
-        from untether.runners.antigravity import AntigravityRunner
-
-        runner = AntigravityRunner(antigravity_cmd="agy")
-        state = runner.new_state("hi", None)
-        stream = JsonlStreamState(expected_session=None)
-        log = runner.get_logger()
-
-        def feed(obj: dict) -> None:
-            runner._handle_jsonl_line(
-                raw_line=json.dumps(obj).encode(),
-                stream=stream,
-                state=state,
-                resume=None,
-                logger=log,
-                pid=1,
-            )
-
-        feed({"event": "init", "conversation_id": "c1", "init": {}})
-        feed(_agy_step("tool", "ACTIVE", tool_name="view_file"))
-        feed(_agy_step("tool", "DONE", tool_name="view_file"))
-        assert stream.last_event_type == "step_update"
-        assert stream.last_event_tool == "view_file"
-        assert stream.last_tool_result_at > 0
-        feed(_agy_step("system_message"))
-        labels = [label for _, label in stream.recent_events]
-        assert labels == [
-            "init",
-            "tool:view_file",
-            "tool:view_file",
-            "step:system_message",
-        ]
-        feed(
-            {
-                "event": "result",
-                "result": {"conversation_id": "c1", "status": "SUCCESS"},
-            }
-        )
-        assert stream.last_event_type == "result"
-        assert stream.saw_result is True
-        assert stream.last_tool_result_at == 0.0
-
-
 class TestEngineStateOptIn:
     """08 §2: ``engine_state`` / ``on_spawned`` / orphan snapshot pass-through."""
 
@@ -15648,132 +15097,6 @@ class TestEngineStateOptIn:
         assert seen == [None]
 
 
-class TestEngineBackgroundBusy:
-    """REVIEW-2 B1: the #346 detector block dispatches per engine, never
-    calling Claude's helper on another engine's state."""
-
-    @staticmethod
-    def _agy_state():
-        from untether.runners.antigravity import AntigravityRunner
-
-        return AntigravityRunner(antigravity_cmd="agy").new_state("hi", None)
-
-    def test_stuck_detector_agy_state_never_calls_claude_helper(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import untether.runners.claude as claude_mod
-
-        def boom(_state: Any) -> bool:
-            raise AssertionError("Claude helper called on a non-Claude state")
-
-        monkeypatch.setattr(claude_mod, "has_live_background_work", boom)
-        edits, clock = TestStuckAfterToolResultDetector._prepare(
-            last_tool_result_at=600.0, frozen_ring_count=3
-        )
-        clock.set(1000.0)
-        edits.stream.engine_state = self._agy_state()  # type: ignore[attr-defined]
-        assert edits._detect_stuck_after_tool_result(cpu_active=True) is True
-
-    def test_stuck_detector_suppressed_while_agy_background(self) -> None:
-        edits, clock = TestStuckAfterToolResultDetector._prepare(
-            last_tool_result_at=600.0, frozen_ring_count=3
-        )
-        clock.set(1000.0)
-        state = self._agy_state()
-        state.bg_steps[2] = 0.0
-        edits.stream.engine_state = state  # type: ignore[attr-defined]
-        assert edits._detect_stuck_after_tool_result(cpu_active=True) is False
-
-    def test_engine_background_busy_claude_path_unchanged(self) -> None:
-        import time
-
-        from untether.runner_bridge import engine_background_busy
-        from untether.runners.claude import ClaudeStreamState
-
-        claude_state = ClaudeStreamState()
-        assert engine_background_busy(claude_state) is False
-        claude_state.live_monitors["toolu_M1"] = time.monotonic() + 60.0
-        assert engine_background_busy(claude_state) is True
-        assert engine_background_busy(None) is False
-        assert engine_background_busy(SimpleNamespace()) is False
-
-        class _Raises:
-            def has_live_background_work(self) -> bool:
-                raise RuntimeError("probe broke")
-
-        assert engine_background_busy(_Raises()) is False
-
-        agy = self._agy_state()
-        assert engine_background_busy(agy) is False
-        agy.bg_steps[1] = 0.0
-        assert engine_background_busy(agy) is True
-
-
-class TestAntigravityRegistries:
-    """08 §8: the bridge tables agy joins (or deliberately doesn't)."""
-
-    def test_resume_failure_regex_matches_antigravity_conversation_not_found(
-        self,
-    ) -> None:
-        from untether.runner_bridge import _RESUME_FAILURE_RE
-        from untether.runners.antigravity import CONVERSATION_GONE_TEXT
-
-        assert _RESUME_FAILURE_RE.search(CONVERSATION_GONE_TEXT)
-        assert _RESUME_FAILURE_RE.search("Antigravity conversation not found")
-
-    def test_antigravity_usage_never_has_num_turns_so_auto_clear_uses_regex(
-        self,
-    ) -> None:
-        from pathlib import Path
-
-        from untether.runner_bridge import (
-            _TURN_COUNT_ENGINES,
-            _resume_failure_clears_session,
-        )
-        from untether.runners.antigravity import (
-            CONVERSATION_GONE_TEXT,
-            AntigravityRunner,
-        )
-        from untether.schemas import antigravity as schema
-
-        assert "antigravity" not in _TURN_COUNT_ENGINES
-        runner = AntigravityRunner(antigravity_cmd="agy")
-        resume = ResumeToken(
-            engine="antigravity", value="b66a64cf-dd95-4344-9df6-25d35539e10f"
-        )
-        state = runner.new_state("hi", resume)
-        runner.start_run("hi", resume, state=state)
-        path = (
-            Path(__file__).parent
-            / "fixtures"
-            / "antigravity"
-            / "resume_after_interrupt.jsonl"
-        )
-        completed = None
-        for line in path.read_text().splitlines():
-            for evt in runner.translate(
-                schema.decode_event(line),
-                state=state,
-                resume=resume,
-                found_session=None,
-            ):
-                if isinstance(evt, CompletedEvent):
-                    completed = evt
-        assert completed is not None and completed.usage is not None
-        assert "num_turns" not in completed.usage
-        assert not _resume_failure_clears_session(
-            "antigravity", completed.usage, "antigravity failed (rc=1)."
-        )
-        assert _resume_failure_clears_session(
-            "antigravity", completed.usage, CONVERSATION_GONE_TEXT
-        )
-
-    def test_child_work_engines_exclude_antigravity(self) -> None:
-        from untether.runner_bridge import _CHILD_WORK_ENGINES
-
-        assert "antigravity" not in _CHILD_WORK_ENGINES
-
-
 # ── #975 (08 §6, D26): agy's background-held result is an expected wait ──────
 
 
@@ -15875,24 +15198,6 @@ def test_is_background_waiting_probe_shapes() -> None:
     assert edits._is_background_waiting() is False
     edits.stream = None
     assert edits._is_background_waiting() is False
-
-
-def test_is_background_waiting_real_states() -> None:
-    """Only agy's state has the probe; Claude's never reports a background
-    wait through it."""
-    import time
-
-    from untether.runners.antigravity import AntigravityRunner
-    from untether.runners.claude import ClaudeStreamState
-
-    edits, _ = _stall_edits()
-    edits.stream.engine_state = ClaudeStreamState()  # type: ignore[union-attr]
-    assert edits._is_background_waiting() is False
-    state = AntigravityRunner(antigravity_cmd="agy").new_state("hi", None)
-    edits.stream.engine_state = state  # type: ignore[union-attr]
-    assert edits._is_background_waiting() is False
-    state.bg_steps[2] = time.monotonic()
-    assert edits._is_background_waiting() is True
 
 
 @pytest.mark.anyio

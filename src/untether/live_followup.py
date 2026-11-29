@@ -9,8 +9,8 @@ and double executions of #647/#776 for the common case; anything else (no
 live process, closing, an engine with no live-session backend) falls back to
 the unchanged resume path.
 
-The engine's registry is reached through :mod:`untether.live_sessions`
-(#977); Claude, Codex app-server (#964) and Antigravity are the backends.
+The engine's registry is reached through :mod:`untether.live_sessions`;
+Claude and Codex app-server (#964) are the backends.
 """
 
 from __future__ import annotations

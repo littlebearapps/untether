@@ -41,11 +41,6 @@ RESUME_FAILURES: list[tuple[str, str]] = [
     ),
     ("opencode", 'NotFoundError data: {message: "Session not found: ses_x"}'),
     ("pi", "pi failed (rc=1).\nNo session found matching 'zzzz'"),
-    (
-        "antigravity",
-        "Antigravity conversation not found: That Antigravity conversation no"
-        " longer exists.",
-    ),
 ]
 ENGINES = [engine for engine, _ in RESUME_FAILURES]
 
@@ -418,20 +413,4 @@ async def test_not_cleared_when_the_clear_fails_keeps_the_new_advice() -> None:
     final = texts[-1]
     assert "could not be loaded" in final
     assert "Send /new" in final
-    assert CLEARED_TEXT not in final
-
-
-@pytest.mark.anyio
-async def test_antigravity_stale_resume_card_unchanged(tmp_path: Path) -> None:
-    """#1070 regression: Antigravity's stale resume line still gets the
-    "saved session isn't affected" hint, not the #1168 cleared wording."""
-    engine, error = RESUME_FAILURES[-1]
-    assert engine == "antigravity"
-    _store, texts, _logs = await _failed_resume(
-        tmp_path, engine, error, ResumeToken(engine=engine, value=STALE)
-    )
-    final = texts[-1]
-    assert "saved session isn't affected" in final
-    assert "send your message again" not in final
-    assert "/new" not in final
     assert CLEARED_TEXT not in final

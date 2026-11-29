@@ -1012,20 +1012,7 @@ _ASK_QUESTIONS_ON_TEXT = (
     "\n\nWhen you need clarification from the user, use AskUserQuestion "
     "with clear options. The user will see interactive buttons to choose from."
 )
-# #980: agy's own tool is ``ask_question``; its buttons need Untether's agy
-# plugin, and a question nobody can answer is skipped (the turn goes on).
-_AGY_ASK_OFF_TEXT = (
-    "\n\nDo NOT call ask_question. Proceed with reasonable defaults. "
-    "State any assumptions in your Decisions Needed summary section."
-)
-_AGY_ASK_ON_TEXT = (
-    "\n\nWhen you need clarification from the user, use the ask_question tool "
-    "with clear options. The user will see buttons in Telegram to choose from; "
-    "if no answer comes back, carry on with sensible defaults and say what "
-    "you assumed."
-)
-# Engines with no question buttons (everything but Claude, and Antigravity
-# without Untether's agy plugin).
+# Engines with no question buttons (everything but Claude).
 _REPLY_CLARIFICATION_TEXT = (
     "\n\nIf you need clarification, say so in your final reply — the user "
     "will answer in their next message."
@@ -1065,16 +1052,12 @@ def _apply_preamble(prompt: str, engine: str, *, transport: str | None = None) -
     get the plan-mode block. Claude's text is byte-identical to before; a
     ``[preamble] text`` override is used verbatim for every engine.
     """
-    if engine == "antigravity" or (engine == "codex" and transport == "app-server"):
-        from .utils.antigravity_argv import COMPACT_COMMAND, native_compact_prompt
+    if engine == "codex" and transport == "app-server":
+        from .utils.engine_argv import COMPACT_COMMAND, native_compact_prompt
 
         native = native_compact_prompt(prompt)
         # #964: Codex takes only a bare /compact (D6); with text it's a prompt.
-        if native is not None and (
-            engine == "antigravity" or native == COMPACT_COMMAND
-        ):
-            # #1114: agy's own /compact must reach it as the command itself;
-            # the preamble in front would make it text for the model.
+        if native == COMPACT_COMMAND:
             logger.info("preamble.skipped", reason="native_command")
             return prompt
     if engine == "codex" and transport == "app-server":
@@ -1104,11 +1087,10 @@ def _apply_preamble(prompt: str, engine: str, *, transport: str | None = None) -
         run_opts = get_run_options()
         # Default is ON (ask_questions=None treated as True)
         ask_questions = run_opts.ask_questions if run_opts else None
-        agy = engine == "antigravity"
         if ask_questions is False:
-            text += _AGY_ASK_OFF_TEXT if agy else _ASK_QUESTIONS_OFF_TEXT
+            text += _ASK_QUESTIONS_OFF_TEXT
         else:
-            text += _AGY_ASK_ON_TEXT if agy else _ASK_QUESTIONS_ON_TEXT
+            text += _ASK_QUESTIONS_ON_TEXT
     else:
         text += _REPLY_CLARIFICATION_TEXT
 
@@ -1344,40 +1326,6 @@ async def _maybe_append_usage_footer(
         return msg
 
 
-async def _maybe_append_antigravity_quota_footer(
-    msg: RenderedMessage,
-    *,
-    always_show: bool = False,
-    runner: Any = None,
-) -> RenderedMessage:
-    """Antigravity's quota footer (#979): built from what ``/usage`` last
-    cached for this agy, if that is under 15 min old. It never starts agy —
-    a final must not wait on a quota probe (REVIEW M8) — so with nothing
-    cached the message is returned unchanged.
-
-    Same rule as Claude's: *always_show* adds a compact line per quota
-    group, otherwise only groups at 70 % or more of a limit are shown."""
-    try:
-        from .utils import antigravity_quota
-
-        command = getattr(runner, "command", None)
-        cmd = command() if callable(command) else None
-        snapshot = antigravity_quota.peek_quota(
-            cmd if isinstance(cmd, str) else None,
-            max_age_s=antigravity_quota.FOOTER_MAX_AGE_S,
-        )
-        if snapshot is None:
-            return msg
-        for line in antigravity_quota.format_quota_footer(
-            snapshot, always_show=always_show
-        ):
-            msg = _insert_footer_line(msg, f"\n{line}")
-        return msg
-    except Exception:  # noqa: BLE001 — cosmetic footer must never block final message
-        logger.debug("usage_footer.failed", exc_info=True)
-        return msg
-
-
 async def _maybe_append_codex_quota_footer(
     msg: RenderedMessage,
     *,
@@ -1413,11 +1361,6 @@ SUBSCRIPTION_FOOTERS: dict[str, Callable[..., Awaitable[RenderedMessage]]] = {
     "claude": lambda msg, *, always_show, runner, engine_state=None: (
         _maybe_append_usage_footer(
             msg, always_show=always_show, engine_state=engine_state
-        )
-    ),
-    "antigravity": lambda msg, *, always_show, runner, engine_state=None: (
-        _maybe_append_antigravity_quota_footer(
-            msg, always_show=always_show, runner=runner
         )
     ),
     "codex": lambda msg, *, always_show, runner, engine_state=None: (
@@ -2282,13 +2225,11 @@ async def _queue_auto_approved(
     card = review_card(dict(usage) if usage is not None else None)
     if card is None or card.get("auto_approve") is not True or reply_to is None:
         return
-    from .utils import antigravity_plan
+    from .utils import plan_card
 
     card_id = str(card.get("id") or "")
     try:
-        queued = await antigravity_plan.enqueue_approved(
-            card_id, reply_to=reply_to.message_id
-        )
+        queued = await plan_card.enqueue_approved(card_id, reply_to=reply_to.message_id)
     except Exception:  # noqa: BLE001 — the final is out either way
         logger.warning("codex.plan.auto_enqueue_failed", card_id=card_id, exc_info=True)
         return
@@ -2840,7 +2781,6 @@ def stream_holds_background(stream: Any) -> bool:
 # #1077: the push sent with a question card names the engine asking.
 _QUESTION_ENGINE_NAMES = {
     "claude": "Claude Code",
-    "antigravity": "Antigravity",
     "codex": "Codex",
 }
 
@@ -5867,7 +5807,7 @@ _TIME_LIMIT_FOOTER = (
 # #1125: engines that enforce a trigger's ``max_elapsed_s`` themselves
 # (Antigravity's ``--print-timeout``) get the bridge's timer this much later,
 # as a backstop for an engine that doesn't stop.
-_NATIVE_ELAPSED_ENGINES: frozenset[str] = frozenset({"antigravity"})
+_NATIVE_ELAPSED_ENGINES: frozenset[str] = frozenset()
 _NATIVE_ELAPSED_BACKSTOP_S = 30.0
 
 
@@ -7475,8 +7415,7 @@ _RESUME_FAILURE_RE = re.compile(
     r"|session not found"  # opencode: NotFoundError
     r"|no session found"  # pi: No session found matching '…'
     r"|finished but no session_id"  # codex/opencode: never confirmed it
-    r"|failed to load on resume"  # pi: zero events on a resumed run
-    r"|antigravity conversation not found",  # agy: unknown --conversation (#558)
+    r"|failed to load on resume",  # pi: zero events on a resumed run
     re.IGNORECASE,
 )
 _SESSION_CLEARED_NOTICE = (
@@ -7518,11 +7457,6 @@ _SESSION_NOT_FOUND_CLEARED_HINT = (
 # other blocks) still render as an error card.
 _PLAIN_PRESPAWN_BLOCKS = frozenset(
     {
-        "continue_unresolved",
-        "gate_missing",
-        "gate_not_ready",
-        "gate_foreign_config",
-        "gate_self_protect",
         "compact_no_conversation",
         "codex_mode_needs_app_server",  # #1444
     }
@@ -7567,8 +7501,7 @@ def _plain_prespawn_refusal(usage: dict[str, Any] | None) -> str | None:
     return reason if reason in _PLAIN_PRESPAWN_BLOCKS else None
 
 
-# #1032: the only callback prefix a pre-spawn refusal may carry.
-_PRESPAWN_BUTTON_PREFIXES = ("agy_trust:",)
+_PRESPAWN_BUTTON_PREFIXES: tuple[str, ...] = ()
 
 
 def _prespawn_buttons(usage: dict[str, Any] | None) -> list[list[dict[str, str]]]:

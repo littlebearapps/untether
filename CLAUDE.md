@@ -1,10 +1,9 @@
 # Untether
 
-Telegram bridge for Claude Code, Codex, OpenCode, Pi, Antigravity and other agent CLIs — control coding agents from your phone.
+Telegram bridge for Claude Code, Codex, OpenCode, Pi and other agent CLIs — control coding agents from your phone.
 **Repo**: [littlebearapps/untether](https://github.com/littlebearapps/untether) · **Upstream**: [banteg/takopi](https://github.com/banteg/takopi).
 Untether adds interactive permission control (Telegram approval buttons, plan mode, AskUserQuestion), live sessions,
-cost/usage tracking and many UX fixes. Interactive features are **Claude Code's**, plus Antigravity's gate-based Ask me
-approvals, questions, steer and Plan first card; other engines run non-interactively.
+cost/usage tracking and many UX fixes. Interactive features are **Claude Code's** and **Codex app-server's**; other engines run non-interactively.
 
 <!-- Context budget: keep this file under ~200 lines / ~15k chars. Feature detail goes in
      docs/reference/feature-catalog.md, test-file detail in docs/reference/test-catalog.md.
@@ -18,7 +17,6 @@ approvals, questions, steer and Plan first card; other engines run non-interacti
 | What each test file covers (+ counts) | `docs/reference/test-catalog.md` |
 | Engine protocol, event mapping | `docs/reference/runners/<engine>/{runner,stream-json-cheatsheet,untether-events}.md` (Codex: `exec-json-cheatsheet.md` + `untether-events.md`; its `runner.md` holds the app-server drift/gate notes) |
 | Claude permission modes, live sessions, control channel | `docs/reference/runners/claude/runner.md` |
-| Antigravity permission modes, agy gate, `/continue`, native-vs-custom register | `docs/reference/runners/antigravity/runner.md` |
 | Telegram transport | `docs/reference/transports/telegram.md` |
 | Dev/staging instances | `docs/reference/dev-instance.md` |
 | Integration-test playbook (tiers, chat IDs) | `docs/reference/integration-testing.md` |
@@ -29,7 +27,7 @@ Area rules in `.claude/rules/` load automatically when you read matching files; 
 ## Architecture
 
 ```
-Telegram <-> TelegramPresenter <-> RunnerBridge <-> Runner (claude/codex/opencode/pi/antigravity/gemini/amp)
+Telegram <-> TelegramPresenter <-> RunnerBridge <-> Runner (claude/codex/opencode/pi/gemini/amp)
                                        |
                                   ProgressTracker
 ```
@@ -43,7 +41,7 @@ Telegram <-> TelegramPresenter <-> RunnerBridge <-> Runner (claude/codex/opencod
 
 ## Engine work is native-first (CRITICAL)
 
-Every fix, update, enhancement or new feature for a supported engine (Claude Code, Codex, OpenCode, Pi, Antigravity)
+Every fix, update, enhancement or new feature for a supported engine (Claude Code, Codex, OpenCode, Pi)
 and for any engine added later **must use what the engine ships natively** — CLI flags, config, hooks, and its
 protocol's events and mid-session requests (the engine's SDK docs describe these). Build custom Untether functionality
 **only** when the engine doesn't provide the feature *on Untether's surface* (headless, no TypeScript-only or
@@ -60,18 +58,12 @@ runner.** Security and doc-accuracy fixes still apply. Both are excluded from ev
 
 ## Other engine notes
 
-- **Antigravity CLI** (`antigravity`, #558) is its own engine from v0.36.1 and must never reuse the `gemini` id. The
-  permission mode is chosen before the run: Workspace (default; no-shell agent), Plan first (agy plan mode + Approve
-  Plan card), Full access (bypass), or Ask me (bypass only once Untether's agy-gate plugin is ready; the gate also
-  carries question buttons and steer). One `agy` process per message unless `[antigravity] live_sessions = true`
-  (#977, off by default: Workspace and Full access chat runs keep a warm process). Every value that reaches `agy`'s argv goes through
-  `utils/antigravity_argv.py` (`--flag=value` only). Detail: the `antigravity-cli` skill.
 - **Codex app-server** (v0.36.2, #1112) is not a new engine: it stays the `codex` id, chosen per install by
   `[engines.codex] transport = "exec" | "app-server"` (#962, from 0.36.2rc2: rows, cancel via
   `turn/interrupt`, context %, read-only in projects Codex doesn't trust; exec is the default for all of v0.36.2). App-server counts as
   native despite the CLI's Experimental label; use `experimentalApi` fields only for plan mode (#965). See the
   exception in `.claude/rules/runner-development.md`.
-- Engine parity roadmap: v0.36.1 Antigravity (#558), v0.36.2 Codex app-server (#960–#968), v0.36.3 OpenCode ACP (#969–#974).
+- Engine parity roadmap: v0.36.2 Codex app-server (#960–#968), v0.36.3 OpenCode ACP (#969–#974).
 - OpenCode support means the 1.x CLI (npm `opencode-ai`); 2.x (`@opencode/cli`) is refused before spawning (#970).
 
 ## Commands

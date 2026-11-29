@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import html
-import re
-import time
 from typing import Any, Literal
 
 import anyio
@@ -15,7 +13,6 @@ from ...logging import get_logger
 from ...runners.run_options import CLAUDE_PLAN_AUTO_MODE, is_claude_prompting_mode
 from ...transport import RenderedMessage
 from ...utils.error_display import NO_CONFIG_PATH, redact_url_secrets
-from . import _antigravity_mode_text as agy_mode
 from ._permission_mode_text import (
     APPLY_TIMING_TEXT,
     BUTTON_MODES,
@@ -171,12 +168,6 @@ _HOME_HINTS: dict[str, dict[str, str]] = {
         "full auto": "Codex's own sandbox",
         "safe": "read-only sandbox",
         "full access": "all tools approved",
-        # #558 D21: Antigravity (shares "full access" above).
-        **{
-            text.label: text.hint
-            for text in agy_mode.ANTIGRAVITY_MODE_TEXT.values()
-            if text.label != "full access"
-        },
         "edit files": "files ok, no shell",
         "read-only": "write tools blocked",
     },
@@ -213,9 +204,6 @@ _ENGINE_MODEL_HINTS: dict[str, str] = {
     "amp": "smart mode (Opus 4.6)",
     "opencode": "provider/model (e.g. openai/gpt-4o)",
     "pi": "from provider config",
-    # #558 (D29): never guessed from agy's settings file; `-p /model` would
-    # spawn agy on a page render.
-    "antigravity": "agy default (run agy models on the host to list them)",
 }
 
 
@@ -287,12 +275,10 @@ async def _page_home(ctx: CommandContext) -> None:
     aq_label = "default"
     dp_label = "default"
     dp_hint_text: str | None = None
-    agy_value: str | None = None
     cu_label = "default"
     _cu_ac: bool | None = None
     _cu_su: bool | None = None
     engine_override = None
-    pm_source = ""
 
     if config_path is not None:
         prefs = shared_prefs_store(config_path)
@@ -303,14 +289,6 @@ async def _page_home(ctx: CommandContext) -> None:
             pm_label = NO_OVERRIDE_LABEL if pm is None else mode_display(pm)[0]
         elif current_engine == "codex":
             pm_label = _codex_pm_label(pm, _codex_transport(ctx))
-        elif current_engine == "antigravity":
-            # #558 REVIEW M4: same resolver as the permission page, so a TOML
-            # Full access shows on both.
-            agy_value, agy_source = await agy_mode.antigravity_effective_mode(
-                prefs, chat_id, ctx.runtime
-            )
-            pm_label = agy_mode.antigravity_mode_label(agy_value)
-            pm_source = agy_mode.source_suffix(agy_source)
         elif current_engine == "gemini":
             if pm == "yolo":
                 pm_label = "full access"
@@ -351,8 +329,6 @@ async def _page_home(ctx: CommandContext) -> None:
             dp_hint_text = _claude_dp_on_hint(
                 _claude_resolved_mode(engine_override, ctx.runtime)
             )
-        elif current_engine == "antigravity":
-            dp_hint_text = _agy_dp_hint(agy_value)
 
         # Cost & usage overrides — resolution deferred until has_api_cost is known
         _cu_ac = engine_override.show_api_cost if engine_override else None
@@ -454,24 +430,6 @@ async def _page_home(ctx: CommandContext) -> None:
                 lines.append(f"Diff preview: <b>{dp_display}</b>")  # #963
             if show_web_search:
                 lines.append(f"Web search: <b>{ws_label}</b>")
-        elif current_engine == "antigravity":
-            lines.append("<b>Agent controls</b> <i>(Antigravity CLI)</i>")
-            lines.append(
-                f"Permission mode: <b>{pm_label}</b>{pm_source}"
-                f"{_home_hint('pm', pm_label)}"
-            )
-            if show_ask_questions:
-                # #980: Untether's agy plugin is installed.
-                lines.append(
-                    f"Ask mode: <b>{aq_display}</b>{_home_hint('aq', aq_label)}"
-                )
-            if show_diff_preview:
-                # #1090: Ask me's approval cards (same plugin predicate);
-                # #1167: the hint follows the chat's Permission mode.
-                lines.append(
-                    f"Diff preview: <b>{dp_display}</b>"
-                    f"{_dp_home_suffix(dp_hint_text, dp_label)}"
-                )
         elif current_engine == "gemini":
             lines.append("<b>Agent controls</b> <i>(Gemini CLI)</i>")
             lines.append(
@@ -512,10 +470,7 @@ async def _page_home(ctx: CommandContext) -> None:
         model_hint = f"  · {engine_hint}"
     lines.append(f"Model: <b>{_shown_model(model_label)}</b>{model_hint}")
     lines.append(f"Listen: <b>{listen_label}</b>{_home_hint('tr', listen_label)}")
-    if current_engine == "claude" or (
-        current_engine == "antigravity" and show_ask_questions
-    ):
-        # #981: agy steers through Untether's agy plugin (same predicate).
+    if current_engine == "claude":
         lines.append(
             f"Follow-up: <b>{followup_label}</b>{_home_hint('fu', followup_label)}"
         )
@@ -672,26 +627,7 @@ async def _page_home(ctx: CommandContext) -> None:
         if show_reasoning:
             row3.append({"text": f"🧠 {home_rs_label}", "callback_data": "config:rs"})
         buttons.append(row3)
-        if current_engine == "antigravity":
-            # #980/#981: questions and steer need Untether's agy plugin; the
-            # 🔐 page says whether it is installed and how (read-only).
-            row4 = [{"text": "🔐 Telegram approvals", "callback_data": "config:gt"}]
-            if show_ask_questions:
-                row4.insert(0, {"text": "❓ Ask mode", "callback_data": "config:aq"})
-                buttons.append(row4)
-                # #1090: Diff preview needs the same plugin.
-                buttons.append(
-                    [
-                        {"text": "📝 Diff preview", "callback_data": "config:dp"},
-                        {"text": "↪️ Follow-up", "callback_data": "config:fu"},
-                    ]
-                )
-                buttons.append([{"text": "ℹ️ About", "callback_data": "config:ab"}])
-            else:
-                row4.append({"text": "ℹ️ About", "callback_data": "config:ab"})
-                buttons.append(row4)
-        else:
-            buttons.append([{"text": "ℹ️ About", "callback_data": "config:ab"}])
+        buttons.append([{"text": "ℹ️ About", "callback_data": "config:ab"}])
 
     # #296: a ⏰ Triggers navigation button whenever triggers are enabled
     # (even with none configured, D2 — the page explains how to add one),
@@ -868,8 +804,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
             ctx,
             (
                 "<b>📋 Permission mode</b>\n\n"
-                "Only available for Claude Code, Codex, Antigravity CLI and"
-                " Gemini CLI."
+                "Only available for Claude Code, Codex and Gemini CLI."
             ),
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
@@ -896,24 +831,6 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
         await prefs.set_engine_override(chat_id, engine, updated)
         logger.info(
             "config.approval_policy.set",
-            chat_id=chat_id,
-            sender_id=ctx.message.sender_id,
-            mode=action,
-        )
-        await _page_home(ctx)
-        return
-
-    # --- Antigravity permission mode actions (#558, D21) ---
-    if engine == "antigravity" and action in agy_mode.ANTIGRAVITY_PM_ACTIONS:
-        mode_value = agy_mode.ANTIGRAVITY_PM_ACTIONS[action]
-        # Ask me is stored even when the host has no Telegram approvals yet
-        # (a typed `/config pm:aga`): the run is then refused with the
-        # install hint, never run as something else (#980).
-        current = await prefs.get_engine_override(chat_id, engine)
-        updated = with_override(current, permission_mode=mode_value)
-        await prefs.set_engine_override(chat_id, engine, updated)
-        logger.info(
-            "config.antigravity_permission_mode.set",
             chat_id=chat_id,
             sender_id=ctx.message.sender_id,
             mode=action,
@@ -962,13 +879,9 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
         await _page_home(ctx)
         return
 
-    # --- Clear (all engines; ``agc`` / ``cxc`` are the agy / Codex pages'
-    # own, so their toasts name the page: #1060, #1155) ---
-    if (
-        action == "clr"
-        or (engine == "antigravity" and action == "agc")
-        or (engine == "codex" and action == "cxc")
-    ):
+    # --- Clear (all engines; ``cxc`` is the Codex page's own, so its toast
+    # names the page: #1155) ---
+    if action == "clr" or (engine == "codex" and action == "cxc"):
         current = await prefs.get_engine_override(chat_id, engine)
         updated = with_override(current, permission_mode=None)
         await prefs.set_engine_override(chat_id, engine, updated)
@@ -1077,88 +990,6 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
                 {"text": "← Back", "callback_data": "config:home"},
             ],
         ]
-
-    elif engine == "antigravity":
-        agy_value, agy_source = await agy_mode.antigravity_effective_mode(
-            prefs, chat_id, ctx.runtime
-        )
-        current_label = agy_mode.antigravity_mode_label(agy_value)
-        active_mode = agy_mode.canonical_mode(agy_value)
-        lines = [
-            "<b>📋 Permission mode</b>",
-            "",
-            # #1080: Ask me does stop to ask, so not "it can't ask you".
-            "This picks what Antigravity may do on its own, and in Ask me"
-            " what it asks you about first in Telegram.",
-            "",
-            "• <b>Workspace</b> — edits files in this project (and temp"
-            " folders); it has no shell, web or MCP tools. Not a"
-            " sandbox: a run can still write files that later runs or tools"
-            " execute (default)",
-            "• <b>Ask me</b> — reads and edits files in this project on its"
-            " own, and asks you in Telegram (with the command or a diff)"
-            " before shell commands, web, MCP, subagents and files outside"
-            " the project. A Deny, or no answer in 15 min, blocks the tool."
-            " Needs Telegram approvals on the host (🔐 below). Cron and"
-            " webhook runs only get it when the cron itself sets it",
-            "• <b>Plan first</b> — writes a plan and changes nothing; the plan"
-            " is posted with Approve / Deny / Let's discuss, and Approve"
-            " carries it out in Workspace mode. Scheduled runs only post"
-            " the plan",
-            "• <b>Full access</b> — every tool is approved, including shell,"
-            " network and files outside the project (agy's"
-            " --dangerously-skip-permissions). Cron and webhook runs only get"
-            " this when the cron itself sets it",
-            "",
-            "⚠️ <b>After switching between Workspace / Plan first and Ask me"
-            " / Full access, send /new.</b> A conversation keeps the tools it"
-            " started with: one that started in Workspace or Plan first has"
-            " no shell (so Ask me would have nothing to ask about), and one"
-            " that started in Ask me or Full access keeps reaching for it,"
-            " which Workspace and Plan first then block. The new mode applies"
-            " from the next new conversation. Switching within a pair"
-            " (Workspace ↔ Plan first, Ask me ↔ Full access) applies from"
-            " your next message.",
-            "",
-            f"Current: <b>{current_label}</b>{agy_mode.source_suffix(agy_source)}",
-            "",
-            _learn_more("interactive-approval", "antigravity-cli--permission-mode"),
-        ]
-        from ...antigravity import gate_plugin
-
-        # #980: no Telegram approvals on the host → "🔒 Ask me — set up",
-        # which opens their status page (install is a host command).
-        gate_ready = await anyio.to_thread.run_sync(gate_plugin.installed_ready)
-        buttons = [
-            [
-                {
-                    "text": _check(
-                        agy_mode.button_text(action_id, gate_ready=gate_ready),
-                        active=active_mode
-                        == agy_mode.ANTIGRAVITY_PM_ACTIONS[action_id],
-                    ),
-                    "callback_data": (
-                        "config:gt"
-                        if action_id == "aga" and not gate_ready
-                        else f"config:pm:{action_id}"
-                    ),
-                }
-                for action_id in row
-            ]
-            for row in agy_mode.BUTTON_ROWS
-        ]
-        buttons.append(
-            [{"text": "🔐 Telegram approvals", "callback_data": "config:gt"}]
-        )
-        buttons.append(
-            [
-                {
-                    "text": "Clear override",
-                    "callback_data": "config:pm:agc",
-                },
-                {"text": "← Back", "callback_data": "config:home"},
-            ]
-        )
 
     elif engine == "gemini":
         if pm == "yolo":
@@ -1677,10 +1508,7 @@ async def _page_followup(ctx: CommandContext, action: str | None = None) -> None
     effective = current or default
     source = "chat" if current is not None else "default"
     current_engine, _label = await _resolve_effective_engine(ctx)
-    # #1077: name the chat's engine, not Claude, in an Antigravity chat.
-    who = {"claude": "Claude", "antigravity": "Antigravity"}.get(
-        current_engine, "the agent"
-    )
+    who = "Claude" if current_engine == "claude" else "the agent"
 
     lines = [
         "<b>↪️ Follow-up mode</b>",
@@ -1697,26 +1525,10 @@ async def _page_followup(ctx: CommandContext, action: str | None = None) -> None
         "",
         f"Current: <b>{effective}</b> ({source})",
     ]
-    if current_engine == "antigravity":
-        from ..engine_overrides import ask_questions_supported
-
-        # #981: agy takes a steer before its next model call, through
-        # Untether's agy plugin.
+    if current_engine != "claude":
         lines += [
             "",
-            "Antigravity: a steer reaches agy before its next step"
-            + (
-                "."
-                if ask_questions_supported(current_engine)
-                else " once Untether's agy plugin is installed on the host"
-                " (<code>untether agy-gate install</code>); until then"
-                " follow-ups queue."
-            ),
-        ]
-    elif current_engine != "claude":
-        lines += [
-            "",
-            f"⚠️ Steer is Claude Code and Antigravity only — <b>{current_engine}</b>"
+            f"⚠️ Steer is Claude Code and Codex (app-server) only — <b>{current_engine}</b>"
             " runs always queue follow-ups.",
         ]
     lines += ["", _learn_more("steer-follow-ups")]
@@ -1794,37 +1606,6 @@ _RS_ACTIONS: dict[str, str] = {
 }
 
 _RS_LABELS: dict[str, str] = {v: k for k, v in _RS_ACTIONS.items()}
-
-
-def _antigravity_runner_and_model(
-    ctx: CommandContext, override_model: str | None
-) -> tuple[Any, str | None]:
-    """The agy runner and the model a plain message in this chat would use
-    (chat override, then ``[antigravity] model``, else agy's default)."""
-    try:
-        runner = ctx.runtime.resolve_runner(
-            resume_token=None, engine_override="antigravity"
-        ).runner
-    except Exception:  # noqa: BLE001 — a label must never break /config
-        return None, override_model
-    toml_model = getattr(runner, "model", None)
-    model = override_model or (toml_model if isinstance(toml_model, str) else None)
-    return runner, model or None
-
-
-async def _antigravity_model_efforts(
-    runner: Any, model: str | None
-) -> tuple[str, ...] | None:
-    """#558 (D29): ask agy which effort levels *model* accepts — a cached
-    zero-token probe, bounded at 10 s. None when it can't say."""
-    from ...utils import antigravity_quota
-
-    if runner is None:
-        return None
-    levels: tuple[str, ...] | None = None
-    with anyio.move_on_after(antigravity_quota.EFFORT_TIMEOUT_S + 1.0):
-        levels = await antigravity_quota.agy_model_efforts(runner, model)
-    return levels
 
 
 def _effective_reasoning(
@@ -1977,37 +1758,6 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
         current_label = f"default ({engine_default})" if engine_default else "default"
 
     levels = allowed_reasoning_levels(current_engine)
-    # #558 (D29): agy's levels depend on the model. Asked here — on a page
-    # open, never on a button tap (those return above) — and cached.
-    agy_lines: list[str] = []
-    if current_engine == "antigravity":
-        agy_runner, agy_model = _antigravity_runner_and_model(
-            ctx, override.model if override else None
-        )
-        available = await _antigravity_model_efforts(agy_runner, agy_model)
-        model_label = (
-            html.escape(redact_url_secrets(agy_model)[:80])
-            if agy_model
-            else "agy default"
-        )
-        if available is None:
-            agy_lines = [
-                f"Model: <b>{model_label}</b>",
-                "<i>Couldn't ask agy which levels this model supports"
-                " \N{EM DASH} showing the usual three.</i>",
-            ]
-        else:
-            levels = tuple(lv for lv in levels if lv in available)
-            supports = (
-                f"supports {', '.join(available)}" if available else "fixed effort"
-            )
-            agy_lines = [f"Model: <b>{model_label}</b> · {supports}"]
-            if reasoning and reasoning not in available:
-                current_label = (
-                    f"default ({reasoning} isn't available for this model"
-                    " \N{EM DASH} ignored)"
-                )
-                reasoning = None
 
     codex_descriptions: dict[str, str] | None = None
     codex_lines: list[str] = []
@@ -2080,7 +1830,6 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
         f"ℹ️ <i>Default: uses engine's own {rs_label_lower} level</i>",
         "",
         f"Engine: <b>{current_engine}</b>",
-        *agy_lines,
         *codex_lines,
         f"Current: <b>{current_label}</b>",
         "",
@@ -2149,10 +1898,8 @@ async def _page_ask_questions(ctx: CommandContext, action: str | None = None) ->
     ):
         await _respond(
             ctx,
-            "<b>❓ Ask mode</b>\n\nAvailable for Claude Code, for Codex"
-            ' with <code>transport = "app-server"</code> (Plan mode), and for'
-            " Antigravity once Untether's agy plugin is installed on the host"
-            " (<code>untether agy-gate install</code>).",
+            "<b>❓ Ask mode</b>\n\nAvailable for Claude Code and for Codex"
+            ' with <code>transport = "app-server"</code> (Plan mode).',
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
@@ -2238,22 +1985,8 @@ async def _page_ask_questions(ctx: CommandContext, action: str | None = None) ->
     await _respond(ctx, "\n".join(lines), buttons)
 
 
-# ---------------------------------------------------------------------------
-# Antigravity: Telegram approvals gate status (#980) — read-only
-# ---------------------------------------------------------------------------
-
-
-_BACKTICK_SPAN = re.compile(r"`([^`]+)`")
-
-
-def _code_spans(text: str) -> str:
-    """#1077: escape plain text for the page, rendering its `…` spans (CLI
-    commands in shared reason texts) as <code> instead of literal backticks."""
-    return _BACKTICK_SPAN.sub(r"<code>\1</code>", html.escape(text))
-
-
 def _chat_project_cwd(ctx: CommandContext) -> Any:
-    """The folder a plain message in this chat runs agy in, or None."""
+    """The folder a plain message in this chat runs in, or None."""
     try:
         context = ctx.ambient_context or ctx.runtime.default_context_for_chat(
             ctx.message.channel_id
@@ -2261,138 +1994,6 @@ def _chat_project_cwd(ctx: CommandContext) -> Any:
         return ctx.runtime.resolve_run_cwd(context)
     except Exception:  # noqa: BLE001 — a status line must never break /config
         return None
-
-
-async def _page_agy_gate(ctx: CommandContext, action: str | None = None) -> None:
-    """REVIEW-2 m3: status only. Installing writes into ``~/.gemini`` and is
-    host-wide, so it is a host command, never a button. ``Re-check`` only
-    re-runs agy's own ``-p /hooks`` listing for this chat's project. #1032:
-    the chat's Ask me trust record for the project, and ``Revoke trust``
-    (``rv``, admin-gated) to remove it."""
-    from ...antigravity import gate_plugin, gate_precheck
-
-    cwd = _chat_project_cwd(ctx)
-    note: str | None = None
-    if action == "rc":
-        if cwd is None:
-            note = "No project folder for this chat, so there is nothing to check."
-        else:
-            gate_precheck.clear_cache(cwd)
-            runner, _model = _antigravity_runner_and_model(ctx, None)
-            if runner is None:
-                note = "Antigravity isn't set up on this Untether instance."
-            else:
-                with anyio.move_on_after(gate_precheck.HOOKS_TIMEOUT_S + 5):
-                    await gate_precheck.check(runner, cwd, use_cache=False)
-                logger.info(
-                    "config.agy_gate.rechecked",
-                    chat_id=ctx.message.channel_id,
-                    sender_id=ctx.message.sender_id,
-                )
-
-    from ...antigravity import gate_trust
-    from . import antigravity_trust
-
-    chat_id = ctx.message.channel_id
-    root = antigravity_trust.record_root(cwd)
-    if action == "rv":
-        revoked = (
-            antigravity_trust.revoke(
-                ctx.config_path, chat_id, root, sender_id=ctx.message.sender_id
-            )
-            if root is not None
-            else None
-        )
-        if revoked is None:
-            note = "Nothing is trusted for this chat's project."
-        elif revoked:
-            note = "Trust removed. The next Ask me message here asks again."
-        else:
-            note = (
-                "Trust removed, but Untether couldn't save that, so it may come"
-                " back after a restart. Check the folder beside untether.toml."
-            )
-    store = antigravity_trust.trust_store(ctx.config_path)
-    record = store.get(chat_id, root) if store is not None and root else None
-
-    install = await anyio.to_thread.run_sync(gate_plugin.inspect_install)
-    latest = gate_precheck.latest(cwd)
-    lines = [
-        "<b>🔐 Telegram approvals</b> <i>(Antigravity)</i>",
-        "",
-        "Untether's agy plugin lets an Antigravity run ask you questions"
-        " (buttons here, or reply with text), take a message while it works"
-        " (Follow-up: steer) and, in <b>Ask me</b> mode, ask before shell"
-        " commands, web, MCP and files outside the project. It only acts on"
-        " agy runs Untether starts.",
-        "",
-        f"Plugin: <b>{html.escape(install.summary())}</b>",
-    ]
-    if install.present:
-        lines.append(f"Approval and question wait: <b>{install.wait_s or '—'} s</b>")
-    if cwd is None:
-        lines.append("This chat: <i>no project folder</i>")
-    elif latest is None:
-        lines.append(
-            "This chat's project: <i>not checked yet</i> (checked before the"
-            " next Antigravity run, or tap Re-check)"
-        )
-    elif latest.ok and not install.ready:
-        # #1077: a cached pass predates the plugin's current state; runs
-        # check the plugin first, so the project isn't ready either.
-        lines.append(
-            "This chat's project: <b>not ready</b> — the plugin above isn't"
-            " ready (the last project check passed before that)"
-        )
-    elif latest.ok:
-        lines.append("This chat's project: <b>ready</b> (agy lists the hooks)")
-    else:
-        lines.append(
-            "This chat's project: <b>not ready</b> — "
-            + _code_spans(gate_precheck.reason_text(latest.reason))
-        )
-    if latest is not None and latest.foreign_sources:
-        shown = ", ".join(latest.foreign_sources[:5])
-        lines.append(f"Other agy hooks here: <code>{html.escape(shown)}</code>")
-    if record is not None and root is not None:
-        # #1032: this chat's Ask me trust record for the project.
-        items = [*record.paths, *record.groups]
-        shown = ", ".join(items[:5]) + (
-            f" and {len(items) - 5} more" if len(items) > 5 else ""
-        )
-        day = time.strftime("%Y-%m-%d", time.localtime(record.at))
-        line = (
-            f"Trusted agy config for Ask me: <code>{html.escape(shown)}</code>"
-            f" · digest <code>{record.fp[:12]}</code> · trusted {day}"
-        )
-        known, now = gate_trust.latest(chat_id, root)
-        if known and now != record.fp:
-            line += " <i>(changed since, so Ask me asks again)</i>"
-        lines.append(line)
-    if note is not None:
-        lines += ["", html.escape(note)]
-    lines += [
-        "",
-        "Install writes only <code>~/.gemini/config/plugins/untether-gate/</code>"
-        " (three files), through agy's own <code>agy plugin install</code>. It"
-        " is host-wide, so it is done on the host, not from Telegram:",
-        "<code>untether agy-gate install</code>",
-        "<code>untether agy-gate uninstall</code>",
-        "<code>untether agy-gate status --project &lt;folder&gt;</code>",
-        "",
-        _learn_more("antigravity", "telegram-questions-and-steer"),
-    ]
-    buttons = [
-        [
-            {"text": "🔄 Re-check", "callback_data": "config:gt:rc"},
-            {"text": "← Back", "callback_data": "config:home"},
-        ]
-    ]
-    if record is not None:
-        buttons.insert(
-            0, [{"text": "🔒 Revoke trust", "callback_data": "config:gt:rv"}]
-        )
-    await _respond(ctx, "\n".join(lines), buttons)
 
 
 # #1115: what an unset Diff preview does (page text and its "Current:" line).
@@ -2451,22 +2052,6 @@ _DP_ON_MODE_HINTS: dict[str, str] = {
 }
 _DP_ON_PROMPTING_HINT = "nothing extra in this mode"
 _DP_ON_UNKNOWN_HINT = "edits sent for approval wait"
-
-
-# #1167: agy's gate shows cards only in Ask me (``GateRun.required``); in
-# Workspace, Plan first and Full access it gives no decision and agy's own
-# check (or the bypass flag) decides, so Diff preview — on, off or unset —
-# changes nothing there. Same wording as the Diff preview page's agy note.
-_DP_AGY_OTHER_MODE_HINT = "only in Ask me"
-
-
-def _agy_dp_hint(mode: str | None) -> str | None:
-    """The agy home hint for Diff preview outside Ask me, whatever its value;
-    ``None`` in Ask me, where the shared ``dp`` hints are true. *mode* is the
-    chat's effective stored mode (unknown → Workspace, as the runner)."""
-    if agy_mode.canonical_mode(mode) == "ask":
-        return None
-    return _DP_AGY_OTHER_MODE_HINT
 
 
 def _dp_home_suffix(hint: str | None, dp_label: str) -> str:
@@ -2547,10 +2132,8 @@ async def _page_diff_preview(ctx: CommandContext, action: str | None = None) -> 
     ):
         await _respond(
             ctx,
-            "<b>📝 Diff preview</b>\n\nAvailable for Claude Code, for Codex"
-            ' with <code>transport = "app-server"</code>, and for'
-            " Antigravity once Untether's agy plugin is installed on the host"
-            " (<code>untether agy-gate install</code>).",
+            "<b>📝 Diff preview</b>\n\nAvailable for Claude Code and for Codex"
+            ' with <code>transport = "app-server"</code>.',
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
@@ -2631,14 +2214,6 @@ async def _page_diff_preview(ctx: CommandContext, action: str | None = None) -> 
     ]
     if on_note is not None:
         lines += [on_note, ""]  # #1147
-    if engine == "antigravity":
-        # #1090: the gate's cards exist only in Ask me.
-        lines += [
-            "Antigravity: only in <b>Ask me</b> (Permission mode). On, edits"
-            " inside the project ask too, with the diff; off, an edit card"
-            " names the file without the diff. Commands always show.",
-            "",
-        ]
     lines += [
         f"Current: {current_label}",
         "",
@@ -3390,7 +2965,6 @@ _PAGES: dict[str, object] = {
     "rl": _page_resume_line,
     "ab": _page_about,
     "loop": _page_loop,
-    "gt": _page_agy_gate,
     "ws": _page_web_search,
 }
 
@@ -3427,10 +3001,8 @@ _MUTATING_ACTIONS: dict[str, frozenset[str]] = {
             *_PM_MODES,
             *_CODEX_PM_MODES,
             *_GEMINI_AM_MODES,
-            *agy_mode.ANTIGRAVITY_PM_ACTIONS,
             "ro",
             "clr",
-            "agc",  # #1060: the Antigravity page's own Clear override
             "cxc",  # #1155: the Codex page's own Clear override
         }
     ),
@@ -3450,9 +3022,6 @@ _MUTATING_ACTIONS: dict[str, frozenset[str]] = {
     ),
     "rl": _ON_OFF_CLR,
     "ab": frozenset(),
-    # #980: read-only status; Re-check (`rc`) is in _OPEN_ACTIONS. #1032:
-    # Revoke trust (`rv`) removes this chat's Ask me trust record.
-    "gt": frozenset({"rv"}),
     "loop": _ON_OFF_CLR,
     "ws": frozenset({"def", "live", "off"}),  # #423
 }
@@ -3462,11 +3031,7 @@ _MUTATING_ACTIONS: dict[str, frozenset[str]] = {
 _DYNAMIC_ACTION_PAGES: frozenset[str] = frozenset({"ag"})
 
 # Actions that only read or navigate (most pages are opened with no action).
-_OPEN_ACTIONS: dict[str, frozenset[str]] = {
-    # #980: re-runs agy's own zero-token `-p /hooks` listing for this chat's
-    # project; changes no setting and writes nothing (REVIEW-2 m3).
-    "gt": frozenset({"rc"}),
-}
+_OPEN_ACTIONS: dict[str, frozenset[str]] = {}
 
 CONFIG_ADMIN_GATE = SETTINGS_ADMIN_GATE
 
@@ -3487,15 +3052,6 @@ _TOAST_LABELS: dict[str, dict[str, str]] = {
         "rev": "Approval policy: auto-review",
         "cxc": "Approval policy: cleared",  # #1155
         "plan": "Approval policy: plan first",  # #965
-        # #558: Antigravity. #1037 / #1060 / #980 (R3-3): a
-        # conversation keeps the agent it started with, so a switch
-        # across Workspace / Plan first ↔ Ask me / Full access
-        # needs /new.
-        "agw": agy_mode.WORKSPACE_TOAST,
-        "agf": agy_mode.FULL_ACCESS_TOAST,
-        "agc": agy_mode.CLEARED_TOAST,
-        "aga": agy_mode.ASK_TOAST,
-        "agp": agy_mode.PLAN_FIRST_TOAST,
     },
     "vb": {
         "on": "Verbose: on",
@@ -3581,7 +3137,6 @@ _LATE_TOASTS: dict[str, str] = {}
 _PM_PAGE_ACTIONS: dict[str, frozenset[str]] = {
     "claude": frozenset({*_PM_MODES, "clr"}),
     "codex": frozenset({*_CODEX_PM_MODES, "cxc"}),
-    "antigravity": frozenset({*agy_mode.ANTIGRAVITY_PM_ACTIONS, "agc"}),
     "gemini": frozenset({*_GEMINI_AM_MODES, "ro", "clr"}),
 }
 

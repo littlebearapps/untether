@@ -49,17 +49,7 @@ def followup_state_text(
         f"follow-up mode **set to** `{mode}` ({scope}) — {_DESCRIPTIONS[mode]}",
         f"one-off: `/{other} <text>` · switch: `/{other}`",
     ]
-    if mode == "steer" and engine == "antigravity":
-        from ..engine_overrides import ask_questions_supported
-
-        # #981: agy steers through Untether's agy plugin.
-        if not ask_questions_supported(engine):
-            lines.append(
-                "note: Antigravity steers once Untether's agy plugin is installed"
-                " on the host (`untether agy-gate install`); until then its runs"
-                " queue follow-ups."
-            )
-    elif mode == "steer" and engine == "codex":
+    if mode == "steer" and engine == "codex":
         from ...live_sessions import live_backend
 
         # #1444: Codex steers on the app-server transport only (#964).
@@ -72,7 +62,7 @@ def followup_state_text(
             )
     elif mode == "steer" and engine is not None and engine != "claude":
         lines.append(
-            "note: steer works on Claude Code, Codex (app-server) and Antigravity"
+            "note: steer works on Claude Code and Codex (app-server)"
             f" only — {engine} runs still queue follow-ups."
         )
     return "\n\n".join(lines)

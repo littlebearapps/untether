@@ -20,7 +20,6 @@ from tests.telegram_fakes import FakeTransport
 from untether.markdown import MarkdownPresenter
 from untether.model import ActionEvent, CompletedEvent, ResumeToken
 from untether.runner_bridge import ExecBridgeConfig, IncomingMessage, handle_message
-from untether.runners.antigravity import _error_text as agy_error_text
 from untether.runners.claude import ClaudeStreamState, translate_claude_event
 from untether.runners.codex import CodexRunner
 from untether.runners.mock import ErrorReturn, ScriptRunner
@@ -261,18 +260,6 @@ async def test_pi_error_message_card_redacted() -> None:
     completed = _only_completed(events)
     texts = await _card_texts(completed, "pi")
     _assert_redacted(texts, f"Upstream error calling {REDACTED_URL}")
-
-
-@pytest.mark.anyio
-async def test_antigravity_error_not_double_redacted() -> None:
-    """agy text is already whole-URL redacted (``[url]``); the bridge pass
-    leaves that marker alone."""
-    error = agy_error_text({"message": f"quota check failed: {SECRET_URL}"})
-    assert error == "quota check failed: [url]"
-    completed = CompletedEvent(engine="antigravity", ok=False, answer="", error=error)
-    texts = await _card_texts(completed, "antigravity")
-    _assert_redacted(texts, "quota check failed: [url]")
-    assert "[REDACTED]" not in "\n".join(texts)
 
 
 @pytest.mark.anyio

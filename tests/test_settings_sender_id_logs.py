@@ -110,18 +110,6 @@ async def test_planmode_claude_logs_sender(
     _assert_sender(logs, event)
 
 
-@pytest.mark.parametrize(
-    ("args", "event"),
-    [("on", "planmode.set"), ("off", "planmode.set"), ("clear", "planmode.cleared")],
-)
-async def test_planmode_antigravity_logs_sender(
-    tmp_path: Path, args: str, event: str
-) -> None:
-    with capture_logs() as logs:
-        await _planmode(tmp_path, args, engine="antigravity")
-    _assert_sender(logs, event)
-
-
 # --- /model, /reasoning ----------------------------------------------------
 
 

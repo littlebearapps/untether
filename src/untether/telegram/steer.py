@@ -67,21 +67,14 @@ def split_followup_command(
 
 
 def notice_is_html(engine: str) -> bool:
-    """#1077: Antigravity's notices name a host command as <code>."""
-    return engine == "antigravity"
+    """Whether ``fallback_notice`` returns Telegram HTML for *engine*."""
+    return False
 
 
 def fallback_notice(reason: FallbackReason, engine: str) -> str:
-    """The notice text. Antigravity's are Telegram HTML (``notice_is_html``);
-    every other engine's stay plain text, byte-identical (Claude golden)."""
+    """The notice text (plain text, byte-identical to Claude golden)."""
     arrow = "\N{RIGHTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16}"
     if reason == "engine":
-        if engine == "antigravity":
-            # #981: steer needs Untether's agy plugin on the host.
-            return (
-                f"{arrow} Steer needs Untether's agy plugin on this host "
-                "(<code>untether agy-gate install</code>) — queued instead."
-            )
         return f"{arrow} Steer isn't supported on {engine} — queued instead."
     if reason == "closing":
         return f"{arrow} The current run is ending — queued instead."
@@ -90,15 +83,6 @@ def fallback_notice(reason: FallbackReason, engine: str) -> str:
         return (
             f"{arrow} Earlier messages are still waiting to run — queued behind them."
         )
-    if reason == "starting":
-        # #1077: agy binds its gate to the conversation only once the run
-        # reports its session, so nothing can be steered in before that.
-        return (
-            f"{arrow} The Antigravity turn is still starting, so it can't take "
-            "a message yet — queued; it runs when this turn ends."
-        )
-    if engine == "antigravity":
-        return f"{arrow} No running Antigravity turn to steer — queued instead."
     if engine == "codex":
         return f"{arrow} No running Codex turn to steer — queued instead."
     return f"{arrow} No live Claude run to steer — queued instead."
@@ -225,17 +209,12 @@ async def maybe_steer(
         resume_token = await resolve_token()
 
     target_engine = resume_token.engine if resume_token is not None else engine
-    if target_engine in ("antigravity", "codex"):
-        from ..utils.antigravity_argv import COMPACT_COMMAND, native_compact_prompt
+    if target_engine == "codex":
+        from ..utils.engine_argv import COMPACT_COMMAND, native_compact_prompt
 
         native = native_compact_prompt(prompt_text)
         # #964: Codex's is only the bare command (D6).
-        if native is not None and (
-            target_engine == "antigravity" or native == COMPACT_COMMAND
-        ):
-            # #1114: agy's /compact is a run of its own on the conversation;
-            # injected into a running turn it would be text for the model.
-            # It queues, like every command.
+        if native == COMPACT_COMMAND:
             logger.info("steer.skipped", chat_id=chat_id, reason="native_command")
             return False
     reason: FallbackReason | None = None
@@ -376,13 +355,6 @@ async def maybe_steer(
 
     assert reason is not None
     active = _active_run_ref(running_tasks, chat_id, thread_filter)
-    if (
-        reason == "no_live"
-        and target_engine == "antigravity"
-        and active is not None
-        and _run_starting(running_tasks[active])
-    ):
-        reason = "starting"
     logger.info(
         "steer.fallback",
         chat_id=chat_id,

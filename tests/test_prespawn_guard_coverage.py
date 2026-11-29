@@ -136,7 +136,7 @@ def test_838_guard_is_not_overridden() -> None:
 
 # --- #1195: the block messages name idle sessions and give advice that works --
 
-_SUPPORTED = ("claude", "codex", "opencode", "pi", "antigravity")
+_SUPPORTED = ("claude", "codex", "opencode", "pi")
 
 
 class _IdleBackend:
