@@ -2967,6 +2967,7 @@ class ProgressEdits:
         # repaints whenever it differs from ``rendered_seq``.
         self.event_seq = 0
         self.rendered_seq = 0
+        self._render_failed_logged: bool = False  # #1221: warn once per run
         # #994: engine events this monitor has received, and nothing else —
         # the ``no_pid_no_events`` auto-cancel's "never started" signal.
         self.engine_event_count = 0
@@ -5123,19 +5124,32 @@ class ProgressEdits:
 
             seq_at_render = self.event_seq
             now = self.clock()
-            state = self.tracker.snapshot(
-                resume_formatter=self.resume_formatter,
-                context_line=self.context_line,
-                meta_formatter=format_meta_line,
-            )
-            if (block := self._background_block()) is not None:
-                state = dataclasses.replace(state, background=block)
-            rendered = self.presenter.render_progress(
-                state,
-                elapsed_s=now - self.started_at,
-                label=self.label,
-                now=now,
-            )
+            try:
+                state = self.tracker.snapshot(
+                    resume_formatter=self.resume_formatter,
+                    context_line=self.context_line,
+                    meta_formatter=format_meta_line,
+                )
+                if (block := self._background_block()) is not None:
+                    state = dataclasses.replace(state, background=block)
+                rendered = self.presenter.render_progress(
+                    state,
+                    elapsed_s=now - self.started_at,
+                    label=self.label,
+                    now=now,
+                )
+            except Exception:  # noqa: BLE001
+                # #1221: a progress repaint is best-effort; a render error
+                # escaping here cancelled the whole run. Skip this edit.
+                if not self._render_failed_logged:
+                    self._render_failed_logged = True
+                    logger.warning(
+                        "progress.render_failed",
+                        channel_id=self.channel_id,
+                        exc_info=True,
+                    )
+                self.rendered_seq = seq_at_render
+                continue
             # Detect approval button transitions for push notification
             new_kb = rendered.extra.get("reply_markup", {}).get("inline_keyboard", [])
             old_kb = (

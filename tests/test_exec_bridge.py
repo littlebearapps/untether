@@ -365,6 +365,54 @@ async def test_progress_edits_are_best_effort() -> None:
     assert "working" in transport.edit_calls[-1]["message"].text.lower()
 
 
+class _FlakyRenderPresenter(MarkdownPresenter):
+    """#1221: the first progress-loop render raises (call 1 is the initial
+    "starting" message, outside the loop)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def render_progress(self, state, *, elapsed_s, label="working", now=None):
+        self.calls += 1
+        if self.calls == 2:
+            raise ValueError("All strings must be XML compatible")
+        return super().render_progress(state, elapsed_s=elapsed_s, label=label, now=now)
+
+
+@pytest.mark.anyio
+async def test_1221_progress_render_error_does_not_kill_the_run() -> None:
+    transport = FakeTransport()
+    clock = _FakeClock()
+    runner = ScriptRunner(
+        [
+            Emit(action_started("item_0", "command", "echo 1"), at=0.2),
+            Emit(action_started("item_1", "command", "echo 2"), at=0.4),
+            Advance(1.0),
+            Return(answer="all done"),
+        ],
+        engine=CODEX_ENGINE,
+        advance=clock.set,
+    )
+    presenter = _FlakyRenderPresenter()
+    cfg = ExecBridgeConfig(transport=transport, presenter=presenter, final_notify=True)
+
+    with structlog.testing.capture_logs() as logs:
+        await handle_message(
+            cfg,
+            runner=runner,
+            incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+            resume_token=None,
+            clock=clock,
+        )
+
+    assert presenter.calls > 2
+    assert "all done" in transport.send_calls[-1]["message"].text
+    failed = [e for e in logs if e["event"] == "progress.render_failed"]
+    assert len(failed) == 1
+    assert failed[0]["log_level"] == "warning"
+
+
 @pytest.mark.anyio
 async def test_bridge_flow_sends_progress_edits_and_final_resume() -> None:
     transport = FakeTransport()

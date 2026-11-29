@@ -693,8 +693,20 @@ def _render_html(md: str) -> str:
     return _MD_RENDERER.renderer.render(tokens, _MD_RENDERER.options, env)
 
 
+# #1221: lxml (under sulguk) raises ValueError on XML-illegal characters, and
+# tool output carries them (direnv's `\x1b[m`). Drop ANSI CSI sequences whole,
+# then any stray C0 control (bar tab/LF/CR), lone surrogate or U+FFFE/U+FFFF.
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_XML_ILLEGAL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
+
+
+def _strip_control_chars(md: str) -> str:
+    return _XML_ILLEGAL_RE.sub("", _ANSI_CSI_RE.sub("", md))
+
+
 def render_markdown(md: str) -> tuple[str, list[dict[str, Any]]]:
-    html = _render_html(_normalize_nested_list_markers(md or ""))
+    md = _strip_control_chars(md or "")
+    html = _render_html(_normalize_nested_list_markers(md))
     rendered = transform_html(html)
 
     text = _BULLET_RE.sub(r"\1-", rendered.text)
