@@ -74,9 +74,11 @@ async def _remaining_model(
 
 
 # `/model set` and `/model clear` (#1155) offer the same way to a clean start:
-# a resumed session can keep the model it was using (Pi stores it in its
-# session file).
+# a resumed session can keep the model it was using. Pi stores it in its
+# session file; Claude Code documents it ("Which model a resumed session
+# uses" in its model-config docs, #1445).
 _NEW_SESSION_HINT = "If you want a clean start on the new model, run `/new`."
+_KEEPS_RESUMED_MODEL = frozenset({"claude", "pi"})
 
 
 def _after_clear_line(engine: str, remaining: tuple[str, str] | None) -> str:
@@ -91,9 +93,12 @@ def _after_clear_line(engine: str, remaining: tuple[str, str] | None) -> str:
             f"`{redact_url_secrets(model)}`.\n"
             f"{_NEW_SESSION_HINT}"
         )
+    # #1445: Claude Code and Pi keep it for sure; Codex resumes on its own
+    # configured model, and other engines aren't documented.
+    stays = "stays" if engine in _KEEPS_RESUMED_MODEL else "may stay"
     return (
         f"Untether no longer chooses a model for `{engine}`, and a resumed "
-        "session may stay on the model it was using. Run `/new` to start a "
+        f"session {stays} on the model it was using. Run `/new` to start a "
         "fresh session on the engine's default."
     )
 

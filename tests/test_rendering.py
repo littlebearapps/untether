@@ -356,6 +356,37 @@ def test_render_markdown_br_in_indented_code_block_preserved() -> None:
     assert text.endswith("a<br>b")
 
 
+def test_render_markdown_strips_ansi_escape() -> None:
+    """#1221: direnv's `\\x1b[m` in tool output made lxml raise ValueError."""
+    text, _ = render_markdown("\x1b[mdirenv: loading ~/x/.envrc")
+
+    assert text == "direnv: loading ~/x/.envrc"
+
+
+@pytest.mark.parametrize(
+    ("md", "expected"),
+    [
+        ("ok \x07 end", "ok end"),  # sulguk collapses HTML whitespace
+        ("a\x00b", "ab"),
+        ("a\x1bb", "ab"),
+        ("a\ud800b", "ab"),
+        ("a￾b￿", "ab"),
+        ("\x1b[1;31mred\x1b[0m", "red"),
+    ],
+    ids=["bel", "nul", "stray-esc", "lone-surrogate", "non-characters", "sgr-colour"],
+)
+def test_render_markdown_drops_xml_illegal_chars(md: str, expected: str) -> None:
+    text, _ = render_markdown(md)
+
+    assert text == expected
+
+
+def test_render_markdown_keeps_tabs_and_newlines() -> None:
+    text, _ = render_markdown("```\na\tb\nc\n```")
+
+    assert text == "a\tb\nc"
+
+
 def test_render_markdown_other_html_still_literal() -> None:
     """#713 posture: only a bare <br> is normalised; every other tag —
     including <br> look-alikes and <br> with attributes — stays text."""
