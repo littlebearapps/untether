@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import difflib
 import functools
 import json
 import os
@@ -8703,6 +8704,18 @@ def _close_no_query_turn(
     ]
 
 
+def _restates(followup: str, answer: str) -> bool:
+    """#1446: True when ``followup`` is the whole ``answer`` again, reworded:
+    at least 70 % of the words of each, in order, are shared. Measured restated
+    summaries share 75 to 97 %; a short new line, a partial restatement and a
+    restatement that drops much of the answer stay below."""
+    a, f = re.findall(r"\w+", answer.lower()), re.findall(r"\w+", followup.lower())
+    if not a or not f:
+        return False
+    blocks = difflib.SequenceMatcher(None, a, f, autojunk=False).get_matching_blocks()
+    return sum(b.size for b in blocks) >= 0.7 * max(len(a), len(f))
+
+
 def _drop_restated(followup: str, answer: str) -> str:
     """#1393: the follow-up's paragraphs minus those whose every line is
     already in the kept pre-Stop-hook ``answer`` (a partial restatement).
@@ -9414,14 +9427,19 @@ def _translate_claude_event_base(
             # the follow-up — keep the answer written before the hook.
             pre_stop = state.pre_stop_text
             if ok and state.stop_continued and pre_stop and pre_stop not in result_text:
+                # #1446: a reworded restatement is the newer, complete
+                # version, so it is shown alone rather than after the answer.
+                restated = _restates(result_text, pre_stop)
                 logger.info(
                     "claude.stop_hook.answer_kept",
                     session_id=event.session_id,
                     answer_chars=len(pre_stop),
                     followup_chars=len(result_text),
+                    restated=restated,
                 )
-                followup = _drop_restated(result_text, pre_stop)  # #1393
-                result_text = f"{pre_stop}\n\n{followup}".rstrip()
+                if not restated:
+                    followup = _drop_restated(result_text, pre_stop)  # #1393
+                    result_text = f"{pre_stop}\n\n{followup}".rstrip()
 
             # #510 / #508: re-emit the ExitPlanMode plan body when the
             # post-approval final answer is brief/empty. Done HERE on the

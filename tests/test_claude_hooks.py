@@ -1135,3 +1135,108 @@ def test_1393_followup_with_a_code_fence_is_left_whole() -> None:
         _result(followup),
     )
     assert _answer(events) == f"17 × 23 = 391\n\n17×20 + 17×3\n\n{followup}"
+
+
+# --- #1446: a follow-up that restates the whole answer, reworded ------------
+# Synthetic text shaped like the three nsd cases in the issue (lines,
+# length, verbatim lines and similarity), never real chat content.
+
+_TOPICS = [
+    "mail relay",
+    "status page",
+    "docs index",
+    "billing export",
+    "search widget",
+    "image cache",
+    "login form",
+    "backup job",
+    "release notes",
+    "contact page",
+]
+_VERBS = [
+    "checked",
+    "updated",
+    "fixed",
+    "moved",
+    "renamed",
+    "tested",
+    "removed",
+    "tidied",
+]
+
+
+def _summary(items: int, words: int) -> str:
+    out = ["## Summary"]
+    for i in range(items):
+        filler = " ".join(
+            f"{_TOPICS[(i + k) % 10].split()[0]}{k}" for k in range(words)
+        )
+        out.append(f"- Item {i}: {_VERBS[i % 8]} the {_TOPICS[i % 10]}, {filler}.")
+    return "\n".join(out)
+
+
+def _reword(text: str, verbatim: int, every: int) -> str:
+    """Keep the heading and the first ``verbatim`` items; reword the rest by
+    swapping every ``every``-th word, as a restated summary does."""
+    lines = text.splitlines()
+    for n in range(1 + verbatim, len(lines)):
+        words = lines[n].split()
+        lines[n] = " ".join(
+            "plus" if k % every == 0 else w for k, w in enumerate(words)
+        )
+    return "\n".join(lines)
+
+
+def _hooked_final(answer: str, followup: str) -> tuple[str, list[Any]]:
+    state, factory = _state()
+    with capture_logs() as logs:
+        events = _feed(
+            state,
+            factory,
+            _init(),
+            _text(answer),
+            *_stop_hook(),
+            _text(followup),
+            _result(followup),
+        )
+    return _answer(events), logs
+
+
+@pytest.mark.parametrize(
+    ("items", "words", "verbatim", "every"),
+    [
+        (30, 6, 14, 3),  # 30 lines, 14 verbatim, ~0.8 similar (lba-web case)
+        (9, 30, 1, 5),  # 9 long lines, 1 verbatim (souliv-web case)
+        (27, 7, 26, 3),  # 27 lines, 26 verbatim (nathanschram case)
+    ],
+)
+def test_1446_reworded_restatement_is_shown_once(
+    items: int, words: int, verbatim: int, every: int
+) -> None:
+    answer = _summary(items, words)
+    followup = _reword(answer, verbatim, every) + "\n\nLogged the session notes."
+    assert len(answer) + len(followup) > 4096  # the doubled final would split
+    final, logs = _hooked_final(answer, followup)
+    # The follow-up is the newer, complete version: shown alone, with its
+    # new closing line, and short enough for one Telegram message.
+    assert final == followup
+    assert len(final) < 4096
+    kept = _hook_logs(logs, "claude.stop_hook.answer_kept")
+    assert kept and kept[0]["restated"] is True
+
+
+def test_1446_short_new_followup_after_a_long_answer_survives() -> None:
+    answer = _summary(30, 6)
+    final, logs = _hooked_final(answer, "Also: I fixed the mail relay timeout.")
+    assert final == f"{answer}\n\nAlso: I fixed the mail relay timeout."
+    assert _hook_logs(logs, "claude.stop_hook.answer_kept")[0]["restated"] is False
+
+
+def test_1446_partial_restatement_keeps_its_new_lines() -> None:
+    answer = _summary(30, 6)
+    # Restates (reworded) only the first half, then adds genuinely new items.
+    half = "\n".join(_reword(answer, 0, 3).splitlines()[1:16])
+    new = "- New: rotated the deploy key.\n- New: closed the stale branch."
+    final, _ = _hooked_final(answer, f"{half}\n\n{new}")
+    assert final.startswith(answer)
+    assert final.endswith(new)
