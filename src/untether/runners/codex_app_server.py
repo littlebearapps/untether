@@ -1943,9 +1943,8 @@ class CodexAppServerRunner(CodexRunner):
                 status = "interrupted" if item.kind == "interrupted" else ""
                 verb = _SUBAGENT_ACTIVITY_VERBS.get(item.kind, item.kind)
                 name = item.agent_path.rstrip("/").rsplit("/", 1)[-1]
-                title = f"\N{ROBOT FACE} sub-agent {verb}" + (
-                    f": {name}" if name else ""
-                )
+                # The renderer already prefixes ``subagent:``.
+                title = f"{verb} {name}".strip()
             case cas.ImageViewItem():
                 title = f"view image {relativize_path(item.path)}".strip()
             case _:

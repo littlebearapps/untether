@@ -642,10 +642,10 @@ def test_sleep_item_row_and_wakeup_deadline() -> None:
 @pytest.mark.parametrize(
     ("kind", "title", "ok"),
     [
-        ("started", "\N{ROBOT FACE} sub-agent started: explorer", True),
-        ("interacted", "\N{ROBOT FACE} sub-agent messaged: explorer", True),
-        ("interrupted", "\N{ROBOT FACE} sub-agent interrupted: explorer", False),
-        ("completed", "\N{ROBOT FACE} sub-agent finished: explorer", True),
+        ("started", "started explorer", True),
+        ("interacted", "messaged explorer", True),
+        ("interrupted", "interrupted explorer", False),
+        ("completed", "finished explorer", True),
     ],
 )
 def test_subagent_activity_row(kind: str, title: str, ok: bool) -> None:
