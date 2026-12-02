@@ -249,6 +249,14 @@ bash_check 'F=.claude/settings.json; rm "$F"'             deny
 bash_check "bash -c 'rm .claude/settings.json'"           deny
 bash_check "python3 -c \"open('.claude/settings.json','w')\"" deny
 bash_check "vim .claude/settings.json"                    deny
+# Fail closed where the hook can't see the target or the command word (#940 security review).
+bash_check 'rm "$HOME"/untether/.claude/settings.json'   deny
+bash_check 'rm ".claude/settings.json"'                   deny
+bash_check "if rm .claude/settings.json; then echo; fi"   deny
+bash_check "env -i rm .claude/settings.json"             deny
+bash_check "echo .claude/settings.json | xargs rm"        deny
+bash_check "if systemctl --user restart untether; then :; fi" ask
+bash_check "env -i systemctl --user restart untether"     ask
 
 echo "== release-guard.sh: sibling paths (#917) =="
 # 1. gh aliases — setting one, and using one that hides a merge/release.
