@@ -425,16 +425,12 @@ def _background_pending(stream: JsonlStreamState, logger: Any = None) -> int:
 
 
 def _event_type(raw: dict[str, Any]) -> str:
-    """The frame's event name: ``type`` (every engine but Antigravity and
-    Codex app-server), else agy's ``event`` envelope key (#558), else the
-    JSON-RPC ``method`` of an app-server notification or request (#1386),
-    ``"response"`` for a JSON-RPC response, else ``"unknown"``."""
+    """The frame's event name: ``type`` (every engine but Codex app-server),
+    else the JSON-RPC ``method`` of an app-server notification or request
+    (#1386), ``"response"`` for a JSON-RPC response, else ``"unknown"``."""
     t = raw.get("type")
     if isinstance(t, str):
         return t
-    e = raw.get("event")
-    if isinstance(e, str):
-        return e
     m = raw.get("method")
     if isinstance(m, str):
         return m
@@ -443,42 +439,14 @@ def _event_type(raw: dict[str, Any]) -> str:
     return "unknown"
 
 
-# #558: agy tool steps that carry a verdict (DONE / ERROR) — the
-# tool_result-equivalent for the #322 detector.
-_ANTIGRAVITY_TOOL_TERMINAL_STATES = frozenset({"DONE", "ERROR"})
-
-
-def _classify_antigravity_event(raw: dict[str, Any]) -> str | None:
-    """agy's ``{"event": …}`` envelope (#558); None for any other shape."""
-    if "type" in raw:
-        return None
-    event = raw.get("event")
-    if event == "result":
-        return _ASSISTANT_EVENT_KIND
-    if event != "step_update":
-        return None
-    su = raw.get("step_update")
-    if not isinstance(su, dict):
-        return _OTHER_EVENT_KIND
-    step_type = su.get("step_type")
-    if step_type == "tool" and su.get("state") in _ANTIGRAVITY_TOOL_TERMINAL_STATES:
-        return _TOOL_RESULT_EVENT_KIND
-    if step_type == "agent_response":
-        return _ASSISTANT_EVENT_KIND
-    return _OTHER_EVENT_KIND
-
-
 def _classify_jsonl_event(raw: Any) -> str:
     """Return "tool_result" | "assistant" | "other" for a decoded JSONL event.
 
-    Engine-agnostic: handles Claude, Codex, OpenCode, Pi, Antigravity, and the
+    Engine-agnostic: handles Claude, Codex, OpenCode, Pi, and the
     deprecated Gemini and AMP. Conservative — unknown shapes return "other".
     """
     if not isinstance(raw, dict):
         return _OTHER_EVENT_KIND
-    agy_kind = _classify_antigravity_event(raw)
-    if agy_kind is not None:
-        return agy_kind
     t = raw.get("type")
     if not isinstance(t, str):
         return _OTHER_EVENT_KIND

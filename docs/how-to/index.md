@@ -13,8 +13,7 @@ If you need exact options and defaults, use **[Reference](../reference/index.md)
 
 ## Daily use
 
-- [Switch engines](switch-engines.md) (`/codex`, `/claude`, `/opencode`, `/pi`, `/antigravity`)
-- [Use Antigravity CLI](antigravity.md) (Google's `agy`: sign-in, permission modes, Ask me approvals and the agy plugin, effort, quota)
+- [Switch engines](switch-engines.md) (`/codex`, `/claude`, `/opencode`, `/pi`)
 - [Projects](projects.md) (register repos + run from anywhere)
 - [Worktrees](worktrees.md) (run work on `@branch` without switching your main checkout)
 - [Route by chat](route-by-chat.md) (dedicated chats per project)
@@ -26,12 +25,12 @@ If you need exact options and defaults, use **[Reference](../reference/index.md)
 
 ## Interactive control
 
-- [Interactive approval](interactive-approval.md) (approve/deny tool calls from Telegram: Claude Code, and Antigravity in Ask me)
-- [Plan mode](plan-mode.md) (require a written plan before execution: Claude Code plan mode, Antigravity Plan first)
+- [Interactive approval](interactive-approval.md) (approve/deny tool calls from Telegram)
+- [Plan mode](plan-mode.md) (require a written plan before execution)
 - [Model and reasoning overrides](model-reasoning.md) (customise model and reasoning level)
 - [Verbose progress](verbose-progress.md) (control progress message detail)
 - [Inline settings menu](inline-settings.md) (`/config` — toggle settings with buttons)
-- [Steer follow-ups](steer-follow-ups.md) (`/steer` — send a message into a running Claude Code or Antigravity run)
+- [Steer follow-ups](steer-follow-ups.md) (`/steer` — send a message into a running Claude Code or Codex app-server run)
 - [Agent preamble](preamble.md) (the context Untether adds to every prompt)
 
 ## Messaging extras
@@ -48,7 +47,7 @@ If you need exact options and defaults, use **[Reference](../reference/index.md)
 ## Cost and usage
 
 - [Cost budgets](cost-budgets.md) (per-run and daily cost limits)
-- [Subscription usage](subscription-usage.md) (monitor Claude Code subscription and Antigravity quota from Telegram)
+- [Subscription usage](subscription-usage.md) (monitor Claude Code subscription and Codex quota from Telegram)
 - [Session statistics](session-statistics.md) (`/stats` — runs, actions and time per engine)
 
 ## Multi-user and security

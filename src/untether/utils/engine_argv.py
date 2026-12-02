@@ -28,36 +28,75 @@ could add a flag to a run. Two defences:
 
 Model ids stay free-form otherwise (``provider/model``, ``opus[1m]``,
 ``@cf/…``, ``name:tag``): the engine rejects unknown names itself.
-Antigravity keeps its own stricter per-flag allow-list in
-``utils/antigravity_argv.py``.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
-from .antigravity_argv import safe_preview
-
 __all__ = [
+    "COMPACT_COMMAND",
     "INVALID_ARGUMENT_BLOCK",
     "INVALID_MODEL_TEXT",
     "INVALID_RESUME_TEXT",
     "MAX_MODEL_CHARS",
     "MAX_RESUME_CHARS",
+    "PREVIEW_CHARS",
     "EngineArgvError",
     "check_model",
     "check_resume",
     "joined",
     "model_problem",
+    "native_compact_prompt",
     "safe_preview",
 ]
 
 MAX_MODEL_CHARS = 256
 # Pi resumes by session-file path, so this is a path-sized bound.
 MAX_RESUME_CHARS = 4096
+PREVIEW_CHARS = 40
+
+_PREVIEW_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
+_URL_SECRET_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@")
+
+COMPACT_COMMAND = "/compact"
+_COMPACT_RE = re.compile(
+    r"/compact(?:@[A-Za-z0-9_]{1,64})?(?:\s+(?P<message>.*))?\Z", re.DOTALL
+)
+
+
+def safe_preview(value: Any) -> str:
+    """A short, inert form of a rejected value for a log line: at most
+    ``PREVIEW_CHARS`` characters, anything outside ``[A-Za-z0-9._-]`` and
+    every leading dash → ``?`` (so it never reads as a flag either). A URL's
+    userinfo, query and fragment are dropped first (#1075)."""
+    if not isinstance(value, str):
+        return f"<{type(value).__name__}>"
+    full = value
+    value = _URL_SECRET_RE.sub(r"\1", value)
+    value = re.split(r"[?#]", value, maxsplit=1)[0]
+    cut = value[:PREVIEW_CHARS]
+    preview = _PREVIEW_UNSAFE_RE.sub("?", cut)
+    body = preview.lstrip("-")
+    preview = "?" * (len(preview) - len(body)) + body
+    return preview + ("…" if len(full) > len(cut) else "")
+
+
+def native_compact_prompt(prompt: Any) -> str | None:
+    """Normalised ``/compact`` command when *prompt* is ``/compact`` or
+    ``/compact <message>``, else None."""
+    if not isinstance(prompt, str):
+        return None
+    match = _COMPACT_RE.match(prompt.strip())
+    if match is None:
+        return None
+    message = (match.group("message") or "").strip()
+    return f"{COMPACT_COMMAND} {message}" if message else COMPACT_COMMAND
+
 
 # ``usage[PRESPAWN_BLOCKED_KEY]`` value: the run was refused, the chat's saved
-# session is kept (same key Antigravity uses).
+# session is kept.
 INVALID_ARGUMENT_BLOCK = "invalid_argument"
 
 INVALID_MODEL_TEXT = (

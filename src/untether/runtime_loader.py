@@ -172,7 +172,7 @@ def build_router(
 
 def _missing_cli_issue(cmd: str) -> str:
     """Why ``shutil.which(cmd)`` found nothing. A ``cmd`` with a directory
-    part (``[antigravity] cmd = "/opt/agy"``) is checked as that path and
+    part (e.g. ``cmd = "/opt/claude"``) is checked as that path and
     never looked up on PATH, so say so (#1159)."""
     if os.path.dirname(cmd):
         return f"{cmd} not found or not executable"

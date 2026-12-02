@@ -18,7 +18,6 @@ from structlog.testing import capture_logs
 
 from tests.telegram_fakes import FakeBot, FakeTransport, make_cfg
 from untether.telegram.api_schemas import ChatMember
-from untether.telegram.commands import _antigravity_mode_text as agy_mode
 from untether.telegram.commands import config as config_mod
 from untether.telegram.commands import dispatch as dispatch_mod
 from untether.telegram.commands.config import (
@@ -105,12 +104,6 @@ def _module_collection(node: ast.expr) -> list[str] | None:
     """Keys of a module-level dict/set the page tests ``action in`` against."""
     if isinstance(node, ast.Name):
         value = getattr(config_mod, node.id, None)
-    elif (
-        isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "agy_mode"
-    ):
-        value = getattr(agy_mode, node.attr, None)
     else:
         return None
     if isinstance(value, dict | set | frozenset | tuple):

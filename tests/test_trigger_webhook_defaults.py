@@ -115,7 +115,7 @@ def test_webhook_permission_mode_needs_explicit_engine() -> None:
 
 @pytest.mark.parametrize(
     ("engine", "mode"),
-    [("claude", "bypassPermissions"), ("antigravity", "full"), ("codex", "auto")],
+    [("claude", "bypassPermissions"), ("codex", "auto")],
 )
 def test_unsafe_webhook_mode_needs_opt_in(engine: str, mode: str) -> None:
     (bad,) = _parse([_hook(engine=engine, permission_mode=mode)]).invalid

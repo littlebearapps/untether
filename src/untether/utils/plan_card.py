@@ -1,46 +1,16 @@
-"""Plan first for Antigravity (#981, shape A: decision R3-4, 2026-10-12).
-
-agy has a native plan mode (``--mode=plan``). Under Untether's no-shell
-Workspace agent (``--agent=untether-workspace``) a plan turn writes one plan
-artifact into the conversation's own folder (``brain/<conversation id>/``,
-with a ``<name>.metadata.json`` sidecar saying ``"requestFeedback": true``)
-and then **stops by itself** (agy 1.3.3: P-H3b 5/5 on 2026-10-12, repeated
-on 2026-10-13). Approving is a resume of the same conversation with
-``--mode=accept-edits`` (P-H3c 5/5); revising is a resume in ``--mode=plan``
-with the user's text (probed 2026-10-13: the same file is rewritten and the
-turn stops again). No hook gate, hold or bypass is involved.
-
-What agy does **not** give Untether, and this module fills (custom — see
-the native-vs-custom register in ``docs/reference/runners/antigravity/``):
-
-- **"A plan is ready."** agy's ``result`` is the same as any turn's, and
-  ``init.permission_mode`` is ``request-review`` for plan and accept-edits
-  runs alike. The only stream signal is a DONE ``write_to_file`` step whose
-  ``TargetFile`` is inside ``brain/<conversation id>/``, and the stream
-  carries the path only, so the body and the sidecar are read from that one
-  file after ``realpath`` containment (amends D28 for this file only).
-- **Approve / Deny / Let's discuss.** A small in-memory store of pending
-  plan cards (one per plan turn), bound to the chat it was posted in. It
-  could move onto the engine-neutral approval registry (#960) later.
-
-Codex's plan card on the app-server transport (#965, D4) reuses the store,
-the card and the ``agy_plan`` callback with ``engine="codex"`` (its own
-words in ``_ENGINE_TEXT``); Antigravity's output is unchanged.
+"""Plan card store and rendering for Plan-mode engines (Codex app-server, #965).
 
 Everything here is pure or touches only this module's state; the runner,
-the bridge and the ``agy_plan`` callback backend call into it.
+the bridge and the ``plan_card`` callback backend call into it.
 """
 
 from __future__ import annotations
 
-import json
-import os
 import secrets
 import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..logging import get_logger
@@ -50,184 +20,11 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# agy's ``--mode`` value for a plan turn (allow-listed in antigravity_argv).
-PLAN_AGY_MODE = "plan"
-# The prompt the Approve button resumes the conversation with (D25, P-H3c).
-APPROVE_PROMPT = "The plan is approved. Implement it now."
-# D30: in a plan run agy turns the prompt into ``/plan …``, and a slash
-# command it handles itself inside stream-json input ends the run (rc 2).
-# Plan runs can't pass ``--disable-slash-commands`` (C7: it turns
-# ``--mode=plan`` into a no-op), so a ``/``-leading prompt gets this prefix.
-SLASH_ESCAPE = "Task: "
-
-CALLBACK_PREFIX = "agy_plan"
+CALLBACK_PREFIX = "plan_card"
 ACTIONS = ("approve", "deny", "discuss")
-
-# The write tools agy uses for artifacts (and for project files).
-# #1272: agy 1.5.x renamed them ``write_file`` / ``edit_file`` (path in
-# ``Path``, not ``TargetFile``); both sets are accepted.
-PLAN_WRITE_TOOLS = frozenset(
-    {
-        "write_to_file",
-        "replace_file_content",
-        "multi_replace_file_content",
-        "write_file",
-        "edit_file",
-    }
-)
-# Artifacts agy writes that are never a plan (P-H3c: ``walkthrough.md`` after
-# an approved run; ``task.md`` is agy's own checklist).
-_NOT_PLANS = frozenset({"walkthrough.md", "task.md"})
-_SIDECAR_SUFFIX = ".metadata.json"
-_MAX_WRITES = 32
-_MAX_PLAN_BYTES = 256 * 1024
-_MAX_SIDECAR_BYTES = 16 * 1024
-# The plan as shown in the final; a long final is split across messages.
-PLAN_BODY_CHARS = 8000
-_TRUNCATED_NOTE = "\n\n…\n\n_(plan truncated — ask Antigravity for the rest)_"
 
 PENDING_TTL_S = 24 * 3600.0
 _PENDING_MAX = 256
-
-
-def brain_root() -> Path:
-    """agy's per-conversation artifact folders (``~/.gemini/antigravity-cli/
-    brain``; agy 1.3.3 on lba-1). Derived from the home directory only —
-    never from a path the stream named."""
-    return Path.home() / ".gemini" / "antigravity-cli" / "brain"
-
-
-def escape_slash(prompt: str) -> str:
-    """D30: a plan run's prompt never starts with ``/``."""
-    if prompt.lstrip().startswith("/"):
-        return SLASH_ESCAPE + prompt
-    return prompt
-
-
-def note_plan_write(writes: list[str], tool_name: str, params: Any) -> None:
-    """Remember a finished artifact-capable write's target file (the
-    runner calls this for every DONE tool step of a plan run)."""
-    if tool_name not in PLAN_WRITE_TOOLS or not isinstance(params, dict):
-        return
-    target = params.get("TargetFile") or params.get("Path")
-    if not isinstance(target, str) or not target or len(writes) >= _MAX_WRITES:
-        return
-    writes.append(target)
-
-
-@dataclass(frozen=True, slots=True)
-class PlanArtifact:
-    name: str  # file name inside the conversation's artifact folder
-    body: str  # as shown (capped at PLAN_BODY_CHARS)
-    summary: str | None
-    truncated: bool
-
-
-def _conversation_dir(conversation_id: str) -> Path | None:
-    from .antigravity_argv import AgyArgvError, check_conversation
-
-    try:
-        check_conversation(conversation_id)
-    except AgyArgvError:
-        return None
-    try:
-        return (brain_root() / conversation_id).resolve()
-    except (OSError, RuntimeError):
-        return None
-
-
-def _read_bounded(path: Path, limit: int) -> bytes | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return None
-    try:
-        with os.fdopen(fd, "rb") as fh:
-            return fh.read(limit + 1)
-    except OSError:
-        return None
-
-
-def _sidecar(path: Path) -> dict[str, Any] | None:
-    raw = _read_bounded(path.with_name(path.name + _SIDECAR_SUFFIX), _MAX_SIDECAR_BYTES)
-    if raw is None or len(raw) > _MAX_SIDECAR_BYTES:
-        return None
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def find_plan(conversation_id: str | None, writes: list[str]) -> PlanArtifact | None:
-    """The plan this turn wrote, newest write first, or None.
-
-    A candidate must ``realpath`` to a ``.md`` file directly inside
-    ``brain/<conversation id>/`` (a symlink out, ``..`` or another
-    conversation's folder never counts), must not be ``walkthrough.md`` /
-    ``task.md``, and its sidecar — when readable — must say
-    ``requestFeedback: true``.
-    """
-    if not conversation_id or not writes:
-        return None
-    root = _conversation_dir(conversation_id)
-    if root is None:
-        return None
-    seen: set[Path] = set()
-    for target in reversed(writes):
-        try:
-            path = Path(os.path.expanduser(target)).resolve()
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if path in seen or path.parent != root:
-            continue
-        seen.add(path)
-        name = path.name
-        if not name.endswith(".md") or name in _NOT_PLANS:
-            continue
-        meta = _sidecar(path)
-        if meta is not None and meta.get("requestFeedback") is not True:
-            continue
-        raw = _read_bounded(path, _MAX_PLAN_BYTES)
-        if raw is None:
-            logger.warning("antigravity.plan.unreadable", name=name)
-            continue
-        body = raw[:_MAX_PLAN_BYTES].decode("utf-8", errors="replace").strip()
-        if not body:
-            continue
-        truncated = len(raw) > _MAX_PLAN_BYTES or len(body) > PLAN_BODY_CHARS
-        if len(body) > PLAN_BODY_CHARS:
-            body = body[:PLAN_BODY_CHARS].rstrip()
-        summary = meta.get("summary") if meta is not None else None
-        if meta is None:
-            logger.info("antigravity.plan.sidecar_missing", name=name)
-        return PlanArtifact(
-            name=name,
-            body=body,
-            summary=summary if isinstance(summary, str) and summary else None,
-            truncated=truncated,
-        )
-    return None
-
-
-# ── what the plan turn's final says ────────────────────────────────────────
-
-
-def plan_answer(plan: PlanArtifact, response: str) -> str:
-    """The plan turn's final: the plan itself, then agy's own reply."""
-    body = plan.body + (_TRUNCATED_NOTE if plan.truncated else "")
-    parts = [f"📋 **Plan** — `{plan.name}`", body]
-    if response.strip():
-        parts.extend(["---", response.strip()])
-    return "\n\n".join(parts)
-
-
-NO_PLAN_NOTE = (
-    "ℹ️ Plan first: no plan was written this time, so there is nothing to "
-    "approve yet. Reply to keep planning, or pick Workspace in /config to let "
-    "Antigravity make changes."
-)
 
 
 def approved_header(name: str) -> str:
@@ -240,17 +37,16 @@ UNATTENDED_DENIED_LABEL = "plan approval"
 
 # The unattended hint's words per engine: config section, mode, mode label.
 _HINT_WORDS = {
-    "antigravity": ("[antigravity]", "workspace", "Workspace"),
     "codex": ("[engines.codex]", "auto", "Full auto"),  # #965
 }
 
 
 def unattended_hint(
-    trigger: str, source: str | None = None, *, engine: str = "antigravity"
+    trigger: str, source: str | None = None, *, engine: str = "codex"
 ) -> str:
     """The 🔒 footer's remedy for an unattended Plan first run. *source* is
     where the mode came from (#1159, ``permission_mode_source``)."""
-    section, mode, label = _HINT_WORDS.get(engine, _HINT_WORDS["antigravity"])
+    section, mode, label = _HINT_WORDS.get(engine, _HINT_WORDS["codex"])
     if trigger.startswith("webhook:"):
         fix = f"pick {label} in /config for webhook runs that should make changes"
         if source == "chat":
@@ -280,22 +76,66 @@ def unattended_hint(
 
 APPROVE_LABEL = "✅ Approve Plan"  # Claude's label (#383)
 DENY_LABEL = "❌ Deny"
-DISCUSS_LABEL = "💬 Let's discuss"
+DISCUSS_LABEL = "💬 Keep planning"
 
-CARD_CAPTION = (
-    "Approving lets Antigravity carry out this plan in Workspace mode: it "
-    "edits files in this project and has no shell. Deny changes nothing. "
-    "Let's discuss: reply with what to change and it revises the plan."
+_DENY_TEXT = (
+    "❌ Plan denied — nothing was changed. Send a message to keep "
+    "planning, or /new to start over."
 )
+_SUPERSEDED_TEXT = "ℹ️ Replaced by a newer plan — use the latest card."
+
+# #965 (D4): Codex's plan card.
+CODEX_APPROVE_PROMPT = "Implement the plan."
+CODEX_CARD_CAPTION = (
+    "Approving lets Codex carry out this plan in Ask me mode: it edits files "
+    "in this project and asks before anything more. Deny changes nothing. "
+    "Keep planning: reply with what to change and it revises the plan."
+)
+_CODEX_STATUS_TEXT = {
+    "approve": "✅ Plan approved — Codex is carrying it out (Ask me).",
+    # plan-auto: posted already approved, the implement run queued.
+    "approve_auto": "✅ Plan approved (auto) — Codex is carrying it out (Ask me).",
+    "deny": _DENY_TEXT,
+    "discuss": (
+        "💬 Keep planning — reply with what to change and Codex will revise the plan."
+    ),
+    "superseded": _SUPERSEDED_TEXT,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _EngineText:
+    head: str
+    caption: str
+    status: dict[str, str]
+    discuss_label: str
+    discuss_toast: str
+    approve_prompt: str
+    approve_mode: str  # the approved run's permission mode
+
+
+_ENGINE_TEXT = {
+    "codex": _EngineText(
+        "📋 Codex's plan is ready",
+        CODEX_CARD_CAPTION,
+        _CODEX_STATUS_TEXT,
+        DISCUSS_LABEL,
+        "Keep planning…",
+        CODEX_APPROVE_PROMPT,
+        "ask",  # D2: Ask me
+    ),
+}
+
+
+def _text(engine: str) -> _EngineText:
+    return _ENGINE_TEXT.get(engine, _ENGINE_TEXT["codex"])
 
 
 def callback_data(action: str, request_id: str) -> str:
     return f"{CALLBACK_PREFIX}:{action}:{request_id}"
 
 
-def keyboard(
-    request_id: str, *, engine: str = "antigravity"
-) -> list[list[dict[str, str]]]:
+def keyboard(request_id: str, *, engine: str = "codex") -> list[list[dict[str, str]]]:
     return [
         [
             {
@@ -313,77 +153,6 @@ def keyboard(
     ]
 
 
-_STATUS_TEXT = {
-    "approve": "✅ Plan approved — Antigravity is carrying it out (Workspace).",
-    "deny": (
-        "❌ Plan denied — nothing was changed. Send a message to keep "
-        "planning, or /new to start over."
-    ),
-    "discuss": (
-        "💬 Let's discuss — reply with what to change and Antigravity will "
-        "revise the plan."
-    ),
-    # #1074: a newer plan turn on the conversation replaced this card.
-    "superseded": "ℹ️ Replaced by a newer plan — use the latest card.",
-}
-
-
-# #965 (D4): Codex's plan card reuses this store and callback.
-CODEX_APPROVE_PROMPT = "Implement the plan."
-CODEX_CARD_CAPTION = (
-    "Approving lets Codex carry out this plan in Ask me mode: it edits files "
-    "in this project and asks before anything more. Deny changes nothing. "
-    "Keep planning: reply with what to change and it revises the plan."
-)
-_CODEX_STATUS_TEXT = {
-    "approve": "✅ Plan approved — Codex is carrying it out (Ask me).",
-    # plan-auto: posted already approved, the implement run queued.
-    "approve_auto": "✅ Plan approved (auto) — Codex is carrying it out (Ask me).",
-    "deny": _STATUS_TEXT["deny"],
-    "discuss": (
-        "💬 Keep planning — reply with what to change and Codex will revise the plan."
-    ),
-    "superseded": _STATUS_TEXT["superseded"],
-}
-
-
-@dataclass(frozen=True, slots=True)
-class _EngineText:
-    head: str
-    caption: str
-    status: dict[str, str]
-    discuss_label: str
-    discuss_toast: str
-    approve_prompt: str
-    approve_mode: str  # the approved run's permission mode
-
-
-_ENGINE_TEXT = {
-    "antigravity": _EngineText(
-        "📋 Antigravity's plan is ready",
-        CARD_CAPTION,
-        _STATUS_TEXT,
-        DISCUSS_LABEL,
-        "Let's discuss…",
-        APPROVE_PROMPT,
-        "workspace",
-    ),
-    "codex": _EngineText(
-        "📋 Codex's plan is ready",
-        CODEX_CARD_CAPTION,
-        _CODEX_STATUS_TEXT,
-        "💬 Keep planning",
-        "Keep planning…",
-        CODEX_APPROVE_PROMPT,
-        "ask",  # D2: Ask me
-    ),
-}
-
-
-def _text(engine: str) -> _EngineText:
-    return _ENGINE_TEXT.get(engine, _ENGINE_TEXT["antigravity"])
-
-
 def approve_prompt(engine: str) -> str:
     return _text(engine).approve_prompt
 
@@ -392,9 +161,7 @@ def discuss_toast(engine: str) -> str:
     return _text(engine).discuss_toast
 
 
-def card_text(
-    name: str, decision: str | None = None, *, engine: str = "antigravity"
-) -> str:
+def card_text(name: str, decision: str | None = None, *, engine: str = "codex") -> str:
     text = _text(engine)
     head = f"{text.head} — {name}"
     if decision is None:
@@ -419,7 +186,7 @@ class PendingPlan:
     status: str = "pending"  # pending | claimed | approve | deny | discuss | superseded
     claim_owner: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
-    engine: str = "antigravity"  # #965: "codex" too
+    engine: str = "codex"
 
 
 _LOCK = threading.Lock()
@@ -450,7 +217,7 @@ def register(
     context: RunContext | None,
     cwd: str | None,
     originator: int | None,
-    engine: str = "antigravity",
+    engine: str = "codex",
 ) -> PendingPlan:
     """A new plan card; earlier pending cards of the conversation are
     superseded (only the newest plan can be approved)."""
@@ -606,13 +373,11 @@ def take_approved(conversation_id: str) -> PendingPlan | None:
 
 def approve_context(plan: PendingPlan) -> RunContext:
     """The resumed run's context: the plan run's own project/branch, with
-    the run's permission mode set to Workspace (Codex: Ask me, D2), applied
-    for that run only, like a cron's own ``permission_mode``."""
+    the run's permission mode set to Ask me (Codex D2), applied for that run
+    only, like a cron's own ``permission_mode``."""
     from ..context import RunContext
 
     base = plan.context if plan.context is not None else RunContext()
-    # Not a trigger's run any more: an ``at:`` plan approved from the chat
-    # is a person's decision.
     return replace(
         base,
         permission_mode=_text(plan.engine).approve_mode,
@@ -649,14 +414,13 @@ async def enqueue_approved(request_id: str, *, reply_to: int) -> bool:
         return False
     context = approve_context(plan)
     if plan.cwd is not None:
-        # As the Approve tap: never carry a plan out somewhere else.
         try:
             cwd = _RESOLVE_CWD(context) if _RESOLVE_CWD is not None else None
         except Exception:  # noqa: BLE001 — treated as "moved"
             cwd = None
         if cwd is None or str(cwd) != plan.cwd:
             logger.warning(
-                "antigravity.plan.cwd_changed",
+                "plan_card.cwd_changed",
                 request_id=request_id,
                 session_id=plan.conversation_id,
                 path="auto",

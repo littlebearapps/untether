@@ -74,12 +74,12 @@ def callback_originator_mismatch(
     same way, by the request id in its callback data."""
     if command_id in APPROVAL_COMMAND_IDS:
         _action, _, request_id = (args_text or "").partition(":")
-    elif command_id == "agy_plan":
-        # #981: an Antigravity plan card records the plan run's originator.
-        from ..utils import antigravity_plan
+    elif command_id == "plan_card":
+        # #965: a plan card records the plan run's originator.
+        from ..utils import plan_card
 
         _action, _, request_id = (args_text or "").partition(":")
-        originator = antigravity_plan.originator(request_id) if request_id else None
+        originator = plan_card.originator(request_id) if request_id else None
         if originator is None or originator == sender_id:
             return None
         return request_id, originator

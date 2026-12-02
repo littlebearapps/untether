@@ -762,18 +762,17 @@ async def test_base_run_impl_passes_hook_when_overridden(
     assert seen == ["hello stderr"]
 
 
-def test_only_antigravity_codex_and_opencode_override_the_stderr_hook() -> None:
+def test_only_codex_and_opencode_override_the_stderr_hook() -> None:
     """Pi (and the deprecated engines) keep the base no-op, so their stderr drain
-    is unchanged (#558 phase 03, REVIEW M2). Codex reads its untrusted-project
+    is unchanged. Codex reads its untrusted-project
     warning there (#1240); OpenCode reads its auto-rejected permission (#1384)."""
-    from untether.runners.antigravity import AntigravityRunner
     from untether.runners.codex import CodexRunner
     from untether.runners.opencode import OpenCodeRunner
     from untether.runners.pi import PiRunner
 
     base = JsonlSubprocessRunner.on_stderr_line
     assert PiRunner.on_stderr_line is base
-    for cls in (AntigravityRunner, CodexRunner, OpenCodeRunner):
+    for cls in (CodexRunner, OpenCodeRunner):
         assert cls.on_stderr_line is not base, cls
 
 

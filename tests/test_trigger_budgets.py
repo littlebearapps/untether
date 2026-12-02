@@ -42,7 +42,6 @@ from untether.triggers.settings import (
     WebhookConfig,
     parse_trigger_config_isolated,
 )
-from untether.utils.antigravity_argv import AgyArgvError, agy_flag
 
 
 def _cron(**kw: Any) -> CronConfig:
@@ -62,13 +61,13 @@ def test_budgets_accepted_for_claude() -> None:
 
 
 @pytest.mark.parametrize("key", ["max_turns", "max_budget_usd"])
-@pytest.mark.parametrize("engine", [None, "codex", "opencode", "pi", "antigravity"])
+@pytest.mark.parametrize("engine", [None, "codex", "opencode", "pi"])
 def test_claude_only_budgets_need_engine_claude(key: str, engine: str | None) -> None:
     with pytest.raises(ValidationError, match=f'{key} needs engine = "claude"'):
         _cron(engine=engine, **{key: 1})
 
 
-@pytest.mark.parametrize("engine", [None, "codex", "opencode", "pi", "antigravity"])
+@pytest.mark.parametrize("engine", [None, "codex", "opencode", "pi"])
 def test_max_elapsed_works_on_every_engine(engine: str | None) -> None:
     assert _cron(engine=engine, max_elapsed_s=30).max_elapsed_s == 30
 
@@ -173,13 +172,6 @@ def test_claude_args_carry_native_caps_only_for_that_run() -> None:
     )
 
 
-def test_agy_print_timeout_flag() -> None:
-    assert agy_flag("--print-timeout", 60) == "--print-timeout=60s"
-    for bad in (0, -5, True, "60", 1.5):
-        with pytest.raises(AgyArgvError):
-            agy_flag("--print-timeout", bad)
-
-
 # --- run-wide guard (live-session wake turns) --------------------------------
 
 
@@ -264,8 +256,6 @@ def test_elapsed_limit_per_engine(monkeypatch) -> None:
     assert trigger_elapsed_limit("codex", ctx) == 60.0
     assert trigger_elapsed_limit("codex", RunContext()) is None
     assert trigger_elapsed_limit("codex", None) is None
-    # agy stops itself (--print-timeout); the bridge is the backstop.
-    assert trigger_elapsed_limit("antigravity", ctx) == 90.0
     monkeypatch.setattr(
         bridge,
         "_load_watchdog_settings",
@@ -503,54 +493,3 @@ async def test_no_limit_no_timer(monkeypatch) -> None:
         assert task.stop_reason is None and not task.cancel_requested.is_set()
         task.cancel_requested.set()
     assert calls == [None]
-
-
-# --- Antigravity: native --print-timeout ----------------------------------------
-
-
-def test_agy_argv_uses_print_timeout_for_a_trigger_limit() -> None:
-    from untether.runners.antigravity import AntigravityRunner
-
-    runner = AntigravityRunner(antigravity_cmd="agy")
-    state = runner.new_state("hi", None)
-    with apply_run_options(EngineRunOptions(max_elapsed_s=60)):
-        args = runner.build_args("hi", None, state=state)
-    assert "--print-timeout=60s" in args and "0" not in args
-    plain = runner.build_args("hi", None, state=runner.new_state("hi", None))
-    i = plain.index("--print-timeout")
-    assert plain[i + 1] == "0"
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("limit", [None, 60])
-async def test_agy_print_timeout_success_is_a_time_limit_stop(
-    limit: int | None, tmp_path, monkeypatch
-) -> None:
-    from tests import test_antigravity_errors as agy_tests
-    from untether.runners import antigravity as agy
-    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
-
-    monkeypatch.setattr(agy, "_probe_agy_version", agy._run_agy_version)
-    monkeypatch.setenv("UNTETHER_FAKE_AGY_TIME_SCALE", "1")
-    agy_tests._script(
-        tmp_path,
-        monkeypatch,
-        "err:[agy] print timeout after 60s\nsleep:0.3\n"
-        f"out:{agy_tests._INIT}\n"
-        f"out:{agy_tests._result('SUCCESS', response='Partial')}\n",
-    )
-    proj = tmp_path / "proj"
-    proj.mkdir()
-    token = set_run_base_dir(proj)
-    try:
-        with apply_run_options(EngineRunOptions(max_elapsed_s=limit)):
-            done = agy_tests._done(await agy_tests._run())
-    finally:
-        reset_run_base_dir(token)
-    if limit is None:
-        assert done.ok is True  # not our limit: unchanged
-        return
-    assert done.ok is False
-    assert done.error == agy.PRINT_TIMEOUT_TEXT
-    assert done.answer == "Partial"
-    assert (done.usage or {}).get("limit") == "max_elapsed"

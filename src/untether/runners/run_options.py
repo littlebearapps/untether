@@ -118,25 +118,7 @@ LEGACY_CLAUDE_PLAN_AUTO_MODE = "auto"
 # validator accepts any non-empty string for those).
 # Extending this dict requires auditing the runner to ensure each value maps to
 # a defined CLI / protocol outcome — see issues #331 (Codex + Gemini completion)
-# and #332 (full cross-engine extension). Last audited 2026-10-11 for
-# ``antigravity`` (#558, agy 1.3.3): every value below maps to a defined
-# outcome in ``runners/antigravity.py`` (``_effective_mode``).
-#
-# Antigravity (D21, D37): ``workspace`` = agy's ``--mode=accept-edits``
-# (without it headless agy refuses file writes inside the project),
-# ``full`` = ``--dangerously-skip-permissions``; ``plan`` = agy's own
-# ``--mode=plan`` under the no-shell agent, approved by a Workspace resume
-# (#981); ``ask`` (#980) runs with the bypass flag on agy's default agent only
-# when Untether's approval gate is ready for the project, and the gate then
-# answers every tool. Anything less refuses the run before spawn with what to
-# fix, never a silent downgrade (``decide_antigravity_mode``).
-# ``accept-edits`` is not an Untether value: it is what Workspace already
-# passes to agy. Unknown
-# stored values fail **closed** to Workspace — unlike Codex, whose unknown
-# mode fails open (``codex.py``).
-ANTIGRAVITY_PERMISSION_MODES: frozenset[str] = frozenset(
-    {"workspace", "ask", "plan", "full"}
-)
+# and #332 (full cross-engine extension).
 
 # Codex tiers (#421, #963): exec runs Full auto (``auto``, stored as None by
 # /config) or Safe; app-server adds three that prompt (Ask me, Ask before
@@ -155,7 +137,6 @@ CODEX_PERMISSION_MODES_APP_SERVER: frozenset[str] = (
 
 VALID_PERMISSION_MODES_BY_ENGINE: dict[str, frozenset[str]] = {
     "claude": CLAUDE_CLI_PERMISSION_MODES | {CLAUDE_PLAN_AUTO_MODE},
-    "antigravity": ANTIGRAVITY_PERMISSION_MODES,
     "codex": CODEX_PERMISSION_MODES_APP_SERVER,
 }
 

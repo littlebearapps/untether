@@ -252,7 +252,6 @@ _TRIGGER_OVERRIDE_FIELDS: tuple[str, ...] = (
 STRICT_WEBHOOK_DEFAULT_MODES: dict[str, str] = {
     "claude": "default",
     "codex": "safe",
-    "antigravity": "workspace",
 }
 
 
@@ -702,7 +701,6 @@ async def _audit_trigger_permissions(
     and risky ``agent_run`` webhooks. Reads each trigger chat's ``/planmode``
     the way ``run_job`` does. Never raises: an audit must not stop triggers."""
     from ..permission_audit import (
-        ANTIGRAVITY_ENGINE,
         CLAUDE_ENGINE,
         TriggerEngineDefaults,
         audit_trigger_permission_risks,
@@ -747,7 +745,6 @@ async def _audit_trigger_permissions(
                 )
             )
         claude_mode = runner_attr(CLAUDE_ENGINE, "permission_mode")
-        agy_mode = runner_attr(ANTIGRAVITY_ENGINE, "default_permission_mode")
         defaults = TriggerEngineDefaults(
             claude_mode=claude_mode if isinstance(claude_mode, str) else None,
             claude_skip_permissions=runner_attr(
@@ -761,7 +758,6 @@ async def _audit_trigger_permissions(
                 CLAUDE_ENGINE, "allowed_tools_explicit"
             )
             is True,
-            antigravity_mode=agy_mode if isinstance(agy_mode, str) else None,
         )
         risks = audit_trigger_permission_risks(
             settings,
@@ -3168,9 +3164,9 @@ async def run_main_loop(
                 ),
             )
             # #965 plan-auto: the bridge queues an auto-approved plan's run.
-            from ..utils import antigravity_plan
+            from ..utils import plan_card
 
-            antigravity_plan.install_enqueue(
+            plan_card.install_enqueue(
                 scheduler.enqueue_resume, cfg.runtime.resolve_run_cwd
             )
 

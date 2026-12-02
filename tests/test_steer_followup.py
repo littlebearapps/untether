@@ -947,7 +947,7 @@ async def test_bare_steer_codex_note_follows_the_transport(
 
 def test_steer_note_names_every_steering_engine() -> None:
     text = followup_state_text("steer", scope="this chat", engine="pi")
-    assert "Claude Code, Codex (app-server) and Antigravity only" in text
+    assert "Claude Code and Codex (app-server) only" in text
     assert "pi runs still queue" in text
 
 
@@ -1102,18 +1102,11 @@ async def test_config_page_renders_and_sets(tmp_path: Path) -> None:
 async def test_config_page_notice_on_other_engines(tmp_path: Path) -> None:
     ctx = _config_ctx("fu", config_path=tmp_path / "untether.toml", engine="codex")
     await ConfigCommand().handle(ctx)
-    assert "Claude Code and Antigravity only" in _edited(ctx).text
+    assert "Claude Code and Codex (app-server) only" in _edited(ctx).text
 
 
 async def test_config_page_names_the_chat_engine(tmp_path: Path) -> None:
-    """#1077: an Antigravity chat's page said "while Claude is working"."""
     path = tmp_path / "untether.toml"
-    ctx = _config_ctx("fu", config_path=path, engine="antigravity")
-    await ConfigCommand().handle(ctx)
-    text = _edited(ctx).text
-    assert "while Antigravity is working" in text
-    assert "Antigravity picks it up" in text
-    assert "Claude" not in text
     ctx = _config_ctx("fu", config_path=path)
     await ConfigCommand().handle(ctx)
     assert "while Claude is working" in _edited(ctx).text
@@ -1236,149 +1229,10 @@ async def test_996_unresolvable_cwd_never_steers(
     assert rb._FOLLOWUP_ANCHORS == {}
 
 
-# ── Antigravity (#981): steer through Untether's agy plugin ────────────────
-
-AGY_CID = "c752bf1f-9d83-49ad-8a16-e3ae862e6afb"
-AGY_TOKEN = ResumeToken(engine="antigravity", value=AGY_CID)
-
-
-@pytest.fixture
-def agy_gate_installed(monkeypatch: pytest.MonkeyPatch) -> None:
-    from untether.antigravity import gate_plugin, gate_server
-
-    gate_server._reset_for_tests()
-    monkeypatch.setattr(gate_plugin, "installed_ready", lambda: True)
-
-
-async def test_agy_steer_queues_into_the_running_gated_turn(
-    agy_gate_installed: None,
-) -> None:
-    from untether.antigravity import gate_server
-    from untether.events import EventFactory
-
-    gate = gate_server.GateRun(config_path=None, factory=EventFactory("antigravity"))
-    gate.set_conversation(AGY_CID)
-    gate_server._RUNS[gate.session_key] = gate
-    cfg = _cfg("steer")
-    ok = await _steer(cfg, engine="antigravity", token=AGY_TOKEN)
-    assert ok is True
-    assert _texts(cfg) == [STEERED_ACK]
-    (item,) = gate.steer_queue
-    assert item.text == "also the hostname"
-    # The anchor waits for the delivery note (or the run-end sweep).
-    assert item.command_uuid in rb._FOLLOWUP_ANCHORS
-
-
-async def test_agy_compact_is_never_steered(agy_gate_installed: None) -> None:
-    """#1114: agy's /compact is its own run on the conversation; steered
-    into a running turn it would reach the model as text. It queues."""
-    from untether.antigravity import gate_server
-    from untether.events import EventFactory
-
-    gate = gate_server.GateRun(config_path=None, factory=EventFactory("antigravity"))
-    gate.set_conversation(AGY_CID)
-    gate_server._RUNS[gate.session_key] = gate
-    cfg = _cfg("steer")
-    with structlog.testing.capture_logs() as logs:
-        ok = await _steer(
-            cfg,
-            engine="antigravity",
-            token=AGY_TOKEN,
-            override="steer",
-            text="/compact",
-        )
-    assert ok is False
-    assert not gate.steer_queue
-    assert _texts(cfg) == []
-    assert [log["reason"] for log in logs if log["event"] == "steer.skipped"] == [
-        "native_command"
-    ]
-    # Ordinary text still steers into the same turn.
-    assert await _steer(cfg, engine="antigravity", token=AGY_TOKEN) is True
-
-
-async def test_agy_steer_without_running_turn_queues(agy_gate_installed: None) -> None:
-    cfg = _cfg("steer")
-    running = {MessageRef(channel_id=CHAT, message_id=9): _Busy()}
-    ok = await _steer(
-        cfg, engine="antigravity", token=AGY_TOKEN, override="steer", running=running
-    )
-    assert ok is False
-    assert _texts(cfg) == [fallback_notice("no_live", "antigravity")]
-    assert "Antigravity" in _texts(cfg)[0] and "Claude" not in _texts(cfg)[0]
-
-
-async def test_agy_steer_without_plugin_says_how_to_install() -> None:
-    cfg = _cfg("steer")
-    running = {MessageRef(channel_id=CHAT, message_id=9): _Busy()}
-    ok = await _steer(
-        cfg, engine="antigravity", token=AGY_TOKEN, override="steer", running=running
-    )
-    assert ok is False
-    assert "untether agy-gate install" in _texts(cfg)[0]
-    # #1077: sent as HTML, so the command shows as code, not in backticks.
-    (call,) = cfg.exec_cfg.transport.send_calls
-    assert call["message"].extra.get("parse_mode") == "HTML"
-    assert "`" not in _texts(cfg)[0]
-    assert "<code>untether agy-gate install</code>" in _texts(cfg)[0]
-
-
-async def test_agy_steer_while_the_turn_is_starting_says_so(
-    agy_gate_installed: None,
-) -> None:
-    """#1077: a steer sent before agy reported its session (so before its
-    gate is bound) said "No running Antigravity turn" while a turn was
-    starting."""
-    cfg = _cfg("steer")
-    busy = _Busy()
-    busy.resume_ready = anyio.Event()  # type: ignore[attr-defined]
-    running = {MessageRef(channel_id=CHAT, message_id=9): busy}
-    with structlog.testing.capture_logs() as logs:
-        ok = await _steer(
-            cfg,
-            engine="antigravity",
-            token=AGY_TOKEN,
-            override="steer",
-            running=running,
-        )
-    assert ok is False
-    assert _texts(cfg) == [fallback_notice("starting", "antigravity")]
-    assert "still starting" in _texts(cfg)[0]
-    assert [log["reason"] for log in logs if log["event"] == "steer.fallback"] == [
-        "starting"
-    ]
-    # Once the run has reported its session, a missing gate is "no_live".
-    busy.resume_ready.set()  # type: ignore[attr-defined]
-    cfg = _cfg("steer")
-    await _steer(
-        cfg, engine="antigravity", token=AGY_TOKEN, override="steer", running=running
-    )
-    assert _texts(cfg) == [fallback_notice("no_live", "antigravity")]
-
-
-async def test_agy_steer_after_result_falls_back(agy_gate_installed: None) -> None:
-    from untether.antigravity import gate_server
-    from untether.events import EventFactory
-
-    gate = gate_server.GateRun(config_path=None, factory=EventFactory("antigravity"))
-    gate.set_conversation(AGY_CID)
-    gate.note_result()
-    cfg = _cfg("steer")
-    assert await _steer(cfg, engine="antigravity", token=AGY_TOKEN) is False
-    assert not gate.steer_queue
-
-
-def test_agy_steer_target_is_its_live_backend() -> None:
-    """#977: Antigravity's live backend (warm processes, switch off by
-    default) is its steer target; it delegates steer to the gate."""
+def test_steer_targets_are_live_backends() -> None:
     from untether import live_sessions
 
-    assert not live_sessions.supports_live_session("antigravity")
-    target = live_sessions.steer_backend("antigravity")
-    assert target is live_sessions.live_backend("antigravity")
-    assert target is not None and target.engine == "antigravity"
     assert live_sessions.steer_backend("claude") is live_sessions.live_backend("claude")
-    # #964: Codex's live-session backend (app-server) is its steer target.
     assert live_sessions.steer_backend("codex") is live_sessions.live_backend("codex")
     assert live_sessions.steer_backend("codex").engine == "codex"
     assert live_sessions.steer_backend("opencode") is None

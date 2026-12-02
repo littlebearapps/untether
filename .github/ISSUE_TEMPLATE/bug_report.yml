@@ -34,7 +34,6 @@ body:
         - Codex
         - OpenCode
         - Pi
-        - Antigravity CLI
         - Gemini CLI or Amp (deprecated, unsupported)
         - Multiple / N/A
     validations:

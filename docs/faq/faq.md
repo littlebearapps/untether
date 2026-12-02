@@ -10,7 +10,7 @@ description: "Common questions about Untether: installation, supported engines, 
 
 ## What is Untether?
 
-Untether is a Telegram bridge for AI coding agents. It runs on your computer (or a server you control) and forwards messages between Telegram and the agent CLI of your choice — Claude Code, Codex, OpenCode, Pi or Antigravity CLI. (Gemini CLI and Amp are still included, but deprecated and no longer supported.)
+Untether is a Telegram bridge for AI coding agents. It runs on your computer (or a server you control) and forwards messages between Telegram and the agent CLI of your choice — Claude Code, Codex, OpenCode, or Pi. (Gemini CLI and Amp are still included, but deprecated and no longer supported.)
 
 Your machine still does all the work. Untether is the wire between your phone and the agent, with progress streaming, interactive approval buttons, voice transcription, cost tracking, scheduled runs, and inline settings layered on top. The intent is simple: keep using the same agent you already use, but stop being chained to a terminal window when you want to walk the dog or watch the footy.
 
@@ -42,22 +42,19 @@ Untether supports five agent CLIs out of the box:
 - **[Codex](https://github.com/openai/codex)** — fast edits, shell commands, OpenAI subscription via ChatGPT login.
 - **[OpenCode](https://opencode.ai)** — 75+ providers via Models.dev, local model support. Untether supports the OpenCode 1.x CLI (`npm install -g opencode-ai@1`); OpenCode 2.x (`@opencode/cli`) isn't supported yet, and Untether refuses to start a run on it and tells you how to switch back.
 - **[Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent)** — multi-provider auth, conversational style.
-- **[Antigravity CLI](https://antigravity.google)** (`agy` 1.3.1 or newer) — Google's successor to Gemini CLI, supported as its own `antigravity` engine from v0.36.1: progress, resume, model and effort, a pre-run permission mode, background commands and subagents in the progress message, and quota and AI credits in `/usage`. Plan first works, and with Untether's agy plugin installed on the host (`untether agy-gate install`) **Ask me** sends Approve / Deny cards for its shell commands and other risky tools, its questions get buttons, and you can steer a running turn. It's a separate engine from the deprecated Gemini CLI, with its own sign-in and sessions. Guide: [Use Antigravity CLI](https://littlebearapps.com/help/untether/antigravity/). See [Can I use Antigravity CLI with my Google account?](#can-i-use-antigravity-cli-with-my-google-account) before you sign in.
 
 Two further engines are still included and still load, but are **deprecated and no longer supported** — no bug fixes, no testing, and they may be removed in a future release. Don't start new work on them:
 
-- **[Gemini CLI](https://github.com/google-gemini/gemini-cli)** — Google [retired Gemini CLI for individual accounts (free, Google AI Pro and Ultra) on 18 June 2026](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/) and replaced it with [Antigravity CLI](https://antigravity.google). Gemini CLI still works with paid Gemini API keys and Enterprise licences, and the engine still loads, but Untether no longer tests it or fixes bugs in it. Antigravity CLI is supported as its own `antigravity` engine (above).
+- **[Gemini CLI](https://github.com/google-gemini/gemini-cli)** — Google [retired Gemini CLI for individual accounts (free, Google AI Pro and Ultra) on 18 June 2026](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/). Gemini CLI still works with paid Gemini API keys and Enterprise licences, and the engine still loads, but Untether no longer tests it or fixes bugs in it.
 - **[Amp](https://ampcode.com)** — Untether's Amp integration is no longer maintained. Amp remotely refuses clients it considers out of date, and Untether does not track that cadence, so a working setup can stop working without notice. This is a decision about our integration, not about Amp itself.
+
+[Antigravity CLI](https://antigravity.google) (`antigravity` / `agy`) support was removed in v0.36.2 ([#1454](https://github.com/littlebearapps/untether/issues/1454)) due to Terms of Service and account-blocking risk; use Antigravity's official native [Remote Control](https://antigravity.google/docs/remote-control/) instead.
 
 You can switch between engines per-message by prefixing with `/<engine>` (e.g. `/claude`, `/codex`). Each chat or topic can also have its own default engine. The full per-engine feature matrix is in the [engine compatibility reference](https://github.com/littlebearapps/untether/blob/master/docs/reference/runners/index.md#engine-compatibility).
 
-## Can I use Antigravity CLI with my Google account?
+## Why was Antigravity CLI support removed?
 
-You can, but we recommend a Gemini API key or a Gemini Enterprise sign-in instead. Google's [Antigravity terms](https://antigravity.google/terms) say: "Using third party software, tools, or services to access the Service (e.g. using OpenClaw with Antigravity OAuth) is a breach of this Agreement. Such actions may be grounds for suspension or termination of your Antigravity and/or Gemini CLI accounts." Google's [Antigravity FAQ](https://antigravity.google/docs/faq) recommends "a Gemini Enterprise or Google AI Studio API key" for third-party coding agents.
-
-Untether runs Google's own `agy` binary on your machine and never reads or reuses your Google credentials, but it is still third-party software driving the CLI, and Google does block accounts. If you use a Google account sign-in anyway, you accept that risk for that account; Untether shows a one-time notice in each chat that does. This isn't legal advice.
-
-The two recommended routes: set `"modelProvider": "gemini"` in agy's settings file and `GEMINI_API_KEY` in Untether's environment (billed per token by Google), or use `AGY_ADC_AUTH=true` with Google Cloud credentials. Steps are in [Switch engines](https://littlebearapps.com/help/untether/switch-engines/#antigravity-cli), and day-to-day use is in [Use Antigravity CLI](https://littlebearapps.com/help/untether/antigravity/).
+Antigravity CLI (`antigravity` / `agy`) support was dropped in v0.36.2 ([#1454](https://github.com/littlebearapps/untether/issues/1454)). Driving `agy` through a third-party bridge sits in a Terms of Service grey area with account-blocking risk, and `agy` now ships official native [Remote Control](https://antigravity.google/docs/remote-control/) for compliant remote usage (running `agy` inside `tmux` or a `systemd` wrapper is enough).
 
 ## Do I need an API key to use Untether?
 
@@ -65,7 +62,7 @@ In most cases, no. Untether uses whatever authentication your agent CLI already 
 
 The two [deprecated engines](#which-ai-coding-agents-does-untether-support) are the exception: Gemini CLI no longer authenticates individual or free Google accounts at all (upstream EOL, 18 June 2026), and Amp requires a current client that Untether does not track. Both fail with an authentication or version error rather than falling back to anything — Untether never silently reroutes a run to a different provider.
 
-API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.) are only needed if you specifically want API billing instead of a subscription, or for engines that don't offer subscription auth (e.g. some OpenCode providers). Antigravity CLI is the case where we recommend a key (`GEMINI_API_KEY`) or an Enterprise sign-in over a personal Google sign-in — see [the question above](#can-i-use-antigravity-cli-with-my-google-account). Untether doesn't run any models itself — it spawns the agent CLI as a subprocess. For Claude it also reads your subscription quota from Anthropic using Claude Code's existing login (only for `/usage` and the opt-in quota footer), so there's nothing extra to set up.
+API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.) are only needed if you specifically want API billing instead of a subscription, or for engines that don't offer subscription auth (e.g. some OpenCode providers). Untether doesn't run any models itself — it spawns the agent CLI as a subprocess. For Claude it also reads your subscription quota from Anthropic using Claude Code's existing login (only for `/usage` and the opt-in quota footer), so there's nothing extra to set up.
 
 The one exception is voice transcription: Untether ships with optional Whisper-via-Groq support. That's a separate API key (`voice_transcription_api_key`) which is masked in logs as `SecretStr` and only sent to your configured transcription endpoint — as are credentials embedded in a configured URL (`https://user:pass@host/v1`), which are masked in every log line.
 

@@ -38,7 +38,7 @@ _run_trigger_source: ContextVar[str | None] = ContextVar(
 
 
 # #981: the run's ``RunContext`` (project / branch), so a runner can record
-# where a pending decision (an Antigravity plan card) has to run when the
+# where a pending decision (a plan card) has to run when the
 # user answers it later.
 _run_context: ContextVar[RunContext | None] = ContextVar(
     "untether_run_context", default=None

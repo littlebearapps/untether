@@ -309,8 +309,6 @@ def audit_runtime_permission_modes(
 # ``[triggers] webhook_defaults = "strict"`` (#1118) is what changes behaviour.
 
 CLAUDE_BYPASS_MODE = "bypassPermissions"
-ANTIGRAVITY_ENGINE = "antigravity"
-ANTIGRAVITY_FULL_MODE = "full"
 # Pre-approving any of these on a webhook lets a payload-built prompt run
 # shell commands or change files with nobody asked.
 RISKY_PREAPPROVED_TOOLS: tuple[str, ...] = ("Bash", "Edit", "Write")
@@ -322,8 +320,8 @@ WEBHOOK_PREAPPROVED_TOOLS = "trigger.webhook.preapproved_tools"
 _RISK_NOTES: dict[str, str] = {
     CRON_INHERITS_BYPASS: (
         "this cron inherits a mode that skips approvals from the chat's"
-        " permission mode or untether.toml (Claude keeps it; Antigravity runs it as"
-        " Workspace); set permission_mode on the cron to make the choice"
+        " permission mode or untether.toml (Claude keeps it); set"
+        " permission_mode on the cron to make the choice"
         " explicit (a future release stops crons inheriting it, #1118)"
     ),
     WEBHOOK_NO_PROJECT: (
@@ -362,7 +360,6 @@ class TriggerEngineDefaults:
     claude_allowed_tools: tuple[str, ...] = ()
     # #749/#1145: an explicit `allowed_tools` key is sent in prompting modes.
     claude_allowed_tools_explicit: bool = False
-    antigravity_mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -490,17 +487,6 @@ def _cron_bypass_risk(
         if mode != CLAUDE_BYPASS_MODE:
             return None
         outcome = "runs_with_bypass"
-    elif engine == ANTIGRAVITY_ENGINE:
-        if own is not None:
-            return None
-        if pref is not None:
-            mode, origin = pref, "chat"
-        else:
-            mode, origin = defaults.antigravity_mode, "engine_config"
-        if mode != ANTIGRAVITY_FULL_MODE:
-            return None
-        # agy's own guard (REVIEW M3) already runs it as Workspace.
-        outcome = "runs_as_workspace"
     else:
         return None
     return TriggerRisk(
