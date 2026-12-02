@@ -47,6 +47,8 @@ _ENV = (
     "FAKE_CLAUDE_BG_PATCH",
     # #928
     "FAKE_CLAUDE_NO_QUERY_INIT",
+    # #1449
+    "FAKE_CLAUDE_RESUME_NO_QUERY",
 )
 
 
@@ -239,6 +241,60 @@ async def test_resume_guard_absorbs_stopped_notification_zero_turn_result() -> N
     assert completed[0].answer == "4"  # the real answer, not the 0-turn result
     absorbed = [e for e in logs if e["event"] == "claude.resume_guard.absorbed"]
     assert len(absorbed) == 1 and absorbed[0]["total_cost_usd"] == 0.05
+
+
+async def test_1449_resume_guard_absorbs_no_query_flush_after_stopped_replay() -> None:
+    """#1449: on resume after a killed turn the CLI answers two queued task
+    notifications before the user's prompt — the stopped replay (0-turn
+    result) and a no-query result (``origin.kind`` task-notification). Neither
+    is the answer: the run's one CompletedEvent must be the real turn's."""
+    os.environ["FAKE_CLAUDE_RESUME_NO_QUERY"] = "1"
+    with capture_logs() as logs:
+        events = await _collect(
+            "resume_after_killed_task",
+            until=1,
+            resume=ResumeToken(engine=ENGINE, value=SID),
+        )
+    completed = [e for e in events if isinstance(e, CompletedEvent)]
+    assert len(completed) == 1
+    assert completed[0].answer == "4"
+    assert completed[0].usage["num_turns"] == 1
+    absorbed = [e for e in logs if e["event"] == "claude.resume_guard.absorbed"]
+    assert [e["no_query"] for e in absorbed] == [False, True]
+
+
+def test_1449_absorb_predicate_keeps_genuine_empty_resume() -> None:
+    """A 0-turn result that is not the CLI's no-query shape (no
+    task-notification ``origin``) after the one stopped replay is still the
+    #596 genuine empty result — never absorbed."""
+    from untether.schemas import claude as claude_schema
+
+    state = claude_mod.ClaudeStreamState()
+    state.resumed = True
+    state.stopped_notification_pre_output = True
+    state.absorbed_results = 1
+
+    def _res(origin: Any) -> Any:
+        return claude_schema.StreamResultMessage(
+            subtype="success",
+            duration_ms=2,
+            duration_api_ms=0,
+            is_error=False,
+            num_turns=0,
+            session_id=SID,
+            result="",
+            origin=origin,
+        )
+
+    assert claude_mod._should_absorb_resume_result(
+        _res({"kind": "task-notification"}), state
+    )
+    assert not claude_mod._should_absorb_resume_result(_res(None), state)
+    assert not claude_mod._should_absorb_resume_result(_res({"kind": "user"}), state)
+    state.resumed = False
+    assert not claude_mod._should_absorb_resume_result(
+        _res({"kind": "task-notification"}), state
+    )
 
 
 async def test_resume_guard_not_applied_to_fresh_runs() -> None:

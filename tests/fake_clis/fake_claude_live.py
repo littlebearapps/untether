@@ -1264,6 +1264,10 @@ def scenario_resume_after_killed_task(first: dict) -> None:
         global _cost
         _cost = 0.05  # previous process's session total (F12)
         result("", turns=0, delta=0.0, api_ms=0)
+        if os.environ.get("FAKE_CLAUDE_RESUME_NO_QUERY") == "1":
+            # #1449: a second notification answered together with the first
+            # (e.g. a killed background shell) gets the empty no-query result.
+            _no_query_result()
     init()
     text("4")
     result("4")

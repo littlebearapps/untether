@@ -8198,7 +8198,16 @@ def _should_absorb_resume_result(
     ``task_notification{status: stopped}`` and answers it with a synthetic
     0-turn result (~0.3 s, ``duration_api_ms == 0``) — only then does it run
     the real turn. That first result is not the answer. At most once per run:
-    a second 0-turn result is a genuine empty result."""
+    a second 0-turn result is a genuine empty result — unless the CLI marks
+    it as a no-query result (#1449: several queued notifications answered
+    together before the user's prompt, ``origin.kind`` task-notification)."""
+    if (
+        state.resumed
+        and state.completed_turns == 0
+        and not state.turn_compactions
+        and _is_no_query_result(event)
+    ):
+        return True
     return (
         state.resumed
         and state.completed_turns == 0
@@ -8770,6 +8779,7 @@ def translate_claude_event(
             "claude.resume_guard.absorbed",
             session_id=event.session_id,
             total_cost_usd=event.total_cost_usd,
+            no_query=_is_no_query_result(event),
         )
         return []
 
