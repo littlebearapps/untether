@@ -96,6 +96,7 @@ def _isolated_codex_reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(codex_reads, "WARMUP_ENABLED", False)
     # #964: build_runner sets the app-server steer flag; restore it per test.
     monkeypatch.setattr(codex_app_server, "APP_SERVER_ACTIVE", False)
+    monkeypatch.setattr(codex_app_server, "SPAWN_EXTRA_ARGS", None)  # #1450
     codex_reads.reset_caches()
     yield
     codex_reads.reset_caches()

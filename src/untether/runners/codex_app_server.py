@@ -437,6 +437,13 @@ APP_SERVER_ACTIVE = False
 STEER_RESPONSE_S = 5.0
 # #964-3a: the same bound for a follow-up turn/start.
 FOLLOWUP_RESPONSE_S = 5.0
+# #1447: the bridge delivers a final while the reader is parked at its
+# ``yield`` (two 60 s bounds), so nothing reads Codex's answers meanwhile. A
+# follow-up waits up to this long for the reader before it writes.
+READER_HOLD_S = 125.0
+# #1450: set by ``codex.build_runner``: the extra_args a spawn uses now (None
+# until built). A live session spawned with others is respawned.
+SPAWN_EXTRA_ARGS: tuple[str, ...] | None = None
 _TURN_EXITED = "codex app-server exited before the turn finished"
 _SYSTEM_ERROR_NOTE = (
     "Codex reported a system error on this thread; the turn may not finish."
@@ -745,6 +752,9 @@ class AppServerRunState(CodexRunState):
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     spawn_options: Any = None
     spawn_cwd: Path | None = None
+    extra_args: tuple[str, ...] = ()  # #1450: the spawn's
+    # #1447: since when the reader is parked at its ``yield`` (None: reading).
+    held_since: float | None = None
     spawned_at: float = field(default_factory=time.monotonic)
     idle_grace_s: float = 60.0
     live_max_s: float = 14400.0
@@ -882,6 +892,23 @@ def _needs_mode_reset(state: AppServerRunState) -> bool:
     return not state.experimental and state.thread_id in _PLAN_THREADS
 
 
+def _respawn_needed(state: AppServerRunState) -> bool:
+    """A live follow-up can't go into this process: its thread is stuck in
+    Plan mode (D1), or ``extra_args`` changed since spawn (#1450)."""
+    return _needs_mode_reset(state) or (
+        SPAWN_EXTRA_ARGS is not None and state.extra_args != SPAWN_EXTRA_ARGS
+    )
+
+
+def _reader_held(state: AppServerRunState) -> bool:
+    """#1447: the bridge holds the reader (bounded), so an answer to a
+    follow-up's ``config/read`` or ``turn/start`` would go unread."""
+    return (
+        state.held_since is not None
+        and time.monotonic() - state.held_since < READER_HOLD_S
+    )
+
+
 def _collab_mode(state: AppServerRunState, mode: str) -> dict[str, Any]:
     """``turn/start.collaborationMode`` (experimental). ``settings.model``
     is required; the effort goes here because the field takes precedence
@@ -997,6 +1024,7 @@ class CodexAppServerRunner(CodexRunner):
         if state.live_mode:
             state.spawn_options = run_options
             state.spawn_cwd = get_run_base_dir()  # #996
+        state.extra_args = tuple(self.extra_args)
         args = [*self.extra_args, "app-server", "--listen", "stdio://"]
         state.argv = list(args)
         return args
@@ -1119,7 +1147,11 @@ class CodexAppServerRunner(CodexRunner):
                             logger=logger,
                             pid=pid,
                         ):
-                            yield evt
+                            state.held_since = time.monotonic()
+                            try:
+                                yield evt
+                            finally:
+                                state.held_since = None
                     state.inbound = None
                     while state.outbox and (
                         state.live_mode or not stream.did_emit_completed
@@ -3375,16 +3407,22 @@ async def inject_when_idle(
         state = _live(session_id)
         if state is None or not _accepting(state):
             return False
-        if not _expire_stale_start(state) and _is_idle(state):
+        if (
+            not _expire_stale_start(state)
+            and _is_idle(state)
+            and not _reader_held(state)
+        ):
             async with state.lock:
                 if not _accepting(state):
                     return False
-                if _is_idle(state):
+                if _is_idle(state) and not _reader_held(state):
                     if await _trust_drift(state) is not None:
                         close_reason = "trust_changed"
                         break
-                    if not APP_SERVER_ACTIVE or (
-                        recheck is not None and not await recheck()
+                    if (
+                        not APP_SERVER_ACTIVE
+                        or _respawn_needed(state)
+                        or (recheck is not None and not await recheck())
                     ):
                         close_reason = "options_changed"
                         break
@@ -3435,7 +3473,7 @@ async def steer_into_session(
             if _is_idle(state):
                 if (
                     run_options is not _UNSET and run_options != state.spawn_options
-                ) or _needs_mode_reset(state):  # #965 D1
+                ) or _respawn_needed(state):  # #965 D1, #1450
                     return "options_changed"
                 if cwd is not _UNSET and cwd != state.spawn_cwd:
                     logger.info(
@@ -3448,6 +3486,10 @@ async def steer_into_session(
                         cwd=None if cwd is None else str(cwd),
                     )
                     return "options_changed"
+                if _reader_held(state):
+                    # #1447: its answers would go unread; the queue path
+                    # waits for the reader, then writes it.
+                    return "result_pending"
                 trust_changed = await _trust_drift(state) is not None
                 if not trust_changed:
                     outcome = await start_followup(

@@ -242,6 +242,7 @@ def test_app_server_allows_its_own_options(tmp_path: Path) -> None:
     args = ["-c", "notify=[]", "--enable", "x", "--disable", "y", "--strict-config"]
     runner = build_runner({"transport": "app-server", "extra_args": args}, tmp_path)
     assert runner.extra_args == args
+    assert tuple(args) == gate.SPAWN_EXTRA_ARGS  # #1450: live sessions compare it
     # The #209 deny list still applies to -c values.
     with pytest.raises(BlockedExtraArgsError):
         build_runner(

@@ -318,9 +318,10 @@ class _CodexLive:
         if not cas.APP_SERVER_ACTIVE:
             return "options_changed"
         # #965 D1: a stable process can't take its thread out of Plan mode;
-        # the message resumes on one that can.
+        # #1450: or it was spawned with other extra_args. The message resumes
+        # on a fresh one.
         live = self._live(session_id)
-        if live is not None and cas._needs_mode_reset(live):
+        if live is not None and cas._respawn_needed(live):
             return "options_changed"
         return None
 

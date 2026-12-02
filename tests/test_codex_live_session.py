@@ -935,3 +935,189 @@ async def test_1425_followup_turn_carries_its_lead_time(
     assert start.phase == "started" and start.reason == "followup"
     assert start.started_ago_s is not None and start.started_ago_s >= 0.5
     assert end.started_ago_s is None
+
+
+# --- #1447: the bridge holds the reader while it delivers a final -----------
+
+
+class _HoldingRun(LiveRun):
+    """The bridge's early-final delivery (``on_completed`` /
+    ``on_delivered``, up to 60 s each) runs inside its pull loop, so the
+    reader is parked at its ``yield`` and reads nothing meanwhile."""
+
+    def __init__(self, runner: Any, hold_s: float) -> None:
+        super().__init__(runner)
+        self.hold_s = hold_s
+        self.released = anyio.Event()
+
+    async def consume(self) -> None:
+        try:
+            with self.scope:
+                agen = self.runner.run("hello", RESUME)
+                try:
+                    async for evt in agen:
+                        self.events.append(evt)
+                        if isinstance(evt, CompletedEvent):
+                            await anyio.sleep(self.hold_s)
+                            self.released.set()
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await agen.aclose()
+        finally:
+            self.done.set()
+
+
+async def _held_ask(fake: Fake, body: Any, hold_s: float) -> _HoldingRun:
+    run = _HoldingRun(_live_runner(fake), hold_s)
+    with apply_run_options(_ASK), anyio.fail_after(30):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run.consume)
+            await run.until(_completed_run)
+            await body(run)
+            await run.close()
+    return run
+
+
+@pytest.mark.anyio
+async def test_1447_followup_waits_for_the_reader_during_final_delivery(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A follow-up sent while the previous final is still being delivered
+    (longer than the 5 s answer bound) waits for the reader, instead of
+    failing its trust re-read as ``unverifiable`` and respawning."""
+    monkeypatch.setattr(gate, "FOLLOWUP_RESPONSE_S", 0.3)
+    trusted = {"projects": {str(project): {"trust_level": "trusted"}}}
+    fake = Fake(tmp_path, config=trusted)
+
+    async def body(run: LiveRun) -> None:
+        with capture_logs() as logs:
+            assert await BACKEND.inject_when_idle(THREAD, "x", command_uuid="f1")
+            await run.until(_turn_done(2))
+        assert _events(logs, "codex.live_session.trust_changed") == []
+        assert _events(logs, "codex.live_session.stdin_closed") == []
+
+    await _held_ask(fake, body, hold_s=1.0)
+    assert len(fake.requests("turn/start")) == 2
+
+
+@pytest.mark.anyio
+async def test_1447_idle_steer_during_final_delivery_goes_to_the_queue(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Steer mode: while the reader is held, an idle steer isn't written (its
+    answer couldn't be read); ``result_pending`` hands it to the queue path,
+    which waits, and the session stays live."""
+    monkeypatch.setattr(gate, "FOLLOWUP_RESPONSE_S", 0.3)
+    trusted = {"projects": {str(project): {"trust_level": "trusted"}}}
+    fake = Fake(tmp_path, config=trusted)
+
+    async def body(run: _HoldingRun) -> None:
+        with capture_logs() as logs:
+            assert await BACKEND.steer(THREAD, "y", command_uuid="s1") == (
+                "result_pending"
+            )
+            assert await BACKEND.inject_when_idle(THREAD, "y", command_uuid="s1")
+            await run.until(_turn_done(2))
+        assert run.released.is_set()
+        assert _events(logs, "codex.live_session.trust_changed") == []
+        assert _events(logs, "codex.live_session.stdin_closed") == []
+
+    await _held_ask(fake, body, hold_s=1.0)
+    assert len(fake.requests("turn/start")) == 2
+
+
+# --- #1450: a hot-reloaded extra_args respawns the live session --------------
+
+
+@pytest.mark.anyio
+async def test_1450_extra_args_changed_closes_the_idle_session(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``[engines.codex] extra_args`` changed since spawn (a hot reload): the
+    follow-up isn't written into the process started with the old argv; the
+    idle session closes (``options_changed``) and the message resumes."""
+    fake = Fake(tmp_path)
+    job = ThreadJob(chat_id=1, user_msg_id=2, text="TWO", resume_token=RESUME)
+
+    async def body(run: LiveRun) -> None:
+        assert run.state.extra_args == ()
+        monkeypatch.setattr(gate, "SPAWN_EXTRA_ARGS", ("-c", "notify=[]"))
+        assert BACKEND.pre_inject_close_reason(THREAD) == "options_changed"
+        with capture_logs() as logs:
+            assert await inject_live_followup(job) is False
+            with anyio.fail_after(5):
+                await run.done.wait()
+        closed = _events(logs, "codex.live_session.stdin_closed")
+        assert [e["reason"] for e in closed] == ["options_changed"]
+
+    await _live(fake, body)
+    assert len(fake.requests("turn/start")) == 1
+
+
+@pytest.mark.anyio
+async def test_1450_extra_args_changed_while_waiting_closes_under_the_lock(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reload lands after the pre-inject check: the check under the lock,
+    just before the write, still refuses it."""
+    fake = Fake(tmp_path)
+
+    async def body(run: LiveRun) -> None:
+        monkeypatch.setattr(gate, "SPAWN_EXTRA_ARGS", ("-c", "notify=[]"))
+        assert await BACKEND.inject_when_idle(THREAD, "x", command_uuid="f1") is False
+        with anyio.fail_after(5):
+            await run.done.wait()
+
+    await _live(fake, body)
+    assert len(fake.requests("turn/start")) == 1
+
+
+@pytest.mark.anyio
+async def test_1450_unchanged_extra_args_reuse_the_session(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = Fake(tmp_path)
+    job = ThreadJob(chat_id=1, user_msg_id=2, text="TWO", resume_token=RESUME)
+
+    async def body(run: LiveRun) -> None:
+        monkeypatch.setattr(gate, "SPAWN_EXTRA_ARGS", ())
+        assert BACKEND.pre_inject_close_reason(THREAD) is None
+        assert await inject_live_followup(job) is True
+        await run.until(_turn_done(2))
+
+    await _live(fake, body)
+    assert len(fake.requests("turn/start")) == 2
+
+
+@pytest.mark.anyio
+async def test_1450_idle_steer_with_changed_extra_args_is_options_changed(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = Fake(tmp_path)
+
+    async def body(run: LiveRun) -> None:
+        monkeypatch.setattr(gate, "SPAWN_EXTRA_ARGS", ("-c", "notify=[]"))
+        assert await BACKEND.steer(THREAD, "y", command_uuid="s1") == (
+            "options_changed"
+        )
+
+    await _live(fake, body)
+    assert len(fake.requests("turn/start")) == 1
