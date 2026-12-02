@@ -18,7 +18,7 @@ type MessageKind = Literal[
 ]
 
 # Last CLI the committed schema fixture was derived from.
-PROBED_APP_SERVER_VERSION = "0.171.0"
+PROBED_APP_SERVER_VERSION = "0.172.0"
 # Oldest CLI the app-server transport was tested with; named in the gate's
 # refusal only. The gate itself detects support from the schema, never by
 # comparing versions.
@@ -100,6 +100,7 @@ CODEX_APP_SERVER_TYPES: dict[str, tuple[str, ...]] = {
         "imageView",
         "contextCompaction",
         "sleep",
+        "subAgentActivity",
     ),
     "Turn": (),
     "TurnError": (),
@@ -279,6 +280,17 @@ class SleepItem(_Wire):
     type: str = "sleep"
 
 
+class SubAgentActivityItem(_Wire):
+    """#1448: codex-cli 0.172's sub-agent lifecycle row (``kind``: started,
+    interacted, interrupted, completed)."""
+
+    id: str
+    kind: str = ""
+    agent_path: str = ""
+    agent_thread_id: str = ""
+    type: str = "subAgentActivity"
+
+
 class GenericItem(_Wire):
     """An item type Untether doesn't model, or one that no longer decodes."""
 
@@ -298,6 +310,7 @@ type ThreadItem = (
     | ImageViewItem
     | ContextCompactionItem
     | SleepItem
+    | SubAgentActivityItem
     | GenericItem
 )
 
@@ -312,6 +325,7 @@ THREAD_ITEM_TYPES: dict[str, type[_Wire]] = {
     "imageView": ImageViewItem,
     "contextCompaction": ContextCompactionItem,
     "sleep": SleepItem,
+    "subAgentActivity": SubAgentActivityItem,
 }
 
 

@@ -1,5 +1,5 @@
 {
- "codex_version": "0.171.0",
+ "codex_version": "0.172.0",
  "subset": {
   "client_notification initialized": {
    "names": {},
@@ -147,6 +147,7 @@
     "params.config": "S",
     "params.cwd": "S",
     "params.daybreakEnabled": "E",
+    "params.daybreakProgramPropagationEnrolled": "E",
     "params.developerInstructions": "S",
     "params.dynamicTools": "E",
     "params.environments": "E",
@@ -705,6 +706,18 @@
    "names": {
     "durationMs": "S",
     "id": "S",
+    "type": "S"
+   },
+   "tier": "S"
+  },
+  "type ThreadItem.subAgentActivity": {
+   "names": {
+    "agentPath": "S",
+    "agentThreadId": "S",
+    "id": "S",
+    "kind": "S",
+    "model": "S",
+    "reasoningEffort": "S",
     "type": "S"
    },
    "tier": "S"

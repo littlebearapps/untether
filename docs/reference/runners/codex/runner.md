@@ -96,7 +96,7 @@ that, never a version comparison, to decide whether a CLI can run the app-server
 - **Subset.** `runners/codex_app_server.schema_subset()` reduces both bundles to `{key: {tier, names}}`: a method's
   params (`params.*`) and response (`result.*`) property names, a type's properties, an enum's values. Anything in
   the stable bundle is `S`; anything only in the experimental bundle is `E`.
-- **Fixture.** `tests/fixtures/codex_app_server/schema-subset-0.171.0.json` (codex-cli 0.171.0, 2026-11-23), written
+- **Fixture.** `tests/fixtures/codex_app_server/schema-subset-0.172.0.json` (codex-cli 0.172.0, 2026-12-02; [#1448](https://github.com/littlebearapps/untether/issues/1448) added `subAgentActivity`), written
   by `scripts/codex_app_server_schema_subset.py`. `tests/test_codex_app_server_schema.py` (CI) checks the contract
   against it; `tests/test_codex_app_server_drift.py` (lba-1 only) regenerates both bundles from the installed CLI and
   fails when a fixture method, field, variant or enum value is removed or changes tier. The same file runs one
