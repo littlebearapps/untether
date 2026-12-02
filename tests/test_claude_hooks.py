@@ -1205,9 +1205,9 @@ def _hooked_final(answer: str, followup: str) -> tuple[str, list[Any]]:
 @pytest.mark.parametrize(
     ("items", "words", "verbatim", "every"),
     [
-        (30, 6, 14, 3),  # 30 lines, 14 verbatim, ~0.8 similar (lba-web case)
-        (9, 30, 1, 5),  # 9 long lines, 1 verbatim (souliv-web case)
-        (27, 7, 26, 3),  # 27 lines, 26 verbatim (nathanschram case)
+        (30, 6, 14, 3),  # 30 lines, 14 verbatim, ~0.8 similar (case 1)
+        (9, 30, 1, 5),  # 9 long lines, 1 verbatim (case 2)
+        (27, 7, 26, 3),  # 27 lines, 26 verbatim (case 3)
     ],
 )
 def test_1446_reworded_restatement_is_shown_once(
@@ -1240,3 +1240,29 @@ def test_1446_partial_restatement_keeps_its_new_lines() -> None:
     final, _ = _hooked_final(answer, f"{half}\n\n{new}")
     assert final.startswith(answer)
     assert final.endswith(new)
+
+
+def test_1446_reordered_reworded_restatement_is_shown_once() -> None:
+    # Claude also reorders when it restates (the live dev-bot case shared
+    # only ~62 % of words in order but ~74 % in any order).
+    answer = _summary(30, 6)
+    lines = _reword(answer, 0, 4).splitlines()
+    followup = "\n".join([lines[0], *reversed(lines[1:])]) + "\n\nLogged."
+    final, logs = _hooked_final(answer, followup)
+    assert final == followup
+    assert _hook_logs(logs, "claude.stop_hook.answer_kept")[0]["restated"] is True
+
+
+def test_1446_same_template_different_content_is_not_a_restatement() -> None:
+    answer = _summary(20, 6)
+    other = "\n".join(
+        ["## Summary"]
+        + [
+            f"- Item {i}: {_VERBS[(i + 3) % 8]} the queue worker, shard{i} "
+            f"retry{i} window{i} token{i} limit{i} region{i}."
+            for i in range(20)
+        ]
+    )
+    final, logs = _hooked_final(answer, other)
+    assert final.startswith(answer)
+    assert _hook_logs(logs, "claude.stop_hook.answer_kept")[0]["restated"] is False

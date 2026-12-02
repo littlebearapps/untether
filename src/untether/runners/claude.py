@@ -7,9 +7,9 @@ to prevent deadlock when keeping stdin open for control responses.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
-import difflib
 import functools
 import json
 import os
@@ -8706,14 +8706,15 @@ def _close_no_query_turn(
 
 def _restates(followup: str, answer: str) -> bool:
     """#1446: True when ``followup`` is the whole ``answer`` again, reworded:
-    at least 70 % of the words of each, in order, are shared. Measured restated
-    summaries share 75 to 97 %; a short new line, a partial restatement and a
-    restatement that drops much of the answer stay below."""
+    at least 65 % of the longer text's words also occur in the other, in any
+    order (Claude reorders as well as rewords). A live restated summary
+    shared 74 %; unrelated same-topic texts share under 50 %, and a short
+    new line or a partial restatement stays well below."""
     a, f = re.findall(r"\w+", answer.lower()), re.findall(r"\w+", followup.lower())
     if not a or not f:
         return False
-    blocks = difflib.SequenceMatcher(None, a, f, autojunk=False).get_matching_blocks()
-    return sum(b.size for b in blocks) >= 0.7 * max(len(a), len(f))
+    shared = sum((collections.Counter(a) & collections.Counter(f)).values())
+    return shared >= 0.65 * max(len(a), len(f))
 
 
 def _drop_restated(followup: str, answer: str) -> str:
