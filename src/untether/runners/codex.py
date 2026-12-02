@@ -1431,6 +1431,8 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
 
     # #964: steer needs app-server; exec keeps "Steer isn't supported".
     codex_app_server.APP_SERVER_ACTIVE = app_server
+    # #1450: a live session spawned with other extra_args is respawned.
+    codex_app_server.SPAWN_EXTRA_ARGS = tuple(extra_args)
     if app_server:
         runner = codex_app_server.CodexAppServerRunner(
             codex_cmd=codex_cmd, extra_args=extra_args
