@@ -13,6 +13,10 @@ FILE_PATH=$(echo "$INPUT" | jq -r '.tool_input.file_path // ""' 2>/dev/null)
 [ -z "$FILE_PATH" ] && echo '{}' && exit 0
 # Normalise `.`, `..`, `//` and symlinks so .claude/./settings.json can't slip past the patterns below.
 FILE_PATH=$(realpath -m -- "$FILE_PATH" 2>/dev/null || echo "$FILE_PATH")
+# Only this repo's settings file registers the hooks (#940); another project's
+# (an engine test project) isn't protected. Without CLAUDE_PROJECT_DIR, ROOT is
+# empty and every path counts, as before.
+ROOT=$(realpath -m -- "${CLAUDE_PROJECT_DIR:-/}" 2>/dev/null || echo /); ROOT=${ROOT%/}
 
 # Helper: emit the current Claude Code PreToolUse deny shape (2026+).
 # Legacy {"decision":"block",...} is silently ignored. See:
@@ -38,7 +42,7 @@ case "$FILE_PATH" in
   "$HOME/.claude/settings.json")
     : # user-level settings — only the disableAllHooks check below applies
     ;;
-  */.claude/settings.json | .claude/settings.json | */.claude/hooks.json | .claude/hooks.json)
+  "$ROOT"/*.claude/settings.json | "$ROOT"/*.claude/hooks.json)
     deny "🛑 RELEASE GUARD: .claude/settings.json is protected.\n\nIt registers the release guard hooks (#915). Hook configuration must be edited manually by Nathan. Personal settings (permissions, plugins) belong in .claude/settings.local.json."
     ;;
 esac

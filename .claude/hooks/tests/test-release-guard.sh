@@ -67,6 +67,8 @@ git -C "$TMP/repo" remote add origin https://github.com/littlebearapps/untether.
 git -C "$TMP" init -q other
 git -C "$TMP/other" remote add origin https://github.com/littlebearapps/other.git
 cd "$TMP/repo" || exit 2
+# The hooks treat paths outside $CLAUDE_PROJECT_DIR as another project's (#940).
+export CLAUDE_PROJECT_DIR="$TMP/repo"
 
 PASS=0
 FAIL=0
@@ -109,6 +111,8 @@ bash_check "git push origin @"                            deny
 bash_check "git push origin \"HEAD\""                     deny
 bash_check "git push -u origin feature/x"                 allow
 cd "$TMP/repo" || exit 2
+# The hooks treat paths outside $CLAUDE_PROJECT_DIR as another project's (#940).
+export CLAUDE_PROJECT_DIR="$TMP/repo"
 # After cd / git -C the hook can't see the branch: a push needs a target
 bash_check "cd ../onmaster && git push"                   deny
 bash_check "git -C ../onmaster push"                      deny
@@ -213,6 +217,47 @@ bash_check "systemctl --user status untether"             allow
 bash_check "scripts/staging.sh install 0.36.0rc1 && systemctl --user restart untether" allow
 bash_check "uv run pytest"                                allow
 
+echo "== release-guard.sh: restart + settings matchers (#940) =="
+# Text that only mentions a restart is not a restart.
+bash_check 'grep -rn "systemctl --user restart untether" docs/ src/' allow
+bash_check "grep -rnE 'systemctl.*restart.*untether' ~/.untether/logs" allow
+check "heredoc HANDOVER naming the restart" allow release-guard.sh "$(bash_in $'cat > incoming/HANDOVER.md <<\'EOF\'\nNever run systemctl --user restart untether from a session.\nEOF')"
+bash_check "echo systemctl --user restart untether"       allow
+bash_check "printf '%s\n' \"then: systemctl --user restart untether\"" allow
+bash_check 'git commit -m "docs: never systemctl --user restart untether from a session"' allow
+bash_check "systemctl --user restart untether-dev && journalctl --user -u untether -n 50" allow
+# Real restarts, through wrappers and separators, still ask.
+bash_check "sudo -E systemctl --user restart untether.service" ask
+bash_check "cd ~/untether && systemctl --user restart untether" ask
+bash_check "bash -c 'systemctl --user restart untether'"  ask
+bash_check 'out=$(systemctl --user restart untether)'     ask
+bash_check "ssh nsd systemctl --user restart untether"    ask
+bash_check "watch -n 60 systemctl --user restart untether" ask
+check "restart split by a line continuation" ask release-guard.sh "$(bash_in $'systemctl --user \\\n  restart untether')"
+# Settings file: only writes to this repo's file count.
+check "issue comment naming the settings file" allow release-guard.sh "$(bash_in 'gh issue comment 940 --body "The guard blocks rm of .claude/settings.json in a test project"')"
+check "rm a test project's .agents/hooks.json" allow release-guard.sh "$(bash_in "rm -rf /tmp/qa-proj/.agents/hooks.json")"
+check "rm another project's settings file" allow release-guard.sh "$(bash_in "rm -f /tmp/qa-proj/.claude/settings.json")"
+check "rm this repo's settings file by absolute path" deny release-guard.sh "$(bash_in "rm $TMP/repo/.claude/settings.json")"
+CLAUDE_PROJECT_DIR= check "absolute path counts when the project dir is unknown" deny release-guard.sh "$(bash_in "rm -f /tmp/qa-proj/.claude/settings.json")"
+bash_check "git diff dev -- .claude/settings.json > /tmp/settings.diff" allow
+bash_check "git checkout dev && cat .claude/settings.json" allow
+bash_check "sed -n 1,20p .claude/settings.json"           allow
+bash_check "echo {} > .claude/settings.json"              deny
+bash_check "cat /tmp/x.json | tee .claude/settings.json"  deny
+bash_check 'F=.claude/settings.json; rm "$F"'             deny
+bash_check "bash -c 'rm .claude/settings.json'"           deny
+bash_check "python3 -c \"open('.claude/settings.json','w')\"" deny
+bash_check "vim .claude/settings.json"                    deny
+# Fail closed where the hook can't see the target or the command word (#940 security review).
+bash_check 'rm "$HOME"/untether/.claude/settings.json'   deny
+bash_check 'rm ".claude/settings.json"'                   deny
+bash_check "if rm .claude/settings.json; then echo; fi"   deny
+bash_check "env -i rm .claude/settings.json"             deny
+bash_check "echo .claude/settings.json | xargs rm"        deny
+bash_check "if systemctl --user restart untether; then :; fi" ask
+bash_check "env -i systemctl --user restart untether"     ask
+
 echo "== release-guard.sh: sibling paths (#917) =="
 # 1. gh aliases — setting one, and using one that hides a merge/release.
 bash_check "gh alias set x y"                             deny
@@ -299,6 +344,9 @@ check "Edit worktree .claude/settings.json" deny release-guard-protect.sh "$(fil
 check "Edit .claude/./settings.json"     deny  release-guard-protect.sh "$(file_in "$PWD/.claude/./settings.json")"
 check "Edit .claude//settings.json"      deny  release-guard-protect.sh "$(file_in "$PWD/.claude//settings.json")"
 check "Edit .claude/hooks/../settings.json" deny release-guard-protect.sh "$(file_in "$PWD/.claude/hooks/../settings.json")"
+check "Edit another project's settings.json (#940)" allow release-guard-protect.sh "$(file_in "/tmp/qa-proj/.claude/settings.json")"
+check "Edit another project's hooks.json (#940)" allow release-guard-protect.sh "$(file_in "/tmp/qa-proj/.claude/hooks.json")"
+CLAUDE_PROJECT_DIR= check "Edit any settings.json when the project dir is unknown" deny release-guard-protect.sh "$(file_in "/tmp/qa-proj/.claude/settings.json")"
 check "Edit .claude/settings.local.json" allow release-guard-protect.sh "$(file_in "$PWD/.claude/settings.local.json" '"allow": []')"
 check "disableAllHooks in settings.local.json" deny release-guard-protect.sh "$(file_in "$PWD/.claude/settings.local.json" '"disableAllHooks": true')"
 check "Edit ~/.claude/settings.json"     allow release-guard-protect.sh "$(file_in "$HOME/.claude/settings.json" '"effortLevel": "high"')"

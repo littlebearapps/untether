@@ -249,18 +249,19 @@ GH_POS="${CMD_POS}(?:[\\w./~-]*/)?gh"
 # `$(…)` and backtick substitutions so a pipe inside one doesn't end it early.
 SEG_TAIL='(?:\$\([^()]*(?:\([^()]*\)[^()]*)*\)|`[^`]*`|[^;&|])*'
 
+# A command that hands a quoted string to another shell (`bash -c '…'`, `eval`,
+# `ssh host '…'`, `xargs`, `bash <<EOF`) runs that string, so its quotes are
+# treated as command separators and nothing is blanked. Computed for every
+# command: the settings-file and restart checks below use it too (#940).
+if printf '%s' "$COMMAND" | grep -qP -- "${CMD_POS}(?:(?:ba|z|da|k)?sh\\s+(?:-\\w+\\s+)*-\\w*c\\b|(?:ba|z|da|k)?sh\\b[^;&|]*<<|eval\\b|ssh(?![\\w-])|su\\s[^;&|]*-c\\b|xargs\\b|watch\\b|parallel\\b)"; then
+  STRUCT_COMMAND=$(printf '%s' "$COMMAND" | tr "\"'" ';;')
+else
+  STRUCT_COMMAND=$(printf '%s' "$COMMAND" | struct_command)
+fi
+
 # None of this applies to a command that never mentions gh, curl or wget, so
 # those skip the extra work.
 if [[ "$COMMAND" =~ (^|[^A-Za-z0-9_])(gh|curl|wget|push|git)([^A-Za-z0-9_]|$) ]]; then
-  # A command that hands a quoted string to another shell (`bash -c '…'`, `eval`,
-  # `ssh host '…'`, `xargs`, `bash <<EOF`) runs that string, so its quotes are
-  # treated as command separators and nothing is blanked.
-  if printf '%s' "$COMMAND" | grep -qP -- "${CMD_POS}(?:(?:ba|z|da|k)?sh\\s+(?:-\\w+\\s+)*-\\w*c\\b|(?:ba|z|da|k)?sh\\b[^;&|]*<<|eval\\b|ssh(?![\\w-])|su\\s[^;&|]*-c\\b|xargs\\b|watch\\b|parallel\\b)"; then
-    STRUCT_COMMAND=$(printf '%s' "$COMMAND" | tr "\"'" ';;')
-  else
-    STRUCT_COMMAND=$(printf '%s' "$COMMAND" | struct_command)
-  fi
-
   # 0. git push names its target (#1390, #1236). Every `git … push` in command
   #    position must give at least one ref, and every ref must be a literal
   #    branch or refspec other than HEAD/@; a bare push, a $VAR or a blanked
@@ -486,11 +487,52 @@ fi
 
 # The project .claude/settings.json registers these hooks. The user-level
 # ~/.claude/settings.json is not covered here (only disableAllHooks is).
-PROJECT_CMD=$(echo "$COMMAND" | sed -E "s#(~|\\\$HOME|\\\$\\{HOME\\}|${HOME})/\\.claude/settings#USER_SETTINGS#g")
-if echo "$PROJECT_CMD" | grep -qP '\.claude/settings\.json|hooks\.json' && \
-   echo "$PROJECT_CMD" | grep -qPi '\b(rm|mv|cp|install|dd|sed|awk|perl|python3?|ruby|node|tee|truncate|ln|checkout|restore)\b|>\s'; then
+# Only a write counts (#940), not a mention or a read: STRUCT_COMMAND has quoted
+# text and heredoc bodies blanked, and the write verb must be in command
+# position in the same simple command as the path. An absolute path outside
+# this repo (an engine test project's .claude) isn't ours; a relative, ~ or
+# $VAR path is, since the command may cd anywhere.
+ours_in() {  # true if $1 names this repo's .claude/settings.json or hooks.json
+  local T
+  while IFS= read -r T; do
+    case "$T" in
+      '') ;;
+      *[\$\"\`]*) return 0 ;;  # "$HOME"/…, $(…)/…: the hook can't tell where it points
+      /*) [ -z "${CLAUDE_PROJECT_DIR:-}" ] && return 0
+          [[ "$(realpath -m -- "$T")" == "$(realpath -m -- "$CLAUDE_PROJECT_DIR")"/* ]] && return 0 ;;
+      *) return 0 ;;
+    esac
+  done < <(printf '%s\n' "$1" | sed -E "s#(~|\\\$HOME|\\\$\\{HOME\\}|${HOME})/\\.claude/settings#USER_SETTINGS#g" | grep -oP -- "[^\\s<>;&|()',]*\\.claude/(?:settings|hooks)\\.json" || true)
+  return 1
+}
+SETTINGS_REASON="Cannot modify .claude/settings.json (the hook registration) via shell commands. For another project's .claude files, use an absolute path."
+# The restart and settings checks also step over `if`/`elif`/`while`/`until` and
+# `env` options (`env -i`), so those forms fail closed (#940 security review).
+HOOK_POS="${CMD_POS}(?:(?:if|elif|while|until|env(?:\\s+-\\S+)*|sudo|time|nohup|nice|command|exec|builtin|!)\\s+)*"
+WRITE_POS="${HOOK_POS}(?:[\\w./~-]*/)?(?:(?:rm|rmdir|mv|cp|install|ln|unlink|shred|truncate|dd|tee|rsync|chmod|chown|touch|sponge|patch|n?vim?|nano|emacs|ed)(?![\\w-])|sed\\s(?:[^;&|]*\\s)?(?:-[a-zA-Z]*i|--in-place)|g?awk\\s(?:[^;&|]*\\s)?-i\\s*inplace|git\\s(?:[^;&|]*\\s)?(?:checkout|restore|rm|mv|apply)(?![\\w-]))"
+# Gate on the raw command: a quoted path is blanked in STRUCT_COMMAND, and a
+# write segment whose argument is blanked ("") then fails closed below.
+if ours_in "$COMMAND"; then
+  # A write verb whose arguments name the file, or that the hook can't read ($VAR, blanked quotes).
+  while IFS= read -r SEG; do
+    if [ -n "$SEG" ] && { ours_in "$SEG" || printf '%s' "$SEG" | grep -qP '\$|""'; }; then
+      BLOCKED=true
+      REASON="$SETTINGS_REASON"
+    fi
+  done < <(printf '%s' "$STRUCT_COMMAND" | grep -oP -- "${WRITE_POS}${SEG_TAIL}" || true)
+  # A redirect into it.
+  if ours_in "$(printf '%s' "$STRUCT_COMMAND" | grep -oP -- '>>?\|?\s*\K\S+' || true)"; then
+    BLOCKED=true
+    REASON="$SETTINGS_REASON"
+  fi
+fi
+# An interpreter's program text is quoted (blanked above), and xargs takes its
+# arguments from stdin, so either one in command position plus the file named
+# anywhere in the raw command counts.
+if printf '%s' "$STRUCT_COMMAND" | grep -qP -- "${HOOK_POS}(?:uv\\s+run\\s+(?:-\\S+\\s+)*)?(?:[\\w./~-]*/)?(?:python[\\d.]*|node|deno|bun|ruby|perl|php|awk|gawk|xargs)\\b" && \
+   ours_in "$COMMAND"; then
   BLOCKED=true
-  REASON="Cannot modify .claude/settings.json (the hook registration) via shell commands."
+  REASON="$SETTINGS_REASON"
 fi
 
 if echo "$COMMAND" | grep -qF 'disableAllHooks' && \
@@ -507,8 +549,17 @@ fi
 # legitimate paths are scripts/staging.sh install, pipx upgrade and
 # scripts/fleet-rollout.sh, which restart internally.
 
-if echo "$COMMAND" | grep -qP '\bsystemctl\b.*\b(restart|start|stop|kill|reload|try-restart|reload-or-restart)\b.*(?<![\w-])untether(\.service)?(?![\w.-])' || \
-   echo "$COMMAND" | grep -qP '\blaunchctl\b.*\b(kickstart|stop|start|bootout|unload)\b.*com\.littlebearapps\.untether(?![\w.-])'; then
+#
+# Matched on STRUCT_COMMAND with systemctl/launchctl as the command word (#940):
+# a grep pattern, echo argument, commit message or heredoc body that only names
+# the restart doesn't count, and neither does a dev restart followed by
+# `&& journalctl -u untether`. ssh/sudo/nice/timeout/watch wrappers and their
+# options are stepped over; `bash -c '…'` and `ssh host '…'` already have their
+# quotes turned into separators.
+RESTART_CMD=${STRUCT_COMMAND//$'\\\n'/ }
+WRAP_POS="${HOOK_POS}(?:(?:sudo|doas|ssh|nice|nohup|timeout|watch)(?:\\s+-\\S+(?:\\s+[^\\s;&|-]\\S*)?)*(?:\\s+[^\\s;&|-]\\S*)?\\s+)*(?:[\\w./~-]*/)?"
+if printf '%s' "$RESTART_CMD" | grep -qP -- "${WRAP_POS}systemctl\\b[^;&|]*\\b(restart|start|stop|kill|reload|try-restart|reload-or-restart)\\b[^;&|]*(?<![\\w-])untether(\\.service)?(?![\\w.-])" || \
+   printf '%s' "$RESTART_CMD" | grep -qP -- "${WRAP_POS}launchctl\\b[^;&|]*\\b(kickstart|stop|start|bootout|unload)\\b[^;&|]*com\\.littlebearapps\\.untether(?![\\w.-])"; then
   if ! echo "$COMMAND" | grep -qP 'staging\.sh\s+install|pipx\s+(upgrade|install)\b.*\buntether\b'; then
     ASK=true
     ASK_REASON="⚠️ This restarts a non-dev Untether service (staging or a fleet host). Staging runs a PyPI/TestPyPI wheel, so local code changes have no effect on it — test with: systemctl --user restart untether-dev. Upgrade with scripts/staging.sh install or scripts/fleet-rollout.sh. Never restart from inside an active Untether session."
