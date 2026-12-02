@@ -40,7 +40,7 @@ SERVER_OVERLOADED = -32001
 MAX_OVERLOAD_RETRIES = 3
 WRITE_TIMEOUT_S = 10.0
 
-# Schema-shaped declines (schema-subset-0.171.0.json): the fail-closed
+# Schema-shaped declines (schema-subset-0.172.0.json): the fail-closed
 # answer for anything the runner doesn't defer (unattended runs, elicitation).
 DECLINE_HANDLERS: dict[str, Handler] = {
     "item/commandExecution/requestApproval": lambda _p: {"decision": "decline"},

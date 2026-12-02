@@ -420,6 +420,8 @@ _STOPPED_BY_CARD = (
 _WITHDRAWN = "\N{BLACK SQUARE FOR STOP}\N{VARIATION SELECTOR-16} Withdrawn by Codex"
 # Items with no row: the prompt echo and hook text (plan: ``_item_rows``, #965).
 _SILENT_ITEM_TYPES = frozenset({"userMessage", "hookPrompt"})
+# #1448: ``subAgentActivity.kind`` → row wording (others shown as sent).
+_SUBAGENT_ACTIVITY_VERBS = {"interacted": "messaged", "completed": "finished"}
 # #832: Claude's 🗜️ wording (#819), so both engines read the same.
 _COMPACTING_TITLE = "\N{COMPRESSION}\N{VARIATION SELECTOR-16} Compacting context…"
 _COMPACTED_TITLE = "\N{COMPRESSION}\N{VARIATION SELECTOR-16} Context compacted"
@@ -1935,6 +1937,14 @@ class CodexAppServerRunner(CodexRunner):
             case cas.CollabAgentToolCallItem():
                 kind, status = "subagent", item.status
                 title = item.prompt or item.tool or "sub-agent"
+            case cas.SubAgentActivityItem():
+                # #1448: the agent's name is the last segment of its path.
+                kind = "subagent"
+                status = "interrupted" if item.kind == "interrupted" else ""
+                verb = _SUBAGENT_ACTIVITY_VERBS.get(item.kind, item.kind)
+                name = item.agent_path.rstrip("/").rsplit("/", 1)[-1]
+                # The renderer already prefixes ``subagent:``.
+                title = f"{verb} {name}".strip()
             case cas.ImageViewItem():
                 title = f"view image {relativize_path(item.path)}".strip()
             case _:

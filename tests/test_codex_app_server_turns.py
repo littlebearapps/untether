@@ -636,6 +636,38 @@ def test_sleep_item_row_and_wakeup_deadline() -> None:
     assert state.live_wakeups == {}
 
 
+# --- the ``subAgentActivity`` item (codex-cli 0.172, #1448) -------------------
+
+
+@pytest.mark.parametrize(
+    ("kind", "title", "ok"),
+    [
+        ("started", "started explorer", True),
+        ("interacted", "messaged explorer", True),
+        ("interrupted", "interrupted explorer", False),
+        ("completed", "finished explorer", True),
+    ],
+)
+def test_subagent_activity_row(kind: str, title: str, ok: bool) -> None:
+    runner = _bare_runner()
+    state = _app_state(runner)
+    item = {
+        "type": "subAgentActivity",
+        "id": "act_1",
+        "kind": kind,
+        "agentThreadId": "thread-child",
+        "agentPath": "/root/explorer",
+        "model": None,
+    }
+    params = {"threadId": THREAD, "turnId": "turn-1", "item": item}
+    with capture_logs() as logs:
+        [row] = _translate(runner, state, "item/started", params)
+        [done] = _translate(runner, state, "item/completed", params)
+    assert (row.action.kind, row.action.title) == ("subagent", title)
+    assert (done.action.title, done.ok) == (title, ok)
+    assert not [e for e in logs if e["event"] == "codex.app_server.unknown_item"]
+
+
 # --- Codex adversarial review of 964-3a (2026-11-26) --------------------------
 
 

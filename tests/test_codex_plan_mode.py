@@ -453,7 +453,7 @@ def test_field_tiers_pinned_in_the_fixture() -> None:
             Path(__file__).parent
             / "fixtures"
             / "codex_app_server"
-            / "schema-subset-0.171.0.json"
+            / "schema-subset-0.172.0.json"
         ).read_text()
     )["subset"]
     for (key, name), tier in CODEX_APP_SERVER_FIELDS.items():
