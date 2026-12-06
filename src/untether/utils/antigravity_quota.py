@@ -955,3 +955,68 @@ async def agy_model_efforts(
         remember_model_efforts(cmd, model, levels)
         logger.info("antigravity.effort.probe", model=label, available=list(levels))
         return levels
+
+
+# ── print-mode commands (#1472) ─────────────────────────────────────────────
+# `-p /help` lists agy's "Commands available in print mode" for 0 tokens:
+# `{"commands": [{"name": "usage", "aliases": ["quota"], …}, …]}`. agy 1.5.25
+# dropped `compact` from it, and a `/compact` it doesn't list reaches the
+# model as a prompt, so the runner sends `/compact` only when it is listed.
+
+HELP_TIMEOUT_S = 10.0
+# (agy command, its (realpath, mtime) or None) → command names and aliases.
+_HEADLESS_CACHE: dict[tuple[Any, ...], frozenset[str]] = {}
+
+
+def clear_headless_cache() -> None:
+    _HEADLESS_CACHE.clear()
+
+
+def parse_headless_commands(data: Any) -> frozenset[str] | None:
+    """agy ``/help`` ``command.data`` → its command names and aliases, or
+    None when unreadable."""
+    commands = data.get("commands") if isinstance(data, dict) else None
+    if not isinstance(commands, list):
+        return None
+    names: set[str] = set()
+    for item in commands[:256]:
+        if not isinstance(item, dict):
+            continue
+        aliases = item.get("aliases")
+        for name in [item.get("name"), *(aliases if isinstance(aliases, list) else [])]:
+            if isinstance(name, str):
+                names.add(name)
+    return frozenset(names)
+
+
+async def _run_headless_commands(runner: AntigravityRunner) -> dict[str, Any]:
+    return await run_agy_slash(runner, "/help", timeout_s=HELP_TIMEOUT_S)
+
+
+# Indirection so tests stub the probe (``tests/conftest.py``).
+_probe_headless_commands = _run_headless_commands
+
+
+async def agy_headless_commands(runner: AntigravityRunner) -> frozenset[str] | None:
+    """The slash commands this agy answers in print mode, from the cache or
+    one zero-token ``-p /help`` probe (≤ 10 s). Cached per agy binary (an
+    update asks again); a failure returns None and is not cached."""
+    cmd = runner.command()
+    key = (cmd, _agy_binary_key(cmd))
+    hit = _HEADLESS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    names: frozenset[str] | None = None
+    kind = "unparseable"
+    try:
+        names = parse_headless_commands(await _probe_headless_commands(runner))
+    except AgySlashError as exc:
+        kind = exc.kind
+    except Exception as exc:  # noqa: BLE001 — a /compact must not crash the run
+        kind = exc.__class__.__name__
+    if names is None:
+        logger.warning("antigravity.help.probe_failed", kind=kind)
+        return None
+    _HEADLESS_CACHE[key] = names
+    logger.info("antigravity.help.probe", commands=sorted(names)[:64])
+    return names

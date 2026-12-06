@@ -1013,9 +1013,11 @@ def _clean_effort_cache() -> Any:
         ("medium", "medium"),
         ("high", "high"),
         (None, None),
+        # #1475: `agy --effort` values (Gemini 4 Neon/Hydrogen take xhigh).
+        ("xhigh", "xhigh"),
+        ("max", "max"),
         # Outside agy's tuple (the executor already told the user, #416).
-        ("xhigh", None),
-        ("max", None),
+        ("ultra", None),
         ("minimal", None),
         ("--dangerously-skip-permissions", None),
     ],

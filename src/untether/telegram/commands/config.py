@@ -1991,6 +1991,9 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
             else "agy default"
         )
         if available is None:
+            from ..engine_overrides import AGY_FALLBACK_LEVELS
+
+            levels = AGY_FALLBACK_LEVELS
             agy_lines = [
                 f"Model: <b>{model_label}</b>",
                 "<i>Couldn't ask agy which levels this model supports"

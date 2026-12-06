@@ -115,6 +115,11 @@ def _init(model: str | None) -> str:
         ("claude-opus-5-5-high", 1_000_000),
         ("claude-sonnet-5-5-medium", 1_000_000),
         ("gpt-oss-120b-medium", 131_072),
+        # #1475: agy 1.5.25 lists only Gemini 4 (and Claude) models.
+        ("gemini-4-neon-xhigh", 1_048_576),
+        ("gemini-4-carbon-medium", 1_048_576),
+        ("gemini-4-hydrogen-low", 1_048_576),
+        ("gemini-4-hydrogen", 1_048_576),
     ],
 )
 def test_seeded_windows_by_agy_model_id(model: str, window: int) -> None:
@@ -130,6 +135,9 @@ def test_seed_holds_only_the_verified_models() -> None:
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "gpt-oss-120b",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
     }
 
 
@@ -139,6 +147,9 @@ def test_seed_holds_only_the_verified_models() -> None:
         None,
         "",
         "gemini-4.0-flash",
+        # Not in agy 1.5.25's list, and its window isn't on Google's pages.
+        "gemini-4-argon-high",
+        "gemini-pro-orchestrator",
         "gemini-3.8-flash-preview",
         "gemini-3.1-pro-preview",
         "claude-opus-4-6",
