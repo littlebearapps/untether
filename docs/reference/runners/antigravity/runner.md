@@ -609,7 +609,9 @@ What is tracked ([#1043](https://github.com/littlebearapps/untether/issues/1043)
 - Every file under each `.agents/` folder from the working directory up to the outermost git checkout above it
   (except the `skills/` and `rules/` instruction folders). A `.git` in a sub-folder, whether a folder, a worktree or
   submodule `gitdir:` file, or a stray file, never drops the `.agents/` of the repository around it. The project
-  root itself is the nearest folder whose `.git` is a folder or a `gitdir:` file.
+  root itself is the nearest folder whose `.git` is a folder holding `HEAD` or a `gitdir:` file. An empty `.git`
+  folder, such as the `/tmp/.git` Codex's Linux sandbox can leave behind, isn't a root
+  ([#1477](https://github.com/littlebearapps/untether/issues/1477)).
 - The scripts those manifests name by a literal path, wherever the name exists: beside the manifest, in the working
   directory, at the project root or at the outermost checkout. `.agents/settings.json` is read the same way.
 - Custom agents in both layouts, `agents/<name>.md` and `agents/<name>/agent.md` (any `.md` below an `agents`

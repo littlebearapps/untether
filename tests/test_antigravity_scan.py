@@ -50,7 +50,7 @@ def gemini_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def proj(tmp_path: Path, gemini_home: Path) -> Path:
     project = tmp_path / "proj"
-    (project / ".git").mkdir(parents=True)
+    _write(project / ".git" / "HEAD", "ref: refs/heads/main\n")  # a checkout (#1477)
     return project
 
 
@@ -297,7 +297,7 @@ def _repo_with_sub(tmp_path: Path) -> tuple[Path, Path, Path]:
     repo = tmp_path / "repo"
     sub = repo / "pkg"
     sub.mkdir(parents=True)
-    (repo / ".git").mkdir()
+    _write(repo / ".git" / "HEAD", "ref: refs/heads/main\n")
     _write(
         repo / ".agents" / "hooks.json",
         json.dumps({"Stop": [{"command": "sh ./h.sh"}]}),
@@ -334,6 +334,21 @@ def test_git_file_without_gitdir_is_not_a_project_root(
     os.unlink(sub / ".git")
     os.mkfifo(sub / ".git")  # never opened: would block
     assert scan.find_project_root(sub) == repo
+
+
+def test_empty_git_folder_above_is_not_a_project_root(
+    tmp_path: Path, gemini_home: Path
+) -> None:
+    """#1477: Codex's Linux sandbox leaves an empty ``/tmp/.git`` behind. A
+    ``.git`` folder without ``HEAD`` isn't a checkout (git and Codex skip it
+    too), so a project below it keeps its own root."""
+    outer = tmp_path / "tmp"
+    (outer / ".git").mkdir(parents=True)
+    project = outer / "proj"
+    project.mkdir()
+    assert scan.find_project_root(project) == project
+    (outer / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    assert scan.find_project_root(project) == outer
 
 
 def test_worktree_root_keeps_working(tmp_path: Path, gemini_home: Path) -> None:
