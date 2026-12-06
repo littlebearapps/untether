@@ -9554,11 +9554,24 @@ async def handle_message(
 
     async def _close_turn_progress(ctx: _TurnCtx) -> None:
         if ctx.edits is not None:
-            await ctx.edits.delete_ephemeral()
+            # #1468: off the event pull. Each delete waits out the chat's
+            # pacing (lowest priority), which held a live engine's reader
+            # ~12 s after a Deny and delayed a queued follow-up.
+            tg = turn_task_group["tg"]
+            if tg is not None:
+                tg.start_soon(_delete_turn_ephemeral, ctx.edits)
+            else:
+                await ctx.edits.delete_ephemeral()
         if ctx.edits_scope is not None:
             ctx.edits_scope.cancel()
         if ctx.progress_ref is not None and running_tasks is not None:
             running_tasks.pop(ctx.progress_ref, None)
+
+    async def _delete_turn_ephemeral(turn_edits: ProgressEdits) -> None:
+        # Shielded and bounded (as the run-end ``turn_router.aclose``), so a
+        # /cancel can't leave the turn's approval push or feedback behind.
+        with anyio.move_on_after(60, shield=True):
+            await turn_edits.delete_ephemeral()
 
     async def _discard_turn_progress(ctx: _TurnCtx) -> None:
         """#1015: delete a turn's progress message that no final will
