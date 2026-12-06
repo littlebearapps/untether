@@ -353,6 +353,24 @@ def test_card_preview_multi_replace_chunks(root: Path) -> None:
     assert "…2 more chunks" in text
 
 
+@pytest.mark.parametrize(
+    "tool, args",
+    [
+        ("edit_file", {"Target": "a\nb", "Replacement": "a\nc"}),
+        ("edit_file", {"Edits": [{"Target": "a\nb", "Replacement": "a\nc"}]}),
+        ("write_file", {"Content": "a\nc"}),
+    ],
+)
+def test_1475_agy15_edit_cards_keep_real_newlines(
+    root: Path, tool: str, args: dict[str, object]
+) -> None:
+    """#1475: agy 1.5.x ``edit_file`` / ``write_file`` diffs show their lines,
+    not ``⟨U+000A⟩``, like the 1.3.x tools' fields."""
+    text = gate_policy.preview(tool, {"Path": str(root / "x.py"), **args}, root=root)
+    assert "⟨U+000A⟩" not in text
+    assert "+ c" in text
+
+
 def test_card_preview_write_overwrite_note(root: Path) -> None:
     text = gate_policy.preview(
         "write_to_file",

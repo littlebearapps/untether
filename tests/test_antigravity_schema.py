@@ -31,6 +31,7 @@ _FIXTURE_SOURCES: dict[str, str] = {
     "interrupted_sigterm": "1.3.x/i-cancel-sigTERM (1.3.1)",
     "resume_after_interrupt": "1.3.x/i-resume-after-sigint (1.3.1)",
     "unknown_conversation": "1.3.x/z-unknown-conversation (1.3.1)",
+    "unknown_conversation_1525": "live capture 2026-12-06 (1.5.25, #1471)",
     "continue_fresh": "1.3.x/z-continue-scope (1.3.1)",
     "continue_workspace": "1.3.x/z-continue-scope-positive (1.3.1)",
     "stream_slash_fatal": "1.3.x/z-stream-slash (1.3.1)",
