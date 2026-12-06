@@ -102,6 +102,8 @@ sessions never start Python.
   then a 0600 Unix socket under `$XDG_RUNTIME_DIR/untether/<inst8>/`, a 32-byte token, and peer checks
   (`SO_PEERCRED`, descendant of the spawned agy, exact hook cmdline).
 - `PreToolUse` fails **closed** (no socket / bad reply / timeout → `deny`); never prints `ask`/`force_ask`.
+  agy ≥ 1.5.25 runs the tool when a `PreToolUse` hook exits non-zero, times out or prints a non-decision, so the
+  plugin's shell (version 3, #1476) prints the Python hook's output only on exit 0 and a `deny` (exit 0) otherwise.
   `PreInvocation` and `Stop` fail open.
 - In Workspace, Plan first and Full access the gate only carries questions and steer; agy's own checks decide tools.
   A failed precheck just turns questions and steer off there.

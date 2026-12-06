@@ -6,15 +6,13 @@
 requires a ``PreInvocation`` request on it. Manual only: never per run and
 never per agy version (agy self-updates almost daily).
 
-Not checked here, re-probe on a new agy minor version (security review 3
-M3, ``docs/how-to/security.md``): what agy does when the ``PreToolUse`` hook
-fails without a decision. agy 1.3.4 (2026-10-13, under
-``--dangerously-skip-permissions``) blocks the tool for exit 1, exit 2, exit
-127 (missing interpreter), SIGKILL, non-JSON and truncated JSON output —
-the step ends ``TOOL_ERROR`` "JSON hook … failed" / "failed to unmarshal
-result from hook". Only an empty output with exit 0 means "no decision"
-(runs). The plugin's shell guard denies on its own when the interpreter is
-missing; the Python hook prints a deny for every failure it can catch.
+Not checked here: what agy does when the ``PreToolUse`` hook fails without
+a decision. agy 1.3.4 to 1.5.24 blocked the tool; agy 1.5.25 runs it
+(#1476). The gate no longer depends on either: the plugin's shell prints
+a deny (exit 0) when the interpreter is missing or the Python hook fails
+in any way, and the hook denies at its own deadline, well before agy's
+hook timeout. A canary probe for fail-open builds would buy nothing
+(every agy from 1.5.25 is one) and would need a real tool call.
 """
 
 from __future__ import annotations
