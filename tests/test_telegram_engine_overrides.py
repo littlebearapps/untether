@@ -425,12 +425,23 @@ async def test_resolve_engine_run_options_sanitises_stale_chat_and_topic_minimal
 # ── Antigravity effort (#558 phase 05, D29) ─────────────────────────────────
 
 
-def test_antigravity_reasoning_levels_low_medium_high() -> None:
-    """The static button ceiling: no agy model accepts xhigh or max
-    (probes/1.3.x/z-model-effort-combos.txt); the drift suite re-checks."""
-    from untether.telegram.engine_overrides import allowed_reasoning_levels
+def test_antigravity_reasoning_levels_are_agys_effort_flag_values() -> None:
+    """#1475: the ceiling is ``agy --effort``'s own list (1.5.25: Gemini 4
+    Neon and Hydrogen take xhigh); /config narrows it per model from the
+    ``-p /effort`` probe and falls back to the usual three."""
+    from untether.telegram.engine_overrides import (
+        AGY_FALLBACK_LEVELS,
+        allowed_reasoning_levels,
+    )
 
-    assert allowed_reasoning_levels("antigravity") == ("low", "medium", "high")
+    assert allowed_reasoning_levels("antigravity") == (
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    )
+    assert AGY_FALLBACK_LEVELS == ("low", "medium", "high")
 
 
 def test_reasoning_levels_global_unchanged() -> None:
@@ -442,16 +453,28 @@ def test_reasoning_levels_global_unchanged() -> None:
 
 
 @pytest.mark.parametrize("level", ["xhigh", "max"])
-def test_drop_unsupported_reasoning_antigravity_xhigh_and_max_dropped(
+def test_1475_drop_unsupported_reasoning_antigravity_keeps_xhigh_and_max(
     level: str,
 ) -> None:
+    """#1475: both are ``agy --effort`` values; the runner drops one a model
+    refuses (``_effort_flag``), not the override."""
     from untether.runners.run_options import EngineRunOptions
     from untether.telegram.engine_overrides import drop_unsupported_reasoning
 
     out = drop_unsupported_reasoning("antigravity", EngineRunOptions(reasoning=level))
     assert out is not None
+    assert out.reasoning == level
+    assert out.ignored_reasoning is None
+
+
+def test_drop_unsupported_reasoning_antigravity_ultra_dropped() -> None:
+    from untether.runners.run_options import EngineRunOptions
+    from untether.telegram.engine_overrides import drop_unsupported_reasoning
+
+    out = drop_unsupported_reasoning("antigravity", EngineRunOptions(reasoning="ultra"))
+    assert out is not None
     assert out.reasoning is None
-    assert out.ignored_reasoning == level
+    assert out.ignored_reasoning == "ultra"
 
 
 def test_antigravity_reasoning_label_effort() -> None:

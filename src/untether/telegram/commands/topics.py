@@ -389,6 +389,21 @@ def _cancel_for_new(
     return cancelled
 
 
+async def _retire_plan_cards(
+    cfg: TelegramBridgeConfig, msg: TelegramIncomingMessage
+) -> None:
+    """#1474: ``/new`` leaves no plan card that can still be approved (an
+    Approve would resume the old thread). Same scope as ``/new``'s cancel."""
+    from ...runner import RETIRED_CARDS_KEY
+    from ...runner_bridge import _retire_review_cards
+    from ...utils import antigravity_plan
+
+    ids = antigravity_plan.supersede_chat(msg.chat_id, thread_filter_for(msg))
+    if ids:
+        retired = antigravity_plan.retire(ids, "closed")
+        await _retire_review_cards(cfg.exec_cfg.transport, {RETIRED_CARDS_KEY: retired})
+
+
 def _cleared_label(cancelled: _CancelCounts) -> str:
     label = _cancelled_label(cancelled)
     return f"{label} and cleared" if label else "cleared"
@@ -418,6 +433,7 @@ async def _handle_new_command(
         await reply(text="this command only works inside a topic.")
         return
     cancelled = _cancel_for_new(msg, running_tasks)
+    await _retire_plan_cards(cfg, msg)
     await store.clear_sessions(*tkey)
     await reply(
         text=f"\N{BROOM} {_cleared_label(cancelled)} stored sessions for this topic."
@@ -433,6 +449,7 @@ async def _handle_chat_new_command(
 ) -> None:
     reply = make_reply(cfg, msg)
     cancelled = _cancel_for_new(msg, running_tasks)
+    await _retire_plan_cards(cfg, msg)
     if session_key is None and not cancelled.cancelled:
         await reply(text="no stored sessions to clear for this chat.")
         return

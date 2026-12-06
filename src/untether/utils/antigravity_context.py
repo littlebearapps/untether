@@ -33,6 +33,13 @@ AGY_CONTEXT_WINDOWS: dict[str, int] = {
     "claude-opus-5-5": 1_000_000,
     "claude-sonnet-5-5": 1_000_000,
     "gpt-oss-120b": 131_072,
+    # #1475: the ids agy 1.5.25 lists (``agy models``). Google AI Studio's
+    # "What's new in Gemini 4 Carbon" / "... Neon" pages (read 2026-12-06):
+    # Carbon, Neon and Hydrogen share one 1,048,576-token window for input,
+    # thinking and output.
+    "gemini-4-neon": _GEMINI_WINDOW,
+    "gemini-4-carbon": _GEMINI_WINDOW,
+    "gemini-4-hydrogen": _GEMINI_WINDOW,
 }
 
 # agy's ids can carry the effort as a suffix (``gemini-3.8-flash-low``).

@@ -75,7 +75,7 @@ Valid levels depend on the engine:
 
 - **Claude Code**: `low`, `medium`, `high`, `xhigh`, `max` (passed as `--effort`)
 - **Codex CLI**: the levels the chat's model lists — `low`, `medium`, `high`, `xhigh`, and on most models `max` and `ultra` — see [Codex reasoning](#codex-reasoning)
-- **Antigravity CLI**: `low`, `medium`, `high` (passed as `--effort`), narrowed to what the chat's model accepts — see [Antigravity effort](#antigravity-effort)
+- **Antigravity CLI**: `low`, `medium`, `high`, `xhigh`, `max` (passed as `--effort`), narrowed to what the chat's model accepts — see [Antigravity effort](#antigravity-effort)
 
 `minimal` was removed for Codex in v0.36.0: no current Codex model supports it, and it fails alongside Codex's default web search. A saved `minimal` is ignored with a one-line note on each run, and the run uses the engine default until you pick another level.
 
@@ -92,7 +92,7 @@ Codex models don't all offer the same levels. When you open `/config` → **Reas
 
 ### Antigravity effort
 
-Antigravity models don't all take the same levels: some accept only two of the three, and some have a fixed effort. When you open `/config` → **Effort** in an Antigravity chat, Untether asks agy which levels the chat's model accepts (this uses no tokens) and shows only those buttons. A fixed-effort model shows none. If agy can't be asked, the page shows all three with a note.
+Antigravity models don't all take the same levels: Gemini 4 Neon and Hydrogen accept `low` to `xhigh`, Gemini 4 Carbon `low` to `high`, and some models have a fixed effort. When you open `/config` → **Effort** in an Antigravity chat, Untether asks agy which levels the chat's model accepts (this uses no tokens) and shows only those buttons. A fixed-effort model shows none. If agy can't be asked, the page shows `low`, `medium` and `high` with a note.
 
 - If a saved level isn't one the model accepts, that run drops it and shows `⚠️ Effort high isn't available for <model>, so agy used its default`.
 - Untether learns a model's levels only when the Effort page is opened. On a model you switched to without opening it, a level the model refuses makes the run fail with `That effort level isn't available for this Antigravity model — pick another in /config → Effort, or use a model id without an effort suffix.` Open the page once, or clear the level with `/reasoning clear`.

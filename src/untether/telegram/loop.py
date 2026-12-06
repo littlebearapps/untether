@@ -902,6 +902,7 @@ def _dispatch_builtin_command(
                 from .commands.topics import (
                     _cancel_chat_tasks_counted,
                     _cancelled_label,
+                    _retire_plan_cards,
                 )
 
                 # #826: a forum topic's /new only cancels that topic's runs.
@@ -911,6 +912,7 @@ def _dispatch_builtin_command(
                     thread_filter=thread_filter_for(msg),
                     thread_id=msg.thread_id,
                 )
+                await _retire_plan_cards(cfg, msg)  # #1474
                 # #895: an idle post-result live session is "closed", not a run.
                 label = _cancelled_label(cancelled) or "no stored sessions to clear"
                 await reply(text=f"{label} for this chat.")

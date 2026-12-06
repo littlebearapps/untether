@@ -343,6 +343,45 @@ def test_translate_step_id_mismatch_is_conversation_gone() -> None:
     assert _completed(events).error == CONVERSATION_GONE_TEXT
 
 
+def test_translate_not_found_result_is_conversation_gone() -> None:
+    """#1471: agy ≥ 1.5.20 answers an unknown id with an ERROR result naming
+    that same id (no init). It must not be adopted (saved) as the session."""
+    resume = ResumeToken(engine=ENGINE, value="00000000-1111-2222-3333-444444444444")
+    with structlog.testing.capture_logs() as logs:
+        events, state = _replay("unknown_conversation_1525", resume=resume)
+    assert not any(isinstance(e, StartedEvent) for e in events)
+    done = _completed(events)
+    assert done.ok is False
+    assert done.error == CONVERSATION_GONE_TEXT
+    assert done.answer == ""
+    assert done.resume == resume
+    assert state.conversation_missing is True
+    assert state.session_id is None
+    (missing,) = [e for e in logs if e["event"] == "antigravity.conversation.missing"]
+    assert missing["detected_by"] == "result"
+
+
+def test_translate_not_found_result_without_resume_is_plain_error() -> None:
+    """No --conversation asked for: the error isn't a resume failure."""
+    with structlog.testing.capture_logs():
+        events, _ = _replay("unknown_conversation_1525")
+    done = _completed(events)
+    assert done.ok is False
+    assert done.error != CONVERSATION_GONE_TEXT
+
+
+@pytest.mark.parametrize(
+    ("line", "kind"),
+    [
+        ('warning: conversation "00000000-1111" not found', "conversation_gone"),
+        ('error: conversation "00000000-1111" not found', "conversation_gone"),
+        ("error: something else not found", None),
+    ],
+)
+def test_stderr_kill_kind_conversation_not_found(line: str, kind: str | None) -> None:
+    assert agy.stderr_kill_kind(line) == kind
+
+
 def test_translate_ignored_step_types_emit_nothing() -> None:
     runner = _runner()
     state = runner.new_state("p", None)
@@ -1013,9 +1052,11 @@ def _clean_effort_cache() -> Any:
         ("medium", "medium"),
         ("high", "high"),
         (None, None),
+        # #1475: `agy --effort` values (Gemini 4 Neon/Hydrogen take xhigh).
+        ("xhigh", "xhigh"),
+        ("max", "max"),
         # Outside agy's tuple (the executor already told the user, #416).
-        ("xhigh", None),
-        ("max", None),
+        ("ultra", None),
         ("minimal", None),
         ("--dangerously-skip-permissions", None),
     ],
