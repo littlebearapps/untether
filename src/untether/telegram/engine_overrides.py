@@ -24,13 +24,16 @@ _ENGINE_REASONING_LEVELS: dict[str, tuple[str, ...]] = {
     # test_codex_cli_schema_drift.py (::test_bundled_catalogue_has_no_minimal,
     # ::test_bundled_levels_are_in_untether_vocabulary).
     "codex": CODEX_REASONING_VOCAB,
-    # #558 (D29): the ceiling for agy's buttons. Its CLI also names `xhigh`
-    # and `max`, but no model accepts them (Pro takes low/high only, gpt-oss
-    # a fixed medium), so /config narrows this per model from a cached
+    # #558 (D29), #1475: the ceiling for agy's buttons is `agy --effort`'s
+    # own list (1.5.25: Gemini 4 Neon and Hydrogen take xhigh, Carbon tops out
+    # at high), and /config narrows it per model from a cached
     # `agy -p /effort` probe. Pinned by test_antigravity_cli_schema_drift.py
     # (::test_effort_values_superset, ::test_default_model_efforts).
-    "antigravity": ("low", "medium", "high"),
+    "antigravity": ("low", "medium", "high", "xhigh", "max"),
 }
+
+# What /config offers for agy when the `-p /effort` probe can't answer.
+AGY_FALLBACK_LEVELS: tuple[str, ...] = ("low", "medium", "high")
 
 
 # #846: what the Codex page offers when the catalogue can't be read; every

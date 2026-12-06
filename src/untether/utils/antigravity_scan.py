@@ -295,16 +295,19 @@ def _below_home(path: Path, home: Path) -> bool:
 
 
 def _git_marker(directory: Path) -> bool:
-    """*directory* is the top of a git checkout: its ``.git`` is a folder,
-    or a ``gitdir:`` file (worktrees, submodules). An empty or unrelated
-    file named ``.git`` isn't one (#1043). Never blocks on a FIFO."""
+    """*directory* is the top of a git checkout: its ``.git`` is a folder
+    holding ``HEAD``, or a ``gitdir:`` file (worktrees, submodules). An empty
+    or unrelated file named ``.git`` isn't one (#1043), nor is a ``.git``
+    folder without ``HEAD``, such as the empty ``/tmp/.git`` Codex's sandbox
+    leaves behind (#1477; git and Codex's trust walk skip it too). Never
+    blocks on a FIFO."""
     marker = os.path.join(directory, ".git")
     try:
         st = os.stat(marker)
     except OSError:
         return False
     if stat.S_ISDIR(st.st_mode):
-        return True
+        return os.path.lexists(os.path.join(marker, "HEAD"))
     if not stat.S_ISREG(st.st_mode):
         return False
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)

@@ -2632,6 +2632,11 @@ class TestReasoning:
             from untether.telegram.engine_overrides import CODEX_FALLBACK_LEVELS
 
             assert len(level_buttons) == len(CODEX_FALLBACK_LEVELS)
+        elif engine == "antigravity":
+            # #1475: no agy runner here, so no probe: the usual three.
+            from untether.telegram.engine_overrides import AGY_FALLBACK_LEVELS
+
+            assert len(level_buttons) == len(AGY_FALLBACK_LEVELS)
         else:
             assert len(level_buttons) == len(allowed_reasoning_levels(engine))
 
@@ -2947,6 +2952,29 @@ class TestAntigravityEffortPage:
         assert calls == [None]
 
     @pytest.mark.anyio
+    async def test_1475_antigravity_reasoning_page_offers_xhigh(
+        self, tmp_path, monkeypatch
+    ):
+        """#1475: agy 1.5.25's default model (Gemini 4 Neon) takes xhigh, so
+        the page offers it, and a stored xhigh is kept and ticked."""
+        self._stub(
+            monkeypatch,
+            {
+                "adjustable": True,
+                "current": "high",
+                "available": ["low", "medium", "high", "xhigh"],
+            },
+        )
+        await self._set(tmp_path, reasoning="xhigh")
+        ctx = self._ctx(tmp_path)
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        assert "supports low, medium, high, xhigh" in msg.text
+        assert "config:rs:xhi" in _buttons_data(msg)
+        assert "config:rs:max" not in _buttons_data(msg)
+        assert "Current: <b>xhigh</b>" in msg.text
+
+    @pytest.mark.anyio
     async def test_antigravity_reasoning_page_filters_by_model(
         self, tmp_path, monkeypatch
     ):
@@ -2984,7 +3012,13 @@ class TestAntigravityEffortPage:
         ctx = self._ctx(tmp_path)
         await ConfigCommand().handle(ctx)
         msg = _last_edit_msg(ctx)
-        assert _buttons_labels(msg)[:3] == ["Low", "Medium", "High"]
+        assert _buttons_labels(msg) == [
+            "Low",
+            "Medium",
+            "High",
+            "Clear override",
+            "← Back",
+        ]
         assert (
             "Couldn't ask agy which levels this model supports — showing the"
             " usual three" in msg.text
@@ -3016,8 +3050,8 @@ class TestAntigravityEffortPage:
         assert override.model == "gemini-3.8-flash"
         assert override.permission_mode == "full"
         assert calls == []
-        # xhigh / max aren't agy levels: a crafted tap stores nothing.
-        await ConfigCommand().handle(self._ctx(tmp_path, "max"))
+        # ultra isn't an agy level: a crafted tap stores nothing.
+        await ConfigCommand().handle(self._ctx(tmp_path, "ult"))
         assert (await self._override(tmp_path)).reasoning == "high"
 
     def test_antigravity_model_hint_static(self):
@@ -5788,8 +5822,38 @@ class TestStaleButtons1281:
         override = await prefs.get_engine_override(123, "codex")
         assert override is not None and override.permission_mode == "safe"
         assert ConfigCommand.pop_late_toast("cb-stale") == _STALE_TOAST
-        assert "Approval policy" in _last_edit_msg(ctx).text
+        # #1473: the stale page is left alone, not redrawn for Codex.
+        ctx.executor.edit.assert_not_called()
         assert _LATE_TOASTS == {}
+
+    @pytest.mark.anyio
+    async def test_stale_codex_page_never_turns_into_claude_page_1473(self, tmp_path):
+        """#1473: Safe then Clear override on an old Codex page, chat now on
+        Claude in plan mode: both taps are stale and Claude keeps plan."""
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.commands.config import _STALE_TOAST
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        state_path = tmp_path / "prefs.json"
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        await prefs.set_engine_override(
+            123, "claude", EngineOverrides(permission_mode="plan")
+        )
+        for n, action in enumerate(("safe", "cxc")):
+            ctx = _make_ctx(
+                args_text=f"pm:{action}",
+                text=f"config:pm:{action}",
+                config_path=state_path,
+                default_engine="claude",
+                callback_query_id=f"cb-{n}",
+            )
+            await ConfigCommand().handle(ctx)
+            assert ConfigCommand.pop_late_toast(f"cb-{n}") == _STALE_TOAST
+            # Pre-fix the Safe tap redrew the message as Claude's page, whose
+            # Clear override (`pm:clr`) then cleared Claude's plan mode.
+            ctx.executor.edit.assert_not_called()
+        override = await prefs.get_engine_override(123, "claude")
+        assert override is not None and override.permission_mode == "plan"
 
     @pytest.mark.anyio
     async def test_stale_codex_safe_on_claude_stores_nothing(self, tmp_path):

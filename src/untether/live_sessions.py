@@ -385,9 +385,10 @@ class _AgyLive:
 
     def enabled(self) -> bool:
         # ``[antigravity] live_sessions``, read per call. A process already
-        # warm when the switch goes off keeps taking follow-ups until it
-        # closes: refusing them would leave each one waiting out the #633
-        # handoff behind a process that holds the conversation.
+        # warm when the switch goes off stays routed here: refusing its
+        # follow-ups would leave each one waiting out the #633 handoff behind
+        # a process that holds the conversation. ``inject_when_idle`` closes
+        # it at the next follow-up instead (#1479), once idle.
         live = self._live()
         return bool(live._ENTRIES) or bool(live.switch_on())
 

@@ -1778,3 +1778,153 @@ async def test_1433_options_change_during_the_cwd_recheck_is_seen(
     assert ok is False
     assert pipe.sent == []
     assert live.state.live_close_reason == "options_changed"
+
+
+# --- #1467: a hot reload of argv-affecting [claude] settings --------------------
+
+_OLD = ("old-settings",)
+_NEW = ("new-settings",)
+
+
+def _closable(pipe: _Pipe) -> list[bool]:
+    closed: list[bool] = []
+
+    async def aclose() -> None:
+        closed.append(True)
+
+    pipe.aclose = aclose  # type: ignore[method-assign]
+    return closed
+
+
+async def test_1467_reload_closes_idle_session_instead_of_writing(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`[claude] extra_args` (or a permission key) changed since spawn: the
+    follow-up must not run in the old process; it resumes a fresh one."""
+    live, pipe = _install("sid-inj", idle=True)
+    live.state.spawn_settings = _OLD
+    closed = _closable(pipe)
+    monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _NEW)
+    with anyio.fail_after(10):
+        ok = await inject_live_followup(_job("sid-inj"))
+    assert ok is False
+    assert pipe.sent == []
+    assert closed == [True]
+    assert live.state.live_close_reason == "options_changed"
+
+
+async def test_1467_reload_mid_turn_never_kills_the_running_turn(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reload lands while a turn runs: the turn keeps its process; the
+    queued follow-up closes it only once the turn has ended."""
+    live, pipe = _install("sid-inj", idle=False)
+    live.state.spawn_settings = _OLD
+    closed = _closable(pipe)
+
+    def change() -> None:
+        monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _NEW)
+        assert closed == [] and not live.closing  # still mid-turn
+
+    change.inject = lambda: inject_live_followup(_job("sid-inj"))  # type: ignore[attr-defined]
+    result = await _wait_then_change(live, change)
+    assert result["ok"] is False
+    assert pipe.sent == []
+    assert closed == [True]
+    assert live.state.live_close_reason == "options_changed"
+
+
+async def test_1467_unchanged_settings_still_write(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, pipe = _install("sid-inj", idle=True)
+    live.state.spawn_settings = _OLD
+    monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _OLD)
+    with anyio.fail_after(10):
+        assert await inject_live_followup(_job("sid-inj")) is True
+    assert len(pipe.sent) == 1
+
+
+async def test_1467_idle_steer_after_reload_takes_queue_path(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, pipe = _install("sid-inj", idle=True)
+    live.state.spawn_settings = _OLD
+    monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _NEW)
+    outcome = await claude_mod.steer_into_session("sid-inj", "hi", command_uuid="u1")
+    assert outcome == "options_changed"
+    assert pipe.sent == []
+
+
+async def test_1467_mid_turn_steer_after_reload_still_folds(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A running turn is never cut short by a reload: a steer folds into it."""
+    live, pipe = _install("sid-inj", idle=False)
+    live.state.spawn_settings = _OLD
+    monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _NEW)
+    outcome = await claude_mod.steer_into_session("sid-inj", "hi", command_uuid="u1")
+    assert outcome == "steered"
+    assert len(pipe.sent) == 1
+
+
+def test_1467_build_runner_records_the_settings_a_spawn_uses(tmp_path) -> None:
+    base = claude_mod.build_runner({"extra_args": ["--chrome"]}, tmp_path)
+    assert claude_mod._spawn_settings(base) == claude_mod.SPAWN_SETTINGS
+    for change in (
+        {"extra_args": []},
+        {"extra_args": ["--chrome"], "allowed_tools": ["Read"]},
+        {"extra_args": ["--chrome"], "dangerously_skip_permissions": True},
+        {"extra_args": ["--chrome"], "permission_mode": "plan"},
+        {"extra_args": ["--chrome"], "model": "opus"},
+        {"extra_args": ["--chrome"], "use_api_billing": True},
+    ):
+        other = claude_mod.build_runner(change, tmp_path)
+        assert claude_mod._spawn_settings(other) != claude_mod._spawn_settings(base)
+        assert claude_mod._spawn_settings(other) == claude_mod.SPAWN_SETTINGS
+
+
+async def test_1467_live_process_records_its_settings_and_reload_resumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End to end (real ClaudeRunner + fake CLI): the live process records
+    the settings it was spawned with; after a reload changes them, a
+    follow-up closes it and takes the resume path (no injection)."""
+    _watchdog(monkeypatch, post_result_limbo_grace=1.0)
+    resumed: list[ThreadJob] = []
+    seen: list[Any] = []
+
+    async def run_job(job: ThreadJob) -> None:
+        resumed.append(job)
+
+    async def follow_up(sched: ThreadScheduler) -> None:
+        with anyio.fail_after(20):
+            while True:
+                live = claude_mod.get_live_session(SID)
+                if live is not None and live.idle:
+                    break
+                await anyio.sleep(0.02)
+        seen.append(live.state.spawn_settings)
+        monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _NEW)  # the reload
+        await sched.enqueue(_job())
+
+    with capture_logs() as logs:
+        async with anyio.create_task_group() as tg:
+            sched = ThreadScheduler(
+                task_group=tg, run_job=run_job, inject_job=inject_live_followup
+            )
+            tg.start_soon(follow_up, sched)
+            tg.start_soon(_drive, "followup")
+
+    assert seen and seen[0] is not None and seen[0] != _NEW
+    assert [j.text for j in resumed] == ["again"]
+    assert not any(e["event"] == "claude.live_session.injected" for e in logs)
+    closes = [
+        e
+        for e in logs
+        if e["event"] == "claude.live_session.stdin_closed"
+        and e.get("reason") == "options_changed"
+    ]
+    assert closes
+    assert rb._FOLLOWUP_ANCHORS == {}
+    os.environ.pop("FAKE_CLAUDE_SCENARIO", None)

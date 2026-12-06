@@ -764,16 +764,23 @@ def maybe_warm_up(runner: CodexRunner, cwd: str | None) -> None:
     key = (cmd, cwd)
     now = time.monotonic()
     last = _LAST_WARM.get(key)
-    if last is not None and now - last < WARMUP_INTERVAL_S:
+    # #1478: a catalogue read before this hour's warm-up expires first, and
+    # the exec footer's model comes only from it: re-read it alone.
+    within_hour = last is not None and now - last < WARMUP_INTERVAL_S
+    if within_hour and peek_catalogue(cmd, cwd) is not None:
         return
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    _LAST_WARM[key] = now
+    if not within_hour:
+        _LAST_WARM[key] = now
 
     async def warm() -> None:
-        for read in (get_catalogue(runner, cwd), get_usage(runner)):
+        reads = [get_catalogue(runner, cwd)]
+        if not within_hour:
+            reads.append(get_usage(runner))
+        for read in reads:
             try:
                 await read
             except CodexReadError:

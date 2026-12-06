@@ -915,6 +915,63 @@ async def test_toml_permission_mode_change_closes_instead_of_injecting(
     assert closed["reason"] == "options_changed"
 
 
+@pytest.mark.parametrize(
+    "reload",
+    [{"live_sessions": False}, {"model": "gemini-3.8-flash"}],
+    ids=["live_sessions_off", "model"],
+)
+@pytest.mark.anyio
+async def test_spawn_settings_reload_closes_instead_of_injecting(
+    project: Path,  # noqa: F811
+    warm: Path,
+    tmp_path: Path,
+    reload: dict[str, Any],
+) -> None:
+    """#1479: a hot reload rebuilds the runner (``build_runner``) but the
+    warm process keeps the settings it was spawned with. Turning
+    ``live_sessions`` off, or changing an argv setting (``model``), closes
+    the idle process; the message resumes through the rebuilt runner."""
+    runner = _runner()
+    agy.build_runner({"cmd": str(FAKE_AGY), "live_sessions": True}, tmp_path / "u.toml")
+    out: list[bool] = []
+
+    async def body(run: WarmRun) -> None:
+        agy.build_runner(
+            {"cmd": str(FAKE_AGY), "live_sessions": True, **reload},
+            tmp_path / "u.toml",
+        )
+        out.append(await agy_live.inject_when_idle(CID, "TWO", command_uuid="f"))
+
+    with structlog.testing.capture_logs() as logs:
+        await _drive(runner, body)
+    assert out == [False] and _stdin_lines(warm) == ["ONE"]
+    (closed,) = _ev(logs, "antigravity.live_session.closed")
+    assert closed["reason"] == "options_changed"
+
+
+@pytest.mark.anyio
+async def test_unchanged_reload_still_injects(
+    project: Path,  # noqa: F811
+    warm: Path,
+    tmp_path: Path,
+) -> None:
+    """#1479: a reload that leaves the spawn settings alone keeps the warm
+    process taking follow-ups."""
+    runner = _runner()
+    out: list[bool] = []
+
+    async def body(run: WarmRun) -> None:
+        agy.build_runner(
+            {"cmd": str(FAKE_AGY), "live_sessions": True}, tmp_path / "u.toml"
+        )
+        out.append(await agy_live.inject_when_idle(CID, "TWO", command_uuid="f"))
+        await run.until(_turn("completed", 2))
+        await agy_live.close(CID, "test")
+
+    await _drive(runner, body)
+    assert out == [True] and _stdin_lines(warm) == ["ONE", "TWO"]
+
+
 @pytest.mark.anyio
 async def test_direct_close_still_escalates_after_the_exit_grace() -> None:
     """Review M1: ``close_warm`` called straight from the runner (the
