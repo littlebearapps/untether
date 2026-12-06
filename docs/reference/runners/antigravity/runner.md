@@ -85,14 +85,15 @@ you set it yourself.
 
 On a host where agy uses a Google account sign-in, the first successful Antigravity answer in each chat ends with:
 
-> ⚠️ This host signs Antigravity in with a Google account. Google's Antigravity terms say third-party tools such as
-> Untether mustn't use that sign-in, and Google may suspend the account. A Gemini API key or Enterprise sign-in avoids
-> this: https://littlebearapps.com/help/untether/switch-engines/#antigravity-cli (Shown once in this chat.)
+> ℹ️ This host signs Antigravity in with a Google account. Google's Antigravity terms allow Untether to run agy with
+> your own sign-in, but not one person's sign-in shared by several people (for example everyone in a group chat);
+> Google may suspend Antigravity access for that. More: https://littlebearapps.com/help/untether/switch-engines/#antigravity-cli
+> (Shown once in this chat.)
 
 Untether decides this from agy's own `-p /config` report (`modelProvider: "gemini"` means the API-key route) and
 from `AGY_ADC_AUTH=true`. If that check fails, the host is treated as a Google sign-in host, so an API-key host can
-see the notice once. Shown chats are remembered in `antigravity_notices.json` beside `untether.toml`. The notice's
-wording predates Google's December 2026 terms revision; changing it is a code change.
+see the notice once. Shown chats are remembered in `antigravity_notices.json` beside `untether.toml`. The notice was
+reworded for Google's December 2026 terms revision ([#1499](https://github.com/littlebearapps/untether/issues/1499)).
 
 ## How a run is started
 

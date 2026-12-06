@@ -1188,10 +1188,10 @@ def config_unchecked_row(reason: str) -> str:
 
 
 OAUTH_NOTICE_TEXT = (
-    "⚠️ This host signs Antigravity in with a Google account. Google's "
-    "Antigravity terms say third-party tools such as Untether mustn't use "
-    "that sign-in, and Google may suspend the account. A Gemini API key or "
-    "Enterprise sign-in avoids this: "
+    "ℹ️ This host signs Antigravity in with a Google account. Google's "
+    "Antigravity terms allow Untether to run agy with your own sign-in, but "
+    "not one person's sign-in shared by several people (for example everyone "
+    "in a group chat); Google may suspend Antigravity access for that. More: "
     f"{SIGN_IN_HELP_URL} "
     "(Shown once in this chat.)"
 )
