@@ -2636,3 +2636,71 @@ async def test_1186_closing_listener_announces_codex_job_only_close(
     assert len(sent) == 1
     assert "Codex Task task-x" in sent[0]
     assert sent[0].endswith(_CODEX_LINE)
+
+
+# ── #1468: a turn's ephemeral cleanup never holds the event pull ─────────────
+
+
+async def test_1468_turn_ephemeral_cleanup_does_not_hold_the_reader() -> None:
+    """#1468: closing a live turn deletes its ephemeral messages (the
+    "❌ Denied" feedback a Deny tap leaves). Those deletes wait out group-chat
+    pacing (3 s each, lowest priority), so awaiting them inside the run's
+    event pull held Codex's reader ~12 s after a Deny, and a queued
+    follow-up waited. The runner must be resumed while they are pending,
+    and they still land before the run ends."""
+    turn_done = _turn("completed", reason="followup", ok=True, answer="TURN-2")
+    resumed = anyio.Event()
+    seen_resumed_in_delete: list[bool] = []
+    feedback_ids: set[int] = set()
+
+    class _Transport(FakeTransport):
+        async def send(self, *, channel_id, message, options=None):
+            ref = await super().send(
+                channel_id=channel_id, message=message, options=options
+            )
+            # Every message anchors a feedback message, as a Deny tap's does.
+            feedback = MessageRef(
+                channel_id=channel_id, message_id=1000 + ref.message_id
+            )
+            feedback_ids.add(feedback.message_id)
+            rb.register_ephemeral_message(channel_id, ref.message_id, feedback)
+            return ref
+
+        async def delete(self, *, ref: MessageRef) -> bool:
+            if ref.message_id in feedback_ids:
+                # Pre-fix this ran inside the pull, so the runner never
+                # resumed while it waited.
+                with anyio.move_on_after(1.0):
+                    await resumed.wait()
+                seen_resumed_in_delete.append(resumed.is_set())
+            return await super().delete(ref=ref)
+
+    class _Runner(ScriptRunner):
+        async def run(self, prompt, resume):
+            async for evt in super().run(prompt, resume):
+                yield evt
+                if evt is turn_done:
+                    resumed.set()  # the bridge pulled the next event
+
+    transport = _Transport()
+    runner = _Runner(
+        [
+            Emit(_turn("started", reason="followup")),
+            Emit(_action()),
+            Emit(turn_done),
+            Return(answer="FIRST"),
+        ],
+        engine="claude",
+        resume_value=_TOKEN.value,
+    )
+    with anyio.fail_after(10):
+        await handle_message(
+            ExecBridgeConfig(
+                transport=transport, presenter=MarkdownPresenter(), final_notify=True
+            ),
+            runner=runner,
+            incoming=IncomingMessage(channel_id=1, message_id=10, text="go"),
+            resume_token=None,
+        )
+    assert seen_resumed_in_delete, "the turn's feedback message was never deleted"
+    assert all(seen_resumed_in_delete)

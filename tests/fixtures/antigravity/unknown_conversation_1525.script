@@ -1,0 +1,4 @@
+sleep:0.5
+out:{"event":"result","result":{"conversation_id":"00000000-1111-2222-3333-444444444444","status":"ERROR","response":"","error":"conversation \"00000000-1111-2222-3333-444444444444\" not found","duration_seconds":0.000302078,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}}
+err:error: conversation "00000000-1111-2222-3333-444444444444" not found
+rc:1
