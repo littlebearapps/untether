@@ -5340,7 +5340,7 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
             f"Invalid `antigravity.live_sessions` in {config_path}; expected "
             "true or false."
         )
-    return AntigravityRunner(
+    runner = AntigravityRunner(
         antigravity_cmd=resolve_antigravity_cmd(config),
         model=model or None,
         default_permission_mode=mode,
@@ -5348,6 +5348,9 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
         approval_timeout_s=timeout,
         live_sessions=live,
     )
+    # #1479: a warm process spawned with other settings closes when idle.
+    agy_live.SPAWN_SETTINGS = agy_live.spawn_settings(runner)
+    return runner
 
 
 BACKEND = EngineBackend(
