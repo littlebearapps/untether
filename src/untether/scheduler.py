@@ -98,6 +98,11 @@ class ThreadScheduler:
         key = self.thread_key(token)
         return bool(self._pending_by_thread.get(key)) or bool(self._unstarted.get(key))
 
+    def is_idle(self) -> bool:
+        """No session's worker is running or about to run a job. A finite
+        poller waits for this before shutting down (#1298)."""
+        return not self._active_threads
+
     def _mark_unstarted(self, key: str, delta: int) -> None:
         count = self._unstarted.get(key, 0) + delta
         if count > 0:

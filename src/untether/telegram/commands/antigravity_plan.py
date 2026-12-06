@@ -21,6 +21,8 @@ approved run's mode (Ask me); "Let's discuss" reads "Keep planning".
 
 from __future__ import annotations
 
+import anyio
+
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...logging import get_logger
 from ...model import ResumeToken
@@ -166,7 +168,10 @@ class AntigravityPlanCommand:
                 # Never carry a plan out somewhere else than it was written
                 # for (a project's path or worktree can change in between).
                 try:
-                    cwd = ctx.runtime.resolve_run_cwd(context)
+                    # #1298: off the event loop (git calls).
+                    cwd = await anyio.to_thread.run_sync(
+                        ctx.runtime.resolve_run_cwd, context
+                    )
                 except Exception:  # noqa: BLE001 — treated as "moved"
                     cwd = None
                 if cwd is None or str(cwd) != plan.cwd:

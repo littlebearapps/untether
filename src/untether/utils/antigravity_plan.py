@@ -43,6 +43,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import anyio
+
 from ..logging import get_logger
 
 if TYPE_CHECKING:
@@ -667,7 +669,12 @@ async def enqueue_approved(request_id: str, *, reply_to: int) -> bool:
     if plan.cwd is not None:
         # As the Approve tap: never carry a plan out somewhere else.
         try:
-            cwd = _RESOLVE_CWD(context) if _RESOLVE_CWD is not None else None
+            # #1298: off the event loop (git calls).
+            cwd = (
+                await anyio.to_thread.run_sync(_RESOLVE_CWD, context)
+                if _RESOLVE_CWD is not None
+                else None
+            )
         except Exception:  # noqa: BLE001 — treated as "moved"
             cwd = None
         if cwd is None or str(cwd) != plan.cwd:
