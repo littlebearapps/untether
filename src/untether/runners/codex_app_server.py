@@ -1462,7 +1462,9 @@ class CodexAppServerRunner(CodexRunner):
             # (supersede() already made them unanswerable).
             from ..utils import antigravity_plan
 
-            retired = antigravity_plan.retire(state.superseded_cards)
+            retired = antigravity_plan.retire(
+                state.superseded_cards, "superseded" if state.plan else "closed"
+            )
             state.superseded_cards = []
             if retired:
                 usage = {**(usage or {}), RETIRED_CARDS_KEY: retired}
@@ -2040,12 +2042,16 @@ class CodexAppServerRunner(CodexRunner):
             )
         if resume is None or resume.is_continue:
             return
-        if state.plan:
-            state.superseded_cards = antigravity_plan.supersede(resume.value)
-        elif prompt.rstrip().endswith(antigravity_plan.CODEX_APPROVE_PROMPT):
+        if not state.plan and prompt.rstrip().endswith(
+            antigravity_plan.CODEX_APPROVE_PROMPT
+        ):
             # endswith: a preamble may come first.
             plan = antigravity_plan.take_approved(resume.value)
             state.approved_plan = plan.name if plan is not None else None
+        # #1474: any run on the thread retires its open cards, not only a
+        # plan run (after /planmode off an Approve would act outside plan
+        # mode). The approved card is already ``approve``, so it's kept.
+        state.superseded_cards = antigravity_plan.supersede(resume.value)
 
     def _plan_outcome(
         self, state: AppServerRunState, answer: str
@@ -2121,7 +2127,9 @@ class CodexAppServerRunner(CodexRunner):
                 )
                 usage[REVIEW_CARD_KEY] = card
         if state.superseded_cards:
-            retired = antigravity_plan.retire(state.superseded_cards)
+            retired = antigravity_plan.retire(
+                state.superseded_cards, "superseded" if state.plan else "closed"
+            )
             state.superseded_cards = []
             if retired:
                 usage[RETIRED_CARDS_KEY] = retired
