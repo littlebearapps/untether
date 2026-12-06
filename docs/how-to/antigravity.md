@@ -50,22 +50,22 @@ message's "installed engines" line shows whether it was found; if it lists `anti
 
 ### Sign in
 
-!!! warning "Google's terms and Google account sign-ins"
-    Google's [Antigravity terms](https://antigravity.google/terms) don't allow third-party tools to use a Google
-    account sign-in, and Google may suspend the account. Untether runs Google's own `agy` binary and never reads your
-    Google credentials, but it is still third-party software driving the CLI.
-
-    **We recommend a Gemini API key or a Gemini Enterprise sign-in.** If you use a Google account sign-in anyway, you
-    accept that risk for that account. Read the full note in
-    [Switch engines](switch-engines.md#antigravity-cli) first. This isn't legal advice.
+!!! note "Google's terms and Google account sign-ins"
+    Google's revised [Antigravity terms](https://antigravity.google/terms) (§6, December 2026) permit running the
+    unmodified `agy` headless or wrapped by another tool, which is how Untether runs it; Untether never reads your
+    Google credentials. They still forbid "sharing, pooling, or reselling individual entitlements across multiple
+    users", so **don't let several people drive one person's Google sign-in**, for example in a group chat where
+    several members send Antigravity prompts. For a shared bot, use a Gemini API key or a Gemini Enterprise sign-in.
+    The full quotes are in the [runner reference](../reference/runners/antigravity/runner.md). This isn't legal
+    advice.
 
 Pick one sign-in route:
 
 | Route | What to set |
 |---|---|
-| **Gemini API key** (recommended) | `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json` **and** `GEMINI_API_KEY` in Untether's environment. You need both. Google bills this per token |
-| **Gemini Enterprise / Google Cloud** (recommended) | `AGY_ADC_AUTH=true`, `GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_CLOUD_LOCATION` in Untether's environment, with Application Default Credentials on the host |
-| **Google account** | Run `agy` once in a terminal on the host and finish the sign-in. Chats on this route get a one-time notice about Google's terms on their first Antigravity answer |
+| **Gemini API key** | `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json` **and** `GEMINI_API_KEY` in Untether's environment. You need both. Google bills this per token |
+| **Gemini Enterprise / Google Cloud** | `AGY_ADC_AUTH=true`, `GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_CLOUD_LOCATION` in Untether's environment, with Application Default Credentials on the host |
+| **Google account** | Run `agy` once in a terminal on the host and finish the sign-in. It is one person's entitlement: keep it to chats only that person uses. Chats on this route get a one-time notice about Google's terms on their first Antigravity answer |
 
 "Untether's environment" means the service's, not your shell's: on a systemd install put the variables in
 `~/.untether/.env` (see [Systemd service](operations.md#systemd-service-linux)). The steps for each route are in

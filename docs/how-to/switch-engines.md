@@ -66,18 +66,16 @@ Antigravity CLI (`agy`) is Google's successor to Gemini CLI. Untether supports a
 `gemini` engine: select it with `/antigravity` or `/agent set antigravity`, never `/gemini`. This section covers install and
 sign-in; for day-to-day use (permission modes, effort, quota, scheduled runs) see [Use Antigravity CLI](antigravity.md).
 
-!!! warning "Read this before using Antigravity with a Google account sign-in"
-    Google's [Antigravity terms](https://antigravity.google/terms) say: "Using third party software, tools, or
-    services to access the Service (e.g. using OpenClaw with Antigravity OAuth) is a breach of this Agreement. Such
-    actions may be grounds for suspension or termination of your Antigravity and/or Gemini CLI accounts." The
-    [Antigravity FAQ](https://antigravity.google/docs/faq) recommends "a Gemini Enterprise or Google AI Studio API
-    key" for third-party coding agents.
-
-    Untether runs Google's own `agy` binary on your machine and never reads or reuses your Google credentials, but it
-    is still third-party software driving the CLI, and Google does block accounts. **We recommend a Gemini API key or
-    an Enterprise sign-in.** If you use a Google account sign-in anyway, you accept that risk for that account. This
-    isn't legal advice. The full quotes are in the
-    [Antigravity runner reference](../reference/runners/antigravity/runner.md).
+!!! note "Google's terms for using agy through Untether"
+    Google's revised [Antigravity terms](https://antigravity.google/terms) (§6, December 2026) say that "running the
+    unmodified Antigravity harness through its supported interfaces", including "using the Antigravity CLI in
+    headless mode", "is permitted". Untether runs Google's own, unmodified `agy` binary headless on your machine and
+    never reads or reuses your Google credentials. The terms still forbid using Antigravity OAuth tokens directly in
+    other software, modifying the runtime, and "sharing, pooling, or reselling individual entitlements across
+    multiple users": **don't let several people drive one person's Google sign-in**, for example in a group chat.
+    For a bot several people use, pick a Gemini API key or an Enterprise sign-in. A breach can suspend your
+    Antigravity access (with an appeal path), not your wider Google account. The full quotes are in the
+    [Antigravity runner reference](../reference/runners/antigravity/runner.md). This isn't legal advice.
 
 **1. Install agy** on the machine that runs Untether:
 

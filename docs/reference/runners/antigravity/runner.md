@@ -6,24 +6,31 @@ format. Built on [#766](https://github.com/littlebearapps/untether/pull/766) by
 [@manuelnaranjo](https://github.com/manuelnaranjo); tracked in
 [#558](https://github.com/littlebearapps/untether/issues/558).
 
-!!! warning "Read this before using Antigravity with a Google account sign-in"
-    Google's [Antigravity terms](https://antigravity.google/terms) say: "You must not abuse, harm, interfere with, or
-    disrupt the Service. This includes, but is not limited to, using the Service in connection with products not
-    provided by us. Using third party software, tools, or services to access the Service (e.g. using OpenClaw with
-    Antigravity OAuth) is a breach of this Agreement. Such actions may be grounds for suspension or termination of
-    your Antigravity and/or Gemini CLI accounts."
+!!! note "Google's terms for running agy from another tool"
+    Google revised §6 of the [Antigravity Additional Terms](https://antigravity.google/terms) around 1 December 2026.
+    It now says that "running the unmodified Antigravity harness through its supported interfaces—such as wrapping it
+    with a third-party user interface (e.g., via agent client protocol), calling it as a tool or subagent from another
+    harness, using the Antigravity CLI in headless mode, or configuring it through supported customization and
+    extension mechanisms (such as custom agents, MCP servers, skills, rules, hooks, plugins, or supported prompt
+    extensions)—is permitted."
 
-    The [Antigravity FAQ](https://antigravity.google/docs/faq) adds: "Using third-party software, tools, or services
-    to access Antigravity is a violation of our Terms of Service and severely degrades the experience for legitimate
-    product users. Such actions can result in suspension or termination of your account. To use a third-party coding
-    agent with Gemini, we recommend using a Gemini Enterprise or Google AI Studio API key."
+    §6 still forbids three things: (a) using Antigravity entitlements or credentials (such as OAuth tokens) directly
+    in third-party software outside the official Antigravity runtime; (b) modifying or bypassing the runtime, or
+    repurposing the harness as a raw model proxy for an external agent loop or inference backend; and (c) "sharing,
+    pooling, or reselling individual entitlements across multiple users". Violations "may result in suspension of
+    your Antigravity access with an appeal path for re-enablement", with "no impact on your broader Google account".
+    Google's FAQ answer
+    [Can I use Antigravity CLI headless mode from another harness or share accounts?](https://antigravity.google/docs/faq/#can-i-use-antigravity-cli-headless-mode-from-another-harness-or-share-accounts)
+    says the same about `agy -p` ([headless docs](https://antigravity.google/docs/cli/headless)).
 
-    Untether runs Google's own `agy` binary on your machine and never reads or reuses your Google credentials, but it
-    is still third-party software driving the CLI, and Google does block accounts (agy shows an appeal link when it
-    happens). **We recommend a Gemini API key or an Enterprise sign-in** (see [Sign-in routes](#sign-in-routes)). If
-    you use a Google account sign-in anyway, you accept that risk for that account. Google's own
-    [headless docs](https://antigravity.google/docs/cli/headless) do describe scripted and CI use of `agy -p`. This
-    isn't legal advice.
+    Untether runs Google's own, unmodified `agy` binary headless on your machine, through its documented flags,
+    hooks and plugins, and never reads or reuses your Google credentials. On that reading a Google account sign-in is
+    within the revised terms. What still matters is (c): **one person's agy sign-in shouldn't be driven by several
+    people**, for example a group chat where several members send Antigravity prompts. Keep a personal sign-in to
+    chats only you use, or pick a route that isn't one person's entitlement (a Gemini API key or an Enterprise
+    sign-in, see [Sign-in routes](#sign-in-routes)).
+    The proposal to drop the engine over the old terms ([#1454](https://github.com/littlebearapps/untether/issues/1454))
+    was answered on this basis: Untether keeps it. This isn't legal advice.
 
 ## Versions and platforms
 
@@ -52,7 +59,8 @@ Select the engine with `/agent set antigravity`, or for one message with the `/a
 
 ## Sign-in routes
 
-Untether never signs agy in. Pick a route on the host; the first two avoid the terms problem above.
+Untether never signs agy in. Pick a route on the host. All three are within Google's revised terms (see the note above);
+the first two suit a bot that several people use.
 
 1. **Gemini API key.** Set `"modelProvider": "gemini"` in agy's settings file
    (`~/.gemini/antigravity-cli/settings.json`) **and** put `GEMINI_API_KEY` in Untether's environment. The
@@ -63,8 +71,8 @@ Untether never signs agy in. Pick a route on the host; the first two avoid the t
    workspace grouping), not a Google Cloud project, and isn't a sign-in setting.
 3. **Google account.** Run `agy` once in a terminal on the host and finish the sign-in (over SSH, paste the code).
    agy stores the token in the OS keyring, or in a file under `~/.gemini/antigravity-cli/` when no keyring is
-   reachable. On a Linux desktop with a keyring, Untether must be able to see `DBUS_SESSION_BUS_ADDRESS`. Read the
-   warning at the top of this page first.
+   reachable. On a Linux desktop with a keyring, Untether must be able to see `DBUS_SESSION_BUS_ADDRESS`. It is one
+   person's entitlement, so don't let several people drive it (see the note at the top of this page).
 
 Untether passes agy a filtered environment: the standard [engine allowlist](../../../how-to/security.md#engine-subprocess-env-allowlist)
 plus four agy-only names (`DBUS_SESSION_BUS_ADDRESS`, `AGY_ADC_AUTH`, `GOOGLE_CLOUD_QUOTA_PROJECT`,
@@ -83,7 +91,8 @@ On a host where agy uses a Google account sign-in, the first successful Antigrav
 
 Untether decides this from agy's own `-p /config` report (`modelProvider: "gemini"` means the API-key route) and
 from `AGY_ADC_AUTH=true`. If that check fails, the host is treated as a Google sign-in host, so an API-key host can
-see the notice once. Shown chats are remembered in `antigravity_notices.json` beside `untether.toml`.
+see the notice once. Shown chats are remembered in `antigravity_notices.json` beside `untether.toml`. The notice's
+wording predates Google's December 2026 terms revision; changing it is a code change.
 
 ## How a run is started
 
@@ -1151,7 +1160,7 @@ Turn the block off with `[progress] show_background_tasks = false`.
 
 The record required by `.claude/rules/runner-development.md` → "Native-first". Checked 2026-10-11 against agy 1.3.3
 (`--help`, `agy changelog`, the docs at antigravity.google, and live probes in a scratch repo under `$HOME`); later
-rows give their own version and date (latest: agy 1.5.18, 2026-11-26).
+rows give their own version and date (latest: agy 1.5.25, 2026-12-06).
 
 | Untether feature | Native route used | What was checked and ruled out |
 |---|---|---|
@@ -1177,7 +1186,7 @@ rows give their own version and date (latest: agy 1.5.18, 2026-11-26).
 | Showing an answer held for background work | Partly native: with the gate, the `Stop` hook's `fullyIdle: false` says the model has finished its turn and agy is waiting (the `⏳ background` note says so); the text itself is a **gap** | Nothing is printed during the hold; a SIGTERM during it gives `result.response: ""` though the model call ran; `Stop` carries no text (and a timer can still start another model call, probe pb2). The text is only in `transcript_full.jsonl` (rule 3, not read). Checked 2026-10-13, agy 1.3.3/1.3.4, [#1061](https://github.com/littlebearapps/untether/issues/1061) |
 | Questions in Telegram ([#980](https://github.com/littlebearapps/untether/issues/980)) | agy's own `ask_question` tool, answered through a `PreToolUse` hook (`deny` + a reason that carries the answer, E3); the hook is installed with `agy plugin install` | Partly **custom**: headless agy skips `ask_question` and has no answer channel but a hook. The hook command, socket and plugin files are Untether's. Checked 2026-10-13, agy 1.3.3/1.3.4 |
 | Steer into a running turn ([#981](https://github.com/littlebearapps/untether/issues/981)) | `PreInvocation` hook `injectSteps[].userMessage` | Partly **custom** (the queue and the socket). agy's "Queued Messages" setting is the `settings.json` key `queuedMessages` (`queue`, the default shown by `-p /config`, or `send-immediately`), and `--settings` (in `--help` from 1.5.16 at the latest) ("settings for this session only, never saved") can set it per process. It doesn't reach stdin: with either value a stream-json line written mid-turn waits for the turn's `result` and runs as its own turn (probes P3–P5, agy 1.5.17, see the warm-sessions row), so stdin can queue but can't steer. Stdin `control_request` is refused (rc 2). Checked 2026-11-27, agy 1.5.17 (probes) and 1.5.18 (`--help`) |
-| `agy acp` (Agent Client Protocol stdio server) | `agy acp`, listed in `--help` since 1.5.0 with no Experimental label | — (**not used**; a separate ACP transport would be a new issue, not #977). Zero-token handshake (`initialize`, `session/new`, then stdin EOF, rc 0), re-run 2026-11-27 on agy 1.5.18: `agentInfo.version` 1.5.18; `loadSession`; `sessionCapabilities` `resume`, `close`, `load`, `list`, `additionalDirectories`; modes `default`, `accept-edits`, `plan`; config options `model`, `thought_level`, `mode`; auth methods `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`; `session/update` notifications. The changelog adds native cancel, steer by a second prompt, permission requests, question forms and context updates (1.5.0–1.5.16), none probed beyond the handshake, and ACP fixes kept landing in 1.5.13, 1.5.15 and 1.5.16. It is a different protocol from stream-json: adopting it means a new client, translation, approval and question mapping and a re-review of Ask me, so the stream-json warm session stays #977's route. Checked 2026-11-27, agy 1.5.18 |
+| `agy acp` (Agent Client Protocol stdio server) | `agy acp`, listed in `--help` since 1.5.0 with no Experimental label | — (**not used yet**; tracked as an ACP transport for v0.36.3 in [#1481](https://github.com/littlebearapps/untether/issues/1481), not part of #977). Zero-token handshake (`initialize`, `session/new`, then stdin EOF, rc 0), last run 2026-11-27 on agy 1.5.18: `agentInfo.version` 1.5.18; `loadSession`; `sessionCapabilities` `resume`, `close`, `load`, `list`, `additionalDirectories`; modes `default`, `accept-edits`, `plan`; config options `model`, `thought_level`, `mode`; auth methods `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`; `session/update` notifications. The changelog adds native cancel, steer by a second prompt, permission requests, question forms and context updates (1.5.0–1.5.16), and since then: MCP tool and file-read output in tool call updates (1.5.19); `session/list` hides other apps' conversations and `session/load` / `session/resume` refuse them with `-32002` (1.5.20); one permission diff per edit hunk (1.5.22); standard `session/fork` (`sessionCapabilities.fork`) and `-32002` instead of `-32602` for an unknown `sessionId` (1.5.23); `autoReview` metadata (`agentCapabilities._meta.antigravity.autoReview`, on `tool_call` and `session/request_permission` in `auto` and `accept-edits`) telling auto-approved calls from escalated ones (1.5.25). `agy acp --help` on 1.5.25 lists `--stdio` (the default transport), `--process-per-session`, `--login` (ACP terminal auth), `--dangerously-skip-permissions`, `--sandbox`, `--agent` and `--add-dir`. None of this was probed beyond the 1.5.18 handshake. It is a different protocol from stream-json: adopting it means a new client, translation, approval and question mapping and a re-review of Ask me, so the stream-json warm session stays #977's route. Google's revised terms name ACP wrapping as a permitted interface (see the note at the top). Checked 2026-12-06, agy 1.5.25 (`--help`, `agy acp --help`, `agy changelog`; no handshake) |
 | Ask me approvals ([#980](https://github.com/littlebearapps/untether/issues/980)) | `--dangerously-skip-permissions` plus a `PreToolUse` hook answering `allow` / `deny` (`deny` reason shown to the model and not retried, E2); agy's default agent | Partly **custom**: the safe list, path rules, approval card, "always allow" grants and unattended policy are Untether's. agy has no headless approval prompt, and a hook `allow` can't grant a tool in agy's default mode (E1), so the gate needs the bypass flag; `ask` / `force_ask` are auto-approved under bypass, so they are never returned (D22.3). `permissionOverrides` is unprobed for persistence (P-H11) and never emitted. Checked 2026-10-13, agy 1.3.4 (live: approve, deny, timeout, always-allow, unattended deny, a subagent's call) |
 | User-level MCP servers in scope for Ask me | `agy mcp list` ("No MCP servers configured.") | The planted-config scan only stats `~/.gemini/config/mcp_config.json` (D33); an existing file says nothing about servers (lba-1 has an empty one). `-p /mcp` is refused in print mode, and `agy mcp list` doesn't list a project's `.agents/mcp_config.json` (that stays with the scan). Checked 2026-10-13, agy 1.3.4 |
 | A hook that fails blocks the tool (security review 3 M3) | Native: agy 1.3.4 under `--dangerously-skip-permissions` blocks the tool (`TOOL_ERROR`, "JSON hook … failed" / "failed to unmarshal result from hook") for a `PreToolUse` hook that exits 1, 2 or 127, is SIGKILLed, or prints non-JSON or truncated JSON; only empty output with exit 0 is "no decision" | Partly **custom** on top: the plugin's shell guard prints a `deny` itself when `UNTETHER_AGY_GATE_PY` isn't executable, so the guarantee doesn't rest on that agy behaviour alone. Probed 2026-10-13, agy 1.3.4, through the installed plugin's own command with a stand-in interpreter (`probes/1.3.4/`). Re-probe on an agy minor upgrade (`gate_canary.py` notes it) |
