@@ -104,6 +104,15 @@ def _isolated_codex_reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_claude_spawn_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1467: ``claude.build_runner`` records the settings a spawn uses; a
+    test that builds one must not close another test's live sessions."""
+    from untether.runners import claude
+
+    monkeypatch.setattr(claude, "SPAWN_SETTINGS", None)
+
+
+@pytest.fixture(autouse=True)
 def _clear_cancel_dedup() -> None:
     """#525: ``_RECENT_CANCELS`` is module-level state that persists across
     tests. Without an explicit clear, two tests using the same
