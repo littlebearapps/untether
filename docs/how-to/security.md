@@ -200,7 +200,7 @@ Antigravity (`agy`) runs headless and can't ask for approval by itself, so its m
 - **No project, no run.** Antigravity is refused in a chat with no project, and never runs in the home directory, `/` or Untether's own directory. A project path Untether can't resolve is refused too.
 - **Model and conversation ids can't become flags.** They are checked against an allow-list and passed joined to their flag, and an invalid one is refused before agy starts.
 - **The prompt never appears on the command line**, and sign-in URLs, tokens and paths in agy's error output are redacted before they reach Telegram or the logs (INFO level and above).
-- **Google account sign-ins carry an account risk** under Google's terms; an API key or Enterprise sign-in avoids it. See [Switch engines](switch-engines.md#antigravity-cli).
+- **One Google sign-in, one person.** Google's revised terms permit running `agy` headless through Untether but forbid "sharing, pooling, or reselling individual entitlements across multiple users". Don't let several group members drive one person's Google sign-in; for a shared bot use a Gemini API key or an Enterprise sign-in. See [Switch engines](switch-engines.md#antigravity-cli).
 
 ### Antigravity: Ask me
 

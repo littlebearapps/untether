@@ -219,7 +219,7 @@ If `agy` works in your terminal but not under Untether, the sign-in is probably 
 
 ### "Google is asking this account to verify itself or appeal a Terms of Service block"
 
-Google has challenged or blocked the account. Run `agy` in a terminal on the host to see Google's link. Untether doesn't retry. A Gemini API key or Enterprise sign-in avoids the Google-account terms that cause this.
+Google has challenged or blocked the account's Antigravity access (Google's terms say a suspension doesn't affect the wider Google account). Run `agy` in a terminal on the host to see Google's appeal link. Untether doesn't retry. If several people drive one person's sign-in, stop: the terms forbid sharing an individual entitlement; see [Switch engines](switch-engines.md#antigravity-cli).
 
 ### Antigravity says it can't run shell commands after I switched to Full access
 

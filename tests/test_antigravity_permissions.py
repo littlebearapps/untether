@@ -1206,7 +1206,9 @@ async def test_oauth_notice_once_per_chat(
     with structlog.testing.capture_logs() as logs:
         first = _completed(await _run(runner)).answer
         second = _completed(await _run(runner)).answer
-    assert first.startswith("OK\n\n⚠️ This host signs Antigravity in with a Google")
+    assert first.startswith("OK\n\nℹ️ This host signs Antigravity in with a Google")
+    # #1499: worded to the revised terms (§6): allowed, but no shared sign-in.
+    assert "mustn't use" not in first and "group chat" in first
     assert "(Shown once in this chat.)" in first
     assert second == "OK\n"
     shown = [e for e in logs if e["event"] == "antigravity.tos_notice.shown"]
