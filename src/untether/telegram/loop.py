@@ -3931,6 +3931,25 @@ async def run_main_loop(
                 pending=state.pending_prompts,
             )
 
+            # #1298: auto-put uploads still saving (their worktree lookup runs
+            # in a worker thread), so a finite poller waits for them as it
+            # does for voice notes, not on a checkpoint count.
+            uploads_in_flight: set[anyio.Event] = set()
+
+            def start_upload(handler: Any, *args: Any) -> None:
+                # Registered before the task starts, so the wait can't miss it.
+                done = anyio.Event()
+                uploads_in_flight.add(done)
+
+                async def _run() -> None:
+                    try:
+                        await handler(*args)
+                    finally:
+                        uploads_in_flight.discard(done)
+                        done.set()
+
+                tg.start_soon(_run)
+
             async def handle_prompt_upload(
                 msg: TelegramIncomingMessage,
                 caption_text: str,
@@ -4226,7 +4245,7 @@ async def run_main_loop(
                     if cfg.files.enabled and cfg.files.auto_put:
                         caption_text = text.strip()
                         if cfg.files.auto_put_mode == "prompt" and caption_text:
-                            tg.start_soon(
+                            start_upload(
                                 handle_prompt_upload,
                                 msg,
                                 caption_text,
@@ -4234,7 +4253,7 @@ async def run_main_loop(
                                 state.topic_store,
                             )
                         elif not caption_text:
-                            tg.start_soon(
+                            start_upload(
                                 handle_file_put_default,
                                 cfg,
                                 msg,
@@ -4242,7 +4261,7 @@ async def run_main_loop(
                                 state.topic_store,
                             )
                         else:
-                            tg.start_soon(
+                            start_upload(
                                 handle_file_put_default,
                                 cfg,
                                 msg,
@@ -4662,7 +4681,11 @@ async def run_main_loop(
                 await next(iter(voice_tails.values())).wait()
             for _ in range(50):
                 await anyio.lowlevel.checkpoint()
-            while state.running_tasks:
+            while uploads_in_flight:  # #1298: uploads still saving
+                await next(iter(uploads_in_flight)).wait()
+            # #1298: a queued resume's worker counts too — its run looks up
+            # the cwd in a worker thread before it reaches running_tasks.
+            while state.running_tasks or not scheduler.is_idle():
                 await sleep(0.1)
             request_shutdown()
     finally:
