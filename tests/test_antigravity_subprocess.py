@@ -276,6 +276,20 @@ async def test_run_unknown_conversation_end_to_end(
 
 
 @pytest.mark.anyio
+async def test_run_unknown_conversation_1525_end_to_end(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1471: agy ≥ 1.5.20's ERROR result + rc 1 form."""
+    _scenario(monkeypatch, "unknown_conversation_1525")
+    resume = ResumeToken(engine=ENGINE, value="00000000-1111-2222-3333-444444444444")
+    events = await _run("Reply with exactly: OK", resume)
+    (done,) = events
+    assert isinstance(done, CompletedEvent) and done.ok is False
+    assert done.error == CONVERSATION_GONE_TEXT
+    assert done.resume == resume
+
+
+@pytest.mark.anyio
 async def test_saw_result_latched_for_event_envelope(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

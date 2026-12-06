@@ -420,3 +420,26 @@ async def test_failed_replacement_plan_still_retires_the_old_card(
     done = _completed(await _run(_runner(fake), resume=_RESUME, options=_PLAN))
     assert not done.ok
     assert [r["id"] for r in done.usage[RETIRED_CARDS_KEY]] == [first]
+
+
+@pytest.mark.anyio
+async def test_non_plan_run_retires_the_pending_card_1474(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    # #1474: /planmode off, then a normal run on the same thread: the old
+    # card can't be approved any more, and its text doesn't claim a newer plan.
+    first = _card_id(await _plan_run(tmp_path, "one"))
+    fake = _fake(tmp_path, "two", messages=[], notifications=[])
+    done = _completed(
+        await _run(
+            _runner(fake),
+            resume=_RESUME,
+            options=EngineRunOptions(permission_mode="ask"),
+        )
+    )
+    old = plan_mod.peek(first, None)
+    assert old is not None and old.status == "superseded"
+    retired = done.usage[RETIRED_CARDS_KEY]
+    assert [r["id"] for r in retired] == [first]
+    assert "No longer current" in retired[0]["text"]
+    assert AntigravityPlanCommand.early_answer_toast(f"approve:{first}") != "Approved"

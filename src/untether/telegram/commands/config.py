@@ -883,8 +883,11 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
         if _pm_page_offers(engine, action, transport=codex_transport):
             _set_late_toast(ctx, _TOAST_LABELS["pm"][action])
         else:
+            # #1473: leave the stale page as it is. Redrawing it as the
+            # current engine's page put that engine's buttons where the old
+            # ones were, so the next tap on "the same page" changed it.
             _set_late_toast(ctx, _STALE_TOAST)
-            action = None
+            return
 
     # --- Codex approval policy actions ---
     if engine == "codex" and action in _CODEX_PM_MODES:

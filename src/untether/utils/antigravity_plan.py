@@ -327,6 +327,8 @@ _STATUS_TEXT = {
     ),
     # #1074: a newer plan turn on the conversation replaced this card.
     "superseded": "ℹ️ Replaced by a newer plan — use the latest card.",
+    # #1474: a run without plan mode, or /new, moved on from this plan.
+    "closed": "ℹ️ No longer current — nothing was changed.",
 }
 
 
@@ -346,6 +348,7 @@ _CODEX_STATUS_TEXT = {
         "💬 Keep planning — reply with what to change and Codex will revise the plan."
     ),
     "superseded": _STATUS_TEXT["superseded"],
+    "closed": _STATUS_TEXT["closed"],
 }
 
 
@@ -459,7 +462,7 @@ def register(
     now = _now()
     with _LOCK:
         _sweep(now)
-        superseded = _supersede_locked(conversation_id)
+        superseded = _supersede_locked(lambda p: p.conversation_id == conversation_id)
         rid = secrets.token_hex(6)
         while rid in _PENDING:
             rid = secrets.token_hex(6)
@@ -481,29 +484,42 @@ def register(
     return plan
 
 
-def _supersede_locked(conversation_id: str) -> list[str]:
+def _supersede_locked(match: Callable[[PendingPlan], bool]) -> list[str]:
     retired: list[str] = []
     for plan in _PENDING.values():
-        if plan.conversation_id == conversation_id and plan.status in (
-            "pending",
-            "discuss",
-        ):
+        if plan.status in ("pending", "discuss") and match(plan):
             plan.status = "superseded"
             retired.append(plan.request_id)
     return retired
 
 
 def supersede(conversation_id: str) -> list[str]:
-    """A new plan turn on this conversation started: older cards can't be
-    approved any more (their plan is being rewritten). Returns their ids."""
+    """A new run on this conversation started: older cards can't be
+    approved any more (their plan is being rewritten, or plan mode is off:
+    #1474). Returns their ids."""
     with _LOCK:
-        return _supersede_locked(conversation_id)
+        return _supersede_locked(lambda p: p.conversation_id == conversation_id)
 
 
-def retire(request_ids: list[str]) -> list[dict[str, str]]:
+def supersede_chat(
+    channel_id: int, thread_filter: Callable[[int | None], bool] | None
+) -> list[str]:
+    """#1474: ``/new`` here, so no open card in the chat can be approved
+    (``thread_filter``: only that topic's cards, ``/new``'s own scope)."""
+    with _LOCK:
+        return _supersede_locked(
+            lambda p: p.channel_id == channel_id
+            and (thread_filter is None or thread_filter(p.thread_id))
+        )
+
+
+def retire(
+    request_ids: list[str], decision: str = "superseded"
+) -> list[dict[str, str]]:
     """#1074: ``{"id", "text"}`` for each superseded card still showing its
     buttons, for the bridge to edit (``runner.RETIRED_CARDS_KEY``). Each card
-    is handed out once; a tap on it retires it too (``mark_retired``)."""
+    is handed out once; a tap on it retires it too (``mark_retired``).
+    #1474: ``closed`` when no newer plan replaced it."""
     out: list[dict[str, str]] = []
     with _LOCK:
         for rid in request_ids:
@@ -516,7 +532,7 @@ def retire(request_ids: list[str]) -> list[dict[str, str]]:
             out.append(
                 {
                     "id": rid,
-                    "text": card_text(plan.name, "superseded", engine=plan.engine),
+                    "text": card_text(plan.name, decision, engine=plan.engine),
                 }
             )
     return out
