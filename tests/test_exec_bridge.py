@@ -6706,7 +6706,8 @@ async def test_953_stopped_engine_says_stopped(engine: str) -> None:
     texts, logs = await _run_stall_953(engine, state="T")
 
     assert _threshold_reasons(logs) == {"normal"}
-    assert any("Engine process is stopped (state T" in t for t in texts), texts
+    assert any("Engine process is stopped (" in t for t in texts), texts
+    assert not any("state T" in t for t in texts)  # #1439: logs only
     assert not any("child processes" in t.lower() for t in texts)
 
 
@@ -7683,7 +7684,7 @@ async def test_924_overflow_surfaced_and_archived(tmp_path) -> None:
     notices = [
         c["message"].text
         for c in transport.send_calls
-        if "weren't sent (limit outbox_max_files = 2)" in c["message"].text
+        if "weren't sent (the limit is 2 per run" in c["message"].text
     ]
     assert len(notices) == 1
     assert "n2.md" in notices[0] and "n3.md" in notices[0]
@@ -7893,7 +7894,7 @@ def test_924_format_stale_notice_wording() -> None:
 
     left = _format_outbox_stale_notice(stale[:1], archived_to=None, cleanup=False)
     assert left.startswith("📎 1 older file was already in .untether-outbox/")
-    assert "Left in place (outbox_cleanup is off)." in left
+    assert "turn on `outbox_cleanup` in `untether.toml`" in left
 
 
 # ── _should_auto_continue detection (#34142/#30333) ──

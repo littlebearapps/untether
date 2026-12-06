@@ -31,6 +31,7 @@ from .background_status import (
     wake_fold_decision,
 )
 from .context import RunContext
+from .error_hints import CLI_EXIT_HINT as _CLI_EXIT_HINT
 from .error_hints import FALLBACK_HINT
 from .error_hints import SESSION_NOT_FOUND_HINT as _SESSION_NOT_FOUND_HINT
 from .error_hints import SESSION_NOT_LOADED_HINT as _SESSION_NOT_LOADED_HINT
@@ -61,6 +62,7 @@ from .progress import (
 )
 from .runner import (
     _APPROVAL_PENDING_REFIRE_S,
+    ERROR_EXPLAINED_KEY,
     PRESPAWN_BUTTONS_KEY,
     Runner,
     RunStreamHandle,
@@ -695,7 +697,10 @@ def _format_outbox_stale_notice(
             f"Moved to {archived_to} — /file get {graveyard} fetches them as a zip."
         )
     elif not cleanup:
-        lines.append("Left in place (outbox_cleanup is off).")
+        lines.append(
+            "Left in place \N{EM DASH} turn on `outbox_cleanup` in"
+            " `untether.toml` to move them aside."
+        )
     else:
         lines.append("Left in place (moving them aside failed).")
     return "\n".join(lines)
@@ -721,7 +726,8 @@ def _format_outbox_overflow_notice(
     )
     return (
         f"\U0001f4ce {count} more {noun} {verb} sent "
-        f"(limit outbox_max_files = {max_files}): {names} — {where}."
+        f"(the limit is {max_files} per run, `outbox_max_files` in"
+        f" `untether.toml`): {names} \N{EM DASH} {where}."
     )
 
 
@@ -4061,15 +4067,16 @@ class ProgressEdits:
                     and diag.state in _STOPPED_PROC_STATES | _BLOCKED_PROC_STATES
                 ):
                     # #953: say what the engine process itself is doing.
+                    # #1439: the process state letter goes to the logs only.
                     if diag.state in _STOPPED_PROC_STATES:
                         parts = [
-                            f"⏳ Engine process is stopped (state {diag.state},"
-                            f" {mins} min)"
+                            f"⏳ Engine process is stopped ({mins} min) \N{EM DASH}"
+                            " something on the host paused it"
                         ]
                     else:
                         parts = [
-                            f"⏳ Engine process is blocked on I/O (state"
-                            f" {diag.state}, {mins} min)"
+                            f"⏳ Engine process is waiting on disk or network"
+                            f" ({mins} min)"
                         ]
                 elif mcp_server is not None:
                     parts = [f"⏳ MCP tool running: {mcp_server} ({mins} min)"]
@@ -8539,12 +8546,21 @@ async def handle_message(
                 hint = _SESSION_NOT_LOADED_CLEARED_HINT
             elif _session_auto_cleared and hint == _SESSION_NOT_FOUND_HINT:
                 hint = _SESSION_NOT_FOUND_CLEARED_HINT
+            elif _session_auto_cleared and hint == _CLI_EXIT_HINT:
+                # #1439: the cleared notice is the next step, as for the
+                # fallback (this hint is the fallback plus "the CLI exited").
+                hint = None
             # #1196: every error card names a next step. A cleared session's
             # notice is its own ("your next message starts a new session").
+            # #1439: so is a refusal or error Untether wrote with its own next
+            # step (any pre-spawn block, ``ERROR_EXPLAINED_KEY``) — "send
+            # your message again" can't help there.
             if (
                 not hint
                 and not _session_auto_cleared
                 and not (completed.usage or {}).get("user_stopped")
+                and not (completed.usage or {}).get(ERROR_EXPLAINED_KEY)
+                and prespawn_blocked_reason(completed.usage) is None
             ):
                 hint = FALLBACK_HINT
             if final_answer.strip():
@@ -8696,10 +8712,10 @@ async def handle_message(
                 )
             else:
                 final_answer = (
-                    "\N{WARNING SIGN} engine returned an empty result "
-                    "(0 turns, no API work) — the resumed session may "
-                    "consider itself complete. Resend your message, or "
-                    "start fresh with /new."
+                    "\N{WARNING SIGN} The engine returned an empty result with "
+                    "no work done \N{EM DASH} the resumed session may consider "
+                    "itself finished. Send your message again, or start fresh "
+                    "with /new."
                 )
 
         if (
@@ -10100,7 +10116,8 @@ async def handle_message(
             # "emitted session id … but expected …" check) or a path, so the
             # card gets the shared stderr sanitiser (#1033: URLs incl. their
             # query string, then absolute paths). The log keeps the raw text.
-            err_body = _sanitise_stderr(raw_err)
+            # #1439: and credential-shaped tokens masked, as on the final card.
+            err_body = redact_error_secrets(_sanitise_stderr(raw_err))
             if hint:
                 err_body = f"\N{ELECTRIC LIGHT BULB} {hint}\n\n```\n{err_body}\n```"
             else:

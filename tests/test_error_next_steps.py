@@ -7,6 +7,8 @@ doesn't count as a next step — it doesn't say who retries, or how.
 
 from __future__ import annotations
 
+import ast
+import pathlib
 import re
 
 import pytest
@@ -238,3 +240,287 @@ def test_error_reply_keep_paths_keeps_the_directory() -> None:
     text = error_reply(exc, "Fix it.", keep_paths=True)
     assert "/srv/p/.worktrees/x" in text
     assert "[path]" in error_reply(exc, "Fix it.")
+
+
+# ── #1439: part 2 ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "codex exec failed (rc=1).\nsession: abc",
+        "pi failed (rc=2).",
+        "Codex turn failed",
+        "Codex turn interrupted",
+        "codex app-server sent an unreadable turn/start result",
+        "pi run error",
+        "pi run aborted",
+        "pi finished without an agent_end event",
+        "pi exited cleanly (rc=0) but produced no events \N{EM DASH} likely a"
+        " startup/early-exit failure.",
+        "antigravity ended with status WAITING",
+        "agy reported a model/agent error (UNAVAILABLE, retryable=true; rc=1).",
+        "agy reported a model/agent error (INVALID, retryable=false; rc=1).",
+        # The fleet sample's most frequent raw errors with no hint of their own.
+        "You've hit your weekly limit \N{MIDDLE DOT} resets 8am (Australia/x)",
+        "You've hit your session limit \N{MIDDLE DOT} resets 5:30pm (Australia/x)",
+        "You've reached your Fable limit. Switch to another model, or manage"
+        " usage credits at claude.ai/settings, to continue.",
+        "API Error: Stream idle timeout - partial response received",
+        "API Error: Overloaded",
+        "The 'gpt-x' model is not supported when using Codex with a ChatGPT account.",
+    ],
+)
+def test_runner_built_errors_get_their_own_hint(raw: str) -> None:
+    """#1439: runner-built wording that used to reach a card with only the
+    generic fallback now carries a hint that says what happened."""
+    hint = eh.get_error_hint(raw)
+    assert hint is not None, raw
+    assert hint != eh.FALLBACK_HINT
+    assert NEXT_STEP_RE.search(hint)
+
+
+def test_signal_exit_outranks_the_generic_rc_hint() -> None:
+    hint = eh.get_error_hint("claude failed (rc=137).") or ""
+    assert "out of memory" in hint
+
+
+def test_a_stderr_line_outranks_the_generic_rc_hint() -> None:
+    hint = eh.get_error_hint("codex exec failed (rc=1).\n429 rate limit exceeded")
+    assert hint is not None and "Rate limited" in hint
+
+
+def test_resume_matchers_still_match_the_raw_strings() -> None:
+    """The raw texts the resume auto-clear reads are unchanged (#1439 added
+    hints, it didn't reword them)."""
+    for raw in (
+        "codex exec finished but no session_id/thread_id was captured",
+        "pi exited cleanly (rc=0) but produced no events; the session may have"
+        " failed to load on resume.",
+        "That Antigravity conversation no longer exists (antigravity"
+        " conversation not found)",
+    ):
+        assert rb._RESUME_FAILURE_RE.search(raw), raw
+
+
+def _explained_texts() -> list[str]:
+    from untether.runners import antigravity as agy
+    from untether.utils import engine_argv
+
+    return sorted(
+        {
+            *agy._KILL_TEXT.values(),
+            agy.PERMISSION_UNCONFIRMED_TEXT,
+            agy.PRINT_TIMEOUT_TEXT,
+            agy.COMPACT_UNCONFIRMED_TEXT,
+            agy.INVALID_MODEL_TEXT,
+            agy.INVALID_CONVERSATION_TEXT,
+            engine_argv.INVALID_MODEL_TEXT,
+            engine_argv.INVALID_RESUME_TEXT,
+        }
+    )
+
+
+@pytest.mark.parametrize("text", _explained_texts())
+def test_runner_written_errors_name_a_next_step(text: str) -> None:
+    """Texts the bridge shows without the fallback must carry their own."""
+    assert NEXT_STEP_RE.search(text) or "isn't affected" in text, text
+
+
+def test_opencode_permission_rejection_is_explained() -> None:
+    from untether.runner import ERROR_EXPLAINED_KEY
+    from untether.runners.opencode import (
+        OpenCodeStreamState,
+        _permission_rejected_completed,
+    )
+
+    state = OpenCodeStreamState(
+        permission_rejected=True, rejected_permission="external_directory"
+    )
+    done = _permission_rejected_completed(state, resume=None, usage={"cost": 1})
+    assert done is not None
+    assert done.usage == {"cost": 1, ERROR_EXPLAINED_KEY: True}
+
+
+@pytest.mark.anyio
+async def test_opencode_permission_card_has_no_send_again() -> None:
+    """#1439 comment: the auto-rejection already names the opencode.json
+    rule; resending is rejected the same way."""
+    from untether.runner import ERROR_EXPLAINED_KEY
+
+    msg = (
+        "OpenCode needed permission for external_directory, and `opencode run`"
+        " rejects permission requests automatically, so that tool call did not"
+        " run. To allow it, add a rule to the `permission` settings in the"
+        " project's `opencode.json`."
+    )
+    text = await _card_text(
+        [ErrorReturn(error=msg, answer=msg, usage={ERROR_EXPLAINED_KEY: True})]
+    )
+    assert "opencode.json" in text
+    assert eh.FALLBACK_HINT not in text
+    assert "Send your message again" not in text
+
+
+@pytest.mark.anyio
+async def test_refused_model_card_leads_with_its_own_text() -> None:
+    """#1439 comment (AG-12e): a pre-spawn refusal's own 🛑 text is the
+    whole next step \N{EM DASH} no generic retry line ahead of it."""
+    from untether.runner import PRESPAWN_BLOCKED_KEY
+    from untether.runners.antigravity import INVALID_ARGUMENT_BLOCK, INVALID_MODEL_TEXT
+
+    text = await _card_text(
+        [
+            ErrorReturn(
+                error=INVALID_MODEL_TEXT,
+                usage={PRESPAWN_BLOCKED_KEY: INVALID_ARGUMENT_BLOCK},
+            )
+        ]
+    )
+    assert "That model id isn't valid" in text
+    assert eh.FALLBACK_HINT not in text
+    assert "\N{ELECTRIC LIGHT BULB}" not in text
+
+
+@pytest.mark.anyio
+async def test_unexplained_error_still_gets_the_fallback() -> None:
+    text = await _card_text(
+        [ErrorReturn(error="something odd", usage={"error_explained": False})]
+    )
+    assert eh.FALLBACK_HINT in text
+
+
+@pytest.mark.anyio
+async def test_runner_exception_card_masks_credential_tokens() -> None:
+    text = await _card_text(
+        [Raise(RuntimeError("boom: Authorization: Bearer abcdef0123456789xyz"))]
+    )
+    assert "boom" in text
+    assert "abcdef0123456789xyz" not in text
+
+
+# ── #1439: lint-style scan of the notices themselves ─────────────────────────
+
+_SRC = pathlib.Path(rb.__file__).parent
+_SCANNED = [
+    _SRC / "runner_bridge.py",
+    _SRC / "telegram" / "loop.py",
+    _SRC / "budget_gate.py",
+    _SRC / "config_reload_notification.py",
+    *sorted((_SRC / "telegram" / "commands").glob("*.py")),
+    *sorted((_SRC / "triggers").glob("*.py")),
+]
+_SIGNS = ("\N{CROSS MARK}", "\N{WARNING SIGN}", "\N{OCTAGONAL SIGN}")
+# A help link is a next step too.
+_NOTICE_NEXT_STEP_RE = re.compile(
+    rf"{NEXT_STEP_RE.pattern}|\bfix\b|https://", re.IGNORECASE
+)
+# Notices that are information, not an error (nothing for the user to do), or
+# whose next step is filled in at run time. Matched on the literal's start.
+_INFO_NOTICES = (
+    # Automatic recovery: Untether already started the fresh session.
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} The previous session had to be"
+    " terminated",
+    # The usage text that follows is the next step.
+    "\N{CROSS MARK} couldn't parse /at.",
+    # Nothing the user can change: /at needs a numeric chat id.
+    "\N{CROSS MARK} /at is only supported in integer-id chats",
+    # A status line after a /cancel, not an error.
+    "\N{CROSS MARK} cancelled ",
+    # A deprecation note: the new name is the next step.
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} `/trigger` is now `/listen`",
+    # The 💡 hint after it is built at run time and names the next step.
+    "\N{WARNING SIGN} Restart timed out",
+)
+
+
+def _literal(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(
+            v.value if isinstance(v, ast.Constant) else "{}" for v in node.values
+        )
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _literal(node.left), _literal(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _notice_values(tree: ast.AST) -> list[ast.AST]:
+    """A message's whole text: a ``text=`` argument, or a value assigned to a
+    ``*text`` / ``*label`` / ``*notice`` name. Headlines built in pieces (the
+    next step in a later paragraph) are left to the behaviour tests."""
+    values: list[ast.AST] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            values += [kw.value for kw in node.keywords if kw.arg == "text"]
+        elif isinstance(node, ast.Assign):
+            names = [t.id.lower() for t in node.targets if isinstance(t, ast.Name)]
+            if any(n.endswith(("text", "label", "notice")) for n in names):
+                values.append(node.value)
+    return values
+
+
+def _notices() -> list[tuple[str, int, str]]:
+    found: list[tuple[str, int, str]] = []
+    for path in _SCANNED:
+        for node in _notice_values(ast.parse(path.read_text())):
+            text = _literal(node)
+            if text is None:
+                continue
+            head = text.lstrip()
+            if not head.startswith(_SIGNS):
+                continue
+            body = head.lstrip("".join(_SIGNS) + "\N{VARIATION SELECTOR-16} ")
+            if not re.search(r"[A-Za-z]", body.replace("{}", "")):
+                continue  # the text is filled in at run time
+            found.append((path.name, node.lineno, text))
+    return found
+
+
+def test_the_scan_finds_notices() -> None:
+    assert len(_notices()) > 20
+
+
+@pytest.mark.parametrize(("where", "line", "text"), _notices())
+def test_every_notice_names_a_next_step(where: str, line: int, text: str) -> None:
+    """#1439: a ❌ / ⚠️ / 🛑 notice in the bridge, the commands or the
+    trigger code names what to do (or is a listed information notice)."""
+    if text.lstrip().startswith(_INFO_NOTICES):
+        return
+    assert _NOTICE_NEXT_STEP_RE.search(text), f"{where}:{line}: {text!r}"
+
+
+# ── #1439: trigger notices ───────────────────────────────────────────────────
+
+
+def _trigger_notices() -> list[str]:
+    from untether import budget_gate
+    from untether import config_reload_notification as crn
+
+    hint = "run `systemctl --user restart untether`"
+    return [
+        budget_gate.run_stop_text(("trigger_turns", 4.0, 3.0)),
+        budget_gate.run_stop_text(("trigger_budget", 0.12, 0.10)),
+        crn.format_restart_required_notice(
+            path="untether.toml", restart_keys=["bot_token"], restart_hint=hint
+        ),
+        crn.format_trigger_block_failure_notice(
+            "bad", phase="startup", running=False, restart_hint=hint
+        ),
+        crn.format_trigger_block_failure_notice(
+            "bad", phase="reload", running=True, restart_hint=hint
+        ),
+        crn.format_webhook_server_refused_notice(
+            ["hook"], exposed=True, restart_hint=hint
+        ),
+        crn.format_config_permissions_notice(["chmod 600 untether.toml"]),
+    ]
+
+
+@pytest.mark.parametrize("text", _trigger_notices())
+def test_trigger_notices_name_a_next_step(text: str) -> None:
+    assert _NOTICE_NEXT_STEP_RE.search(text), text
+    assert "#" not in text.split("\n", 1)[0], text

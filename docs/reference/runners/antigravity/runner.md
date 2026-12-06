@@ -108,7 +108,7 @@ agy --input-format stream-json --output-format stream-json --print-timeout 0 [--
   success with a partial answer, so Untether logs `antigravity.print_timeout` when it sees that line. A cron or
   webhook with `max_elapsed_s` passes `--print-timeout=<n>s` instead
   ([#1125](https://github.com/littlebearapps/untether/issues/1125)); when that run's result arrives after the
-  timeout line, Untether reports it as an error ("Stopped: the trigger's time limit …", partial answer kept, journal
+  timeout line, Untether reports it as an error ("Stopped at this trigger's time limit …", with the next step and no "send again" fallback, partial answer kept, journal
   `max_elapsed`) rather than as an answer.
 - The last arguments are the permission mode: `--mode=accept-edits --agent=untether-workspace` for Workspace,
   `--mode=plan --agent=untether-workspace` for Plan first, and `--dangerously-skip-permissions` only in Full access
@@ -994,7 +994,8 @@ through; every other run keeps `--disable-slash-commands`.
   so the final is `🗜️ Context compacted (manual)` with status `done`. agy reports no before and after sizes, so
   there is no token figure. With `/compact <message>` the answer follows a `🗜️ Context compacted.` line. A
   `SUCCESS` with no `checkpoint` claims nothing (`antigravity.compact.unconfirmed`, WARNING): `Antigravity finished
-  /compact without reporting a compaction, so the conversation may not have been compacted.` A failed result is an
+  /compact without reporting a compaction, so the conversation may not have been compacted. Send /compact again, or
+  /new for a fresh conversation.` A failed result is an
   ordinary error.
 - **agy without a headless `/compact`** ([#1472](https://github.com/littlebearapps/untether/issues/1472)). agy
   1.5.25 hands `/compact` to the model as an ordinary prompt. So on an agy newer than 1.5.18 (the last one seen

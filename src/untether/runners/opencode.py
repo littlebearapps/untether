@@ -42,6 +42,7 @@ from ..model import (
     UntetherEvent,
 )
 from ..runner import (
+    ERROR_EXPLAINED_KEY,
     PRESPAWN_BLOCKED_KEY,
     JsonlSubprocessRunner,
     ResumeTokenMixin,
@@ -289,7 +290,8 @@ def _permission_rejected_completed(
         answer=message,
         resume=resume,
         error=message,
-        usage=usage,
+        # #1439: the message names the fix; resending is rejected the same way.
+        usage={**(usage or {}), ERROR_EXPLAINED_KEY: True},
     )
 
 
@@ -770,7 +772,7 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         line: str,
         state: OpenCodeStreamState,
     ) -> list[UntetherEvent]:
-        message = "invalid JSON from opencode; ignoring line"
+        message = "Skipped a line from opencode that Untether couldn't read"
         return [self.note_event(message, state=state, detail={"line": raw})]
 
     def translate(
@@ -818,7 +820,9 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 )
                 return [
                     self.note_event(
-                        f"opencode emitted unsupported event: {event_type}",
+                        # #1439: neutral wording; the type name is still shown.
+                        "Skipped an OpenCode event this Untether doesn't"
+                        f" know: {event_type}",
                         state=state,
                     )
                 ]

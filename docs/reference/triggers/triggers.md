@@ -254,7 +254,7 @@ prompt = "Check the inbox and draft replies."
   it (WARNING `trigger.max_elapsed.clamped`): the session can't outlive that
   cap anyway.
 - A budget stop after a successful answer adds a footer line such as
-  `🛑 Stopped: the run used 8 turns, this trigger's max_turns is 8` and logs
+  `🛑 Stopped: the run used 8 turns, this trigger's max_turns is 8. Send a message to carry on, or raise max_turns for the trigger in untether.toml` and logs
   `cost_budget.run_stopped` with `scope=trigger_turns` or `trigger_budget`.
 - `max_budget_usd` is separate from `[cost_budget]`: both apply, and the
   first limit reached stops the run.
@@ -860,7 +860,7 @@ prompt_template = "Open issues for triage:\n{{issues}}\n\nReview and propose lab
 ### Failure handling
 
 - `on_failure = "abort"` (default) -- skip the agent run and send
-  `❌ cron:<id> fetch failed: <error>` to Telegram.
+  `❌ cron:<id> fetch failed: <error>` to Telegram, with a line saying to check the cron's fetch settings in `untether.toml` ([#1439](https://github.com/littlebearapps/untether/issues/1439)).
 - `on_failure = "run_with_error"` -- inject `[FETCH ERROR: <error>]` in place of
   the data and run the agent anyway.
 

@@ -199,7 +199,9 @@ def test_trigger_run_stop_turns_and_cost() -> None:
 
 def test_trigger_run_stop_text() -> None:
     assert budget_gate.run_stop_text(("trigger_turns", 4.0, 3.0)) == (
-        "\N{OCTAGONAL SIGN} Stopped: the run used 4 turns, this trigger's max_turns is 3"
+        "\N{OCTAGONAL SIGN} Stopped: the run used 4 turns, this trigger's max_turns"
+        " is 3. Send a message to carry on, or raise max_turns for the trigger in"
+        " untether.toml"
     )
     assert "max_budget_usd $0.10" in budget_gate.run_stop_text(
         ("trigger_budget", 0.12, 0.10)

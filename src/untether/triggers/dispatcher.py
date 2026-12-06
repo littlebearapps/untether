@@ -217,7 +217,12 @@ class TriggerDispatcher:
             )
             if cron.fetch.on_failure == "abort":
                 # Notify user of the failure.
-                fail_label = f"\u274c cron:{cron.id} fetch failed: {error_msg}"
+                # #1439: the next step, not just the failure.
+                fail_label = (
+                    f"\u274c cron:{cron.id} fetch failed: {error_msg}\n"
+                    "Check the cron's fetch settings in untether.toml; it"
+                    " runs again at its next scheduled time."
+                )
                 sent = await self.transport.send(
                     channel_id=chat_id,
                     message=RenderedMessage(text=fail_label),
@@ -361,6 +366,9 @@ class TriggerDispatcher:
         elif should_notify:
             icon = "\u2705" if ok else "\u274c"
             label = f"{icon} webhook:{webhook.id} ({action}): {msg}"
+            if not ok:
+                # #1439: a failed action names where to fix it.
+                label += "\nCheck this webhook's action settings in untether.toml."
             await self.transport.send(
                 channel_id=chat_id,
                 message=RenderedMessage(text=label),

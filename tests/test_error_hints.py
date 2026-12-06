@@ -621,7 +621,8 @@ class TestAntigravityHints:
 
     def test_status_canceled(self):
         hint = get_error_hint("antigravity ended with status CANCELED: x") or ""
-        assert "antigravity-cli#902" in hint
+        assert "split the task" in hint
+        assert "#902" not in hint  # #1439: no issue numbers on a card
 
     def test_quota_and_credits_point_at_usage(self):
         from untether.runners.antigravity import CREDITS_TEXT, QUOTA_TEXT

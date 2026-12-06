@@ -851,10 +851,11 @@ class TestSignalErrorHints:
         assert hint is not None
 
     def test_no_hint_for_normal_exit(self) -> None:
-        from untether.error_hints import get_error_hint
+        from untether.error_hints import CLI_EXIT_HINT, get_error_hint
 
+        # #1439: no signal hint, just the generic CLI-exit one.
         hint = get_error_hint("dummy-jsonl failed (rc=1).")
-        assert hint is None
+        assert hint == CLI_EXIT_HINT
 
 
 # ===========================================================================

@@ -384,7 +384,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "⚠️ Control request not found or session ended"
+     "text": "⚠️ Control request not found or session ended — send a message to carry on"
     },
     {
      "callback_query_id": "cb-1",
@@ -948,7 +948,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "⚠️ Control request not found or session ended"
+     "text": "⚠️ Control request not found or session ended — send a message to carry on"
     },
     {
      "callback_query_id": "cb-5",

@@ -155,7 +155,11 @@ class AskQuestionCommand:
                     raw_value=option_idx_str,
                 )
                 return CommandResult(
-                    text="That option is no longer valid.", notify=True
+                    text=(
+                        "That option is no longer valid \N{EM DASH} tap"
+                        " another, or reply with your answer."
+                    ),
+                    notify=True,
                 )
 
             # #710: read the current question only after bounds-checking it.
@@ -275,7 +279,11 @@ class AskQuestionCommand:
                     )
                 # Preserve buttons on failure so the user can retry.
                 return CommandResult(
-                    text="Failed to send answers — session may have ended",
+                    text=(
+                        "\N{CROSS MARK} Failed to send answers \N{EM DASH} the"
+                        " session may have ended. Tap again, or send your"
+                        " answer as a normal message."
+                    ),
                     notify=True,
                 )
 

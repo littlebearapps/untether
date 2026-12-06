@@ -111,7 +111,10 @@ _EARLY_TOASTS: dict[str, str] = {
 # toasting success for a tap that writes nothing.
 _NO_LONGER_NEEDED_TOAST = "No longer needed"
 _EXPIRED_TOAST = "This request has expired"
-_NOT_FOUND_TEXT = "⚠️ Control request not found or session ended"
+_NOT_FOUND_TEXT = (
+    "⚠️ Control request not found or session ended \N{EM DASH} send a message"
+    " to carry on"
+)
 _CANCELLED_TEXT = "⏹️ Claude Code withdrew this request — nothing to answer."
 
 # #685: what the first resolution did, for the silent "already answered" line.
