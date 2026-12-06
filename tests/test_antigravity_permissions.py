@@ -562,7 +562,7 @@ def test_workspace_config_ancestor_scan_stops_at_git_root(
     repo = outer / "repo"
     sub = repo / "pkg" / "sub"
     sub.mkdir(parents=True)
-    (repo / ".git").mkdir()
+    _write(repo / ".git" / "HEAD", "ref: refs/heads/main\n")
     _write(outer / ".agents" / "hooks.json")  # above the git root: ignored
     _write(repo / ".agents" / "hooks.json")
     _write(sub / ".agents" / "mcp_config.json")
@@ -1458,7 +1458,7 @@ def test_relative_mcp_arg_resolved_against_run_cwd(
 ) -> None:
     repo = tmp_path / "repo"
     sub = repo / "sub"
-    (repo / ".git").mkdir(parents=True)
+    _write(repo / ".git" / "HEAD", "ref: refs/heads/main\n")
     _write(
         repo / ".agents" / "mcp_config.json",
         json.dumps({"mcpServers": {"s": {"command": "node", "args": ["./server.js"]}}}),

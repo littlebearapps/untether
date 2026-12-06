@@ -906,6 +906,11 @@ _MULTILINE_KEYS = frozenset(
         "TargetContent",
         "ReplacementContent",
         "ReplacementChunks",
+        # agy 1.5.x ``write_file`` / ``edit_file`` (#1272, #1475).
+        "Content",
+        "Target",
+        "Replacement",
+        "Edits",
     }
 )
 

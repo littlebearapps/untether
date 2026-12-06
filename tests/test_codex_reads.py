@@ -501,6 +501,36 @@ async def test_warm_up_runs_once_per_cwd_per_hour(
     assert reads.peek_usage(runner.command()) is not None
 
 
+@pytest.mark.anyio
+async def test_warm_up_rereads_an_expired_catalogue_within_the_hour(
+    tmp_path: Path, supported: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1478: a catalogue read before the hourly warm-up (another transport's
+    run, the Reasoning page) expires first; the exec footer then had no
+    model until the next warm-up, up to an hour later."""
+    monkeypatch.setattr(reads, "WARMUP_ENABLED", True)
+    fake = Fake(tmp_path)
+    runner = fake.runner()
+    cmd = runner.command()
+    reads.maybe_warm_up(runner, "/proj")
+    with anyio.fail_after(15):
+        while reads._WARM_TASKS:
+            await anyio.sleep(0.05)
+    assert fake.spawn_count() == 2
+    # The catalogue outlives its TTL while the warm-up is still within its hour.
+    reads._CATALOGUE.values = {
+        key: (at - reads.CATALOGUE_TTL_S - 1, value)
+        for key, (at, value) in reads._CATALOGUE.values.items()
+    }
+    assert reads.peek_effective_model(cmd, "/proj") is None
+    reads.maybe_warm_up(runner, "/proj")
+    with anyio.fail_after(15):
+        while reads._WARM_TASKS:
+            await anyio.sleep(0.05)
+    assert fake.spawn_count() == 3  # the catalogue alone, no extra usage read
+    assert reads.peek_effective_model(cmd, "/proj") == "gpt-6.1-sol"
+
+
 def test_warm_up_off_does_nothing(tmp_path: Path) -> None:
     fake = Fake(tmp_path)
     reads.maybe_warm_up(fake.runner(), "/proj")  # WARMUP_ENABLED is off in tests

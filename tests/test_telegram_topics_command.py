@@ -905,6 +905,50 @@ async def test_895_stateless_new_idle_live_session() -> None:
     assert replies == ["closed the idle session for this chat."]
 
 
+@pytest.mark.anyio
+async def test_1474_new_retires_this_topics_open_plan_cards(tmp_path: Path) -> None:
+    """#1474: /new leaves no plan card that could still be approved (an
+    Approve would resume the old thread); another topic's card is kept."""
+    from untether.runner import note_review_card_ref
+    from untether.utils import antigravity_plan
+
+    antigravity_plan._reset_for_tests()
+
+    def card(thread_id: int) -> str:
+        plan = antigravity_plan.register(
+            conversation_id=f"thread-{thread_id}",
+            name="Count only",
+            channel_id=FORUM,
+            thread_id=thread_id,
+            context=None,
+            cwd=None,
+            originator=1,
+            engine="codex",
+        )
+        note_review_card_ref(
+            plan.request_id, MessageRef(channel_id=FORUM, message_id=500 + thread_id)
+        )
+        return plan.request_id
+
+    mine, other = card(7), card(8)
+    transport = FakeTransport()
+    try:
+        await _handle_chat_new_command(
+            make_cfg(transport),
+            _forum_msg(7),
+            ChatSessionStore(tmp_path / "sessions.json"),
+            session_key=(FORUM, 7),
+        )
+        assert antigravity_plan.peek(mine, FORUM).status == "superseded"
+        assert antigravity_plan.peek(other, FORUM).status == "pending"
+        [edit] = transport.edit_calls
+        assert edit["ref"].message_id == 507
+        assert "No longer current" in edit["message"].text
+        assert edit["message"].extra["reply_markup"] == {"inline_keyboard": []}
+    finally:
+        antigravity_plan._reset_for_tests()
+
+
 def test_895_live_alias_refs_count_once() -> None:
     """A live run sits under its progress ref and each turn's ref (#776)."""
     from untether.telegram.commands.topics import _cancel_chat_tasks_counted
