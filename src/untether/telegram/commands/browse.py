@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+import anyio
+
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...context import RunContext
 from ...logging import get_logger
@@ -361,7 +363,8 @@ class BrowseCommand:
     async def handle(self, ctx: CommandContext) -> CommandResult | None:
         args = ctx.args_text.strip()
         chat_id = ctx.message.channel_id
-        root = _get_project_root(ctx)
+        # #1298: off the event loop (a branch context may add a worktree).
+        root = await anyio.to_thread.run_sync(_get_project_root, ctx)
         if root is None:
             logger.info("browse.no_project_root", chat_id=chat_id)
             return CommandResult(text=_NO_ROOT_TEXT, notify=True)

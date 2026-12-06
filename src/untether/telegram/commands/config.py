@@ -1865,7 +1865,7 @@ async def _codex_catalogue(
         return None, override_model, source
     if not isinstance(runner, CodexRunner):
         return None, override_model, source
-    cwd = str(_chat_project_cwd(ctx) or Path.cwd())
+    cwd = str(await anyio.to_thread.run_sync(_chat_project_cwd, ctx) or Path.cwd())
     catalogue = None
     with anyio.move_on_after(codex_reads.READ_TIMEOUT_S + 1.0):
         try:
@@ -2253,7 +2253,8 @@ def _code_spans(text: str) -> str:
 
 
 def _chat_project_cwd(ctx: CommandContext) -> Any:
-    """The folder a plain message in this chat runs agy in, or None."""
+    """The folder a plain message in this chat runs agy in, or None. Blocking
+    (git), so callers run it in a worker thread (#1298)."""
     try:
         context = ctx.ambient_context or ctx.runtime.default_context_for_chat(
             ctx.message.channel_id
@@ -2271,7 +2272,7 @@ async def _page_agy_gate(ctx: CommandContext, action: str | None = None) -> None
     (``rv``, admin-gated) to remove it."""
     from ...antigravity import gate_plugin, gate_precheck
 
-    cwd = _chat_project_cwd(ctx)
+    cwd = await anyio.to_thread.run_sync(_chat_project_cwd, ctx)
     note: str | None = None
     if action == "rc":
         if cwd is None:
@@ -2751,7 +2752,7 @@ async def _page_web_search(ctx: CommandContext, action: str | None = None) -> No
     from ...runners.codex import CodexRunner
 
     if isinstance(runner, CodexRunner):
-        cwd = str(_chat_project_cwd(ctx) or Path.cwd())
+        cwd = str(await anyio.to_thread.run_sync(_chat_project_cwd, ctx) or Path.cwd())
         with anyio.move_on_after(codex_reads.READ_TIMEOUT_S + 1.0):
             try:
                 catalogue = await codex_reads.get_catalogue(runner, cwd)

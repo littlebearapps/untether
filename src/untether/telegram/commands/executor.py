@@ -334,7 +334,9 @@ async def _run_engine(
             )
             return
         try:
-            cwd = runtime.resolve_run_cwd(context)
+            # #1298: off the event loop - a branch context may add a
+            # worktree, which would stall every chat.
+            cwd = await anyio.to_thread.run_sync(runtime.resolve_run_cwd, context)
         except ConfigError as exc:
             await reply(text=error_reply(exc, RUN_CWD_NEXT_STEP, keep_paths=True))
             return

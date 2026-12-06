@@ -1807,6 +1807,149 @@ async def test_handle_file_get_sends_document_for_allowed_user(
     assert bot.document_calls[0]["content"] == payload
 
 
+async def _1298_ticks_while(slow_call) -> int:
+    """#1298: how many times another task got the event loop while
+    ``slow_call`` (an awaitable factory) ran a blocking 0.3 s step."""
+    ticks = 0
+    done = anyio.Event()
+
+    async def _ticker() -> None:
+        nonlocal ticks
+        while not done.is_set():
+            await anyio.sleep(0.01)
+            ticks += 1
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_ticker)
+        await slow_call()
+        done.set()
+    return ticks
+
+
+@pytest.mark.anyio
+async def test_1298_run_engine_resolves_cwd_off_the_event_loop(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#1298: a slow worktree add behind resolve_run_cwd must not stall
+    every chat: other tasks keep running while it works."""
+    import time
+
+    from untether.telegram.commands import executor as ex
+
+    def _slow_cwd(_self, _ctx):
+        time.sleep(0.3)
+        return tmp_path
+
+    runner = _ThreadRecordingRunner(
+        [Return(answer="ok")], engine=CODEX_ENGINE, resume_value="r-1298"
+    )
+    exec_cfg = ExecBridgeConfig(
+        transport=_CaptureTransport(),
+        presenter=MarkdownPresenter(),
+        final_notify=True,
+    )
+    runtime = TransportRuntime(router=_make_router(runner), projects=_empty_projects())
+    monkeypatch.setattr(TransportRuntime, "resolve_run_cwd", _slow_cwd)
+    seen: list[object] = []
+
+    async def _spy(*_a, **kwargs):
+        seen.append(kwargs.get("outbox_since"))
+
+    monkeypatch.setattr(ex, "handle_message", _spy)
+
+    async def _call() -> None:
+        await _run_engine(
+            exec_cfg=exec_cfg,
+            runtime=runtime,
+            running_tasks={},
+            chat_id=123,
+            user_msg_id=1,
+            text="hello",
+            resume_token=None,
+            context=None,
+        )
+
+    ticks = await _1298_ticks_while(_call)
+    assert seen, "the run still went ahead with the resolved cwd"
+    assert ticks >= 5
+
+
+@pytest.mark.anyio
+async def test_1298_file_get_zips_directory_off_the_event_loop(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#1298: `/file get <dir>` zips in a worker thread, keeping its size cap
+    and error handling."""
+    import time
+
+    from untether.telegram import files as tg_files
+    from untether.telegram.commands import file_transfer as ft
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.txt").write_text("hello")
+    real_zip = tg_files.zip_directory
+
+    def _slow_zip(*args, **kwargs):
+        time.sleep(0.3)
+        return real_zip(*args, **kwargs)
+
+    monkeypatch.setattr(ft, "zip_directory", _slow_zip)
+
+    bot = FakeBot()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    projects = ProjectsConfig(
+        projects={
+            "proj": ProjectConfig(
+                alias="proj", path=tmp_path, worktrees_dir=Path(".worktrees")
+            )
+        },
+        default_project=None,
+    )
+
+    def _cfg() -> TelegramBridgeConfig:
+        return TelegramBridgeConfig(
+            bot=bot,
+            runtime=TransportRuntime(router=_make_router(runner), projects=projects),
+            chat_id=123,
+            startup_msg="",
+            exec_cfg=ExecBridgeConfig(
+                transport=FakeTransport(),
+                presenter=MarkdownPresenter(),
+                final_notify=True,
+            ),
+            forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+            media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+            files=TelegramFilesSettings(enabled=True, allowed_user_ids=[42]),
+        )
+
+    msg = TelegramIncomingMessage(
+        transport="telegram",
+        chat_id=-100,
+        message_id=10,
+        text="",
+        reply_to_message_id=None,
+        reply_to_text=None,
+        sender_id=42,
+        chat_type="supergroup",
+    )
+    cfg = _cfg()
+
+    ticks = await _1298_ticks_while(
+        lambda: _handle_file_get(cfg, msg, "/proj docs", None, None)
+    )
+
+    assert ticks >= 5
+    assert bot.document_calls[0]["filename"] == "docs.zip"
+
+    # The size cap still applies through the worker thread.
+    monkeypatch.setattr(TelegramFilesSettings, "max_download_bytes", 1)
+    small = _cfg()
+    transport = cast(FakeTransport, small.exec_cfg.transport)
+    await _handle_file_get(small, msg, "/proj docs", None, None)
+    assert len(bot.document_calls) == 1
+    assert "too large" in transport.send_calls[-1]["message"].text
+
+
 @pytest.mark.anyio
 async def test_handle_callback_cancel_cancels_running_task() -> None:
     transport = FakeTransport()
