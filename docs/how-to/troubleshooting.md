@@ -286,7 +286,7 @@ After `/continue` the message is `The conversation Antigravity had recorded for 
 
 ### "That model id isn't valid for Antigravity"
 
-**Symptoms:** `🛑 That model id isn't valid for Antigravity, so nothing was started. A model id uses letters, digits and . _ - : / @ + only, with no spaces and no leading dash (for example gemini-3.8-flash).`
+**Symptoms:** `🛑 That model id isn't valid for Antigravity, so nothing was started. A model id uses letters, digits and . _ - : / @ + only, with no spaces and no leading dash (for example gemini-4-hydrogen).`
 
 Untether checks the model id before it starts agy and refuses one that agy could misread. Set a valid id with `/model set <id>` (run `agy models` on the host for the list) or go back to the default with `/model clear`. For a cron, fix its `model`. The same check on `[antigravity] model` in `untether.toml` is a config error at startup.
 
@@ -402,7 +402,7 @@ The stall watchdog monitors engine subprocesses for periods of inactivity (no JS
 | Local tool running (Bash, Read, etc.) | 10 min | Long test suite or build |
 | MCP tool running | 15 min | External API call (Cloudflare, GitHub, web search) |
 | Child processes / subagents running | 15 min (`subagent_timeout`) | `⏳ Waiting for child processes (…)` or `⏳ Child processes idle (…)` |
-| Engine process stopped (`kill -STOP`, state `T`) or blocked on I/O (state `D`) | 5 min (10 min while a tool runs) | `⏳ Engine process is stopped (state T, N min)` or `⏳ Engine process is blocked on I/O (state D, N min)` |
+| Engine process stopped (`kill -STOP`, state `T`) or blocked on I/O (state `D`) | 5 min (10 min while a tool runs) | `⏳ Engine process is stopped (N min) — something on the host paused it` or `⏳ Engine process is waiting on disk or network (N min)` (the state letter is in the logs, [#1439](https://github.com/littlebearapps/untether/issues/1439)) |
 | Pending user approval / question | 10 min, then every 30 min | `⏳ Waiting for your approval to use Write (N min) — tap Approve or Deny above. The session is paused, not stuck.` |
 
 The pending-approval reminder names what it's waiting for: a question reads "⏳ Waiting for your answer" (with the question underneath) and a plan reads "⏳ Waiting for you to approve the plan". The reminder is removed once you answer, and a later reminder replaces the earlier one.
@@ -411,7 +411,7 @@ While Antigravity holds its answer for a background command, the stall warning i
 
 For Codex, OpenCode and Pi, a child process only earns the 15 min threshold while the process tree is using CPU: Codex's npm wrapper and OpenCode's MCP servers are always there, so an idle engine falls back to 5 min ([#953](https://github.com/littlebearapps/untether/issues/953)).
 
-**If the warning says "Engine process is stopped"**, the engine process itself has been suspended — for example by `kill -STOP` or a debugger — and won't produce anything until it is resumed. Resume it with `kill -CONT <pid>` or `/cancel` the run. A stopped engine never gets the longer child-process threshold. **"Engine process is blocked on I/O"** means it is waiting on the disk or a network filesystem.
+**If the warning says "Engine process is stopped"**, the engine process itself has been suspended — for example by `kill -STOP` or a debugger — and won't produce anything until it is resumed. Resume it with `kill -CONT <pid>` or `/cancel` the run. A stopped engine never gets the longer child-process threshold. **"Engine process is waiting on disk or network"** means it is waiting on the disk or a network filesystem.
 
 **If the warning names an MCP tool** (e.g. "MCP tool running: cloudflare-observability"), the process is likely waiting on a slow external API. This is usually not a real stall — wait for it to complete or `/cancel` if it's taking too long.
 

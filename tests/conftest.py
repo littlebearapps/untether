@@ -97,10 +97,22 @@ def _isolated_codex_reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # #964: build_runner sets the app-server steer flag; restore it per test.
     monkeypatch.setattr(codex_app_server, "APP_SERVER_ACTIVE", False)
     monkeypatch.setattr(codex_app_server, "SPAWN_EXTRA_ARGS", None)  # #1450
+    from untether.antigravity import live as agy_live
+
+    monkeypatch.setattr(agy_live, "SPAWN_SETTINGS", None)  # #1479
     codex_reads.reset_caches()
     yield
     codex_reads.reset_caches()
     codex_app_server._RUNS_BY_THREAD.clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_claude_spawn_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1467: ``claude.build_runner`` records the settings a spawn uses; a
+    test that builds one must not close another test's live sessions."""
+    from untether.runners import claude
+
+    monkeypatch.setattr(claude, "SPAWN_SETTINGS", None)
 
 
 @pytest.fixture(autouse=True)
@@ -360,9 +372,17 @@ def _no_agy_version_probe(
         raise antigravity_quota.AgySlashError("stubbed_in_tests")
 
     monkeypatch.setattr(antigravity_quota, "_probe_model_efforts", _no_effort_probe)
+
+    # #1472: nor does /compact's `-p /help` check (a failed check forwards
+    # /compact as before; a test of the check stubs its own answer).
+    async def _no_help_probe(runner: object) -> object:
+        raise antigravity_quota.AgySlashError("stubbed_in_tests")
+
+    monkeypatch.setattr(antigravity_quota, "_probe_headless_commands", _no_help_probe)
     antigravity_quota.clear_config_cache()
     antigravity_quota.reset_quota_cache()
     antigravity_quota.clear_effort_cache()
+    antigravity_quota.clear_headless_cache()
     empty_config_dir = tmp_path_factory.mktemp("agy-user-config")
     monkeypatch.setattr(antigravity_scan, "user_config_dir", lambda: empty_config_dir)
     # #1039: /continue never reads the host's real last-conversations file.
@@ -386,3 +406,4 @@ def _no_agy_version_probe(
     antigravity_quota.clear_config_cache()
     antigravity_quota.reset_quota_cache()
     antigravity_quota.clear_effort_cache()
+    antigravity_quota.clear_headless_cache()

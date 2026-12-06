@@ -403,7 +403,7 @@ Budget alerts always appear regardless of `[footer]` settings.
 
 | Key | Type | Default | Notes |
 |-----|------|---------|-------|
-| `liveness_timeout` | float | `600.0` | Seconds of no stdout before `subprocess.liveness_stall` warning (60–3600). |
+| `liveness_timeout` | float | `600.0` | Seconds of no stdout before `subprocess.liveness_stall` warning (60–3600). In a live session each follow-up turn is checked from its own start; idle time between turns never counts ([#1313](https://github.com/littlebearapps/untether/issues/1313)). |
 | `stall_auto_kill` | bool | `false` | Auto-kill stalled processes. Requires zero TCP + CPU not increasing. |
 | `stall_repeat_seconds` | float | `180.0` | Interval between repeat stall warnings in Telegram (30–600). |
 | `reap_orphans` | bool | `true` | ([#590](https://github.com/littlebearapps/untether/issues/590)) After an engine subprocess exits (including a clean `rc=0`), kill the process-group members and descendants it left behind — chiefly leaked MCP server children. This also ends Bash tasks the agent backgrounded and that outlived the run. Set `false` to keep survivors. Applies from the next run. |

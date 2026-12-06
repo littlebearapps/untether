@@ -1292,6 +1292,34 @@ def _close_grace_diag(pid: int, start: Any) -> dict[str, Any]:
 
 _INJECTED_TURN_TIMEOUT_S = 120.0
 
+# #1467: set by ``build_runner``: the ``[claude]`` settings a spawn uses now
+# (None until built). A live session spawned with others isn't written into.
+SPAWN_SETTINGS: tuple[Any, ...] | None = None
+
+
+def _spawn_settings(runner: ClaudeRunner) -> tuple[Any, ...]:
+    """#1467: the engine settings a spawn bakes into argv/env (hot-reloadable)."""
+    tools = runner.allowed_tools
+    return (
+        runner.model,
+        runner.fallback_model,
+        runner.permission_mode,
+        tuple(tools) if isinstance(tools, list) else tools,
+        runner.allowed_tools_explicit,
+        tuple(runner.extra_args),
+        runner.dangerously_skip_permissions,
+        runner.use_api_billing,
+    )
+
+
+def _settings_changed(state: ClaudeStreamState) -> bool:
+    """#1467: a hot reload changed the settings this process was spawned with."""
+    return (
+        SPAWN_SETTINGS is not None
+        and state.spawn_settings is not None
+        and state.spawn_settings != SPAWN_SETTINGS
+    )
+
 
 def _awaiting_injected(state: ClaudeStreamState) -> bool:
     """True while an injected follow-up hasn't started its turn yet. Entries
@@ -1369,8 +1397,10 @@ async def inject_when_idle(
                         # #383: the CLI refused the plan re-arm — resume a
                         # fresh plan-mode process instead.
                         return False
-                    if recheck is not None and not await recheck():
-                        break  # #1433: closed below, outside the lock
+                    if _settings_changed(live.state) or (
+                        recheck is not None and not await recheck()
+                    ):
+                        break  # #1433, #1467: closed below, outside the lock
                     if cancel is not None and not cancel.claim():
                         return False  # #935: cancelled from its queued card
                     await _write_plan_rearm_if_needed(
@@ -1471,10 +1501,12 @@ async def steer_into_session(
     async with live.lock:
         if not live.accepting_steer:
             return "window_closed"
-        if (
-            run_options is not _UNSET_OPTIONS
-            and live.idle
-            and run_options != live.state.spawn_run_options
+        if live.idle and (
+            (
+                run_options is not _UNSET_OPTIONS
+                and run_options != live.state.spawn_run_options
+            )
+            or _settings_changed(live.state)  # #1467
         ):
             return "options_changed"
         if cwd is not _UNSET_OPTIONS and live.idle and cwd != live.state.spawn_cwd:
@@ -2288,6 +2320,8 @@ class ClaudeStreamState:
     # resolves to it — after /ctx set or /ctx clear it must resume in the new
     # directory instead.
     spawn_cwd: Path | None = None
+    # #1467: the runner's ``_spawn_settings`` at spawn (None: not live).
+    spawn_settings: tuple[Any, ...] | None = None
     # #776: a ScheduleWakeup the CLI will fire itself while stdin stays open
     # (F9). Monotonic deadline = announced fire time + 60 s grace; the
     # tool_use handle is cleared by its own confirmation tool_result, so it
@@ -13390,6 +13424,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     stream.followup_turns = True
                     state.spawn_run_options = get_run_options()
                     state.spawn_cwd = cwd  # #996
+                    state.spawn_settings = _spawn_settings(self)  # #1467
                 state.live_session_max_s = live_session_max_s
                 state.bg_max_hold_s = post_result_bg_max_hold_s
 
@@ -13738,7 +13773,7 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
     if dangerously_skip_permissions:
         _warn_dangerously_skip_permissions(config_path)
 
-    return ClaudeRunner(
+    runner = ClaudeRunner(
         claude_cmd=claude_cmd,
         model=model,
         fallback_model=fallback_model,
@@ -13750,6 +13785,10 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
         use_api_billing=use_api_billing,
         session_title=title,
     )
+    # #1467: an idle live session spawned with other settings is respawned.
+    global SPAWN_SETTINGS
+    SPAWN_SETTINGS = _spawn_settings(runner)
+    return runner
 
 
 BACKEND = EngineBackend(

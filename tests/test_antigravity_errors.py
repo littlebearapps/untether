@@ -406,7 +406,7 @@ def test_status_canceled_maps_to_error_with_hint() -> None:
     assert done.ok is False
     assert done.error == "antigravity ended with status CANCELED: upstream cancelled"
     assert done.answer == "Partial work"
-    assert "antigravity-cli#902" in (get_error_hint(done.error) or "")
+    assert "split the task" in (get_error_hint(done.error) or "")
 
 
 def test_status_waiting_maps_to_error() -> None:

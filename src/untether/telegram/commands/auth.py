@@ -85,13 +85,21 @@ class AuthCommand:
         # Check CLI availability
         if not codex_cli_available():
             return CommandResult(
-                text="\u274c <code>codex</code> not found in PATH",
+                text=(
+                    "\u274c <code>codex</code> not found in PATH \u2014 check"
+                    " that the Codex CLI is installed on the host."
+                ),
                 parse_mode="HTML",
             )
 
         # Concurrent guard
         if _auth_running:
-            return CommandResult(text="\u26a0\ufe0f Auth already in progress")
+            return CommandResult(
+                text=(
+                    "\u26a0\ufe0f Auth already in progress \u2014 finish that"
+                    " sign-in, or wait for it to time out."
+                )
+            )
 
         _auth_running = True
         try:
@@ -169,7 +177,8 @@ class AuthCommand:
                 safe_excerpt = html.escape(excerpt)
                 return CommandResult(
                     text=(
-                        f"\u274c Codex auth failed (exit code {rc})\n"
+                        f"\u274c Codex auth failed (exit code {rc}). Send"
+                        " /auth to try again.\n"
                         f"<pre>{safe_excerpt}</pre>"
                     ),
                     parse_mode="HTML",

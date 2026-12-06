@@ -91,13 +91,13 @@ When Untether restarts (after a crash, upgrade, or manual restart), any progress
 Untether automatically handles this: active progress messages are tracked in `active_progress.json` in the config directory. On startup, any orphan messages from a prior instance are edited to show:
 
 !!! untether "Untether"
-    ⚠️ interrupted by restart
+    ⚠️ Interrupted by an Untether restart — send your message again to carry on.
 
 This replaces the stale progress text and removes any inline keyboards (approval buttons), so there's no confusion about which messages are from the current session. Since v0.36.0 only runs that were genuinely in flight get this label; a run that had already been cancelled or had failed keeps its final message ([#810](https://github.com/littlebearapps/untether/issues/810)). Since v0.36.1, if the message was waiting on an approval, its "Action required — approval needed" push is deleted too, so it doesn't point at a message with no buttons left ([#1084](https://github.com/littlebearapps/untether/issues/1084)).
 
 The cleanup happens before the startup message is sent, so by the time you see "Untether started", all orphan messages are already resolved.
 
-<!-- TODO: capture screenshot: orphan-cleanup — progress message showing "interrupted by restart" -->
+<!-- TODO: capture screenshot: orphan-cleanup — progress message showing "Interrupted by an Untether restart" -->
 
 ## Systemd service (Linux)
 

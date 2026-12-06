@@ -51,6 +51,18 @@ ABS_CAP_TURN_GRACE_S = 1800.0  # #887, as Claude's and Codex's
 FOLLOWUP_TURN_TIMEOUT_S = 120.0
 INJECT_POLL_S = 0.2
 HANDOFF_POLL_S = 0.25
+# #1479: set by ``build_runner``: the spawn settings a run uses now (None
+# until built). A warm process spawned with others closes when idle.
+SPAWN_SETTINGS: tuple[Any, ...] | None = None
+
+
+def spawn_settings(runner: Any) -> tuple[Any, ...]:
+    """The runner settings a warm process keeps from spawn: the switch
+    itself and the argv ones (``--model``, the command)."""
+    return tuple(
+        getattr(runner, key, None)
+        for key in ("live_sessions", "model", "antigravity_cmd")
+    )
 
 
 @dataclass(slots=True, eq=False)
@@ -62,6 +74,7 @@ class WarmEntry:
     # ``[antigravity] permission_mode`` at spawn: a chat with no override
     # follows it, so its hot-reload is an options change too (review H2).
     toml_mode: Any = None
+    settings: tuple[Any, ...] = ()
     spawned_at: float = field(default_factory=time.monotonic)
     idle_grace_s: float = 60.0
     max_s: float = 14400.0
@@ -119,7 +132,8 @@ def _engine_key(key: str, default: Any) -> Any:
 
 def switch_on() -> bool:
     """``[antigravity] live_sessions``, read per call (hot-reloads; a run
-    already warm keeps its process until it closes)."""
+    already warm keeps its process until it idles out or, #1479, the next
+    follow-up closes it)."""
     return _engine_key("live_sessions", False) is True
 
 
@@ -139,6 +153,7 @@ def register(runner: Any, state: Any, *, options: Any, cwd: Path | None) -> Warm
         spawn_options=options,
         spawn_cwd=cwd,
         toml_mode=_toml_mode(),
+        settings=spawn_settings(runner),
         idle_grace_s=grace,
         max_s=cap,
     )
@@ -360,7 +375,8 @@ async def inject_when_idle(
     ``recheck`` (the caller's chat-options comparison) and the TOML mode run
     again under the lock, just before the write: the wait can span a whole
     turn, and a switch to Ask me or Plan first meanwhile must not run in this
-    process (review H1/H2)."""
+    process (review H1/H2). So does a hot reload that turned
+    ``live_sessions`` off or changed an argv setting (#1479)."""
     close_reason = "error"
     compact = native_compact_prompt(text) is not None
     while True:
@@ -380,8 +396,10 @@ async def inject_when_idle(
                     if await _config_changed(e):
                         close_reason = "config_changed"
                         break
-                    if _toml_mode() != e.toml_mode or (
-                        recheck is not None and not await recheck()
+                    if (
+                        _toml_mode() != e.toml_mode
+                        or SPAWN_SETTINGS not in (None, e.settings)
+                        or (recheck is not None and not await recheck())
                     ):
                         close_reason = "options_changed"
                         break

@@ -44,7 +44,11 @@ CANCELLED_TEXT = (
     "Not trusted. Ask me stays off in this project while this agy config is "
     "loaded; Workspace and Full access still work."
 )
-SAVE_FAILED_TEXT = "⚠️ Couldn't save the trust record. Nothing was trusted."
+SAVE_FAILED_TEXT = (
+    "⚠️ Couldn't save the trust record. Nothing was trusted. Check that"
+    " Untether's state folder on the host is writable, then send your message"
+    " again."
+)
 _ACTIONS = frozenset({"ask", "yes", "no"})
 _SHOWN_MAX = 10
 

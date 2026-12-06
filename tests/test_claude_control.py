@@ -3117,7 +3117,7 @@ async def test_685_unknown_request_warns_not_found() -> None:
             _ctl_ctx("approve", "00000000-0000-4000-8000-000000000000")
         )
     assert result is not None
-    assert result.text == "⚠️ Control request not found or session ended"
+    assert result.text.startswith("⚠️ Control request not found or session ended")
     assert result.notify is True
     not_found = _events_named(logs, "claude_control.not_found")
     assert len(not_found) == 1
@@ -3136,7 +3136,7 @@ async def test_685_no_active_session_keeps_failed_warning() -> None:
     with capture_logs() as logs:
         result = await ClaudeControlCommand().handle(_ctl_ctx("deny", "r-orphan"))
     assert result is not None
-    assert result.text == "⚠️ Control request not found or session ended"
+    assert result.text.startswith("⚠️ Control request not found or session ended")
     failed = _events_named(logs, "claude_control.failed")
     assert len(failed) == 1 and failed[0]["reason"] == "no_active_session"
     assert not _events_named(logs, "claude_control.already_handled")

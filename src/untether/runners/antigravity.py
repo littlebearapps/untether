@@ -71,6 +71,7 @@ from ..model import (
     UntetherEvent,
 )
 from ..runner import (
+    ERROR_EXPLAINED_KEY,
     PRESPAWN_BLOCKED_KEY,
     PRESPAWN_BUTTONS_KEY,
     RETIRED_CARDS_KEY,
@@ -126,7 +127,11 @@ CONVERSATION_GONE_TEXT = (
 )
 # #1125: agy's ``--print-timeout`` expired (a trigger's ``max_elapsed_s``).
 PRINT_TIMEOUT_FLAG = "antigravity.print_timeout"
-PRINT_TIMEOUT_TEXT = "Stopped: the trigger's time limit (max_elapsed_s) was reached."
+PRINT_TIMEOUT_TEXT = (
+    "Stopped at this trigger's time limit (`max_elapsed_s` in `untether.toml`)."
+    " Raise it for the trigger if the task needs longer, or send a message to"
+    " carry on."
+)
 
 INTERRUPTED_TEXT = (
     "Antigravity was interrupted — the conversation can be resumed by "
@@ -208,13 +213,22 @@ NOTHING_TO_COMPACT_TEXT = (
     "Send a normal message to start one."
 )
 COMPACT_NO_CONVERSATION_BLOCK = "compact_no_conversation"
+# #1472: agy's own ``-p /help`` doesn't list ``compact`` (agy 1.5.25), so it
+# would hand ``/compact`` to the model as a prompt: nothing is started.
+COMPACT_UNAVAILABLE_TEXT = (
+    "Compaction isn't available: this Antigravity CLI version doesn't offer "
+    "/compact to Untether, so nothing was sent. agy still compacts long "
+    "conversations on its own."
+)
+COMPACT_UNAVAILABLE_BLOCK = "compact_unavailable"
 # The bridge's own confirmation (``runner_bridge._compaction_empty_body``)
 # covers an empty answer; ``/compact <message>`` keeps agy's answer under
 # this line.
 COMPACTED_TEXT = "\N{COMPRESSION}\N{VARIATION SELECTOR-16} Context compacted."
 COMPACT_UNCONFIRMED_TEXT = (
     "Antigravity finished /compact without reporting a compaction, so the "
-    "conversation may not have been compacted."
+    "conversation may not have been compacted. Send /compact again, or /new "
+    "for a fresh conversation."
 )
 INVALID_ARGUMENT_BLOCK = "invalid_argument"
 # A model or conversation id that agy could read as a flag
@@ -223,7 +237,7 @@ INVALID_MODEL_TEXT = (
     "🛑 That model id isn't valid for Antigravity, so nothing was started. "
     "A model id uses letters, digits and "
     f"{MODEL_ID_PUNCTUATION_TEXT} only, with no spaces and "
-    "no leading dash (for example gemini-3.8-flash). Set one with /model set, "
+    "no leading dash (for example gemini-4-hydrogen). Set one with /model set, "
     "or go back to the default with /model clear."
 )
 INVALID_CONVERSATION_TEXT = (
@@ -519,6 +533,9 @@ _MIN_AGY_VERSION: tuple[int, ...] = (1, 3, 1)
 # The newest agy the fixtures and drift notes were checked against (#1091,
 # #1156, #1160, #1209, #1272, #977).
 PROBED_CLI_VERSION = "1.5.18"
+# #1472: the last agy seen compacting on a headless ``/compact`` (0.36.2rc6);
+# 1.5.25 hands it to the model instead.
+_LAST_HEADLESS_COMPACT_VERSION: tuple[int, ...] = (1, 5, 18)
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 _VERSION_PROBE_TIMEOUT_S = 10.0
 _VERSION_CACHE: dict[tuple[str, float], str | None] = {}
@@ -1807,6 +1824,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if version_block is not None:
             yield version_block
             return
+        compact_block = await self._compact_unavailable_refusal(prompt, resume)
+        if compact_block is not None:
+            yield compact_block
+            return
         precheck_block, precheck = await self._precheck(resume)
         if precheck_block is not None:
             yield precheck_block
@@ -2641,6 +2662,31 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
         return None
 
+    async def _compact_unavailable_refusal(
+        self, prompt: str, resume: ResumeToken | None
+    ) -> UntetherEvent | None:
+        """#1472: send ``/compact`` only while agy's own ``-p /help`` lists
+        ``compact`` (cached per agy binary), or to an agy no newer than the
+        last one seen compacting headlessly (the list may never have named
+        it). A failed check keeps the #1114 passthrough, whose missing
+        ``checkpoint`` is reported as unconfirmed."""
+        if native_compact_prompt(prompt) is None:
+            return None
+        version = parse_agy_version(_PROBED_VERSION.get() or "")
+        if version is not None and version <= _LAST_HEADLESS_COMPACT_VERSION:
+            return None
+        from ..utils import antigravity_quota
+
+        commands = await antigravity_quota.agy_headless_commands(self)
+        if commands is None or "compact" in commands:
+            return None
+        logger.info("antigravity.compact.unavailable", version=_PROBED_VERSION.get())
+        return EventFactory(ENGINE).completed_error(
+            error=COMPACT_UNAVAILABLE_TEXT,
+            resume=resume,
+            usage={PRESPAWN_BLOCKED_KEY: COMPACT_UNAVAILABLE_BLOCK},
+        )
+
     def build_args(
         self,
         prompt: str,
@@ -3301,9 +3347,14 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             answer = ""
         else:
             token = self._resume_for_completed(state, resume)
+        # #1439: every kill / auth card names its own next step, and some
+        # say resending won't help — no "send your message again" fallback.
         out.append(
             state.factory.completed_error(
-                error=text, answer=answer, resume=token, usage=usage
+                error=text,
+                answer=answer,
+                resume=token,
+                usage={**(usage or {}), ERROR_EXPLAINED_KEY: True},
             )
         )
         return out
@@ -3348,7 +3399,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         line: str,
         state: AntigravityStreamState,
     ) -> list[UntetherEvent]:
-        message = "invalid JSON from antigravity; ignoring line"
+        message = "Skipped a line from antigravity that Untether couldn't read"
         detail = {"line": raw[:_INVALID_LINE_CHARS]}
         return [self.note_event(message, state=state, detail=detail)]
 
@@ -3629,7 +3680,11 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             with contextlib.suppress(OSError):
                 os.kill(state.agy_pid, signal.SIGTERM)
         keep = resume if resume is not None and not resume.is_continue else None
-        return [state.factory.completed_error(error=error, resume=keep)]
+        return [
+            state.factory.completed_error(
+                error=error, resume=keep, usage={ERROR_EXPLAINED_KEY: True}
+            )
+        ]
 
     def _warning_row(
         self,
@@ -4719,7 +4774,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     error=PRINT_TIMEOUT_TEXT,
                     answer=answer,
                     resume=resume_token,
-                    usage={**usage, "limit": "max_elapsed"},
+                    usage={**usage, "limit": "max_elapsed", ERROR_EXPLAINED_KEY: True},
                 )
             )
         elif status == "SUCCESS":
@@ -5308,7 +5363,7 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
                 f"Invalid `antigravity.model` in {config_path}; expected a model "
                 "id made of letters, digits and "
                 f"{MODEL_ID_PUNCTUATION_TEXT} with no spaces and no "
-                "leading dash (for example gemini-3.8-flash)."
+                "leading dash (for example gemini-4-hydrogen)."
             ) from None
     raw_cmd = config.get("cmd")
     if raw_cmd is not None and not isinstance(raw_cmd, str):
@@ -5366,7 +5421,7 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
             f"Invalid `antigravity.live_sessions` in {config_path}; expected "
             "true or false."
         )
-    return AntigravityRunner(
+    runner = AntigravityRunner(
         antigravity_cmd=resolve_antigravity_cmd(config),
         model=model or None,
         default_permission_mode=mode,
@@ -5374,6 +5429,9 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
         approval_timeout_s=timeout,
         live_sessions=live,
     )
+    # #1479: a warm process spawned with other settings closes when idle.
+    agy_live.SPAWN_SETTINGS = agy_live.spawn_settings(runner)
+    return runner
 
 
 BACKEND = EngineBackend(

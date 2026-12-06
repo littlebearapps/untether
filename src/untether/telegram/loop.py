@@ -1086,7 +1086,11 @@ async def _cleanup_orphan_progress(cfg: TelegramBridgeConfig) -> None:
             result = await cfg.bot.edit_message_text(
                 chat_id=cid,
                 message_id=mid,
-                text="\u26a0\ufe0f interrupted by restart",
+                # #1439: say what to do, not just what happened.
+                text=(
+                    "\u26a0\ufe0f Interrupted by an Untether restart \u2014"
+                    " send your message again to carry on."
+                ),
             )
         except Exception:  # noqa: BLE001 — corrupt entry (int()) or an unexpected raise
             failed += 1
