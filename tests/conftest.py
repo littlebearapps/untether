@@ -369,9 +369,17 @@ def _no_agy_version_probe(
         raise antigravity_quota.AgySlashError("stubbed_in_tests")
 
     monkeypatch.setattr(antigravity_quota, "_probe_model_efforts", _no_effort_probe)
+
+    # #1472: nor does /compact's `-p /help` check (a failed check forwards
+    # /compact as before; a test of the check stubs its own answer).
+    async def _no_help_probe(runner: object) -> object:
+        raise antigravity_quota.AgySlashError("stubbed_in_tests")
+
+    monkeypatch.setattr(antigravity_quota, "_probe_headless_commands", _no_help_probe)
     antigravity_quota.clear_config_cache()
     antigravity_quota.reset_quota_cache()
     antigravity_quota.clear_effort_cache()
+    antigravity_quota.clear_headless_cache()
     empty_config_dir = tmp_path_factory.mktemp("agy-user-config")
     monkeypatch.setattr(antigravity_scan, "user_config_dir", lambda: empty_config_dir)
     # #1039: /continue never reads the host's real last-conversations file.
@@ -395,3 +403,4 @@ def _no_agy_version_probe(
     antigravity_quota.clear_config_cache()
     antigravity_quota.reset_quota_cache()
     antigravity_quota.clear_effort_cache()
+    antigravity_quota.clear_headless_cache()

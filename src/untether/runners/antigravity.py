@@ -208,6 +208,14 @@ NOTHING_TO_COMPACT_TEXT = (
     "Send a normal message to start one."
 )
 COMPACT_NO_CONVERSATION_BLOCK = "compact_no_conversation"
+# #1472: agy's own ``-p /help`` doesn't list ``compact`` (agy 1.5.25), so it
+# would hand ``/compact`` to the model as a prompt: nothing is started.
+COMPACT_UNAVAILABLE_TEXT = (
+    "Compaction isn't available: this Antigravity CLI version doesn't offer "
+    "/compact to Untether, so nothing was sent. agy still compacts long "
+    "conversations on its own."
+)
+COMPACT_UNAVAILABLE_BLOCK = "compact_unavailable"
 # The bridge's own confirmation (``runner_bridge._compaction_empty_body``)
 # covers an empty answer; ``/compact <message>`` keeps agy's answer under
 # this line.
@@ -223,7 +231,7 @@ INVALID_MODEL_TEXT = (
     "🛑 That model id isn't valid for Antigravity, so nothing was started. "
     "A model id uses letters, digits and "
     f"{MODEL_ID_PUNCTUATION_TEXT} only, with no spaces and "
-    "no leading dash (for example gemini-3.8-flash). Set one with /model set, "
+    "no leading dash (for example gemini-4-hydrogen). Set one with /model set, "
     "or go back to the default with /model clear."
 )
 INVALID_CONVERSATION_TEXT = (
@@ -519,6 +527,9 @@ _MIN_AGY_VERSION: tuple[int, ...] = (1, 3, 1)
 # The newest agy the fixtures and drift notes were checked against (#1091,
 # #1156, #1160, #1209, #1272, #977).
 PROBED_CLI_VERSION = "1.5.18"
+# #1472: the last agy seen compacting on a headless ``/compact`` (0.36.2rc6);
+# 1.5.25 hands it to the model instead.
+_LAST_HEADLESS_COMPACT_VERSION: tuple[int, ...] = (1, 5, 18)
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 _VERSION_PROBE_TIMEOUT_S = 10.0
 _VERSION_CACHE: dict[tuple[str, float], str | None] = {}
@@ -1807,6 +1818,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if version_block is not None:
             yield version_block
             return
+        compact_block = await self._compact_unavailable_refusal(prompt, resume)
+        if compact_block is not None:
+            yield compact_block
+            return
         precheck_block, precheck = await self._precheck(resume)
         if precheck_block is not None:
             yield precheck_block
@@ -2640,6 +2655,31 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 probed=PROBED_CLI_VERSION,
             )
         return None
+
+    async def _compact_unavailable_refusal(
+        self, prompt: str, resume: ResumeToken | None
+    ) -> UntetherEvent | None:
+        """#1472: send ``/compact`` only while agy's own ``-p /help`` lists
+        ``compact`` (cached per agy binary), or to an agy no newer than the
+        last one seen compacting headlessly (the list may never have named
+        it). A failed check keeps the #1114 passthrough, whose missing
+        ``checkpoint`` is reported as unconfirmed."""
+        if native_compact_prompt(prompt) is None:
+            return None
+        version = parse_agy_version(_PROBED_VERSION.get() or "")
+        if version is not None and version <= _LAST_HEADLESS_COMPACT_VERSION:
+            return None
+        from ..utils import antigravity_quota
+
+        commands = await antigravity_quota.agy_headless_commands(self)
+        if commands is None or "compact" in commands:
+            return None
+        logger.info("antigravity.compact.unavailable", version=_PROBED_VERSION.get())
+        return EventFactory(ENGINE).completed_error(
+            error=COMPACT_UNAVAILABLE_TEXT,
+            resume=resume,
+            usage={PRESPAWN_BLOCKED_KEY: COMPACT_UNAVAILABLE_BLOCK},
+        )
 
     def build_args(
         self,
@@ -5308,7 +5348,7 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
                 f"Invalid `antigravity.model` in {config_path}; expected a model "
                 "id made of letters, digits and "
                 f"{MODEL_ID_PUNCTUATION_TEXT} with no spaces and no "
-                "leading dash (for example gemini-3.8-flash)."
+                "leading dash (for example gemini-4-hydrogen)."
             ) from None
     raw_cmd = config.get("cmd")
     if raw_cmd is not None and not isinstance(raw_cmd, str):

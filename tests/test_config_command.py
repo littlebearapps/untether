@@ -2632,6 +2632,11 @@ class TestReasoning:
             from untether.telegram.engine_overrides import CODEX_FALLBACK_LEVELS
 
             assert len(level_buttons) == len(CODEX_FALLBACK_LEVELS)
+        elif engine == "antigravity":
+            # #1475: no agy runner here, so no probe: the usual three.
+            from untether.telegram.engine_overrides import AGY_FALLBACK_LEVELS
+
+            assert len(level_buttons) == len(AGY_FALLBACK_LEVELS)
         else:
             assert len(level_buttons) == len(allowed_reasoning_levels(engine))
 
@@ -2947,6 +2952,29 @@ class TestAntigravityEffortPage:
         assert calls == [None]
 
     @pytest.mark.anyio
+    async def test_1475_antigravity_reasoning_page_offers_xhigh(
+        self, tmp_path, monkeypatch
+    ):
+        """#1475: agy 1.5.25's default model (Gemini 4 Neon) takes xhigh, so
+        the page offers it, and a stored xhigh is kept and ticked."""
+        self._stub(
+            monkeypatch,
+            {
+                "adjustable": True,
+                "current": "high",
+                "available": ["low", "medium", "high", "xhigh"],
+            },
+        )
+        await self._set(tmp_path, reasoning="xhigh")
+        ctx = self._ctx(tmp_path)
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        assert "supports low, medium, high, xhigh" in msg.text
+        assert "config:rs:xhi" in _buttons_data(msg)
+        assert "config:rs:max" not in _buttons_data(msg)
+        assert "Current: <b>xhigh</b>" in msg.text
+
+    @pytest.mark.anyio
     async def test_antigravity_reasoning_page_filters_by_model(
         self, tmp_path, monkeypatch
     ):
@@ -2984,7 +3012,13 @@ class TestAntigravityEffortPage:
         ctx = self._ctx(tmp_path)
         await ConfigCommand().handle(ctx)
         msg = _last_edit_msg(ctx)
-        assert _buttons_labels(msg)[:3] == ["Low", "Medium", "High"]
+        assert _buttons_labels(msg) == [
+            "Low",
+            "Medium",
+            "High",
+            "Clear override",
+            "← Back",
+        ]
         assert (
             "Couldn't ask agy which levels this model supports — showing the"
             " usual three" in msg.text
@@ -3016,8 +3050,8 @@ class TestAntigravityEffortPage:
         assert override.model == "gemini-3.8-flash"
         assert override.permission_mode == "full"
         assert calls == []
-        # xhigh / max aren't agy levels: a crafted tap stores nothing.
-        await ConfigCommand().handle(self._ctx(tmp_path, "max"))
+        # ultra isn't an agy level: a crafted tap stores nothing.
+        await ConfigCommand().handle(self._ctx(tmp_path, "ult"))
         assert (await self._override(tmp_path)).reasoning == "high"
 
     def test_antigravity_model_hint_static(self):
