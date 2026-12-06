@@ -97,6 +97,9 @@ def _isolated_codex_reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # #964: build_runner sets the app-server steer flag; restore it per test.
     monkeypatch.setattr(codex_app_server, "APP_SERVER_ACTIVE", False)
     monkeypatch.setattr(codex_app_server, "SPAWN_EXTRA_ARGS", None)  # #1450
+    from untether.antigravity import live as agy_live
+
+    monkeypatch.setattr(agy_live, "SPAWN_SETTINGS", None)  # #1479
     codex_reads.reset_caches()
     yield
     codex_reads.reset_caches()
