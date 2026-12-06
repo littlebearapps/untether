@@ -258,6 +258,20 @@ warning: conversation "00000000-1111-2222-3333-444444444444" not found
 
 The only signals are the stderr line and an `init` id that differs from the one asked for.
 
+From agy 1.5.20 (captured on 1.5.25) agy no longer starts a new conversation. It writes `error: …` to stderr, sends
+one `result` that names the id asked for (no `init`, no steps) and exits 1:
+
+```text
+error: conversation "00000000-1111-2222-3333-444444444444" not found
+```
+
+```json
+{"event":"result","result":{"conversation_id":"00000000-1111-2222-3333-444444444444","status":"ERROR","response":"","error":"conversation \"00000000-1111-2222-3333-444444444444\" not found","num_turns":0,"finished_reason":"error"}}
+```
+
+Untether reads that `error` (or the stderr line) as an unknown conversation and never adopts the id the result names
+([#1471](https://github.com/littlebearapps/untether/issues/1471)).
+
 ## `command_result`
 
 Slash commands run with `agy -p /<command>` answer with a `command_result` line and a zero-token `result`. Untether
