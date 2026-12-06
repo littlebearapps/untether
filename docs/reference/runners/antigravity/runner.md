@@ -177,10 +177,13 @@ nothing was resumed. …`. The id came from agy's record, not from the chat, so 
 the reply carries no resume line. The same holds for every engine: a failed `/continue` never clears the chat's
 saved session.
 
-If the conversation id is unknown, agy prints a warning and silently starts a new conversation. Untether stops agy
-before your message runs somewhere you didn't pick, and replies: `That Antigravity conversation no longer exists …
-send your message again to start a new one.` The chat's saved session is cleared, unless the id came from
-`/continue` (above).
+If the conversation id is unknown, agy before 1.5.20 prints a warning and silently starts a new conversation;
+Untether stops agy before your message runs somewhere you didn't pick. agy 1.5.20 and later refuse instead, with an
+error result that names the unknown id; Untether never saves that id as the chat's session
+([#1471](https://github.com/littlebearapps/untether/issues/1471)). Either way it replies: `That Antigravity
+conversation no longer exists … send your message again to start a new one.` If the dead id was the chat's saved
+session, it is cleared, unless the id came from `/continue` (above); a stale resume line for another id leaves the
+saved session alone.
 
 ### A project is required
 
@@ -845,9 +848,13 @@ kept.
 | contains `verify your account`, or `terms of service` with `block`, `appeal`, `violat` or `suspend` | `Google is asking this account to verify itself or appeal a Terms of Service block. Sign in with agy in a terminal on the host to see Google's link. Untether won't retry.` |
 | contains `individual quota reached` | `This Antigravity quota is used up. /usage shows when each group resets; Untether won't retry.` |
 | contains `ai credits balance is too low` | `Antigravity's AI credits balance is too low to continue. Top up or wait for the quota reset (/usage).` |
-| starts with `warning: conversation "` and contains `" not found` | The "conversation no longer exists" reply above; the saved session is cleared |
+| starts with `warning: conversation "` or `error: conversation "` and contains `" not found` | The "conversation no longer exists" reply above; the saved session is cleared |
 
-The sign-in and unknown-conversation lines were captured from agy 1.3.x. The account, quota and credits wording
+agy 1.5.20 and later also report an unknown conversation as an `ERROR` result whose `error` is
+`conversation "<id>" not found`; Untether treats it the same way, whichever arrives first
+([#1471](https://github.com/littlebearapps/untether/issues/1471)).
+
+The sign-in and the `warning:` unknown-conversation lines were captured from agy 1.3.x, the `error:` form from 1.5.25. The account, quota and credits wording
 comes from agy's changelog and hasn't been seen live; if agy words one differently, that run falls back to the
 ordinary error or stall handling.
 
