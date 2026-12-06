@@ -7513,7 +7513,8 @@ _SESSION_NOT_FOUND_CLEARED_HINT = (
 # conversation of this project's own to resume (#1039) is an answer, not a
 # failure; so is an Antigravity "Ask me" run refused because Telegram
 # approvals aren't ready for the project (#980: the text says what to do),
-# and so is Antigravity's /compact with no conversation to compact (#1114).
+# and so is Antigravity's /compact with no conversation to compact (#1114)
+# or on an agy that offers no headless /compact (#1472).
 # The other pre-spawn refusals (RAM, concurrency, OpenCode 2.x, Antigravity's
 # other blocks) still render as an error card.
 _PLAIN_PRESPAWN_BLOCKS = frozenset(
@@ -7524,6 +7525,7 @@ _PLAIN_PRESPAWN_BLOCKS = frozenset(
         "gate_foreign_config",
         "gate_self_protect",
         "compact_no_conversation",
+        "compact_unavailable",  # #1472
         "codex_mode_needs_app_server",  # #1444
     }
 )

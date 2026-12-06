@@ -310,22 +310,24 @@ class TestCronModelReasoning:
         assert c.reasoning == level
 
     def test_cron_antigravity_reasoning_high_accepted(self):
-        """#558 phase 05: agy joins the reasoning engines (low/medium/high)."""
-        c = CronConfig(
-            id="x",
-            schedule="* * * * *",
-            prompt="Hi",
-            engine="antigravity",
-            reasoning="high",
-        )
-        assert c.reasoning == "high"
+        """#558 phase 05: agy joins the reasoning engines; #1475: with
+        `agy --effort`'s own list (low to max), never Codex's ultra."""
+        for level in ("high", "xhigh"):
+            c = CronConfig(
+                id="x",
+                schedule="* * * * *",
+                prompt="Hi",
+                engine="antigravity",
+                reasoning=level,
+            )
+            assert c.reasoning == level
         with pytest.raises(ValidationError, match="allowed values"):
             CronConfig(
                 id="x",
                 schedule="* * * * *",
                 prompt="Hi",
                 engine="antigravity",
-                reasoning="max",
+                reasoning="ultra",
             )
 
     def test_743_reasoning_normalised_to_lower_case(self):
