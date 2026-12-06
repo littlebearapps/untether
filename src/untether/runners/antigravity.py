@@ -71,6 +71,7 @@ from ..model import (
     UntetherEvent,
 )
 from ..runner import (
+    ERROR_EXPLAINED_KEY,
     PRESPAWN_BLOCKED_KEY,
     PRESPAWN_BUTTONS_KEY,
     RETIRED_CARDS_KEY,
@@ -126,7 +127,11 @@ CONVERSATION_GONE_TEXT = (
 )
 # #1125: agy's ``--print-timeout`` expired (a trigger's ``max_elapsed_s``).
 PRINT_TIMEOUT_FLAG = "antigravity.print_timeout"
-PRINT_TIMEOUT_TEXT = "Stopped: the trigger's time limit (max_elapsed_s) was reached."
+PRINT_TIMEOUT_TEXT = (
+    "Stopped at this trigger's time limit (`max_elapsed_s` in `untether.toml`)."
+    " Raise it for the trigger if the task needs longer, or send a message to"
+    " carry on."
+)
 
 INTERRUPTED_TEXT = (
     "Antigravity was interrupted — the conversation can be resumed by "
@@ -214,7 +219,8 @@ COMPACT_NO_CONVERSATION_BLOCK = "compact_no_conversation"
 COMPACTED_TEXT = "\N{COMPRESSION}\N{VARIATION SELECTOR-16} Context compacted."
 COMPACT_UNCONFIRMED_TEXT = (
     "Antigravity finished /compact without reporting a compaction, so the "
-    "conversation may not have been compacted."
+    "conversation may not have been compacted. Send /compact again, or /new "
+    "for a fresh conversation."
 )
 INVALID_ARGUMENT_BLOCK = "invalid_argument"
 # A model or conversation id that agy could read as a flag
@@ -3293,9 +3299,14 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             answer = ""
         else:
             token = self._resume_for_completed(state, resume)
+        # #1439: every kill / auth card names its own next step, and some
+        # say resending won't help — no "send your message again" fallback.
         out.append(
             state.factory.completed_error(
-                error=text, answer=answer, resume=token, usage=usage
+                error=text,
+                answer=answer,
+                resume=token,
+                usage={**(usage or {}), ERROR_EXPLAINED_KEY: True},
             )
         )
         return out
@@ -3340,7 +3351,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         line: str,
         state: AntigravityStreamState,
     ) -> list[UntetherEvent]:
-        message = "invalid JSON from antigravity; ignoring line"
+        message = "Skipped a line from antigravity that Untether couldn't read"
         detail = {"line": raw[:_INVALID_LINE_CHARS]}
         return [self.note_event(message, state=state, detail=detail)]
 
@@ -3621,7 +3632,11 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             with contextlib.suppress(OSError):
                 os.kill(state.agy_pid, signal.SIGTERM)
         keep = resume if resume is not None and not resume.is_continue else None
-        return [state.factory.completed_error(error=error, resume=keep)]
+        return [
+            state.factory.completed_error(
+                error=error, resume=keep, usage={ERROR_EXPLAINED_KEY: True}
+            )
+        ]
 
     def _warning_row(
         self,
@@ -4693,7 +4708,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     error=PRINT_TIMEOUT_TEXT,
                     answer=answer,
                     resume=resume_token,
-                    usage={**usage, "limit": "max_elapsed"},
+                    usage={**usage, "limit": "max_elapsed", ERROR_EXPLAINED_KEY: True},
                 )
             )
         elif status == "SUCCESS":

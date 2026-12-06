@@ -29,6 +29,13 @@ FALLBACK_HINT = (
     "Send your message again. If it keeps failing, /new starts a fresh"
     " session \N{EM DASH} or /export this chat and report it."
 )
+# #1439: any other non-zero CLI exit ("codex failed (rc=1)."). Named so the
+# bridge drops it, like the fallback, when it has just cleared the session.
+CLI_EXIT_HINT = (
+    "The engine CLI exited with an error before finishing; its last output"
+    " is below. Send your message again \N{EM DASH} if it keeps failing,"
+    " /new starts a fresh session, or /export this chat and report it."
+)
 
 _HINT_PATTERNS: list[tuple[str, str]] = [
     # --- Engine end-of-life / unsupported client ---
@@ -150,6 +157,21 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         " Check your API key configuration and try again.",
     ),
     # --- Subscription / billing limits ---
+    # #1439 (fleet sample): Claude Code's model caps and credit refusals name
+    # the remedy themselves ("Switch to another model …"); without a hint
+    # the card added "send your message again", which fails the same way.
+    (
+        "switch to another model",
+        "Claude Code can't use this model right now (its usage limit or"
+        " credits). Pick another model with /model, or wait for the reset,"
+        " then send your message again.",
+    ),
+    (
+        "switch models with /model",
+        "Claude Code can't use this model right now (its usage limit or"
+        " credits). Pick another model with /model, or wait for the reset,"
+        " then send your message again.",
+    ),
     (
         "out of extra usage",
         "Subscription usage limit reached. Your session is saved"
@@ -157,6 +179,13 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
     ),
     (
         "hit your limit",
+        "Subscription usage limit reached. Your session is saved"
+        " \N{EM DASH} wait for the reset window shown above, then resume.",
+    ),
+    # #1439 (fleet sample): "You've hit your weekly limit · resets …",
+    # "… session limit · resets …" — the shapes "hit your limit" misses.
+    (
+        "limit \N{MIDDLE DOT} resets",
         "Subscription usage limit reached. Your session is saved"
         " \N{EM DASH} wait for the reset window shown above, then resume.",
     ),
@@ -194,6 +223,18 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "overloaded_error",
         "Anthropic API is overloaded. This is temporary"
         " \N{EM DASH} your session is saved. Try again in a few minutes.",
+    ),
+    # #1439 (fleet sample): Claude Code's short form.
+    (
+        "api error: overloaded",
+        "The API server is overloaded. This is temporary"
+        " \N{EM DASH} your session is saved. Try again in a few minutes.",
+    ),
+    (
+        "stream idle timeout",
+        "The API stopped streaming partway through the answer (usually"
+        " temporary). Your session is saved \N{EM DASH} send your message"
+        " again to carry on.",
     ),
     (
         "server is overloaded",
@@ -254,6 +295,13 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "invalid model selection",
         "Antigravity doesn't recognise that model. Run `agy models` on the host"
         " for the list, or `/model clear`.",
+    ),
+    # #1439 (dev sample): Codex refuses some models on a ChatGPT sign-in.
+    (
+        "not supported when using codex with a chatgpt account",
+        "That model isn't available when Codex signs in with a ChatGPT"
+        " account. Pick another with /model, or `/model clear` for Codex's"
+        " default.",
     ),
     (
         "model_not_found",
@@ -455,8 +503,67 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
     ),
     (
         "antigravity ended with status canceled",
-        "Antigravity cancelled the turn upstream (long turns sometimes do,"
-        " antigravity-cli#902). Retry, or split the task into smaller steps.",
+        "Antigravity cancelled the turn itself (long turns sometimes end this"
+        " way). Send your message again, or split the task into smaller steps.",
+    ),
+    # #1439: INVALID / WAITING / RUNNING / a status newer than Untether.
+    (
+        "antigravity ended with status",
+        "Antigravity ended the turn without finishing it. Send your message"
+        " again \N{EM DASH} if it keeps happening, /new starts a fresh"
+        " conversation.",
+    ),
+    # #1439: agy's own ``retryable`` flag on a model / agent error.
+    (
+        "retryable=true",
+        "Antigravity's model hit a temporary error. Wait a moment, then send"
+        " your message again.",
+    ),
+    (
+        "retryable=false",
+        "Antigravity's model couldn't handle this request, and agy says"
+        " retrying won't help. Rephrase it, pick another model with /model,"
+        " or start a fresh conversation with /new.",
+    ),
+    # #1439: Codex app-server turns that end without Codex's own message.
+    (
+        "codex turn interrupted",
+        "Codex stopped the turn before it finished. Your session is saved"
+        " \N{EM DASH} send your message again to carry on.",
+    ),
+    (
+        "codex turn failed",
+        "Codex ended the turn with an error but didn't say why. Send your"
+        " message again \N{EM DASH} if it keeps failing, /new starts a fresh"
+        " session.",
+    ),
+    (
+        "codex app-server sent an unreadable",
+        "Untether couldn't read a reply from Codex \N{EM DASH} the installed"
+        " Codex CLI may be newer than this Untether. Update Untether, and"
+        " report it if it keeps happening.",
+    ),
+    # #1439: Pi runs that end without Pi's own error message.
+    (
+        "pi run error",
+        "Pi ended the run with an error but didn't say why. Send your message"
+        " again \N{EM DASH} if it keeps failing, check Pi's provider settings"
+        " on the host, or /new for a fresh session.",
+    ),
+    (
+        "pi run aborted",
+        "Pi aborted the run. Your session is saved \N{EM DASH} send your"
+        " message again to carry on.",
+    ),
+    (
+        "but produced no events",
+        "Pi exited before doing anything \N{EM DASH} often its MCP servers were"
+        " still starting. Send your message again.",
+    ),
+    (
+        "without an agent_end event",
+        "Pi's output stopped before the run finished. Your session is saved"
+        " \N{EM DASH} send your message again to carry on.",
     ),
     (
         "gemini result status:",
@@ -505,6 +612,9 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "The process was terminated by a signal (SIGTERM)."
         " Your session is saved \N{EM DASH} try resuming by sending a new message.",
     ),
+    # #1439: any other non-zero exit ("codex failed (rc=1)."), last so a
+    # recognised line in the stderr excerpt or a signal exit wins.
+    ("failed (rc=", CLI_EXIT_HINT),
 ]
 
 

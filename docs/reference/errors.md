@@ -4,7 +4,7 @@ When an engine fails, Untether scans the error message and shows an actionable r
 
 This page lists all recognised error patterns grouped by category, in the order they are checked. Hints are matched by substring (case-insensitive) — first match wins, so the order is part of the behaviour.
 
-When no pattern matches, the card still ends with a next step: *Send your message again. If it keeps failing, /new starts a fresh session — or /export this chat and report it.* A card that says the saved session was just cleared skips this line, because that notice already says your next message starts a new session, and so does a deliberate stop (Codex's 🛑 Stop on an approval card already says what to do next) ([#1196](https://github.com/littlebearapps/untether/issues/1196)).
+When no pattern matches, the card still ends with a next step: *Send your message again. If it keeps failing, /new starts a fresh session — or /export this chat and report it.* A card that says the saved session was just cleared skips this line, because that notice already says your next message starts a new session, and so does a deliberate stop (Codex's 🛑 Stop on an approval card already says what to do next) ([#1196](https://github.com/littlebearapps/untether/issues/1196)). So does an error Untether wrote with its own next step, where resending wouldn't help: any refusal before a run starts (a refused model or session id, the RAM or concurrency guard, an unsupported CLI version), OpenCode's auto-rejected permission, Antigravity's sign-in, account, quota, approvals and time-limit cards ([#1439](https://github.com/littlebearapps/untether/issues/1439)).
 
 ## Message style guide
 
@@ -68,6 +68,8 @@ These are checked first. The end-of-life patterns must outrank the generic `inva
 | `exceeded your current quota` | OpenAI billing quota exceeded. Check platform.openai.com and add credits. | Codex, OpenCode |
 | `billing_hard_limit_reached` | OpenAI billing hard limit reached. Increase your spend limit. | Codex, OpenCode |
 | `resource_exhausted` | Google API quota exhausted. Check console.cloud.google.com. | Gemini |
+| `switch to another model` / `switch models with /model` | Claude Code can't use this model right now (its usage limit or credits). Pick another model with /model, or wait for the reset ([#1439](https://github.com/littlebearapps/untether/issues/1439)). | Claude |
+| `limit · resets` | Subscription usage limit reached — wait for the reset window, then resume (Claude's weekly and session limits). | Claude |
 | `quota is used up` | /usage shows each quota group and when it resets. | Antigravity |
 | `ai credits balance is too low` | /usage shows each quota group and when it resets. | Antigravity |
 
@@ -76,7 +78,8 @@ These are checked first. The end-of-life patterns must outrank the generic `inva
 | Pattern | Hint | Engines |
 |---------|------|---------|
 | `overloaded_error` | Anthropic API is overloaded — temporary. Try again in a few minutes. | Claude |
-| `server is overloaded` | The API server is overloaded — temporary. Try again in a few minutes. | All |
+| `api error: overloaded` / `server is overloaded` | The API server is overloaded — temporary. Try again in a few minutes. | All |
+| `stream idle timeout` | The API stopped streaming partway through the answer — send your message again to carry on. | Claude |
 | `internal_server_error` | Internal server error — usually temporary. Try again shortly. | All |
 | `bad gateway` | Bad gateway error (502) — usually temporary. Try again shortly. | All |
 | `service unavailable` | API temporarily unavailable (503). Try again in a few minutes. | All |
@@ -98,6 +101,7 @@ Every Antigravity model or effort rejection starts with `invalid model selection
 | `requires --effort` | That model needs an effort level — agy offers low, medium, high. Set one with `/reasoning set <level>` or in /config → Effort, then send your message again. The levels are the ones agy's refusal names, shown only when they are all levels Untether knows ([#1046](https://github.com/littlebearapps/untether/issues/1046)). | Antigravity |
 | `" effort (available:` / `invalid --effort` / `conflicts with --effort` | That effort level isn't available for this Antigravity model — pick another in /config → Effort, or use a model id without an effort suffix. | Antigravity |
 | `invalid model selection` | Antigravity doesn't recognise that model. Run `agy models` on the host for the list, or `/model clear`. | Antigravity |
+| `not supported when using codex with a chatgpt account` | That model isn't available on a ChatGPT sign-in. Pick another with /model, or `/model clear`. | Codex |
 | `model_not_found` | Model not available. Check the model name in `/config`. | All |
 | `invalid_model` | Model not available. Check the model name in `/config`. | All |
 | `model not available` | Model not available. Check the model name in `/config`. | All |
@@ -190,7 +194,14 @@ These are checked before the generic `invalid_request_error` pattern, because th
 |---------|------|---------|
 | `require paid credits` | AMP execute mode requires paid credits. Add credits at ampcode.com/pay. | AMP (deprecated) |
 | `amp login` | Run `amp login` to authenticate with Sourcegraph. | AMP (deprecated) |
-| `antigravity ended with status canceled` | Antigravity cancelled the turn upstream (long turns sometimes do, antigravity-cli#902). Retry, or split the task into smaller steps. | Antigravity |
+| `antigravity ended with status canceled` | Antigravity cancelled the turn itself (long turns sometimes end this way). Send your message again, or split the task into smaller steps. | Antigravity |
+| `antigravity ended with status` | Antigravity ended the turn without finishing it. Send your message again; /new if it keeps happening. | Antigravity |
+| `retryable=true` / `retryable=false` | agy's own flag on a model error: a temporary error (wait, then send again), or one retrying won't fix (rephrase, /model, or /new). | Antigravity |
+| `codex turn interrupted` / `codex turn failed` | Codex ended the turn without its own message: send your message again (and /new if a failure repeats). | Codex (app-server) |
+| `codex app-server sent an unreadable` | Untether couldn't read a reply from Codex; the CLI may be newer than this Untether. Update Untether. | Codex (app-server) |
+| `pi run error` / `pi run aborted` | Pi ended the run without its own message: send your message again (check Pi's provider settings if an error repeats). | Pi |
+| `but produced no events` / `without an agent_end event` | Pi exited before doing anything (often MCP servers still starting), or its output stopped early: send your message again. | Pi |
+| `failed (rc=` | Any other non-zero CLI exit (checked last, so a stderr line or a signal exit wins): send your message again; /new or /export and report it if it keeps failing. Dropped, like the fallback, when the card says the saved session was cleared. | All |
 | `gemini result status:` | Gemini returned an unexpected result. Try a fresh session with `/new`. | Gemini (deprecated) |
 
 ## Antigravity messages

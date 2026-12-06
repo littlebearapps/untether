@@ -129,6 +129,11 @@ PRESPAWN_BLOCKED_KEY = "prespawn_blocked"
 # plain pre-spawn refusal (Antigravity's "Trust current config…"). The
 # bridge renders only an allow-listed callback prefix and drops the rest.
 PRESPAWN_BUTTONS_KEY = "prespawn_buttons"
+# #1439: ``CompletedEvent.usage`` flag for an error the runner wrote itself
+# with its own next step (OpenCode's auto-rejected permission, Antigravity's
+# sign-in / quota / approvals cards). The bridge adds no "send your message
+# again" fallback to it: resending wouldn't help.
+ERROR_EXPLAINED_KEY = "error_explained"
 
 
 # #981: ``CompletedEvent.usage`` key for a decision card an engine wants
@@ -954,7 +959,8 @@ class JsonlSubprocessRunner(BaseRunner):
         line: str,
         state: Any,
     ) -> list[UntetherEvent]:
-        message = f"invalid JSON from {self.tag()}; ignoring line"
+        # #1439: neutral wording on the progress card; the line is in the detail.
+        message = f"Skipped a line from {self.tag()} that Untether couldn't read"
         return [self.note_event(message, state=state, detail={"line": line})]
 
     @staticmethod
@@ -1004,7 +1010,7 @@ class JsonlSubprocessRunner(BaseRunner):
         error: Exception,
         state: Any,
     ) -> list[UntetherEvent]:
-        message = f"invalid event from {self.tag()}; ignoring line"
+        message = f"Skipped an event from {self.tag()} that Untether couldn't read"
         detail = {"line": line, "error": str(error)}
         return [self.note_event(message, state=state, detail=detail)]
 
@@ -1015,7 +1021,7 @@ class JsonlSubprocessRunner(BaseRunner):
         error: Exception,
         state: Any,
     ) -> list[UntetherEvent]:
-        message = f"{self.tag()} translation error; ignoring event"
+        message = f"Skipped an event from {self.tag()} that Untether couldn't process"
         detail: dict[str, Any] = {"error": str(error)}
         if isinstance(data, dict):
             detail["type"] = data.get("type")

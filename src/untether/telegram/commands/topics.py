@@ -12,6 +12,7 @@ from ...runner_bridge import (
 )
 from ...transport import RenderedMessage, SendOptions
 from ...transport_runtime import TransportRuntime
+from ...utils.error_display import error_reply
 from ..chat_prefs import ChatPrefsStore
 from ..chat_sessions import ChatSessionStore
 from ..context import (
@@ -208,12 +209,16 @@ async def _handle_ctx_command(
         )
         if error is not None:
             await reply(
-                text=f"error:\n{error}\n{_usage_ctx_set(chat_project=chat_project)}",
+                text=error_reply(
+                    error,
+                    _usage_ctx_set(chat_project=chat_project),
+                    keep_paths=True,
+                ),
             )
             return
         if context is None:
             await reply(
-                text=f"error:\n{_usage_ctx_set(chat_project=chat_project)}",
+                text=f"\N{CROSS MARK} {_usage_ctx_set(chat_project=chat_project)}",
             )
             return
         await store.set_context(*tkey, context)
@@ -332,11 +337,13 @@ async def _handle_chat_ctx_command(
         )
         if error is not None:
             await reply(
-                text=f"error:\n{error}\n{_usage_ctx_set(chat_project=None)}",
+                text=error_reply(
+                    error, _usage_ctx_set(chat_project=None), keep_paths=True
+                ),
             )
             return
         if context is None:
-            await reply(text=f"error:\n{_usage_ctx_set(chat_project=None)}")
+            await reply(text=f"\N{CROSS MARK} {_usage_ctx_set(chat_project=None)}")
             return
         await chat_prefs.set_context(msg.chat_id, context)
         logger.info(
@@ -474,7 +481,8 @@ async def _handle_topic_command(
     )
     if error is not None or context is None:
         usage = _usage_topic(chat_project=chat_project)
-        text = f"error:\n{error}\n{usage}" if error else usage
+        # #1439: the same shape as every other command's error reply.
+        text = error_reply(error, usage, keep_paths=True) if error else usage
         await reply(text=text)
         return
     title = _topic_title(runtime=cfg.runtime, context=context)

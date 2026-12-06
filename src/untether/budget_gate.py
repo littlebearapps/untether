@@ -138,12 +138,14 @@ def run_stop_text(stop: RunStop) -> str:
     if scope == "trigger_budget":
         return (
             f"\N{OCTAGONAL SIGN} Stopped: run cost ${spent:.2f} reached this "
-            f"trigger's max_budget_usd ${limit:.2f}"
+            f"trigger's max_budget_usd ${limit:.2f}. Send a message to carry on,"
+            " or raise max_budget_usd for the trigger in untether.toml"
         )
     if scope == "trigger_turns":
         return (
             f"\N{OCTAGONAL SIGN} Stopped: the run used {int(spent)} turns, this "
-            f"trigger's max_turns is {int(limit)}"
+            f"trigger's max_turns is {int(limit)}. Send a message to carry on,"
+            " or raise max_turns for the trigger in untether.toml"
         )
     if scope == "per_run":
         return (
