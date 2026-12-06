@@ -350,6 +350,22 @@ _APPROVAL_RESOLVING_EVENT_LABELS = frozenset(
 )
 
 
+def _turn_in_flight(stream: JsonlStreamState) -> bool:
+    """True while the run's current turn is open (#1313).
+
+    Before the first result this is every run's whole life. A live runner
+    (``followup_turns``) keeps its process between turns, so after the first
+    result its later turns are read from the engine state's duck-typed
+    ``turn_open`` (Claude, Codex app-server, Antigravity); an idle warm
+    process between turns is not in flight.
+    """
+    if not stream.did_emit_completed:
+        return True
+    if not stream.followup_turns:
+        return False
+    return bool(getattr(stream.engine_state, "turn_open", False))
+
+
 def _approval_pending(stream: JsonlStreamState, logger: Any = None) -> bool:
     """True while the subprocess is awaiting a user approval on the control
     channel, rather than genuinely hung.
@@ -1795,6 +1811,12 @@ class JsonlSubprocessRunner(BaseRunner):
 
         liveness_warned = False
         prev_diag = None
+        # #1313: a live runner's later turns re-arm the liveness check. Idle
+        # is counted from the turn's start at the earliest, because a turn
+        # can open on a written line before its first stdout frame.
+        in_turn = True
+        turn_armed_at = 0.0
+        armed_turns: Any = None
         # #526 rc20 follow-up: pace ``subprocess.approval_pending`` INFO
         # so the watchdog emits at most once per 30 min while the user
         # deliberates. Tracked as a local rather than on the stream so
@@ -1823,13 +1845,25 @@ class JsonlSubprocessRunner(BaseRunner):
             if prev_diag is None:
                 prev_diag = collect_proc_diag(pid)
 
-            # Liveness stall detection
+            was_in_turn, in_turn = in_turn, _turn_in_flight(stream)
+            turns = getattr(stream.engine_state, "completed_turns", None)
             if (
-                not liveness_warned
-                and stream.last_stdout_at > 0
-                and not stream.did_emit_completed
+                in_turn
+                and stream.did_emit_completed
+                and (not was_in_turn or turns != armed_turns)
             ):
-                idle = time.monotonic() - stream.last_stdout_at
+                # #1313: a new live turn gets its own one-shot warning and a
+                # fresh CPU baseline (the old one would show the previous
+                # turn's work as activity and block the auto-kill). The turn
+                # count also catches a close and reopen within one poll.
+                armed_turns = turns
+                liveness_warned = False
+                turn_armed_at = time.monotonic()
+                prev_diag = collect_proc_diag(pid)
+
+            # Liveness stall detection
+            if not liveness_warned and stream.last_stdout_at > 0 and in_turn:
+                idle = time.monotonic() - max(stream.last_stdout_at, turn_armed_at)
                 if idle >= self._LIVENESS_TIMEOUT_SECONDS:
                     # #526 rc20 follow-up: when the subprocess is awaiting a
                     # user approval on the control channel, emit a paced
