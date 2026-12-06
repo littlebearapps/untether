@@ -404,9 +404,17 @@ def stderr_kill_kind(line: str) -> str | None:
         return "quota"
     if "ai credits balance is too low" in lower:
         return "credits"
-    if lower.startswith('warning: conversation "') and '" not found' in lower:
+    if _CONVERSATION_NOT_FOUND_RE.match(lower):
         return "conversation_gone"
     return None
+
+
+# An unknown ``--conversation`` id: agy < 1.5.20 warns on stderr and starts a
+# new conversation; agy ≥ 1.5.20 writes ``error: …`` to stderr and answers
+# with an ERROR result whose ``error`` is the bare form, then exits 1 (#1471).
+_CONVERSATION_NOT_FOUND_RE = re.compile(
+    r'(?:(?:warning|error):\s*)?conversation "[^"]*" not found', re.IGNORECASE
+)
 
 
 # Every piece of agy text that reaches a Telegram card or an INFO+ log goes
@@ -4644,7 +4652,27 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         resume: ResumeToken | None,
     ) -> list[UntetherEvent]:
         out: list[UntetherEvent] = []
-        if res.conversation_id and state.session_id is None:
+        status = res.status or ""
+        error = _error_text(res.error)
+        if (
+            status != "SUCCESS"
+            and state.kill_reason is None
+            and state.expected_resume
+            and _CONVERSATION_NOT_FOUND_RE.match((error or "").strip())
+        ):
+            # #1471: agy ≥ 1.5.20's answer to an unknown --conversation id.
+            state.kill_reason = "conversation_gone"
+            logger.warning(
+                "antigravity.conversation.missing",
+                expected=state.expected_resume,
+                detected_by="result",
+            )
+        if (
+            res.conversation_id
+            and state.session_id is None
+            # #1471: never adopt (and so save) the id agy couldn't find.
+            and state.kill_reason != "conversation_gone"
+        ):
             out.extend(self._adopt_session(state, res.conversation_id))
             if state.conversation_missing:
                 return out
@@ -4654,8 +4682,6 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             # injected but never seen) is reported by the bridge's run-end
             # sweep ("send it again").
             state.gate.note_result()
-        status = res.status or ""
-        error = _error_text(res.error)
         failure = self._failure_text(state, error) if status != "SUCCESS" else None
         if failure is None and state.kill_reason is not None:
             failure = self._failure_text(state, None)

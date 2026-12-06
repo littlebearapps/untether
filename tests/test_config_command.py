@@ -5822,8 +5822,38 @@ class TestStaleButtons1281:
         override = await prefs.get_engine_override(123, "codex")
         assert override is not None and override.permission_mode == "safe"
         assert ConfigCommand.pop_late_toast("cb-stale") == _STALE_TOAST
-        assert "Approval policy" in _last_edit_msg(ctx).text
+        # #1473: the stale page is left alone, not redrawn for Codex.
+        ctx.executor.edit.assert_not_called()
         assert _LATE_TOASTS == {}
+
+    @pytest.mark.anyio
+    async def test_stale_codex_page_never_turns_into_claude_page_1473(self, tmp_path):
+        """#1473: Safe then Clear override on an old Codex page, chat now on
+        Claude in plan mode: both taps are stale and Claude keeps plan."""
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.commands.config import _STALE_TOAST
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        state_path = tmp_path / "prefs.json"
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        await prefs.set_engine_override(
+            123, "claude", EngineOverrides(permission_mode="plan")
+        )
+        for n, action in enumerate(("safe", "cxc")):
+            ctx = _make_ctx(
+                args_text=f"pm:{action}",
+                text=f"config:pm:{action}",
+                config_path=state_path,
+                default_engine="claude",
+                callback_query_id=f"cb-{n}",
+            )
+            await ConfigCommand().handle(ctx)
+            assert ConfigCommand.pop_late_toast(f"cb-{n}") == _STALE_TOAST
+            # Pre-fix the Safe tap redrew the message as Claude's page, whose
+            # Clear override (`pm:clr`) then cleared Claude's plan mode.
+            ctx.executor.edit.assert_not_called()
+        override = await prefs.get_engine_override(123, "claude")
+        assert override is not None and override.permission_mode == "plan"
 
     @pytest.mark.anyio
     async def test_stale_codex_safe_on_claude_stores_nothing(self, tmp_path):
