@@ -231,20 +231,25 @@ def _document_from_sticker(sticker: Sticker) -> TelegramDocument:
     )
 
 
-def emit_approval_ingress(upd: Update, allowed: set[int] | None) -> None:
-    """#1462: one JSON line on stdout for each reply message from an allowed
-    chat, written only here (the getUpdates loop), so a trigger prompt or an
-    agent shell can't produce one. Its own JSON line whatever the log format,
-    since an outside reader (Auditor Toolkit's deploy approvals) parses it."""
+def emit_approval_ingress(
+    upd: Update, allowed: set[int] | None, user_ids: Iterable[int] | None
+) -> None:
+    """#1462: one JSON line on stdout for each reply message an allowed user
+    sends in an allowed chat, written only here (the getUpdates loop), so a
+    trigger prompt or an agent shell can't produce one. Its own JSON line
+    whatever the log format, since an outside reader (Auditor Toolkit's
+    deploy approvals) parses it. No ``user_ids``: nothing is written."""
     msg = upd.message
-    if msg is None or msg.reply_to_message is None:
+    if msg is None or msg.reply_to_message is None or msg.from_ is None:
+        return
+    if user_ids is None or msg.from_.id not in set(user_ids):
         return
     if allowed is not None and msg.chat.id not in allowed:
         return
     record = {
         "event": "approval.ingress",
         "update_id": upd.update_id,
-        "from_id": msg.from_.id if msg.from_ is not None else None,
+        "from_id": msg.from_.id,
         "chat_id": msg.chat.id,
         "reply_to_message_id": msg.reply_to_message.message_id,
         # Verbatim; the shared redactor only masks credential shapes.
@@ -266,6 +271,7 @@ async def poll_incoming(
     sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
     on_offset_advanced: Callable[[int], None] | None = None,
     on_poll_ok: Callable[[], None] | None = None,
+    user_ids: Callable[[], Iterable[int]] | None = None,
 ) -> AsyncIterator[TelegramIncomingUpdate]:
     while True:
         updates = await bot.get_updates(
@@ -287,7 +293,9 @@ async def poll_incoming(
             allowed = {chat_id}
         for upd in updates:
             offset = upd.update_id + 1
-            emit_approval_ingress(upd, allowed)
+            emit_approval_ingress(
+                upd, allowed, user_ids() if user_ids is not None else None
+            )
             msg = parse_incoming_update(upd, chat_ids=allowed)
             if msg is not None:
                 yield msg

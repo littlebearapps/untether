@@ -99,7 +99,7 @@ def _reply_update(*, chat_id: int = 123, text: str | None = "yes D-1 3f9a") -> U
 def test_1462_reply_emits_one_record_with_the_contract_fields(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    emit_approval_ingress(_reply_update(text="yes  D-5513 a1b2 ✅"), {123})
+    emit_approval_ingress(_reply_update(text="yes  D-5513 a1b2 ✅"), {123}, [9])
     assert _ingress_lines(capsys) == [
         {
             "event": "approval.ingress",
@@ -113,22 +113,25 @@ def test_1462_reply_emits_one_record_with_the_contract_fields(
     ]
 
 
-def test_1462_non_reply_and_other_chats_emit_none(
+def test_1462_non_reply_other_chats_and_other_senders_emit_none(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     plain = Update(
         update_id=1,
         message=Message(message_id=1, chat=Chat(id=123, type="private"), text="yes"),
     )
-    emit_approval_ingress(plain, {123})
-    emit_approval_ingress(_reply_update(chat_id=999), {123})
+    emit_approval_ingress(plain, {123}, [9])
+    emit_approval_ingress(_reply_update(chat_id=999), {123}, [9])
+    # a sender outside allowed_user_ids, or no allowlist at all: nothing
+    emit_approval_ingress(_reply_update(), {123}, [42])
+    emit_approval_ingress(_reply_update(), {123}, None)
     assert _ingress_lines(capsys) == []
 
 
 def test_1462_credentials_in_a_reply_are_still_masked(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    emit_approval_ingress(_reply_update(text="token=abcdef1234567890"), None)
+    emit_approval_ingress(_reply_update(text="token=abcdef1234567890"), None, [9])
     (record,) = _ingress_lines(capsys)
     assert "abcdef1234567890" not in record["text"]
 
@@ -142,7 +145,9 @@ async def test_1462_poll_loop_emits_for_a_polled_reply(
             _ = offset, timeout_s, allowed_updates
             return [_reply_update()]
 
-    async for _update in poll_incoming(_ReplyBot(), chat_ids=[123]):
+    async for _update in poll_incoming(
+        _ReplyBot(), chat_ids=[123], user_ids=lambda: (9,)
+    ):
         break
     assert [r["update_id"] for r in _ingress_lines(capsys)] == [77]
 
@@ -157,13 +162,8 @@ def test_1462_record_is_written_only_from_the_getupdates_loop() -> None:
         for line in path.read_text(encoding="utf-8").splitlines()
         if "emit_approval_ingress(" in line or '"approval.ingress"' in line
     ]
-    assert sorted(hits) == sorted(
-        [
-            (
-                "telegram/parsing.py",
-                "def emit_approval_ingress(upd: Update, allowed: set[int] | None) -> None:",
-            ),
-            ("telegram/parsing.py", '"event": "approval.ingress",'),
-            ("telegram/parsing.py", "emit_approval_ingress(upd, allowed)"),
-        ]
-    )
+    assert sorted(hits) == [
+        ("telegram/parsing.py", '"event": "approval.ingress",'),
+        ("telegram/parsing.py", "def emit_approval_ingress("),
+        ("telegram/parsing.py", "emit_approval_ingress("),
+    ]
