@@ -173,15 +173,32 @@ _REVIEW_CARD_REFS: dict[str, Any] = {}
 _REVIEW_CARD_REFS_MAX = 256
 
 
+# #1506: closing text for a card retired before the transport reported
+# where it landed (still queued in the outbox); applied when it lands.
+_PENDING_RETIRES: dict[str, str] = {}
+
+
+def _bounded_put(store: dict[str, Any], key: str, value: Any) -> None:
+    store.pop(key, None)
+    store[key] = value
+    while len(store) > _REVIEW_CARD_REFS_MAX:
+        store.pop(next(iter(store)))
+
+
 def note_review_card_ref(card_id: str, ref: Any) -> None:
-    _REVIEW_CARD_REFS.pop(card_id, None)
-    _REVIEW_CARD_REFS[card_id] = ref
-    while len(_REVIEW_CARD_REFS) > _REVIEW_CARD_REFS_MAX:
-        _REVIEW_CARD_REFS.pop(next(iter(_REVIEW_CARD_REFS)))
+    _bounded_put(_REVIEW_CARD_REFS, card_id, ref)
 
 
 def pop_review_card_ref(card_id: str) -> Any:
     return _REVIEW_CARD_REFS.pop(card_id, None)
+
+
+def note_pending_retire(card_id: str, text: str) -> None:
+    _bounded_put(_PENDING_RETIRES, card_id, text)
+
+
+def pop_pending_retire(card_id: str) -> str | None:
+    return _PENDING_RETIRES.pop(card_id, None)
 
 
 def retired_cards(usage: dict[str, Any] | None) -> list[tuple[str, str]]:

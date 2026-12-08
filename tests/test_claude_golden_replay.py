@@ -133,7 +133,11 @@ SENDER_ID = 7001
 STEP_TIMEOUT_S = float(os.environ.get("UNTETHER_GOLDEN_STEP_TIMEOUT", "20"))
 POLL_S = 0.02  # the runner's live-session poll interval in a replay
 QUIET_S = 0.05
-REPLAY_TIMEOUT_S = 120.0  # one whole replay
+# #1508: a step's settle can legitimately take several step timeouts on a
+# starved runner (late wake-ups never count as quiet), and the whole replay
+# sums them, so both get headroom; each names what it was waiting for.
+SETTLE_TIMEOUT_S = STEP_TIMEOUT_S * 3
+REPLAY_TIMEOUT_S = 300.0  # one whole replay
 # How long the runner waits for the CLI to exit after closing its stdin
 # before it signals it. In a replay the CLI exits when the script says so
 # (``exit``), so this wall-clock timer must never be what ends a session:
@@ -888,23 +892,31 @@ class _Replay:
         A period in which this task itself woke late does not count: on a
         starved host the polls are late too, so the step waits longer rather
         than being recorded short."""
+        try:
+            with anyio.fail_after(SETTLE_TIMEOUT_S):
+                await self._settle_until_quiet()
+        except TimeoutError:
+            raise AssertionError(
+                f"{self.name}: step {len(self.steps) + 1} never settled"
+            ) from None
+
+    async def _settle_until_quiet(self) -> None:
         quiet = 0
         last: tuple[Any, ...] | None = None
-        with anyio.fail_after(STEP_TIMEOUT_S):
-            while quiet < 2:
-                await anyio.wait_all_tasks_blocked()
-                if self._threads:
-                    quiet = 0
-                    await anyio.sleep(0.002)
-                    continue
-                before = self._activity()
-                slept_at = real_time.monotonic()
-                await anyio.sleep(QUIET_S)
-                on_time = real_time.monotonic() - slept_at < QUIET_S * 1.5
-                now = self._activity()
-                unchanged = now == before and (last is None or now == last)
-                quiet = quiet + 1 if unchanged and on_time else 0
-                last = now
+        while quiet < 2:
+            await anyio.wait_all_tasks_blocked()
+            if self._threads:
+                quiet = 0
+                await anyio.sleep(0.002)
+                continue
+            before = self._activity()
+            slept_at = real_time.monotonic()
+            await anyio.sleep(QUIET_S)
+            on_time = real_time.monotonic() - slept_at < QUIET_S * 1.5
+            now = self._activity()
+            unchanged = now == before and (last is None or now == last)
+            quiet = quiet + 1 if unchanged and on_time else 0
+            last = now
 
     # -- run contexts --------------------------------------------------------
 
@@ -1230,7 +1242,7 @@ class _Replay:
         async with listener, anyio.create_task_group() as tg:
             tg.start_soon(self._serve, listener, tg)
             try:
-                with anyio.fail_after(REPLAY_TIMEOUT_S):
+                with anyio.fail_after(REPLAY_TIMEOUT_S) as replay_scope:
                     self._start_message(
                         tg, self.config.get("prompt", "go"), USER_MSG_ID, None
                     )
@@ -1241,6 +1253,12 @@ class _Replay:
                         await self._until("the run to end", done.is_set)
                     await self._settle()
                     self._record("end", None, self._take_stdin(None))
+            except TimeoutError:
+                if not replay_scope.cancel_called:
+                    raise
+                raise AssertionError(
+                    f"{self.name}: the whole replay took over {REPLAY_TIMEOUT_S} s"
+                ) from None
             finally:
                 for puppet in self.puppets:
                     if not puppet.gone:

@@ -949,6 +949,58 @@ async def test_1474_new_retires_this_topics_open_plan_cards(tmp_path: Path) -> N
         antigravity_plan._reset_for_tests()
 
 
+@pytest.mark.anyio
+async def test_1506_new_closes_a_plan_card_still_queued_once_it_lands(
+    tmp_path: Path,
+) -> None:
+    """#1506: /new before the outbox posts a plan card: the card is closed
+    (no buttons) as soon as it lands, once; a later /new leaves it alone."""
+    from untether.runner import REVIEW_CARD_KEY, pop_review_card_ref
+    from untether.runner_bridge import _append_review_card
+    from untether.transport import RenderedMessage
+    from untether.utils import antigravity_plan
+
+    antigravity_plan._reset_for_tests()
+    plan = antigravity_plan.register(
+        conversation_id="thread-queued",
+        name="Count only",
+        channel_id=FORUM,
+        thread_id=7,
+        context=None,
+        cwd=None,
+        originator=1,
+        engine="codex",
+    )
+    rid = plan.request_id
+    transport = FakeTransport()
+    usage = {REVIEW_CARD_KEY: {"id": rid, "text": "card", "buttons": [[{}]]}}
+    final = _append_review_card(RenderedMessage(text="final"), usage, transport)
+    (chunk,) = final.extra["followups"]
+    store = ChatSessionStore(tmp_path / "sessions.json")
+    try:
+        await _handle_chat_new_command(
+            make_cfg(transport), _forum_msg(7), store, session_key=(FORUM, 7)
+        )
+        assert transport.edit_calls == []  # nothing posted yet to edit
+        card_ref = MessageRef(channel_id=FORUM, message_id=601, thread_id=7)
+        with capture_logs() as logs:
+            await chunk.extra["on_sent"](card_ref)  # the outbox posts it now
+        [edit] = transport.edit_calls
+        assert edit["ref"] == card_ref
+        assert "No longer current" in edit["message"].text
+        assert edit["message"].extra["reply_markup"] == {"inline_keyboard": []}
+        assert [r["card_id"] for r in logs if r["event"] == "review_card.retired"] == [
+            rid
+        ]
+        assert pop_review_card_ref(rid) is None  # closed, not kept for later
+        await _handle_chat_new_command(
+            make_cfg(transport), _forum_msg(7), store, session_key=(FORUM, 7)
+        )
+        assert len(transport.edit_calls) == 1
+    finally:
+        antigravity_plan._reset_for_tests()
+
+
 def test_895_live_alias_refs_count_once() -> None:
     """A live run sits under its progress ref and each turn's ref (#776)."""
     from untether.telegram.commands.topics import _cancel_chat_tasks_counted

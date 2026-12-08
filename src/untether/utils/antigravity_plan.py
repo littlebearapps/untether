@@ -528,7 +528,7 @@ def retire(
                 continue
             if plan.extra.get("retired"):
                 continue
-            plan.extra["retired"] = True
+            plan.extra["retired"] = decision  # #1506: a tap's toast matches
             out.append(
                 {
                     "id": rid,
@@ -536,6 +536,12 @@ def retire(
                 }
             )
     return out
+
+
+def superseded_reason(plan: PendingPlan) -> str:
+    """#1506: ``closed`` for a card ``/new`` (or a non-plan run) closed,
+    else ``superseded`` (a newer plan replaced it)."""
+    return "closed" if plan.extra.get("retired") == "closed" else "superseded"
 
 
 def mark_retired(request_id: str) -> None:
@@ -583,7 +589,7 @@ def claim(
         if plan.status == "claimed":
             return ("ok", plan) if plan.claim_owner == owner else ("claimed", plan)
         if plan.status == "superseded":
-            return "superseded", plan
+            return superseded_reason(plan), plan
         if plan.status in ("pending", "discuss"):
             plan.extra["prior_status"] = plan.status
             plan.status = "claimed"

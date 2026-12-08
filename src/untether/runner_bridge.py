@@ -67,7 +67,9 @@ from .runner import (
     Runner,
     RunStreamHandle,
     _sanitise_stderr,
+    note_pending_retire,
     note_review_card_ref,
+    pop_pending_retire,
     pop_review_card_ref,
     prespawn_blocked_reason,
     reset_run_stream_handle,
@@ -2225,7 +2227,7 @@ def _insert_into_chunk(msg: RenderedMessage, insertion: str) -> RenderedMessage:
 
 
 def _append_review_card(
-    msg: RenderedMessage, usage: Mapping[str, Any] | None
+    msg: RenderedMessage, usage: Mapping[str, Any] | None, transport: Transport
 ) -> RenderedMessage:
     """#981: add the engine's review card (``usage[REVIEW_CARD_KEY]``) as a
     trailing follow-up message carrying its own buttons. The final's own
@@ -2246,38 +2248,57 @@ def _append_review_card(
     card_id = card.get("id")
     if isinstance(card_id, str) and card_id:
         # #1074: remember where it landed, so a newer card can retire it.
-        extra["on_sent"] = functools.partial(note_review_card_ref, card_id)
+        extra["on_sent"] = functools.partial(_note_review_card_sent, transport, card_id)
     chunk = RenderedMessage(text=card["text"], extra=extra)
     return RenderedMessage(
         text=msg.text, extra={**msg.extra, "followups": [*existing, chunk]}
     )
 
 
+async def _note_review_card_sent(
+    transport: Transport, card_id: str, ref: MessageRef
+) -> None:
+    """#1074: remember where a card landed. #1506: a card retired while it
+    was still queued (``/new`` before the outbox posted it) is closed now."""
+    text = pop_pending_retire(card_id)
+    if text is None:
+        note_review_card_ref(card_id, ref)
+    else:
+        await _edit_retired_card(transport, card_id, ref, text)
+
+
+async def _edit_retired_card(
+    transport: Transport, card_id: str, ref: MessageRef, text: str
+) -> None:
+    try:
+        with message_kind("review_card"):
+            await transport.edit(
+                ref=ref,
+                message=RenderedMessage(
+                    text=text,
+                    extra={"entities": [], "reply_markup": {"inline_keyboard": []}},
+                ),
+                wait=False,
+            )
+    except Exception:  # noqa: BLE001 — the old card is cosmetic
+        logger.debug("review_card.retire_failed", card_id=card_id, exc_info=True)
+        return
+    logger.info("review_card.retired", card_id=card_id)
+
+
 async def _retire_review_cards(
     transport: Transport, usage: Mapping[str, Any] | None
 ) -> None:
     """#1074: edit each card the engine says can no longer be answered (a
-    newer plan replaced it) to its closing text, without buttons. A card
-    whose message isn't known (sent before a restart, or never confirmed) is
-    left for its tap to retire."""
+    newer plan replaced it) to its closing text, without buttons. A card not
+    posted yet is closed when it lands (#1506); one sent before a restart
+    is left for its tap to retire."""
     for card_id, text in retired_cards(dict(usage) if usage is not None else None):
         ref = pop_review_card_ref(card_id)
         if ref is None:
+            note_pending_retire(card_id, text)
             continue
-        try:
-            with message_kind("review_card"):
-                await transport.edit(
-                    ref=ref,
-                    message=RenderedMessage(
-                        text=text,
-                        extra={"entities": [], "reply_markup": {"inline_keyboard": []}},
-                    ),
-                    wait=False,
-                )
-        except Exception:  # noqa: BLE001 — the old card is cosmetic
-            logger.debug("review_card.retire_failed", card_id=card_id, exc_info=True)
-            continue
-        logger.info("review_card.retired", card_id=card_id)
+        await _edit_retired_card(transport, card_id, ref, text)
 
 
 async def _queue_auto_approved(
@@ -9030,7 +9051,9 @@ async def handle_message(
 
         # #981: an engine's decision card (Antigravity Plan first) goes out
         # as the final's last message — after every footer above.
-        final_rendered = _append_review_card(final_rendered, completed.usage)
+        final_rendered = _append_review_card(
+            final_rendered, completed.usage, cfg.transport
+        )
 
         can_edit_final = t_progress_ref is not None
         edit_ref = None if t_notify or not can_edit_final else t_progress_ref

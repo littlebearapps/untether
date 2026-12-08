@@ -559,12 +559,118 @@ async def test_effort_probe_other_failures_still_fail(
 
     monkeypatch.setattr(quota, "run_agy_slash", refused)
     monkeypatch.setattr(quota, "_probe_model_efforts", quota._run_model_efforts)
+    monkeypatch.setattr(quota, "EFFORT_RETRY_DELAY_S", 0.0)
     quota.clear_effort_cache()
     runner = AntigravityRunner(antigravity_cmd="agy")
     with structlog.testing.capture_logs() as logs:
         assert await quota.agy_model_efforts(runner, "nope") is None
     (failed,) = [e for e in logs if e["event"] == "antigravity.effort.probe_failed"]
     assert failed["kind"] == "unparseable"
+
+
+# ── #1507: an unparseable /effort probe is retried once, and logged ─────────
+
+
+@pytest.mark.anyio
+async def test_effort_probe_retries_unparseable_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    async def probe(runner: Any, model: str | None) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise quota.AgySlashError("unparseable", "rc=0")
+        return {"available": ["low", "medium", "high", "xhigh"]}
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(quota, "_probe_model_efforts", probe)
+    monkeypatch.setattr(quota.anyio, "sleep", fake_sleep)
+    runner = _runner()
+    with structlog.testing.capture_logs() as logs:
+        levels = await quota.agy_model_efforts(runner, "gemini-4-hydrogen")
+    assert levels == ("low", "medium", "high", "xhigh")
+    assert calls == 2
+    assert sleeps == [quota.EFFORT_RETRY_DELAY_S]
+    assert not [e for e in logs if e["event"] == "antigravity.effort.probe_failed"]
+
+
+@pytest.mark.anyio
+async def test_effort_probe_unparseable_twice_logs_rc_and_redacted_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    async def probe(runner: Any, model: str | None) -> Any:
+        nonlocal calls
+        calls += 1
+        failure = quota.AgySlashError("unparseable", "rc=2")
+        failure.rc = 2
+        failure.result_error = "x" * 600 + " see https://example.com/?token=SECRET1"
+        failure.stderr_tail = "lock busy\nAuthorization: Bearer SECRET2\n"
+        raise failure
+
+    async def fake_sleep(delay: float) -> None:
+        pass
+
+    monkeypatch.setattr(quota, "_probe_model_efforts", probe)
+    monkeypatch.setattr(quota.anyio, "sleep", fake_sleep)
+    runner = _runner()
+    with structlog.testing.capture_logs() as logs:
+        assert await quota.agy_model_efforts(runner, "gemini-4-hydrogen") is None
+    assert calls == 2
+    (failed,) = [e for e in logs if e["event"] == "antigravity.effort.probe_failed"]
+    assert failed["kind"] == "unparseable"
+    assert failed["rc"] == 2
+    assert len(failed["result_error"]) <= 200
+    assert failed["result_error"].endswith("[url]")
+    assert "lock busy" in failed["stderr"]
+    assert "SECRET" not in json.dumps(failed)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["timeout", "spawn", "prespawn_blocked"])
+async def test_effort_probe_other_kinds_not_retried(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    calls = 0
+
+    async def probe(runner: Any, model: str | None) -> Any:
+        nonlocal calls
+        calls += 1
+        raise quota.AgySlashError(kind)
+
+    async def fake_sleep(delay: float) -> None:
+        raise AssertionError("no retry for this kind")
+
+    monkeypatch.setattr(quota, "_probe_model_efforts", probe)
+    monkeypatch.setattr(quota.anyio, "sleep", fake_sleep)
+    runner = _runner()
+    with structlog.testing.capture_logs() as logs:
+        assert await quota.agy_model_efforts(runner, "m") is None
+    assert calls == 1
+    (failed,) = [e for e in logs if e["event"] == "antigravity.effort.probe_failed"]
+    assert failed["kind"] == kind
+    assert failed["rc"] is None
+
+
+@pytest.mark.anyio
+async def test_run_agy_slash_unparseable_carries_rc_and_stderr(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "not-agy"
+    script.write_text("#!/bin/sh\necho 'still settling' >&2\nexit 3\n")
+    script.chmod(0o755)
+    runner = AntigravityRunner(antigravity_cmd=str(script))
+    with pytest.raises(quota.AgySlashError) as caught:
+        await quota.run_agy_slash(runner, "/effort")
+    assert caught.value.kind == "unparseable"
+    assert caught.value.rc == 3
+    assert caught.value.stderr_tail == "still settling\n"
 
 
 # ── #979: AI credits (`-p /credits`), footer peek, /stats auth route ────────

@@ -563,7 +563,7 @@ def test_append_review_card_adds_a_trailing_message_with_buttons() -> None:
     buttons = plan_mod.keyboard("abc")
     usage = {REVIEW_CARD_KEY: {"text": "card", "buttons": buttons}}
     base = RenderedMessage(text="final", extra={"entities": []})
-    out = _append_review_card(base, usage)
+    out = _append_review_card(base, usage, None)
     (chunk,) = out.extra["followups"]
     assert chunk.text == "card"
     assert chunk.extra["reply_markup"] == {"inline_keyboard": buttons}
@@ -571,12 +571,12 @@ def test_append_review_card_adds_a_trailing_message_with_buttons() -> None:
     split = RenderedMessage(
         text="one", extra={"followups": [RenderedMessage(text="two")]}
     )
-    out = _append_review_card(split, usage)
+    out = _append_review_card(split, usage, None)
     assert [m.text for m in out.extra["followups"]] == ["two", "card"]
     for bad in (None, {}, {REVIEW_CARD_KEY: {"text": "x"}}, {REVIEW_CARD_KEY: "x"}):
-        assert _append_review_card(base, bad) is base
+        assert _append_review_card(base, bad, None) is base
     bad_rows = {REVIEW_CARD_KEY: {"text": "x", "buttons": [[]]}}
-    assert _append_review_card(base, bad_rows) is base
+    assert _append_review_card(base, bad_rows, None) is base
 
 
 def test_unattended_footer_uses_the_engines_hint(
@@ -839,9 +839,12 @@ async def test_bridge_edits_a_retired_card_it_posted() -> None:
     from untether.transport import MessageRef
 
     usage = {REVIEW_CARD_KEY: {"id": "old1", "text": "card", "buttons": [[{}]]}}
-    chunk = _append_review_card(RenderedMessage(text="f"), usage).extra["followups"][0]
+    transport = FakeTransport()
+    chunk = _append_review_card(RenderedMessage(text="f"), usage, transport)
+    chunk = chunk.extra["followups"][0]
     card_ref = MessageRef(channel_id=123, message_id=77, thread_id=None)
-    chunk.extra["on_sent"](card_ref)  # what the Telegram transport does
+    await chunk.extra["on_sent"](card_ref)  # what the Telegram transport does
+    assert transport.edit_calls == []  # not retired: only its ref is kept
 
     runner = ScriptRunner(
         [
@@ -859,7 +862,6 @@ async def test_bridge_edits_a_retired_card_it_posted() -> None:
         engine="antigravity",
         resume_value=CID,
     )
-    transport = FakeTransport()
     cfg = ExecBridgeConfig(
         transport=transport, presenter=MarkdownPresenter(), final_notify=True
     )
@@ -923,6 +925,37 @@ def test_early_toast_claims_for_the_tap_and_release_frees_it() -> None:
         "This plan has expired"
     )
     assert cmd.early_answer_toast("bogus:x") is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("decision", "toast", "words"),
+    [
+        ("superseded", "A newer plan replaced this one", "Replaced by a newer plan"),
+        ("closed", "This plan is no longer current", "No longer current"),
+    ],
+)
+async def test_1506_a_retired_cards_tap_matches_how_it_closed(
+    decision: str, toast: str, words: str
+) -> None:
+    """#1506: a card /new closed says "no longer current" on a tap, not
+    "a newer plan replaced this one"."""
+    plan = _register()
+    ids = plan_mod.supersede(CID)
+    assert plan_mod.retire(ids, decision)
+    cmd = AntigravityPlanCommand
+    rid = plan.request_id
+    assert cmd.early_answer_toast(f"approve:{rid}", channel_id=4242) == toast
+    assert (
+        cmd.early_answer_toast(f"approve:{rid}", channel_id=4242, claim_owner="a")
+        == toast
+    )
+    executor = _Executor()
+    assert await cmd().handle(_ctx("approve", rid, executor=executor)) is None
+    assert executor.enqueued == []
+    ((_, card),) = executor.edits
+    assert words in card.text
+    assert card.extra["reply_markup"] == {"inline_keyboard": []}
 
 
 def test_only_the_originator_may_answer_when_configured() -> None:

@@ -1242,6 +1242,7 @@ async def poll_updates(
                 offset_writer.note if offset_writer is not None else None
             ),
             on_poll_ok=_pending_finals_kick(cfg),
+            user_ids=lambda: cfg.allowed_user_ids,
         ):
             yield msg
     finally:
