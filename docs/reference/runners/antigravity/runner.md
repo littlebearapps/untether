@@ -1059,7 +1059,10 @@ conversation total, e.g. `38.4s (last run) · 24263 in / 303 out tokens (thread 
 Carbon `low` to `high`; [#1475](https://github.com/littlebearapps/untether/issues/1475)), so when the Effort page
 opens Untether asks agy with a zero-token `agy -p /effort [--model=<model>]` (10 second limit, remembered per agy
 binary and model) and shows only the levels that model takes. A model with a fixed effort shows no level buttons.
-If agy can't be asked, the page shows `low`, `medium` and `high` with a note.
+If agy can't be asked, the page shows `low`, `medium` and `high` with a note. An answer agy gives with no readable
+result is asked once more after 1.5 seconds before the page gives up, and `antigravity.effort.probe_failed` logs agy's
+exit code and a short redacted `result_error` and stderr excerpt
+([#1507](https://github.com/littlebearapps/untether/issues/1507)).
 
 - A level the model is known to refuse is dropped for that run, with `⚠️ Effort <level> isn't available for
   <model>, so agy used its default`.

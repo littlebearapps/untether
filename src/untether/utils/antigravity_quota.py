@@ -42,6 +42,7 @@ import anyio
 
 from ..logging import get_logger
 from . import antigravity_argv
+from .antigravity_redact import redact_agy_text
 from .subprocess import manage_subprocess
 
 if TYPE_CHECKING:
@@ -69,6 +70,10 @@ class AgySlashError(Exception):
         # agy's own ``result.error`` when the command ended on one. Raw agy
         # text: parse it, never show or log it as is.
         self.result_error: str | None = None
+        # ``unparseable`` only: agy's exit code and the end of its stderr
+        # (raw too: redact before logging, #1507).
+        self.rc: int | None = None
+        self.stderr_tail: str | None = None
 
 
 class AntigravityNotSignedIn(AgySlashError):
@@ -140,6 +145,7 @@ def _command_data(stdout: bytes) -> dict[str, Any] | None:
 
 
 _RESULT_ERROR_CHARS = 512
+_STDERR_TAIL_BYTES = 4096
 
 
 def _result_error(stdout: bytes) -> str | None:
@@ -239,6 +245,10 @@ async def run_agy_slash(
     if data is None:
         failure = AgySlashError("unparseable", f"rc={rc}")
         failure.result_error = _result_error(bytes(stdout))
+        failure.rc = rc
+        failure.stderr_tail = (
+            stderr[-_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace") or None
+        )
         raise failure
     return data
 
@@ -810,6 +820,10 @@ async def get_credits(runner: AntigravityRunner) -> AgyCredits:
 # a fixed-effort model (gpt-oss-120b) answers `{"adjustable": false}`.
 
 EFFORT_TIMEOUT_S = 10.0
+# An ``unparseable`` probe is asked once more after this pause: seen once
+# just after an agy run in the same chat closed, fine when reopened (#1507).
+EFFORT_RETRY_DELAY_S = 1.5
+_LOG_EXCERPT_CHARS = 200
 EFFORT_VOCABULARY: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 EFFORT_CACHE_MAX = 64
 _DEFAULT_MODEL_KEY = "<default>"
@@ -888,6 +902,13 @@ def efforts_from_refusal(error: str | None) -> list[str] | None:
     return [name.strip() for name in match.group(1).split(",") if name.strip()]
 
 
+def _log_excerpt(text: str | None) -> str | None:
+    """Redacted, then cut to its last ``_LOG_EXCERPT_CHARS`` characters."""
+    if not text:
+        return None
+    return redact_agy_text(text).strip()[-_LOG_EXCERPT_CHARS:] or None
+
+
 async def _run_model_efforts(
     runner: AntigravityRunner, model: str | None
 ) -> dict[str, Any]:
@@ -943,14 +964,28 @@ async def agy_model_efforts(
         label = (model or _DEFAULT_MODEL_KEY)[:_MODEL_LOG_CHARS]
         levels: tuple[str, ...] | None = None
         kind = "unparseable"
-        try:
-            levels = parse_model_efforts(await _probe_model_efforts(runner, model))
-        except AgySlashError as exc:
-            kind = exc.kind
-        except Exception as exc:  # noqa: BLE001 — a page render must not fail
-            kind = exc.__class__.__name__
+        failure: AgySlashError | None = None
+        for attempt in range(2):
+            if attempt:
+                await anyio.sleep(EFFORT_RETRY_DELAY_S)
+            failure = None
+            try:
+                levels = parse_model_efforts(await _probe_model_efforts(runner, model))
+            except AgySlashError as exc:
+                kind, failure = exc.kind, exc
+            except Exception as exc:  # noqa: BLE001 — a page render must not fail
+                kind = exc.__class__.__name__
+            if failure is None or failure.kind != "unparseable":
+                break
         if levels is None:
-            logger.warning("antigravity.effort.probe_failed", model=label, kind=kind)
+            logger.warning(
+                "antigravity.effort.probe_failed",
+                model=label,
+                kind=kind,
+                rc=failure.rc if failure else None,
+                result_error=_log_excerpt(failure.result_error if failure else None),
+                stderr=_log_excerpt(failure.stderr_tail if failure else None),
+            )
             return None
         remember_model_efforts(cmd, model, levels)
         logger.info("antigravity.effort.probe", model=label, available=list(levels))
