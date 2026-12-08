@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -452,7 +453,9 @@ class TelegramTransport:
                 )
                 if sent is None and state["kept"]:
                     return
-                self._note_followup_sent(followup, chat_id, sent, message_thread_id)
+                await self._note_followup_sent(
+                    followup, chat_id, sent, message_thread_id
+                )
             except anyio.get_cancelled_exc_class():
                 # #928: a bounded caller (the early final delivery) cut the
                 # send short. This chunk is already queued; queue the rest
@@ -469,7 +472,7 @@ class TelegramTransport:
                 )
 
     @staticmethod
-    def _note_followup_sent(
+    async def _note_followup_sent(
         followup: RenderedMessage,
         chat_id: int,
         sent: Any,
@@ -483,13 +486,15 @@ class TelegramTransport:
             return
         sent_thread = getattr(sent, "message_thread_id", None)
         try:
-            hook(
+            result = hook(
                 MessageRef(
                     channel_id=chat_id,
                     message_id=message_id,
                     thread_id=sent_thread if sent_thread is not None else thread_id,
                 )
             )
+            if inspect.isawaitable(result):
+                await result  # #1506: e.g. close a card retired while queued
         except Exception:  # noqa: BLE001 — bookkeeping never fails a send
             logger.debug("transport.followup.on_sent_failed", exc_info=True)
 

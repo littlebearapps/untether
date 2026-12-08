@@ -39,12 +39,14 @@ _EARLY_TOASTS = {
 }
 _EXPIRED_TOAST = "This plan has expired"
 _SUPERSEDED_TOAST = "A newer plan replaced this one"
+_CLOSED_TOAST = "This plan is no longer current"
 
 _EXPIRED_TEXT = (
     "⚠️ This plan card has expired (or Untether restarted) — send a message "
     "to keep planning, then approve the new plan."
 )
 _SUPERSEDED_TEXT = "ℹ️ A newer plan replaced this one — use the latest card."
+_CLOSED_TEXT = "ℹ️ This plan is no longer current — nothing was changed."
 _ALREADY_TEXT = f"ℹ️ {_ALREADY_ANSWERED_TOAST}"
 _UNAVAILABLE_TEXT = "⚠️ Untether couldn't start the approved run here — try again."
 _MOVED_TEXT = (
@@ -70,6 +72,8 @@ def _early_toast(action: str, plan: antigravity_plan.PendingPlan | None) -> str:
 def _refusal_toast(reason: str) -> str:
     if reason == "superseded":
         return _SUPERSEDED_TOAST
+    if reason == "closed":
+        return _CLOSED_TOAST
     if reason == "expired":
         return _EXPIRED_TOAST
     return _ALREADY_ANSWERED_TOAST
@@ -78,6 +82,8 @@ def _refusal_toast(reason: str) -> str:
 def _refusal_text(reason: str) -> str:
     if reason == "superseded":
         return _SUPERSEDED_TEXT
+    if reason == "closed":
+        return _CLOSED_TEXT
     if reason == "expired":
         return _EXPIRED_TEXT
     return _ALREADY_TEXT
@@ -113,7 +119,9 @@ class AntigravityPlanCommand:
                 if plan.status in ("pending", "discuss"):
                     return _early_toast(action, plan)
                 return _refusal_toast(
-                    "superseded" if plan.status == "superseded" else "answered"
+                    antigravity_plan.superseded_reason(plan)
+                    if plan.status == "superseded"
+                    else "answered"
                 )
             reason, plan = antigravity_plan.claim(request_id, channel_id, claim_owner)
         except Exception:  # noqa: BLE001 — a toast must never take out the tap
@@ -231,7 +239,9 @@ class AntigravityPlanCommand:
             if reason == "superseded":
                 antigravity_plan.mark_retired(plan.request_id)
             text = antigravity_plan.card_text(
-                plan.name, plan.status, engine=plan.engine
+                plan.name,
+                "closed" if reason == "closed" else plan.status,
+                engine=plan.engine,
             )
         return await cls._edit_text(ctx, ref, text)
 
