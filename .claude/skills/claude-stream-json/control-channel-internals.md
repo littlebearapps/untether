@@ -6,13 +6,14 @@ stdin writers, the async-hook hold, plan re-arm, or parent-initiated control req
 
 ## (former rule body)
 
-## PTY lifecycle
+## Stdin lifecycle
 
-ClaudeRunner uses `pty.openpty()` for stdin (not `subprocess.PIPE`):
+Control-channel runs (any permission mode) use `subprocess.PIPE` stdin, kept open for control responses
+(`_proc_stdin`). Only the legacy `-p` path (no permission mode) uses a PTY:
 1. `master_fd, slave_fd = pty.openpty()`
 2. `tty.setraw(master_fd)` for raw byte passthrough
-3. Slave FD passed to subprocess as stdin
-4. Master FD wrapped in `anyio.AsyncFile` for async writes
+3. Slave FD passed to subprocess as stdin, closed in the parent once the child starts
+4. Writes go through `os.write(_pty_master_fd, …)`
 5. **Always close master FD in `finally`** — FD leaks break subsequent runs
 
 ## Session registries

@@ -118,7 +118,8 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
 | agy | Untether |
 |-----|----------|
 | `init` with `conversation_id` | `StartedEvent`, resume `agy --conversation <id>`; meta model/effort/permissionMode |
-| `init` id ≠ requested `--conversation` | agy stopped; "conversation no longer exists" (agy silently starts a new one otherwise) |
+| `init` id ≠ requested `--conversation` (agy < 1.5.20) | agy stopped; "conversation no longer exists" (agy silently starts a new one otherwise) |
+| `result` `ERROR` naming the requested id, no `init` (agy ≥ 1.5.20) | Same "conversation no longer exists" reply; the id is never adopted (#1471) |
 | `step_update` `tool` ACTIVE / DONE / ERROR | `ActionEvent` started / completed (`ERROR` or `tool_info.error` → `ok=False`) |
 | `tool` DONE with no output for a blockable tool | Held; becomes `⚠️ Blocked: …` if `result.denied_actions` names its family |
 | `invoke_subagent` / `subagent` | `ActionEvent` kind `subagent` + `sub:` background rows |
@@ -136,9 +137,12 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
 
 ## Resume and `/continue`
 
-- Resume line `` `agy --conversation <id>` ``; passed as `--conversation=<id>`. Unknown id: agy warns on stderr and
-  starts a new conversation, so Untether stops it and clears the saved session (`_RESUME_FAILURE_RE`:
-  `antigravity conversation not found`).
+- Resume line `` `agy --conversation <id>` ``; passed as `--conversation=<id>`. Unknown id: agy < 1.5.20 warns on
+  stderr and starts a new conversation (Untether stops it); agy ≥ 1.5.20 refuses with an error `result` and exit 1.
+  Either way Untether clears the saved session (`_RESUME_FAILURE_RE`: `antigravity conversation not found`) unless
+  the id came from `/continue`.
+- `/compact` uses agy's native command only when `-p /help` lists `compact` (or agy is no newer than the probed
+  version); otherwise it replies `Compaction isn't available` (`compact_unavailable`, #1472).
 - `/continue` never uses agy's `--continue` (it also matches parent/child dirs): it reads
   `~/.gemini/antigravity-cli/cache/last_conversations.json` for the exact realpath of the run directory, refuses an id
   listed under two paths, and never clears the chat's saved session on failure.

@@ -16,7 +16,7 @@ Provide the **`pi`** engine backend so Untether can:
 
 * Interactive TUI flows (session picker, prompts, etc.)
 * RPC mode (requires a long-running process and JSON commands)
-* Approvals, plan mode, AskUserQuestion, live sessions and steer: these are Claude Code features (Antigravity CLI has its own, without live sessions). Pi runs non-interactively.
+* Approvals, plan mode, AskUserQuestion, live sessions and steer: these are Claude Code features (Codex's app-server transport and Antigravity CLI have their own). Pi runs non-interactively.
 
 ---
 
@@ -32,7 +32,7 @@ Provide the **`pi`** engine backend so Untether can:
 Untether appends a **single backticked** resume line at the end of the message, like:
 
 ```text
-`pi --session ccd569e0`
+`pi --session 019b2f6e-5c3a-7d41-9e8f-0a1b2c3d4e5f`
 ```
 
 Notes:

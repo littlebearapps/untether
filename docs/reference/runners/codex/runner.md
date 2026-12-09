@@ -16,7 +16,7 @@ switch transport without losing its session.
 
 | | |
 |---|---|
-| Tested against | codex-cli **0.171.0** (exec and app-server drift suites green on 2026-11-23; earlier [#1254](https://github.com/littlebearapps/untether/issues/1254); exec flag snapshot `PROBED_CLI_VERSION` in `tests/test_codex_cli_schema_drift.py`; app-server schema `PROBED_APP_SERVER_VERSION` in `src/untether/schemas/codex_app_server.py`) |
+| Tested against | codex-cli **0.171.0** for exec (drift suites green on 2026-11-23; earlier [#1254](https://github.com/littlebearapps/untether/issues/1254)) and **0.172.0** for the app-server schema (2026-12-02, [#1448](https://github.com/littlebearapps/untether/issues/1448)) (exec flag snapshot `PROBED_CLI_VERSION` in `tests/test_codex_cli_schema_drift.py`; app-server schema `PROBED_APP_SERVER_VERSION` in `src/untether/schemas/codex_app_server.py`) |
 
 ## Transports
 

@@ -97,7 +97,7 @@ These tests were previously considered "manual" but can be automated via MCP and
 | Model override | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Reasoning levels | Yes | Yes | - | - | Yes (per model) | - | - |
 | API cost tracking | Yes | - | Yes | - | - (tokens only) | Yes | Yes |
-| Subscription usage | Yes | - | - | - | Quota groups (`/usage`) | - | - |
+| Subscription usage | Yes | Plan quota (`/usage`, #966) | - | - | Quota groups (`/usage`) | - | - |
 | Diff preview | Yes | Yes (app-server) | - | - | Yes (Ask me, agy plugin) | - | - |
 | Steer follow-ups | Yes | Yes (app-server) | - | - | Yes (agy plugin) | - | - |
 | Live sessions | Yes | Yes (app-server) | - | - | Opt-in (`[antigravity] live_sessions`; Workspace and Full access) | - | - |

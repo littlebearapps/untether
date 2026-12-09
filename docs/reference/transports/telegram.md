@@ -91,7 +91,7 @@ from chats outside the allowed set are dropped.
 When a message replies to another message, `parse_incoming_update` keeps the
 replied message's text (falling back to its caption) and any selected Telegram
 quote (`message.quote.text`). Before the prompt reaches the runner — a new run,
-a resumed session, a follow-up into a running Claude session or a steer —
+a resumed session, a follow-up into a live session or a steer —
 `telegram/reply_context.py` appends it as a `<telegram_reply_context>` block
 (`<selected_quote>` when a quote was selected, otherwise `<replied_message>`).
 The block says it is reference data rather than directives, has resume lines
@@ -275,14 +275,14 @@ Behaviour:
 
 ### Follow-up mode (steer / queue)
 
-What a message sent while a Claude run is still working does is set by
+What a message sent while a run is still working does is set by
 `followup_mode` ([#775](https://github.com/littlebearapps/untether/issues/775)):
 
 - `queue` (default): the message waits for the running turn to end, then runs
   as its own turn.
-- `steer`: the message is written into the live Claude session straight away
-  (`↪️ Steered into the current run.`). Mid-tool, Claude folds it into the turn
-  it is already running; after the turn's last tool call it runs as the next
+- `steer`: the message is written into the running session straight away
+  (`↪️ Steered into the current run.`). On Claude, mid-tool it is folded into the
+  turn already running; after the turn's last tool call it runs as the next
   turn in the same process.
 
 Resolution: topic override → chat default → `[transports.telegram]
@@ -290,11 +290,13 @@ followup_mode` → `queue`. `/steer <text>` and `/queue <text>` override once;
 bare `/steer` / `/queue` set the chat (or topic) default, as does the `/config`
 Follow-up page. Only plain text and voice transcripts steer — files, media
 groups, forwards and commands always queue, and a pending `AskUserQuestion`
-takes the message as its answer first. Steering works on Claude Code and, with
+takes the message as its answer first. Steering works on Claude Code, on Codex's
+app-server transport (Codex's own `turn/steer`;
+[#964](https://github.com/littlebearapps/untether/issues/964)) and, with
 Untether's agy plugin on the host, on Antigravity CLI (the steer reaches the agy
 run before its next step; [#981](https://github.com/littlebearapps/untether/issues/981)).
-Other engines, or a chat with no running Claude or Antigravity turn, fall back to
-queueing with a one-line notice (`↪️ Steer isn't supported on <engine> — queued
+Other engines (and Codex on exec), or a chat with no running turn to steer into,
+fall back to queueing with a one-line notice (`↪️ Steer isn't supported on <engine> — queued
 instead.`). See
 [Steer follow-ups](../../how-to/steer-follow-ups.md).
 
@@ -602,7 +604,7 @@ toggles, `AskUserQuestion` options) produce Telegram `callback_query` updates.
 The Bot API requires us to call `answerCallbackQuery` within **30 seconds** of
 the press; if we don't, the *user's* Telegram client surfaces
 `BotResponseTimeoutError`. The work Untether then performs (writing control
-responses to Claude's PTY, editing feedback messages, etc.) happens
+responses to the engine's stdin, editing feedback messages, etc.) happens
 independently — answering just clears the spinner.
 
 Callbacks are accepted only from allowed senders (`allowed_user_ids`, #377).

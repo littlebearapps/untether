@@ -3,7 +3,7 @@ name: jsonl-subprocess-runner
 description: >
   JSONL subprocess management patterns for Untether engine runners.
   Covers JsonlSubprocessRunner base class, template methods, event translation,
-  session locking, resume tokens, process lifecycle, PTY usage, and concurrent
+  session locking, resume tokens, process lifecycle, stdin handling, and concurrent
   session registries.
 triggers:
   - working on runner code
@@ -36,13 +36,14 @@ All Untether engine runners (Claude, Codex, OpenCode, Pi, Antigravity; deprecate
 Runner (Protocol)
   BaseRunner (SessionLockMixin)
     JsonlSubprocessRunner
-      CodexRunner
+      CodexRunner (wraps run_impl: refuses the prompting tiers on exec before spawning, #421)
+        CodexAppServerRunner (overrides run_impl: JSON-RPC over `codex app-server`, `transport = "app-server"`, #962)
       OpenCodeRunner (wraps run_impl: refuses OpenCode 2.x before spawning, #970)
       PiRunner
       AntigravityRunner (overrides run_impl: pre-spawn refusals — no project, invalid argv value, gate not ready,
         unsupported agy, /continue lookup, /compact with no conversation — then the per-run gate socket; prompt on stdin, #558)
       GeminiRunner, AmpRunner (deprecated, unsupported)
-      ClaudeRunner (overrides run_impl for PTY support)
+      ClaudeRunner (overrides run_impl for the control channel)
   (each concrete runner also mixes in ResumeTokenMixin)
 ```
 
@@ -248,10 +249,10 @@ factory.completed_ok(answer="Done.", resume=token, usage={...})
 factory.completed_error(error="timeout", resume=token)
 ```
 
-## ClaudeRunner PTY exception
+## ClaudeRunner control-channel exception
 
-`ClaudeRunner` overrides `run_impl` entirely because it uses a PTY for the bidirectional control channel instead of standard PIPE stdin. It manages:
-- `pty.openpty()` for stdin (prevents deadlock with persistent stdin)
+`ClaudeRunner` overrides `run_impl` entirely because the bidirectional control channel keeps stdin open after the prompt (PIPE stdin; a PTY only on the legacy `-p` path without a permission mode). It manages:
+- Persistent stdin for control responses and live-session turns
 - Session registries (`_SESSION_STDIN`, `_REQUEST_TO_SESSION`) for concurrent sessions
 - Control request/response draining after every JSONL line
 

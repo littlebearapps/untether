@@ -4,7 +4,8 @@ Telegram bridge for Claude Code, Codex, OpenCode, Pi, Antigravity and other agen
 **Repo**: [littlebearapps/untether](https://github.com/littlebearapps/untether) · **Upstream**: [banteg/takopi](https://github.com/banteg/takopi).
 Untether adds interactive permission control (Telegram approval buttons, plan mode, AskUserQuestion), live sessions,
 cost/usage tracking and many UX fixes. Interactive features are **Claude Code's**, plus Antigravity's gate-based Ask me
-approvals, questions, steer and Plan first card; other engines run non-interactively.
+approvals, questions, steer and Plan first card, and Codex's approval cards, plan mode, questions and steer on the opt-in
+app-server transport (v0.36.2); OpenCode and Pi run non-interactively.
 
 <!-- Context budget: keep this file under ~200 lines / ~15k chars. Feature detail goes in
      docs/reference/feature-catalog.md, test-file detail in docs/reference/test-catalog.md.
@@ -34,7 +35,7 @@ Telegram <-> TelegramPresenter <-> RunnerBridge <-> Runner (claude/codex/opencod
                                   ProgressTracker
 ```
 
-- **Runners** (`src/untether/runners/`) — engine subprocess managers; `claude.py` holds all interactive features
+- **Runners** (`src/untether/runners/`) — engine subprocess managers; `claude.py` holds Claude's control channel; the engine-neutral approval/question registry is `src/untether/interactive/` (#960)
 - **RunnerBridge** (`src/untether/runner_bridge.py`) — runner ↔ presenter, preamble, auto-continue, empty-resume recovery
 - **TelegramPresenter** (`src/untether/telegram/bridge.py`) — progress, inline keyboards, answers
 - **Commands** (`src/untether/telegram/commands/`) — command/callback handlers
@@ -71,7 +72,7 @@ runner.** Security and doc-accuracy fixes still apply. Both are excluded from ev
   `turn/interrupt`, context %, read-only in projects Codex doesn't trust; exec is the default for all of v0.36.2). App-server counts as
   native despite the CLI's Experimental label; use `experimentalApi` fields only for plan mode (#965). See the
   exception in `.claude/rules/runner-development.md`.
-- Engine parity roadmap: v0.36.1 Antigravity (#558), v0.36.2 Codex app-server (#960–#968), v0.36.3 OpenCode ACP (#969–#974).
+- Engine parity roadmap: v0.36.1 Antigravity (#558, shipped), v0.36.2 Codex app-server (#1112), v0.36.3 OpenCode ACP (#971–#974).
 - OpenCode support means the 1.x CLI (npm `opencode-ai`); 2.x (`@opencode/cli`) is refused before spawning (#970).
 
 ## Commands
