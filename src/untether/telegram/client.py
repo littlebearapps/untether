@@ -311,8 +311,9 @@ class TelegramClient:
             key=("edit", chat_id, message_id),
             label="edit_message_text",
             execute=execute,
+            # #1512: closing a retired plan card removes its buttons too.
             priority=KEYBOARD_PRIORITY
-            if current_message_kind() == "keyboard"
+            if current_message_kind() in ("keyboard", "review_card")
             else EDIT_PRIORITY,
             chat_id=chat_id,
             wait=wait,
