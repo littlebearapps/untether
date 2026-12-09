@@ -332,6 +332,16 @@ def test_no_live_notice_names_codex() -> None:
     )
 
 
+def test_1524_engine_notice_names_app_server_for_codex() -> None:
+    text = fallback_notice("engine", "codex")
+    assert "app-server" in text and "[engines.codex]" in text
+    assert "isn't supported" not in text
+    assert fallback_notice("engine", "opencode") == (
+        "\N{RIGHTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16}"
+        " Steer isn't supported on opencode — queued instead."
+    )
+
+
 # --- thread/status/changed (#1412 item 1) ------------------------------------
 
 

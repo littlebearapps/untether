@@ -297,7 +297,7 @@ Untether's agy plugin on the host, on Antigravity CLI (the steer reaches the agy
 run before its next step; [#981](https://github.com/littlebearapps/untether/issues/981)).
 Other engines (and Codex on exec), or a chat with no running turn to steer into,
 fall back to queueing with a one-line notice (`↪️ Steer isn't supported on <engine> — queued
-instead.`). See
+instead.`; Codex on exec names the app-server transport instead, #1524). See
 [Steer follow-ups](../../how-to/steer-follow-ups.md).
 
 === "toml"

@@ -2412,9 +2412,13 @@ def _unattended_usage(usage: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     denied = raw.get("denied")
-    if not isinstance(denied, dict) or not denied:
-        return None
-    return raw
+    if isinstance(denied, dict) and denied:
+        return raw
+    if raw.get("read_only") and str(raw.get("trigger") or "?") not in (
+        _UNATTENDED_HINTED
+    ):
+        return raw  # #1525: a read-only tier with nothing denied, once per trigger
+    return None
 
 
 def _webhook_unattended_hint(source: object) -> str:
@@ -2449,14 +2453,21 @@ def _unattended_footer(unattended: Mapping[str, Any]) -> str:
     approve`` plus, the first time a trigger hits it, what to change."""
     trigger = str(unattended.get("trigger") or "?")
     parts = []
-    denied: Mapping[str, Any] = unattended["denied"]
+    denied: Mapping[str, Any] = unattended.get("denied") or {}
     for tool, count in denied.items():
         n = count if isinstance(count, int) and not isinstance(count, bool) else 1
         parts.append(f"{tool} \N{MULTIPLICATION SIGN}{n}" if n > 1 else str(tool))
-    line = (
-        f"\n\N{LOCK} unattended ({trigger}) \N{MIDDLE DOT} denied "
-        f"{', '.join(parts)} \N{EM DASH} nobody to approve"
-    )
+    if parts:
+        line = (
+            f"\n\N{LOCK} unattended ({trigger}) \N{MIDDLE DOT} denied "
+            f"{', '.join(parts)} \N{EM DASH} nobody to approve"
+        )
+    else:  # #1525
+        line = (
+            f"\n\N{LOCK} unattended ({trigger}) \N{MIDDLE DOT} read-only "
+            f"({unattended.get('read_only')}) \N{EM DASH} writes fail, nobody to "
+            "approve them"
+        )
     if trigger in _UNATTENDED_HINTED:
         return line
     _UNATTENDED_HINTED[trigger] = None

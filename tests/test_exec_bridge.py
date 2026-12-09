@@ -13692,6 +13692,34 @@ async def test_835_footer_hint_once_per_trigger(monkeypatch) -> None:
     assert "\N{ELECTRIC LIGHT BULB}" not in second
 
 
+@pytest.mark.anyio
+async def test_1525_read_only_footer_once_per_trigger(monkeypatch) -> None:
+    import untether.runner_bridge as rb
+
+    monkeypatch.setattr(rb, "_UNATTENDED_HINTED", {})
+    hint = 'set permission_mode = "auto" on the cron to let it make changes'
+    usage = {
+        "unattended": {
+            "trigger": "cron:ro",
+            "mode": "ask-writes",
+            "denied": {},
+            "read_only": "ask before writes",
+            "hint": hint,
+        }
+    }
+    first = await _run_unattended(usage, FakeTransport())
+    assert "\N{LOCK} unattended (cron:ro)" in first
+    assert "read-only (ask before writes)" in first
+    assert f"\N{ELECTRIC LIGHT BULB} {hint}" in first
+    # Once per trigger: the next fire's final is plain.
+    assert rb._unattended_usage(usage) is None
+    second = await _run_unattended(usage, FakeTransport())
+    assert "unattended" not in second and "\N{LOCK}" not in second
+    # A plain read-only flag without a trigger history still needs denials
+    # elsewhere: an empty payload stays footer-less.
+    assert rb._unattended_usage({"unattended": {"denied": {}}}) is None
+
+
 # #1240: Codex's untrusted-project hint kept in the final footer
 async def _run_codex_final(usage: dict) -> str:
     runner = ScriptRunner(

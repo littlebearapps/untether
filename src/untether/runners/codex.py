@@ -52,6 +52,7 @@ from .run_options import (
     CODEX_PERMISSION_MODES_APP_SERVER,
     EngineRunOptions,
     get_run_options,
+    permission_mode_source,
 )
 
 logger = get_logger(__name__)
@@ -1158,6 +1159,43 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             return usage
         return {**(usage or {}), "project_config_untrusted": True}
 
+    def _read_only_unattended(
+        self, usage: dict[str, Any] | None, label: str | None
+    ) -> dict[str, Any] | None:
+        """#1525: an unattended run on a read-only tier (*label*: Safe, Ask
+        before writes) has approval ``never``, so nothing is denied and the
+        #835 footer never fires. Mark it ``read_only`` (the bridge shows it
+        once per trigger) and give Codex's own remedy, not Claude's modes."""
+        run_options = get_run_options()
+        trigger = run_options.unattended_trigger if run_options else None
+        if not trigger or label is None:
+            return usage
+        from ..utils import antigravity_plan
+
+        out = dict(usage or {})
+        raw = dict(out.get("unattended") or {})
+        raw.setdefault("trigger", trigger)
+        raw.setdefault("mode", self._permission_mode())
+        raw.setdefault("denied", {})
+        raw["read_only"] = label
+        if trigger.startswith(WEBHOOK_TRIGGER_PREFIX):
+            raw["hint"] = antigravity_plan.unattended_hint(
+                trigger, permission_mode_source(run_options), engine=ENGINE
+            )
+        else:
+            raw["hint"] = (
+                'set permission_mode = "auto" on the cron to let it make changes'
+            )
+        out["unattended"] = raw
+        return out
+
+    def _exec_usage(
+        self, state: CodexRunState, usage: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        safe = self._permission_mode() == CODEX_SAFE_PERMISSION_MODE
+        usage = self._read_only_unattended(usage, "safe" if safe else None)
+        return self._untrusted_usage(state, usage)
+
     def start_run(
         self,
         prompt: str,
@@ -1254,7 +1292,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     factory.completed_ok(
                         answer=state.final_answer or "",
                         resume=resume_for_completed,
-                        usage=self._untrusted_usage(state, msgspec.to_builtins(usage)),
+                        usage=self._exec_usage(state, msgspec.to_builtins(usage)),
                     ),
                 ]
             case codex_schema.ItemCompleted(

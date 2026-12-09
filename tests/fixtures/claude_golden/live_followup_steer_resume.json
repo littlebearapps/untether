@@ -1007,7 +1007,7 @@
      "notify": false,
      "op": "send",
      "reply_to": 32,
-     "text": "↪️ Steer isn't supported on codex — queued instead."
+     "text": "↪️ Codex steers on the app-server transport (transport = \"app-server\" under [engines.codex]) — queued instead."
     }
    ]
   },
