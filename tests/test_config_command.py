@@ -6133,29 +6133,13 @@ class TestWebSearch:
 
 
 # ---------------------------------------------------------------------------
-# #1528: a typed /config waits for an earlier settings change to land
+# #1528: a typed /config waits for an earlier settings change to land. Since
+# #1539 the dispatch does the wait for every typed settings command
+# (tests/test_settings_barrier.py); the handler itself never waits.
 # ---------------------------------------------------------------------------
 
 
 class TestSettingsBarrier:
-    @pytest.mark.anyio
-    async def test_typed_config_waits_for_earlier_settings_command(self, tmp_path):
-        import anyio
-
-        from untether.telegram import settings_barrier
-
-        release = anyio.Event()
-        ctx = _make_ctx(config_path=tmp_path / "prefs.json")
-        ctx.message.message_id = 21
-        async with anyio.create_task_group() as tg:
-            # `/model set X` (message 20) still writing its prefs.
-            settings_barrier.start_soon(tg, 123, 20, release.wait)
-            tg.start_soon(ConfigCommand().handle, ctx)
-            await anyio.sleep(0.5)
-            ctx.executor.send.assert_not_called()
-            release.set()
-        ctx.executor.send.assert_called_once()
-
     @pytest.mark.anyio
     async def test_config_tap_does_not_wait(self, tmp_path):
         import anyio

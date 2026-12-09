@@ -296,6 +296,12 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "Antigravity doesn't recognise that model. Run `agy models` on the host"
         " for the list, or `/model clear`.",
     ),
+    # #1518: Pi's unknown model ('Model "x" not found. Use --list-models …').
+    (
+        "not found. use --list-models",
+        "Pi doesn't recognise that model. Run `pi --list-models` on the host"
+        " for the list, or `/model clear`.",
+    ),
     # #1439 (dev sample): Codex refuses some models on a ChatGPT sign-in.
     (
         "not supported when using codex with a chatgpt account",

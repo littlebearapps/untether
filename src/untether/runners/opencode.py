@@ -257,6 +257,8 @@ class OpenCodeStreamState:
     # permission; ``rejected_permission`` names it when stderr said which.
     permission_rejected: bool = False
     rejected_permission: str | None = None
+    # #1518: the chat's ``/model`` override for this run, if any.
+    model_override: str | None = None
     accumulated_cost: float = 0.0
     accumulated_tokens: dict[str, int] = field(default_factory=dict)
 
@@ -388,6 +390,26 @@ def _normalize_tool_title(
     return title
 
 
+def _patch_changes(metadata: Any) -> list[dict[str, str]]:
+    """#1520: ``apply_patch`` lists the files it touched natively in
+    ``state.metadata.files`` (``filePath``, ``type`` add/update/move/delete,
+    ``movePath`` for a move). Empty for any other tool or a failed patch."""
+    files = metadata.get("files") if isinstance(metadata, dict) else None
+    if not isinstance(files, list):
+        return []
+    changes: list[dict[str, str]] = []
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("movePath") or entry.get("filePath")
+        kind = entry.get("type")
+        if isinstance(path, str) and path:
+            changes.append(
+                {"path": path, "kind": kind if isinstance(kind, str) else "update"}
+            )
+    return changes
+
+
 def _extract_tool_action(part: dict[str, Any]) -> Action | None:
     """Extract an Action from an OpenCode tool_use part."""
     state = part.get("state") or {}
@@ -404,9 +426,13 @@ def _extract_tool_action(part: dict[str, Any]) -> Action | None:
         tool_input = {}
 
     kind, title = _tool_kind_and_title(tool_name, tool_input)
+    changes = _patch_changes(state.get("metadata")) if kind == "file_change" else []
 
     state_title = state.get("title")
-    if isinstance(state_title, str) and state_title:
+    if changes:
+        # #1520: the state title is "Success. Updated the following files: …".
+        title = ", ".join(relativize_path(change["path"]) for change in changes)
+    elif isinstance(state_title, str) and state_title:
         title = _normalize_tool_title(state_title, tool_input=tool_input)
 
     detail: dict[str, Any] = {
@@ -415,7 +441,9 @@ def _extract_tool_action(part: dict[str, Any]) -> Action | None:
         "callID": call_id,
     }
 
-    if kind == "file_change":
+    if changes:
+        detail["changes"] = changes
+    elif kind == "file_change":
         path = tool_input.get("file_path") or tool_input.get("filePath")
         if path:
             detail["changes"] = [{"path": path, "kind": "update"}]
@@ -605,13 +633,36 @@ def translate_opencode_event(
                 session_id=state.session_id,
                 error=str(message),
             )
+            answer = state.last_text or str(message)
+            usage = None
+            # #1518: OpenCode 1.19 reports an unknown model as a bare
+            # UnknownError ("Unexpected server error"); the provider's
+            # ProviderModelNotFoundError only reaches its own log. The hint
+            # goes in the answer so the card shows it as text, not in the
+            # error's code block.
+            # Only before the model has produced anything: a mid-run
+            # UnknownError on a working model keeps the send-again hint.
+            if (
+                state.model_override
+                and not state.last_text
+                and not state.saw_step_finish
+                and isinstance(raw_message, dict)
+                and raw_message.get("name") == "UnknownError"
+            ):
+                answer += (
+                    f"\n\nIf the model `{state.model_override}` is the cause, "
+                    "check the id with `opencode models` on the host; "
+                    "`/model clear` goes back to the default."
+                )
+                usage = {ERROR_EXPLAINED_KEY: True}
             return [
                 CompletedEvent(
                     engine=ENGINE,
                     ok=False,
-                    answer=state.last_text or str(message),
+                    answer=answer,
                     resume=resume,
                     error=str(message),
+                    usage=usage,
                 )
             ]
 
@@ -735,7 +786,10 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         return None
 
     def new_state(self, prompt: str, resume: ResumeToken | None) -> OpenCodeStreamState:
-        return OpenCodeStreamState()
+        run_options = get_run_options()
+        return OpenCodeStreamState(
+            model_override=run_options.model if run_options is not None else None
+        )
 
     def env(self, *, state: Any) -> dict[str, str] | None:
         """#1241: the allowlisted env, not Untether's whole service env.

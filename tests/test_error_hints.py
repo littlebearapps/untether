@@ -569,6 +569,16 @@ class TestAntigravityHints:
         )
         assert hint is not None and "agy models" in hint
 
+    def test_pi_unknown_model(self):
+        # #1518: Pi 1.7's wording, with the CLI-exit line the runner adds,
+        # gets a model hint, not the generic "send it again".
+        hint = get_error_hint(
+            'Model "nosuchprov/model-x" not found. Use --list-models to see'
+            " available models.\npi failed (rc=1)."
+        )
+        assert hint is not None
+        assert "pi --list-models" in hint and "/model clear" in hint
+
     def test_effort_errors_outrank_invalid_model(self):
         effort_hint = _hint_for('" effort (available:')
         for msg in (
