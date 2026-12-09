@@ -48,6 +48,8 @@
 
 ### fixes
 
+- Pi: a provider error that quotes a URL no longer shows the URL's token or other query values on the live progress card's retry rows, and `/export` (Markdown and JSON) now masks them in every engine's errors and row titles, as the final card already did [#1516](https://github.com/littlebearapps/untether/issues/1516)
+- Pi: when a provider retry fails and Pi tries again, the earlier attempt's row now closes with ✗ instead of staying ▸ for the rest of the run [#1517](https://github.com/littlebearapps/untether/issues/1517)
 - Antigravity Ask me: the gate now folds argument names per tool, so a `search_web` card no longer flags agy's `Query` as an unknown argument and an in-project `grep_search` stays on the safe list, whatever the process hash seed (it used to change at every restart) [#1526](https://github.com/littlebearapps/untether/issues/1526)
 - Antigravity: a shell command that exits non-zero now shows ✗ (with its exit code) on the progress card instead of ✓; agy reports the code only in the command's output text [#1527](https://github.com/littlebearapps/untether/issues/1527)
 - a retired plan card (Codex app-server or Antigravity Plan first, retired by `/new` or the next run) now loses its buttons within about a second instead of 5–20 s: the closing edit goes at keyboard priority [#1512](https://github.com/littlebearapps/untether/issues/1512)
