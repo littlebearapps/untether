@@ -2304,3 +2304,9 @@ Attestation run 2026-11-27 on `44a7a284`, 0 FAILs. Every required row PASS excep
 | R362-1507 Effort probe | Antigravity chat: a short run, then open `/config` → 🧠 Effort within ~15 s | The page shows the model's levels; if the first probe was unparseable, a second `antigravity.effort.probe` follows ~1.5 s later; any `antigravity.effort.probe_failed` line carries `rc=` and redacted `result_error` / `stderr` |
 
 **Required for 0.36.2rc11:** the Minor tiers (Tier 7, Tier 1 on all five supported engines, Tier 2 C1, C2, C4, C6 with the Write recipes), Tier 3 T1–T10 (#1462 touched the polling loop), CX-31…CX-37 and AG-41…AG-45 (#1506 changed how plan cards retire), R362-1475a (#1507), and every rc11 row above. #1508 is CI only (a green Python 3.14 job on `dev`).
+
+## 0.36.2rc12 scenarios
+
+| ID | Steps | Pass |
+|---|---|---|
+| R362-1519 reasoning on Pi and OpenCode | Pi chat: `/config` → Reasoning, tap Minimal, send a short prompt; then `/reasoning set max` on a model without `max` support. OpenCode chat: `/reasoning set nosuchvariant`, a short prompt. `/reasoning clear` in both afterwards | Pi: `runner.start` argv has `'--thinking', 'minimal'` and the footer shows `· minimal`; the unsupported level either runs (Pi clamps) or ends with Pi's own error, never a crash or a hang. OpenCode: argv has `'--variant=nosuchvariant'`; the run either ignores it or ends with OpenCode's own error. Record which |
