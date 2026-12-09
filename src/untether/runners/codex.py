@@ -134,6 +134,16 @@ _CODEX_SAFE_SANDBOX = "read-only"
 # button to "auto" (stored as None); engine_overrides documents it too.
 _CODEX_FULL_AUTO_MODES = frozenset({"auto"})
 _UNKNOWN_PM_WARNED: set[str] = set()
+# #1521: threads last run under Safe. `codex exec resume` restores a thread's
+# saved sandbox when no --sandbox is passed (and resume takes none), so Full
+# auto on such a thread stays read-only until /new; we say so (Nathan's call:
+# a row, not a --sandbox). In memory only: a restart forgets it.
+_READ_ONLY_THREADS: set[str] = set()
+_READ_ONLY_THREAD_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} This Codex session last ran"
+    " read-only (Safe) and Codex keeps that sandbox on resume: use /new to"
+    " leave read-only."
+)
 # #1142: (trigger, mode) pairs whose webhook run was moved to ``safe``.
 _WEBHOOK_UNKNOWN_PM_WARNED: set[tuple[str, str]] = set()
 _WEBHOOK_UNKNOWN_PM_WARNED_MAX = 256
@@ -1107,6 +1117,25 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
         ]
 
+    def _read_only_thread_note(
+        self, state: CodexRunState, thread_id: str
+    ) -> list[UntetherEvent]:
+        """The #1521 ⚠️ row: a non-Safe run resuming a thread Safe last ran."""
+        if self._permission_mode() == CODEX_SAFE_PERMISSION_MODE:
+            _READ_ONLY_THREADS.add(thread_id)
+            return []
+        if thread_id not in _READ_ONLY_THREADS:
+            return []
+        return [
+            state.factory.action_completed(
+                action_id="codex.read_only_thread",
+                kind="warning",
+                title=_READ_ONLY_THREAD_NOTE,
+                ok=True,
+                level="warning",
+            )
+        ]
+
     def env(self, *, state: Any) -> dict[str, str] | None:
         """#1241: the allowlisted env, not Untether's whole service env.
         Codex's own ``shell_environment_policy`` stays the user's second layer."""
@@ -1275,6 +1304,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if isinstance(data, codex_schema.ThreadStarted):
             # #1240: the row goes right after StartedEvent (3-event contract).
             events.extend(self._untrusted_note(state))
+            events.extend(self._read_only_thread_note(state, data.thread_id))
         return events
 
     def process_error_events(

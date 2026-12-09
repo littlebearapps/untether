@@ -48,6 +48,8 @@
 
 ### fixes
 
+- Codex app-server plan mode: when Codex writes a sentence before its plan, the final now shows the plan too, so the Approve Plan card no longer asks about a plan you can't read [#1522](https://github.com/littlebearapps/untether/issues/1522)
+- Codex: Full auto after Safe or Ask before writes on the same session could write again only after `/new`. On app-server, a Full auto resume now names Codex's own default sandbox; on exec, where resume can't take a sandbox, a ⚠️ row says to use `/new` to leave read-only [#1521](https://github.com/littlebearapps/untether/issues/1521)
 - **fix(plan):** a Codex or Antigravity plan card that `/new` closed while it was still waiting to be posted now shows as closed, with no buttons, once it appears, instead of keeping live ✅/❌/💬 buttons. Tapping a card `/new` closed now says the plan is no longer current, not that a newer plan replaced it [#1506](https://github.com/littlebearapps/untether/issues/1506)
 - **fix(antigravity):** the Effort page asks agy again once when its first answer can't be read (seen just after an Antigravity run), instead of falling back to the usual three levels straight away, and the failure log now says agy's exit code and a short, redacted error [#1507](https://github.com/littlebearapps/untether/issues/1507)
 - **fix(antigravity):** the once-per-chat notice on a Google sign-in host no longer says Google's terms forbid Untether. Google's revised Antigravity terms (§6, December 2026) allow running agy headless from another tool with your own sign-in; the notice now says that, and that one person's sign-in mustn't be shared by several people, for example everyone in a group chat [#1499](https://github.com/littlebearapps/untether/issues/1499)

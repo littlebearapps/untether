@@ -2018,6 +2018,11 @@ class CodexAppServerRunner(CodexRunner):
             return state.plan_text  # #965: a plan turn has no agent message
         if selected is None and messages:
             selected = messages[-1].text
+        plan = (state.plan_text or "").strip()
+        if selected and plan and plan not in selected:
+            # #1522: a sentence before <proposed_plan> must not hide the plan
+            # the Approve card asks about.
+            return f"{selected}\n\n{state.plan_text}"
         return selected or ""
 
     # --- 965-2 plan card (reuses ``utils/antigravity_plan``, D4) ---------------
@@ -2185,7 +2190,7 @@ class CodexAppServerRunner(CodexRunner):
                     self._open_thread(state, resume)
             case "config/read":
                 if state.check_trust:
-                    self._decide_sandbox(state, msg.result)
+                    self._decide_sandbox(state, msg.result, resume=resume is not None)
                     state.spawn_trust = _trust_view(state.cwd, msg.result)
                 state.config_model = _config_model(msg.result)
                 self._open_thread(state, resume)
@@ -2285,7 +2290,9 @@ class CodexAppServerRunner(CodexRunner):
         wait.done.set()
         return self._rows(state, rows)
 
-    def _decide_sandbox(self, state: AppServerRunState, result: Any) -> None:
+    def _decide_sandbox(
+        self, state: AppServerRunState, result: Any, *, resume: bool = False
+    ) -> None:
         """Full auto omits ``sandbox`` (Codex's own setting), and Ask me /
         Auto-review send ``workspace-write``, only where that can't make Codex
         trust the project (DEC-7, P1, D1, #1408): a writable sandbox where
@@ -2301,10 +2308,11 @@ class CodexAppServerRunner(CodexRunner):
         )
         # Codex saves trust only where the selected entry has no trust_level.
         if isinstance(entry, dict) and entry.get("trust_level"):
-            if state.sandbox is None and state.reset:
-                # #965: an omitted sandbox on resume keeps the thread's saved
-                # one (the plan turn's read-only), so the D1 reset run names
-                # Codex's own default: the config's, else trust-based.
+            if state.sandbox is None and resume:
+                # #965 / #1521: an omitted sandbox on resume keeps the thread's
+                # saved one (a plan, Safe or Ask before writes turn's
+                # read-only), so Full auto resumes name Codex's own default:
+                # the config's, else trust-based.
                 state.sandbox = config.get("sandbox_mode") or (
                     "workspace-write"
                     if entry.get("trust_level") == "trusted"

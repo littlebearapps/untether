@@ -997,3 +997,36 @@ def test_exec_web_search_flag_position(value: bool | None, flag: str | None) -> 
     assert args[at - 1] == "-c"
     # After the operator's extra_args (a later -c wins), before `exec`.
     assert args.index('web_search="cached"') < at < exec_at
+
+
+# --- #1521: exec Full auto after Safe keeps the thread's read-only sandbox ---
+
+
+def test_1521_full_auto_after_safe_warns_until_new(monkeypatch) -> None:
+    from untether.runners import codex as codex_mod
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    monkeypatch.setattr(codex_mod, "_READ_ONLY_THREADS", set())
+    stream = [{**_STREAM_1240[0], "thread_id": "t-1521"}, *_STREAM_1240[1:]]
+
+    def rows(mode: str | None, lines: list[dict]) -> list[ActionEvent]:
+        runner = CodexRunner(codex_cmd="codex", extra_args=[])
+        with apply_run_options(EngineRunOptions(permission_mode=mode)):
+            events = _run_lines_1240(runner, runner.new_state("hi", None), lines)
+        found = [
+            e
+            for e in events
+            if isinstance(e, ActionEvent) and e.action.id == "codex.read_only_thread"
+        ]
+        if found:  # right after StartedEvent (3-event contract)
+            assert isinstance(events[0], StartedEvent) and events[1] is found[0]
+        return found
+
+    assert rows(None, stream) == []  # Full auto on a fresh thread: no row
+    assert rows("safe", stream) == []  # Safe itself: no row
+    after = rows(None, stream)  # Full auto resuming it: warned
+    assert len(after) == 1 and "/new" in after[0].action.title
+    assert after[0].action.kind == "warning"
+    assert len(rows("auto", stream)) == 1  # still read-only, still warned
+    # /new gives a different thread id: no row.
+    assert rows(None, [{**stream[0], "thread_id": "t-new"}, *stream[1:]]) == []
