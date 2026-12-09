@@ -3139,6 +3139,87 @@ async def test_reasoning_command_set_minimal_rejected_for_codex(tmp_path: Path) 
     assert await chat_prefs.get_engine_override(123, CODEX_ENGINE) is None
 
 
+async def _reasoning_for(
+    tmp_path: Path, engine: str, args: str
+) -> tuple[str, ChatPrefsStore]:
+    transport = FakeTransport()
+    cfg = make_cfg(transport, engine_id=engine)
+    chat_prefs = ChatPrefsStore(tmp_path / "telegram_chat_prefs_state.json")
+    msg = TelegramIncomingMessage(
+        transport="telegram",
+        chat_id=123,
+        message_id=10,
+        text=f"/reasoning {args}",
+        reply_to_message_id=None,
+        reply_to_text=None,
+        sender_id=123,
+    )
+    await _handle_reasoning_command(
+        cfg,
+        msg,
+        args,
+        ambient_context=None,
+        topic_store=None,
+        chat_prefs=chat_prefs,
+        resolved_scope=None,
+        scope_chat_ids=frozenset({123}),
+    )
+    return transport.send_calls[-1]["message"].text, chat_prefs
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("level", ["off", "minimal", "xhigh", "max"])
+async def test_reasoning_command_set_pi_levels(tmp_path: Path, level: str) -> None:
+    """#1519: Pi takes its own `--thinking` levels."""
+    text, chat_prefs = await _reasoning_for(tmp_path, "pi", f"set {level}")
+    assert f"chat reasoning override set to {level} for pi." in text
+    override = await chat_prefs.get_engine_override(123, "pi")
+    assert override is not None and override.reasoning == level
+
+
+@pytest.mark.anyio
+async def test_reasoning_command_rejects_unknown_pi_level(tmp_path: Path) -> None:
+    text, chat_prefs = await _reasoning_for(tmp_path, "pi", "set ultra")
+    assert "unknown reasoning level ultra" in text
+    assert "available levels: off, minimal, low, medium, high, xhigh, max" in text
+    assert await chat_prefs.get_engine_override(123, "pi") is None
+
+
+@pytest.mark.anyio
+async def test_reasoning_command_show_pi_levels(tmp_path: Path) -> None:
+    text, _ = await _reasoning_for(tmp_path, "pi", "")
+    assert "available levels: off, minimal, low, medium, high, xhigh, max" in text
+
+
+@pytest.mark.anyio
+async def test_reasoning_command_opencode_takes_any_safe_variant(
+    tmp_path: Path,
+) -> None:
+    """#1519: OpenCode variants are provider-specific, so any safe token."""
+    text, chat_prefs = await _reasoning_for(tmp_path, "opencode", "set thinking-max")
+    assert "chat reasoning override set to thinking-max for opencode." in text
+    override = await chat_prefs.get_engine_override(123, "opencode")
+    assert override is not None and override.reasoning == "thinking-max"
+
+
+@pytest.mark.anyio
+async def test_reasoning_command_opencode_rejects_unsafe_variant(
+    tmp_path: Path,
+) -> None:
+    text, chat_prefs = await _reasoning_for(tmp_path, "opencode", "set --version")
+    assert "unknown reasoning level --version" in text
+    assert "suggested levels: minimal, low, medium, high, xhigh, max" in text
+    assert "depend on the provider and model" in text
+    assert await chat_prefs.get_engine_override(123, "opencode") is None
+
+
+@pytest.mark.anyio
+async def test_reasoning_command_show_opencode_suggestions(tmp_path: Path) -> None:
+    text, _ = await _reasoning_for(tmp_path, "opencode", "")
+    assert "suggested levels: minimal, low, medium, high, xhigh, max" in text
+    assert "available levels" not in text
+
+
 @pytest.mark.anyio
 async def test_send_with_resume_waits_for_token() -> None:
     transport = FakeTransport()
@@ -3490,12 +3571,40 @@ def test_resolve_reasoning_override_unsupported_engine_note_unchanged() -> None:
     from untether.telegram.commands.executor import _resolve_reasoning_override
 
     raw = EngineRunOptions(reasoning="high")
-    opts, note = _resolve_reasoning_override(engine="opencode", run_options=raw)
+    opts, note = _resolve_reasoning_override(engine="gemini", run_options=raw)
     assert opts is raw
     assert note is not None
     assert note.action.title == (
-        "reasoning override is not supported for `opencode`; ignoring."
+        "reasoning override is not supported for `gemini`; ignoring."
     )
+
+
+@pytest.mark.parametrize(
+    ("engine", "level"), [("pi", "off"), ("pi", "max"), ("opencode", "custom-v")]
+)
+def test_resolve_reasoning_override_pi_opencode_no_note(
+    engine: str, level: str
+) -> None:
+    """#1519: Pi and OpenCode run the level, so no "not supported" note."""
+    from untether.runners.run_options import EngineRunOptions
+    from untether.telegram.commands.executor import _resolve_reasoning_override
+
+    raw = EngineRunOptions(reasoning=level)
+    opts, note = _resolve_reasoning_override(engine=engine, run_options=raw)
+    assert opts is raw
+    assert note is None
+
+
+def test_resolve_reasoning_override_drops_unsafe_opencode_variant() -> None:
+    from untether.runners.run_options import EngineRunOptions
+    from untether.telegram.commands.executor import _resolve_reasoning_override
+
+    opts, note = _resolve_reasoning_override(
+        engine="opencode", run_options=EngineRunOptions(reasoning="--version")
+    )
+    assert opts is not None and opts.reasoning is None
+    assert opts.ignored_reasoning == "--version"
+    assert note is not None
 
 
 def test_resolve_reasoning_override_none_options() -> None:

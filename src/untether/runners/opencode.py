@@ -714,6 +714,14 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             args.append(
                 engine_argv.joined("--model", engine_argv.check_model(str(model)))
             )
+        if run_options is not None and run_options.reasoning:
+            # #1519: provider-specific effort (`run --variant`); not
+            # `--thinking`, which only shows thinking blocks.
+            args.append(
+                engine_argv.joined(
+                    "--variant", engine_argv.check_reasoning(run_options.reasoning)
+                )
+            )
         args.extend(["--", prompt])
         return args
 
@@ -791,6 +799,8 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             model = run_options.model
         if model is not None:
             meta = {"model": str(model)}
+        if run_options is not None and run_options.reasoning:
+            meta = {**(meta or {}), "effort": run_options.reasoning}
 
         return translate_opencode_event(
             data,

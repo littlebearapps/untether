@@ -93,10 +93,12 @@ untether opencode
 ## Invocation
 
 ```text
-opencode run --format json [--session=<ses_id> | --continue] [--model=<provider/model>] -- <prompt>
+opencode run --format json [--session=<ses_id> | --continue] [--model=<provider/model>] [--variant=<variant>] -- <prompt>
 ```
 
 The session id and model are validated and joined to their flag: OpenCode 1.14.33 reads a dash-leading token after `--session` / `--model` as another flag ([#1034](https://github.com/littlebearapps/untether/issues/1034)).
+
+`--variant` carries the chat's `/reasoning` level ([#1519](https://github.com/littlebearapps/untether/issues/1519)). OpenCode 1.19.6 describes it as "model variant (provider-specific reasoning effort, e.g., high, max, minimal)" and has no list to check against, so Untether suggests `minimal` to `max` and passes any other name through, refusing only a value that is empty, over 64 characters, starts with a dash or has whitespace or control characters (`engine_argv.check_reasoning`, joined form). It is passed on new, resumed and `/continue` runs. `opencode run --thinking` only shows thinking blocks and is not used for effort. The level also appears in the footer.
 
 The prompt goes after `--`, so a prompt starting with `-` is never read as a flag.
 `--continue` is used for `/continue`; a reply to a message with a resume line uses

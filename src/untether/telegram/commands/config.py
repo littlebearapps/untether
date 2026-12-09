@@ -547,7 +547,9 @@ async def _page_home(ctx: CommandContext) -> None:
             rs_hint = f"  · {engine_default}" if engine_default else ""
         else:
             rs_hint = _home_hint("rs", reasoning_label)
-        lines.append(f"{home_rs_label}: <b>{reasoning_label}</b>{rs_hint}")
+        # #1519: an OpenCode variant is free text.
+        shown_rs = html.escape(reasoning_label, quote=False)
+        lines.append(f"{home_rs_label}: <b>{shown_rs}</b>{rs_hint}")
 
     # #296 D3: the help-centre index, and the same bug template as About.
     lines.append("")
@@ -1795,6 +1797,10 @@ _RS_ACTIONS: dict[str, str] = {
     "max": "max",
     # #846 (DEC-26): Codex only, where the model's catalogue lists it.
     "ult": "ultra",
+    # #1519: Pi and OpenCode. `mini`, not `min`, so a stale Codex
+    # `config:rs:min` still persists nothing (#416).
+    "off": "off",
+    "mini": "minimal",
 }
 
 _RS_LABELS: dict[str, str] = {v: k for k, v in _RS_ACTIONS.items()}
@@ -1839,11 +1845,11 @@ def _effective_reasoning(
     A level the engine no longer allows runs on the engine default, so it is
     shown as the default with the ignored value named alongside.
     """
-    from ..engine_overrides import allowed_reasoning_levels, supports_reasoning
+    from ..engine_overrides import reasoning_level_allowed, supports_reasoning
 
     if not stored:
         return None, None
-    if supports_reasoning(engine) and stored not in allowed_reasoning_levels(engine):
+    if supports_reasoning(engine) and not reasoning_level_allowed(engine, stored):
         return None, stored
     return stored, None
 
@@ -1890,6 +1896,7 @@ async def _codex_catalogue(
 async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> None:
     from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import (
+        FREE_FORM_REASONING_ENGINES,
         allowed_reasoning_levels,
         get_reasoning_label,
         supports_reasoning,
@@ -2061,6 +2068,10 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
             level_descriptions.append(f"• <b>{lv}</b>{text}")
     else:
         # Fixed wording only when Codex's own descriptions aren't shown.
+        if "off" in levels:
+            level_descriptions.append("• <b>off</b> — no extended thinking")
+        if "minimal" in levels:
+            level_descriptions.append("• <b>minimal</b> — lightest thinking")
         if "low" in levels or "medium" in levels or "high" in levels:
             present = [
                 f"<b>{lv}</b>" for lv in ("low", "medium", "high") if lv in levels
@@ -2089,13 +2100,24 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
         f"Engine: <b>{current_engine}</b>",
         *agy_lines,
         *codex_lines,
-        f"Current: <b>{current_label}</b>",
+        *(
+            [
+                "<i>OpenCode variants depend on the provider and model;"
+                " these are common ones. Set another with"
+                " /reasoning set &lt;name&gt;.</i>"
+            ]
+            if current_engine in FREE_FORM_REASONING_ENGINES
+            else []
+        ),
+        f"Current: <b>{html.escape(current_label, quote=False)}</b>",
         "",
         _learn_more("model-reasoning", "set-reasoning-level"),
     ]
 
     # Build level buttons dynamically based on engine
     _LEVEL_BUTTON_MAP: dict[str, tuple[str, str]] = {
+        "off": ("Off", "off"),
+        "minimal": ("Minimal", "mini"),
         "low": ("Low", "low"),
         "medium": ("Medium", "med"),
         "high": ("High", "hi"),
@@ -3533,6 +3555,8 @@ _TOAST_LABELS: dict[str, dict[str, str]] = {
         "xhi": "Reasoning: xhigh",
         "max": "Reasoning: max",
         "ult": "Reasoning: ultra",
+        "off": "Reasoning: off",
+        "mini": "Reasoning: minimal",
         "clr": "Reasoning: cleared",
     },
     "aq": {

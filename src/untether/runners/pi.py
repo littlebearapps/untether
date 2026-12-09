@@ -611,6 +611,11 @@ class PiRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # value unconditionally — so the separate token stays.
         if model:
             args.extend(["--model", engine_argv.check_model(model)])
+        if run_options is not None and run_options.reasoning:
+            # #1519: Pi gives an explicit --thinking precedence over a
+            # `--model id:<level>` suffix, so /reasoning wins over it.
+            level = engine_argv.check_reasoning(run_options.reasoning)
+            args.extend(["--thinking", level])
         if state.resume.is_continue:
             args.append("--continue")
         else:
@@ -666,6 +671,8 @@ class PiRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             model = run_options.model
         if model:
             meta["model"] = model
+        if run_options is not None and run_options.reasoning:
+            meta["effort"] = run_options.reasoning
         if self.provider:
             meta["provider"] = self.provider
         return translate_pi_event(
