@@ -6058,3 +6058,49 @@ class TestWebSearch:
         home = _make_ctx(config_path=tmp_path / "prefs.json", default_engine="claude")
         await ConfigCommand().handle(home)
         assert "config:ws" not in _buttons_data(_last_send_msg(home))
+
+
+# ---------------------------------------------------------------------------
+# #1528: a typed /config waits for an earlier settings change to land
+# ---------------------------------------------------------------------------
+
+
+class TestSettingsBarrier:
+    @pytest.mark.anyio
+    async def test_typed_config_waits_for_earlier_settings_command(self, tmp_path):
+        import anyio
+
+        from untether.telegram import settings_barrier
+
+        release = anyio.Event()
+        ctx = _make_ctx(config_path=tmp_path / "prefs.json")
+        ctx.message.message_id = 21
+        async with anyio.create_task_group() as tg:
+            # `/model set X` (message 20) still writing its prefs.
+            settings_barrier.start_soon(tg, 123, 20, release.wait)
+            tg.start_soon(ConfigCommand().handle, ctx)
+            await anyio.sleep(0.5)
+            ctx.executor.send.assert_not_called()
+            release.set()
+        ctx.executor.send.assert_called_once()
+
+    @pytest.mark.anyio
+    async def test_config_tap_does_not_wait(self, tmp_path):
+        import anyio
+
+        from untether.telegram import settings_barrier
+
+        release = anyio.Event()
+        ctx = _make_ctx(
+            args_text="home",
+            text="config:home",
+            config_path=tmp_path / "prefs.json",
+            callback_query_id="cb-1",
+        )
+        ctx.message.message_id = 21
+        async with anyio.create_task_group() as tg:
+            settings_barrier.start_soon(tg, 123, 20, release.wait)
+            with anyio.fail_after(1):
+                await ConfigCommand().handle(ctx)
+            ctx.executor.edit.assert_called_once()
+            release.set()
