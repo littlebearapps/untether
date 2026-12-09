@@ -48,6 +48,8 @@
 
 ### fixes
 
+- Antigravity Ask me: the gate now folds argument names per tool, so a `search_web` card no longer flags agy's `Query` as an unknown argument and an in-project `grep_search` stays on the safe list, whatever the process hash seed (it used to change at every restart) [#1526](https://github.com/littlebearapps/untether/issues/1526)
+- Antigravity: a shell command that exits non-zero now shows ✗ (with its exit code) on the progress card instead of ✓; agy reports the code only in the command's output text [#1527](https://github.com/littlebearapps/untether/issues/1527)
 - Codex: a cron or webhook run in a Safe or Ask before writes chat runs read-only with nobody to approve writes. The final now says so once per trigger (`🔒 unattended … · read-only`) and suggests `permission_mode = "auto"` on the cron, instead of failing silently [#1525](https://github.com/littlebearapps/untether/issues/1525)
 - the steer fallback on Codex's exec transport now names the app-server transport instead of saying Codex can't steer [#1524](https://github.com/littlebearapps/untether/issues/1524)
 - Codex app-server plan mode: when Codex writes a sentence before its plan, the final now shows the plan too, so the Approve Plan card no longer asks about a plan you can't read [#1522](https://github.com/littlebearapps/untether/issues/1522)
