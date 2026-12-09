@@ -134,6 +134,14 @@ def cli_blob() -> Iterator[mmap.mmap]:
 # single literal such as `subtype:"init"` (1 site) could. The 2.1.339+ native
 # build has none of them: its strings sit in an atom table with no JS around them.
 _JS_SENTINEL = b'type:"system",subtype:'
+# ELF, PE, Mach-O (both byte orders), fat Mach-O: the only CLIs that may lack the sentinel.
+_NATIVE_MAGIC = (
+    b"\x7fELF",
+    b"MZ",
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xca\xfe\xba\xbe",
+)
 _NATIVE_SKIP = (
     "native build has no readable JS (2.1.339+); structural probe skipped — "
     "test_bare_word_present covers presence"
@@ -145,13 +153,25 @@ def js_blob(cli_blob: mmap.mmap) -> mmap.mmap:
     """``cli_blob`` for the structural (minified-JS) probes: skipped on a
     build with no readable JS, so they still fail loudly on a JS build."""
     if cli_blob.find(_JS_SENTINEL) == -1:
+        # Only a native executable may lack the sentinel: a JS build
+        # (``cli.js``, node shebang) without it means the shape moved.
+        if not bytes(cli_blob[:4]).startswith(_NATIVE_MAGIC):
+            pytest.fail(
+                f"JS build without {_JS_SENTINEL!r}: the minified shape moved;"
+                " re-derive the structural probes"
+            )
         pytest.skip(_NATIVE_SKIP)
     return cli_blob
 
 
 def _distinctive(word: str) -> bool:
     """Compound identifiers only (snake_case or camelCase): a plain word like
-    ``allowed`` or ``success`` is in any 300 MB binary and proves nothing."""
+    ``allowed`` or ``success`` is in any 300 MB binary and proves nothing.
+
+    shortcut: a plain substring match (the native atom table has no
+    delimiters), so a word inside a longer one (``tool_use`` in
+    ``server_tool_use``) can't fail alone; the structural probes cover that
+    on JS builds."""
     return "_" in word or word[1:] != word[1:].lower()
 
 
