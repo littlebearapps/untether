@@ -5,7 +5,8 @@ On startup, orphan progress messages from a prior instance are edited to show
 also carry the "Action required" push sent for that message
 (``notify_message_id``, #1084), which the cleanup deletes: its buttons are
 gone, so the push would point at nothing to tap. Entries without it (files
-written before #1084) load as before.
+written before #1084) load as before. A cron/webhook run's entry also carries
+its ``trigger`` source (#1515), so its relabel doesn't ask for a resend.
 """
 
 from __future__ import annotations
@@ -23,6 +24,10 @@ STATE_FILENAME = "active_progress.json"
 # #1084: the approval push ("Action required — approval needed") sent as a
 # reply to an entry's progress message, while it is visible.
 NOTIFY_KEY = "notify_message_id"
+# #1515: the trigger source (``cron:…`` / ``webhook:…``) of an unattended run,
+# so the restart relabel doesn't tell nobody to "send your message again".
+# Optional: files written before #1515 have no such key.
+TRIGGER_KEY = "trigger"
 
 
 def resolve_progress_path(config_path: Path) -> Path:
@@ -34,7 +39,8 @@ def load_active_progress(path: Path) -> dict[str, dict[str, Any]]:
     """Load active progress entries.
 
     Returns ``{session_key: {"chat_id": int, "message_id": int}}``, plus
-    ``"notify_message_id": int`` while an approval push is visible (#1084).
+    ``"notify_message_id": int`` while an approval push is visible (#1084)
+    and ``"trigger": str`` for a cron/webhook run (#1515).
     """
     if not path.exists():
         return {}
@@ -61,11 +67,19 @@ def save_active_progress(path: Path, entries: dict[str, dict[str, Any]]) -> None
 
 
 def register_progress(
-    path: Path, session_key: str, chat_id: int, message_id: int
+    path: Path,
+    session_key: str,
+    chat_id: int,
+    message_id: int,
+    trigger: str | None = None,
 ) -> None:
-    """Record a new active progress message."""
+    """Record a new active progress message (with its unattended trigger
+    source, if any — #1515)."""
     entries = load_active_progress(path)
-    entries[session_key] = {"chat_id": chat_id, "message_id": message_id}
+    entry: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id}
+    if trigger:
+        entry[TRIGGER_KEY] = trigger
+    entries[session_key] = entry
     save_active_progress(path, entries)
 
 

@@ -8,6 +8,7 @@ import pytest
 
 from untether.telegram.progress_persistence import (
     NOTIFY_KEY,
+    TRIGGER_KEY,
     clear_all_progress,
     load_active_progress,
     register_progress,
@@ -434,6 +435,23 @@ def test_1084_set_progress_notify_ignores_released_entry(tmp_path: Path) -> None
     assert load_active_progress(path) == {}
 
 
+def test_1515_register_progress_records_the_trigger(tmp_path: Path) -> None:
+    path = tmp_path / "active_progress.json"
+    register_progress(path, "1:10", chat_id=1, message_id=10)
+    register_progress(path, "1:20", chat_id=1, message_id=20, trigger="cron:daily")
+    set_progress_notify(path, "1:20", 21)
+
+    assert load_active_progress(path) == {
+        "1:10": {"chat_id": 1, "message_id": 10},
+        "1:20": {
+            "chat_id": 1,
+            "message_id": 20,
+            TRIGGER_KEY: "cron:daily",
+            NOTIFY_KEY: 21,
+        },
+    }
+
+
 class _NotifyBot:
     def __init__(self, *, delete_ok: bool = True) -> None:
         self.edited: list[int] = []
@@ -511,4 +529,50 @@ async def test_1084_orphan_cleanup_legacy_file_and_failed_delete(
     assert all(r["log_level"] == "debug" for r in failed)
     done = _events(logs, "startup.orphan_cleanup.done")[0]
     assert (done["edited"], done["notify_deleted"]) == (3, 0)
+    assert load_active_progress(progress_path) == {}
+
+
+@pytest.mark.anyio
+async def test_1515_orphan_cleanup_words_trigger_runs(tmp_path: Path) -> None:
+    """#1515: a cron or webhook card isn't told to "send your message again";
+    a human run and a file written before #1515 (no trigger key) are."""
+    import json
+
+    from untether.telegram.loop import _cleanup_orphan_progress
+
+    config_path = tmp_path / "untether.toml"
+    progress_path = resolve_progress_path(config_path)
+    progress_path.write_text(
+        json.dumps(
+            {
+                "1:10": {"chat_id": 1, "message_id": 10},
+                "1:20": {"chat_id": 1, "message_id": 20, TRIGGER_KEY: "cron:daily"},
+                "1:30": {"chat_id": 1, "message_id": 30, TRIGGER_KEY: "webhook:gh"},
+                "1:40": {"chat_id": 1, "message_id": 40, TRIGGER_KEY: 7},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _Bot:
+        def __init__(self) -> None:
+            self.texts: dict[int, str] = {}
+
+        async def edit_message_text(self, *, chat_id, message_id, text):
+            self.texts[message_id] = text
+            return object()
+
+    bot = _Bot()
+    await _cleanup_orphan_progress(_orphan_cfg(config_path, bot))  # type: ignore[arg-type]
+
+    human = (
+        "⚠️ Interrupted by an Untether restart — send your message again to carry on."
+    )
+    assert bot.texts == {
+        10: human,
+        20: "⚠️ Scheduled run daily was stopped by a restart and won't"
+        " be retried; a repeating schedule runs again at its next slot.",
+        30: "⚠️ Webhook run gh was stopped by a restart and won't be retried.",
+        40: human,
+    }
     assert load_active_progress(progress_path) == {}

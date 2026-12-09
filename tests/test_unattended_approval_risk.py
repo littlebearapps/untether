@@ -75,6 +75,20 @@ def test_751_dispatch_webhook_chat_pref_acceptEdits_warns() -> None:
     )
 
 
+def test_1513_dispatch_webhook_own_mode_is_logged_as_webhook() -> None:
+    """#1513: a webhook's own ``permission_mode`` is not a cron's."""
+    ctx = RunContext(trigger_source="webhook:gh", permission_mode="default")
+    opts = EngineRunOptions(permission_mode="default")
+    with capture_logs() as logs:
+        _note_unattended_approval_risk(ctx, "claude", opts, _no_default)
+    (event,) = _risk(logs)
+    assert (event["trigger"], event["mode"], event["source"]) == (
+        "webhook:gh",
+        "default",
+        "webhook",
+    )
+
+
 @pytest.mark.parametrize(
     ("ctx", "engine", "mode"),
     [
