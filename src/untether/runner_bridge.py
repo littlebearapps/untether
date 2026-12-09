@@ -2090,11 +2090,12 @@ def _record_export_event(
             event_dict["action"] = {
                 "id": evt.action.id,
                 "kind": evt.action.kind,
-                # #1516: a failed row's title can quote an engine's error
-                # text; other rows (an agent's own fetch or curl) stay as run.
+                # #1516: an export file travels further than the card, so URL
+                # secrets are masked on every row; a failed row's title can
+                # quote engine error text, so it gets the card's redactor.
                 "title": redact_error_secrets(evt.action.title)
                 if evt.ok is False
-                else evt.action.title,
+                else redact_url_secrets(evt.action.title),
             }
         elif isinstance(evt, CompletedEvent):
             event_dict["ok"] = evt.ok

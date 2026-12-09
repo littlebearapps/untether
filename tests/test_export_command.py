@@ -689,5 +689,7 @@ def test_1516_export_keeps_successful_answer_urls() -> None:
     )
     _record_export_event(factory.completed_ok(answer=f"See {url}", resume=token), token)
     _, events, _ = _SESSION_HISTORY[(0, "sess-1516b")]
-    assert events[-2]["action"]["title"] == f"fetch {url}"
+    assert events[-2]["action"]["title"] == (
+        "fetch https://example.com/search?q=[REDACTED]"
+    )
     assert events[-1]["answer"] == f"See {url}"
