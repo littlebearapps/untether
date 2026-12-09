@@ -82,7 +82,7 @@ This means `systemctl --user stop untether` (Linux) also drains gracefully, as s
 Untether persists the last Telegram `update_id` to `last_update_id.json` in the config directory. On startup, polling resumes from the saved offset — no messages are dropped or re-processed within Telegram's 24-hour retention window. Pending `/at` delays are cancelled during drain and not persisted (they are lost on restart).
 
 !!! note "Drain timeout"
-    The default drain timeout is 120 seconds. If active runs don't complete within this window, they are cancelled and each affected chat or topic gets `⚠️ Restart timed out — N run(s) interrupted.` with a hint that the session is saved and can be resumed by sending a new message or starting that chat's engine (for example `/codex`).
+    The default drain timeout is 120 seconds. If active runs don't complete within this window, they are cancelled and each affected chat or topic gets `⚠️ Restart timed out — N run(s) interrupted.` with a hint that the session is saved and can be resumed by sending a new message or starting that chat's engine (for example `/codex`). When every interrupted run in a chat was started by a cron or webhook, the hint says so instead: `Scheduled run <id> was stopped by a restart and won't be retried; a repeating schedule runs again at its next slot.` (a webhook: `Webhook run <id> was stopped by a restart and won't be retried.`) ([#1515](https://github.com/littlebearapps/untether/issues/1515)).
 
 ## Orphan progress cleanup
 
@@ -93,7 +93,7 @@ Untether automatically handles this: active progress messages are tracked in `ac
 !!! untether "Untether"
     ⚠️ Interrupted by an Untether restart — send your message again to carry on.
 
-This replaces the stale progress text and removes any inline keyboards (approval buttons), so there's no confusion about which messages are from the current session. Since v0.36.0 only runs that were genuinely in flight get this label; a run that had already been cancelled or had failed keeps its final message ([#810](https://github.com/littlebearapps/untether/issues/810)). Since v0.36.1, if the message was waiting on an approval, its "Action required — approval needed" push is deleted too, so it doesn't point at a message with no buttons left ([#1084](https://github.com/littlebearapps/untether/issues/1084)).
+This replaces the stale progress text and removes any inline keyboards (approval buttons), so there's no confusion about which messages are from the current session. Since v0.36.0 only runs that were genuinely in flight get this label; a run that had already been cancelled or had failed keeps its final message ([#810](https://github.com/littlebearapps/untether/issues/810)). Since v0.36.1, if the message was waiting on an approval, its "Action required — approval needed" push is deleted too, so it doesn't point at a message with no buttons left ([#1084](https://github.com/littlebearapps/untether/issues/1084)). A cron or webhook run's message gets the same wording as the drain-timeout hint above instead, since nobody is there to send it again ([#1515](https://github.com/littlebearapps/untether/issues/1515)).
 
 The cleanup happens before the startup message is sent, so by the time you see "Untether started", all orphan messages are already resolved.
 

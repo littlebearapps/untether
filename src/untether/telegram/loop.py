@@ -16,6 +16,7 @@ from ..config import ConfigError
 from ..config_watch import ConfigReload
 from ..config_watch import watch_config as watch_config_changes
 from ..context import (
+    UNATTENDED_TRIGGER_PREFIXES,
     WEBHOOK_TRIGGER_PREFIX,
     RunContext,
     attended_context,
@@ -339,6 +340,27 @@ def _apply_trigger_overrides(
     return new_options
 
 
+def _trigger_restart_hint(source: object) -> str | None:
+    """#1515: what a cron or webhook run killed by a restart says instead of
+    "send your message again" — nobody is there to resend it. None for a
+    human run (``/at`` and loop re-fires included: someone is in the chat).
+    """
+    if not isinstance(source, str) or not source.startswith(
+        UNATTENDED_TRIGGER_PREFIXES
+    ):
+        return None
+    trigger_id = source.partition(":")[2]
+    if source.startswith(WEBHOOK_TRIGGER_PREFIX):
+        return (
+            f"Webhook run {trigger_id} was stopped by a restart and won't be retried."
+        )
+    # A run_once cron has no next slot, hence "a repeating schedule".
+    return (
+        f"Scheduled run {trigger_id} was stopped by a restart and won't be"
+        " retried; a repeating schedule runs again at its next slot."
+    )
+
+
 # #751: (trigger_source, mode) pairs already warned about, per process.
 _UNATTENDED_RISK_WARNED: set[tuple[str, str]] = set()
 _UNATTENDED_RISK_WARNED_MAX = 256
@@ -364,7 +386,8 @@ def _note_unattended_approval_risk(
         return
     mode = run_options.permission_mode if run_options is not None else None
     if context.permission_mode is not None:
-        origin = "cron"
+        # #1513: the trigger's own mode — a webhook's is not a cron's.
+        origin = "webhook" if source.startswith(WEBHOOK_TRIGGER_PREFIX) else "cron"
     elif mode is not None:
         origin = "chat_pref"
     else:
@@ -1061,6 +1084,7 @@ async def _cleanup_orphan_progress(cfg: TelegramBridgeConfig) -> None:
         return
     from .progress_persistence import (
         NOTIFY_KEY,
+        TRIGGER_KEY,
         clear_all_progress,
         load_active_progress,
         resolve_progress_path,
@@ -1084,6 +1108,7 @@ async def _cleanup_orphan_progress(cfg: TelegramBridgeConfig) -> None:
         if chat_id is None or message_id is None:
             skipped += 1
             continue
+        trigger_hint = _trigger_restart_hint(entry.get(TRIGGER_KEY))  # #1515
         try:
             cid, mid = int(chat_id), int(message_id)
             result = await cfg.bot.edit_message_text(
@@ -1091,7 +1116,9 @@ async def _cleanup_orphan_progress(cfg: TelegramBridgeConfig) -> None:
                 message_id=mid,
                 # #1439: say what to do, not just what happened.
                 text=(
-                    "\u26a0\ufe0f Interrupted by an Untether restart \u2014"
+                    f"\u26a0\ufe0f {trigger_hint}"
+                    if trigger_hint
+                    else "\u26a0\ufe0f Interrupted by an Untether restart \u2014"
                     " send your message again to carry on."
                 ),
             )
@@ -2271,13 +2298,14 @@ async def _notify_drain_timeout(
 
     #1159: the hint names each chat's own engine (the run's session engine,
     else the engine it was started on), or none when neither is known —
-    never a hardcoded ``/claude`` in a Codex or Pi chat.
+    never a hardcoded ``/claude`` in a Codex or Pi chat. #1515: a chat whose
+    runs were all crons/webhooks is told the run won't be retried instead.
     """
     from ..transport import RenderedMessage, SendOptions
 
-    def _message(engine: str | None) -> RenderedMessage:
+    def _message(engine: str | None, trigger_hint: str | None) -> RenderedMessage:
         restart = f" or starting /{engine}." if engine else "."
-        hint = (
+        hint = trigger_hint or (
             "Untether was restarted. Your session is saved"
             f" \N{EM DASH} resume by sending a new message{restart}"
         )
@@ -2291,17 +2319,27 @@ async def _notify_drain_timeout(
         )
 
     engines: dict[tuple[int | str, object], str] = {}
+    # #1515: a chat/topic whose interrupted runs are all crons/webhooks gets
+    # the trigger wording; one human run there keeps the resume hint.
+    trigger_hints: dict[tuple[int | str, object], str | None] = {}
     for ref, task in list(running_tasks.items()):
+        target = (ref.channel_id, ref.thread_id)
         resume = getattr(task, "resume", None)
         engine = getattr(resume, "engine", None) or getattr(task, "engine", None)
         if isinstance(engine, str) and engine:
-            engines.setdefault((ref.channel_id, ref.thread_id), engine)
+            engines.setdefault(target, engine)
+        context = getattr(task, "context", None)
+        hint = _trigger_restart_hint(getattr(context, "trigger_source", None))
+        if hint is None:
+            trigger_hints[target] = None
+        else:
+            trigger_hints.setdefault(target, hint)
     notified: set[tuple[int | str, object]] = set()
     for ref in list(running_tasks):
         target = (ref.channel_id, ref.thread_id)
         if target not in notified:
             notified.add(target)
-            msg = _message(engines.get(target))
+            msg = _message(engines.get(target), trigger_hints.get(target))
             try:
                 await transport.send(  # type: ignore[attr-defined]
                     channel_id=ref.channel_id,
