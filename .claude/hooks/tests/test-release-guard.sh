@@ -360,6 +360,12 @@ check "MCP merge release PR (use gh pr merge)" deny release-guard-mcp.sh '{"tool
 check "MCP push_files to master"  deny  release-guard-mcp.sh '{"tool_name":"mcp__github__push_files","tool_input":{"branch":"master"}}'
 check "MCP push_files no branch"  deny  release-guard-mcp.sh '{"tool_name":"mcp__github__push_files","tool_input":{}}'
 check "MCP push_files to feature" allow release-guard-mcp.sh '{"tool_name":"mcp__github__push_files","tool_input":{"branch":"fix/x"}}'
+check "MCP update PR title only"  allow release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"title":"t"}}'
+check "MCP update PR base dev"    allow release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"base":"dev"}}'
+check "MCP update PR base master" deny  release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"base":"master"}}'
+check "MCP update PR base main"   deny  release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"base":"main"}}'
+check "MCP update PR base null"   deny  release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"base":null}}'
+check "MCP update PR base feature" deny release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"base":"fix/x"}}'
 
 echo "== .claude/settings.json registration =="
 reg() { # desc jq-filter
@@ -373,6 +379,7 @@ reg "release-guard.sh on Bash" '.hooks.PreToolUse[] | select(.matcher=="Bash") |
 reg "help-faq-protect.sh on Bash" '.hooks.PreToolUse[] | select(.matcher=="Bash") | .hooks[] | select(.command | test("help-faq-protect\\.sh"))'
 reg "release-guard-protect.sh on Edit|Write" '.hooks.PreToolUse[] | select(.matcher | test("Edit")) | select(.matcher | test("Write")) | .hooks[] | select(.command | test("release-guard-protect\\.sh"))'
 reg "release-guard-mcp.sh on GitHub MCP writes" '.hooks.PreToolUse[] | select(.matcher | test("merge_pull_request")) | .hooks[] | select(.command | test("release-guard-mcp\\.sh"))'
+reg "release-guard-mcp.sh on MCP update_pull_request" '.hooks.PreToolUse[] | select(.matcher | test("update_pull_request")) | .hooks[] | select(.command | test("release-guard-mcp\\.sh"))'
 reg "commands use \$CLAUDE_PROJECT_DIR" '[.hooks[][] | .hooks[] | .command | test("CLAUDE_PROJECT_DIR")] | all'
 for cmd in $(jq -r '.hooks[][] | .hooks[] | .command' "$SETTINGS" | grep -oE '\.claude/hooks/[a-z-]+\.sh'); do
   if [ -x "$HOOKS/../../$cmd" ]; then
