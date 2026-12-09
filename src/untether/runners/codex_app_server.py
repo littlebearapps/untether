@@ -1474,11 +1474,11 @@ class CodexAppServerRunner(CodexRunner):
             error=error,
             answer=self._answer(state),
             resume=token,
-            usage=self._run_usage(state, usage),
+            usage=self._run_usage(state, usage, ok=False),
         )
 
     def _run_usage(
-        self, state: AppServerRunState, usage: dict[str, Any] | None
+        self, state: AppServerRunState, usage: dict[str, Any] | None, *, ok: bool = True
     ) -> dict[str, Any] | None:
         """``CompletedEvent.usage``: exec's five token keys from ``total``
         (thread-cumulative, the backend's declared scope, #850), plus
@@ -1511,7 +1511,8 @@ class CodexAppServerRunner(CodexRunner):
             if state.plan_hint:
                 out["unattended"]["hint"] = state.plan_hint  # #965 plan mode
         out.update(usage or {})
-        read_only = not state.plan and state.tier.sandbox == "read-only"
+        # A failed turn (auth, model) isn't a write that failed (#1525).
+        read_only = ok and not state.plan and state.tier.sandbox == "read-only"
         out = self._read_only_unattended(
             out or None, state.tier.label if read_only else None
         )
@@ -2672,7 +2673,7 @@ class CodexAppServerRunner(CodexRunner):
             answer=answer,
             reason=state.turn_reason,  # type: ignore[arg-type]
             error=error,
-            usage=self._run_usage(state, usage),
+            usage=self._run_usage(state, usage, ok=ok),
             command_uuid=command_uuid,
         )
 

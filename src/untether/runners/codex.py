@@ -1269,7 +1269,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         error=error.message,
                         answer=state.final_answer or "",
                         resume=resume_for_completed,
-                        usage=self._exec_usage(state, None),
+                        usage=self._untrusted_usage(state, None),
                     ),
                 ]
             case codex_schema.TurnStarted():

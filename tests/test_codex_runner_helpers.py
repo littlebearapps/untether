@@ -1061,3 +1061,21 @@ def test_1525_exec_safe_unattended_marks_usage(
         "read_only": "safe",
         "hint": 'set permission_mode = "auto" on the cron to let it make changes',
     }
+
+
+def test_1525_exec_failed_turn_not_marked_read_only() -> None:
+    # An auth/model failure isn't a failed write: no read-only footer data.
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    runner = CodexRunner(codex_cmd="codex", extra_args=[])
+    failed = [
+        _STREAM_1240[0],
+        _STREAM_1240[1],
+        {"type": "turn.failed", "error": {"message": "boom"}},
+    ]
+    options = EngineRunOptions(permission_mode="safe", unattended_trigger="cron:c")
+    with apply_run_options(options):
+        events = _run_lines_1240(runner, runner.new_state("hi", None), failed)
+    completed = events[-1]
+    assert isinstance(completed, CompletedEvent) and not completed.ok
+    assert "unattended" not in (completed.usage or {})
