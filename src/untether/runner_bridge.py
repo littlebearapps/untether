@@ -2090,8 +2090,11 @@ def _record_export_event(
             event_dict["action"] = {
                 "id": evt.action.id,
                 "kind": evt.action.kind,
-                # #1516: a row title can quote an engine's error text.
-                "title": redact_url_secrets(evt.action.title),
+                # #1516: a failed row's title can quote an engine's error
+                # text; other rows (an agent's own fetch or curl) stay as run.
+                "title": redact_error_secrets(evt.action.title)
+                if evt.ok is False
+                else evt.action.title,
             }
         elif isinstance(evt, CompletedEvent):
             event_dict["ok"] = evt.ok

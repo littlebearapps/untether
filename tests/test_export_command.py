@@ -681,6 +681,13 @@ def test_1516_export_keeps_successful_answer_urls() -> None:
     url = "https://example.com/search?q=untether"
     factory = EventFactory(engine="pi")
     token = ResumeToken(engine="pi", value="sess-1516b")
+    _record_export_event(
+        factory.action_completed(
+            action_id="fetch_1", kind="tool", title=f"fetch {url}", ok=True
+        ),
+        token,
+    )
     _record_export_event(factory.completed_ok(answer=f"See {url}", resume=token), token)
     _, events, _ = _SESSION_HISTORY[(0, "sess-1516b")]
+    assert events[-2]["action"]["title"] == f"fetch {url}"
     assert events[-1]["answer"] == f"See {url}"
