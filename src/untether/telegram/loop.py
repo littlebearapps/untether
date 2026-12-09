@@ -824,8 +824,11 @@ def _dispatch_builtin_command(
     reply = ctx.reply
     task_group = ctx.task_group
     if command_id in settings_barrier.SETTINGS_COMMANDS:
-        # #1265: later prompts in this chat wait for the change to land.
-        task_group = settings_barrier.Guarded(task_group, msg.chat_id, msg.message_id)
+        # #1265: later prompts in this chat wait for the change to land;
+        # #1539: and it waits for the settings commands sent before it.
+        task_group = settings_barrier.Guarded(
+            task_group, msg.chat_id, msg.message_id, wait=True
+        )
     if command_id == "file":
         if not cfg.files.enabled:
             handler = partial(
@@ -4300,9 +4303,12 @@ async def run_main_loop(
                             chat_prefs=state.chat_prefs,
                             topic_store=state.topic_store,
                         )
-                        # #1265: settings commands hold the prompts after them.
+                        # #1265: settings commands hold the prompts after them
+                        # (#1539: and wait for the ones before them).
                         (
-                            settings_barrier.Guarded(tg, msg.chat_id, msg.message_id)
+                            settings_barrier.Guarded(
+                                tg, msg.chat_id, msg.message_id, wait=True
+                            )
                             if command_id in settings_barrier.SETTINGS_COMMANDS
                             else tg
                         ).start_soon(
