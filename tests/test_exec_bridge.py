@@ -734,6 +734,59 @@ async def test_1155_engine_reported_model_wins_and_none_seeds_nothing() -> None:
 
 
 @pytest.mark.anyio
+async def test_1529_error_before_started_keeps_the_permission_mode() -> None:
+    """#1529: agy with a bad model fails before ``init``; the error footer
+    still shows ``model · mode`` from the runner's mode hook, and the
+    engine's own StartedEvent label wins once it arrives."""
+    transport = FakeTransport()
+    runner = ScriptRunner(
+        [ErrorReturn(error="model not found")],
+        engine="antigravity",
+        resume_value="agy-1529",
+        emit_session_start=False,
+    )
+    runner.permission_mode_label = lambda: "full access"  # type: ignore[attr-defined]
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    with _run_model("gemini-nonexistent-9"):
+        await handle_message(
+            cfg,
+            runner=runner,
+            incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
+            resume_token=None,
+        )
+    footer = transport.send_calls[-1]["message"].text.split("\N{LABEL}", 1)[1]
+    assert "gemini-nonexistent-9" in footer
+    assert "full access" in footer
+
+    transport = FakeTransport()
+    started = StartedEvent(
+        engine="antigravity",
+        resume=ResumeToken(engine="antigravity", value="agy-1529b"),
+        title="agy",
+        meta={"permissionMode": "plan first · plan approved"},
+    )
+    runner = ScriptRunner(
+        [Emit(started), Return(answer="done")],
+        engine="antigravity",
+        resume_value="agy-1529b",
+        emit_session_start=False,
+    )
+    runner.permission_mode_label = lambda: "plan first"  # type: ignore[attr-defined]
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    await handle_message(
+        cfg,
+        runner=runner,
+        incoming=IncomingMessage(channel_id=123, message_id=11, text="go"),
+        resume_token=None,
+    )
+    assert "plan first · plan approved" in transport.send_calls[-1]["message"].text
+
+
+@pytest.mark.anyio
 async def test_826_running_task_records_incoming_thread() -> None:
     """#826: the RunningTask carries the originating message's thread so
     /new and /cancel can scope to a forum topic."""

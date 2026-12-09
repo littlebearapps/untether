@@ -2379,3 +2379,15 @@ def test_failed_turn_keeps_usage_and_error_info() -> None:
     assert usage["codex_error_info"] == "usageLimitExceeded"
     assert usage["input_tokens"] == 9000  # ``total``, not ``last``
     assert usage["context"]["pct"] == 5
+
+
+@pytest.mark.parametrize(
+    ("mode", "label"),
+    [(None, None), ("ask-writes", "ask before writes"), ("weird", "safe")],
+)
+def test_1529_permission_mode_label_matches_the_tier(
+    mode: str | None, label: str | None
+) -> None:
+    """#1529: the bridge's pre-start seed is the tier's footer label."""
+    with apply_run_options(EngineRunOptions(permission_mode=mode)):
+        assert _bare_runner().permission_mode_label() == label

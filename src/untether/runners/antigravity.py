@@ -2116,6 +2116,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             mode = "workspace"
         return mode
 
+    def permission_mode_label(self) -> str:
+        """#1529: the footer's mode label before ``init`` (bridge seed)."""
+        return _mode_label(self._effective_mode())
+
     def _gate_missing_refusal(self, resume: ResumeToken | None) -> UntetherEvent | None:
         """Ask me with no gate plugin on this host: refuse at once with the
         install hint (before the version check and the scans). A plugin that

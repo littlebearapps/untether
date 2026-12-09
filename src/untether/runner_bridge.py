@@ -156,6 +156,14 @@ def _passed_model(runner: Any) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
+def _passed_mode(runner: Any) -> str | None:
+    """#1529: the permission-mode footer label from the runner's optional
+    ``permission_mode_label()`` hook, or None when it has none."""
+    hook = getattr(runner, "permission_mode_label", None)
+    label = hook() if callable(hook) else None
+    return label if isinstance(label, str) and label else None
+
+
 # ---------------------------------------------------------------------------
 # Ephemeral message registry
 # ---------------------------------------------------------------------------
@@ -8030,6 +8038,12 @@ async def handle_message(
     # the footer. The engine's own StartedEvent.meta merges over this.
     if passed_model := _passed_model(runner):
         progress_tracker.meta = {**(progress_tracker.meta or {}), "model": passed_model}
+    # #1529: likewise the permission mode (agy's bad model fails before init).
+    if passed_mode := _passed_mode(runner):
+        progress_tracker.meta = {
+            **(progress_tracker.meta or {}),
+            "permissionMode": passed_mode,
+        }
 
     # #269: refresh progress settings on the default presenter so edits
     # to [progress].max_actions / [progress].verbosity in untether.toml
