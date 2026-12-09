@@ -31,7 +31,7 @@ from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.schemas.codex import CODEX_USAGE_FIELDS
 
 # Last CLI these probes were re-derived against.
-PROBED_CLI_VERSION = "0.171.0"
+PROBED_CLI_VERSION = "0.174.0"
 
 pytestmark = pytest.mark.skipif(
     shutil.which("codex") is None, reason="codex CLI not installed"
@@ -227,6 +227,9 @@ CODEX_FLAGS_CLASSIFIED_0_169_0: dict[str, str] = {
     # 0.171.0: exec accepts them too (another app server runs the turn, #1394)
     "--remote": "blocked",
     "--remote-auth-token-env": "blocked",
+    # 0.174.0: root-level; the session opens on Codex Cloud (#1514)
+    "--cloud": "blocked",
+    "--env": "blocked",
     "--no-alt-screen": "root-only",
     "--no-daemon": "root-only",
 }

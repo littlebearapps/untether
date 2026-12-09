@@ -346,3 +346,18 @@ def test_remote_flags_are_blocked(args: list[str]) -> None:
     assert [h.category for h in hits] == ["workspace"]
     assert "another app server" in hits[0].hint
     assert "127.0.0.1" not in hits[0].hint and "TOKEN" not in hits[0].hint
+
+
+# --- #1514: --cloud / --env (codex-cli 0.174.0) -------------------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["--cloud"], ["--env", "env_123"], ["--env=env_123"], ["--cloud", "--env=e"]],
+)
+def test_cloud_flags_are_blocked(args: list[str]) -> None:
+    hits = find_blocked_codex_args(args)
+    assert {h.category for h in hits} == {"workspace"}
+    assert len(hits) == sum(a.startswith("--") for a in args)
+    assert all("Codex Cloud" in h.hint for h in hits)
+    assert "env_123" not in hits[0].hint

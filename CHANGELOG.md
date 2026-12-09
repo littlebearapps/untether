@@ -48,6 +48,7 @@
 
 ### fixes
 
+- Codex: `[engines.codex] extra_args` now refuses `--cloud` and `--env`, new in codex-cli 0.174.0. They open the session on Codex Cloud, where Untether's permission modes can't apply [#1514](https://github.com/littlebearapps/untether/issues/1514)
 - OpenCode: a model OpenCode doesn't know is reported only as "Unexpected server error". When the chat has a `/model` override, the card now adds that the model may be the cause, how to check the id (`opencode models`) and that `/model clear` goes back to the default, instead of "send your message again". Pi's `Model "…" not found` gets a model hint too (`pi --list-models`, `/model clear`) [#1518](https://github.com/littlebearapps/untether/issues/1518)
 - OpenCode: `apply_patch` edits (OpenCode's file-edit tool for GPT models) now show as 📝 file-change rows listing the files, from OpenCode's own file list, instead of a 🔧 "Success. Updated the following files" row [#1520](https://github.com/littlebearapps/untether/issues/1520)
 - Pi: a provider error that quotes a URL no longer shows the URL's token or other query values on the live progress card's retry rows, and `/export` (Markdown and JSON) now masks them in every engine's errors and row titles, as the final card already did [#1516](https://github.com/littlebearapps/untether/issues/1516)
@@ -181,6 +182,7 @@
 
 ### tests
 
+- the Claude CLI drift probes work on the native Claude Code build again (2.1.339+, which has no readable JS): structural probes skip with a clear reason when the binary has no JS, and a new bare-word probe checks that every keyword Untether keys behaviour off is still in any installed CLI. The Codex flag snapshot is re-taken on codex-cli 0.174.0 [#1514](https://github.com/littlebearapps/untether/issues/1514)
 - the Claude golden replays allow more time on a slow CI runner and say which step timed out, so a starved Python 3.14 job no longer turns `dev` red [#1508](https://github.com/littlebearapps/untether/issues/1508)
 
 ### docs
