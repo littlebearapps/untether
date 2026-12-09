@@ -1242,3 +1242,160 @@ def test_other_tool_error_still_falls_back_ok() -> None:
     assert completed.ok is True
     assert completed.answer == "ENOENT: no such file"
     assert state.rejected_permission is None
+
+
+# ---------------------------------------------------------------------------
+# #1518: an unknown model reaches us as UnknownError "Unexpected server error"
+# (captured from OpenCode 1.19.6, 2026-12-09)
+# ---------------------------------------------------------------------------
+
+_UNKNOWN_MODEL_ERROR = {
+    "type": "error",
+    "sessionID": "ses_bad_model",
+    "error": {
+        "name": "UnknownError",
+        "data": {
+            "message": "Unexpected server error. Check server logs for details.",
+            "ref": "err_c2d71df4",
+        },
+    },
+}
+
+
+def test_unknown_error_with_model_override_gets_model_hint() -> None:
+    from untether.runner import ERROR_EXPLAINED_KEY
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    with apply_run_options(EngineRunOptions(model="openai/gpt-nonexistent-9")):
+        state = runner.new_state("hi", None)
+    [completed] = translate_opencode_event(
+        _decode_event(_UNKNOWN_MODEL_ERROR), title="opencode", state=state
+    )
+    assert isinstance(completed, CompletedEvent)
+    # The error stays OpenCode's own text; the hint follows it in the answer.
+    assert completed.error == "Unexpected server error. Check server logs for details."
+    answer = completed.answer
+    assert answer.startswith("Unexpected server error.")
+    assert "openai/gpt-nonexistent-9" in answer
+    assert "opencode models" in answer
+    assert "/model clear" in answer
+    assert (completed.usage or {}).get(ERROR_EXPLAINED_KEY) is True
+
+
+def test_unknown_error_after_output_keeps_send_again_hint() -> None:
+    """A mid-run UnknownError on a model that already answered isn't a bad id."""
+    from untether.runner import ERROR_EXPLAINED_KEY
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    with apply_run_options(EngineRunOptions(model="openai/gpt-6.1-sol")):
+        state = runner.new_state("hi", None)
+    state.last_text = "partial answer"
+    [completed] = translate_opencode_event(
+        _decode_event(_UNKNOWN_MODEL_ERROR), title="opencode", state=state
+    )
+    assert isinstance(completed, CompletedEvent)
+    assert "opencode models" not in completed.answer
+    assert not (completed.usage or {}).get(ERROR_EXPLAINED_KEY)
+
+
+def test_unknown_error_without_model_override_is_unchanged() -> None:
+    from untether.runner import ERROR_EXPLAINED_KEY
+
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    state = runner.new_state("hi", None)
+    [completed] = translate_opencode_event(
+        _decode_event(_UNKNOWN_MODEL_ERROR), title="opencode", state=state
+    )
+    assert isinstance(completed, CompletedEvent)
+    assert completed.error == "Unexpected server error. Check server logs for details."
+    assert not (completed.usage or {}).get(ERROR_EXPLAINED_KEY)
+
+
+# ---------------------------------------------------------------------------
+# #1520: apply_patch lists its files natively in state.metadata.files
+# (shape captured from OpenCode 1.19.6 with openai/gpt-6.1-sol, 2026-12-09)
+# ---------------------------------------------------------------------------
+
+_APPLY_PATCH_EVENT = {
+    "type": "tool_use",
+    "sessionID": "ses_patch",
+    "part": {
+        "id": "prt_1",
+        "type": "tool",
+        "callID": "call_patch",
+        "tool": "apply_patch",
+        "state": {
+            "status": "completed",
+            "input": {
+                "patchText": "*** Begin Patch\n*** Update File: /repo/a.py\n@@\n"
+                "-    return 1\n+    return 2\n*** Add File: /repo/b.py\n"
+                "+X = 1\n*** End Patch"
+            },
+            "output": "Success. Updated the following files:\nM a.py\nA b.py",
+            "title": "Success. Updated the following files:\nM a.py\nA b.py",
+            "metadata": {
+                "diff": "...",
+                "files": [
+                    {
+                        "filePath": "/repo/a.py",
+                        "relativePath": "a.py",
+                        "type": "update",
+                        "patch": "...",
+                        "additions": 1,
+                        "deletions": 1,
+                    },
+                    {
+                        "filePath": "/repo/b.py",
+                        "relativePath": "b.py",
+                        "type": "add",
+                        "patch": "...",
+                        "additions": 1,
+                        "deletions": 0,
+                    },
+                    {
+                        "filePath": "/repo/old.py",
+                        "relativePath": "new.py",
+                        "type": "move",
+                        "movePath": "/repo/new.py",
+                    },
+                ],
+                "diagnostics": {},
+                "truncated": False,
+            },
+        },
+    },
+}
+
+
+def test_apply_patch_is_a_file_change_with_native_changes() -> None:
+    [event] = translate_opencode_event(
+        _decode_event(_APPLY_PATCH_EVENT), title="opencode", state=OpenCodeStreamState()
+    )
+    assert isinstance(event, ActionEvent)
+    assert event.ok is True
+    assert event.action.kind == "file_change"
+    assert "Success" not in event.action.title
+    assert event.action.detail["changes"] == [
+        {"path": "/repo/a.py", "kind": "update"},
+        {"path": "/repo/b.py", "kind": "add"},
+        {"path": "/repo/new.py", "kind": "move"},
+    ]
+
+
+def test_apply_patch_error_without_files_keeps_tool_name_title() -> None:
+    payload = json.loads(json.dumps(_APPLY_PATCH_EVENT))
+    payload["part"]["state"] = {
+        "status": "error",
+        "input": {"patchText": "*** Begin Patch\n*** End Patch"},
+        "error": "patch rejected: empty patch",
+    }
+    [event] = translate_opencode_event(
+        _decode_event(payload), title="opencode", state=OpenCodeStreamState()
+    )
+    assert isinstance(event, ActionEvent)
+    assert event.ok is False
+    assert event.action.kind == "file_change"
+    assert event.action.title == "apply_patch"
+    assert "changes" not in event.action.detail

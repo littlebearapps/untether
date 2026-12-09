@@ -48,6 +48,8 @@
 
 ### fixes
 
+- OpenCode: a model OpenCode doesn't know is reported only as "Unexpected server error". When the chat has a `/model` override, the card now adds that the model may be the cause, how to check the id (`opencode models`) and that `/model clear` goes back to the default, instead of "send your message again". Pi's `Model "…" not found` gets a model hint too (`pi --list-models`, `/model clear`) [#1518](https://github.com/littlebearapps/untether/issues/1518)
+- OpenCode: `apply_patch` edits (OpenCode's file-edit tool for GPT models) now show as 📝 file-change rows listing the files, from OpenCode's own file list, instead of a 🔧 "Success. Updated the following files" row [#1520](https://github.com/littlebearapps/untether/issues/1520)
 - Pi: a provider error that quotes a URL no longer shows the URL's token or other query values on the live progress card's retry rows, and `/export` (Markdown and JSON) now masks them in every engine's errors and row titles, as the final card already did [#1516](https://github.com/littlebearapps/untether/issues/1516)
 - Pi: when a provider retry fails and Pi tries again, the earlier attempt's row now closes with ✗ instead of staying ▸ for the rest of the run [#1517](https://github.com/littlebearapps/untether/issues/1517)
 - Antigravity Ask me: the gate now folds argument names per tool, so a `search_web` card no longer flags agy's `Query` as an unknown argument and an in-project `grep_search` stays on the safe list, whatever the process hash seed (it used to change at every restart) [#1526](https://github.com/littlebearapps/untether/issues/1526)

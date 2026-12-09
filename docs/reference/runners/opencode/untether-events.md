@@ -33,7 +33,7 @@ OpenCode: {"type":"tool_use","part":{"tool":"bash","state":{"status":"completed"
 Untether:   ActionEvent(engine="opencode", action=Action(kind="command"), phase="completed", ok=True)
 ```
 
-`ok` is false only when `metadata.exit` is a non-zero int. `detail` carries `name`, `input`, `callID`, `exit_code` and `output_preview` (first 500 characters of `state.output`); file-change tools also get `changes=[{path, kind: "update"}]`.
+`ok` is false only when `metadata.exit` is a non-zero int. `detail` carries `name`, `input`, `callID`, `exit_code` and `output_preview` (first 500 characters of `state.output`); file-change tools also get `changes=[{path, kind: "update"}]`. `apply_patch` (and `patch`) is a file-change tool too: its `changes` come natively from `state.metadata.files` (`movePath` or `filePath`, `kind` = OpenCode's `type`: `add`/`update`/`move`/`delete`) and its title lists those paths instead of OpenCode's "Success. Updated the following files:" title ([#1520](https://github.com/littlebearapps/untether/issues/1520), checked on opencode-ai 1.19.6). A failed patch has no file list, so its row is titled `apply_patch`.
 
 **Error status** (`state.status == "error"`): completed with `ok=False`, `detail.error` and `message` set to `state.error`. The error text is kept as a fallback answer if the run then finishes with no text. A tool call that an OpenCode `ask` rule would have prompted for lands here too: `opencode run` auto-rejects `ask` permissions (it never auto-approves them), so the rejection shows as a failed tool. See [Permissions in `opencode run`](runner.md#permissions-in-opencode-run).
 
