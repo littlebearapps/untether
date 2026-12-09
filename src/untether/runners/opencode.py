@@ -640,8 +640,12 @@ def translate_opencode_event(
             # ProviderModelNotFoundError only reaches its own log. The hint
             # goes in the answer so the card shows it as text, not in the
             # error's code block.
+            # Only before the model has produced anything: a mid-run
+            # UnknownError on a working model keeps the send-again hint.
             if (
                 state.model_override
+                and not state.last_text
+                and not state.saw_step_finish
                 and isinstance(raw_message, dict)
                 and raw_message.get("name") == "UnknownError"
             ):

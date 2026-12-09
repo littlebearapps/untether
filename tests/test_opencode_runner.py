@@ -1283,6 +1283,23 @@ def test_unknown_error_with_model_override_gets_model_hint() -> None:
     assert (completed.usage or {}).get(ERROR_EXPLAINED_KEY) is True
 
 
+def test_unknown_error_after_output_keeps_send_again_hint() -> None:
+    """A mid-run UnknownError on a model that already answered isn't a bad id."""
+    from untether.runner import ERROR_EXPLAINED_KEY
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    with apply_run_options(EngineRunOptions(model="openai/gpt-6.1-sol")):
+        state = runner.new_state("hi", None)
+    state.last_text = "partial answer"
+    [completed] = translate_opencode_event(
+        _decode_event(_UNKNOWN_MODEL_ERROR), title="opencode", state=state
+    )
+    assert isinstance(completed, CompletedEvent)
+    assert "opencode models" not in completed.answer
+    assert not (completed.usage or {}).get(ERROR_EXPLAINED_KEY)
+
+
 def test_unknown_error_without_model_override_is_unchanged() -> None:
     from untether.runner import ERROR_EXPLAINED_KEY
 
