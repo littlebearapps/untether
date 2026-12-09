@@ -538,6 +538,63 @@ def test_multiple_retries_have_stable_distinct_ids() -> None:
     assert e2[0].action.id == "retry_2"
 
 
+_TOKEN_URL = "https://status.example.invalid/check?token=rc12FAKEtokenABC&user=x"
+
+
+def test_1516_retry_error_text_is_url_redacted() -> None:
+    state = _started_state()
+    start = translate_pi_event(
+        pi_schema.AutoRetryStart(attempt=1, errorMessage=f"503: see {_TOKEN_URL}"),
+        title="pi",
+        meta=None,
+        state=state,
+    )
+    end = translate_pi_event(
+        pi_schema.AutoRetryEnd(success=False, finalError=f"503: see {_TOKEN_URL}"),
+        title="pi",
+        meta=None,
+        state=state,
+    )
+    for evt in (start[-1], end[-1]):
+        shown = f"{evt.action.title} {evt.action.detail}"
+        assert "rc12FAKEtokenABC" not in shown
+        assert "status.example.invalid/check" in shown
+    assert end[-1].action.title.startswith("retry exhausted: 503: see https://")
+
+
+def test_1517_new_retry_start_closes_previous_retry_row() -> None:
+    state = _started_state()
+    translate_pi_event(
+        pi_schema.AutoRetryStart(attempt=1, maxAttempts=3),
+        title="pi",
+        meta=None,
+        state=state,
+    )
+    second = translate_pi_event(
+        pi_schema.AutoRetryStart(attempt=2, maxAttempts=3),
+        title="pi",
+        meta=None,
+        state=state,
+    )
+    assert [(e.phase, e.action.id) for e in second] == [
+        ("completed", "retry_1"),
+        ("started", "retry_2"),
+    ]
+    assert second[0].ok is False
+    assert second[0].action.title == "retry attempt 1/3 failed"
+    end = translate_pi_event(
+        pi_schema.AutoRetryEnd(success=True), title="pi", meta=None, state=state
+    )
+    assert [(e.phase, e.action.id, e.ok) for e in end] == [
+        ("completed", "retry_2", True)
+    ]
+    # A later, separate retry sequence closes nothing extra.
+    again = translate_pi_event(
+        pi_schema.AutoRetryStart(attempt=1), title="pi", meta=None, state=state
+    )
+    assert [(e.phase, e.action.id) for e in again] == [("started", "retry_3")]
+
+
 # ---------------------------------------------------------------------------
 # #1255 — Pi's run ends at agent_settled, not the first agent_end
 # ---------------------------------------------------------------------------
