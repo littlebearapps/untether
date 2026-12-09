@@ -15,7 +15,6 @@ from ...logging import get_logger
 from ...runners.run_options import CLAUDE_PLAN_AUTO_MODE, is_claude_prompting_mode
 from ...transport import RenderedMessage
 from ...utils.error_display import NO_CONFIG_PATH, redact_url_secrets
-from .. import settings_barrier
 from . import _antigravity_mode_text as agy_mode
 from ._permission_mode_text import (
     APPLY_TIMING_TEXT,
@@ -3685,12 +3684,6 @@ class ConfigCommand:
         return None
 
     async def handle(self, ctx: CommandContext) -> CommandResult | None:
-        if ctx.callback_query_id is None:
-            # #1528: a typed /config shows the change a `/model set` (etc.)
-            # sent just before it is still writing; taps stay instant.
-            await settings_barrier.wait_before(
-                ctx.message.channel_id, ctx.message.message_id
-            )
         page, action = parse_config_args(ctx.args_text)
 
         if page is None or page == "home":
