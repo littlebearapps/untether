@@ -172,6 +172,7 @@
 
 ### docs
 
+- integration row CX-21a now expects that Codex may still reach the web through a connected ChatGPT app with Web search Off: Off stops only Codex's own search, as the `/config` page already says [#1523](https://github.com/littlebearapps/untether/issues/1523)
 - the integration-testing playbook matches the rc10 attestation: AG-1's new sign-in notice, Write-based C2/C6 recipes (the dev bot has no WebFetch), R362-1468 timing from when the final is visible, a CX-5 limit that compacts once, Pi compaction (R362-1239) confirmed live, and both Q16 trigger-line forms; the 0.36.2rc11 scenarios are added [#1509](https://github.com/littlebearapps/untether/issues/1509)
 - integration row R362-1121a now checks log lines the journal actually shows [#1382](https://github.com/littlebearapps/untether/issues/1382)
 - FAQ and Claude runner notes on the Codex plugin's shared per-repo helper: when any Claude session in a repo ends, the plugin stops every other session's background Codex job there (an upstream bug, openai/codex-plugin-cc#671). The workaround is one git repo per project, or `codex exec` for long jobs [#1253](https://github.com/littlebearapps/untether/issues/1253)
