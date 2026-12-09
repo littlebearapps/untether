@@ -34,7 +34,15 @@ def tool_kind_and_title(
         display = relativize_command(str(command or tool_name))
         return "command", display
 
-    if name_lower in {"edit", "write", "notebookedit", "multiedit"}:
+    # #1520: OpenCode's apply_patch (GPT models) edits files too.
+    if name_lower in {
+        "edit",
+        "write",
+        "notebookedit",
+        "multiedit",
+        "apply_patch",
+        "patch",
+    }:
         path = tool_input_path(tool_input, path_keys=path_keys)
         if path:
             return "file_change", relativize_path(str(path))

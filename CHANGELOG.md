@@ -48,6 +48,8 @@
 
 ### fixes
 
+- OpenCode: a model OpenCode doesn't know is reported only as "Unexpected server error". When the chat has a `/model` override, the card now adds that the model may be the cause, how to check the id (`opencode models`) and that `/model clear` goes back to the default, instead of "send your message again". Pi's `Model "…" not found` gets a model hint too (`pi --list-models`, `/model clear`) [#1518](https://github.com/littlebearapps/untether/issues/1518)
+- OpenCode: `apply_patch` edits (OpenCode's file-edit tool for GPT models) now show as 📝 file-change rows listing the files, from OpenCode's own file list, instead of a 🔧 "Success. Updated the following files" row [#1520](https://github.com/littlebearapps/untether/issues/1520)
 - Antigravity Ask me: the gate now folds argument names per tool, so a `search_web` card no longer flags agy's `Query` as an unknown argument and an in-project `grep_search` stays on the safe list, whatever the process hash seed (it used to change at every restart) [#1526](https://github.com/littlebearapps/untether/issues/1526)
 - Antigravity: a shell command that exits non-zero now shows ✗ (with its exit code) on the progress card instead of ✓; agy reports the code only in the command's output text [#1527](https://github.com/littlebearapps/untether/issues/1527)
 - a retired plan card (Codex app-server or Antigravity Plan first, retired by `/new` or the next run) now loses its buttons within about a second instead of 5–20 s: the closing edit goes at keyboard priority [#1512](https://github.com/littlebearapps/untether/issues/1512)
