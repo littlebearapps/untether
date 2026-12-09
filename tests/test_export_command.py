@@ -655,7 +655,11 @@ def test_1516_export_redacts_url_secrets_in_errors_and_titles() -> None:
         token,
     )
     _record_export_event(
-        factory.completed_error(error=f"503 {url}", answer=f"503 {url}", resume=token),
+        factory.completed_error(
+            error=f"503 {url} key sk-rc12FAKEsecretKEY1234567890abcd",
+            answer=f"503 {url}",
+            resume=token,
+        ),
         token,
     )
     _, events, usage = _SESSION_HISTORY[(0, "sess-1516")]
@@ -663,6 +667,7 @@ def test_1516_export_redacts_url_secrets_in_errors_and_titles() -> None:
     as_json = json.dumps(events)
     for text in (md, as_json):
         assert "rc12FAKEtokenABC" not in text
+        assert "rc12FAKEsecretKEY" not in text  # credential-shaped, as on the card
         assert "status.example.invalid/check?token=" in text
 
 

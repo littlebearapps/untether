@@ -37,7 +37,7 @@ from ..runner import (
 )
 from ..schemas import pi as pi_schema
 from ..utils import engine_argv
-from ..utils.error_display import redact_url_secrets
+from ..utils.error_display import redact_error_secrets
 from ..utils.paths import get_run_base_dir
 from .run_options import get_run_options
 from .tool_actions import tool_kind_and_title
@@ -522,7 +522,7 @@ def translate_pi_event(
             retry_detail: dict[str, Any] = {}
             if error_message:
                 # #1516: provider text can quote a URL with a token in its query.
-                retry_detail["error"] = redact_url_secrets(error_message)
+                retry_detail["error"] = redact_error_secrets(error_message)
             out.append(
                 _action_event(
                     phase="started",
@@ -541,7 +541,7 @@ def translate_pi_event(
             state.retry_action_id = None
             state.retry_label = None
             final_error = (
-                redact_url_secrets(final_error) if final_error else final_error
+                redact_error_secrets(final_error) if final_error else final_error
             )
             if success:
                 retry_title = "retry succeeded"

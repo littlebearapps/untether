@@ -2043,14 +2043,14 @@ def _format_budget_suffix(alert: object) -> str:
 
 
 def _export_error(error: str | None) -> str | None:
-    """#1516: an engine's error text in /export, URL secrets masked as on the card."""
-    return redact_url_secrets(error) if error else error
+    """#1516: an engine's error text in /export, secrets masked as on the card."""
+    return redact_error_secrets(error) if error else error
 
 
 def _export_answer(answer: str | None, *, ok: bool | None) -> str | None:
     """#1516: a failed run's answer is usually the error text; a successful
     answer is the agent's own text, so its links stay as written."""
-    return redact_url_secrets(answer) if answer and ok is False else answer
+    return redact_error_secrets(answer) if answer and ok is False else answer
 
 
 def _record_export_event(
