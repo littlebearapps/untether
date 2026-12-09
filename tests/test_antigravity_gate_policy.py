@@ -775,6 +775,48 @@ def test_arguments_read_case_insensitively_like_agy() -> None:
     assert gate_policy.normalise_args(None) == ({}, None)
 
 
+_FOLD_PROBE = """
+import json, sys
+from pathlib import Path
+from untether.antigravity import gate_policy as g
+root = Path(sys.argv[1])
+web, _ = g.normalise_args({"Query": "x", "domain": "d"}, "search_web")
+grep, _ = g.normalise_args({"Query": "x", "SearchPath": str(root)}, "grep_search")
+print(json.dumps({
+    "web_flagged": "doesn't have" in g.preview("search_web", web, root=root),
+    "grep_keys": sorted(grep),
+    "grep_allowed": g.classify("grep_search", grep, root=root, conversation_id="c").allow,
+}))
+"""
+
+
+@pytest.mark.parametrize("seed", ["1", "2"])
+def test_query_folds_per_tool_whatever_the_hash_seed(seed: str, root: Path) -> None:
+    """#1526: grep_search has ``Query`` and search_web ``query``; which one a
+    global fold map picked depended on PYTHONHASHSEED (seeds 1 and 2 differ)."""
+    import json
+    import subprocess
+
+    out = subprocess.run(
+        [sys.executable, "-c", _FOLD_PROBE, str(root)],
+        env={**os.environ, "PYTHONHASHSEED": seed},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert json.loads(out) == {
+        "web_flagged": False,
+        "grep_keys": ["Query", "SearchPath"],
+        "grep_allowed": True,
+    }
+
+
+def test_query_fold_fallback_is_fixed() -> None:
+    """With no tool (edit chunks), a key shared by two spellings folds the
+    same way every run."""
+    assert gate_policy.normalise_args({"QUERY": "x"}) == ({"query": "x"}, None)
+
+
 @pytest.mark.parametrize(
     "path_text",
     [

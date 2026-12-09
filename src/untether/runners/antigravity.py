@@ -484,6 +484,9 @@ _BACKGROUND_TITLE_AFTER_S = 5.0
 # ``tool_info.error.message`` "context canceled", and names the task it
 # kills as ``<conversation id>/task-<step index>``.
 _CANCELLED_RE = re.compile(r"\bcancell?ed\b", re.IGNORECASE)
+# #1527: agy 1.5.27 ends a failed shell step DONE with no ``error``; the exit
+# code is only in ``tool_info.output`` (partial native, see the register).
+_SHELL_EXIT_RE = re.compile(r"^Command exited with code (-?\d{1,9})\.")
 _KILLED_TASK_RE = re.compile(r"(?:^|/)task-(\d+)$")
 # #1086: a ``schedule`` timer with a ``TimerCondition`` cut short by a message
 # (agy 1.3.5 output: "Timer cancelled early: its early-termination condition
@@ -4093,15 +4096,17 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         failed = su.state == "ERROR" or (
             err is not None and bool(err.message or err.type)
         )
-        end_status = _task_end_status(failed, err)
+        output = info.output if info is not None else None
+        exit_match = (
+            _SHELL_EXIT_RE.match(output)
+            if tool_name == "run_command" and isinstance(output, str)
+            else None
+        )
+        exit_code = int(exit_match.group(1)) if exit_match else None
+        end_status = _task_end_status(failed or bool(exit_code), err)
         if idx is not None:
             state.bg_steps.pop(idx, None)
-            self._task_step_ended(
-                state,
-                idx,
-                status=end_status,
-                output=info.output if info is not None else None,
-            )
+            self._task_step_ended(state, idx, status=end_status, output=output)
             if su.state == "ERROR":
                 self._track_subagents(state, idx, [], failed=True)
         if tool_name == "run_command":
@@ -4131,7 +4136,6 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 id=action.id, kind=action.kind, title=action.title, detail=detail
             )
             return [self._complete(action, state, ok=False, message=message)]
-        output = info.output if info is not None else None
         if (output is None or output == "") and (
             tool_name in _DENIABLE_TOOLS or tool_name.startswith("browser_")
         ):
@@ -4141,10 +4145,12 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if output is not None and output != "":
             text = _strip_cr(output if isinstance(output, str) else str(output))
             detail["output_preview"] = text[:_OUTPUT_PREVIEW_CHARS]
+        if exit_code is not None:
+            detail["exit_code"] = exit_code
         action = Action(
             id=action.id, kind=action.kind, title=action.title, detail=detail
         )
-        return [self._complete(action, state, ok=True)]
+        return [self._complete(action, state, ok=not exit_code)]
 
     @staticmethod
     def _collect_descendants(state: AntigravityStreamState) -> None:

@@ -1005,7 +1005,7 @@ class GateRun:
     ) -> dict[str, Any] | None:
         # Read the arguments the way agy (a Go program) does; arguments that
         # could mean two things are refused before anything else.
-        args, ambiguous = gate_policy.normalise_args(raw_args)
+        args, ambiguous = gate_policy.normalise_args(raw_args, tool)
         if args is None:
             self._decision_log("deny", "policy", step, tool=tool, source="ambiguous")
             logger.warning(
