@@ -245,6 +245,38 @@ async def test_reset_run_names_the_sandbox_full_auto_omits(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("trust", "config_sandbox", "sent"),
+    [
+        ("trusted", None, "workspace-write"),
+        ("untrusted", None, "read-only"),
+        ("trusted", "danger-full-access", "danger-full-access"),
+    ],
+)
+async def test_full_auto_resume_names_the_default_sandbox(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    trust: str,
+    config_sandbox: str | None,
+    sent: str,
+) -> None:
+    # #1521: Full auto resuming a thread last run under Safe / Ask before
+    # writes (not a plan thread) kept the saved read-only sandbox.
+    assert THREAD not in gate._PLAN_THREADS
+    config: dict[str, Any] = {"projects": {str(project): {"trust_level": trust}}}
+    if config_sandbox:
+        config["sandbox_mode"] = config_sandbox
+    fake = Fake(tmp_path, config=config)
+    await _run(_runner(fake), resume=_RESUME)
+    assert fake.requests("thread/resume")[0]["sandbox"] == sent
+    # A fresh thread still leaves the sandbox to Codex.
+    fake2 = _fake(tmp_path, "fresh", config=config)
+    await _run(_runner(fake2))
+    assert "sandbox" not in fake2.requests("thread/start")[0]
+
+
+@pytest.mark.anyio
 async def test_stable_resume_echo_plan_adds_row_and_marks_thread(
     tmp_path: Path, project: Path, gate_calls: list[str]
 ) -> None:
@@ -313,7 +345,29 @@ async def test_plan_item_is_final_answer(
     done3 = _completed(
         await _run(_runner(fake3), options=EngineRunOptions(permission_mode="plan"))
     )
-    assert done3.answer == "the answer"
+    # #1522: a sentence before the plan must not drop the plan from the final.
+    assert done3.answer == "the answer\n\n" + _PLAN_TEXT
+    fake4 = _fake(
+        tmp_path,
+        "d",
+        messages=[["Here is my plan.", None]],
+        notifications=[_plan_item_frame()],
+    )
+    done4 = _completed(
+        await _run(_runner(fake4), options=EngineRunOptions(permission_mode="plan"))
+    )
+    assert done4.answer == "Here is my plan.\n\n" + _PLAN_TEXT
+    # A message that already quotes the plan isn't doubled.
+    fake5 = _fake(
+        tmp_path,
+        "e",
+        messages=[["Plan:\n" + _PLAN_TEXT, "final_answer"]],
+        notifications=[_plan_item_frame()],
+    )
+    done5 = _completed(
+        await _run(_runner(fake5), options=EngineRunOptions(permission_mode="plan"))
+    )
+    assert done5.answer == "Plan:\n" + _PLAN_TEXT
 
 
 @pytest.mark.anyio
