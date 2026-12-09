@@ -295,6 +295,7 @@ Detailed protocol specs and event cheatsheets for each integration:
 | Claude runner spec | `docs/reference/runners/claude/runner.md` | CLI invocation, stream-json protocol, control channel, permission modes |
 | Claude stream-json | `docs/reference/runners/claude/stream-json-cheatsheet.md` | JSONL event shapes (`system`, `assistant`, `user`, `result`) with examples |
 | Claude event mapping | `docs/reference/runners/claude/untether-events.md` | Claude JSONL → Untether event translation rules |
+| Codex runner | `docs/reference/runners/codex/runner.md` | Transports (exec vs app-server), approvals and tiers, plan mode, live sessions and steer, drift probe and support gate, native-vs-custom register |
 | Codex exec-json | `docs/reference/runners/codex/exec-json-cheatsheet.md` | Thread/item/turn JSONL event shapes with examples |
 | Codex event mapping | `docs/reference/runners/codex/untether-events.md` | Codex JSONL → Untether event translation rules |
 | OpenCode runner spec | `docs/reference/runners/opencode/runner.md` | CLI invocation, step-based event model, session IDs |
@@ -310,7 +311,7 @@ Detailed protocol specs and event cheatsheets for each integration:
 | AMP stream-json (⚠️ deprecated) | `docs/reference/runners/amp/stream-json-cheatsheet.md` | JSONL event shapes (`system`, `assistant`, `user`, `result`) |
 | AMP event mapping (⚠️ deprecated) | `docs/reference/runners/amp/untether-events.md` | AMP JSONL → Untether event translation rules |
 | Antigravity runner | `docs/reference/runners/antigravity/runner.md` | Google terms note, sign-in routes, invocation, `/continue`, permission modes (Workspace, Plan first, Ask me, Full access), planted-config tripwire, Untether's agy gate (install, questions, steer), errors, quota, credits and the quota line, context use, `/export`, effort, background wait and background rows, native vs custom register |
-| Antigravity stream-json | `docs/reference/runners/antigravity/stream-json-cheatsheet.md` | agy 1.3.x event shapes (tested against 1.4.0) with real examples (`init`, `step_update`, `result`, `command_result`) |
+| Antigravity stream-json | `docs/reference/runners/antigravity/stream-json-cheatsheet.md` | agy 1.3.x–1.5.x event shapes with real examples (`init`, `step_update`, `result`, `command_result`) |
 | Antigravity event mapping | `docs/reference/runners/antigravity/untether-events.md` | agy JSONL → Untether event translation rules, pre-spawn refusals, background task map |
 | Telegram transport | `docs/reference/transports/telegram.md` | Bot API client, outbox/rate-limiting, voice transcription, forum topics |
 | Workflow modes | `docs/reference/modes.md` | Assistant, workspace, handoff — settings, commands, mode-agnostic features |

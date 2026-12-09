@@ -2,7 +2,7 @@
 
 Telegram bridge for AI coding agents. Control Claude Code, Codex, OpenCode, Pi, and Antigravity CLI (v0.36.1+, engine id `antigravity`, never `gemini`) from your phone (Gemini CLI and Amp are deprecated and unsupported — when a sweep breaks them, xfail/skip the test rather than fixing the runner) or any device — agents run on your machine in the background while you're away from the terminal. Features interactive permissions, voice input, cost tracking, and live progress streaming.
 
-Engine parity roadmap: v0.36.1 Antigravity (#558), v0.36.2 Codex app-server (#960–#968), v0.36.3 OpenCode ACP (#969–#974).
+Engine parity roadmap: v0.36.1 Antigravity (#558, shipped), v0.36.2 Codex app-server (#1112), v0.36.3 OpenCode ACP (#971–#974).
 OpenCode support means the 1.x CLI (npm `opencode-ai`); 2.x (`@opencode/cli`) is refused before spawning (#970).
 Website: https://untether.cc · Help centre (user docs, synced flat from `docs/` on `master`): `https://littlebearapps.com/help/untether/<file-stem>/`
 
@@ -39,7 +39,7 @@ Every run MUST emit exactly:
 2. `ActionEvent(s)` — zero or more
 3. `CompletedEvent` — exactly once, always final
 
-Exception (Claude live sessions, #776): after `CompletedEvent` a runner that keeps its process live may emit later turns as `TurnEvent(started) → ActionEvent* → TurnEvent(completed)` segments. Never a second `CompletedEvent`. See `.claude/rules/runner-development.md`.
+Exception (live sessions: Claude #776, Codex app-server #964, Antigravity `[antigravity] live_sessions` #977): after `CompletedEvent` a runner that keeps its process live may emit later turns as `TurnEvent(started) → ActionEvent* → TurnEvent(completed)` segments. Never a second `CompletedEvent`. See `.claude/rules/runner-development.md`.
 
 Use `EventFactory` for event construction. Never construct event dataclasses directly.
 
@@ -70,14 +70,14 @@ uv run pytest tests/test_*.py -x # specific file
 | `/cancel` | Stop the running agent (an idle live session is closed; pending `/at` runs and loops are dropped too) |
 | `/agent` | Show or set engine for this chat |
 | `/model` | Override the model for an engine |
-| `/planmode` | Set Claude Code permission mode (on/plan-auto/auto/off); in an Antigravity chat `on` = Plan first, `off` = Workspace |
+| `/planmode` | Set Claude Code permission mode (on/plan-auto/auto/off); in an Antigravity chat `on` = Plan first, `off` = Workspace; Codex: `on`/`plan-auto`/`off` on the app-server transport only |
 | `/usage` | Claude subscription quota; Antigravity quota groups and AI credits; other engines: the last session's tokens |
 | `/stats` | Per-engine session statistics (today/week/all-time) |
 | `/auth` | Codex device re-authentication |
 | `/export` | Export session transcript |
 | `/browse` | Browse project files |
 | `/config` | Interactive settings menu |
-| `/steer` / `/queue` | Claude, or Antigravity with Untether's agy plugin: steer a follow-up into the running session, or queue it (bare form sets the chat/topic default) |
+| `/steer` / `/queue` | Claude, Codex on the app-server transport, or Antigravity with Untether's agy plugin: steer a follow-up into the running session, or queue it (bare form sets the chat/topic default) |
 | `/verbose` | Toggle verbose progress mode |
 | `/restart` | Gracefully restart Untether |
 

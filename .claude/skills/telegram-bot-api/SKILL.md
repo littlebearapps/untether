@@ -69,7 +69,7 @@ Permission requests and plan mode buttons use Telegram inline keyboards:
 - Callback data format: `<prefix>:<action>:<id>` (max 64 bytes)
 - Must call `answerCallbackQuery` promptly to clear the spinner
 - Early answering: set `answer_early = True` on the backend to clear the spinner immediately with a toast
-- `approval_originator_only` (#388, opt-in): a `claude_control:` / `aq:` tap from anyone but the run's originator gets `answerCallbackQuery` with "Only the person who started this run can answer this." and is dropped — checked before the early answer (`telegram/approval_originator.py`)
+- `approval_originator_only` (#388, opt-in): a `claude_control:` / `ia:` / `aq:` / `agy_plan:` tap from anyone but the run's originator gets `answerCallbackQuery` with "Only the person who started this run can answer this." and is dropped — checked before the early answer (`telegram/approval_originator.py`)
 
 ## Long polling (`getUpdates`)
 

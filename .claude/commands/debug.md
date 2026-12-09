@@ -13,9 +13,7 @@ verification spec).
 
 User input: `$ARGUMENTS`
 
-This command is project-scoped to Untether. It is **not** the generic
-`/debug <issue>` shipped in the user's global `~/.claude/commands/debug.md`;
-project commands take precedence when invoked from inside `/home/nathan/untether`.
+This command is project-scoped to Untether (there is no global `/debug` command).
 
 ## Companion files (canonical references)
 

@@ -12,7 +12,7 @@ npm i -g opencode-ai@1
 ### Supported versions
 
 Untether supports the **OpenCode 1.x CLI** (npm package `opencode-ai`;
-tested on 1.14–1.18). **OpenCode 2.x** (the separate npm package
+tested on 1.14–1.19). **OpenCode 2.x** (the separate npm package
 `@opencode/cli`, which also installs a binary called `opencode`) is **not
 supported yet**: its `run` command sends prompts to a shared per-user
 background service unless `--standalone` is passed, which would put the agent
@@ -56,8 +56,8 @@ instead (it also labels the `🏷` footer).
 
 `[opencode]` has no `extra_args` or permission-mode setting: OpenCode runs
 non-interactively, and approvals, plan mode, AskUserQuestion, live sessions and
-steer are Claude Code features (Antigravity CLI has its own, see its
-runner reference).
+steer are Claude Code features (Codex's app-server transport and Antigravity CLI
+have their own, see their runner references).
 
 ## Permissions in `opencode run`
 

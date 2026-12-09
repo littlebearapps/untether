@@ -68,7 +68,7 @@ class Runner(Protocol):
 type UntetherEvent = StartedEvent | ActionEvent | CompletedEvent | TurnEvent
 ```
 
-Every run emits: `StartedEvent` (once) -> `ActionEvent`s (zero+) -> `CompletedEvent` (once). A Claude live session (#776) may follow it with `TurnEvent(started) -> ActionEvent* -> TurnEvent(completed)` segments, delivered by `FollowupTurnRouter` as separate Telegram messages.
+Every run emits: `StartedEvent` (once) -> `ActionEvent`s (zero+) -> `CompletedEvent` (once). A live session (Claude #776, Codex app-server #964, opt-in Antigravity #977) may follow it with `TurnEvent(started) -> ActionEvent* -> TurnEvent(completed)` segments, delivered by `FollowupTurnRouter` as separate Telegram messages.
 
 ### RunnerBridge (`runner_bridge.py`)
 
@@ -147,6 +147,7 @@ permission_mode = "plan"
 
 [codex]
 profile = "Codex"
+transport = "exec"   # or "app-server" (#962)
 
 [projects.untether]
 path = "/home/nathan/untether"
@@ -229,7 +230,7 @@ Discovery: `importlib.metadata.entry_points(group="untether.engine_backends")`
 | `claude_control.py` | Approve/Deny/Discuss handlers, outline-gate wiring; `IaControlCommand` (`ia:`) answers engine-neutral cards (#960), e.g. Antigravity's Ask me approvals incl. `always` |
 | `antigravity_plan.py` | Antigravity Plan first card: Approve Plan / Deny / Let's discuss (`agy_plan:<action>:<id>`, #981) |
 | `planmode.py` | `/planmode` toggle |
-| `usage.py` | `/usage` — Claude subscription quota; Antigravity quota groups + AI credits (#979); token totals for other engines (#417) |
+| `usage.py` | `/usage` — Claude subscription quota; Codex plan quota via a zero-token app-server read (#966); Antigravity quota groups + AI credits (#979); token totals for other engines (#417) |
 | `model.py` | `/model` override |
 | `reasoning.py` | `/reasoning` override |
 | `listen.py` | `/listen` (formerly `/trigger`, still accepted) — all-messages vs mentions-only |

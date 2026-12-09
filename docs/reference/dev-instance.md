@@ -88,9 +88,9 @@ Integration tests        Merge to dev → TestPyPI         PR dev → master, me
 
 ### Enter staging
 
-1. Bump version in `pyproject.toml` to `X.Y.Zrc1` (no changelog entry needed)
+1. Bump version in `pyproject.toml` to `X.Y.Zrc1` (no changelog heading of its own; entries sit under `## vX.Y.Z (unreleased)`)
 2. Run `uv lock` to sync lockfile
-3. Commit on a feature branch: `chore: staging X.Y.Zrc1`
+3. Commit on a feature branch: `chore(release): X.Y.Zrc1` (or fold it into the batch PR titled `rcN: … — X.Y.ZrcN`)
 4. PR to `dev` and merge — push to `dev` auto-publishes to TestPyPI via CI
 5. Wait for CI to pass
 6. Install on staging bot:
@@ -113,7 +113,7 @@ Integration tests        Merge to dev → TestPyPI         PR dev → master, me
 ### Promote to release (single-gate flow)
 
 1. Bump to `X.Y.Z` in `pyproject.toml` (drop the rc suffix)
-2. Add full changelog entry covering all changes since last stable release
+2. Date the `## vX.Y.Z (unreleased)` CHANGELOG heading (the entries were logged as each fix landed)
 3. Run `uv lock`, commit to `dev` (`/pr-main X.Y.Z` does steps 1–4)
 4. PR `dev` → `master`. Nathan approves the release and either squash-merges it or says go for `/pr-main X.Y.Z --merge` (the guard asks him to confirm, [#917](https://github.com/littlebearapps/untether/issues/917)) — **his approval is the single release gate**
 5. `auto-tag-on-master.yml` detects the stable version and creates `vX.Y.Z`, then dispatches `release.yml` against the tag ([#376](https://github.com/littlebearapps/untether/issues/376); a tag pushed by the workflow token would not trigger it), which runs full CI, publishes to PyPI via OIDC, and creates the GitHub Release. **No manual tag, no PyPI environment approval.**
@@ -133,8 +133,8 @@ This reinstalls the last stable PyPI version.
 ### Conventions
 
 - **rc versions are NOT git-tagged** — avoids triggering `release.yml`
-- **No changelog for rc** — changelog is written once for the final release
-- **Commit message**: `chore: staging X.Y.ZrcN`
+- **No changelog heading per rc** — entries accumulate under the line's `## vX.Y.Z (unreleased)` heading, dated at the release merge
+- **Commit message**: `chore(release): X.Y.ZrcN` for a bare bump; rc batch PRs squash-merge as `rcN: <summary> — X.Y.ZrcN (#issues…)`
 - **Issue watcher** works identically during staging (monitors the same staging service)
 - **`validate_release.py`** skips changelog validation for pre-release versions
 

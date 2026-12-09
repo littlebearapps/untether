@@ -1,4 +1,4 @@
-Below is a concrete implementation spec for the **Anthropic Claude Code (“claude” CLI / Agent SDK runtime)** runner, first shipped in Untether v0.3.0 and kept current with the code (v0.36.0). The "Code changes", "Test plan" and checklist sections further down are the original v0.3.0 spec; where they differ from the sections above, the code and the sections above win.
+Below is a concrete implementation spec for the **Anthropic Claude Code (“claude” CLI / Agent SDK runtime)** runner, first shipped in Untether v0.3.0 and kept current with the code. The "Code changes", "Test plan" and checklist sections further down are the original v0.3.0 spec; where they differ from the sections above, the code and the sections above win.
 
 ---
 
@@ -53,7 +53,7 @@ Untether supports two modes:
 
 **Non-interactive (`-p` mode):** Claude Code can require tool approvals but Untether cannot answer interactive prompts. Users must preconfigure permissions via `--allowedTools` or Claude Code settings. ([Claude Code][2])
 
-**Interactive (permission mode):** When `permission_mode` is set (e.g. `plan` or `auto`), Untether uses `--permission-mode <mode> --permission-prompt-tool stdio` to establish a bidirectional control channel over stdin/stdout. Claude Code emits `control_request` events for tool approvals and plan mode exits; Untether responds with `control_response` (approve/deny; a deny carries a `message` the model sees). This uses a PTY (`pty.openpty()`) to prevent stdin deadlock.
+**Interactive (permission mode):** When `permission_mode` is set (e.g. `plan` or `auto`), Untether uses `--permission-mode <mode> --permission-prompt-tool stdio` to establish a bidirectional control channel over stdin/stdout. Claude Code emits `control_request` events for tool approvals and plan mode exits; Untether responds with `control_response` (approve/deny; a deny carries a `message` the model sees). Stdin is a pipe kept open for those responses; only the legacy `-p` path (no permission mode) uses a PTY (`pty.openpty()`).
 
 Key control channel features:
 * Session registries (`_SESSION_STDIN`, `_REQUEST_TO_SESSION`) for concurrent session support. The request, claim and question registries live in the engine-neutral `src/untether/interactive/` package ([#960](https://github.com/littlebearapps/untether/issues/960)); `runners.claude` re-exports the same objects, and `ClaudeResponder` (the registry's default responder) writes the `control_response`

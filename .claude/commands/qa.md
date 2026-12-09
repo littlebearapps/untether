@@ -78,7 +78,7 @@ one down for docs/trivials.
 ## Reuse map (do not duplicate)
 
 - `docs/reference/integration-testing.md` — the tier definitions (U1–U10, C1–C7,
-  T1–T11, B/S stress), the engine chat IDs, and the "Changed area → required
+  T1–T11, the Codex app-server CX tier, B/S stress), the engine chat IDs, and the "Changed area → required
   tiers" table. **Implement it; do not restate the tiers here.**
 - Telegram MCP: `send_message`, `get_history`/`get_messages`,
   `list_inline_buttons`, `press_inline_button`, `reply_to_message`, `send_voice`,
