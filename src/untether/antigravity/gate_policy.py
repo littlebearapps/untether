@@ -48,6 +48,7 @@ import stat
 import sys
 import unicodedata
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -217,7 +218,15 @@ _KNOWN_KEYS: frozenset[str] = frozenset(
         "enable_subagent_tools",
     }
 )
-_KNOWN_BY_FOLD = {key.casefold(): key for key in _KNOWN_KEYS}
+
+
+def _fold_map(keys: Iterable[str]) -> dict[str, str]:
+    # Sorted, so a fold shared by two spellings ("Query"/"query") resolves the
+    # same way in every process, whatever PYTHONHASHSEED is (#1526).
+    return {key.casefold(): key for key in sorted(keys)}
+
+
+_KNOWN_BY_FOLD = _fold_map(_KNOWN_KEYS)
 # Shown on a card only as agy's words, never as what runs.
 _DESCRIPTIVE_KEYS = frozenset(
     {*_META_KEYS, "Description", "Instruction", "explanation", "Complexity"}
@@ -443,16 +452,20 @@ def path_values(args: Any) -> list[Any] | None:
     return found
 
 
-def normalise_args(args: Any) -> tuple[dict[str, Any] | None, str | None]:
+def normalise_args(
+    args: Any, tool: str | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
     """Tool arguments as agy reads them, or ``(None, why)`` when that is
     ambiguous. Go's JSON decoder matches field names case-insensitively, so
     ``commandline`` *is* ``CommandLine`` to agy; two keys that fold to the
     same name (or any key that isn't plain ASCII, where folding rules
-    differ) could mean either value, and are refused."""
+    differ) could mean either value, and are refused. Names take *tool*'s
+    own spelling first (grep_search ``Query``, search_web ``query``)."""
     if args is None:
         return {}, None
     if not isinstance(args, dict):
         return None, "the arguments aren't a JSON object"
+    own = _TOOL_FOLDS.get(tool or "", {})
     out: dict[str, Any] = {}
     seen: dict[str, str] = {}
     for key, value in args.items():
@@ -462,7 +475,7 @@ def normalise_args(args: Any) -> tuple[dict[str, Any] | None, str | None]:
         if fold in seen:
             return None, f"{seen[fold]!r} and {key!r} name the same argument"
         seen[fold] = key
-        out[_KNOWN_BY_FOLD.get(fold, key)] = value
+        out[own.get(fold) or _KNOWN_BY_FOLD.get(fold, key)] = value
     for list_key in _CHUNK_LISTS:
         chunks = out.get(list_key)
         if not isinstance(chunks, list):
@@ -997,6 +1010,15 @@ _TOOL_KEYS: dict[str, tuple[str, ...]] = {
         "name",
         "Description",
     ),
+}
+# Each tool's own argument names, for :func:`normalise_args` (#1526).
+_TOOL_FOLDS: dict[str, dict[str, str]] = {
+    tool: _fold_map(keys)
+    for tool, keys in (
+        *_SAFE_KEYS.items(),
+        *_TOOL_KEYS.items(),
+        ("run_command", _RUN_COMMAND_KEYS),
+    )
 }
 # Tools whose schema isn't known (agy 1.3.4 doesn't offer them to its
 # default agent): the arguments that most likely say what runs come first.
