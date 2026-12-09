@@ -106,8 +106,10 @@ Expose a module-level `BACKEND = EngineBackend(...)`.
 The runner should launch Pi in headless JSON mode:
 
 ```text
-pi [extra_args] --print --mode json [--provider <provider>] [--model <model>] --session <session.jsonl> <prompt>
+pi [extra_args] --print --mode json [--provider <provider>] [--model <model>] [--thinking <level>] --session <session.jsonl> <prompt>
 ```
+
+`--thinking` carries the chat's `/reasoning` level ([#1519](https://github.com/littlebearapps/untether/issues/1519)): Pi 1.7.0 accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and Untether offers exactly those. It is passed on new, resumed and `/continue` runs (Pi applies an explicit `--thinking` to a resumed session too). A model id with a `:<level>` suffix (`sonnet:high`) still works, but Pi gives an explicit `--thinking` precedence over the suffix, so a `/reasoning` level wins; clear it with `/reasoning clear` to use the suffix. The level also appears in the footer.
 
 The model and session token stay separate tokens: Pi's own parser (0.78.0) has no `--model=` / `--session=` form and takes the next token as the value unconditionally. Untether still refuses a dash-leading value or one with control characters before spawning ([#1034](https://github.com/littlebearapps/untether/issues/1034)).
 

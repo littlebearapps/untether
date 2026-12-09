@@ -274,8 +274,8 @@ def _expected() -> dict[tuple[str, str], frozenset[str]]:
     )
     table[("dp", "claude")] = frozenset({_u("interactive-approval", "diff-previews")})
     table[("loop", "claude")] = frozenset({_u("schedule-tasks", "loop-mode")})
-    # antigravity: its Effort page ships with #558 phase 05.
-    for engine in ("claude", "codex", "antigravity"):
+    # antigravity: its Effort page ships with #558 phase 05; opencode #1519.
+    for engine in ("claude", "codex", "antigravity", "opencode"):
         table[("rs", engine)] = frozenset(
             {_u("model-reasoning", "set-reasoning-level")}
         )

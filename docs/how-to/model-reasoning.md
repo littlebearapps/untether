@@ -76,10 +76,12 @@ Valid levels depend on the engine:
 - **Claude Code**: `low`, `medium`, `high`, `xhigh`, `max` (passed as `--effort`)
 - **Codex CLI**: the levels the chat's model lists — `low`, `medium`, `high`, `xhigh`, and on most models `max` and `ultra` — see [Codex reasoning](#codex-reasoning)
 - **Antigravity CLI**: `low`, `medium`, `high`, `xhigh`, `max` (passed as `--effort`), narrowed to what the chat's model accepts — see [Antigravity effort](#antigravity-effort)
+- **Pi**: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (passed as `--thinking`). If your model id also ends in a thinking suffix (`sonnet:high`), the level you set here wins: Pi gives `--thinking` precedence ([#1519](https://github.com/littlebearapps/untether/issues/1519)).
+- **OpenCode**: a model variant (passed as `opencode run --variant`). Variant names depend on the provider and model, so Untether suggests the common ones (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and passes any other name through unchecked. A name can't contain spaces or start with a dash. OpenCode decides what an unknown variant does for your model ([#1519](https://github.com/littlebearapps/untether/issues/1519)).
 
 `minimal` was removed for Codex in v0.36.0: no current Codex model supports it, and it fails alongside Codex's default web search. A saved `minimal` is ignored with a one-line note on each run, and the run uses the engine default until you pick another level.
 
-Other engines (OpenCode, Pi, and the deprecated Gemini CLI and Amp) ignore this setting.
+The deprecated Gemini CLI and Amp ignore this setting.
 
 ### Codex reasoning
 

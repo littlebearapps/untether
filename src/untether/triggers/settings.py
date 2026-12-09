@@ -258,6 +258,7 @@ class TriggerRunOptions(BaseModel):
         from ..telegram.engine_overrides import (
             REASONING_LEVELS,
             allowed_reasoning_levels,
+            reasoning_level_allowed,
             supports_reasoning,
         )
 
@@ -268,9 +269,11 @@ class TriggerRunOptions(BaseModel):
                     f"reasoning is not supported for engine {self.engine!r}"
                 )
             allowed = allowed_reasoning_levels(self.engine)
+            ok = reasoning_level_allowed(self.engine, level)  # #1519: OpenCode
         else:
             allowed = REASONING_LEVELS
-        if level not in allowed:
+            ok = level in allowed
+        if not ok:
             where = f"engine {self.engine!r}" if self.engine else "any engine"
             raise ValueError(
                 f"unknown reasoning {self.reasoning!r} for {where}; "

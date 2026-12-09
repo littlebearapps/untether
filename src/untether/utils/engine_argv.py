@@ -26,6 +26,11 @@ could add a flag to a run. Two defences:
 2. ``joined`` emits ``--flag=value`` for the CLIs that parse it, so the value
    can never be re-read as a flag even if a check is loosened later.
 
+#1519: a reasoning level (``/reasoning set``) reaches Pi as ``--thinking``
+and OpenCode as ``--variant``. OpenCode's variant names are provider-specific
+(no list to check against), so ``check_reasoning`` applies the same token
+rules with a shorter bound.
+
 Model ids stay free-form otherwise (``provider/model``, ``opus[1m]``,
 ``@cf/…``, ``name:tag``): the engine rejects unknown names itself.
 Antigravity keeps its own stricter per-flag allow-list in
@@ -46,13 +51,16 @@ __all__ = [
     "MAX_RESUME_CHARS",
     "EngineArgvError",
     "check_model",
+    "check_reasoning",
     "check_resume",
     "joined",
     "model_problem",
+    "reasoning_problem",
     "safe_preview",
 ]
 
 MAX_MODEL_CHARS = 256
+MAX_REASONING_CHARS = 64
 # Pi resumes by session-file path, so this is a path-sized bound.
 MAX_RESUME_CHARS = 4096
 
@@ -123,6 +131,21 @@ def check_model(value: Any) -> str:
     reason = _reason(value, max_chars=MAX_MODEL_CHARS, allow_spaces=False)
     if reason is not None:
         raise EngineArgvError("model", reason)
+    return value
+
+
+def reasoning_problem(value: Any) -> str | None:
+    """Why *value* can't be a reasoning level / variant name; None when it can."""
+    reason = _reason(value, max_chars=MAX_REASONING_CHARS, allow_spaces=False)
+    return None if reason is None else _REASON_TEXT[reason]
+
+
+def check_reasoning(value: Any) -> str:
+    """*value* if it is a usable reasoning level / variant name, else
+    ``EngineArgvError`` (#1519)."""
+    reason = _reason(value, max_chars=MAX_REASONING_CHARS, allow_spaces=False)
+    if reason is not None:
+        raise EngineArgvError("reasoning", reason)
     return value
 
 

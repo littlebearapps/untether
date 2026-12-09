@@ -337,7 +337,8 @@ def test_no_engine_offers_minimal() -> None:
     )
 
     assert "minimal" not in REASONING_LEVELS
-    for engine in REASONING_SUPPORTED_ENGINES:
+    # #1519: Pi and OpenCode take `minimal` natively; only Codex retired it.
+    for engine in REASONING_SUPPORTED_ENGINES - {"pi", "opencode"}:
         assert "minimal" not in allowed_reasoning_levels(engine), engine
 
 
@@ -490,8 +491,21 @@ def test_antigravity_supports_reasoning_for_cron_validation() -> None:
     )
 
     assert supports_reasoning("antigravity") is True
-    # Nobody else joined or left.
-    assert frozenset({"claude", "codex", "antigravity"}) == REASONING_SUPPORTED_ENGINES
+    # Nobody else joined or left (#1519 added Pi and OpenCode).
+    assert (
+        frozenset({"claude", "codex", "antigravity", "pi", "opencode"})
+        == REASONING_SUPPORTED_ENGINES
+    )
+
+
+def test_1519_pi_levels_and_opencode_free_form() -> None:
+    from untether.telegram.engine_overrides import reasoning_level_allowed
+
+    assert reasoning_level_allowed("pi", "off")
+    assert not reasoning_level_allowed("pi", "ultra")
+    assert reasoning_level_allowed("opencode", "any-provider-variant")
+    assert not reasoning_level_allowed("opencode", "--version")
+    assert not reasoning_level_allowed("opencode", "a b")
 
 
 def test_antigravity_defaults_never_read_agy_settings() -> None:

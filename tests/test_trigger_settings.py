@@ -356,9 +356,38 @@ class TestCronModelReasoning:
                 id="x",
                 schedule="* * * * *",
                 prompt="Hi",
-                engine="opencode",
+                engine="gemini",
                 reasoning="high",
             )
+
+    def test_1519_pi_and_opencode_reasoning(self):
+        """#1519: Pi takes its `--thinking` levels; OpenCode any safe variant."""
+        for engine, level in (("pi", "off"), ("pi", "minimal"), ("opencode", "max")):
+            c = CronConfig(
+                id="x",
+                schedule="* * * * *",
+                prompt="Hi",
+                engine=engine,
+                reasoning=level,
+            )
+            assert c.reasoning == level
+        c = CronConfig(
+            id="x",
+            schedule="* * * * *",
+            prompt="Hi",
+            engine="opencode",
+            reasoning="Custom-Variant",
+        )
+        assert c.reasoning == "custom-variant"
+        for engine, level in (("pi", "ultra"), ("opencode", "-x")):
+            with pytest.raises(ValidationError, match="allowed values"):
+                CronConfig(
+                    id="x",
+                    schedule="* * * * *",
+                    prompt="Hi",
+                    engine=engine,
+                    reasoning=level,
+                )
 
     def test_743_reasoning_engine_unset_uses_global_table(self):
         c = CronConfig(id="x", schedule="* * * * *", prompt="Hi", reasoning="high")

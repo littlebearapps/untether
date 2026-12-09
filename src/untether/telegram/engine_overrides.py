@@ -7,14 +7,20 @@ import msgspec
 
 from ..runners.codex_reads import CODEX_REASONING_VOCAB
 from ..runners.run_options import EngineRunOptions
+from ..utils.engine_argv import reasoning_problem
 
 OverrideSource = Literal["topic_override", "chat_default", "default"]
 
 # Fallback for engines without an entry below (they don't support reasoning).
-# #416: no `minimal` — every allowed tuple must only hold levels that have a
-# /config button.
+# #416: every allowed tuple must only hold levels that have a /config button.
 REASONING_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
-REASONING_SUPPORTED_ENGINES = frozenset({"claude", "codex", "antigravity"})
+REASONING_SUPPORTED_ENGINES = frozenset(
+    {"claude", "codex", "antigravity", "pi", "opencode"}
+)
+# #1519: OpenCode's `run --variant` names are provider-specific and there is
+# no list to check against, so any safe token passes (its tuple below is only
+# the suggestions /reasoning and /config show).
+FREE_FORM_REASONING_ENGINES = frozenset({"opencode"})
 
 _ENGINE_REASONING_LEVELS: dict[str, tuple[str, ...]] = {
     "claude": ("low", "medium", "high", "xhigh", "max"),
@@ -30,6 +36,11 @@ _ENGINE_REASONING_LEVELS: dict[str, tuple[str, ...]] = {
     # `agy -p /effort` probe. Pinned by test_antigravity_cli_schema_drift.py
     # (::test_effort_values_superset, ::test_default_model_efforts).
     "antigravity": ("low", "medium", "high", "xhigh", "max"),
+    # #1519: Pi 1.7.0 `--thinking` (VALID_THINKING_LEVELS in its cli/args.js).
+    "pi": ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
+    # #1519: suggestions only (FREE_FORM_REASONING_ENGINES): the effort names
+    # OpenCode 1.19.6's bundled model catalogue uses.
+    "opencode": ("minimal", "low", "medium", "high", "xhigh", "max"),
 }
 
 # What /config offers for agy when the `-p /effort` probe can't answer.
@@ -362,6 +373,14 @@ def supports_reasoning(engine: str) -> bool:
     return engine in REASONING_SUPPORTED_ENGINES
 
 
+def reasoning_level_allowed(engine: str, level: str) -> bool:
+    """Engine-wide check of a level (Codex's per-model narrowing is separate).
+    #1519: OpenCode takes any safe token as a provider-specific variant."""
+    if engine in FREE_FORM_REASONING_ENGINES:
+        return reasoning_problem(level) is None
+    return level in allowed_reasoning_levels(engine)
+
+
 def drop_unsupported_reasoning(
     engine: str, options: EngineRunOptions | None
 ) -> EngineRunOptions | None:
@@ -379,12 +398,11 @@ def drop_unsupported_reasoning(
         return options
     if not supports_reasoning(engine):
         return options
-    allowed = (
-        codex_reasoning_levels(options.model)
+    if (
+        options.reasoning in codex_reasoning_levels(options.model)
         if engine == "codex"
-        else allowed_reasoning_levels(engine)
-    )
-    if options.reasoning in allowed:
+        else reasoning_level_allowed(engine, options.reasoning)
+    ):
         return options
     return replace(options, reasoning=None, ignored_reasoning=options.reasoning)
 

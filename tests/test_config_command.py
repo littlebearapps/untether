@@ -2605,7 +2605,9 @@ class TestReasoning:
         assert "minimal not supported" in text
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize("engine", ["claude", "codex", "antigravity"])
+    @pytest.mark.parametrize(
+        "engine", ["claude", "codex", "antigravity", "pi", "opencode"]
+    )
     async def test_reasoning_page_renders_every_allowed_level(self, tmp_path, engine):
         """Guards the `_LEVEL_BUTTON_MAP[level]` lookup against tuple edits."""
         from untether.telegram.engine_overrides import (
@@ -2643,7 +2645,72 @@ class TestReasoning:
     def test_reasoning_supported_engines_all_parametrised(self):
         from untether.telegram.engine_overrides import REASONING_SUPPORTED_ENGINES
 
-        assert set(REASONING_SUPPORTED_ENGINES) == {"claude", "codex", "antigravity"}
+        assert set(REASONING_SUPPORTED_ENGINES) == {
+            "claude",
+            "codex",
+            "antigravity",
+            "pi",
+            "opencode",
+        }
+
+    @pytest.mark.anyio
+    async def test_reasoning_page_pi_levels(self, tmp_path):
+        """#1519: Pi's own `--thinking` levels, including off and minimal."""
+        cmd = ConfigCommand()
+        ctx = _make_ctx(
+            args_text="rs",
+            text="config:rs",
+            config_path=tmp_path / "prefs.json",
+            default_engine="pi",
+        )
+        await cmd.handle(ctx)
+        msg = _last_edit_msg(ctx)
+        data = _buttons_data(msg)
+        assert "config:rs:off" in data
+        assert "config:rs:mini" in data
+        assert "config:rs:max" in data
+        assert "Thinking" in msg.text
+
+    @pytest.mark.anyio
+    async def test_reasoning_set_minimal_for_pi(self, tmp_path):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+
+        state_path = tmp_path / "prefs.json"
+        cmd = ConfigCommand()
+        ctx = _make_ctx(
+            args_text="rs:mini",
+            text="config:rs:mini",
+            config_path=state_path,
+            default_engine="pi",
+        )
+        await cmd.handle(ctx)
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        override = await prefs.get_engine_override(123, "pi")
+        assert override is not None and override.reasoning == "minimal"
+
+    @pytest.mark.anyio
+    async def test_reasoning_page_opencode_custom_variant(self, tmp_path):
+        """#1519: a provider-specific variant set via /reasoning shows as
+        current (not ignored), escaped, with the provider-specific note."""
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        state_path = tmp_path / "prefs.json"
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        await prefs.set_engine_override(
+            123, "opencode", EngineOverrides(reasoning="think<deep>")
+        )
+        cmd = ConfigCommand()
+        ctx = _make_ctx(
+            args_text="rs",
+            text="config:rs",
+            config_path=state_path,
+            default_engine="opencode",
+        )
+        await cmd.handle(ctx)
+        text = _last_edit_msg(ctx).text
+        assert "Current: <b>think&lt;deep&gt;</b>" in text
+        assert "depend on the provider and model" in text
 
     @pytest.mark.anyio
     async def test_reasoning_clear_returns_home(self, tmp_path):
@@ -3092,6 +3159,11 @@ class TestReasoningToasts:
     def test_toast_reasoning_minimal_removed(self):
         # #416: no toast for the retired `min` action.
         assert ConfigCommand.early_answer_toast("rs:min") is None
+
+    def test_toast_reasoning_pi_levels(self):
+        # #1519: Pi off / minimal.
+        assert ConfigCommand.early_answer_toast("rs:off") == "Reasoning: off"
+        assert ConfigCommand.early_answer_toast("rs:mini") == "Reasoning: minimal"
 
     def test_toast_reasoning_low(self):
         assert ConfigCommand.early_answer_toast("rs:low") == "Reasoning: low"
