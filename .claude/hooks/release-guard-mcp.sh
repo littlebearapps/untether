@@ -2,7 +2,8 @@
 # release-guard-mcp.sh — PreToolUse hook for GitHub MCP write tools
 # Allows merge_pull_request only for dev-targeting PRs; release merges to
 # master go through `gh pr merge` so release-guard.sh can check CI and ask.
-# Blocks push_files/create_or_update_file/delete_file targeting master/main.
+# Blocks push_files/create_or_update_file/delete_file targeting master/main, and
+# update_pull_request changing a PR's base to anything but dev.
 # Feature branches are allowed.
 # DO NOT MODIFY — protected by release-guard-protect.sh
 
@@ -41,6 +42,19 @@ if [ "$TOOL_NAME" = "mcp__github__merge_pull_request" ]; then
     fi
   fi
   deny "🛑 RELEASE GUARD: PR merging to master/main via GitHub MCP is blocked.\n\nMerge the dev→master release PR with: gh pr merge <number> --squash --admin\nThe Bash guard checks CI and asks Nathan to confirm the release (#917)."
+fi
+
+# ── update_pull_request — no retargeting except onto dev ─────────
+# Mirrors release-guard.sh's `gh pr edit --base` / `gh api …/pulls/<n> base=`
+# denial (#1242). Title/body/state edits (no `base`) pass.
+
+if [ "$TOOL_NAME" = "mcp__github__update_pull_request" ]; then
+  NEW_BASE=$(echo "$INPUT" | jq -r 'if (.tool_input | has("base")) then (.tool_input.base | tostring) else "" end' 2>/dev/null) || NEW_BASE="(unreadable)"
+  if [ -z "$NEW_BASE" ] || [ "$NEW_BASE" = "dev" ]; then
+    echo '{}'
+    exit 0
+  fi
+  deny "🛑 RELEASE GUARD: Changing a PR's base to '${NEW_BASE}' via GitHub MCP is blocked.\n\nOnly dev is allowed as a new base. Open the dev→master release PR with /pr-main instead."
 fi
 
 # Fallback: detect merge by input fields (block if not already handled above)
