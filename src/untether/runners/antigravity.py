@@ -486,7 +486,7 @@ _BACKGROUND_TITLE_AFTER_S = 5.0
 _CANCELLED_RE = re.compile(r"\bcancell?ed\b", re.IGNORECASE)
 # #1527: agy 1.5.27 ends a failed shell step DONE with no ``error``; the exit
 # code is only in ``tool_info.output`` (partial native, see the register).
-_SHELL_EXIT_RE = re.compile(r"^Command exited with code (-?\d+)\.")
+_SHELL_EXIT_RE = re.compile(r"^Command exited with code (-?\d{1,9})\.")
 _KILLED_TASK_RE = re.compile(r"(?:^|/)task-(\d+)$")
 # #1086: a ``schedule`` timer with a ``TimerCondition`` cut short by a message
 # (agy 1.3.5 output: "Timer cancelled early: its early-termination condition

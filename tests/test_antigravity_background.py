@@ -744,6 +744,8 @@ def test_zero_exit_and_plain_output_read_ok() -> None:
     # Only the anchored prefix counts, and only on a shell step.
     assert _shell_done("echo 'Command exited with code 4.'").ok is True
     assert _shell_done("Command exited with code 4.", name="view_file").ok is True
+    # A code too long to be real never reaches int() (review of #1527).
+    assert _shell_done("Command exited with code " + "9" * 5000 + ".").ok is True
 
 
 def test_non_zero_exit_marks_its_task_failed() -> None:
