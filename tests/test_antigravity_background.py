@@ -715,6 +715,46 @@ def test_failed_step_with_a_non_cancel_error_is_failed() -> None:
     assert row.startswith("✗ ")
 
 
+# ── #1527: agy reports a shell exit code only in the output text ───────────
+
+
+def _shell_done(output: str, name: str = "run_command") -> ActionEvent:
+    runner, state = _state()
+    _feed(runner, state, [_tool(2, name, "ACTIVE", {"CommandLine": "x"})])
+    events = _feed(runner, state, [_tool(2, name, "DONE", {}, output=output)])
+    (closed,) = [e for e in events if isinstance(e, ActionEvent)]
+    return closed
+
+
+def test_non_zero_exit_reads_failed() -> None:
+    """agy 1.5.27 capture (``sh -c "echo out; exit 4"``): DONE, no
+    ``error``, the exit code only in the output. The row is ✗."""
+    closed = _shell_done("Command exited with code 4.\n\nCommand output:\nout")
+    assert closed.ok is False
+    assert closed.action.detail["exit_code"] == 4
+    assert "out" in closed.action.detail["output_preview"]
+    row = format_action_line(closed.action, "completed", False, command_width=None)
+    assert row.startswith("✗ ")
+
+
+def test_zero_exit_and_plain_output_read_ok() -> None:
+    for output in ("Command exited with code 0.\n\nCommand output:\nok", "ok"):
+        closed = _shell_done(output)
+        assert closed.ok is True
+    # Only the anchored prefix counts, and only on a shell step.
+    assert _shell_done("echo 'Command exited with code 4.'").ok is True
+    assert _shell_done("Command exited with code 4.", name="view_file").ok is True
+
+
+def test_non_zero_exit_marks_its_task_failed() -> None:
+    runner, state = _state()
+    _feed(runner, state, [_tool(2, "run_command", "ACTIVE", {"CommandLine": "x"})])
+    state.tasks["cmd:2"].background_from = None
+    output = "Command exited with code 1.\n\nCommand output:\n"
+    _feed(runner, state, [_tool(2, "run_command", "DONE", {}, output=output)])
+    assert state.tasks["cmd:2"].status == "failed"
+
+
 # ── #1080: a step waiting on an Ask me approval card ───────────────────────
 
 
