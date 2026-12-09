@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
+from untether.context import RunContext
 from untether.model import ResumeToken
 from untether.runner_bridge import RunningTask
 from untether.telegram.loop import _notify_drain_start, _notify_drain_timeout
@@ -210,6 +211,59 @@ class TestNotifyDrainTimeout:
         transport = FakeTransport()
         await _notify_drain_timeout(transport, {}, remaining=0)
         assert transport.send_calls == []
+
+
+class TestNotifyDrainTimeoutTriggerRuns:
+    """#1515: a cron or webhook run has nobody to "send a new message"."""
+
+    @pytest.mark.anyio
+    async def test_cron_run_says_it_runs_at_its_next_slot(self) -> None:
+        transport = FakeTransport()
+        ref = MessageRef(channel_id=111, message_id=100)
+        ctx = RunContext(trigger_source="cron:compilar-daily")
+        tasks = {ref: RunningTask(context=ctx, engine="claude")}
+
+        await _notify_drain_timeout(transport, tasks, remaining=1)
+
+        text = transport.send_calls[0]["text"]
+        assert "1 run(s) interrupted" in text
+        assert (
+            "Scheduled run compilar-daily was stopped by a restart and won't be"
+            " retried; a repeating schedule runs again at its next slot."
+        ) in text
+        assert "send" not in text and "/claude" not in text
+
+    @pytest.mark.anyio
+    async def test_webhook_run_says_it_wont_be_retried(self) -> None:
+        transport = FakeTransport()
+        ref = MessageRef(channel_id=111, message_id=100)
+        tasks = {ref: RunningTask(context=RunContext(trigger_source="webhook:gh"))}
+
+        await _notify_drain_timeout(transport, tasks, remaining=1)
+
+        text = transport.send_calls[0]["text"]
+        assert "Webhook run gh was stopped by a restart and won't be retried." in text
+        assert "send" not in text
+
+    @pytest.mark.anyio
+    async def test_human_run_in_the_same_chat_keeps_the_resume_hint(self) -> None:
+        transport = FakeTransport()
+        tasks = {
+            MessageRef(channel_id=111, message_id=100): RunningTask(
+                context=RunContext(trigger_source="cron:c")
+            ),
+            MessageRef(channel_id=111, message_id=101): RunningTask(),
+            MessageRef(channel_id=222, message_id=102): RunningTask(
+                context=RunContext(trigger_source="at:tok")
+            ),
+        }
+
+        await _notify_drain_timeout(transport, tasks, remaining=3)
+
+        by_chat = {c["channel_id"]: c["text"] for c in transport.send_calls}
+        assert "resume by sending a new message" in by_chat[111]
+        # /at and loop re-fires were started by someone in the chat.
+        assert "resume by sending a new message" in by_chat[222]
 
 
 class TestNotifyThreadRouting:

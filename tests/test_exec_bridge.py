@@ -12692,6 +12692,57 @@ async def test_810_cancelled_run_unregisters_progress(progress_store) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [("cron:daily", "cron:daily"), ("webhook:gh", "webhook:gh"), ("at:tok", None)],
+)
+@pytest.mark.anyio
+async def test_1515_trigger_run_records_its_source(
+    progress_store, source, expected
+) -> None:
+    """#1515: a cron/webhook run's entry carries its trigger, so the restart
+    relabel doesn't ask anyone to resend it; an /at run's doesn't."""
+    from untether.context import RunContext
+    from untether.telegram.progress_persistence import (
+        TRIGGER_KEY,
+        load_active_progress,
+    )
+
+    transport = FakeTransport()
+    hold = anyio.Event()
+    runner = ScriptRunner([Wait(hold)], engine=CODEX_ENGINE, resume_value="s-1515")
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    running_tasks: dict = {}
+    registered: dict = {}
+
+    async def run_handle_message() -> None:
+        await handle_message(
+            cfg,
+            runner=runner,
+            incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
+            resume_token=None,
+            context=RunContext(trigger_source=source),
+            running_tasks=running_tasks,
+        )
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run_handle_message)
+        for _ in range(100):
+            if running_tasks:
+                break
+            await anyio.lowlevel.checkpoint()
+        running_task = running_tasks[next(iter(running_tasks))]
+        with anyio.fail_after(1):
+            await running_task.resume_ready.wait()
+        registered.update(load_active_progress(progress_store))
+        running_task.cancel_requested.set()
+
+    (entry,) = registered.values()
+    assert entry.get(TRIGGER_KEY) == expected
+
+
 @pytest.mark.anyio
 async def test_810_error_run_unregisters_progress(progress_store) -> None:
     from untether.telegram.progress_persistence import load_active_progress

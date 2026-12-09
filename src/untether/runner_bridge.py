@@ -30,7 +30,7 @@ from .background_status import (
     unregister_live_count_source,
     wake_fold_decision,
 )
-from .context import RunContext
+from .context import RunContext, unattended_trigger
 from .error_hints import CLI_EXIT_HINT as _CLI_EXIT_HINT
 from .error_hints import FALLBACK_HINT
 from .error_hints import SESSION_NOT_FOUND_HINT as _SESSION_NOT_FOUND_HINT
@@ -5832,6 +5832,7 @@ async def send_initial_progress(
     resume_formatter: Callable[[ResumeToken], str] | None = None,
     context_line: str | None = None,
     thread_id: ThreadId | None = None,
+    trigger: str | None = None,
 ) -> ProgressMessageState:
     last_rendered: RenderedMessage | None = None
 
@@ -5889,6 +5890,7 @@ async def send_initial_progress(
                 session_key,
                 int(channel_id),
                 int(sent_ref.message_id),
+                trigger=trigger,  # #1515
             )
 
     return ProgressMessageState(
@@ -8104,6 +8106,7 @@ async def handle_message(
             resume_formatter=runner.format_resume,
             context_line=context_line,
             thread_id=incoming.thread_id,
+            trigger=unattended_trigger(context),  # #1515
         )
         sent = True
     finally:
@@ -9589,6 +9592,7 @@ async def handle_message(
             resume_formatter=runner.format_resume,
             context_line=context_line,
             thread_id=incoming.thread_id,
+            trigger=unattended_trigger(context),  # #1515
         )
         if st.ref is None:
             ctx.progress_gave_up = st.unconfirmed  # #1029
