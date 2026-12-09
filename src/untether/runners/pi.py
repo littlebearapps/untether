@@ -37,6 +37,7 @@ from ..runner import (
 )
 from ..schemas import pi as pi_schema
 from ..utils import engine_argv
+from ..utils.error_display import redact_url_secrets
 from ..utils.paths import get_run_base_dir
 from .run_options import get_run_options
 from .tool_actions import tool_kind_and_title
@@ -91,6 +92,9 @@ class PiStreamState:
     # progress UI updates the same action rather than stacking a new one.
     retry_seq: int = 0
     retry_action_id: str | None = None
+    # #1517: "attempt N/M" of the open retry row, for its ✗ title when the
+    # next AutoRetryStart (Pi sends one per attempt) closes it.
+    retry_label: str | None = None
     # #1255: an agent_end was seen; the run completes on agent_settled or exit.
     agent_ended: bool = False
     # #225: latch once the runner has emitted the JSONL-derived model into
@@ -480,21 +484,45 @@ def translate_pi_event(
             # #460: surface transient provider retries so they're visible in
             # Telegram and the liveness watchdog sees event activity at each
             # retry boundary (rather than mistaking the backoff gap for a stall).
+            if state.retry_action_id is not None:
+                # #1517: a new start means the open attempt failed; Pi sends a
+                # single auto_retry_end for the whole sequence.
+                label = (
+                    f"retry {state.retry_label} failed"
+                    if state.retry_label
+                    else "retry failed"
+                )
+                out.append(
+                    _action_event(
+                        phase="completed",
+                        action=Action(
+                            id=state.retry_action_id,
+                            kind="note",
+                            title=label,
+                            detail={},
+                        ),
+                        ok=False,
+                    )
+                )
             state.retry_seq += 1
             action_id = f"retry_{state.retry_seq}"
             state.retry_action_id = action_id
             bits: list[str] = []
+            state.retry_label = None
             if attempt is not None:
-                if max_attempts:
-                    bits.append(f"attempt {attempt}/{max_attempts}")
-                else:
-                    bits.append(f"attempt {attempt}")
+                state.retry_label = (
+                    f"attempt {attempt}/{max_attempts}"
+                    if max_attempts
+                    else f"attempt {attempt}"
+                )
+                bits.append(state.retry_label)
             if delay_ms:
                 bits.append(f"~{_format_retry_delay(delay_ms)} delay")
             suffix = f" ({', '.join(bits)})" if bits else ""
             retry_detail: dict[str, Any] = {}
             if error_message:
-                retry_detail["error"] = error_message
+                # #1516: provider text can quote a URL with a token in its query.
+                retry_detail["error"] = redact_url_secrets(error_message)
             out.append(
                 _action_event(
                     phase="started",
@@ -511,6 +539,10 @@ def translate_pi_event(
         case pi_schema.AutoRetryEnd(success=success, finalError=final_error):
             action_id = state.retry_action_id or f"retry_{state.retry_seq}"
             state.retry_action_id = None
+            state.retry_label = None
+            final_error = (
+                redact_url_secrets(final_error) if final_error else final_error
+            )
             if success:
                 retry_title = "retry succeeded"
                 retry_ok = True

@@ -2042,6 +2042,17 @@ def _format_budget_suffix(alert: object) -> str:
     return ""
 
 
+def _export_error(error: str | None) -> str | None:
+    """#1516: an engine's error text in /export, URL secrets masked as on the card."""
+    return redact_url_secrets(error) if error else error
+
+
+def _export_answer(answer: str | None, *, ok: bool | None) -> str | None:
+    """#1516: a failed run's answer is usually the error text; a successful
+    answer is the agent's own text, so its links stay as written."""
+    return redact_url_secrets(answer) if answer and ok is False else answer
+
+
 def _record_export_event(
     evt: UntetherEvent, resume: ResumeToken | None, *, channel_id: ChannelId = 0
 ) -> None:
@@ -2079,12 +2090,13 @@ def _record_export_event(
             event_dict["action"] = {
                 "id": evt.action.id,
                 "kind": evt.action.kind,
-                "title": evt.action.title,
+                # #1516: a row title can quote an engine's error text.
+                "title": redact_url_secrets(evt.action.title),
             }
         elif isinstance(evt, CompletedEvent):
             event_dict["ok"] = evt.ok
-            event_dict["answer"] = evt.answer
-            event_dict["error"] = evt.error
+            event_dict["answer"] = _export_answer(evt.answer, ok=evt.ok)
+            event_dict["error"] = _export_error(evt.error)
             if evt.usage:
                 record_session_usage(session_id, evt.usage, channel_id=channel_id)
         elif isinstance(evt, TurnEvent):
@@ -2098,8 +2110,8 @@ def _record_export_event(
                 event_dict = {
                     "type": "completed",
                     "ok": evt.ok,
-                    "answer": evt.answer,
-                    "error": evt.error,
+                    "answer": _export_answer(evt.answer, ok=evt.ok),
+                    "error": _export_error(evt.error),
                 }
                 if evt.usage:
                     # Session-cumulative for the live process, i.e. this

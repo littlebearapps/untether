@@ -630,3 +630,52 @@ def test_export_no_model_line_when_unknown() -> None:
     md = _export_via_recorder("opencode", [("opencode", {"cwd": "/tmp"})])
     assert "## Session Started (opencode)" in md
     assert "Model:" not in md
+
+
+def test_1516_export_redacts_url_secrets_in_errors_and_titles() -> None:
+    """#1516: engine error text recorded for /export is URL-redacted (all engines)."""
+    import json
+
+    from untether.events import EventFactory
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+
+    _reset()
+    url = "https://status.example.invalid/check?token=rc12FAKEtokenABC&user=x"
+    factory = EventFactory(engine="pi")
+    token = ResumeToken(engine="pi", value="sess-1516")
+    _record_export_event(factory.started(token, title="pi"), None)
+    _record_export_event(
+        factory.action_completed(
+            action_id="retry_1",
+            kind="note",
+            title=f"retry exhausted: 503 {url}",
+            ok=False,
+        ),
+        token,
+    )
+    _record_export_event(
+        factory.completed_error(error=f"503 {url}", answer=f"503 {url}", resume=token),
+        token,
+    )
+    _, events, usage = _SESSION_HISTORY[(0, "sess-1516")]
+    md = _format_export_markdown("sess-1516", events, usage)
+    as_json = json.dumps(events)
+    for text in (md, as_json):
+        assert "rc12FAKEtokenABC" not in text
+        assert "status.example.invalid/check?token=" in text
+
+
+def test_1516_export_keeps_successful_answer_urls() -> None:
+    """A successful answer is the agent's own text: its links stay intact."""
+    from untether.events import EventFactory
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+
+    _reset()
+    url = "https://example.com/search?q=untether"
+    factory = EventFactory(engine="pi")
+    token = ResumeToken(engine="pi", value="sess-1516b")
+    _record_export_event(factory.completed_ok(answer=f"See {url}", resume=token), token)
+    _, events, _ = _SESSION_HISTORY[(0, "sess-1516b")]
+    assert events[-1]["answer"] == f"See {url}"
