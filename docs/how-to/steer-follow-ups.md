@@ -64,7 +64,8 @@ The message is queued as normal and Untether tells you why:
 
 | Reply | Meaning |
 |---|---|
-| `↪️ Steer isn't supported on codex — queued instead.` | The chat's engine can't take a steer (OpenCode, Pi, or Codex on the `exec` transport). |
+| `↪️ Steer isn't supported on opencode — queued instead.` | The chat's engine can't take a steer (OpenCode or Pi). |
+| `↪️ Codex steers on the app-server transport (transport = "app-server" under [engines.codex]) — queued instead.` | Codex on the `exec` transport ([#1524](https://github.com/littlebearapps/untether/issues/1524)). |
 | `↪️ Steer needs Untether's agy plugin on this host (untether agy-gate install) — queued instead.` | Antigravity without the plugin. |
 | `↪️ The Antigravity turn is still starting, so it can't take a message yet — queued; it runs when this turn ends.` | Antigravity: the run hasn't started agy's conversation yet (the first few seconds), so there is nothing to steer into ([#1077](https://github.com/littlebearapps/untether/issues/1077)). |
 | `↪️ No running Antigravity turn to steer — queued instead.` | Antigravity: nothing is running, the run has already sent its answer, or its hooks aren't reaching Untether. |

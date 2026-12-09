@@ -82,6 +82,12 @@ def fallback_notice(reason: FallbackReason, engine: str) -> str:
                 f"{arrow} Steer needs Untether's agy plugin on this host "
                 "(<code>untether agy-gate install</code>) — queued instead."
             )
+        if engine == "codex":
+            # #1524: Codex steers, but only on app-server (#964, #1444).
+            return (
+                f"{arrow} Codex steers on the app-server transport "
+                '(transport = "app-server" under [engines.codex]) — queued instead.'
+            )
         return f"{arrow} Steer isn't supported on {engine} — queued instead."
     if reason == "closing":
         return f"{arrow} The current run is ending — queued instead."

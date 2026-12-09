@@ -1511,6 +1511,10 @@ class CodexAppServerRunner(CodexRunner):
             if state.plan_hint:
                 out["unattended"]["hint"] = state.plan_hint  # #965 plan mode
         out.update(usage or {})
+        read_only = not state.plan and state.tier.sandbox == "read-only"
+        out = self._read_only_unattended(
+            out or None, state.tier.label if read_only else None
+        )
         return self._untrusted_usage(state, out or None)
 
     def _on_server_request(self, state: AppServerRunState, method: str) -> Any:

@@ -48,6 +48,8 @@
 
 ### fixes
 
+- Codex: a cron or webhook run in a Safe or Ask before writes chat runs read-only with nobody to approve writes. The final now says so once per trigger (`🔒 unattended … · read-only`) and suggests `permission_mode = "auto"` on the cron, instead of failing silently [#1525](https://github.com/littlebearapps/untether/issues/1525)
+- the steer fallback on Codex's exec transport now names the app-server transport instead of saying Codex can't steer [#1524](https://github.com/littlebearapps/untether/issues/1524)
 - Codex app-server plan mode: when Codex writes a sentence before its plan, the final now shows the plan too, so the Approve Plan card no longer asks about a plan you can't read [#1522](https://github.com/littlebearapps/untether/issues/1522)
 - Codex: Full auto after Safe or Ask before writes on the same session could write again only after `/new`. On app-server, a Full auto resume now names Codex's own default sandbox; on exec, where resume can't take a sandbox, a ⚠️ row says to use `/new` to leave read-only [#1521](https://github.com/littlebearapps/untether/issues/1521)
 - **fix(plan):** a Codex or Antigravity plan card that `/new` closed while it was still waiting to be posted now shows as closed, with no buttons, once it appears, instead of keeping live ✅/❌/💬 buttons. Tapping a card `/new` closed now says the plan is no longer current, not that a newer plan replaced it [#1506](https://github.com/littlebearapps/untether/issues/1506)

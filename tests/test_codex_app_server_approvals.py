@@ -691,7 +691,41 @@ async def test_unattended_request_is_declined_with_one_lock_row(
         "trigger": "cron:nightly",
         "mode": "ask-writes",
         "denied": {"command": 2},
+        # #1525: Codex's own remedy, not Claude's modes.
+        "read_only": "ask before writes",
+        "hint": 'set permission_mode = "auto" on the cron to let it make changes',
     }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("mode", "trigger", "label"),
+    [
+        ("safe", "cron:c", "safe"),
+        ("ask-writes", "cron:c", "ask before writes"),
+        ("ask-writes", "webhook:w", "ask before writes"),
+        ("auto", "cron:c", None),
+        ("ask", "cron:c", None),
+        ("plan", "cron:c", None),
+        ("safe", None, None),
+    ],
+)
+async def test_1525_read_only_tier_unattended_marks_usage(
+    tmp_path: Path, project: Path, mode: str, trigger: str | None, label: str | None
+) -> None:
+    # #1525: approval ``never`` means nothing is denied, so without this the
+    # read-only tier's failed writes had no footer at all.
+    fake = Fake(tmp_path)
+    options = EngineRunOptions(permission_mode=mode, unattended_trigger=trigger)
+    events = await _drive(fake, [], options=options)
+    unattended = (_completed(events).usage or {}).get("unattended")
+    if label is None:
+        assert unattended is None or "read_only" not in unattended
+        return
+    assert unattended["read_only"] == label
+    assert unattended["denied"] == {} and unattended["trigger"] == trigger
+    assert '"auto"' in unattended["hint"] or "Full auto" in unattended["hint"]
+    assert "bypassPermissions" not in unattended["hint"]
 
 
 # --- the ia: command backend ---------------------------------------------------------

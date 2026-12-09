@@ -1030,3 +1030,34 @@ def test_1521_full_auto_after_safe_warns_until_new(monkeypatch) -> None:
     assert len(rows("auto", stream)) == 1  # still read-only, still warned
     # /new gives a different thread id: no row.
     assert rows(None, [{**stream[0], "thread_id": "t-new"}, *stream[1:]]) == []
+
+
+# --- #1525: unattended exec Safe run gets the read-only footer data ---------
+
+
+@pytest.mark.parametrize(
+    ("mode", "trigger", "marked"),
+    [("safe", "cron:c", True), ("safe", None, False), (None, "cron:c", False)],
+)
+def test_1525_exec_safe_unattended_marks_usage(
+    mode: str | None, trigger: str | None, marked: bool
+) -> None:
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    runner = CodexRunner(codex_cmd="codex", extra_args=[])
+    options = EngineRunOptions(permission_mode=mode, unattended_trigger=trigger)
+    with apply_run_options(options):
+        events = _run_lines_1240(runner, runner.new_state("hi", None), _STREAM_1240)
+    completed = events[-1]
+    assert isinstance(completed, CompletedEvent)
+    unattended = (completed.usage or {}).get("unattended")
+    if not marked:
+        assert unattended is None
+        return
+    assert unattended == {
+        "trigger": "cron:c",
+        "mode": "safe",
+        "denied": {},
+        "read_only": "safe",
+        "hint": 'set permission_mode = "auto" on the cron to let it make changes',
+    }
