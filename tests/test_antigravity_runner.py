@@ -1393,3 +1393,17 @@ def test_background_row_retitled_after_five_seconds(
     assert not closed[0].action.title.startswith("⏳")  # finished: no hourglass
     assert isinstance(rest[-1], CompletedEvent)
     assert rest[-1].answer.startswith("STARTED\n")
+
+
+@pytest.mark.parametrize(
+    ("mode", "label"),
+    [(None, "workspace"), ("full", "full access"), ("plan", "plan first")],
+)
+def test_1529_permission_mode_label_matches_the_footer(
+    mode: str | None, label: str
+) -> None:
+    """#1529: the bridge's pre-init seed is the label normal runs show."""
+    runner = _runner()
+    with apply_run_options(EngineRunOptions(permission_mode=mode)):
+        assert runner.permission_mode_label() == label
+        assert runner.new_state("prompt", None).mode_label == label

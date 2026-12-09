@@ -983,6 +983,10 @@ class CodexAppServerRunner(CodexRunner):
             async for evt in events:
                 yield evt
 
+    def permission_mode_label(self) -> str | None:
+        """#1529: the footer's mode label before the thread opens (bridge seed)."""
+        return _tier(self._permission_mode(), unattended=False).label
+
     def new_state(self, prompt: str, resume: ResumeToken | None) -> AppServerRunState:
         return AppServerRunState(
             factory=EventFactory(ENGINE),

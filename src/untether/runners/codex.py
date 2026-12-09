@@ -1053,6 +1053,13 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             return CODEX_SAFE_PERMISSION_MODE
         return run_options.permission_mode if run_options is not None else None
 
+    def permission_mode_label(self) -> str | None:
+        """#1529: the footer's mode label before ``thread.started`` (bridge
+        seed); exec labels only Safe."""
+        if self._permission_mode() == CODEX_SAFE_PERMISSION_MODE:
+            return CODEX_SAFE_PERMISSION_MODE
+        return None
+
     def new_state(self, prompt: str, resume: ResumeToken | None) -> CodexRunState:
         return CodexRunState(factory=EventFactory(ENGINE))
 

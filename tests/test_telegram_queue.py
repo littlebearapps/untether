@@ -1288,6 +1288,26 @@ async def test_1411_supersede_keeps_keyboard_priority() -> None:
 
 
 @pytest.mark.anyio
+async def test_1512_retired_card_edit_beats_queued_send() -> None:
+    """#1512: the edit that closes a retired plan card (and drops its
+    buttons) goes at keyboard priority, not behind the run's traffic."""
+    from untether.transport import message_kind
+
+    bot, client = await _blocked_client_1411()
+    await client.send_message(chat_id=1, text="final", wait=False)
+    await client.delete_message(chat_id=1, message_id=7, wait=False)
+    with message_kind("review_card"):
+        await client.edit_message_text(
+            chat_id=1, message_id=1, text="No longer current", wait=False
+        )
+    bot.release.set()
+    with anyio.fail_after(1):
+        while len(bot.calls) < 4:
+            await anyio.lowlevel.checkpoint()
+    assert bot.calls[1:] == ["edit_message_text", "send_message", "delete_message"]
+
+
+@pytest.mark.anyio
 async def test_1411_plain_edit_still_yields_to_send() -> None:
     bot, client = await _blocked_client_1411()
     await client.send_message(chat_id=1, text="final", wait=False)

@@ -1079,3 +1079,13 @@ def test_1525_exec_failed_turn_not_marked_read_only() -> None:
     completed = events[-1]
     assert isinstance(completed, CompletedEvent) and not completed.ok
     assert "unattended" not in (completed.usage or {})
+
+
+@pytest.mark.parametrize(("mode", "label"), [(None, None), ("safe", "safe")])
+def test_1529_exec_permission_mode_label(mode: str | None, label: str | None) -> None:
+    """#1529: exec shows only Safe in the footer, so it seeds only Safe."""
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    runner = CodexRunner(codex_cmd="codex", extra_args=[])
+    with apply_run_options(EngineRunOptions(permission_mode=mode)):
+        assert runner.permission_mode_label() == label
