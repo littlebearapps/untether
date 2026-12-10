@@ -2239,7 +2239,7 @@ wheels = [
 
 [[package]]
 name = "untether"
-version = "0.36.2rc11"
+version = "0.36.2rc12"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
