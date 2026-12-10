@@ -114,6 +114,47 @@ def test_parse_directives_bot_suffix() -> None:
     assert directives.prompt == "hi"
 
 
+@pytest.mark.parametrize(
+    ("text", "branch", "prompt"),
+    [
+        ("@untether_dev_bot fix the failing tests", None, "fix the failing tests"),
+        ("@TetrisBot @feat/api go", "feat/api", "go"),
+        ("@feat/robot go", "feat/robot", "go"),
+        ("@fix-1 go", "fix-1", "go"),
+        ("@dev go", "dev", "go"),
+        # #1383: a person mention isn't a branch either.
+        ("@alice can you fix the tests", None, "can you fix the tests"),
+        ("@develop go", None, "go"),
+    ],
+)
+def test_1278_bot_mention_is_not_a_branch(text, branch, prompt) -> None:
+    directives = parse_directives(
+        text, engine_ids=("claude",), projects=_empty_projects()
+    )
+    assert directives.branch == branch
+    assert directives.prompt == prompt
+
+
+@pytest.mark.parametrize(
+    ("text", "existing", "branch"),
+    [
+        ("@chatbot rename the file", {"chatbot"}, "chatbot"),
+        ("@develop go", {"develop"}, "develop"),
+        ("@alice go", {"develop"}, None),
+    ],
+)
+def test_1383_username_shaped_branch_only_when_it_exists(
+    text, existing, branch
+) -> None:
+    directives = parse_directives(
+        text,
+        engine_ids=("claude",),
+        projects=_empty_projects(),
+        branch_exists=existing.__contains__,
+    )
+    assert directives.branch == branch
+
+
 def test_parse_directives_only_first_non_empty_line() -> None:
     directives = parse_directives(
         "hello\n/claude hi",
@@ -384,6 +425,18 @@ def test_telegram_presenter_clears_button_on_cancelled() -> None:
     assert rendered.extra["reply_markup"]["inline_keyboard"] == []
 
 
+def test_time_limit_label_clears_keyboard() -> None:
+    """#1412 item 7: a trigger's time-limit stop is a finished run too."""
+    from untether.runner_bridge import _TIME_LIMIT_LABEL
+
+    presenter = TelegramPresenter()
+    state = ProgressTracker(engine="codex").snapshot()
+
+    rendered = presenter.render_progress(state, elapsed_s=0.0, label=_TIME_LIMIT_LABEL)
+
+    assert rendered.extra["reply_markup"]["inline_keyboard"] == []
+
+
 def test_telegram_presenter_final_clears_button() -> None:
     presenter = TelegramPresenter()
     state = ProgressTracker(engine="codex").snapshot()
@@ -566,6 +619,7 @@ async def test_telegram_transport_edit_wait_false_returns_ref() -> None:
             reply_markup: dict | None = None,
             *,
             replace_message_id: int | None = None,
+            on_failure: Any = None,
         ) -> Message | None:
             _ = reply_markup
             return None
@@ -1259,6 +1313,33 @@ async def test_902_busy_live_session_unchanged(make_task) -> None:
 
 
 @pytest.mark.anyio
+async def test_1267_codex_plugin_job_hold_is_not_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1267: a session held only by a Codex plugin job is running work —
+    /cancel stops it without the "nothing running" line (the close's
+    "⏹ Stopped …" notice is the one reply)."""
+    import untether.runners.claude as claude_mod
+
+    monkeypatch.setattr(
+        claude_mod, "session_holds_plugin_jobs", lambda sid: sid == "s-902"
+    )
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    task = _idle_live_task()
+
+    with capture_logs() as logs:
+        await handle_cancel(
+            cfg, _plain_cancel_msg(), {MessageRef(channel_id=123, message_id=42): task}
+        )
+
+    assert task.cancel_requested.is_set()
+    assert [e for e in logs if e.get("event") == "cancel.requested"]
+    assert not [e for e in logs if e.get("event") == "cancel.idle_session_closed"]
+    assert transport.send_calls == []
+
+
+@pytest.mark.anyio
 async def test_902_idle_plus_busy_still_ambiguous() -> None:
     """Mixed idle + busy keeps the existing ambiguity prompt."""
     transport = FakeTransport()
@@ -1724,6 +1805,149 @@ async def test_handle_file_get_sends_document_for_allowed_user(
     assert bot.document_calls
     assert bot.document_calls[0]["filename"] == "hello.txt"
     assert bot.document_calls[0]["content"] == payload
+
+
+async def _1298_ticks_while(slow_call) -> int:
+    """#1298: how many times another task got the event loop while
+    ``slow_call`` (an awaitable factory) ran a blocking 0.3 s step."""
+    ticks = 0
+    done = anyio.Event()
+
+    async def _ticker() -> None:
+        nonlocal ticks
+        while not done.is_set():
+            await anyio.sleep(0.01)
+            ticks += 1
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_ticker)
+        await slow_call()
+        done.set()
+    return ticks
+
+
+@pytest.mark.anyio
+async def test_1298_run_engine_resolves_cwd_off_the_event_loop(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#1298: a slow worktree add behind resolve_run_cwd must not stall
+    every chat: other tasks keep running while it works."""
+    import time
+
+    from untether.telegram.commands import executor as ex
+
+    def _slow_cwd(_self, _ctx):
+        time.sleep(0.3)
+        return tmp_path
+
+    runner = _ThreadRecordingRunner(
+        [Return(answer="ok")], engine=CODEX_ENGINE, resume_value="r-1298"
+    )
+    exec_cfg = ExecBridgeConfig(
+        transport=_CaptureTransport(),
+        presenter=MarkdownPresenter(),
+        final_notify=True,
+    )
+    runtime = TransportRuntime(router=_make_router(runner), projects=_empty_projects())
+    monkeypatch.setattr(TransportRuntime, "resolve_run_cwd", _slow_cwd)
+    seen: list[object] = []
+
+    async def _spy(*_a, **kwargs):
+        seen.append(kwargs.get("outbox_since"))
+
+    monkeypatch.setattr(ex, "handle_message", _spy)
+
+    async def _call() -> None:
+        await _run_engine(
+            exec_cfg=exec_cfg,
+            runtime=runtime,
+            running_tasks={},
+            chat_id=123,
+            user_msg_id=1,
+            text="hello",
+            resume_token=None,
+            context=None,
+        )
+
+    ticks = await _1298_ticks_while(_call)
+    assert seen, "the run still went ahead with the resolved cwd"
+    assert ticks >= 5
+
+
+@pytest.mark.anyio
+async def test_1298_file_get_zips_directory_off_the_event_loop(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#1298: `/file get <dir>` zips in a worker thread, keeping its size cap
+    and error handling."""
+    import time
+
+    from untether.telegram import files as tg_files
+    from untether.telegram.commands import file_transfer as ft
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.txt").write_text("hello")
+    real_zip = tg_files.zip_directory
+
+    def _slow_zip(*args, **kwargs):
+        time.sleep(0.3)
+        return real_zip(*args, **kwargs)
+
+    monkeypatch.setattr(ft, "zip_directory", _slow_zip)
+
+    bot = FakeBot()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    projects = ProjectsConfig(
+        projects={
+            "proj": ProjectConfig(
+                alias="proj", path=tmp_path, worktrees_dir=Path(".worktrees")
+            )
+        },
+        default_project=None,
+    )
+
+    def _cfg() -> TelegramBridgeConfig:
+        return TelegramBridgeConfig(
+            bot=bot,
+            runtime=TransportRuntime(router=_make_router(runner), projects=projects),
+            chat_id=123,
+            startup_msg="",
+            exec_cfg=ExecBridgeConfig(
+                transport=FakeTransport(),
+                presenter=MarkdownPresenter(),
+                final_notify=True,
+            ),
+            forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+            media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+            files=TelegramFilesSettings(enabled=True, allowed_user_ids=[42]),
+        )
+
+    msg = TelegramIncomingMessage(
+        transport="telegram",
+        chat_id=-100,
+        message_id=10,
+        text="",
+        reply_to_message_id=None,
+        reply_to_text=None,
+        sender_id=42,
+        chat_type="supergroup",
+    )
+    cfg = _cfg()
+
+    ticks = await _1298_ticks_while(
+        lambda: _handle_file_get(cfg, msg, "/proj docs", None, None)
+    )
+
+    assert ticks >= 5
+    assert bot.document_calls[0]["filename"] == "docs.zip"
+
+    # The size cap still applies through the worker thread.
+    monkeypatch.setattr(TelegramFilesSettings, "max_download_bytes", 1)
+    small = _cfg()
+    transport = cast(FakeTransport, small.exec_cfg.transport)
+    await _handle_file_get(small, msg, "/proj docs", None, None)
+    assert len(bot.document_calls) == 1
+    assert "too large" in transport.send_calls[-1]["message"].text
 
 
 @pytest.mark.anyio
@@ -2692,21 +2916,31 @@ async def test_model_clear_names_the_configured_default(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_model_clear_without_a_default_suggests_new(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("engine", "wording"),
+    [
+        # #1445: Claude Code documents that a resumed session keeps its model.
+        ("claude", "resumed session stays on the model it was using"),
+        (CODEX_ENGINE, "resumed session may stay on the model it was using"),
+    ],
+)
+async def test_model_clear_without_a_default_suggests_new(
+    tmp_path: Path, engine: str, wording: str
+) -> None:
     """#998: no configured model means Untether passes none, and a resumed
     session can keep the cleared model (Claude, Pi) — the reply says so."""
     transport = FakeTransport()
-    cfg = make_cfg(transport)
+    cfg = make_cfg(transport, engine_id=engine)
     chat_prefs = ChatPrefsStore(tmp_path / "telegram_chat_prefs_state.json")
     await chat_prefs.set_engine_override(
-        123, CODEX_ENGINE, EngineOverrides(model="gpt-4.1-mini", reasoning=None)
+        123, engine, EngineOverrides(model="gpt-4.1-mini", reasoning=None)
     )
 
     await _clear_model(cfg, chat_prefs=chat_prefs)
 
     text = transport.send_calls[-1]["message"].text
-    assert "chat model override cleared for codex." in text
-    assert "resumed session may stay on the model it was using" in text
+    assert f"chat model override cleared for {engine}." in text
+    assert wording in text
     assert "/new" in text
     assert "configured default" not in text
 
@@ -2903,6 +3137,87 @@ async def test_reasoning_command_set_minimal_rejected_for_codex(tmp_path: Path) 
     assert "unknown reasoning level minimal" in text
     assert "available levels: low, medium, high, xhigh" in text
     assert await chat_prefs.get_engine_override(123, CODEX_ENGINE) is None
+
+
+async def _reasoning_for(
+    tmp_path: Path, engine: str, args: str
+) -> tuple[str, ChatPrefsStore]:
+    transport = FakeTransport()
+    cfg = make_cfg(transport, engine_id=engine)
+    chat_prefs = ChatPrefsStore(tmp_path / "telegram_chat_prefs_state.json")
+    msg = TelegramIncomingMessage(
+        transport="telegram",
+        chat_id=123,
+        message_id=10,
+        text=f"/reasoning {args}",
+        reply_to_message_id=None,
+        reply_to_text=None,
+        sender_id=123,
+    )
+    await _handle_reasoning_command(
+        cfg,
+        msg,
+        args,
+        ambient_context=None,
+        topic_store=None,
+        chat_prefs=chat_prefs,
+        resolved_scope=None,
+        scope_chat_ids=frozenset({123}),
+    )
+    return transport.send_calls[-1]["message"].text, chat_prefs
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("level", ["off", "minimal", "xhigh", "max"])
+async def test_reasoning_command_set_pi_levels(tmp_path: Path, level: str) -> None:
+    """#1519: Pi takes its own `--thinking` levels."""
+    text, chat_prefs = await _reasoning_for(tmp_path, "pi", f"set {level}")
+    assert f"chat reasoning override set to {level} for pi." in text
+    override = await chat_prefs.get_engine_override(123, "pi")
+    assert override is not None and override.reasoning == level
+
+
+@pytest.mark.anyio
+async def test_reasoning_command_rejects_unknown_pi_level(tmp_path: Path) -> None:
+    text, chat_prefs = await _reasoning_for(tmp_path, "pi", "set ultra")
+    assert "unknown reasoning level ultra" in text
+    assert "available levels: off, minimal, low, medium, high, xhigh, max" in text
+    assert await chat_prefs.get_engine_override(123, "pi") is None
+
+
+@pytest.mark.anyio
+async def test_reasoning_command_show_pi_levels(tmp_path: Path) -> None:
+    text, _ = await _reasoning_for(tmp_path, "pi", "")
+    assert "available levels: off, minimal, low, medium, high, xhigh, max" in text
+
+
+@pytest.mark.anyio
+async def test_reasoning_command_opencode_takes_any_safe_variant(
+    tmp_path: Path,
+) -> None:
+    """#1519: OpenCode variants are provider-specific, so any safe token."""
+    text, chat_prefs = await _reasoning_for(tmp_path, "opencode", "set thinking-max")
+    assert "chat reasoning override set to thinking-max for opencode." in text
+    override = await chat_prefs.get_engine_override(123, "opencode")
+    assert override is not None and override.reasoning == "thinking-max"
+
+
+@pytest.mark.anyio
+async def test_reasoning_command_opencode_rejects_unsafe_variant(
+    tmp_path: Path,
+) -> None:
+    text, chat_prefs = await _reasoning_for(tmp_path, "opencode", "set --version")
+    assert "unknown reasoning level --version" in text
+    assert "suggested levels: minimal, low, medium, high, xhigh, max" in text
+    assert "depend on the provider and model" in text
+    assert await chat_prefs.get_engine_override(123, "opencode") is None
+
+
+@pytest.mark.anyio
+async def test_reasoning_command_show_opencode_suggestions(tmp_path: Path) -> None:
+    text, _ = await _reasoning_for(tmp_path, "opencode", "")
+    assert "suggested levels: minimal, low, medium, high, xhigh, max" in text
+    assert "available levels" not in text
 
 
 @pytest.mark.anyio
@@ -3201,6 +3516,42 @@ def test_resolve_reasoning_override_presanitised_input_same_note() -> None:
     )
 
 
+def test_resolve_reasoning_override_level_this_model_lacks() -> None:
+    """#846: a real Codex level the model's catalogue entry doesn't list."""
+    from tests.test_codex_reads import seed_catalogue
+    from untether.runners.run_options import EngineRunOptions
+    from untether.telegram.commands.executor import _resolve_reasoning_override
+
+    seed_catalogue()
+    opts, note = _resolve_reasoning_override(
+        engine="codex",
+        run_options=EngineRunOptions(model="gpt-6-luna", reasoning="ultra"),
+    )
+    assert opts is not None and opts.reasoning is None
+    assert note is not None
+    assert "`ultra` isn't available for this model" in note.action.title
+
+
+def test_unsupported_level_log_lists_model_levels() -> None:
+    """#1412 item 5: for Codex the log lists the model's own levels (the
+    list the level was checked against), so the ignored level isn't in it."""
+    from tests.test_codex_reads import seed_catalogue
+    from untether.runners.run_options import EngineRunOptions
+    from untether.telegram.commands.executor import _resolve_reasoning_override
+
+    seed_catalogue()
+    with capture_logs() as logs:
+        _resolve_reasoning_override(
+            engine="codex",
+            run_options=EngineRunOptions(model="gpt-6-luna", reasoning="ultra"),
+        )
+    events = [
+        e for e in logs if e["event"] == "run.reasoning.unsupported_level_ignored"
+    ]
+    assert len(events) == 1
+    assert events[0]["allowed"] == ["low", "medium", "high", "xhigh", "max"]
+
+
 def test_resolve_reasoning_override_allowed_level_untouched() -> None:
     from untether.runners.run_options import EngineRunOptions
     from untether.telegram.commands.executor import _resolve_reasoning_override
@@ -3220,12 +3571,40 @@ def test_resolve_reasoning_override_unsupported_engine_note_unchanged() -> None:
     from untether.telegram.commands.executor import _resolve_reasoning_override
 
     raw = EngineRunOptions(reasoning="high")
-    opts, note = _resolve_reasoning_override(engine="opencode", run_options=raw)
+    opts, note = _resolve_reasoning_override(engine="gemini", run_options=raw)
     assert opts is raw
     assert note is not None
     assert note.action.title == (
-        "reasoning override is not supported for `opencode`; ignoring."
+        "reasoning override is not supported for `gemini`; ignoring."
     )
+
+
+@pytest.mark.parametrize(
+    ("engine", "level"), [("pi", "off"), ("pi", "max"), ("opencode", "custom-v")]
+)
+def test_resolve_reasoning_override_pi_opencode_no_note(
+    engine: str, level: str
+) -> None:
+    """#1519: Pi and OpenCode run the level, so no "not supported" note."""
+    from untether.runners.run_options import EngineRunOptions
+    from untether.telegram.commands.executor import _resolve_reasoning_override
+
+    raw = EngineRunOptions(reasoning=level)
+    opts, note = _resolve_reasoning_override(engine=engine, run_options=raw)
+    assert opts is raw
+    assert note is None
+
+
+def test_resolve_reasoning_override_drops_unsafe_opencode_variant() -> None:
+    from untether.runners.run_options import EngineRunOptions
+    from untether.telegram.commands.executor import _resolve_reasoning_override
+
+    opts, note = _resolve_reasoning_override(
+        engine="opencode", run_options=EngineRunOptions(reasoning="--version")
+    )
+    assert opts is not None and opts.reasoning is None
+    assert opts.ignored_reasoning == "--version"
+    assert note is not None
 
 
 def test_resolve_reasoning_override_none_options() -> None:
@@ -3470,6 +3849,53 @@ async def test_run_main_loop_ignores_duplicate_update_id() -> None:
 
     assert len(runner.calls) == 1
     assert runner.calls[0][0].endswith("first")
+
+
+@pytest.mark.anyio
+async def test_1381_quarantined_prefs_file_notifies_admin(tmp_path: Path) -> None:
+    config_path = tmp_path / "untether.toml"
+    resolve_prefs_path(config_path).write_bytes(b'{"version": 99, "chats": {}}')
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = TelegramBridgeConfig(
+        bot=FakeBot(),
+        runtime=TransportRuntime(
+            router=_make_router(runner),
+            projects=_empty_projects(),
+            config_path=config_path,
+        ),
+        chat_id=123,
+        startup_msg="",
+        exec_cfg=ExecBridgeConfig(
+            transport=transport, presenter=MarkdownPresenter(), final_notify=True
+        ),
+        forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+        media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text="hello",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+        )
+
+    with anyio.fail_after(30):
+        await run_main_loop(cfg, poller)
+
+    notices = [
+        c
+        for c in transport.send_calls
+        if "Saved settings were reset" in c["message"].text
+    ]
+    assert len(notices) == 1
+    assert notices[0]["channel_id"] == 123
+    assert list(tmp_path.glob("telegram_chat_prefs_state.json.corrupt-*"))
 
 
 @pytest.mark.anyio
@@ -3735,6 +4161,76 @@ async def test_run_main_loop_auto_resumes_chat_sessions(tmp_path: Path) -> None:
         "</replied_message>\n"
         "</telegram_reply_context>"
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("text", "leaves"), [("/other list the files", True), ("/proj hi", False)]
+)
+async def test_1269_project_directive_never_resumes_the_chats_session(
+    tmp_path: Path, text: str, leaves: bool
+) -> None:
+    """#1269: in chat session mode, `/<other-project> …` starts fresh in that
+    project and leaves the chat's own stored session as it was."""
+    state_path = tmp_path / "untether.toml"
+    store = ChatSessionStore(resolve_sessions_path(state_path))
+    saved = ResumeToken(engine=CODEX_ENGINE, value="proj-session")
+    await store.set_session_resume(123, None, saved)
+
+    runner = ScriptRunner(
+        [Return(answer="ok")], engine=CODEX_ENGINE, resume_value="new-session"
+    )
+    projects = ProjectsConfig(
+        projects={
+            alias: ProjectConfig(
+                alias=alias, path=tmp_path / alias, worktrees_dir=Path(".worktrees")
+            )
+            for alias in ("proj", "other")
+        },
+        default_project="proj",
+    )
+    for alias in ("proj", "other"):
+        (tmp_path / alias).mkdir()
+    cfg = TelegramBridgeConfig(
+        bot=FakeBot(),
+        runtime=TransportRuntime(
+            router=_make_router(runner), projects=projects, config_path=state_path
+        ),
+        chat_id=123,
+        startup_msg="",
+        exec_cfg=ExecBridgeConfig(
+            transport=FakeTransport(),
+            presenter=MarkdownPresenter(),
+            final_notify=True,
+        ),
+        forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+        media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+        session_mode="chat",
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text=text,
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+        )
+
+    await run_main_loop(cfg, poller)
+
+    _prompt, resume = runner.calls[0]
+    stored = await ChatSessionStore(
+        resolve_sessions_path(state_path)
+    ).get_session_resume(123, None, CODEX_ENGINE)
+    if leaves:
+        assert resume is None
+        assert stored == saved
+    else:
+        assert resume == saved
 
 
 @pytest.mark.anyio
@@ -4063,6 +4559,81 @@ async def test_run_main_loop_voice_hides_transcription_when_disabled(
     # No transcription echo — only progress/final messages
     echo_texts = [c["message"].text for c in transport.send_calls]
     assert not any("hello world" in t for t in echo_texts)
+
+
+@pytest.mark.anyio
+async def test_1285_slow_voice_note_does_not_block_other_chats(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1285: a transcription still running in chat A no longer holds the
+    update loop: chat B's prompt runs meanwhile, and A's later text still
+    reaches the engine after the voice note."""
+    runner = ScriptRunner([Return(answer="ok")], engine="claude")
+    router = AutoRouter(
+        entries=[RunnerEntry(engine=runner.engine, runner=runner)],
+        default_engine=runner.engine,
+    )
+    runtime = TransportRuntime(router=router, projects=_empty_projects())
+    exec_cfg = ExecBridgeConfig(
+        transport=FakeTransport(), presenter=MarkdownPresenter(), final_notify=True
+    )
+    cfg = TelegramBridgeConfig(
+        bot=FakeBot(),
+        runtime=runtime,
+        chat_id=123,
+        startup_msg="",
+        exec_cfg=exec_cfg,
+        forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+        media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+        voice_transcription=True,
+        voice_show_transcription=False,
+    )
+    release = anyio.Event()
+
+    async def _slow_transcribe(**_kwargs: Any) -> str:
+        await release.wait()
+        return "spoken words"
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", _slow_transcribe)
+    monkeypatch.setattr(telegram_loop, "list_command_ids", lambda **_: [])
+
+    def _text(chat_id: int, message_id: int, text: str) -> TelegramIncomingMessage:
+        return TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=chat_id,
+            message_id=message_id,
+            text=text,
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+        )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield replace(
+            _text(123, 1, ""),
+            voice=TelegramVoice(
+                file_id="voice-1",
+                mime_type=None,
+                file_size=None,
+                duration=None,
+                raw={"file_id": "voice-1"},
+            ),
+        )
+        yield _text(456, 2, "other chat")
+        yield _text(123, 3, "typed after")
+        # Only reached when the loop isn't stuck on chat A's transcription.
+        with anyio.fail_after(5):
+            while not any("other chat" in p for p, _ in runner.calls):
+                await anyio.sleep(0.01)
+        release.set()
+
+    with anyio.fail_after(10):
+        await run_main_loop(cfg, poller)
+
+    prompts = [p for p, _ in runner.calls]
+    assert "other chat" in prompts[0]
+    joined = "\n".join(prompts[1:])
+    assert joined.index("spoken words") < joined.index("typed after")
 
 
 def _679_voice_cfg(
@@ -4758,6 +5329,70 @@ async def test_run_main_loop_forwarded_document_still_uploads(
     prompt_text, _ = runner.calls[0]
     assert "do thing" in prompt_text
     assert "[uploaded file: incoming/hello.txt]" in prompt_text
+
+
+@pytest.mark.anyio
+async def test_1365_failed_upload_says_its_caption_was_not_sent(
+    tmp_path: Path,
+) -> None:
+    """getFile failed on every try (the client retried): the user is told
+    both the file and the caption prompt weren't sent; nothing runs."""
+    from untether.telegram.commands.file_transfer import PROMPT_NOT_SENT
+
+    class _NoFileBot(FakeBot):
+        async def get_file(self, file_id: str) -> File | None:
+            return None
+
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    projects = ProjectsConfig(
+        projects={
+            "proj": ProjectConfig(
+                alias="proj", path=tmp_path, worktrees_dir=Path(".worktrees")
+            )
+        },
+        default_project="proj",
+    )
+    transport = FakeTransport()
+    cfg = TelegramBridgeConfig(
+        bot=_NoFileBot(),
+        runtime=TransportRuntime(router=_make_router(runner), projects=projects),
+        chat_id=123,
+        startup_msg="",
+        exec_cfg=ExecBridgeConfig(
+            transport=transport, presenter=MarkdownPresenter(), final_notify=True
+        ),
+        forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+        media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+        files=TelegramFilesSettings(
+            enabled=True, auto_put=True, auto_put_mode="prompt"
+        ),
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text="summarise this",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+            document=TelegramDocument(
+                file_id="doc-1",
+                file_name="notes.md",
+                mime_type="text/markdown",
+                file_size=19_000,
+                raw={"file_id": "doc-1"},
+            ),
+        )
+
+    await run_main_loop(cfg, poller)
+
+    assert runner.calls == []
+    texts = [call["message"].text for call in transport.send_calls]
+    assert "couldn't get the file from Telegram, so it wasn't saved." in texts
+    assert texts[-1] == PROMPT_NOT_SENT
 
 
 @pytest.mark.anyio
@@ -7206,3 +7841,71 @@ async def test_1142_startup_audit_flags_bypass_cron_and_bare_webhook(
     assert manager is not None
     assert manager.webhook_for_path("/hooks/bare") is not None  # still starts
     assert not [e for e in logs if e["event"] == "trigger.permission_audit.failed"]
+
+
+# --- #1176: /cancel while a delivered non-live run is torn down -------------
+
+
+@pytest.mark.anyio
+async def test_1176_cancel_after_final_drops_pending_at_and_replies() -> None:
+    """The rc10 Pi repro: final out, process still tearing down, a pending
+    /at — /cancel finishes the teardown, drops the /at and replies."""
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    task = RunningTask(final_sent=True, engine="pi")
+    running = {MessageRef(channel_id=123, message_id=42): task}
+
+    async def body(at_scheduler) -> None:
+        at_scheduler.schedule_delayed_run(123, None, 300, "later")
+        await handle_cancel(cfg, _plain_cancel_msg(), running)
+        assert at_scheduler.pending_for_chat(123) == []
+
+    await _with_at_scheduler(transport, body)
+
+    assert task.cancel_requested.is_set()
+    assert [c["message"].text for c in transport.send_calls] == [
+        "\N{CROSS MARK} cancelled 1 pending /at run."
+    ]
+
+
+@pytest.mark.anyio
+async def test_1176_cancel_after_final_alone_says_nothing_running() -> None:
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    task = RunningTask(final_sent=True)
+
+    await handle_cancel(
+        cfg, _plain_cancel_msg(), {MessageRef(channel_id=123, message_id=42): task}
+    )
+
+    assert task.cancel_requested.is_set()
+    assert [c["message"].text for c in transport.send_calls] == [
+        "nothing running in this chat."
+    ]
+
+
+@pytest.mark.anyio
+async def test_1176_delivered_run_beside_a_real_run_cancels_the_real_one() -> None:
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    delivered = RunningTask(final_sent=True)
+    busy = RunningTask()
+    running = {
+        MessageRef(channel_id=123, message_id=1): delivered,
+        MessageRef(channel_id=123, message_id=2): busy,
+    }
+
+    await handle_cancel(cfg, _plain_cancel_msg(), running)
+
+    assert busy.cancel_requested.is_set()
+    assert transport.send_calls == []  # not "multiple runs active"
+
+
+def test_1176_a_live_session_is_never_a_delivered_teardown() -> None:
+    from untether.runner_bridge import running_task_is_delivered_teardown
+
+    task = _idle_live_task(idle=False)
+    task.final_sent = True
+    assert running_task_is_delivered_teardown(task) is False
+    assert running_task_is_delivered_teardown(RunningTask(final_sent=True)) is True
+    assert running_task_is_delivered_teardown(RunningTask()) is False

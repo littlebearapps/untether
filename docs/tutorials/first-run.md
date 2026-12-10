@@ -83,7 +83,7 @@ When the agent finishes, Untether sends a new message and replaces the progress 
 
 <img src="../assets/screenshots/final-answer-footer.jpg" alt="Final answer with model/cost footer and resume line" width="360" loading="lazy" />
 
-The footer shows which engine, model, and mode were used, plus cost if available. With Claude Code, the status line also ends with how full the context window is, e.g. `done · claude · 1m 36s · step 10 · 62% ctx` (Antigravity CLI shows an estimate, `~3% ctx`, when the chat has a model set). When resume lines are enabled, a line like `codex resume abc123` (or `agy --conversation …` for Antigravity CLI) appears too—that's how Untether knows which conversation to continue.
+The footer shows which engine, model, and mode were used, plus cost if available. With Claude Code, the status line also ends with how full the context window is, e.g. `done · claude · 1m 36s · step 10 · 62% ctx` (Codex on the app-server transport shows its own figure; Antigravity CLI shows an estimate, `~3% ctx`, when the chat has a model set), followed by a count in brackets once the session has been compacted, e.g. `62% ctx (1)`. When resume lines are enabled, a line like `codex resume abc123` (or `agy --conversation …` for Antigravity CLI) appears too—that's how Untether knows which conversation to continue.
 
 ## 5. Continue the conversation
 
@@ -114,7 +114,7 @@ Untether extracts the resume token from the message you replied to and continues
     `/new` cancels any running task and clears stored sessions for the current chat or topic.
 
 !!! tip "Sending while the agent is still working"
-    A message you send mid-run is queued: it runs as the next turn once the current one finishes. With Claude Code (or Antigravity CLI with Untether's agy plugin installed) you can send `/steer <text>` instead to slip it into the running turn — see [Steer follow-ups](../how-to/steer-follow-ups.md).
+    A message you send mid-run is queued: it runs as the next turn once the current one finishes. With Claude Code, Codex on the app-server transport, or Antigravity CLI with Untether's agy plugin installed, you can send `/steer <text>` instead to slip it into the running turn — see [Steer follow-ups](../how-to/steer-follow-ups.md).
 
 ## 6. Cancel a run
 

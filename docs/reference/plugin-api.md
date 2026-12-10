@@ -126,7 +126,7 @@ Action events are optional. The minimal valid run is:
 StartedEvent -> CompletedEvent
 ```
 
-The one exception to "`CompletedEvent` is last" is a runner that keeps its engine process live after the first result (Claude Code's live sessions): it may follow `CompletedEvent` with `TurnEvent(started) -> ActionEvent* -> TurnEvent(completed)` segments. Plugin runners don't need to emit them. See the [Specification](specification.md) §4.3.4 and §5.4.
+The one exception to "`CompletedEvent` is last" is a runner that keeps its engine process live after the first result (Claude Code's live sessions, Codex on the app-server transport, Antigravity with `[antigravity] live_sessions`): it may follow `CompletedEvent` with `TurnEvent(started) -> ActionEvent* -> TurnEvent(completed)` segments. Plugin runners don't need to emit them. See the [Specification](specification.md) §4.3.4 and §5.4.
 
 `BaseRunner` takes the per-session lock for you (on the resume token, or on the token from the first `StartedEvent` for new and `/continue` runs) and closes `run_impl` with `contextlib.aclosing`. Runners are shared across chats, so don't keep per-run state on the runner instance.
 
@@ -148,6 +148,8 @@ EngineBackend(
     build_runner: Callable[[EngineConfig, Path], Runner],
     cli_cmd: str | None = None,
     install_cmd: str | None = None,
+    resolve_cli_cmd: Callable[[EngineConfig], str] | None = None,
+    usage_scope: UsageScope | None = None,
 )
 ```
 
@@ -155,6 +157,12 @@ EngineBackend(
 - `build_runner` should raise `ConfigError` for invalid config.
 - `cli_cmd` is used to check whether the engine CLI is on `PATH`.
 - `install_cmd` is surfaced in onboarding output.
+- `resolve_cli_cmd` (optional) returns the command `build_runner` will spawn for a given engine config, for an engine
+  whose binary can be configured or found off `PATH`; availability checks use it instead of `cli_cmd`.
+- `usage_scope` (optional) says what the cost and token figures on your `CompletedEvent.usage` cover:
+  `{"cost": "session_cumulative"}` when `total_cost_usd` is the session's running total, `{"tokens":
+  "thread_cumulative"}` or `{"tokens": "per_run"}` for token counts. Leave it out when every figure is for this run
+  only.
 
 ---
 

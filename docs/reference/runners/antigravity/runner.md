@@ -6,38 +6,45 @@ format. Built on [#766](https://github.com/littlebearapps/untether/pull/766) by
 [@manuelnaranjo](https://github.com/manuelnaranjo); tracked in
 [#558](https://github.com/littlebearapps/untether/issues/558).
 
-!!! warning "Read this before using Antigravity with a Google account sign-in"
-    Google's [Antigravity terms](https://antigravity.google/terms) say: "You must not abuse, harm, interfere with, or
-    disrupt the Service. This includes, but is not limited to, using the Service in connection with products not
-    provided by us. Using third party software, tools, or services to access the Service (e.g. using OpenClaw with
-    Antigravity OAuth) is a breach of this Agreement. Such actions may be grounds for suspension or termination of
-    your Antigravity and/or Gemini CLI accounts."
+!!! note "Google's terms for running agy from another tool"
+    Google revised §6 of the [Antigravity Additional Terms](https://antigravity.google/terms) around 1 December 2026.
+    It now says that "running the unmodified Antigravity harness through its supported interfaces—such as wrapping it
+    with a third-party user interface (e.g., via agent client protocol), calling it as a tool or subagent from another
+    harness, using the Antigravity CLI in headless mode, or configuring it through supported customization and
+    extension mechanisms (such as custom agents, MCP servers, skills, rules, hooks, plugins, or supported prompt
+    extensions)—is permitted."
 
-    The [Antigravity FAQ](https://antigravity.google/docs/faq) adds: "Using third-party software, tools, or services
-    to access Antigravity is a violation of our Terms of Service and severely degrades the experience for legitimate
-    product users. Such actions can result in suspension or termination of your account. To use a third-party coding
-    agent with Gemini, we recommend using a Gemini Enterprise or Google AI Studio API key."
+    §6 still forbids three things: (a) using Antigravity entitlements or credentials (such as OAuth tokens) directly
+    in third-party software outside the official Antigravity runtime; (b) modifying or bypassing the runtime, or
+    repurposing the harness as a raw model proxy for an external agent loop or inference backend; and (c) "sharing,
+    pooling, or reselling individual entitlements across multiple users". Violations "may result in suspension of
+    your Antigravity access with an appeal path for re-enablement", with "no impact on your broader Google account".
+    Google's FAQ answer
+    [Can I use Antigravity CLI headless mode from another harness or share accounts?](https://antigravity.google/docs/faq/#can-i-use-antigravity-cli-headless-mode-from-another-harness-or-share-accounts)
+    says the same about `agy -p` ([headless docs](https://antigravity.google/docs/cli/headless)).
 
-    Untether runs Google's own `agy` binary on your machine and never reads or reuses your Google credentials, but it
-    is still third-party software driving the CLI, and Google does block accounts (agy shows an appeal link when it
-    happens). **We recommend a Gemini API key or an Enterprise sign-in** (see [Sign-in routes](#sign-in-routes)). If
-    you use a Google account sign-in anyway, you accept that risk for that account. Google's own
-    [headless docs](https://antigravity.google/docs/cli/headless) do describe scripted and CI use of `agy -p`. This
-    isn't legal advice.
+    Untether runs Google's own, unmodified `agy` binary headless on your machine, through its documented flags,
+    hooks and plugins, and never reads or reuses your Google credentials. On that reading a Google account sign-in is
+    within the revised terms. What still matters is (c): **one person's agy sign-in shouldn't be driven by several
+    people**, for example a group chat where several members send Antigravity prompts. Keep a personal sign-in to
+    chats only you use, or pick a route that isn't one person's entitlement (a Gemini API key or an Enterprise
+    sign-in, see [Sign-in routes](#sign-in-routes)).
+    The proposal to drop the engine over the old terms ([#1454](https://github.com/littlebearapps/untether/issues/1454))
+    was answered on this basis: Untether keeps it. This isn't legal advice.
 
 ## Versions and platforms
 
 | | |
 |---|---|
-| Tested against | agy **1.4.10** (fixtures captured on 1.3.1 to 1.3.5; the drift probes pass on 1.4.10) |
+| Tested against | agy **1.5.18** (fixtures captured on 1.3.1 to 1.3.5; the drift probes, gated tier included, pass on 1.5.18 (2026-11-27); 1.5.x file-tool names, [#1272](https://github.com/littlebearapps/untether/issues/1272)) |
 | Minimum | agy **1.3.1**. An older agy is refused before anything starts: `🛑 Antigravity CLI <version> is older than 1.3.1, which this Untether version needs. Run agy update on the host, then retry.` |
 | Tested platform | Linux x86_64 with a file-stored sign-in token. macOS, Linux hosts with a desktop keyring, and ARM64 are untested |
 
 - The version check runs `agy --version` once per agy binary (cached until the file changes). If the version can't
   be read, the run goes ahead: a slow or odd `--version` never blocks a run.
 - agy updates itself in place, roughly every 15 minutes. To pin a version, install it into a directory the service
-  user can't write. The version in use is logged as `agy_version` on every `antigravity.session.started` line, and
-  a version newer than the tested one logs `antigravity.version.newer_than_probed`.
+  user can't write. The version in use is logged as `agy_version` on every `antigravity.session.started` line (if
+  agy updated itself after the run's version check, the checked version, #1212), and a version newer than the tested one logs `antigravity.version.newer_than_probed`.
 - agy doesn't need to be installed on every host. Where it's missing, the startup message lists `antigravity`
   under "not installed".
 
@@ -52,7 +59,8 @@ Select the engine with `/agent set antigravity`, or for one message with the `/a
 
 ## Sign-in routes
 
-Untether never signs agy in. Pick a route on the host; the first two avoid the terms problem above.
+Untether never signs agy in. Pick a route on the host. All three are within Google's revised terms (see the note above);
+the first two suit a bot that several people use.
 
 1. **Gemini API key.** Set `"modelProvider": "gemini"` in agy's settings file
    (`~/.gemini/antigravity-cli/settings.json`) **and** put `GEMINI_API_KEY` in Untether's environment. The
@@ -63,8 +71,8 @@ Untether never signs agy in. Pick a route on the host; the first two avoid the t
    workspace grouping), not a Google Cloud project, and isn't a sign-in setting.
 3. **Google account.** Run `agy` once in a terminal on the host and finish the sign-in (over SSH, paste the code).
    agy stores the token in the OS keyring, or in a file under `~/.gemini/antigravity-cli/` when no keyring is
-   reachable. On a Linux desktop with a keyring, Untether must be able to see `DBUS_SESSION_BUS_ADDRESS`. Read the
-   warning at the top of this page first.
+   reachable. On a Linux desktop with a keyring, Untether must be able to see `DBUS_SESSION_BUS_ADDRESS`. It is one
+   person's entitlement, so don't let several people drive it (see the note at the top of this page).
 
 Untether passes agy a filtered environment: the standard [engine allowlist](../../../how-to/security.md#engine-subprocess-env-allowlist)
 plus four agy-only names (`DBUS_SESSION_BUS_ADDRESS`, `AGY_ADC_AUTH`, `GOOGLE_CLOUD_QUOTA_PROJECT`,
@@ -77,17 +85,20 @@ you set it yourself.
 
 On a host where agy uses a Google account sign-in, the first successful Antigravity answer in each chat ends with:
 
-> ⚠️ This host signs Antigravity in with a Google account. Google's Antigravity terms say third-party tools such as
-> Untether mustn't use that sign-in, and Google may suspend the account. A Gemini API key or Enterprise sign-in avoids
-> this: https://littlebearapps.com/help/untether/switch-engines/#antigravity-cli (Shown once in this chat.)
+> ℹ️ This host signs Antigravity in with a Google account. Google's Antigravity terms allow Untether to run agy with
+> your own sign-in, but not one person's sign-in shared by several people (for example everyone in a group chat);
+> Google may suspend Antigravity access for that. More: https://littlebearapps.com/help/untether/switch-engines/#antigravity-cli
+> (Shown once in this chat.)
 
 Untether decides this from agy's own `-p /config` report (`modelProvider: "gemini"` means the API-key route) and
 from `AGY_ADC_AUTH=true`. If that check fails, the host is treated as a Google sign-in host, so an API-key host can
-see the notice once. Shown chats are remembered in `antigravity_notices.json` beside `untether.toml`.
+see the notice once. Shown chats are remembered in `antigravity_notices.json` beside `untether.toml`. The notice was
+reworded for Google's December 2026 terms revision ([#1499](https://github.com/littlebearapps/untether/issues/1499)).
 
 ## How a run is started
 
-One `agy` process per message:
+One `agy` process per message, unless `[antigravity] live_sessions` is on (then a Workspace or Full access chat
+keeps one warm process between messages, see [Live sessions](#live-sessions)):
 
 ```text
 agy --input-format stream-json --output-format stream-json --print-timeout 0 [--disable-slash-commands]
@@ -96,14 +107,19 @@ agy --input-format stream-json --output-format stream-json --print-timeout 0 [--
      | --dangerously-skip-permissions)
 ```
 
-- **The prompt goes on stdin**, as one line `{"event":"user","message":{"content":"…"}}`, and stdin is then closed.
+- **The prompt goes on stdin**, as one line `{"event":"user","message":{"content":"…"}}`, and stdin is then closed
+  (a warm process keeps it open and gets each follow-up as another such line).
   It is never on the command line, so it can't be read from the process list or mistaken for a flag.
 - `--disable-slash-commands` makes a prompt that starts with `/` an ordinary message. Untether adds no prefix.
   Two runs go without the flag: Plan first, which escapes a `/`-leading prompt itself (see
   [Permission modes](#permission-modes)), and agy's own `/compact`
   ([#1114](https://github.com/littlebearapps/untether/issues/1114), see [`/compact`](#compact)).
 - `--print-timeout 0` is agy's default (no limit) made explicit. If agy ever hits a print timeout it reports
-  success with a partial answer, so Untether logs `antigravity.print_timeout` when it sees that line.
+  success with a partial answer, so Untether logs `antigravity.print_timeout` when it sees that line. A cron or
+  webhook with `max_elapsed_s` passes `--print-timeout=<n>s` instead
+  ([#1125](https://github.com/littlebearapps/untether/issues/1125)); when that run's result arrives after the
+  timeout line, Untether reports it as an error ("Stopped at this trigger's time limit …", with the next step and no "send again" fallback, partial answer kept, journal
+  `max_elapsed`) rather than as an answer.
 - The last arguments are the permission mode: `--mode=accept-edits --agent=untether-workspace` for Workspace,
   `--mode=plan --agent=untether-workspace` for Plan first, and `--dangerously-skip-permissions` only in Full access
   or in Ask me once the gate is ready (see [Permission modes](#permission-modes)). The `--mode` and `--agent`
@@ -116,7 +132,7 @@ agy --input-format stream-json --output-format stream-json --print-timeout 0 [--
   (`antigravity.argv.invalid_value` in the logs, without the raw value):
 
     > 🛑 That model id isn't valid for Antigravity, so nothing was started. A model id uses letters, digits and
-    > . _ - : / only, with no spaces and no leading dash (for example gemini-3.8-flash). Set one with /model set,
+    > . _ - : / @ + only, with no spaces and no leading dash (for example gemini-4-hydrogen). Set one with /model set,
     > or go back to the default with /model clear.
 
     > 🛑 That Antigravity conversation id isn't valid, so nothing was started. Send /new to start a fresh
@@ -171,10 +187,13 @@ nothing was resumed. …`. The id came from agy's record, not from the chat, so 
 the reply carries no resume line. The same holds for every engine: a failed `/continue` never clears the chat's
 saved session.
 
-If the conversation id is unknown, agy prints a warning and silently starts a new conversation. Untether stops agy
-before your message runs somewhere you didn't pick, and replies: `That Antigravity conversation no longer exists …
-send your message again to start a new one.` The chat's saved session is cleared, unless the id came from
-`/continue` (above).
+If the conversation id is unknown, agy before 1.5.20 prints a warning and silently starts a new conversation;
+Untether stops agy before your message runs somewhere you didn't pick. agy 1.5.20 and later refuse instead, with an
+error result that names the unknown id; Untether never saves that id as the chat's session
+([#1471](https://github.com/littlebearapps/untether/issues/1471)). Either way it replies: `That Antigravity
+conversation no longer exists … send your message again to start a new one.` If the dead id was the chat's saved
+session, it is cleared, unless the id came from `/continue` (above); a stale resume line for another id leaves the
+saved session alone.
 
 ### A project is required
 
@@ -247,7 +266,7 @@ reason=…`):
 | The plugin is installed | `gate_missing`: run `untether agy-gate install` on the host |
 | The plugin is unedited and current, agy hasn't disabled it, and `agy -p /hooks` lists it for the project; the planted-config scan finished | `gate_not_ready`, with the reason (e.g. `agy plugin enable untether-gate`) |
 | The project doesn't contain Untether's own package, its venv or the plugin folder (REVIEW-2 B3) | `gate_self_protect` |
-| No hook group of another source (`-p /hooks`, any event) and nothing in the planted-config scan: the project's `.agents/` hooks, plugins, MCP servers and agents, agy's user-level plugins and agents. User-level `hooks.json` is judged by `-p /hooks`; user-level `mcp_config.json` by `agy mcp list` (an existing file with no servers, as on lba-1, is fine; a failed listing counts as "has servers") | `gate_foreign_config`, naming the paths |
+| No hook group of another source (`-p /hooks`, any event) and nothing in the planted-config scan: the project's `.agents/` hooks, plugins, MCP servers and agents, agy's user-level plugins and agents. User-level `hooks.json` is judged by `-p /hooks`; user-level `mcp_config.json` by `agy mcp list` (an existing file with no servers, as on lba-1, is fine; a failed listing counts as "has servers"). Exception: this chat's trust record for exactly that set, on an attended run ([Trusted agy config](#trusted-agy-config), [#1032](https://github.com/littlebearapps/untether/issues/1032)) | `gate_foreign_config`, naming the paths, with **🔓 Trust current config…** when the set can be trusted |
 | The run's socket is listening | `gate_not_ready` |
 
 Then agy runs with `--dangerously-skip-permissions` on its default agent and no `--mode` (the no-shell Workspace agent
@@ -266,11 +285,12 @@ resolve a path differently, and a safe-listed tool may carry only the argument n
 hook payloads, agy 1.3.3 / 1.3.4); anything else asks.
 
 **What runs without asking** (`antigravity/gate_policy.py`, the safe list; exact tool names): `command_status`,
-`list_permissions`, `wait`, `wait_5_seconds`, `finish` (when they name no path); `view_file`, `list_dir`,
+`list_permissions`, `wait`, `wait_5_seconds`, `finish` (when they name no path); `view_file` / `read_file`, `list_dir`,
 `find_by_name`, `grep_search` when every path they name is inside the project or the conversation's own artifact
 folder (none: agy searches its workspace) and, for the two searches, no value starts with `-` (security review 3 M4:
 it could reach a search program as a flag); and `write_to_file`, `replace_file_content`, `multi_replace_file_content`
-when every path argument (`TargetFile` and any other `…Path` / `…File` / `…Dir` key, realpath'd — the nearest
+(agy 1.5.x: `write_file`, `edit_file`; path `Path`, [#1272](https://github.com/littlebearapps/untether/issues/1272))
+when every path argument (`TargetFile` / `Path` and any other `…Path` / `…File` / `…Dir` key, realpath'd — the nearest
 existing parent for a new file, so a symlink out of the project resolves outside it) is inside the project or the
 artifact folder (`~/.gemini/antigravity-cli/brain/<conversation id>/`, a UUID-shaped id, the folder itself under
 agy's `brain/`, equal to the payload's `artifactDirectoryPath` when it names one; edits only to top-level `*.md` /
@@ -322,7 +342,8 @@ a read's reason too since [#1083](https://github.com/littlebearapps/untether/iss
   `moves to the background after N s if still running` (`WaitMsBeforeAsync`), and a ⚠️ line for `IsDaemon` (a daemon
   approved once keeps running after the turn).
 - `replace_file_content` / `multi_replace_file_content`: `📝 path` and `-` / `+` lines (the first two chunks, then
-  `…N more chunks`); `write_to_file`: `+` lines and `(overwrites an existing file)`.
+  `…N more chunks`); `edit_file` (1.5.x) the same from `Target` / `Replacement` and `Edits`; `write_to_file` /
+  `write_file`: `+` lines and `(overwrites an existing file)`.
 - `invoke_subagent`: each subagent's role and its prompt in full (and any other field of the spec); each one's own
   tool calls come back as their own cards (P-H8), labelled `from subagent: <role>`.
 - anything else (security review 3 M1): **every** argument but `toolAction` / `toolSummary`, each in full — inline
@@ -377,6 +398,58 @@ no-shell agent, Ask me and Full access on agy's default agent, and agy keeps a c
 with. A chat switched from Workspace to Ask me therefore has no shell to ask about until `/new`; the `/config` toast,
 the page and `/planmode` say so. Ask me ↔ Full access and Workspace ↔ Plan first need no `/new`.
 
+### Trusted agy config
+
+**Trust current config** ([#1032](https://github.com/littlebearapps/untether/issues/1032)) lets Ask me run beside agy
+config that Untether doesn't manage, once a chat admin has seen exactly what it is. It never changes what agy loads and
+never writes under `~/.gemini`.
+
+- **The offer.** An attended Ask me run refused only with `gate_foreign_config` carries **🔓 Trust current config…**
+  when Untether could fingerprint the whole set. The tap shows the files and hook groups, a 12-character digest and
+  what the gate no longer covers, with **✅ Trust** and **Cancel**. ✅ Trust works only after that disclosure (two taps),
+  once, in the chat the refusal was posted in, within an hour; it stores what the disclosure showed, never a
+  recomputation. Nothing re-runs: send the message again.
+- **The fingerprint** (`antigravity/gate_trust.py`): sha256 over the run folder, the project root, agy's full version,
+  the planted-config scan's agy digest (every file in scope, content or stat stamp), the other hook groups exactly as
+  `agy -p /hooks` lists them (so a group in agy's `settings.json` counts) and `agy mcp list`'s output. Any change asks
+  again, an agy update included.
+- **Never trustable** (the refusal says why, no button): another `PreToolUse` hook, enabled or not (agy runs same-event
+  hooks in sequence and a PreToolUse answer can approve or rewrite a call after Untether's gate, D1); a custom agent
+  with a `hooks` key (even `hooks: []`) or front matter Untether can't read the way agy does, and every user-level
+  agent (stat only, D33): agy's `-p /hooks` never lists an agent's hooks (probe 1032-0, agy 1.5.18); an unfinished
+  scan, a failed `agy mcp list` or an unknown agy version.
+- **Scope and who.** One record per chat and project root (`antigravity_trust.json` beside `untether.toml`, written owner-only, 0600, since it can switch on the bypass; a copy anyone else can write, or owned by another user, trusts nothing). In a
+  group only an admin can open the disclosure, trust, cancel or revoke (#1042 admin gate, refused before any toast).
+  Crons and webhooks never use a record and never get a button; `/at` and loop fires count as attended.
+- **Still guaranteed in a trusted run:** every tool call reaches Untether's `PreToolUse` hook and needs its `allow`
+  (safe list) or your tap; the liveness check and tripwire still apply; MCP tool calls still always ask.
+- **Every in-project edit asks in a trusted run** (Codex reviews, Nathan's decision 2026-11-26): a trusted hook can
+  run any project file (a script behind `npm run check`, an imported module, a test, a `tsconfig.json` plugin),
+  so no list of protected files can be complete. In a run that uses a trust record, every write-class tool
+  (`write_to_file`, `replace_file_content`, `multi_replace_file_content`, `write_file`, `edit_file`) that the safe
+  list would otherwise allow inside the project gets a card instead (`GateRun.trusted_config` → `gate_policy`
+  reason `trusted`: "this run uses trusted agy config, so every edit asks"). Reads are unchanged; deletes, moves
+  and new symlinks go through the shell, which always asks; outside, protected and Untether's own files keep their
+  own reasons. The disclosure says so before the admin trusts. Untrusted Ask me runs are unchanged.
+- **Not covered (the risk the admin accepts):** the trusted hooks' own commands run without asking, see each call's
+  arguments and the prompt, and can add instructions or keep a turn going; trusted MCP servers start and run
+  unprompted; code they reach outside the project can change without the digest changing (`npx`-fetched
+  packages, `PATH` lookups, scripts named by user-level hooks); an edit you approve is yours, and a trusted hook
+  may run it; and a config swap between Untether's pre-spawn checks and agy loading the config (Codex review
+  finding 2, T3: a writer already running in the project can change `.agents/` after the scan; accepted residual,
+  the same window an untrusted Ask me run has; the post-run re-scan revokes, but a change reverted before it is
+  invisible).
+- **Fails closed.** A missing, unreadable, corrupt, wrong-version or symlinked trust file means no records; a record
+  with a wrong-typed field is dropped; a failed save reports "Nothing was trusted". A change to the agy set seen by
+  the post-run re-scan, or a re-scan that fails or times out, removes the record (`reason=changed_during_run` /
+  `recheck_failed`), and a removal is kept in memory even when the file can't be saved.
+- **Revoke** in `/config` → 🔐 Telegram approvals: the page shows the record (items, digest, date, and "changed
+  since" when the newest fingerprint differs) with **🔒 Revoke trust**.
+- **Seen in:** the footer label `ask me · trusted agy config`; logs `antigravity.config_trust_offered`,
+  `.config_trusted`, `.config_trust_used`, `.config_trust_stale`, `.config_trust_revoked` (`reason=user` /
+  `changed_during_run` / `recheck_failed`), and `trust=<reason>` on `antigravity.gate.precheck_failed
+  reason=foreign_config`.
+
 ### Plan first
 
 Plan first ([#981](https://github.com/littlebearapps/untether/issues/981)) uses agy's native plan mode and approves
@@ -390,8 +463,8 @@ by resuming the conversation; there is no hook gate and nothing is held open.
    `"requestFeedback": true`), and ends the turn by itself. Probed on agy 1.3.3: 5 of 5 plan turns stopped with
    the project untouched (2026-10-12), and again on 2026-10-13.
 2. **Finding the plan.** agy's `result` looks like any other turn's, and `init.permission_mode` is
-   `request-review` for plan and Workspace runs alike. The only signal is a finished `write_to_file` step whose
-   `TargetFile` resolves (after `realpath`) to a `.md` file directly inside that folder. Untether reads that one
+   `request-review` for plan and Workspace runs alike. The only signal is a finished `write_to_file` step (agy 1.5.x:
+   `write_file` / `edit_file`, [#1272](https://github.com/littlebearapps/untether/issues/1272)) whose `TargetFile` (1.5.x: `Path`) resolves (after `realpath`) to a `.md` file directly inside that folder. Untether reads that one
    file and its sidecar, nothing else under `~/.gemini`: never a link out of the folder, another conversation's
    folder, `walkthrough.md` or `task.md`, and never a file whose sidecar says `requestFeedback` is not true. The
    plan is capped at 8,000 characters in Telegram.
@@ -440,7 +513,9 @@ take a tool away from its default agent, but a custom agent's `tools:` list is t
 - Before a Workspace run Untether makes sure `~/.gemini/config/agents/untether-workspace/agent.md` (agy's
   user-level agent folder) holds its agent: file tools (`view_file`, `list_dir`, `find_by_name`,
   `grep_search`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`), `ask_question` (R3-2, see
-  [Questions](#questions)) and a short system prompt.
+  [Questions](#questions)) and a short system prompt. Those are agy 1.3.x's names; agy 1.5.x maps the file tools to
+  `read_file`, `write_file` and `edit_file` and has no list or search tool, so the prompt names the 1.5 tools and
+  says the mode can't list or search the project ([#1368](https://github.com/littlebearapps/untether/issues/1368)).
   A changed file is rewritten (`antigravity.workspace_agent.installed`). The file does nothing unless an agy run
   names it.
 - The run then passes `--agent=untether-workspace`. Full access never does.
@@ -547,7 +622,9 @@ What is tracked ([#1043](https://github.com/littlebearapps/untether/issues/1043)
 - Every file under each `.agents/` folder from the working directory up to the outermost git checkout above it
   (except the `skills/` and `rules/` instruction folders). A `.git` in a sub-folder, whether a folder, a worktree or
   submodule `gitdir:` file, or a stray file, never drops the `.agents/` of the repository around it. The project
-  root itself is the nearest folder whose `.git` is a folder or a `gitdir:` file.
+  root itself is the nearest folder whose `.git` is a folder holding `HEAD` or a `gitdir:` file. An empty `.git`
+  folder, such as the `/tmp/.git` Codex's Linux sandbox can leave behind, isn't a root
+  ([#1477](https://github.com/littlebearapps/untether/issues/1477)).
 - The scripts those manifests name by a literal path, wherever the name exists: beside the manifest, in the working
   directory, at the project root or at the outermost checkout. `.agents/settings.json` is read the same way.
 - Custom agents in both layouts, `agents/<name>.md` and `agents/<name>/agent.md` (any `.md` below an `agents`
@@ -674,7 +751,8 @@ skips it in headless runs, so the subagent carries on ([#1156](https://github.co
 ### Steer
 
 With Follow-up = steer (or `/steer <text>`), a message for a chat whose agy run is in flight and hasn't sent its
-result is queued on the run (`live_sessions.steer_backend`: a steer-only target, not a live session) and acknowledged
+result is queued on the run (`live_sessions.steer_backend`: the steer-only target for a one-shot run, or the
+`_AgyLive` backend for a warm process, which hands it to the same gate queue) and acknowledged
 `↪️ Steered into the current run.` The next `PreInvocation` for the run's own conversation (never a subagent's)
 answers `{"injectSteps":[{"userMessage":"Message from the user, sent via Telegram while you were working: …"}]}`,
 at most eight per call (`antigravity.steer.injected`). Each injected message appears as one `user_input` step
@@ -682,7 +760,8 @@ at most eight per call (`antigravity.steer.injected`). Each injected message app
 `↪️ steer received: …` row; it never starts a turn. A steer still queued or not seen when agy sends its result gets
 the bridge's `⚠️ The session ended before this message ran — please send it again.` (so does `/cancel`), logged as
 `antigravity.steer.not_run` ([#1083](https://github.com/littlebearapps/untether/issues/1083); Claude's equivalent is
-`claude.live_session.followup_not_run`).
+`claude.live_session.followup_not_run`). In a warm process the steer window opens at each turn's `user_input` step
+and closes at that turn's `result`, so a steer only ever reaches the turn that is running.
 
 ### Liveness, tripwire, `Stop`
 
@@ -699,6 +778,77 @@ them) and are agy's direct children, so a command the user already allowed could
 exec the hook's own command line to pass the peer check. It can only *ask* (a spoofed question or approval card, a
 drained steer queue, a pre-claimed step number, a used-up card budget), never grant itself a tool. See [Security](../../../how-to/security.md#antigravity-telegram-questions-and-steer).
 
+## Live sessions
+
+[#977](https://github.com/littlebearapps/untether/issues/977), 0.36.2rc6. **Opt-in, off by default:**
+`live_sessions = true` under `[antigravity]` (or `[engines.antigravity]`). With `watch_config = true` it
+hot-reloads: the next run reads it, and a process already warm closes at its next follow-up (once idle,
+`options_changed`, [#1479](https://github.com/littlebearapps/untether/issues/1479)), which then runs one-shot. Otherwise restart Untether.
+
+With the switch on, a Workspace or Full access chat run keeps its `agy` process after the answer, with stdin open.
+A follow-up sent while it is idle is written to that stdin as another `{"event":"user",…}` line, so it runs as the
+next turn of the same process. It skips the spawn, Untether's pre-run checks (only the planted-config re-scan runs
+again) and agy's start-up to `init` (1.7–1.9 s on agy 1.5.17); a short reply took 3.2 s warm against about 10 s cold
+on the dev bot. It replies to its own message with `✓ turn complete` in the footer. This is agy's own
+`--input-format stream-json` behaviour (see the register); the argv is unchanged.
+
+**Which runs go warm** (decided per spawn, `antigravity.live_session.eligible warm=<bool> reason=<first failed
+check>`):
+
+| Run | Warm? | `reason` |
+|---|---|---|
+| Workspace or Full access, attended | Yes | `ok` |
+| Switch off (the default) | No | none: no `eligible` line is logged |
+| Ask me | No: its safety rests on per-run liveness, the stepIdx tripwire and the approval timers | `mode_ask` |
+| Plan first | No: Approve resumes under a different `--mode` anyway | `mode_plan` |
+| Cron or webhook | No: nothing to keep warm | `unattended` |
+| `/compact` | No: it needs a process without `--disable-slash-commands` | `compact` |
+| Ask me under a trusted config (#1032) | No: trust is per run and the post-run re-scan revokes it (in practice `mode_ask` fails first) | `trusted_config` |
+
+**Turns.** The first `result` is the run's only `CompletedEvent`. Each later turn is
+`TurnEvent(started)` at its `user_input` step (`antigravity.live_session.turn_started`), the usual actions, and
+`TurnEvent(completed)` at its `result`. Per-turn state resets at each turn (answer text, held blocked steps,
+background map, footer tokens from that turn's own `agent_response` steps); `step_index` keeps counting. A
+follow-up is written only between turns and after the turn's planted-config re-scan
+(`antigravity.live_session.written`, then `antigravity.live_session.injected` from the bridge). A line written
+mid-turn would only be queued by agy, so Untether never does that; a steer still goes through the gate.
+
+**Closing.** Each close ends stdin and waits for exit code 0 (SIGTERM after a grace,
+`antigravity.live_session.close_escalated`); the log pair is `antigravity.live_session.closing reason=<r>` and
+`antigravity.live_session.closed reason=<r> turns=<n>`. Nothing is quarantined, and the next message resumes the
+same conversation with `--conversation=<id>`. Idle and option closes post nothing in the chat.
+
+| `reason` | When |
+|---|---|
+| `idle_no_tasks` | Idle for `[watchdog] post_result_limbo_grace` (60 s), the same grace Claude uses |
+| `abs_cap` | `[watchdog] live_session_max_s` from spawn, deferred to the turn boundary (`antigravity.live_session.abs_cap_deferred`) |
+| `options_changed` | The chat's model, effort, permission mode or project changed (a project change also logs `antigravity.live_session.context_changed`), or `[antigravity] permission_mode`, `model`, `cmd` or `live_sessions` was hot-reloaded (the last three compared with the settings `build_runner` recorded, `live.SPAWN_SETTINGS`, [#1479](https://github.com/littlebearapps/untether/issues/1479)): the warm process closes before the follow-up, which spawns with the new options. The options are checked when the follow-up is queued and again just before the write, so a switch to Ask me or Plan first while the follow-up waits for a turn to end never runs in the warm process |
+| `config_changed` | The planted-config re-scan after a turn (or before a follow-up) found a change: the ⚠️ rows show and the process closes, because agy loaded its hooks, plugins and agents at spawn |
+| `gate_not_ready` | The run's gate stopped answering between turns |
+| `continue` | `/continue` in the same directory closes the idle process before it resolves, so two `agy` processes never hold the conversation |
+| `compact` | `/compact` closes the idle process and runs one-shot |
+| (the command's own) | `/new`, an idle `/cancel` and drain at shutdown close it as they close a Claude live session |
+
+`/cancel` **during** a warm turn stops the process (SIGTERM, as for a one-shot run: agy has no turn-only interrupt);
+the final reads `cancelled`, the conversation is kept, and the next message resumes cold. An idle process that exits
+without Untether asking gets the engine-named died notice (`antigravity.live_session.died_unexpectedly`).
+
+**Gate.** The run's `GateRun` stays open for the process lifetime and closes when it exits; questions and held
+blocked steps are per turn. Steer works as in [Steer](#steer).
+
+**RAM.** A warm `agy` holds about 260–290 MB (agy 1.5.17). `idle_live_session_counts()` includes warm agy processes, so
+the pre-spawn RAM guard counts them.
+
+**Terminal fork caveat.** While a chat's process is warm, Untether routes that chat's follow-ups and `/continue` to it
+and holds the conversation's session lock, but it can't see a terminal. Running `agy --conversation <id>` (or `-r`) on
+the same conversation from a shell while the Telegram process is warm gives two processes writing one conversation.
+Wait for the idle close (60 s after the last answer), or send `/cancel` in the chat first.
+
+Live check 2026-11-27 (dev bot, agy 1.5.18, rows AG-62 to AG-69 in
+[integration testing](../../integration-testing.md#antigravity-live-sessions-977)): two prompts gave one spawn and a
+3.2 s second answer; idle close at 60 s with rc 0 and no process left; model change, `/cancel`, steer, `/continue`,
+`/compact`, Ask me, Plan first and a cron all behaved as above.
+
 ## Errors
 
 Every failure ends in one message. Classes where agy would otherwise wait or retry forever are stopped on the
@@ -711,9 +861,13 @@ kept.
 | contains `verify your account`, or `terms of service` with `block`, `appeal`, `violat` or `suspend` | `Google is asking this account to verify itself or appeal a Terms of Service block. Sign in with agy in a terminal on the host to see Google's link. Untether won't retry.` |
 | contains `individual quota reached` | `This Antigravity quota is used up. /usage shows when each group resets; Untether won't retry.` |
 | contains `ai credits balance is too low` | `Antigravity's AI credits balance is too low to continue. Top up or wait for the quota reset (/usage).` |
-| starts with `warning: conversation "` and contains `" not found` | The "conversation no longer exists" reply above; the saved session is cleared |
+| starts with `warning: conversation "` or `error: conversation "` and contains `" not found` | The "conversation no longer exists" reply above; the saved session is cleared |
 
-The sign-in and unknown-conversation lines were captured from agy 1.3.x. The account, quota and credits wording
+agy 1.5.20 and later also report an unknown conversation as an `ERROR` result whose `error` is
+`conversation "<id>" not found`; Untether treats it the same way, whichever arrives first
+([#1471](https://github.com/littlebearapps/untether/issues/1471)).
+
+The sign-in and the `warning:` unknown-conversation lines were captured from agy 1.3.x, the `error:` form from 1.5.25. The account, quota and credits wording
 comes from agy's changelog and hasn't been seen live; if agy words one differently, that run falls back to the
 ordinary error or stall handling.
 
@@ -802,6 +956,7 @@ publishes for that model:
 | `gemini-3.1-pro` | 1,048,576 | The page for the API model `gemini-3.1-pro-preview`. That agy's `gemini-3.1-pro` is that model is assumed from the name |
 | `claude-opus-5-5`, `claude-sonnet-5-5` | 1,000,000 | Google Cloud's pages for its hosted Claude models |
 | `gpt-oss-120b` | 131,072 | Google Cloud's page for its hosted `gpt-oss-120b` |
+| `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen` | 1,048,576 | Google AI Studio's "What's new in Gemini 4 Carbon" and "… Neon" pages, read 2026-12-06: one window shared by input, thinking and output ([#1475](https://github.com/littlebearapps/untether/issues/1475); agy 1.5.25 lists only these Gemini models) |
 
 **When it is shown.**
 
@@ -818,11 +973,12 @@ publishes for that model:
 
 - It is measured against the model's **published** window. No Google page states the window Antigravity itself
   gives a conversation.
-- agy compacts a conversation on its own schedule and doesn't say when. Its binary carries a checkpoint setting
-  around 256,000 tokens, which is not verified. On a 1,048,576 window that would be about 24 %, so the figure may
-  never get high, and a low figure does not mean compaction is far off. Untether does not model agy's automatic
-  compaction and shows no compaction row for it; after one, the figure simply drops. A [`/compact`](#compact) is
-  confirmed in its own final.
+- agy compacts a conversation on its own schedule. Its binary carries a checkpoint setting around 256,000 tokens,
+  which is not verified (`AGY_CLI_AUTO_COMPACT_OVERRIDE` changes it). On a 1,048,576 window that would be about 24 %,
+  so the figure may never get high, and a low figure does not mean compaction is far off. agy does say when it
+  compacts: a `DONE` `checkpoint` step mid-turn (probe 1182-0, agy 1.5.17). Untether shows no row for it, but counts
+  it in the header (`~5% ctx (1)`, see [Compaction count](#compaction-count)); after one, the figure drops. A
+  [`/compact`](#compact) is confirmed in its own final.
 - A trivial Workspace turn reads about 7,000 tokens, so most chats on a Gemini model show `~1% ctx`.
 - A subagent's own calls aren't in the parent's output, so they aren't counted.
 - The cache-read part comes from one agy 1.3.1 capture (7,312 input + 8,127 cached, between calls of 14,580 and
@@ -848,8 +1004,17 @@ through; every other run keeps `--disable-slash-commands`.
   so the final is `🗜️ Context compacted (manual)` with status `done`. agy reports no before and after sizes, so
   there is no token figure. With `/compact <message>` the answer follows a `🗜️ Context compacted.` line. A
   `SUCCESS` with no `checkpoint` claims nothing (`antigravity.compact.unconfirmed`, WARNING): `Antigravity finished
-  /compact without reporting a compaction, so the conversation may not have been compacted.` A failed result is an
+  /compact without reporting a compaction, so the conversation may not have been compacted. Send /compact again, or
+  /new for a fresh conversation.` A failed result is an
   ordinary error.
+- **agy without a headless `/compact`** ([#1472](https://github.com/littlebearapps/untether/issues/1472)). agy
+  1.5.25 hands `/compact` to the model as an ordinary prompt. So on an agy newer than 1.5.18 (the last one seen
+  compacting headlessly) Untether first asks agy which commands it answers in print mode (a zero-token
+  `agy -p /help`, 10 second limit, remembered per agy binary) and sends `/compact` only if `compact` is listed.
+  Otherwise nothing starts: `Compaction isn't available: this Antigravity CLI version doesn't offer /compact to
+  Untether, so nothing was sent. agy still compacts long conversations on its own.`, a plain reply
+  (`prespawn_blocked=compact_unavailable`, `antigravity.compact.unavailable`). If `/help` can't be read
+  (`antigravity.help.probe_failed`, WARNING), `/compact` is sent as before and an unconfirmed result says so.
 - **No conversation.** With no saved conversation (a new chat, or after `/new`) nothing starts:
   `Nothing to compact: this chat has no Antigravity conversation yet. Send a normal message to start one.`, a
   plain reply like `/continue`'s (`prespawn_blocked=compact_no_conversation`, `antigravity.compact.no_conversation`).
@@ -858,12 +1023,24 @@ through; every other run keeps `--disable-slash-commands`.
   `/compact` is injected into the running turn as text.
 - Logs: `antigravity.compact.passthrough` at the start of the run, `antigravity.compact.done` on the confirmation.
 
+### Compaction count
+
+([#1182](https://github.com/littlebearapps/untether/issues/1182)) Every `DONE` `checkpoint` step is one compaction,
+whether a `/compact` run wrote it or agy compacted on its own. Probe 1182-0 (agy 1.5.17, 2026-11-26,
+`AGY_CLI_AUTO_COMPACT_OVERRIDE=20K`) saw an ordinary `-p` turn emit one mid-turn, right after a large `read_file`
+output, carrying the summarisation call's own `usage`, and then answer normally; a `/compact` checkpoint has no
+`usage`. No other step type appeared. The runner emits a `telemetry` event (`antigravity.compaction.<step_index>`,
+`detail["compaction"] = True`, no row) and logs `antigravity.compaction step_index= manual=`; the bridge counts it per
+conversation in `session_costs.json` and the header reads `~N% ctx (1)` (or `🗜️ 1` with no model set). An `ERROR`
+checkpoint isn't counted. One automatic compaction was observed, not two in a row; if agy ever writes a checkpoint
+for anything else, it would be counted too.
+
 ## `/export`
 
 `/export` works in an Antigravity chat as it does for every engine: it renders what Untether itself saw of the
 session (the commands, file changes and answers), kept in memory for the 20 most recently active sessions. Its
-`Model:` line is the model the chat set (`--model`, which agy echoes as `init.model`), or `agy default` when none
-was set: agy names no model in its stream then ([#1058](https://github.com/littlebearapps/untether/issues/1058)).
+`Model:` line is the model the chat set (`--model`, which agy echoes as `init.model`). With none set, agy names no
+model in its stream, so the export has no `Model:` line ([#1058](https://github.com/littlebearapps/untether/issues/1058), [#1410](https://github.com/littlebearapps/untether/issues/1410)).
 Its `**Usage:**` line labels each figure's scope: the duration is the last run's, the tokens are agy's running
 conversation total, e.g. `38.4s (last run) · 24263 in / 303 out tokens (thread total)` ([#1158](https://github.com/littlebearapps/untether/issues/1158)).
 
@@ -877,10 +1054,15 @@ conversation total, e.g. `38.4s (last run) · 24263 in / 303 out tokens (thread 
 
 ## Effort
 
-`/config` → **Effort** offers `low`, `medium` and `high`, passed as `--effort`. Which of them a model accepts
-varies, so when the Effort page opens Untether asks agy with a zero-token `agy -p /effort [--model=<model>]`
-(10 second limit, remembered per agy binary and model) and shows only the levels that model takes. A model with a
-fixed effort shows no level buttons. If agy can't be asked, the page shows all three with a note.
+`/config` → **Effort** offers the levels `agy --effort` takes (`low`, `medium`, `high`, `xhigh`, `max`), passed as
+`--effort`. Which of them a model accepts varies (agy 1.5.25: Gemini 4 Neon and Hydrogen take `low` to `xhigh`,
+Carbon `low` to `high`; [#1475](https://github.com/littlebearapps/untether/issues/1475)), so when the Effort page
+opens Untether asks agy with a zero-token `agy -p /effort [--model=<model>]` (10 second limit, remembered per agy
+binary and model) and shows only the levels that model takes. A model with a fixed effort shows no level buttons.
+If agy can't be asked, the page shows `low`, `medium` and `high` with a note. An answer agy gives with no readable
+result is asked once more after 1.5 seconds before the page gives up, and `antigravity.effort.probe_failed` logs agy's
+exit code and a short redacted `result_error` and stderr excerpt
+([#1507](https://github.com/littlebearapps/untether/issues/1507)).
 
 - A level the model is known to refuse is dropped for that run, with `⚠️ Effort <level> isn't available for
   <model>, so agy used its default`.
@@ -953,11 +1135,16 @@ Turn the block off with `[progress] show_background_tasks = false`.
 
 ## Known gaps
 
-- **No live sessions.** Approval cards are Ask me's ([Ask me](#ask-me)); Plan first has its own Approve / Deny /
-  Let's discuss card (see [Plan first](#plan-first)). Approval cards, question buttons and steer need
+- **Live sessions are opt-in and partial.** Off by default; when on, only Workspace and Full access chat runs stay
+  warm, there is no background hold (agy holds its own result for background work), no turn-only interrupt, and a
+  terminal `agy` on the same conversation can fork it (see [Live sessions](#live-sessions)). Approval cards are Ask
+  me's ([Ask me](#ask-me)); Plan first has its own Approve / Deny / Let's discuss card (see
+  [Plan first](#plan-first)). Approval cards, question buttons and steer need
   [Untether's agy gate](#untethers-agy-gate) on the host.
-- **Ask me is not offered in a project with agy config Untether doesn't manage** (other hook groups, `.agents/`
-  plugins, MCP servers or agents, user-level plugins or MCP servers). There is no "trust this config" option yet.
+- **Ask me in a project with agy config Untether doesn't manage** (other hook groups, `.agents/` plugins, MCP
+  servers or agents, user-level plugins or MCP servers) needs a chat admin's **Trust current config**
+  ([Trusted agy config](#trusted-agy-config)); a foreign `PreToolUse` hook or a custom agent with hooks can't be
+  trusted at all.
 - **Ask me's previews for `sed_file`, `notebook_edit`, web and MCP tools are generic** (their argument shapes are
   unprobed, P-H13); `sed_file` and `notebook_edit` always ask.
 - **Full access has no log-only gate** (the diff rows phase 14 §7 describes); it never claimed gating.
@@ -968,7 +1155,8 @@ Turn the block off with `[progress] show_background_tasks = false`.
 - **Quota and MCP start-up hangs.** A used-up quota on a Google sign-in is stopped by the stderr match above. An
   MCP server that hangs at start-up is left to the ordinary stall warnings and watchdog.
 - **Context use is an estimate, and only with a model set.** See [Context use](#context-use-n-ctx). There is no
-  compaction row for agy's automatic compaction: agy doesn't report it. `/compact` is confirmed in its final.
+  row for agy's automatic compaction, but it is counted in the header ([Compaction count](#compaction-count)).
+  `/compact` is confirmed in its final.
 - **`/export` is lost on restart** and has no terminal turns (see [`/export`](#export)).
 - **The quota line under an answer is only as fresh as your last `/usage`** (at most 15 minutes).
 
@@ -976,7 +1164,7 @@ Turn the block off with `[progress] show_background_tasks = false`.
 
 The record required by `.claude/rules/runner-development.md` → "Native-first". Checked 2026-10-11 against agy 1.3.3
 (`--help`, `agy changelog`, the docs at antigravity.google, and live probes in a scratch repo under `$HOME`); later
-rows give their own version and date (latest: agy 1.4.10, 2026-10-30).
+rows give their own version and date (latest: agy 1.5.27, 2026-12-09).
 
 | Untether feature | Native route used | What was checked and ruled out |
 |---|---|---|
@@ -985,19 +1173,25 @@ rows give their own version and date (latest: agy 1.4.10, 2026-10-30).
 | The agent file on disk | — (custom: Untether writes one file under `~/.gemini/config/agents/`) | agy has no way to pass an agent definition per run; a plugin is the other documented place and arrives with the approval gate |
 | Telling the user to send `/new` after switching between Workspace / Plan first and Ask me / Full access | — (custom wording only, no state; R3-3 extended it to Ask me) | agy ignores `--agent` on a resume and `init` doesn't say which agent a resumed conversation uses (`init.agent` echoes the flag; `init.tools` lists every tool). Re-checked 2026-10-13, agy 1.3.3, [#1060](https://github.com/littlebearapps/untether/issues/1060). [#1108](https://github.com/littlebearapps/untether/issues/1108): the Workspace agent's own advice leads with `/new` (enough on its own when the chat is already on Ask me or Full access), as a quoted reply in a fixed order with the Full access switch marked "Only if" a chat is still on Workspace or Plan first (rc8 found the model reordering the looser wording), since the agent file is shared and the model can't see the chat's mode; hook payloads (`PreInvocation`, `PreToolUse`) don't name the agent either. Checked 2026-10-15, agy 1.3.5 |
 | A background task agy stopped itself reads as stopped | `tool_info.error` on the step's DONE ("context canceled") and `manage_task`'s `Action: kill` / `TaskId: <cid>/task-<step>`; the kill is also proof the command was in the background, so a kill sooner than the 5 s guess below still lists it | — (native). agy sends the kill's step DONE and the kill together, and a `system_message` notice right after (1.3.4; on 1.3.3 it came after the next tool). Checked 2026-10-13, agy 1.3.3 and 1.3.4, [#1062](https://github.com/littlebearapps/untether/issues/1062) |
+| A shell command that exited non-zero reads ✗ ([#1527](https://github.com/littlebearapps/untether/issues/1527)) | Partly native: the exit code agy writes at the start of `run_command`'s `tool_info.output` (`Command exited with code N.`) | **Partial**: agy ends the step `DONE` with no `tool_info.error` and the run `SUCCESS`, and has no exit-code field, so Untether matches the anchored text on `run_command` only; a non-zero code makes the row ✗ (output preview kept, `exit_code` in the detail) and its background task failed. Probed 2026-12-09, agy 1.5.27, `sh -c "echo out; exit 4"` in stream-json. Retire if a step carries an exit code or an error for a failed command |
 | Telling a cron or webhook run's model it is unattended ([#1055](https://github.com/littlebearapps/untether/issues/1055)) | — (**custom**: one line Untether puts before the prompt of an unattended Workspace run (and, #980, of a cron or webhook whose own `permission_mode` is `ask`: nobody can approve, so everything off the safe list is refused), `utils/antigravity_agent.scheduled_run_note`) | agy has no per-run system prompt (no flag, env var or stream-json field) and one agent file serves every run, so the model can't tell a cron from a chat; with both routes in the agent file it gave the chat's in 2 of 2 live cron fires (rc4 QA). Not in the preamble, which `[preamble] enabled = false` turns off. Checked 2026-10-13, agy 1.3.4. Retire when agy takes a per-run system prompt |
 | agy 1.3.4 (self-updated 2026-10-13) | — (no change needed) | `agy changelog` and `--help` re-read; the CLI drift suite is green and `PROBED_CLI_VERSION` is 1.3.4. Relevant changes: an unknown `--agent` name now ends a headless run (rc 1, `ERROR` result naming the available agents) instead of quietly running the default agent, so a missing Workspace agent fails closed (pinned by the drift suite); `--model` with a base model id and no `--effort` now runs at that model's default level, and `/effort --model=<base id>` answers with its levels instead of the 1.3.3 "requires --effort" refusal (Untether still reads either); model-request retries now wait at most 30 s. Stream events, flags and `manage_task` shapes unchanged. Checked 2026-10-13 |
 | agy 1.3.5 (self-updated 2026-10-14, [#1091](https://github.com/littlebearapps/untether/issues/1091)) | — (no change needed) | `agy changelog` and `--help` re-read; the CLI drift suite, gated tier included, is green and `PROBED_CLI_VERSION` is 1.3.5, so a 1.3.5 run no longer logs `antigravity.version.newer_than_probed`. Stream events, the `/effort`, `/usage` and `/model` payloads and the unknown-flag signature are unchanged. New: Auto mode and `/compact` (rows below). `agy models` lists every model only with its level as a suffix (`gemini-3.8-flash-medium`); the base id still works for `--model` and for `/effort --model=<id>`, which answers with `available` and the default `current` (high for `gemini-3.8-flash`, medium for `claude-sonnet-5-5`), so `/model set` and the Effort page work unchanged; `gpt-oss-120b`, with or without its suffix, answers `adjustable: false`. A subagent's `system_message` step still carries no sender (row "Which subagent a completion belongs to"). Checked 2026-10-15 |
 | agy 1.3.6 (self-updated 2026-10-16, [#1156](https://github.com/littlebearapps/untether/issues/1156)) | — (no change needed) | `agy changelog` and `--help` re-read; `--help` lists the same flags and `--mode` values as 1.3.5, the CLI drift suite, gated tier included, is green and `PROBED_CLI_VERSION` is 1.3.6. Reviewed against the runner: **(1) model stalls.** A model request that gets no data for 5 minutes is now cancelled and retried by agy itself, with no empty response step left behind. agy prints nothing meanwhile, so Untether's ordinary 5-minute stall warning (`progress_edits.stall_detected`) can still appear once at about the moment agy retries, and clears when the retried call streams. Nothing stops the run first: auto-cancel needs 10 warnings, the 10-minute liveness check comes later, and `stall_auto_kill` needs zero TCP connections. Untether's thresholds are unchanged, so a request agy never retries is still caught. **(2) subagent questions.** They were lost on 1.3.5 (the subagent waited forever); headless runs now skip them so the subagent carries on. The gate answers a known subagent's `ask_question` in its `PreToolUse` hook, before agy runs the tool, as it does for the main agent's question, which headless agy has always skipped, so the Telegram card should be unaffected; unprobed on 1.3.6 (AG-58b). **(3) editors.** agy sets `GIT_EDITOR`, `HGEDITOR` and `JJ_EDITOR` to `false` for the agent's commands (native; Untether sets none of them), so `git commit` without `-m` fails at once instead of holding stall warnings back for up to 31 minutes as possible background work. Also new, nothing to change: Claude Opus 5.5 and Sonnet 5.5 for ADC sign-in (both already in the `~N% ctx` table), Auto mode's review changes (no Untether mode passes `--mode auto`), and a fix for an unquoted `description:` containing a colon (the Workspace agent's has none). Checked 2026-10-16 |
 | agy 1.4.0 (self-updated 2026-10-16, [#1160](https://github.com/littlebearapps/untether/issues/1160)) | — (no change needed) | `agy changelog` and `--help` re-read; `--help` lists the same flags, subcommands and `--mode` values as 1.3.6, the CLI drift suite, gated tier included, is green and `PROBED_CLI_VERSION` is 1.4.0. A real Workspace turn's `init` lists the same 60 tools and every line still decodes; `-p /hooks` still lists the gate the way the precheck expects, and `agy mcp list` still answers `No MCP servers configured.`. Reviewed against the runner: **(1) terminal status (OSC 7501).** Interactive terminals only: agy checks for support first, and a headless run on pipes printed no escape byte on stdout or stderr, so the stream is unchanged (agy text is also redacted of OSC sequences before it is shown). Untether doesn't pass `AGY_CLI_OSC7501`. **(2) `agy plugin validate`** now applies the loader's own rules, warns about unknown `plugin.json` fields and misplaced files, and adds `--strict` and `--json`. The staged gate passes with no finding, `--strict` included; the drift suite now pins it, since `untether agy-gate install` refuses to install a plugin validate rejects. **(3) launch eligibility check** now retries a briefly unavailable or rate-limited service instead of refusing every message until a restart. Untether starts one agy per run, so the old lock never outlived a run; a retried check can only make a run start later, well inside the stall thresholds. **(4) background commands.** A background command that finishes while the agent keeps working no longer rolls back the agent's file changes, tasks or session cost, and its final output always reaches agy's task log. Untether reads only the stream (never agy's task files), and its token totals come from agy's own `result.usage`, so they can only get more accurate. **(5) directory links** in answers now show the directory name (`pipelines/`) instead of disappearing: plain answer text, rendered as before. Also new, nothing to change: the `alt+m` shortcut and the `/diff` Commit Tree fixes (interactive only) and plugin MCP servers' `${VAR}` request headers (the gate has no MCP server). Not probed live: the hook payloads, which the changelog doesn't mention; the rc9 live run on 1.4.0 passed AG-58b, AG-34c, U1 and `/usage`. Checked 2026-10-16 |
 | agy 1.4.10 (self-updated 2026-10-30 from 1.4.3, [#1209](https://github.com/littlebearapps/untether/issues/1209)) | — (no change needed) | `agy changelog` (1.4.4 to 1.4.10) and `--help` re-read; the CLI drift suite, gated tier included, is green and `PROBED_CLI_VERSION` is 1.4.10. Flags, `--mode` values, the `/effort`, `/usage` and `/model` payloads and the unknown-flag signature are unchanged. Relevant changes: hook commands get `lastUserInput` on stdin (1.4.7; the gate reads payloads with plain `json.loads`, so an extra field is ignored); failed, cancelled and interrupted tool calls reach the model as errors, not ordinary results (1.4.8); headless `-p` runs skip the transcript render and status-line commands (1.4.7); `plugin validate` adds a `note` when `plugin.json` has no logo (1.4.9; the gate is never published, so the drift suite allows notes and still fails on warnings and errors). Checked 2026-10-30 |
+| agy 1.5.10 (updated 2026-11-18 from 1.4.11, [#1254](https://github.com/littlebearapps/untether/issues/1254)) | — (no change needed) | `agy changelog` and `--help` re-read; the CLI drift suite, gated tier included, is green and `PROBED_CLI_VERSION` is 1.5.10; AG-1 and AG-12e pass live. Relevant changes: rate-limit waits of up to 4 min are retried instead of ending the turn, while spend-cap and quota errors stop it at once; sandboxed commands can no longer read `~/.config`; a silent long-thinking response waits 10 min before counting as stalled; answers now carry `file://` links ([#1250](https://github.com/littlebearapps/untether/issues/1250)). Checked 2026-11-18 |
+| agy 1.5.12 (self-updated 2026-11-19, [#1272](https://github.com/littlebearapps/untether/issues/1272)) | agy's own tool names and argument names | The file tools are now `read_file` (`Path`, `StartLine`, `EndLine`, `ByteOffset`), `write_file` (`Path`, `Content`, `Overwrite`) and `edit_file` (`Path`, `Target`, `Replacement`, `AllowMultiple`, or a list of those under `Edits`), in `step_update` and in hook payloads (seen live on 1.5.12, and in the dev journal on 1.5.10; the argument names come from the 1.5.12 binary's schemas). `agy changelog` doesn't mention it and no zero-token probe shows it. Untether accepts both name sets: the Ask me safe list, the Plan first capture, progress rows and held-step mapping. The Workspace agent file keeps the 1.3.x names: agy 1.5.x maps them (Workspace runs call `read_file` under it). The CLI drift suite, gated tier included, is green and `PROBED_CLI_VERSION` is 1.5.12. Checked 2026-11-19 |
+| agy 1.5.13 Workspace agent's list and search tools ([#1368](https://github.com/littlebearapps/untether/issues/1368)) | — (**gap**: agy 1.5.x has no list or search tool) | Probed 2026-11-22 on 1.5.13 with project-level test agents: `list_dir`, `find_by_name` and `grep_search` in a custom agent's `tools:` give the model nothing; `view_file` / `write_to_file` / `replace_file_content` / `multi_replace_file_content` become `read_file` / `write_file` / `edit_file`; the 1.5 names work directly, but naming both sets ends the run (`tool name conflict: multiple tools resolved with name "read_file"`). agy's own default agent shows the model no list or search tool either (it lists through `run_command`), and `init.tools` still prints the 1.3 names. So the agent file keeps the 1.3.x names (valid on every supported agy, 1.3.1 up) and its prompt names the 1.5 tools and says plainly that Workspace can't list or search; a listing needs Full access or Ask me (a shell command). Re-check when agy adds a list or search tool |
 | agy's Auto mode (`--mode auto`, 1.3.5, [#1091](https://github.com/littlebearapps/untether/issues/1091)) | — (no Untether mode uses it) | agy's changelog: Auto "approves file edits and safe commands without asking and still prompts before irreversible actions", and a separate agent reviews commands that would leave the terminal sandbox. **Workspace** can't map onto it: Workspace promises no shell, and Auto runs commands it judges safe. **Full access** can't either: Auto is narrower, and Full access is the user's explicit choice of everything. **Ask me** is the only candidate (approval cards for the risky calls only), but print mode can't prompt, so whatever Auto would ask about is denied (agy's stderr says to add an allow rule or use the bypass flag), and a hook `allow` can't grant a tool without the bypass flag (E1; unprobed under Auto), while Ask me's bypass runs pass no `--mode`. On lba-1's account (Google AI Pro) agy prints `warning: --mode auto is not available for this account; continuing in the default mode.` and runs in its **default** mode (stricter than Workspace: a probe's `echo` was denied, `denied_actions: command`), and `init.permission_mode` still says `request-review`, so the stream can't tell Auto from the fallback; only stderr can. `--mode` takes one value, so Auto can't combine with plan. `check_mode` refuses `auto`, and the drift suite fails when agy offers a `--mode` value nobody has reviewed. Unprobed: Auto on an account that has it, and agy's `agentMode` setting (`-p /config`, empty on lba-1) set to `auto` under Full access or Ask me, which pass no `--mode`. Checked 2026-10-15, agy 1.3.5 |
 | `/compact` (agy 1.3.5, [#1091](https://github.com/littlebearapps/untether/issues/1091), closed by [#1114](https://github.com/littlebearapps/untether/issues/1114)) | agy's own `/compact`: a `/compact` (or `/compact <message>`) prompt goes to the chat's conversation as the stream-json line itself, in a run without `--disable-slash-commands`; agy's `checkpoint` step plus its empty `SUCCESS` result is the confirmation (see [`/compact`](#compact)) | Usable headless: `agy -p /compact --conversation=<id>` and a stream-json `/compact` line both compact — a `checkpoint` step, then a `SUCCESS` result with an empty `response` and no new tokens; `-p` also prints `warning: run ended with no output and no recorded error`. Re-probed for #1114 with Untether's own Workspace argv (`--input-format stream-json --output-format stream-json --print-timeout 0 --conversation=<id> --mode=accept-edits --agent=untether-workspace`, no `--disable-slash-commands`): `user_input`, `system_message`, `checkpoint` (DONE, about 6 s), then `SUCCESS` with `response: ""`, rc 0, nothing on stderr (fixture `compact`). Neither route says how many steps were summarised or how much smaller the context got (TUI only), so the final has no token figure. Still custom: the no-conversation reply (agy would start a fresh conversation and compact nothing) and never steering it (the gate injects text). Not probed: `/compact` under `--mode=plan` and under the bypass flag (Ask me, Full access); compaction runs no tools, so neither mode should matter. Checked 2026-10-15, agy 1.3.5 |
-| Warm (live) sessions ([#977](https://github.com/littlebearapps/untether/issues/977)) | `--input-format stream-json`, already Untether's input format | — (deferred, not built: one process per run, `live_sessions.py` is the seam). Still the native seam on 1.3.5: with stdin left open, agy answers each `{"event":"user"}` line with one `result` and waits, idle, for the next (still alive 5 s after turn 1; turn 2 answered by the same process with the same conversation id); closing stdin ends it with rc 0. `num_turns` and `usage` are totals for the process's conversation, and `duration_seconds` is wall time since the process started, idle time included. A `/compact` line works there too, if `--disable-slash-commands` is left off. Mid-turn lines (G14) and the `queuedMessages` setting were not probed. Checked 2026-10-15, agy 1.3.5 ([#1091](https://github.com/littlebearapps/untether/issues/1091)) |
+| `/compact` on agy 1.5.25 ([#1472](https://github.com/littlebearapps/untether/issues/1472)) | agy's own print-mode command list, `agy -p /help` (zero tokens, `command_result` `{"commands": [{"name", "aliases"}]}`), read once per agy binary; `/compact` is sent only when it lists `compact`, or to agy 1.5.18 and older | — (**gap**: no headless compaction). On 1.5.25 a stream-json `/compact` line and `agy -p "/compact" --conversation=<id>` both reach the model (`user_input`, `system_message`, `agent_response`; no `checkpoint`), so it is not available headless. `--help` has no compaction flag; `agy conversations compact` only shrinks idle saved conversation files on disk (1.5.20), not the context; `AGY_CLI_AUTO_COMPACT_OVERRIDE` only moves agy's automatic threshold; `/context` is refused in print mode. `-p /help` ("Commands available in print mode") lists agents, changelog, config/settings, credits, effort, help, hooks, model, permissions, plugin, skills, usage/quota, and no compact. The changelog (1.5.19 to 1.5.25) names no change to `/compact`. Custom: the plain refusal, and the version floor (unverified whether `/help` ever listed `compact` on the agy versions that did compact, so it can't be the only test). Retire both when a headless `/compact` returns. Checked 2026-12-06, agy 1.5.25 |
+| Warm (live) sessions ([#977](https://github.com/littlebearapps/untether/issues/977)) | `--input-format stream-json` with stdin left open, already Untether's input format (`--help`: "reads one NDJSON message per line from stdin and runs a turn for each") | — (**built**, 0.36.2rc6: `[antigravity] live_sessions`, default off; Workspace and Full access chat runs only; see [Live sessions](#live-sessions). Dev-bot rows AG-62 to AG-69 passed 2026-11-27 on agy 1.5.18). Probed 2026-11-26 on agy 1.5.17 (model `gemini-3.8-flash-low`, `--mode=accept-edits`): one process answers each `{"event":"user"}` line with one `result`, same pid and `conversation_id` in `init` and every `result`; `step_index` keeps counting across turns; `num_turns` and `usage` are conversation totals and keep growing in one process (turn 2 read 8 919 cache tokens), and `duration_seconds` is wall time since spawn, idle included. Each turn ends with its one `result`; the next starts with a `user_input` `DONE` step, with no other ready or idle signal. **Mid-turn lines (G14)**: a line written while a turn runs is neither rejected nor merged; agy queues it and runs it as its own turn straight after the current `result`, with `queuedMessages` at its default `queue` and with `--settings={"queuedMessages":"send-immediately"}` alike, in a thinking turn and in a multi-tool turn, so stdin is queue-only. Closing stdin while idle ends the process with rc 0 within a second, stderr empty. SIGINT mid-turn gives a `result` `ERROR` with `finished_reason: interrupted` and then ends the whole process (rc 1): there is no turn-only interrupt, and stdin control messages exit rc 2 (row below). Cost: spawn to `init` 1.66–1.90 s over four runs; idle RSS 261–271 MB after one turn, 282–290 MB after four (one process, no children). A `/compact` line works too if `--disable-slash-commands` is left off. agy 1.5.18 (self-updated 2026-11-27): `--help` text for `--input-format` unchanged and its changelog has no stream-json entry; the turn probes were not re-run. Checked 2026-11-27, agy 1.5.17 (probes) and 1.5.18 (`--help`, changelog) |
 | Footer tokens for one run | `step_update.usage` on the run's `agent_response` steps, summed | `result.usage` is the conversation's running total; its difference also counts a cancelled run that never reported a result. The sum matched the difference exactly on every capture. Checked 2026-10-13, agy 1.3.3, [#1062](https://github.com/littlebearapps/untether/issues/1062) |
 | Showing an answer held for background work | Partly native: with the gate, the `Stop` hook's `fullyIdle: false` says the model has finished its turn and agy is waiting (the `⏳ background` note says so); the text itself is a **gap** | Nothing is printed during the hold; a SIGTERM during it gives `result.response: ""` though the model call ran; `Stop` carries no text (and a timer can still start another model call, probe pb2). The text is only in `transcript_full.jsonl` (rule 3, not read). Checked 2026-10-13, agy 1.3.3/1.3.4, [#1061](https://github.com/littlebearapps/untether/issues/1061) |
 | Questions in Telegram ([#980](https://github.com/littlebearapps/untether/issues/980)) | agy's own `ask_question` tool, answered through a `PreToolUse` hook (`deny` + a reason that carries the answer, E3); the hook is installed with `agy plugin install` | Partly **custom**: headless agy skips `ask_question` and has no answer channel but a hook. The hook command, socket and plugin files are Untether's. Checked 2026-10-13, agy 1.3.3/1.3.4 |
-| Steer into a running turn ([#981](https://github.com/littlebearapps/untether/issues/981)) | `PreInvocation` hook `injectSteps[].userMessage` | Partly **custom** (the queue and the socket). agy's own "Queued Messages: send immediately" is a global TUI setting (`queuedMessages` in `-p /config`), not per run, and its effect on stream-json input is unprobed; stdin `control_request` is refused (rc 2). Checked 2026-10-12, agy 1.3.3 |
+| Steer into a running turn ([#981](https://github.com/littlebearapps/untether/issues/981)) | `PreInvocation` hook `injectSteps[].userMessage` | Partly **custom** (the queue and the socket). agy's "Queued Messages" setting is the `settings.json` key `queuedMessages` (`queue`, the default shown by `-p /config`, or `send-immediately`), and `--settings` (in `--help` from 1.5.16 at the latest) ("settings for this session only, never saved") can set it per process. It doesn't reach stdin: with either value a stream-json line written mid-turn waits for the turn's `result` and runs as its own turn (probes P3–P5, agy 1.5.17, see the warm-sessions row), so stdin can queue but can't steer. Stdin `control_request` is refused (rc 2). Checked 2026-11-27, agy 1.5.17 (probes) and 1.5.18 (`--help`) |
+| `agy acp` (Agent Client Protocol stdio server) | `agy acp`, listed in `--help` since 1.5.0 with no Experimental label | — (**not used yet**; tracked as an ACP transport for v0.36.3 in [#1481](https://github.com/littlebearapps/untether/issues/1481), not part of #977). Zero-token handshake (`initialize`, `session/new`, then stdin EOF, rc 0), last run 2026-11-27 on agy 1.5.18: `agentInfo.version` 1.5.18; `loadSession`; `sessionCapabilities` `resume`, `close`, `load`, `list`, `additionalDirectories`; modes `default`, `accept-edits`, `plan`; config options `model`, `thought_level`, `mode`; auth methods `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`; `session/update` notifications. The changelog adds native cancel, steer by a second prompt, permission requests, question forms and context updates (1.5.0–1.5.16), and since then: MCP tool and file-read output in tool call updates (1.5.19); `session/list` hides other apps' conversations and `session/load` / `session/resume` refuse them with `-32002` (1.5.20); one permission diff per edit hunk (1.5.22); standard `session/fork` (`sessionCapabilities.fork`) and `-32002` instead of `-32602` for an unknown `sessionId` (1.5.23); `autoReview` metadata (`agentCapabilities._meta.antigravity.autoReview`, on `tool_call` and `session/request_permission` in `auto` and `accept-edits`) telling auto-approved calls from escalated ones (1.5.25). `agy acp --help` on 1.5.25 lists `--stdio` (the default transport), `--process-per-session`, `--login` (ACP terminal auth), `--dangerously-skip-permissions`, `--sandbox`, `--agent` and `--add-dir`. None of this was probed beyond the 1.5.18 handshake. It is a different protocol from stream-json: adopting it means a new client, translation, approval and question mapping and a re-review of Ask me, so the stream-json warm session stays #977's route. Google's revised terms name ACP wrapping as a permitted interface (see the note at the top). Checked 2026-12-06, agy 1.5.25 (`--help`, `agy acp --help`, `agy changelog`; no handshake) |
 | Ask me approvals ([#980](https://github.com/littlebearapps/untether/issues/980)) | `--dangerously-skip-permissions` plus a `PreToolUse` hook answering `allow` / `deny` (`deny` reason shown to the model and not retried, E2); agy's default agent | Partly **custom**: the safe list, path rules, approval card, "always allow" grants and unattended policy are Untether's. agy has no headless approval prompt, and a hook `allow` can't grant a tool in agy's default mode (E1), so the gate needs the bypass flag; `ask` / `force_ask` are auto-approved under bypass, so they are never returned (D22.3). `permissionOverrides` is unprobed for persistence (P-H11) and never emitted. Checked 2026-10-13, agy 1.3.4 (live: approve, deny, timeout, always-allow, unattended deny, a subagent's call) |
 | User-level MCP servers in scope for Ask me | `agy mcp list` ("No MCP servers configured.") | The planted-config scan only stats `~/.gemini/config/mcp_config.json` (D33); an existing file says nothing about servers (lba-1 has an empty one). `-p /mcp` is refused in print mode, and `agy mcp list` doesn't list a project's `.agents/mcp_config.json` (that stays with the scan). Checked 2026-10-13, agy 1.3.4 |
 | A hook that fails blocks the tool (security review 3 M3) | Native: agy 1.3.4 under `--dangerously-skip-permissions` blocks the tool (`TOOL_ERROR`, "JSON hook … failed" / "failed to unmarshal result from hook") for a `PreToolUse` hook that exits 1, 2 or 127, is SIGKILLed, or prints non-JSON or truncated JSON; only empty output with exit 0 is "no decision" | Partly **custom** on top: the plugin's shell guard prints a `deny` itself when `UNTETHER_AGY_GATE_PY` isn't executable, so the guarantee doesn't rest on that agy behaviour alone. Probed 2026-10-13, agy 1.3.4, through the installed plugin's own command with a stand-in interpreter (`probes/1.3.4/`). Re-probe on an agy minor upgrade (`gate_canary.py` notes it) |
@@ -1009,13 +1203,17 @@ rows give their own version and date (latest: agy 1.4.10, 2026-10-30).
 | Which subagent a completion belongs to | Partly native ([#1086](https://github.com/littlebearapps/untether/issues/1086)): a timer with a `TimerCondition` cut short by a message prints `Timer cancelled early: … met by a message from <sender>.` on its `DONE`, which names the child; `manage_subagents` `kill_all` / `kill` ends the rows it stops. Otherwise **custom**: first started, first finished | The parent stream's `system_message` step has no content (no sender, re-checked on 1.3.5) and the stream drops `TimerCondition` from the `schedule` parameters. The child's id is in agy's transcript file (`sender=`), which Untether doesn't read (rule 3: no engine state files). First in, first out is wrong whenever the second child finishes first (seen live on 1.3.5). Checked 2026-10-12, agy 1.3.3; re-checked 2026-10-14, agy 1.3.5. Retire when the stream names the child or the gate's hook reports it |
 | `/continue` resumes only this project's conversation ([#1039](https://github.com/littlebearapps/untether/issues/1039)) | — (**custom**: reads one agy file, `~/.gemini/antigravity-cli/cache/last_conversations.json`, for the exact run directory and passes the native `--conversation=<id>`) | `--continue` is native but fails the "meets the feature's real requirement" test: it also resumes a conversation from a parent or child directory (probe P-L5, one run each way), and `--help` lists no flag, setting or env var that limits it to the current directory. Reading an engine state file is the exception recorded in decision D33, limited to this file. An id listed under more than one path is refused, because agy also records the directory a conversation was resumed from. Checked 2026-10-12, agy 1.3.3. Retire when agy scopes `--continue` to the current directory or adds a flag for it |
 | Telling a timer's or command's completion notice from a subagent's | — (**custom**: one `system_message` is expected after each finished background command or timer and after each `manage_task` kill, and dropped when the next tool starts) | Same content-less `system_message`. A timer cut short by a message gets no notice of its own: that message is its wakeup, so the one expected is spent on it ([#1086](https://github.com/littlebearapps/untether/issues/1086)). Still a guess when a timer fires on time: agy holds every later line while the `schedule` step is open, so a subagent's result that arrived meanwhile is printed before the timer's own notice and is the one spent (1.3.5). Checked 2026-10-12, agy 1.3.3; re-checked 2026-10-14, agy 1.3.5. Retires with the row above |
-| Context window for `~N% ctx` ([#979](https://github.com/littlebearapps/untether/issues/979)) | — (**custom**: a seeded table, `utils/antigravity_context.py`, of the input limits on Google's own model pages; an unknown model gets no percentage) | Fails "available in headless / stream-json mode". `contextWindow` in `-p /config` is a user setting, not a readout: empty with no `--model` and with each of five models tried. No key in 14 run streams names a window, a limit or a maximum. `/context` is refused in print mode ("it opens the interactive context breakdown"). The binary has a status-line payload (`context_window.context_window_size`) and `ContextWindowMetadata.max_context_tokens`; neither reaches print mode. `agy models` and `-p /model` list no window. The `gemini-3.1-pro` row assumes agy's id is the API model `gemini-3.1-pro-preview`. Checked 2026-10-12, agy 1.3.3. **Retire when agy reports a window in the stream** |
-| Tokens in context for `~N% ctx` | `step_update.usage` on the latest finished `agent_response` step: `input_tokens` + `cache_read_tokens` | `result.usage` is a running sum over every model call and every earlier turn, so it is not the context size. agy has no context-usage request and no compaction signal, so the figure is not corrected for compaction. Checked 2026-10-12, agy 1.3.3 (`step_update.usage` was seen on 1.3.1 and 1.3.3) |
+| Context window for `~N% ctx` ([#979](https://github.com/littlebearapps/untether/issues/979)) | — (**custom**: a seeded table, `utils/antigravity_context.py`, of the input limits on Google's own model pages; an unknown model gets no percentage) | Fails "available in headless / stream-json mode". `contextWindow` in `-p /config` is a user setting, not a readout: empty with no `--model` and with each of five models tried. No key in 14 run streams names a window, a limit or a maximum. `/context` is refused in print mode ("it opens the interactive context breakdown"). The binary has a status-line payload (`context_window.context_window_size`) and `ContextWindowMetadata.max_context_tokens`; neither reaches print mode. `agy models` and `-p /model` list no window. The `gemini-3.1-pro` row assumes agy's id is the API model `gemini-3.1-pro-preview`. Checked 2026-10-12, agy 1.3.3. Re-checked 2026-12-06 on agy 1.5.25 for the Gemini 4 rows ([#1475](https://github.com/littlebearapps/untether/issues/1475)): `contextWindow` in `-p /config` is still empty, `/context` is still refused in print mode, and `agy models` and `-p /model` still name no window. **Retire when agy reports a window in the stream** |
+| Tokens in context for `~N% ctx` | `step_update.usage` on the latest finished `agent_response` step: `input_tokens` + `cache_read_tokens` | `result.usage` is a running sum over every model call and every earlier turn, so it is not the context size. agy has no context-usage request, so the figure is not corrected for compaction until the next model call. Checked 2026-10-12, agy 1.3.3 (`step_update.usage` was seen on 1.3.1 and 1.3.3) |
+| Session compaction count ([#1182](https://github.com/littlebearapps/untether/issues/1182)) | every `DONE` `checkpoint` step (automatic and `/compact`) | Native. Probe 1182-0, agy 1.5.17, 2026-11-26. Counted by the bridge per conversation |
 | Which model a run used, for `~N% ctx` | `init.model` only | It is present only when `--model` is passed (it echoes the flag); with no flag nothing in the stream names the model, so no percentage is shown. `-p /model` answers with the default model for 0 tokens but is a second process answering for the account, not for the run, and a hook payload's `modelName` needs the approval gate; neither is used. The id Untether would pass is not used either: it is not proof of what agy ran. Checked 2026-10-12, agy 1.3.3 |
 | AI credits on `/usage` ([#979](https://github.com/littlebearapps/untether/issues/979)) | `agy -p /credits` (0 tokens; `remaining_credits`, `upgrade_uri`) | Nothing custom. Checked 2026-10-12, agy 1.3.3. Not checked on an API-key sign-in |
 | Quota line under an answer | The cached answer of `agy -p /usage` | Partly custom: agy has no push or cheap in-stream quota value (`/usage` is refused inside a stream-json session), and a probe before each final would delay it, so the line only reads what `/usage` cached (15 min at most). Checked 2026-10-12, agy 1.3.3. Revisit if the stream starts carrying quota |
 | Plan first ([#981](https://github.com/littlebearapps/untether/issues/981)) | `--mode=plan` under the no-shell agent; approve = `--conversation=<id> --mode=accept-edits`; revise = `--conversation=<id> --mode=plan` | Partly **custom**: agy has no headless "plan ready" signal (`result` and `init.permission_mode` are the same as any turn's) and no way to answer a plan from print mode, so Untether detects the plan from the finished `write_to_file` into `brain/<conversation id>/`, reads that one file and its sidecar (realpath-contained; the D33 exception extended to this file), and keeps the pending-card store itself. agy 1.3.2's `artifactReviewPolicy` is a settings key (changing it would edit the user's agy settings). Checked 2026-10-12/13, agy 1.3.3. Retire when the stream carries the plan or agy can wait for a review headless |
 | `/export` | — (**custom**: Untether's in-memory record of the events it saw) | agy writes `transcript_full.jsonl` under `brain/<id>/` but has no export command or flag for it, and reading it is rule 3 (an engine state file, holding whole file contents). Not read. Checked 2026-10-12, agy 1.3.3 |
+| A trigger's wall-clock limit (`max_elapsed_s`, [#1125](https://github.com/littlebearapps/untether/issues/1125)) | `--print-timeout=<n>s` | **Partial**: on expiry agy reports `SUCCESS` with a partial answer and prints `[agy] print timeout after …` on stderr (REVIEW m2). Untether turns that result into a time-limit error when it has seen the stderr line by then, and keeps its own timer 30 s later as a backstop. Not live-tested; checked against `agy --help` on 1.5.14, 2026-11-23 |
+| "Trust current config" for Ask me ([#1032](https://github.com/littlebearapps/untether/issues/1032)) | — (**custom**: a fingerprint of the foreign set and a per-chat record, `antigravity/gate_trust.py`, `antigravity_trust.json`) | Checked agy 1.5.17/1.5.18, 2026-11-26 (`--help`, `agy changelog`, bundled `agy-customizations` docs, probe 1032-0). No native way to pin loaded config: no flag, setting or subcommand lists a digest of loaded customisations or refuses to start when they change, and `--settings` can't remove hooks from other files. agy's own "workspace trust" is a TUI prompt deciding whether a folder's config loads at all, not whether Untether may bypass beside it; headless `-p` loads workspace hooks regardless, and Untether never writes agy's trust store. P-T1: `-p /hooks` never lists hooks in a custom agent's front matter (a scalar or mapping `hooks` drops the agent silently; a string list loads but isn't listed), so agents with hooks are untrustable. P-T2: the digests are stable across consecutive listings. Fail-closed choices beyond the plan (2026-11-26): a revoke is kept in memory even when the file can't be saved; a failed or timed-out post-run re-check revokes too; any `hooks` key in any `.md` in the agy set rules trust out (`hooks: []` included). Codex adversarial reviews (2026-11-26): finding 1 (a trusted hook runs a project file the agent edited, e.g. `package.json` or `scripts/check.js` behind `npm run check`) is closed by making every in-project edit ask in a trusted run (a protected-file list was tried first and couldn't cover imported modules, tests or tool configs); finding 2 (T3: config swapped between the checks and agy loading it) is an accepted residual. Retire if agy ships a native pin or lists agent hooks |
+| agy 1.5.17 / 1.5.18 (self-updated 2026-11-24 … 26) | — (no change needed) | `agy changelog` and `--help` re-read for #1032: 1.5.17 (MCP OAuth refresh, sensitive-file protections for enterprise gateways) and 1.5.18 (image validation, Windows plugin drives, `file:///` permission paths) change nothing the runner or the gate relies on |
 
 Retire or revisit when agy can continue a turn after a soft-denial, takes a per-run system prompt or tool list, or
 lets `--agent` change on a resume.
@@ -1028,6 +1226,7 @@ model = "gemini-3.8-flash"     # optional; passed as --model=<id>
 cmd = "~/.local/bin/agy"       # optional; default: agy on PATH, then ~/.local/bin/agy
 permission_mode = "workspace"  # workspace (default) | ask | plan | full
 approval_timeout_s = 900       # optional; Ask me's approval wait, 60-3000 s, never longer than the plugin's
+live_sessions = false          # optional; true keeps agy warm between messages (Workspace / Full access chats, #977)
 ```
 
 See the [config reference](../../config.md#antigravity). Unknown keys are ignored.
@@ -1050,13 +1249,20 @@ See the [config reference](../../config.md#antigravity). Unknown keys are ignore
 `.bypass_without_gate` / `.not_running` / `.tripwire` /
 `.duplicate_request` / `.peer_refused` / `.token_refused` / `.plugin_changed` / `.socket_failed` /
 `.handler_failed`, `antigravity.permission_mode.gate_refused` (`reason`), `antigravity.unattended_ask_downgraded`,
+`antigravity.config_trust_offered` / `_used` / `_stale` / `_revoked` (`reason`) / `_cancelled` / `_save_failed`,
+`antigravity.config_trusted` (`chat_id`, `sender_id`, `fp`), `antigravity.trust.load_failed` / `.save_failed`,
+`handle.prespawn_buttons_dropped`,
 `permission.unattended_deny` (`engine=antigravity`, `permission_mode=ask`), `antigravity.steer.queued` / `.injected` / `.delivered` (`step`), `ask_question.shown` /
 `.answered` / `.withdrawn` (`engine=antigravity`),
 `antigravity.background.started` / `.finished` (`task_id`, `status`, `attribution=fifo` for a subagent) / `.outlived`
 (a command still running when the answer arrived), `antigravity.quota.fetched` / `.failed`,
 `antigravity.credits.fetched` / `.failed`, `antigravity.context.window_miss` (DEBUG, once per run: the model has
 no known window) / `.over_window` (WARN: more tokens than the table's window, shown as 100 %). `runner.completed`
-carries `context_pct` when a percentage was shown.
+carries `context_pct` when a percentage was shown. Live sessions (#977): `antigravity.live_session.eligible` (`warm`,
+`reason`), `.written` (`command_uuid`, `queued`), `.injected` (from `live_followup`), `.turn_started`, `.closing` /
+`.closed` (`reason`, `turns`), `.continue_closed`, `.options_changed`, `.inject_unavailable`, `.config_changed`,
+`.steer_window_closed`, `.abs_cap_deferred`, `.close_escalated`, `.followup_turn_timeout`, `.died_unexpectedly`
+(WARN), `.listener_failed`, `.settings_load_failed`.
 
 ## See also
 

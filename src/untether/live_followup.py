@@ -10,7 +10,7 @@ live process, closing, an engine with no live-session backend) falls back to
 the unchanged resume path.
 
 The engine's registry is reached through :mod:`untether.live_sessions`
-(#977); Claude is the only backend today.
+(#977); Claude, Codex app-server (#964) and Antigravity are the backends.
 """
 
 from __future__ import annotations
@@ -40,7 +40,10 @@ async def inject_live_followup(
     *,
     options_for: OptionsFor | None = None,
     cwd_for: CwdFor | None = None,
+    cancel: Any = None,
 ) -> bool:
+    """``cancel``: the scheduler's #935 token (``InjectCancel``), passed on
+    so a cancel from the queued card stops the wait before the write."""
     token = job.resume_token
     backend = live_backend(token.engine)
     if backend is None or not backend.enabled():
@@ -49,6 +52,21 @@ async def inject_live_followup(
 
     # Log events keep the engine's own namespace (``claude.live_session.*``).
     ns = f"{backend.log_ns}.live_session"
+    if token.is_continue:
+        # #1275: a /continue names no session, so it is never injected. Queued
+        # behind a live run (every /continue shares one scheduler key), it
+        # would wait for that session's idle timer: close a clean-idle one in
+        # its directory now, and it runs once that process has exited.
+        if backend.idle_count() == 0:
+            return False
+        try:
+            continue_cwd = await cwd_for(job) if cwd_for is not None else None
+        except Exception:  # noqa: BLE001 — unresolvable: the run reports it
+            return False
+        closed = await backend.close_idle_for_continue(continue_cwd)
+        if closed:
+            logger.info(f"{ns}.continue_closed", chat_id=job.chat_id, closed=closed)
+        return False
     session_id = token.value
     if not backend.is_accepting(session_id):
         live = backend.get(session_id)
@@ -94,7 +112,10 @@ async def inject_live_followup(
             closed = await backend.close(
                 session_id, "options_changed", notice=True, only_if_idle=True
             )
-            logger.info(
+            # Mid-turn the close is refused and the pump retries every tick
+            # (as context_changed below): only the close is worth INFO.
+            log = logger.info if closed else logger.debug
+            log(
                 f"{ns}.options_changed",
                 session_id=session_id,
                 closed=closed,
@@ -166,10 +187,34 @@ async def inject_live_followup(
         in_flight=True,
         engine=backend.engine,
     )
+    extra: dict[str, Any] = {} if cancel is None else {"cancel": cancel}
+    if getattr(backend, "rechecks_before_write", False):
+        # #977 review H1, #1433: the wait can span a whole turn, so the
+        # backend runs the checks above again under its lock, just before the
+        # write. A failure closes the idle session as options_changed; the
+        # resume path then applies the new options, cwd or daily gate.
+        spawned_with = backend.spawn_options(session_id)
+        spawned_cwd = backend.spawn_cwd(session_id) if cwd_for is not None else None
+
+        async def recheck() -> bool:
+            try:
+                # The cwd first (a worker-thread hop): the options read is the
+                # last await before the write, so a settings change can't land
+                # between it and the write (Codex review).
+                if cwd_for is not None and await cwd_for(job) != spawned_cwd:
+                    return False
+                now = await options_for(job) if options_for is not None else None
+                if options_for is not None and now != spawned_with:
+                    return False
+            except Exception:  # noqa: BLE001 — unknown options: don't write
+                return False
+            return daily_gate(now) is None
+
+        extra["recheck"] = recheck
     ok = False
     try:
         ok = await backend.inject_when_idle(
-            session_id, job.text, command_uuid=command_uuid
+            session_id, job.text, command_uuid=command_uuid, **extra
         )
     finally:
         settle_followup_anchor(command_uuid, written=ok)

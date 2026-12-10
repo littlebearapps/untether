@@ -460,6 +460,9 @@ class ZipTooLargeError(Exception):
     pass
 
 
+_ZIP_CHUNK_BYTES = 1024 * 1024
+
+
 def zip_directory(
     root: Path,
     rel_path: Path,
@@ -491,15 +494,26 @@ def zip_directory(
                 rel_item = rel_path / member
                 if deny_reason(rel_item, deny_globs) is not None:
                     continue
-                archive.write(item, arcname=(prefix / member).as_posix())
-                if max_bytes is not None and buffer.tell() > max_bytes:
-                    logger.debug(
-                        "file.zip_too_large",
-                        max_bytes=max_bytes,
-                        actual_bytes=buffer.tell(),
-                        path=str(rel_path),
-                    )
-                    raise ZipTooLargeError()
+                # #1213: stream in chunks and check the cap after each one, so
+                # a huge member can't be read whole into memory first.
+                zinfo = zipfile.ZipInfo.from_file(item, (prefix / member).as_posix())
+                zinfo.compress_type = archive.compression
+                with (
+                    open(item, "rb") as src,
+                    archive.open(
+                        zinfo, "w", force_zip64=zinfo.file_size > zipfile.ZIP64_LIMIT
+                    ) as dst,
+                ):
+                    while chunk := src.read(_ZIP_CHUNK_BYTES):
+                        dst.write(chunk)
+                        if max_bytes is not None and buffer.tell() > max_bytes:
+                            logger.debug(
+                                "file.zip_too_large",
+                                max_bytes=max_bytes,
+                                actual_bytes=buffer.tell(),
+                                path=str(rel_path),
+                            )
+                            raise ZipTooLargeError()
     payload = buffer.getvalue()
     if max_bytes is not None and len(payload) > max_bytes:
         logger.debug(

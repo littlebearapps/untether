@@ -96,6 +96,7 @@ class Message(msgspec.Struct, forbid_unknown_fields=False):
     chat: Chat
     message_thread_id: int | None = None
     from_: User | None = msgspec.field(default=None, name="from")
+    date: int | None = None  # #1462: Unix time (UTC) Telegram stamped
     text: str | None = None
     caption: str | None = None
     reply_to_message: MessageReply | None = None

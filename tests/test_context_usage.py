@@ -326,6 +326,46 @@ def test_tracker_telemetry_without_context_key_ignored() -> None:
     assert tracker.action_count == 0
 
 
+# ── #1182: session compaction count ─────────────────────────────────────────
+
+
+def _compactions(value: Any) -> ActionEvent:
+    return ActionEvent(
+        engine="claude",
+        action=Action(
+            id="untether.compactions",
+            kind="telemetry",
+            title="compactions",
+            detail={"compactions": value},
+        ),
+        phase="updated",
+    )
+
+
+def test_tracker_telemetry_sets_compactions() -> None:
+    tracker = ProgressTracker(engine="claude")
+    tracker.note_event(_telemetry(40))
+    assert tracker.note_event(_compactions(2)) is True
+    assert tracker.compactions == 2
+    assert tracker.context_pct == 40  # a count-only event leaves the % alone
+    assert tracker.action_count == 0
+    assert tracker.snapshot().compactions == 2
+
+
+@pytest.mark.parametrize("bad", [-1, True, "2", None, 1.5])
+def test_tracker_telemetry_compactions_rejects_bad_values(bad: Any) -> None:
+    tracker = ProgressTracker(engine="claude")
+    tracker.note_event(_compactions(1))
+    assert tracker.note_event(_compactions(bad)) is False
+    assert tracker.compactions == 1
+
+
+def test_tracker_compactions_same_value_returns_false() -> None:
+    tracker = ProgressTracker(engine="claude")
+    assert tracker.note_event(_compactions(1)) is True
+    assert tracker.note_event(_compactions(1)) is False
+
+
 # ── maths ───────────────────────────────────────────────────────────────────
 
 
@@ -798,11 +838,58 @@ def test_format_header_omits_context_when_none() -> None:
     )
 
 
-def _rendered(show: bool, pct: int | None) -> tuple[str, str, str | None]:
+def test_header_ctx_with_compaction_count() -> None:
+    assert (
+        format_header(
+            96.0, 10, label="done", engine="claude", context_pct=41, compactions=2
+        )
+        == "done · claude · 1m 36s · step 10 · 41% ctx (2)"
+    )
+
+
+def test_header_estimated_ctx_with_count() -> None:
+    assert (
+        format_header(
+            5.0,
+            None,
+            label="working",
+            engine="antigravity",
+            context_pct=41,
+            context_estimated=True,
+            compactions=1,
+        )
+        == "working · antigravity · 5s · ~41% ctx (1)"
+    )
+
+
+def test_header_count_without_pct_uses_icon() -> None:
+    """D1 A: a count but no % (Pi always; Claude just after a boundary)."""
+    assert (
+        format_header(12.0, 3, label="done", engine="pi", compactions=2)
+        == "done · pi · 12s · step 3 · 🗜️ 2"
+    )
+
+
+def test_header_no_bracket_when_zero() -> None:
+    assert (
+        format_header(12.0, None, label="done", engine="claude", context_pct=8)
+        == format_header(
+            12.0, None, label="done", engine="claude", context_pct=8, compactions=0
+        )
+        == "done · claude · 12s · 8% ctx"
+    )
+    assert "🗜" not in format_header(12.0, None, label="done", engine="claude")
+
+
+def _rendered(
+    show: bool, pct: int | None, compactions: int = 0
+) -> tuple[str, str, str | None]:
     tracker = ProgressTracker(engine="claude")
     tracker.meta = {"model": HAIKU}
     if pct is not None:
         tracker.note_event(_telemetry(pct))
+    if compactions:
+        tracker.note_event(_compactions(compactions))
     state = tracker.snapshot(
         context_line="dir: z80", meta_formatter=lambda m: "haiku 4.5"
     )
@@ -830,6 +917,23 @@ def test_formatter_show_context_usage_false_hides_segment() -> None:
     progress, final, _ = _rendered(False, 62)
     assert "ctx" not in progress
     assert "ctx" not in final
+
+
+def test_progress_and_final_headers_show_count() -> None:
+    progress, final, _ = _rendered(True, 62, compactions=2)
+    assert progress == "working · claude · 12s · 62% ctx (2)"
+    assert final == "done · claude · 12s · 62% ctx (2)"
+    progress, final, _ = _rendered(True, None, compactions=1)
+    assert progress.endswith(" · 🗜️ 1") and final.endswith(" · 🗜️ 1")
+
+
+@pytest.mark.parametrize("pct", [62, None])
+def test_show_context_usage_false_hides_count(pct: int | None) -> None:
+    progress, final, _ = _rendered(False, pct, compactions=2)
+    for header in (progress, final):
+        assert "ctx" not in header
+        assert "(2)" not in header
+        assert "🗜" not in header
 
 
 # ── #979: an engine-estimated value (``~N% ctx``) on the same path ──────────
@@ -1138,3 +1242,65 @@ async def test_runner_completed_logs_context_pct() -> None:
     assert len(done) == 2
     assert done[0]["context_pct"] == 62
     assert "context_pct" not in done[1]
+
+
+# ── #832: Codex app-server's native value (``N% ctx``, no ``~``) ────────────
+
+
+def _codex_app_server_telemetry() -> list[Any]:
+    from untether.runners.codex_app_server import CodexAppServerRunner
+    from untether.runners.codex_rpc import Notification
+
+    runner = CodexAppServerRunner(codex_cmd="codex", extra_args=[])
+    state = runner.new_state("p", None)
+    state.thread_id = "t1"
+    usage = {"totalTokens": 62_000, "inputTokens": 62_000, "outputTokens": 0}
+    state.inbound = Notification(
+        "thread/tokenUsage/updated",
+        {
+            "threadId": "t1",
+            "turnId": "u1",
+            "tokenUsage": {
+                "total": usage,
+                "last": usage,
+                "modelContextWindow": 100_000,
+            },
+        },
+    )
+    return runner.translate(b"", state=state, resume=None, found_session=None)
+
+
+@pytest.mark.parametrize("show", [True, False])
+def test_codex_app_server_header_shows_native_ctx(show: bool) -> None:
+    tracker = ProgressTracker(engine="codex")
+    for evt in _codex_app_server_telemetry():
+        tracker.note_event(evt)
+    state = tracker.snapshot()
+    formatter = MarkdownFormatter(show_context_usage=show)
+    header = formatter.render_progress_parts(state, elapsed_s=12.0).header
+    final = formatter.render_final_parts(
+        state, elapsed_s=12.0, status="done", answer="ok"
+    ).header
+    if show:
+        assert header == "working · codex · 12s · 62% ctx"
+        assert final == "done · codex · 12s · 62% ctx"
+    else:
+        assert "ctx" not in header and "ctx" not in final
+
+
+def test_codex_exec_has_no_ctx() -> None:
+    from untether.events import EventFactory
+    from untether.runners.codex import translate_codex_event
+    from untether.schemas import codex as codex_schema
+
+    raw = {
+        "type": "turn.completed",
+        "usage": {"input_tokens": 9, "cached_input_tokens": 0, "output_tokens": 1},
+    }
+    event = codex_schema.decode_event(json.dumps(raw))
+    tracker = ProgressTracker(engine="codex")
+    for evt in translate_codex_event(
+        event, title="Codex", factory=EventFactory("codex")
+    ):
+        tracker.note_event(evt)
+    assert tracker.context_pct is None

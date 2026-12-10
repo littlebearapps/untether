@@ -109,6 +109,61 @@ def test_edit_in_project_allowed(root: Path) -> None:
     assert not verdict.allow and verdict.why == "unclear"
 
 
+def test_1272_agy_15_file_tools(root: Path, tmp_path: Path) -> None:
+    """agy 1.5.x ``read_file`` / ``write_file`` / ``edit_file`` (``Path``)
+    get the same safe list as the 1.3.x names."""
+    inside, outside = str(root / "README.md"), str(tmp_path / "other.txt")
+    hunk = {"Target": "a", "Replacement": "b"}
+    allowed = (
+        ("read_file", {"Path": inside, "StartLine": 1}),
+        ("read_file", {"Path": str(root)}),  # read_file lists folders too
+        ("write_file", {"Path": str(root / "new.py"), "Content": "x"}),
+        ("edit_file", {"Path": inside, **hunk, "AllowMultiple": True}),
+        ("edit_file", {"Path": inside, "Edits": [hunk, hunk]}),
+        # Go reads field names case-insensitively, so does the gate.
+        ("edit_file", {"path": inside, "edits": [{"target": "a", "replacement": ""}]}),
+    )
+    for tool, args in allowed:
+        normalised, why = gate_policy.normalise_args(args)
+        assert why is None
+        assert classify(tool, normalised, root=root, conversation_id=CID).allow, args
+    for tool, args in (
+        ("read_file", {"Path": outside}),
+        ("write_file", {"Path": outside, "Content": "x"}),
+        ("edit_file", {"Path": outside, **hunk}),
+    ):
+        verdict = classify(tool, args, root=root, conversation_id=CID)
+        assert not verdict.allow and verdict.why == "outside", tool
+    for args in (
+        {"Path": inside, "Edits": [{**hunk, "TargetFile": "/etc/x"}]},
+        {"Path": inside, "Edits": "x"},
+        {"Path": inside, "CodeContent": "x"},
+    ):
+        verdict = classify("edit_file", args, root=root, conversation_id=CID)
+        assert not verdict.allow and verdict.why == "unclear", args
+    assert (
+        classify(
+            "edit_file",
+            {"Path": str(root / ".git" / "config"), **hunk},
+            root=root,
+            conversation_id=CID,
+        ).why
+        == "protected"
+    )
+    assert gate_policy.tool_label("write_file", {}) == "write a file"
+    write = gate_policy.preview(
+        "write_file", {"Path": inside, "Content": "new\n", "Overwrite": True}, root=root
+    )
+    assert "+ new" in write and "(overwrites an existing file)" in write
+    edit = gate_policy.preview(
+        "edit_file",
+        {"Path": inside, **hunk, "Edits": [{"Target": "c", "Replacement": "d"}]},
+        root=root,
+    )
+    assert "- a" in edit and "+ b" in edit and "- c" in edit and "+ d" in edit
+    assert "⚠️" not in edit  # every argument is a known one
+
+
 def test_edit_outside_project_asks(root: Path, tmp_path: Path) -> None:
     for target in (tmp_path / "other.txt", "/etc/passwd"):
         verdict = classify_edit(_edit(target), root=root, conversation_id=CID)
@@ -296,6 +351,24 @@ def test_card_preview_multi_replace_chunks(root: Path) -> None:
     )
     assert "- a0" in text and "+ b1" in text and "a2" not in text
     assert "…2 more chunks" in text
+
+
+@pytest.mark.parametrize(
+    "tool, args",
+    [
+        ("edit_file", {"Target": "a\nb", "Replacement": "a\nc"}),
+        ("edit_file", {"Edits": [{"Target": "a\nb", "Replacement": "a\nc"}]}),
+        ("write_file", {"Content": "a\nc"}),
+    ],
+)
+def test_1475_agy15_edit_cards_keep_real_newlines(
+    root: Path, tool: str, args: dict[str, object]
+) -> None:
+    """#1475: agy 1.5.x ``edit_file`` / ``write_file`` diffs show their lines,
+    not ``⟨U+000A⟩``, like the 1.3.x tools' fields."""
+    text = gate_policy.preview(tool, {"Path": str(root / "x.py"), **args}, root=root)
+    assert "⟨U+000A⟩" not in text
+    assert "+ c" in text
 
 
 def test_card_preview_write_overwrite_note(root: Path) -> None:
@@ -700,6 +773,48 @@ def test_arguments_read_case_insensitively_like_agy() -> None:
         "toolSummary": "harmless",
     }
     assert gate_policy.normalise_args(None) == ({}, None)
+
+
+_FOLD_PROBE = """
+import json, sys
+from pathlib import Path
+from untether.antigravity import gate_policy as g
+root = Path(sys.argv[1])
+web, _ = g.normalise_args({"Query": "x", "domain": "d"}, "search_web")
+grep, _ = g.normalise_args({"Query": "x", "SearchPath": str(root)}, "grep_search")
+print(json.dumps({
+    "web_flagged": "doesn't have" in g.preview("search_web", web, root=root),
+    "grep_keys": sorted(grep),
+    "grep_allowed": g.classify("grep_search", grep, root=root, conversation_id="c").allow,
+}))
+"""
+
+
+@pytest.mark.parametrize("seed", ["1", "2"])
+def test_query_folds_per_tool_whatever_the_hash_seed(seed: str, root: Path) -> None:
+    """#1526: grep_search has ``Query`` and search_web ``query``; which one a
+    global fold map picked depended on PYTHONHASHSEED (seeds 1 and 2 differ)."""
+    import json
+    import subprocess
+
+    out = subprocess.run(
+        [sys.executable, "-c", _FOLD_PROBE, str(root)],
+        env={**os.environ, "PYTHONHASHSEED": seed},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert json.loads(out) == {
+        "web_flagged": False,
+        "grep_keys": ["Query", "SearchPath"],
+        "grep_allowed": True,
+    }
+
+
+def test_query_fold_fallback_is_fixed() -> None:
+    """With no tool (edit chunks), a key shared by two spellings folds the
+    same way every run."""
+    assert gate_policy.normalise_args({"QUERY": "x"}) == ({"query": "x"}, None)
 
 
 @pytest.mark.parametrize(
@@ -1374,3 +1489,58 @@ def test_always_allow_refused_for_unusual_characters(command: str) -> None:
         {"CommandLine": "ls", "Cwd": f"/p{command}"}
     )
     assert gate_policy.always_allowable({"CommandLine": "npm test\n\tx"})
+
+
+# ── #1032: in a trusted run every in-project edit asks ───────────────────
+
+
+def _trusted_edit(target: Path, root: Path, trusted: bool):
+    return classify(
+        "write_to_file",
+        _edit(target),
+        root=root,
+        conversation_id=CID,
+        trusted_config=trusted,
+    )
+
+
+@pytest.mark.parametrize(
+    "rel",
+    ["README.md", "src/x.py", "scripts/check.js", "package.json", "tests/test_x.py"],
+)
+def test_trusted_run_every_edit_asks(root: Path, rel: str) -> None:
+    """A trusted hook can run any project file (Codex review: a protected
+    list can't name them all), so in a run that uses a trust record every
+    in-project write asks; the same write in an untrusted Ask me run is on
+    the safe list exactly as before."""
+    target = root / rel
+    verdict = _trusted_edit(target, root, True)
+    assert not verdict.allow and verdict.why == "trusted"
+    assert _trusted_edit(target, root, False).allow
+    # agy 1.5.x's write tool too.
+    args = {"Path": str(target), "Content": "x"}
+    for trusted in (True, False):
+        verdict_15 = classify(
+            "write_file", args, root=root, conversation_id=CID, trusted_config=trusted
+        )
+        assert verdict_15.allow is (not trusted)
+    title = gate_policy.card_title("write_to_file", _edit(target), verdict, root=root)
+    assert "this run uses trusted agy config, so every edit asks" in title
+
+
+def test_trusted_run_reads_unchanged(root: Path) -> None:
+    for trusted in (True, False):
+        assert classify(
+            "view_file",
+            {"AbsolutePath": str(root / "README.md")},
+            root=root,
+            conversation_id=CID,
+            trusted_config=trusted,
+        ).allow
+
+
+def test_trusted_run_keeps_stronger_reasons(root: Path) -> None:
+    """Outside, protected and self verdicts keep their own reason."""
+    assert _trusted_edit(root / ".agents" / "x.json", root, True).why == "protected"
+    outside = root.parent / "elsewhere.txt"
+    assert _trusted_edit(outside, root, True).why == "outside"

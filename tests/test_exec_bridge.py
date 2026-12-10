@@ -1,6 +1,7 @@
 import contextlib
 import os
 import sys
+import time
 import uuid
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -364,6 +365,54 @@ async def test_progress_edits_are_best_effort() -> None:
     assert "working" in transport.edit_calls[-1]["message"].text.lower()
 
 
+class _FlakyRenderPresenter(MarkdownPresenter):
+    """#1221: the first progress-loop render raises (call 1 is the initial
+    "starting" message, outside the loop)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def render_progress(self, state, *, elapsed_s, label="working", now=None):
+        self.calls += 1
+        if self.calls == 2:
+            raise ValueError("All strings must be XML compatible")
+        return super().render_progress(state, elapsed_s=elapsed_s, label=label, now=now)
+
+
+@pytest.mark.anyio
+async def test_1221_progress_render_error_does_not_kill_the_run() -> None:
+    transport = FakeTransport()
+    clock = _FakeClock()
+    runner = ScriptRunner(
+        [
+            Emit(action_started("item_0", "command", "echo 1"), at=0.2),
+            Emit(action_started("item_1", "command", "echo 2"), at=0.4),
+            Advance(1.0),
+            Return(answer="all done"),
+        ],
+        engine=CODEX_ENGINE,
+        advance=clock.set,
+    )
+    presenter = _FlakyRenderPresenter()
+    cfg = ExecBridgeConfig(transport=transport, presenter=presenter, final_notify=True)
+
+    with structlog.testing.capture_logs() as logs:
+        await handle_message(
+            cfg,
+            runner=runner,
+            incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+            resume_token=None,
+            clock=clock,
+        )
+
+    assert presenter.calls > 2
+    assert "all done" in transport.send_calls[-1]["message"].text
+    failed = [e for e in logs if e["event"] == "progress.render_failed"]
+    assert len(failed) == 1
+    assert failed[0]["log_level"] == "warning"
+
+
 @pytest.mark.anyio
 async def test_bridge_flow_sends_progress_edits_and_final_resume() -> None:
     transport = FakeTransport()
@@ -490,6 +539,67 @@ async def test_handle_message_cancelled_renders_cancelled_state() -> None:
     last_edit = transport.edit_calls[-1]["message"].text
     assert "cancelled" in last_edit.lower()
     assert session_id in last_edit
+
+
+@pytest.mark.anyio
+async def test_962_cancelled_card_closes_rows_left_running() -> None:
+    """#962 (CX-6): a row the cancel stopped is ✗ on the cancelled card,
+    not ▸; finished rows keep their own status."""
+    transport = FakeTransport()
+    hold = anyio.Event()
+    runner = ScriptRunner(
+        [
+            Emit(action_started("c0", "command", "echo ok")),
+            Emit(action_completed("c0", "command", "echo ok", ok=True)),
+            Emit(action_started("c1", "command", "sleep 60")),
+            Wait(hold),
+        ],
+        engine=CODEX_ENGINE,
+        resume_value="019b66fc-64c2-7a71-81cd-081c504cfeb3",
+    )
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    running_tasks: dict = {}
+
+    async def run_handle_message() -> None:
+        await handle_message(
+            cfg,
+            runner=runner,
+            incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
+            resume_token=None,
+            running_tasks=running_tasks,
+        )
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run_handle_message)
+        for _ in range(100):
+            if running_tasks:
+                break
+            await anyio.lowlevel.checkpoint()
+        running_task = running_tasks[next(iter(running_tasks))]
+        with anyio.fail_after(1):
+            await running_task.resume_ready.wait()
+        for _ in range(50):
+            await anyio.lowlevel.checkpoint()
+        running_task.cancel_requested.set()
+
+    last_edit = transport.edit_calls[-1]["message"].text
+    assert "cancelled" in last_edit.lower()
+    assert "✗ `sleep 60`" in last_edit
+    assert "✓ `echo ok`" in last_edit
+    assert "▸" not in last_edit
+
+    # #1371: /export closes the stopped command the same way.
+    from untether.telegram.commands.export import (
+        _format_export_markdown,
+        latest_session_for_chat,
+    )
+
+    session = latest_session_for_chat(123)
+    assert session is not None
+    export = _format_export_markdown(session.session_id, session.events, None)
+    assert export.rstrip().endswith("- ✗ `sleep 60`")
 
 
 @contextlib.contextmanager
@@ -621,6 +731,59 @@ async def test_1155_engine_reported_model_wins_and_none_seeds_nothing() -> None:
             resume_token=None,
         )
     assert "\N{LABEL}" not in transport.send_calls[-1]["message"].text
+
+
+@pytest.mark.anyio
+async def test_1529_error_before_started_keeps_the_permission_mode() -> None:
+    """#1529: agy with a bad model fails before ``init``; the error footer
+    still shows ``model · mode`` from the runner's mode hook, and the
+    engine's own StartedEvent label wins once it arrives."""
+    transport = FakeTransport()
+    runner = ScriptRunner(
+        [ErrorReturn(error="model not found")],
+        engine="antigravity",
+        resume_value="agy-1529",
+        emit_session_start=False,
+    )
+    runner.permission_mode_label = lambda: "full access"  # type: ignore[attr-defined]
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    with _run_model("gemini-nonexistent-9"):
+        await handle_message(
+            cfg,
+            runner=runner,
+            incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
+            resume_token=None,
+        )
+    footer = transport.send_calls[-1]["message"].text.split("\N{LABEL}", 1)[1]
+    assert "gemini-nonexistent-9" in footer
+    assert "full access" in footer
+
+    transport = FakeTransport()
+    started = StartedEvent(
+        engine="antigravity",
+        resume=ResumeToken(engine="antigravity", value="agy-1529b"),
+        title="agy",
+        meta={"permissionMode": "plan first · plan approved"},
+    )
+    runner = ScriptRunner(
+        [Emit(started), Return(answer="done")],
+        engine="antigravity",
+        resume_value="agy-1529b",
+        emit_session_start=False,
+    )
+    runner.permission_mode_label = lambda: "plan first"  # type: ignore[attr-defined]
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    await handle_message(
+        cfg,
+        runner=runner,
+        incoming=IncomingMessage(channel_id=123, message_id=11, text="go"),
+        resume_token=None,
+    )
+    assert "plan first · plan approved" in transport.send_calls[-1]["message"].text
 
 
 @pytest.mark.anyio
@@ -1831,6 +1994,140 @@ async def test_on_resume_failed_not_called_with_turns() -> None:
     assert len(cleared_tokens) == 0
 
 
+_RAM_BLOCK = CompletedEvent(
+    engine=CODEX_ENGINE,
+    ok=False,
+    answer="",
+    error="🛑 Insufficient RAM to start engine",
+    usage={"prespawn_blocked": "ram"},
+)
+
+
+class _RamGatedRunner(ScriptRunner):
+    """#1388: a runner whose RAM guard blocks the first ``blocks`` checks."""
+
+    def __init__(self, blocks: int) -> None:
+        super().__init__([Return(answer="ran ok")], engine=CODEX_ENGINE)
+        self.blocks = blocks
+        self.checks = 0
+
+    def _check_prespawn_ram_guard(self, resume):
+        self.checks += 1
+        return _RAM_BLOCK if self.checks <= self.blocks else None
+
+
+def _fast_ram_hold(monkeypatch, *, max_s: float = 5.0) -> None:
+    from untether import runner_bridge
+
+    monkeypatch.setattr(runner_bridge, "_RAM_HOLD_POLL_S", 0.01)
+    monkeypatch.setattr(runner_bridge, "_RAM_HOLD_MAX_S", max_s)
+
+
+@pytest.mark.anyio
+async def test_1388_ram_blocked_prompt_is_held_then_runs(monkeypatch) -> None:
+    _fast_ram_hold(monkeypatch)
+    transport = FakeTransport()
+    runner = _RamGatedRunner(blocks=3)
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    with structlog.testing.capture_logs() as logs:
+        await handle_message(
+            cfg,
+            runner=runner,
+            incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+            resume_token=None,
+        )
+
+    hold = [c for c in transport.send_calls if "on hold" in c["message"].text]
+    assert len(hold) == 1
+    assert hold[0]["ref"] in transport.delete_calls
+    ended = [r for r in logs if r["event"] == "prespawn.ram_hold.ended"]
+    assert ended and ended[0]["outcome"] == "freed"
+    texts = [c["message"].text for c in transport.send_calls + transport.edit_calls]
+    assert any("ran ok" in t for t in texts)
+
+
+@pytest.mark.anyio
+async def test_1388_ram_hold_timeout_keeps_the_prompt(monkeypatch) -> None:
+    _fast_ram_hold(monkeypatch, max_s=0.05)
+    transport = FakeTransport()
+    runner = _RamGatedRunner(blocks=10_000)
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    text = "(voice transcribed) please email the client"
+    await handle_message(
+        cfg,
+        runner=runner,
+        incoming=IncomingMessage(channel_id=123, message_id=10, text=text),
+        resume_token=None,
+    )
+
+    hold = [c for c in transport.send_calls if "on hold" in c["message"].text]
+    assert len(hold) == 1
+    edits = [c for c in transport.edit_calls if c["ref"] == hold[0]["ref"]]
+    assert edits and text in edits[-1]["message"].text
+    assert hold[0]["ref"] not in transport.delete_calls
+
+
+@pytest.mark.anyio
+async def test_1388_ram_hold_ends_on_cancel(monkeypatch) -> None:
+    from untether.runner_bridge import RunningTask, _hold_for_ram
+
+    _fast_ram_hold(monkeypatch)
+    transport = FakeTransport()
+    runner = _RamGatedRunner(blocks=10_000)
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    task = RunningTask()
+
+    async def cancel_soon() -> None:
+        await anyio.sleep(0.03)
+        task.cancel_requested.set()
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(cancel_soon)
+            await _hold_for_ram(
+                cfg,
+                runner,
+                resume_token=None,
+                running_task=task,
+                incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+                user_ref=MessageRef(channel_id=123, message_id=10),
+            )
+    assert transport.delete_calls == [transport.send_calls[0]["ref"]]
+
+
+@pytest.mark.anyio
+async def test_1388_other_blocks_are_not_held(monkeypatch) -> None:
+    from untether.runner_bridge import _hold_for_ram
+
+    transport = FakeTransport()
+    runner = _RamGatedRunner(blocks=0)
+    runner._check_prespawn_ram_guard = lambda resume: CompletedEvent(  # type: ignore[method-assign]
+        engine=CODEX_ENGINE,
+        ok=False,
+        answer="",
+        error="too many",
+        usage={"prespawn_blocked": "concurrency"},
+    )
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    await _hold_for_ram(
+        cfg,
+        runner,
+        resume_token=None,
+        running_task=None,
+        incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+        user_ref=MessageRef(channel_id=123, message_id=10),
+    )
+    assert transport.send_calls == []
+
+
 @pytest.mark.anyio
 async def test_838_prespawn_block_does_not_clear_saved_session() -> None:
     """#838: a pre-spawn guard block (marked on usage) never ran the engine —
@@ -1842,7 +2139,7 @@ async def test_838_prespawn_block_does_not_clear_saved_session() -> None:
     runner = ScriptRunner(
         [
             ErrorReturn(
-                error="🛑 Too many engine runs in flight (1/1).",
+                error="🛑 Too many engine runs open on this host (1/1).",
                 usage={"prespawn_blocked": "concurrency"},
             )
         ],
@@ -1945,6 +2242,10 @@ async def test_1047_other_prespawn_blocks_keep_the_error_card(
         "gate_self_protect",
         # #1114: Antigravity /compact with no conversation to compact.
         "compact_no_conversation",
+        # #1472: Antigravity /compact on an agy with no headless /compact.
+        "compact_unavailable",
+        # #1444: Codex Plan mode refused on the exec transport.
+        "codex_mode_needs_app_server",
     ],
 )
 async def test_1047_continue_refusal_is_plain_on_the_bridge(blocked: str) -> None:
@@ -1977,6 +2278,71 @@ async def test_1047_continue_refusal_is_plain_on_the_bridge(blocked: str) -> Non
     (summary,) = [r for r in logs if r.get("event") == "session.summary.no_events"]
     assert summary["log_level"] == "info"
     assert summary["prespawn_blocked"] == blocked
+
+
+async def _plain_refusal_with(buttons: Any) -> tuple[Any, list[Any]]:
+    from structlog.testing import capture_logs
+
+    from untether.runner import PRESPAWN_BUTTONS_KEY
+
+    transport = FakeTransport()
+    runner = ScriptRunner(
+        [
+            ErrorReturn(
+                error="Ask me isn't available in this project.",
+                usage={
+                    "prespawn_blocked": "gate_foreign_config",
+                    PRESPAWN_BUTTONS_KEY: buttons,
+                },
+            )
+        ],
+        engine="antigravity",
+    )
+    with capture_logs() as logs:
+        await handle_message(
+            ExecBridgeConfig(
+                transport=transport, presenter=MarkdownPresenter(), final_notify=True
+            ),
+            runner=runner,
+            incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+            resume_token=None,
+        )
+    return transport.send_calls[-1]["message"], logs
+
+
+@pytest.mark.anyio
+async def test_1032_plain_refusal_renders_prespawn_buttons() -> None:
+    """#1032: Ask me's foreign-config refusal carries its Trust button."""
+    button = {
+        "text": "🔓 Trust current config…",
+        "callback_data": "agy_trust:ask:ab12cd34",
+    }
+    message, _ = await _plain_refusal_with([[button]])
+    assert message.text == "Ask me isn't available in this project."
+    assert message.extra["reply_markup"] == {"inline_keyboard": [[button]]}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "buttons",
+    [
+        [[{"text": "x", "callback_data": "config:gt:rv"}]],  # other prefix
+        [[{"text": "x", "callback_data": "agy_trust:ask:" + "a" * 60}]],  # > 64 B
+        [[{"text": "x", "callback_data": "agy_trust:ask:1", "url": "https://e"}]],
+        [[{"text": "", "callback_data": "agy_trust:ask:1"}]],
+        [[{"text": "x", "callback_data": 5}]],
+        [{"text": "x", "callback_data": "agy_trust:ask:1"}],  # not a row
+        "agy_trust:ask:1",
+    ],
+)
+async def test_1032_plain_refusal_drops_buttons_with_foreign_prefix_or_long_data(
+    buttons: Any,
+) -> None:
+    """Only ``agy_trust:`` buttons of ``{text, callback_data}`` within
+    Telegram's 64 bytes are rendered; anything else is dropped and logged."""
+    message, logs = await _plain_refusal_with(buttons)
+    assert message.extra["reply_markup"] == {"inline_keyboard": []}
+    assert [r for r in logs if r.get("event") == "handle.prespawn_buttons_dropped"]
 
 
 @pytest.mark.anyio
@@ -2490,6 +2856,57 @@ async def test_codex_resumed_run_accounts_token_delta() -> None:
 
 
 @pytest.mark.anyio
+async def test_runner_completed_logs_session_compactions() -> None:
+    """#1182 end to end: a flagged compaction bumps the session count, the
+    header shows it (``🗜️ N`` with no %), ``runner.completed`` logs it, and a
+    resumed run of the same session carries on from it."""
+    sid = f"claude-1182-{uuid.uuid4().hex[:8]}"
+
+    async def run_once(resume: bool) -> FakeTransport:
+        transport = FakeTransport()
+        runner = ScriptRunner(
+            [
+                Emit(
+                    action_completed(
+                        "claude.compaction.1",
+                        "note",
+                        "🗜️ Context compacted",
+                        ok=True,
+                        detail={"trigger": "manual", "compaction": True},
+                        engine="claude",
+                    )
+                ),
+                Return(answer="ok"),
+            ],
+            engine="claude",
+            resume_value=sid,
+        )
+        await handle_message(
+            ExecBridgeConfig(
+                transport=transport, presenter=MarkdownPresenter(), final_notify=True
+            ),
+            runner=runner,
+            incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
+            resume_token=ResumeToken(engine="claude", value=sid) if resume else None,
+        )
+        return transport
+
+    with structlog.testing.capture_logs() as logs:
+        first = await run_once(resume=False)
+        second = await run_once(resume=True)
+    counted = [e for e in logs if e["event"] == "session.compaction_counted"]
+    assert [(e["engine"], e["count"]) for e in counted] == [
+        ("claude", 1),
+        ("claude", 2),
+    ]
+    completed = [e for e in logs if e["event"] == "runner.completed"]
+    assert [e["session_compactions"] for e in completed] == [1, 2]
+    for transport, n in ((first, 1), (second, 2)):
+        header = transport.send_calls[-1]["message"].text.splitlines()[0]
+        assert header.endswith(f" · 🗜️ {n}")
+
+
+@pytest.mark.anyio
 async def test_codex_usage_accounted_once_per_run() -> None:
     from untether.session_costs import get_session_cost_ledger
 
@@ -2854,6 +3271,7 @@ async def test_subscription_footer_other_engines_get_none(monkeypatch) -> None:
 
     monkeypatch.setattr(rb, "_maybe_append_usage_footer", boom)
     monkeypatch.setattr(rb, "_maybe_append_antigravity_quota_footer", boom)
+    monkeypatch.setattr(rb, "_maybe_append_codex_quota_footer", boom)
     _force_subscription_footer(monkeypatch, show=True)
     transport = FakeTransport()
     await handle_message(
@@ -2861,7 +3279,7 @@ async def test_subscription_footer_other_engines_get_none(monkeypatch) -> None:
             transport=transport, presenter=MarkdownPresenter(), final_notify=True
         ),
         runner=ScriptRunner(
-            [Return(answer="done")], engine=CODEX_ENGINE, resume_value="sid-979c"
+            [Return(answer="done")], engine="pi", resume_value="sid-979c"
         ),
         incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
         resume_token=None,
@@ -2933,6 +3351,126 @@ async def test_antigravity_footer_warns_at_claudes_thresholds(
         assert "Gemini Models" not in text
     else:
         assert expected in text
+
+
+# ===========================================================================
+# #966: Codex quota footer — peeks codex_reads' cache, never spawns
+# ===========================================================================
+
+
+def _seed_codex_usage(
+    *windows: tuple[str, int, int | None], allowed: bool | None = True
+) -> None:
+    from untether.runners import codex_reads
+
+    raw = codex_reads._UsageRaw(
+        auth_kind="chatgpt",
+        plan="pro",
+        allowed=allowed,
+        snapshots={
+            "codex": {
+                "limitId": "codex",
+                **{
+                    slot: {
+                        "usedPercent": pct,
+                        "windowDurationMins": mins,
+                        "resetsAt": resets,
+                    }
+                    for slot, (mins, pct, resets) in zip(
+                        ("primary", "secondary"),
+                        (
+                            ({"5h": 300, "7d": 10080}[label], pct, resets)
+                            for label, pct, resets in windows
+                        ),
+                        strict=False,
+                    )
+                },
+            }
+        },
+        reset_credits=None,
+    )
+    codex_reads._USAGE.values[("codex", "0.171.0")] = (time.monotonic(), raw)
+
+
+async def _codex_final_text(monkeypatch, *, show: bool) -> str:
+    from untether.runners import codex_reads
+
+    async def boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a final must never start a Codex read")
+
+    monkeypatch.setattr(codex_reads, "app_server_read", boom)
+    _force_subscription_footer(monkeypatch, show=show)
+    transport = FakeTransport()
+    await handle_message(
+        ExecBridgeConfig(
+            transport=transport, presenter=MarkdownPresenter(), final_notify=True
+        ),
+        runner=ScriptRunner(
+            [Return(answer="done")], engine=CODEX_ENGINE, resume_value="sid-966"
+        ),
+        incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
+        resume_token=None,
+    )
+    return transport.send_calls[-1]["message"].text
+
+
+@pytest.mark.anyio
+async def test_codex_footer_always_show_line(monkeypatch) -> None:
+    _seed_codex_usage(("7d", 8, None))
+    text = await _codex_final_text(monkeypatch, show=True)
+    assert "⚡ 7d: 8%" in text
+
+
+@pytest.mark.anyio
+async def test_codex_footer_adds_reset_from_fifty_percent(monkeypatch) -> None:
+    resets = int(time.time()) + 3600 + 14 * 60 + 30
+    _seed_codex_usage(("5h", 72, resets), ("7d", 30, resets))
+    text = await _codex_final_text(monkeypatch, show=True)
+    assert "⚡ 5h: 72% (1h 14m) | 7d: 30%" in text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("pct", "expected"),
+    [(50, None), (72, "⚡ 5h: 72%"), (95, "⚠️ 5h: 95%")],
+)
+async def test_codex_footer_warns_at_claudes_thresholds(
+    monkeypatch, pct: int, expected: str | None
+) -> None:
+    _seed_codex_usage(("5h", pct, None))
+    text = await _codex_final_text(monkeypatch, show=False)
+    if expected is None:
+        assert "5h:" not in text
+    else:
+        assert expected in text
+
+
+@pytest.mark.anyio
+async def test_codex_footer_blocked_line(monkeypatch) -> None:
+    resets = int(time.time()) + 2 * 86400 + 4 * 3600 + 30
+    _seed_codex_usage(("7d", 100, resets), allowed=False)
+    text = await _codex_final_text(monkeypatch, show=False)
+    assert "🛑 Codex usage limit reached — resets in 2d 4h" in text
+
+
+@pytest.mark.anyio
+async def test_codex_footer_nothing_cached_leaves_the_final_alone(
+    monkeypatch,
+) -> None:
+    text = await _codex_final_text(monkeypatch, show=True)
+    assert "⚡" not in text and "7d:" not in text
+
+
+@pytest.mark.anyio
+async def test_codex_footer_ignores_a_stale_cache(monkeypatch) -> None:
+    from untether.runners import codex_reads
+
+    _seed_codex_usage(("7d", 8, None))
+    key = ("codex", "0.171.0")
+    at, raw = codex_reads._USAGE.values[key]
+    codex_reads._USAGE.values[key] = (at - codex_reads.FOOTER_MAX_AGE_S - 1, raw)
+    text = await _codex_final_text(monkeypatch, show=True)
+    assert "7d:" not in text
 
 
 # ===========================================================================
@@ -3852,7 +4390,7 @@ async def test_stall_auto_cancel_dead_process() -> None:
         c for c in transport.send_calls if "Auto-cancelled" in c["message"].text
     ]
     assert len(auto_cancel_msgs) == 1
-    assert "process_dead" in auto_cancel_msgs[0]["message"].text
+    assert "process_dead" not in auto_cancel_msgs[0]["message"].text
 
 
 @pytest.mark.anyio
@@ -3891,7 +4429,7 @@ async def test_stall_auto_cancel_no_pid_no_events() -> None:
         c for c in transport.send_calls if "Auto-cancelled" in c["message"].text
     ]
     assert len(auto_cancel_msgs) == 1
-    assert "no_pid_no_events" in auto_cancel_msgs[0]["message"].text
+    assert "no_pid_no_events" not in auto_cancel_msgs[0]["message"].text
 
 
 @pytest.mark.anyio
@@ -3938,7 +4476,7 @@ async def test_994_no_pid_no_events_auto_cancel_survives_render_bumps() -> None:
         c for c in transport.send_calls if "Auto-cancelled" in c["message"].text
     ]
     assert len(auto_cancel_msgs) == 1
-    assert "no_pid_no_events" in auto_cancel_msgs[0]["message"].text
+    assert "no_pid_no_events" not in auto_cancel_msgs[0]["message"].text
 
 
 @pytest.mark.anyio
@@ -4024,7 +4562,7 @@ async def test_stall_auto_cancel_max_warnings() -> None:
         c for c in transport.send_calls if "Auto-cancelled" in c["message"].text
     ]
     assert len(auto_cancel_msgs) == 1
-    assert "max_warnings" in auto_cancel_msgs[0]["message"].text
+    assert "max_warnings" not in auto_cancel_msgs[0]["message"].text
 
 
 @pytest.mark.anyio
@@ -5213,7 +5751,7 @@ async def test_stall_auto_cancel_fires_with_flat_cpu() -> None:
         c for c in transport.send_calls if "Auto-cancelled" in c["message"].text
     ]
     assert len(auto_cancel_msgs) == 1
-    assert "max_warnings" in auto_cancel_msgs[0]["message"].text
+    assert "max_warnings" not in auto_cancel_msgs[0]["message"].text
 
 
 @pytest.mark.anyio
@@ -6221,7 +6759,8 @@ async def test_953_stopped_engine_says_stopped(engine: str) -> None:
     texts, logs = await _run_stall_953(engine, state="T")
 
     assert _threshold_reasons(logs) == {"normal"}
-    assert any("Engine process is stopped (state T" in t for t in texts), texts
+    assert any("Engine process is stopped (" in t for t in texts), texts
+    assert not any("state T" in t for t in texts)  # #1439: logs only
     assert not any("child processes" in t.lower() for t in texts)
 
 
@@ -7198,7 +7737,7 @@ async def test_924_overflow_surfaced_and_archived(tmp_path) -> None:
     notices = [
         c["message"].text
         for c in transport.send_calls
-        if "weren't sent (limit outbox_max_files = 2)" in c["message"].text
+        if "weren't sent (the limit is 2 per run" in c["message"].text
     ]
     assert len(notices) == 1
     assert "n2.md" in notices[0] and "n3.md" in notices[0]
@@ -7408,7 +7947,7 @@ def test_924_format_stale_notice_wording() -> None:
 
     left = _format_outbox_stale_notice(stale[:1], archived_to=None, cleanup=False)
     assert left.startswith("📎 1 older file was already in .untether-outbox/")
-    assert "Left in place (outbox_cleanup is off)." in left
+    assert "turn on `outbox_cleanup` in `untether.toml`" in left
 
 
 # ── _should_auto_continue detection (#34142/#30333) ──
@@ -7958,8 +8497,8 @@ class TestHandleStuckAfterToolResult:
         assert edits.cancel_event.is_set()
         # The cancellation message was sent to the transport
         texts = [c["message"].text for c in edits.transport.send_calls]
-        assert any("stuck after tool_result" in t for t in texts)
-        assert any("#322" in t for t in texts)
+        assert any("stopped responding after a tool finished" in t for t in texts)
+        assert not any("#322" in t for t in texts)
 
     @pytest.mark.anyio
     async def test_on_event_clears_stuck_state(self) -> None:
@@ -10556,6 +11095,37 @@ def test_499_pending_approval_detected_without_inline_keyboard() -> None:
     assert edits._has_pending_approval() is False
 
 
+def test_1412_codex_waiting_flag_keeps_an_older_open_card_pending() -> None:
+    """#1412 item 1: card A open, then card B answered. The card fallback
+    looks only at the newest row (B, done), so it said False; Codex's
+    ``waitingOnApproval`` flag on the run state now says True."""
+    from untether.events import EventFactory
+    from untether.runners.codex_app_server import CodexAppServerRunner
+
+    transport = FakeTransport()
+    edits = _make_edits(transport, _KeyboardPresenter())
+    factory = EventFactory("codex")
+    keyboard = {"inline_keyboard": [[{"text": "Approve", "callback_data": "x"}]]}
+    for evt in (
+        factory.action_started(
+            action_id="card-a", kind="warning", title="A", detail=keyboard
+        ),
+        factory.action_started(
+            action_id="card-b", kind="warning", title="B", detail=keyboard
+        ),
+        factory.action_completed(
+            action_id="card-b", kind="warning", title="B", ok=True
+        ),
+    ):
+        edits.tracker.note_event(evt)
+    state = CodexAppServerRunner(codex_cmd="codex", extra_args=[]).new_state("p", None)
+    state.thread_id = "t"
+    edits.stream = _make_stream(engine_state=state)
+    assert edits._has_pending_approval() is False
+    state.waiting["t"] = ("waitingOnApproval",)
+    assert edits._has_pending_approval() is True
+
+
 def test_499_pending_approval_falls_back_to_inline_keyboard() -> None:
     """Engines with no control channel keep the old presentation-state path."""
     transport = FakeTransport()
@@ -11217,7 +11787,7 @@ async def test_650_process_dead_without_delivery_still_alarms() -> None:
         c for c in transport.send_calls if "Auto-cancelled" in c["message"].text
     ]
     assert len(auto_cancel_msgs) == 1
-    assert "process_dead" in auto_cancel_msgs[0]["message"].text
+    assert "process_dead" not in auto_cancel_msgs[0]["message"].text
 
 
 # ---------------------------------------------------------------------------
@@ -11678,7 +12248,7 @@ async def test_572_budget_blocked_no_retry(monkeypatch) -> None:
     _572_watchdog(monkeypatch, stream_idle_auto_retry=True)
     monkeypatch.setattr(
         "untether.runner_bridge._stream_idle_retry_budget_blocked",
-        lambda usage: True,
+        lambda usage, **_kwargs: True,
     )
     transport = FakeTransport()
     runner = _StreamIdleThenAnswerRunner(fail_times=99)
@@ -11725,6 +12295,55 @@ def test_572_budget_guard_blocks_on_per_run_cap(monkeypatch) -> None:
         lambda: _settings(enabled=False),
     )
     assert _stream_idle_retry_budget_blocked({"total_cost_usd": 1.0}) is False
+
+
+def test_1322_budget_guard_uses_claude_per_run_delta(monkeypatch) -> None:
+    """#1322: Claude's total_cost_usd is session-cumulative; the stream-idle
+    retry budget guard must compare the per-run delta (ledger or baseline),
+    not the cumulative session total, against max_cost_per_run."""
+    from types import SimpleNamespace
+
+    from untether.runner_bridge import _stream_idle_retry_budget_blocked
+    from untether.session_costs import get_session_cost_ledger
+
+    cost_budget = SimpleNamespace(
+        enabled=True,
+        max_cost_per_run=5.0,
+        max_cost_per_day=None,
+        warn_at_pct=80.0,
+        auto_cancel=False,
+    )
+    monkeypatch.setattr(
+        "untether.settings.load_settings_if_exists",
+        lambda: (SimpleNamespace(cost_budget=cost_budget), None),
+    )
+    ledger = get_session_cost_ledger()
+    ledger.record("claude", "sess-1322", 12.0, resumed=False)
+    assert (
+        _stream_idle_retry_budget_blocked(
+            {"total_cost_usd": 12.30},
+            engine="claude",
+            session_id="sess-1322",
+        )
+        is False
+    )
+    assert (
+        _stream_idle_retry_budget_blocked(
+            {"total_cost_usd": 12.30, "session_cost_baseline": 12.0},
+            engine="claude",
+            session_id="sess-1322-unknown",
+        )
+        is False
+    )
+    assert (
+        _stream_idle_retry_budget_blocked(
+            {"total_cost_usd": 17.50},
+            engine="claude",
+            session_id="sess-1322",
+        )
+        is True
+    )
+    assert ledger.last("claude", "sess-1322") == 12.0
 
 
 def test_572_watchdog_settings_defaults() -> None:
@@ -12073,6 +12692,57 @@ async def test_810_cancelled_run_unregisters_progress(progress_store) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [("cron:daily", "cron:daily"), ("webhook:gh", "webhook:gh"), ("at:tok", None)],
+)
+@pytest.mark.anyio
+async def test_1515_trigger_run_records_its_source(
+    progress_store, source, expected
+) -> None:
+    """#1515: a cron/webhook run's entry carries its trigger, so the restart
+    relabel doesn't ask anyone to resend it; an /at run's doesn't."""
+    from untether.context import RunContext
+    from untether.telegram.progress_persistence import (
+        TRIGGER_KEY,
+        load_active_progress,
+    )
+
+    transport = FakeTransport()
+    hold = anyio.Event()
+    runner = ScriptRunner([Wait(hold)], engine=CODEX_ENGINE, resume_value="s-1515")
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    running_tasks: dict = {}
+    registered: dict = {}
+
+    async def run_handle_message() -> None:
+        await handle_message(
+            cfg,
+            runner=runner,
+            incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
+            resume_token=None,
+            context=RunContext(trigger_source=source),
+            running_tasks=running_tasks,
+        )
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run_handle_message)
+        for _ in range(100):
+            if running_tasks:
+                break
+            await anyio.lowlevel.checkpoint()
+        running_task = running_tasks[next(iter(running_tasks))]
+        with anyio.fail_after(1):
+            await running_task.resume_ready.wait()
+        registered.update(load_active_progress(progress_store))
+        running_task.cancel_requested.set()
+
+    (entry,) = registered.values()
+    assert entry.get(TRIGGER_KEY) == expected
+
+
 @pytest.mark.anyio
 async def test_810_error_run_unregisters_progress(progress_store) -> None:
     from untether.telegram.progress_persistence import load_active_progress
@@ -12358,6 +13028,52 @@ def test_684_no_warn_when_newer_request_shows_buttons() -> None:
     with structlog.testing.capture_logs() as logs:
         edits._check_unanswerable_control_requests()
     assert _unanswerable(logs) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("verdict", "reasons", "pending"),
+    [
+        pytest.param(False, ["no_keyboard", "cli_not_pending"], False, id="gone"),
+        pytest.param(True, ["no_keyboard"], True, id="still-pending"),
+        pytest.param(None, ["no_keyboard"], "unknown", id="unknown"),
+    ],
+)
+async def test_837_cli_probe_decides_the_warn(verdict, reasons, pending) -> None:
+    """#837: with ``control_request_cli_probe`` on, a flagged request's WARN
+    waits for one CLI probe and carries ``cli_not_pending`` when the CLI no
+    longer lists it; later ticks don't probe again."""
+    edits, _ = _edits_684([_snap_684()])
+    edits._cli_probe = True
+    probes: list[list[str]] = []
+
+    async def _check(ids):
+        probes.append(list(ids))
+        return dict.fromkeys(ids, verdict)
+
+    edits.stream.engine_state.cli_pending_check = _check
+    with structlog.testing.capture_logs() as logs:
+        edits._check_unanswerable_control_requests()
+        assert _unanswerable(logs) == []  # held for the probe
+        await edits._finish_cli_pending_checks()
+        edits._check_unanswerable_control_requests()
+        await edits._finish_cli_pending_checks()
+    assert probes == [["r-1"]]
+    (hit,) = _unanswerable(logs)
+    assert hit["reasons"] == reasons and hit["cli_pending"] == pending
+    (check,) = [
+        e for e in logs if e.get("event") == "control_request.cli_pending_check"
+    ]
+    assert check["pending"] == pending
+
+
+def test_837_cli_probe_off_by_default_warns_at_once() -> None:
+    edits, _ = _edits_684([_snap_684()])
+    assert edits._cli_probe is False
+    with structlog.testing.capture_logs() as logs:
+        edits._check_unanswerable_control_requests()
+    (hit,) = _unanswerable(logs)
+    assert "cli_pending" not in hit
 
 
 def test_684_no_warn_below_threshold() -> None:
@@ -13078,6 +13794,74 @@ async def test_835_footer_hint_once_per_trigger(monkeypatch) -> None:
     assert "\N{ELECTRIC LIGHT BULB}" in first
     assert "\N{LOCK} unattended (cron:c)" in second
     assert "\N{ELECTRIC LIGHT BULB}" not in second
+
+
+@pytest.mark.anyio
+async def test_1525_read_only_footer_once_per_trigger(monkeypatch) -> None:
+    import untether.runner_bridge as rb
+
+    monkeypatch.setattr(rb, "_UNATTENDED_HINTED", {})
+    hint = 'set permission_mode = "auto" on the cron to let it make changes'
+    usage = {
+        "unattended": {
+            "trigger": "cron:ro",
+            "mode": "ask-writes",
+            "denied": {},
+            "read_only": "ask before writes",
+            "hint": hint,
+        }
+    }
+    first = await _run_unattended(usage, FakeTransport())
+    assert "\N{LOCK} unattended (cron:ro)" in first
+    assert "read-only (ask before writes)" in first
+    assert f"\N{ELECTRIC LIGHT BULB} {hint}" in first
+    # Once per trigger: the next fire's final is plain.
+    assert rb._unattended_usage(usage) is None
+    second = await _run_unattended(usage, FakeTransport())
+    assert "unattended" not in second and "\N{LOCK}" not in second
+    # A plain read-only flag without a trigger history still needs denials
+    # elsewhere: an empty payload stays footer-less.
+    assert rb._unattended_usage({"unattended": {"denied": {}}}) is None
+
+
+# #1240: Codex's untrusted-project hint kept in the final footer
+async def _run_codex_final(usage: dict) -> str:
+    runner = ScriptRunner(
+        [Return(answer="Done.", usage=usage)],
+        engine="codex",
+        resume_value=f"t-1240-{uuid.uuid4().hex[:6]}",
+    )
+    transport = FakeTransport()
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    await handle_message(
+        cfg,
+        runner=runner,
+        incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
+        resume_token=None,
+    )
+    return transport.send_calls[-1]["message"].text
+
+
+@pytest.mark.anyio
+async def test_1240_final_footer_has_untrusted_project_line() -> None:
+    import untether.runner_bridge as rb
+    from tests.test_config_help_links import _resolve
+
+    text = await _run_codex_final({"project_config_untrusted": True})
+    line = rb._UNTRUSTED_PROJECT_FOOTER.strip()
+    assert line in text
+    assert line.startswith("\N{WARNING SIGN}")
+    assert "--trust" not in line
+    url = line.rsplit(" ", 1)[-1]
+    assert _resolve(url) is not None, url
+
+
+@pytest.mark.anyio
+async def test_1240_no_untrusted_line_without_flag() -> None:
+    text = await _run_codex_final({"input_tokens": 1})
+    assert "untrusted" not in text
 
 
 def test_835_footer_hint_by_mode_and_trigger_kind(monkeypatch) -> None:
@@ -14495,6 +15279,45 @@ async def test_929_rescue_uses_tracked_action() -> None:
     assert "A background agent needs your approval" in sent["message"].text
 
 
+@pytest.mark.anyio
+async def test_1251_rescue_of_followup_turn_request_keeps_agent_and_reason() -> None:
+    """#1251: a follow-up turn's action lives in that turn's tracker, so the
+    run-level tracker is empty at rescue; the card still names the agent
+    and shows why it asks, from the snapshot."""
+    from untether.orphan_approvals import OrphanApprovalSurface
+    from untether.runners.claude import ControlRequestSnapshot
+
+    snap = ControlRequestSnapshot(
+        request_id="r-1251",
+        session_id="sess-919",
+        age_s=31.0,
+        tool_name="Write",
+        kind="tool",
+        answerable_by_text=False,
+        writer_ok=True,
+        agent_id="a1",
+        decision_reason="outside cwd",
+    )
+    transport = FakeTransport()
+    surface = OrphanApprovalSurface(
+        transport=transport,
+        channel_id=123,
+        thread_id=None,
+        clock=_FakeClock(start=100.0),
+        label_for=lambda agent_id: "Probe agent" if agent_id == "a1" else None,
+        anchor_for=lambda agent_id: None,
+    )
+    edits, _, _, _ = _edits_929(snaps=[snap], surface=surface)
+    edits.control_surface_probe = lambda: frozenset()
+    edits._check_unanswerable_control_requests()
+    await edits._sync_orphan_approvals()
+    (sent,) = _surface_sends_929(transport)
+    text = sent["message"].text
+    assert "A background agent needs your approval" in text
+    assert "🤖 Probe agent" in text
+    assert "🪝 outside cwd" in text
+
+
 def test_929_rescue_not_before_grace() -> None:
     edits, _ = _rescue_edits_929(_snap_919("r-9", age_s=10.0))
     edits._check_unanswerable_control_requests()
@@ -14778,6 +15601,13 @@ class TestAntigravityEnvelopeClassifier:
         assert _event_type({"type": 3, "event": "result"}) == "result"
         assert _event_type({"event": None}) == "unknown"
         assert _event_type({}) == "unknown"
+        # #1386: Codex app-server JSON-RPC frames
+        assert _event_type({"method": "turn/completed", "params": {}}) == (
+            "turn/completed"
+        )
+        assert _event_type({"id": 2, "result": {}}) == "response"
+        assert _event_type({"id": 2, "error": {"code": -1}}) == "response"
+        assert _event_type({"id": 2}) == "unknown"
 
     def test_line_handler_labels_agy_steps_and_latches_result(self) -> None:
         import json
@@ -15198,3 +16028,244 @@ def test_is_background_waiting_real_states() -> None:
     assert edits._is_background_waiting() is False
     state.bg_steps[2] = time.monotonic()
     assert edits._is_background_waiting() is True
+
+
+@pytest.mark.anyio
+async def test_1176_final_sent_is_marked_on_the_running_task() -> None:
+    """#1176: /cancel tells a delivered run in teardown from a real one."""
+    from untether.runner_bridge import RunningTask
+
+    seen: list[RunningTask] = []
+
+    class _Recording(dict):
+        def __setitem__(self, key, value) -> None:
+            seen.append(value)
+            super().__setitem__(key, value)
+
+    cfg = ExecBridgeConfig(
+        transport=FakeTransport(), presenter=MarkdownPresenter(), final_notify=True
+    )
+    await handle_message(
+        cfg,
+        runner=ScriptRunner([Return(answer="done")], engine=CODEX_ENGINE),
+        incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+        resume_token=None,
+        running_tasks=_Recording(),
+    )
+    assert seen
+    assert all(task.final_sent for task in seen)
+
+
+# ── #1370: a session Untether started is noted before any usage arrives ─────
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_1370_fresh_run_notes_its_session_for_the_token_ledger(
+    resumed: bool,
+) -> None:
+    """A first run cancelled before reporting usage left no ledger entry,
+    so the next resumed run read as "outside Untether"."""
+    from untether.runner_bridge import run_runner_with_cancel
+    from untether.session_costs import get_session_cost_ledger
+
+    runner = ScriptRunner(
+        [Return(answer="ok")], engine=CODEX_ENGINE, resume_value="s-1370"
+    )
+    await run_runner_with_cancel(
+        runner,
+        prompt="p",
+        resume_token=ResumeToken(engine=CODEX_ENGINE, value="s-1370")
+        if resumed
+        else None,
+        edits=_make_edits(FakeTransport(), _KeyboardPresenter()),
+        running_task=None,
+        on_thread_known=None,
+        channel_id=123,
+    )
+    entry = get_session_cost_ledger()._entries.get(f"{CODEX_ENGINE}:s-1370", {})
+    assert bool(entry.get("started_here")) is not resumed
+
+
+# ---------------------------------------------------------------------------
+# #1411: an answered request's buttons go at the tap, not with the CLI's next
+# frame (after a Deny that frame can be the final)
+# ---------------------------------------------------------------------------
+
+
+def _req_action_1411(request_id: str, action_id: str, *, phase: str = "started"):
+    from untether.model import Action, ActionEvent
+
+    return ActionEvent(
+        engine="claude",
+        action=Action(
+            id=action_id,
+            kind="warning",
+            title=f"Permission Request [CanUseTool] - tool: WebFetch ({request_id})",
+            detail={
+                "request_id": request_id,
+                "request_type": "CanUseTool",
+                "tool_name": "WebFetch",
+                "inline_keyboard": {
+                    "buttons": [
+                        [
+                            {
+                                "text": "✅ Approve",
+                                "callback_data": f"claude_control:approve:{request_id}",
+                            },
+                            {
+                                "text": "❌ Deny",
+                                "callback_data": f"claude_control:deny:{request_id}",
+                            },
+                        ]
+                    ]
+                },
+            },
+        ),
+        phase=phase,  # type: ignore[arg-type]
+    )
+
+
+def _kb_data_1411(call: dict) -> list[str]:
+    rows = call["message"].extra.get("reply_markup", {}).get("inline_keyboard", [])
+    return [str(b.get("callback_data")) for row in rows for b in row]
+
+
+async def _settle_1411() -> None:
+    for _ in range(20):
+        await anyio.lowlevel.checkpoint()
+
+
+def _edits_1411(transport: FakeTransport) -> ProgressEdits:
+    from untether.telegram.bridge import TelegramPresenter
+
+    edits = _make_edits(transport, TelegramPresenter(), engine="claude")  # type: ignore[arg-type]
+    edits._min_render_interval = 0.0
+    return edits
+
+
+@pytest.mark.anyio
+async def test_1411_deny_retires_keyboard_without_engine_frame() -> None:
+    """The live C6 Deny: nothing arrives from the CLI after the tap until the
+    final, so the denied request's buttons must go at the tap."""
+    from untether.runner_bridge import retire_answered_keyboard
+
+    transport = FakeTransport()
+    edits = _edits_1411(transport)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        await edits.on_event(_req_action_1411("rq-b", "claude.control.2"))
+        await _settle_1411()
+        assert "claude_control:deny:rq-b" in _kb_data_1411(transport.edit_calls[-1])
+        with structlog.testing.capture_logs() as logs:
+            assert retire_answered_keyboard("rq-b") is True
+        await _settle_1411()  # no engine event fed
+        edits.signal_send.close()
+    assert not any("rq-b" in d for d in _kb_data_1411(transport.edit_calls[-1]))
+    (hit,) = [e for e in logs if e.get("event") == "progress_edits.keyboard_retired"]
+    assert hit["request_id"] == "rq-b" and hit["action_id"] == "claude.control.2"
+
+
+@pytest.mark.anyio
+async def test_1411_retire_swaps_to_next_request_without_engine_frame() -> None:
+    """Approve with request B queued: 👇 moves to B at the tap."""
+    from untether.runner_bridge import retire_answered_keyboard
+
+    transport = FakeTransport()
+    edits = _edits_1411(transport)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        await edits.on_event(_req_action_1411("rq-a", "claude.control.1"))
+        await edits.on_event(_req_action_1411("rq-b", "claude.control.2"))
+        await _settle_1411()
+        assert "claude_control:approve:rq-a" in _kb_data_1411(transport.edit_calls[-1])
+        assert retire_answered_keyboard("rq-a") is True
+        await _settle_1411()
+        edits.signal_send.close()
+    data = _kb_data_1411(transport.edit_calls[-1])
+    assert "claude_control:approve:rq-b" in data
+    assert not any("rq-a" in d for d in data)
+
+
+@pytest.mark.anyio
+async def test_1411_retire_unknown_is_noop() -> None:
+    from untether.runner_bridge import retire_answered_keyboard
+
+    edits = _edits_1411(FakeTransport())
+    await edits.on_event(_req_action_1411("rq-a", "claude.control.1"))
+    seq = edits.event_seq
+    with structlog.testing.capture_logs() as logs:
+        assert retire_answered_keyboard("rq-unknown") is False
+    assert edits.event_seq == seq
+    assert not [e for e in logs if e.get("event") == "progress_edits.keyboard_retired"]
+    # A second retire of the same request is a no-op too.
+    assert retire_answered_keyboard("rq-a") is True
+    assert retire_answered_keyboard("rq-a") is False
+
+
+@pytest.mark.anyio
+async def test_1411_late_reconcile_after_retire_is_harmless() -> None:
+    """The runner's #229 reconcile still completes the action on the next
+    frame; after a retire that changes nothing about the keyboard."""
+    from untether.runner_bridge import retire_answered_keyboard
+
+    transport = FakeTransport()
+    edits = _edits_1411(transport)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        await edits.on_event(_req_action_1411("rq-a", "claude.control.1"))
+        await edits.on_event(_req_action_1411("rq-b", "claude.control.2"))
+        await _settle_1411()
+        assert retire_answered_keyboard("rq-a") is True
+        await _settle_1411()
+        after_retire = _kb_data_1411(transport.edit_calls[-1])
+        await edits.on_event(
+            _req_action_1411("rq-a", "claude.control.1", phase="completed")
+        )
+        await _settle_1411()
+        edits.signal_send.close()
+    assert "claude_control:approve:rq-b" in after_retire
+    assert _kb_data_1411(transport.edit_calls[-1]) == after_retire
+    assert edits.tracker._actions["claude.control.1"].completed
+
+
+@pytest.mark.anyio
+async def test_1411_keyboard_transition_edit_uses_keyboard_kind() -> None:
+    """An edit that changes the approval buttons is sent as kind
+    ``keyboard`` (the outbox puts it first); other repaints stay
+    ``progress``."""
+    from untether.runner_bridge import retire_answered_keyboard
+    from untether.transport import current_message_kind
+
+    kinds: list[str | None] = []
+
+    class _KindTransport(FakeTransport):
+        async def edit(self, *, ref, message, wait=True):
+            kinds.append(current_message_kind())
+            return await super().edit(ref=ref, message=message, wait=wait)
+
+    transport = _KindTransport()
+    edits = _edits_1411(transport)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        await edits.on_event(action_started("t-1", "command", "ls"))
+        await _settle_1411()
+        await edits.on_event(_req_action_1411("rq-a", "claude.control.1"))
+        await _settle_1411()
+        await edits.on_event(_req_action_1411("rq-b", "claude.control.2"))
+        await _settle_1411()  # B queued behind A: buttons unchanged
+        assert retire_answered_keyboard("rq-a") is True
+        await _settle_1411()  # A -> B
+        assert retire_answered_keyboard("rq-b") is True
+        await _settle_1411()  # B -> cancel row only
+        await edits.on_event(action_completed("t-1", "command", "ls", ok=True))
+        await _settle_1411()
+        edits.signal_send.close()
+    assert kinds == [
+        "progress",
+        "keyboard",
+        "progress",
+        "keyboard",
+        "keyboard",
+        "progress",
+    ]

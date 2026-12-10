@@ -313,7 +313,9 @@
       ],
       "control_request_snapshot": [
        {
+        "agent_id": null,
         "answerable_by_text": false,
+        "decision_reason": null,
         "input_details": "(command=`touch notes.txt`)",
         "kind": "tool",
         "request_id": "req-bash-1",
@@ -365,15 +367,20 @@
   },
   {
    "logs": [
+    "debug action.recorded kind=\"command\" +[logger_name,title]",
+    "debug action.recorded kind=\"warning\" +[logger_name,title]",
     "debug session_lock.released engine=\"claude\" +[logger_name]",
     "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
     "info cancel.requested +[chat_id,logger_name,progress_message_id,thread_id]",
+    "info claude.interrupt.sent request_id=\"ut_interrupt_golden-session-1_1\" session_id=\"golden-session-1\" +[logger_name]",
     "info claude.live_session.lifecycle_exited close_reason=null reason=\"cancelled\" session_id=\"golden-session-1\" +[logger_name]",
     "info claude.live_session.steer_window_closed reason=\"cancel\" session_id=\"golden-session-1\" +[logger_name]",
     "info claude.post_result_idle.task_exited reason=\"cancelled\" session_id=\"golden-session-1\" +[logger_name]",
     "info claude_runner.session_cleanup cleaned=[\"active_runners\", \"session_stdin\", \"session_bg_state\", \"live_session\", \"requests(1)\"] session_id=\"golden-session-1\" +[logger_name]",
     "info handle.cancelled +[elapsed_s,logger_name,resume]",
-    "info session.summary cancelled=true engine=\"claude\" ok=null session_id=\"golden-session-1\" +[approval_surfaces,duration_seconds,event_count,followup_turns,hooks_started,last_event_type,liveness_stalls,logger_name,model,model_display,no_query_results,peak_idle_seconds,peak_live_idle_seconds,saw_result,stall_suppressions,stall_warnings,unanswerable_control_requests]"
+    "info session.summary cancelled=true engine=\"claude\" ok=null session_id=\"golden-session-1\" +[approval_surfaces,duration_seconds,event_count,followup_turns,hooks_started,last_event_type,liveness_stalls,logger_name,model,model_display,no_query_results,peak_idle_seconds,peak_live_idle_seconds,saw_result,stall_suppressions,stall_warnings,unanswerable_control_requests]",
+    "info subprocess.exit rc=-15 reason=\"teardown\" +[killed,logger_name,pid]",
+    "warning claude.interrupt.no_result request_id=\"ut_interrupt_golden-session-1_1\" session_id=\"golden-session-1\" +[grace_s,logger_name]"
    ],
    "registry": {
     "active_runners": [],
@@ -408,7 +415,7 @@
      "id": 1,
      "keyboard": [],
      "op": "edit",
-     "text": "cancelled · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Permission Request [CanUseTool] - tool: Bash (command=touch notes.txt) $ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "cancelled · claude · <t> · step 2\n\n✗ touch notes.txt\n✗ Permission Request [CanUseTool] - tool: Bash (command=touch notes.txt) $ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 2,
@@ -432,7 +439,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "⚠️ Control request not found or session ended"
+     "text": "⚠️ Control request not found or session ended — send a message to carry on"
     },
     {
      "callback_query_id": "cb-1",
@@ -443,6 +450,15 @@
    ]
   },
   {
+   "stdin": [
+    {
+     "request": {
+      "subtype": "interrupt"
+     },
+     "request_id": "ut_interrupt_golden-session-1_1",
+     "type": "control_request"
+    }
+   ],
    "step": "end"
   }
  ]

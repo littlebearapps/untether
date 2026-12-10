@@ -13,7 +13,7 @@ from .buttons import (
     CONTROL_CALLBACK_PREFIXES,
     approval_keyboard,
 )
-from .preview import format_diff_preview
+from .preview import format_diff_preview, format_unified_diff_preview
 from .questions import (
     AskQuestionState,
     answer_ask_question,
@@ -29,7 +29,6 @@ from .questions import (
     recently_resolved_ask_flow,
 )
 from .registry import (
-    CONTROL_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_CALLBACK_PREFIX,
     ControlLookup,
     ControlRequestSnapshot,
@@ -65,7 +64,6 @@ from .unattended import unattended_deny_message
 __all__ = [
     "APPROVAL_COMMAND_IDS",
     "CONTROL_CALLBACK_PREFIXES",
-    "CONTROL_REQUEST_TIMEOUT_SECONDS",
     "DEFAULT_CALLBACK_PREFIX",
     "AskQuestionState",
     "ControlLookup",
@@ -89,6 +87,7 @@ __all__ = [
     "expire",
     "format_diff_preview",
     "format_question_message",
+    "format_unified_diff_preview",
     "get_ask_question_flow",
     "get_ask_question_flow_by_id",
     "get_pending_ask_request",

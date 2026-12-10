@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import time
 from typing import Any, Literal
 
 import anyio
@@ -13,7 +14,7 @@ from ...ids import DEPRECATED_ENGINES
 from ...logging import get_logger
 from ...runners.run_options import CLAUDE_PLAN_AUTO_MODE, is_claude_prompting_mode
 from ...transport import RenderedMessage
-from ...utils.error_display import redact_url_secrets
+from ...utils.error_display import NO_CONFIG_PATH, redact_url_secrets
 from . import _antigravity_mode_text as agy_mode
 from ._permission_mode_text import (
     APPLY_TIMING_TEXT,
@@ -134,14 +135,14 @@ async def _resolve_effective_engine(
     Returns ``(engine_id, label)`` where *label* is e.g. ``"codex"`` or
     ``"claude (default)"`` (annotated when effective == global default).
     """
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
 
     chat_id = ctx.message.channel_id
     global_default = ctx.runtime.default_engine
 
     chat_override = None
     if ctx.config_path is not None:
-        prefs = ChatPrefsStore(resolve_prefs_path(ctx.config_path))
+        prefs = shared_prefs_store(ctx.config_path)
         chat_override = await prefs.get_default_engine(chat_id)
 
     if chat_override is not None:
@@ -205,7 +206,9 @@ _HOME_HINTS: dict[str, dict[str, str]] = {
 # resolved default (get_engine_default_model) and only falls back to these.
 _ENGINE_MODEL_HINTS: dict[str, str] = {
     "claude": "from CLI settings",
-    "codex": "codex-mini-latest",
+    # #1360: never a guessed model name; the real one comes from Codex's own
+    # config/catalogue read (get_engine_default_model) once it is cached.
+    "codex": "from Codex config",
     "gemini": "auto (routes Flash ↔ Pro)",
     "amp": "smart mode (Opus 4.6)",
     "opencode": "provider/model (e.g. openai/gpt-4o)",
@@ -257,7 +260,7 @@ def _home_hint(setting: str, value: str) -> str:
 
 
 async def _page_home(ctx: CommandContext) -> None:
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import (
         API_COST_SUPPORTED_ENGINES,
         PERMISSION_MODE_SUPPORTED_ENGINES,
@@ -292,14 +295,14 @@ async def _page_home(ctx: CommandContext) -> None:
     pm_source = ""
 
     if config_path is not None:
-        prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+        prefs = shared_prefs_store(config_path)
         engine_override = await prefs.get_engine_override(chat_id, current_engine)
         pm = engine_override.permission_mode if engine_override else None
         if current_engine == "claude":
             # #747: only acceptEdits is "off"; hand-stored modes show their name.
             pm_label = NO_OVERRIDE_LABEL if pm is None else mode_display(pm)[0]
         elif current_engine == "codex":
-            pm_label = "safe" if pm == "safe" else "full auto"
+            pm_label = _codex_pm_label(pm, _codex_transport(ctx))
         elif current_engine == "antigravity":
             # #558 REVIEW M4: same resolver as the permission page, so a TOML
             # Full access shows on both.
@@ -365,8 +368,22 @@ async def _page_home(ctx: CommandContext) -> None:
 
     show_plan_mode = current_engine in PERMISSION_MODE_SUPPORTED_ENGINES
     show_reasoning = supports_reasoning(current_engine)
-    show_ask_questions = ask_questions_supported(current_engine)
-    show_diff_preview = diff_preview_supported(current_engine)
+    codex_transport = _codex_transport(ctx) if current_engine == "codex" else None
+    show_ask_questions = ask_questions_supported(
+        current_engine, transport=codex_transport
+    )
+    show_diff_preview = diff_preview_supported(
+        current_engine, transport=codex_transport
+    )
+    # #423: Codex's per-chat Web search; hidden when a cached read says the
+    # provider can't search (the home page never reads).
+    show_web_search = False
+    ws_label = "Codex default"
+    if current_engine == "codex":
+        from ...runners.codex_reads import peek_catalogue
+
+        show_web_search = _ws_offered(peek_catalogue("codex"))[0]
+        ws_label = _ws_label(engine_override.web_search if engine_override else None)
     show_cost_usage = (
         current_engine in API_COST_SUPPORTED_ENGINES
         or current_engine in SUBSCRIPTION_USAGE_SUPPORTED_ENGINES
@@ -424,9 +441,19 @@ async def _page_home(ctx: CommandContext) -> None:
                 )
         elif current_engine == "codex":
             lines.append("<b>Agent controls</b> <i>(Codex CLI)</i>")
-            lines.append(
-                f"Approval policy: <b>{pm_label}</b>{_home_hint('pm', pm_label)}"
-            )
+            codex_hint = _CODEX_HOME_HINTS.get(pm_label)
+            pm_hint = f"  · {codex_hint}" if codex_hint else _home_hint("pm", pm_label)
+            lines.append(f"Approval policy: <b>{pm_label}</b>{pm_hint}")
+            if show_ask_questions:
+                # #965: Codex asks only in Plan mode (app-server).
+                lines.append(
+                    f"{_CODEX_ASK_LABEL}: <b>{aq_display}</b>"
+                    f"{_home_hint('aq', aq_label)}"
+                )
+            if show_diff_preview:
+                lines.append(f"Diff preview: <b>{dp_display}</b>")  # #963
+            if show_web_search:
+                lines.append(f"Web search: <b>{ws_label}</b>")
         elif current_engine == "antigravity":
             lines.append("<b>Agent controls</b> <i>(Antigravity CLI)</i>")
             lines.append(
@@ -519,7 +546,9 @@ async def _page_home(ctx: CommandContext) -> None:
             rs_hint = f"  · {engine_default}" if engine_default else ""
         else:
             rs_hint = _home_hint("rs", reasoning_label)
-        lines.append(f"{home_rs_label}: <b>{reasoning_label}</b>{rs_hint}")
+        # #1519: an OpenCode variant is free text.
+        shown_rs = html.escape(reasoning_label, quote=False)
+        lines.append(f"{home_rs_label}: <b>{shown_rs}</b>{rs_hint}")
 
     # #296 D3: the help-centre index, and the same bug template as About.
     lines.append("")
@@ -574,6 +603,15 @@ async def _page_home(ctx: CommandContext) -> None:
         if show_cost_usage:
             row1.append({"text": "💰 Cost & usage", "callback_data": "config:cu"})
         buttons.append(row1)
+        app_row = []
+        if show_ask_questions:
+            # #965: Plan mode question buttons.
+            app_row.append({"text": "❓ Questions", "callback_data": "config:aq"})
+        if show_diff_preview:
+            # #963: app-server approval cards.
+            app_row.append({"text": "📝 Diff preview", "callback_data": "config:dp"})
+        if app_row:
+            buttons.append(app_row)
         buttons.append(
             [
                 {"text": "🔍 Verbose", "callback_data": "config:vb"},
@@ -592,6 +630,8 @@ async def _page_home(ctx: CommandContext) -> None:
                 {"text": "ℹ️ About", "callback_data": "config:ab"},
             ]
         )
+        if show_web_search:
+            buttons.append([{"text": "🌐 Web search", "callback_data": "config:ws"}])
     elif current_engine == "gemini":
         # Gemini layout
         buttons.append(
@@ -688,13 +728,123 @@ _PM_MODES: dict[str, str] = {
     "off": "acceptEdits",
 }
 
-_CODEX_PM_MODES: dict[str, str] = {"fa": "auto", "safe": "safe"}
+_CODEX_PM_MODES: dict[str, str] = {
+    "fa": "auto",
+    "safe": "safe",
+    # #421: app-server only (exec can't ask); the page offers them there.
+    "ask": "ask",
+    "aw": "ask-writes",
+    "rev": "review",
+    "plan": "plan",  # #965; plan-auto is a /planmode value only
+}
+_CODEX_EXEC_PM_ACTIONS = frozenset({"fa", "safe", "cxc"})
+# Home-page label per stored Codex mode (None = Full auto); unknown → as
+# each transport runs it (exec: full auto, app-server: safe, DEC-5).
+_CODEX_PM_LABELS: dict[str, str] = {
+    "safe": "safe",
+    "ask": "ask me",
+    "ask-writes": "ask before writes",
+    "review": "auto-review",
+    "plan": "plan first",
+    "plan-auto": "plan first (auto)",
+}
+
+
+# #965: Codex's Ask mode toggle (app-server): it only asks in Plan mode.
+_CODEX_ASK_LABEL = "Questions (plan mode only)"
+
+# #421: Codex tier labels share "ask me" with Antigravity, whose hint is wrong here.
+_CODEX_HOME_HINTS: dict[str, str] = {
+    "ask me": "asks before network or outside files",
+    "ask before writes": "asks before every write",
+    "auto-review": "Codex's reviewer decides",
+    "plan first": "plans before acting",
+    "plan first (auto)": "plans, then goes ahead",
+}
+
+
+def _codex_transport(ctx: CommandContext) -> str:
+    """``exec`` or ``app-server``: the Codex runner's ``transport`` (#421)."""
+    try:
+        runner = ctx.runtime.resolve_runner(
+            resume_token=None, engine_override="codex"
+        ).runner
+    except Exception:  # noqa: BLE001 — a label must never break /config
+        return "exec"
+    transport = getattr(runner, "transport", "exec")
+    return transport if transport == "app-server" else "exec"
+
+
+def _codex_pm_label(pm: str | None, transport: str) -> str:
+    if pm is None or pm == "auto":
+        return "full auto"
+    label = _CODEX_PM_LABELS.get(pm)
+    if label is None:
+        return "safe" if transport == "app-server" else "full auto"
+    if transport != "app-server" and pm != "safe":
+        return f"{label} (needs app-server)"  # exec refuses it before spawn
+    return label
+
+
+def _codex_app_server_pm_page(
+    current_label: str,
+) -> tuple[list[str], list[list[dict[str, str]]]]:
+    """#421: the app-server tiers (plan §5.6 wording), plus Plan first (#965)."""
+    lines = [
+        "<b>📋 Approval policy</b>",
+        "",
+        "Codex asks when an action needs more than its sandbox allows, not"
+        " before every tool like Claude.",
+        "",
+        "• <b>Full auto</b> — no prompts; uses your Codex sandbox setting (default)",
+        "• <b>Safe</b> — read-only, no prompts; tests, builds and installs fail",
+        "• <b>Ask me</b> — edits files in this project on its own; asks you"
+        " here before network access, files outside the project or commands"
+        " its rules flag. <i>Read-only in projects Codex doesn't trust yet.</i>",
+        "• <b>Ask before writes</b> — read-only; asks you before every file"
+        " change and every command that needs more",
+        "• <b>Auto-review</b> — like Ask me, but Codex's reviewer decides"
+        " instead of you (extra Codex usage)",
+        "• <b>Plan first</b> — Codex plans without changing anything (asks"
+        " before anything more than reading); tap Approve on the plan card"
+        " to go ahead",
+        "",
+        "Cron and webhook runs never ask: actions that need approval fail.",
+        "",
+        f"Current: <b>{current_label}</b>",
+        "",
+        _learn_more("interactive-approval", "codex-cli--approval-policy"),
+    ]
+
+    def button(text: str, action: str, label: str) -> dict[str, str]:
+        return {
+            "text": _check(text, active=current_label == label),
+            "callback_data": f"config:pm:{action}",
+        }
+
+    buttons = [
+        [button("Full auto", "fa", "full auto"), button("Safe", "safe", "safe")],
+        [
+            button("Ask me", "ask", "ask me"),
+            button("Ask before writes", "aw", "ask before writes"),
+        ],
+        [
+            button("Auto-review", "rev", "auto-review"),
+            button("Plan first", "plan", "plan first"),
+        ],
+        [
+            {"text": "Clear override", "callback_data": "config:pm:cxc"},
+            {"text": "← Back", "callback_data": "config:home"},
+        ],
+    ]
+    return lines, buttons
+
 
 _GEMINI_AM_MODES: dict[str, str] = {"ya": "yolo", "ae": "auto_edit"}
 
 
 async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None:
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import (
         PERMISSION_MODE_SUPPORTED_ENGINES,
         with_override,
@@ -704,16 +854,18 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
     if config_path is None:
         await _respond(
             ctx,
-            "<b>📋 Permission mode</b>\n\nUnavailable (no config path).",
+            f"<b>📋 Permission mode</b>\n\nUnavailable {NO_CONFIG_PATH}",
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
 
-    prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+    prefs = shared_prefs_store(config_path)
     chat_id = ctx.message.channel_id
 
     current_engine, _ = await _resolve_effective_engine(ctx)
     if current_engine not in PERMISSION_MODE_SUPPORTED_ENGINES:
+        if action is not None:
+            _set_late_toast(ctx, _STALE_TOAST)
         await _respond(
             ctx,
             (
@@ -726,6 +878,18 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
         return
 
     engine = current_engine
+    codex_transport = _codex_transport(ctx) if engine == "codex" else None
+    if action is not None and ctx.callback_query_id is not None:
+        # #1281: a tap from a page left open for another engine (the chat
+        # switched since) changes nothing; a typed `pm:clr` still clears.
+        if _pm_page_offers(engine, action, transport=codex_transport):
+            _set_late_toast(ctx, _TOAST_LABELS["pm"][action])
+        else:
+            # #1473: leave the stale page as it is. Redrawing it as the
+            # current engine's page put that engine's buttons where the old
+            # ones were, so the next tap on "the same page" changed it.
+            _set_late_toast(ctx, _STALE_TOAST)
+            return
 
     # --- Codex approval policy actions ---
     if engine == "codex" and action in _CODEX_PM_MODES:
@@ -877,8 +1041,11 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
             [{"text": "← Back", "callback_data": "config:home"}],
         ]
 
+    elif engine == "codex" and codex_transport == "app-server":
+        lines, buttons = _codex_app_server_pm_page(_codex_pm_label(pm, "app-server"))
+
     elif engine == "codex":
-        current_label = "safe" if pm == "safe" else "full auto"
+        current_label = _codex_pm_label(pm, "exec")
 
         lines = [
             "<b>📋 Approval policy</b>",
@@ -1057,19 +1224,19 @@ async def _page_loop(ctx: CommandContext, action: str | None = None) -> None:
     cost/quota warning before enabling, deeplink to ``/config:cu`` for
     setting a budget cap.
     """
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import LOOP_SUPPORTED_ENGINES, with_override
 
     config_path = ctx.config_path
     if config_path is None:
         await _respond(
             ctx,
-            "<b>🔁 Loop mode</b>\n\nUnavailable (no config path).",
+            f"<b>🔁 Loop mode</b>\n\nUnavailable {NO_CONFIG_PATH}",
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
 
-    prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+    prefs = shared_prefs_store(config_path)
     chat_id = ctx.message.channel_id
 
     current_engine, _ = await _resolve_effective_engine(ctx)
@@ -1248,22 +1415,30 @@ async def _page_verbose(ctx: CommandContext, action: str | None = None) -> None:
 
 
 async def _page_engine(ctx: CommandContext, action: str | None = None) -> None:
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import with_override
 
     config_path = ctx.config_path
     if config_path is None:
         await _respond(
             ctx,
-            "<b>⚙️ Engine & model</b>\n\nUnavailable (no config path).",
+            f"<b>⚙️ Engine & model</b>\n\nUnavailable {NO_CONFIG_PATH}",
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
 
-    prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+    prefs = shared_prefs_store(config_path)
     chat_id = ctx.message.channel_id
     # #1165: offer only engines that can run (the startup message's list).
     available = list(ctx.runtime.available_engine_ids())
+
+    if action is not None:
+        # #1281: an engine button for one that can't run here changes nothing.
+        _set_late_toast(
+            ctx,
+            _TOAST_LABELS["ag"].get(action)
+            or (f"Engine: {action}" if action in available else _STALE_TOAST),
+        )
 
     if action == "md_clr":
         # Clear model override (handled here for the merged page)
@@ -1372,18 +1547,18 @@ async def _page_engine(ctx: CommandContext, action: str | None = None) -> None:
 
 
 async def _page_trigger(ctx: CommandContext, action: str | None = None) -> None:
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
 
     config_path = ctx.config_path
     if config_path is None:
         await _respond(
             ctx,
-            "<b>📡 Listen mode</b>\n\nUnavailable (no config path).",
+            f"<b>📡 Listen mode</b>\n\nUnavailable {NO_CONFIG_PATH}",
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
 
-    prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+    prefs = shared_prefs_store(config_path)
     chat_id = ctx.message.channel_id
 
     if action == "all":
@@ -1469,18 +1644,18 @@ def _followup_default() -> str:
 
 
 async def _page_followup(ctx: CommandContext, action: str | None = None) -> None:
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
 
     config_path = ctx.config_path
     if config_path is None:
         await _respond(
             ctx,
-            "<b>↪️ Follow-up mode</b>\n\nUnavailable (no config path).",
+            f"<b>↪️ Follow-up mode</b>\n\nUnavailable {NO_CONFIG_PATH}",
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
 
-    prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+    prefs = shared_prefs_store(config_path)
     chat_id = ctx.message.channel_id
 
     if action in {"q", "s"}:
@@ -1582,13 +1757,13 @@ async def _page_model(ctx: CommandContext, action: str | None = None) -> None:
     Kept for backwards compatibility (deep links to ``config:md``).
     The ``clr`` action is still handled here, then redirects to engine page.
     """
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import with_override
 
     if action == "clr":
         config_path = ctx.config_path
         if config_path is not None:
-            prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+            prefs = shared_prefs_store(config_path)
             chat_id = ctx.message.channel_id
             current_engine, _ = await _resolve_effective_engine(ctx)
             current = await prefs.get_engine_override(chat_id, current_engine)
@@ -1619,6 +1794,12 @@ _RS_ACTIONS: dict[str, str] = {
     "hi": "high",
     "xhi": "xhigh",
     "max": "max",
+    # #846 (DEC-26): Codex only, where the model's catalogue lists it.
+    "ult": "ultra",
+    # #1519: Pi and OpenCode. `mini`, not `min`, so a stale Codex
+    # `config:rs:min` still persists nothing (#416).
+    "off": "off",
+    "mini": "minimal",
 }
 
 _RS_LABELS: dict[str, str] = {v: k for k, v in _RS_ACTIONS.items()}
@@ -1663,18 +1844,58 @@ def _effective_reasoning(
     A level the engine no longer allows runs on the engine default, so it is
     shown as the default with the ignored value named alongside.
     """
-    from ..engine_overrides import allowed_reasoning_levels, supports_reasoning
+    from ..engine_overrides import reasoning_level_allowed, supports_reasoning
 
     if not stored:
         return None, None
-    if supports_reasoning(engine) and stored not in allowed_reasoning_levels(engine):
+    if supports_reasoning(engine) and not reasoning_level_allowed(engine, stored):
         return None, stored
     return stored, None
 
 
+async def _codex_catalogue(
+    ctx: CommandContext, override_model: str | None
+) -> tuple[Any, str | None, str]:
+    """#846: Codex's catalogue (re-read once older than 60 s, #1412; a
+    zero-token app-server read bounded at 10 s), the model a plain message
+    here would run and where that model comes from. ``(None, override, "")``
+    when it can't be read."""
+    from pathlib import Path
+
+    from ...runners import codex_reads
+    from ...runners.codex import CodexRunner
+
+    source = " (this chat)" if override_model else ""
+    try:
+        runner = ctx.runtime.resolve_runner(
+            resume_token=None, engine_override="codex"
+        ).runner
+    except Exception:  # noqa: BLE001 — a label must never break /config
+        return None, override_model, source
+    if not isinstance(runner, CodexRunner):
+        return None, override_model, source
+    cwd = str(await anyio.to_thread.run_sync(_chat_project_cwd, ctx) or Path.cwd())
+    catalogue = None
+    with anyio.move_on_after(codex_reads.READ_TIMEOUT_S + 1.0):
+        try:
+            catalogue = await codex_reads.get_catalogue(
+                runner, cwd, max_age_s=codex_reads.REASONING_PAGE_MAX_AGE_S
+            )
+        except codex_reads.CodexReadError:
+            catalogue = None  # logged by the cache
+    if catalogue is None:
+        return None, override_model, source
+    if override_model:
+        return catalogue, override_model, source
+    if catalogue.config is not None and catalogue.config.model:
+        return catalogue, catalogue.config.model, " (from your Codex config)"
+    return catalogue, catalogue.default_model, " (Codex default)"
+
+
 async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> None:
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import (
+        FREE_FORM_REASONING_ENGINES,
         allowed_reasoning_levels,
         get_reasoning_label,
         supports_reasoning,
@@ -1685,12 +1906,12 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
     if config_path is None:
         await _respond(
             ctx,
-            "<b>🧠 Reasoning</b>\n\nUnavailable (no config path).",
+            f"<b>🧠 Reasoning</b>\n\nUnavailable {NO_CONFIG_PATH}",
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
 
-    prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+    prefs = shared_prefs_store(config_path)
     chat_id = ctx.message.channel_id
 
     # Reasoning is engine-specific — guard against unsupported engines
@@ -1709,6 +1930,12 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
         # crafted callback_data could try to persist e.g. `max` on Codex.
         # Reject anything outside the engine's allow list. #309 CodeRabbit.
         allowed = allowed_reasoning_levels(current_engine)
+        if current_engine == "codex":
+            # #846: the model's own levels when the catalogue is cached.
+            from ..engine_overrides import codex_reasoning_levels
+
+            tapped = await prefs.get_engine_override(chat_id, current_engine)
+            allowed = codex_reasoning_levels(tapped.model if tapped else None)
         if level not in allowed:
             logger.warning(
                 "config.reasoning.unsupported_level",
@@ -1774,6 +2001,9 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
             else "agy default"
         )
         if available is None:
+            from ..engine_overrides import AGY_FALLBACK_LEVELS
+
+            levels = AGY_FALLBACK_LEVELS
             agy_lines = [
                 f"Model: <b>{model_label}</b>",
                 "<i>Couldn't ask agy which levels this model supports"
@@ -1792,16 +2022,66 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
                 )
                 reasoning = None
 
-    level_descriptions: list[str] = []
-    if "low" in levels or "medium" in levels or "high" in levels:
-        present = [f"<b>{lv}</b>" for lv in ("low", "medium", "high") if lv in levels]
-        level_descriptions.append(f"• {' · '.join(present)} — balanced options")
-    if "xhigh" in levels:
-        level_descriptions.append("• <b>xhigh</b> — most thorough (slowest)")
-    if "max" in levels:
-        level_descriptions.append(
-            "• <b>max</b> — deepest thinking (slowest, costliest)"
+    codex_descriptions: dict[str, str] | None = None
+    codex_lines: list[str] = []
+    if current_engine == "codex":
+        # #846: the model's levels, descriptions and default from Codex's own
+        # model/list + config/read. On a page open only (taps return above).
+        from ..engine_overrides import CODEX_FALLBACK_LEVELS, codex_default_level
+
+        catalogue, model, source = await _codex_catalogue(
+            ctx, override.model if override else None
         )
+        info = catalogue.models.get(model or "") if catalogue else None
+        if catalogue is None or info is None:
+            levels = CODEX_FALLBACK_LEVELS
+            if model:
+                codex_lines.append(f"Model: <b>{_shown_model(model[:80])}</b>{source}")
+            codex_lines.append(
+                "<i>Couldn't ask Codex which levels this model supports"
+                " — showing the usual four.</i>"
+            )
+        else:
+            levels = info.levels
+            codex_descriptions = info.descriptions
+            codex_lines.append(
+                f"Model: <b>{_shown_model((model or '')[:80])}</b>{source}"
+            )
+            default = codex_default_level(catalogue, model)
+            if reasoning and reasoning not in levels:
+                current_label = (
+                    f"default ({reasoning} isn't available for this model — ignored)"
+                )
+                reasoning = None
+            elif not reasoning and not ignored and default:
+                current_label = f"default ({default})"
+
+    level_descriptions: list[str] = []
+    if codex_descriptions is not None:
+        for lv in levels:
+            note = codex_descriptions.get(lv) or ""
+            if lv == "ultra":
+                # Untether's one addition: ultra delegates, so it spends fastest.
+                note += " (Codex may start sub-agents)"
+            text = f" — {html.escape(note.strip())}" if note.strip() else ""
+            level_descriptions.append(f"• <b>{lv}</b>{text}")
+    else:
+        # Fixed wording only when Codex's own descriptions aren't shown.
+        if "off" in levels:
+            level_descriptions.append("• <b>off</b> — no extended thinking")
+        if "minimal" in levels:
+            level_descriptions.append("• <b>minimal</b> — lightest thinking")
+        if "low" in levels or "medium" in levels or "high" in levels:
+            present = [
+                f"<b>{lv}</b>" for lv in ("low", "medium", "high") if lv in levels
+            ]
+            level_descriptions.append(f"• {' · '.join(present)} — balanced options")
+        if "xhigh" in levels:
+            level_descriptions.append("• <b>xhigh</b> — most thorough (slowest)")
+        if "max" in levels:
+            level_descriptions.append(
+                "• <b>max</b> — deepest thinking (slowest, costliest)"
+            )
 
     rs_label = get_reasoning_label(current_engine)
     rs_label_lower = rs_label.lower()
@@ -1818,18 +2098,31 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
         "",
         f"Engine: <b>{current_engine}</b>",
         *agy_lines,
-        f"Current: <b>{current_label}</b>",
+        *codex_lines,
+        *(
+            [
+                "<i>OpenCode variants depend on the provider and model;"
+                " these are common ones. Set another with"
+                " /reasoning set &lt;name&gt;.</i>"
+            ]
+            if current_engine in FREE_FORM_REASONING_ENGINES
+            else []
+        ),
+        f"Current: <b>{html.escape(current_label, quote=False)}</b>",
         "",
         _learn_more("model-reasoning", "set-reasoning-level"),
     ]
 
     # Build level buttons dynamically based on engine
     _LEVEL_BUTTON_MAP: dict[str, tuple[str, str]] = {
+        "off": ("Off", "off"),
+        "minimal": ("Minimal", "mini"),
         "low": ("Low", "low"),
         "medium": ("Medium", "med"),
         "high": ("High", "hi"),
         "xhigh": ("Xhigh", "xhi"),
         "max": ("Max", "max"),
+        "ultra": ("Ultra", "ult"),
     }
     level_buttons: list[dict[str, str]] = []
     for level in levels:
@@ -1860,27 +2153,32 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
 
 
 async def _page_ask_questions(ctx: CommandContext, action: str | None = None) -> None:
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import ask_questions_supported, with_override
 
     config_path = ctx.config_path
     if config_path is None:
         await _respond(
             ctx,
-            "<b>❓ Ask mode</b>\n\nUnavailable (no config path).",
+            f"<b>❓ Ask mode</b>\n\nUnavailable {NO_CONFIG_PATH}",
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
 
-    prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+    prefs = shared_prefs_store(config_path)
     chat_id = ctx.message.channel_id
 
-    # Claude Code, or Antigravity with Untether's agy plugin (#980)
+    # Claude Code, Antigravity with Untether's agy plugin (#980), Codex on the
+    # app-server transport (#965)
     current_engine, _ = await _resolve_effective_engine(ctx)
-    if not ask_questions_supported(current_engine):
+    codex = current_engine == "codex"
+    if not ask_questions_supported(
+        current_engine, transport=_codex_transport(ctx) if codex else None
+    ):
         await _respond(
             ctx,
-            "<b>❓ Ask mode</b>\n\nAvailable for Claude Code, and for"
+            "<b>❓ Ask mode</b>\n\nAvailable for Claude Code, for Codex"
+            ' with <code>transport = "app-server"</code> (Plan mode), and for'
             " Antigravity once Untether's agy plugin is installed on the host"
             " (<code>untether agy-gate install</code>).",
             [[{"text": "← Back", "callback_data": "config:home"}]],
@@ -1935,10 +2233,15 @@ async def _page_ask_questions(ctx: CommandContext, action: str | None = None) ->
         current_label = "on"
 
     lines = [
-        "<b>❓ Ask mode</b>",
+        f"<b>❓ {_CODEX_ASK_LABEL if codex else 'Ask mode'}</b>",
         "",
         "Let the agent ask you questions mid-task instead of guessing.",
         "Answers appear as tappable buttons.",
+        *(
+            ["Codex asks only in Plan mode (<code>/planmode on</code>)."]
+            if codex
+            else []
+        ),
         "",
         "• <b>on</b> — questions shown with option buttons (default)",
         "• <b>off</b> — agent makes its best guess and continues",
@@ -1978,7 +2281,8 @@ def _code_spans(text: str) -> str:
 
 
 def _chat_project_cwd(ctx: CommandContext) -> Any:
-    """The folder a plain message in this chat runs agy in, or None."""
+    """The folder a plain message in this chat runs agy in, or None. Blocking
+    (git), so callers run it in a worker thread (#1298)."""
     try:
         context = ctx.ambient_context or ctx.runtime.default_context_for_chat(
             ctx.message.channel_id
@@ -1991,10 +2295,12 @@ def _chat_project_cwd(ctx: CommandContext) -> Any:
 async def _page_agy_gate(ctx: CommandContext, action: str | None = None) -> None:
     """REVIEW-2 m3: status only. Installing writes into ``~/.gemini`` and is
     host-wide, so it is a host command, never a button. ``Re-check`` only
-    re-runs agy's own ``-p /hooks`` listing for this chat's project."""
+    re-runs agy's own ``-p /hooks`` listing for this chat's project. #1032:
+    the chat's Ask me trust record for the project, and ``Revoke trust``
+    (``rv``, admin-gated) to remove it."""
     from ...antigravity import gate_plugin, gate_precheck
 
-    cwd = _chat_project_cwd(ctx)
+    cwd = await anyio.to_thread.run_sync(_chat_project_cwd, ctx)
     note: str | None = None
     if action == "rc":
         if cwd is None:
@@ -2012,6 +2318,31 @@ async def _page_agy_gate(ctx: CommandContext, action: str | None = None) -> None
                     chat_id=ctx.message.channel_id,
                     sender_id=ctx.message.sender_id,
                 )
+
+    from ...antigravity import gate_trust
+    from . import antigravity_trust
+
+    chat_id = ctx.message.channel_id
+    root = antigravity_trust.record_root(cwd)
+    if action == "rv":
+        revoked = (
+            antigravity_trust.revoke(
+                ctx.config_path, chat_id, root, sender_id=ctx.message.sender_id
+            )
+            if root is not None
+            else None
+        )
+        if revoked is None:
+            note = "Nothing is trusted for this chat's project."
+        elif revoked:
+            note = "Trust removed. The next Ask me message here asks again."
+        else:
+            note = (
+                "Trust removed, but Untether couldn't save that, so it may come"
+                " back after a restart. Check the folder beside untether.toml."
+            )
+    store = antigravity_trust.trust_store(ctx.config_path)
+    record = store.get(chat_id, root) if store is not None and root else None
 
     install = await anyio.to_thread.run_sync(gate_plugin.inspect_install)
     latest = gate_precheck.latest(cwd)
@@ -2052,6 +2383,21 @@ async def _page_agy_gate(ctx: CommandContext, action: str | None = None) -> None
     if latest is not None and latest.foreign_sources:
         shown = ", ".join(latest.foreign_sources[:5])
         lines.append(f"Other agy hooks here: <code>{html.escape(shown)}</code>")
+    if record is not None and root is not None:
+        # #1032: this chat's Ask me trust record for the project.
+        items = [*record.paths, *record.groups]
+        shown = ", ".join(items[:5]) + (
+            f" and {len(items) - 5} more" if len(items) > 5 else ""
+        )
+        day = time.strftime("%Y-%m-%d", time.localtime(record.at))
+        line = (
+            f"Trusted agy config for Ask me: <code>{html.escape(shown)}</code>"
+            f" · digest <code>{record.fp[:12]}</code> · trusted {day}"
+        )
+        known, now = gate_trust.latest(chat_id, root)
+        if known and now != record.fp:
+            line += " <i>(changed since, so Ask me asks again)</i>"
+        lines.append(line)
     if note is not None:
         lines += ["", html.escape(note)]
     lines += [
@@ -2071,6 +2417,10 @@ async def _page_agy_gate(ctx: CommandContext, action: str | None = None) -> None
             {"text": "← Back", "callback_data": "config:home"},
         ]
     ]
+    if record is not None:
+        buttons.insert(
+            0, [{"text": "🔒 Revoke trust", "callback_data": "config:gt:rv"}]
+        )
     await _respond(ctx, "\n".join(lines), buttons)
 
 
@@ -2202,27 +2552,32 @@ def _claude_dp_on_note(mode: str | None) -> str | None:
 
 
 async def _page_diff_preview(ctx: CommandContext, action: str | None = None) -> None:
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import diff_preview_supported, with_override
 
     config_path = ctx.config_path
     if config_path is None:
         await _respond(
             ctx,
-            "<b>📝 Diff preview</b>\n\nUnavailable (no config path).",
+            f"<b>📝 Diff preview</b>\n\nUnavailable {NO_CONFIG_PATH}",
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
 
-    prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+    prefs = shared_prefs_store(config_path)
     chat_id = ctx.message.channel_id
 
-    # Claude Code, or Antigravity with Untether's agy plugin (#1090)
+    # Claude Code, Antigravity with Untether's agy plugin (#1090), Codex on
+    # the app-server transport (#963)
     current_engine, _ = await _resolve_effective_engine(ctx)
-    if not diff_preview_supported(current_engine):
+    if not diff_preview_supported(
+        current_engine,
+        transport=_codex_transport(ctx) if current_engine == "codex" else None,
+    ):
         await _respond(
             ctx,
-            "<b>📝 Diff preview</b>\n\nAvailable for Claude Code, and for"
+            "<b>📝 Diff preview</b>\n\nAvailable for Claude Code, for Codex"
+            ' with <code>transport = "app-server"</code>, and for'
             " Antigravity once Untether's agy plugin is installed on the host"
             " (<code>untether agy-gate install</code>).",
             [[{"text": "← Back", "callback_data": "config:home"}]],
@@ -2284,6 +2639,13 @@ async def _page_diff_preview(ctx: CommandContext, action: str | None = None) -> 
     if engine == "claude":
         on_text = _DP_ON_CLAUDE_TEXT
         on_note = _claude_dp_on_note(_claude_resolved_mode(override, ctx.runtime))
+    elif engine == "codex":
+        # #963: Codex decides when to ask; nothing is held for a preview.
+        on_text = "approval cards show the diff"
+        on_note = (
+            "Codex: file-change cards in Ask me and Ask before writes. To see"
+            " every write, pick <b>Ask before writes</b>."
+        )
 
     lines = [
         "<b>📝 Diff preview</b>",
@@ -2328,12 +2690,142 @@ async def _page_diff_preview(ctx: CommandContext, action: str | None = None) -> 
 
 
 # ---------------------------------------------------------------------------
+# Web search (#423, Codex only)
+# ---------------------------------------------------------------------------
+
+# action -> stored value (None = Codex's own config) and Codex's mode name.
+_WS_ACTIONS: dict[str, tuple[bool | None, str | None]] = {
+    "def": (None, None),
+    "live": (True, "live"),
+    "off": (False, "disabled"),
+}
+
+
+def _ws_label(value: bool | None) -> str:
+    return "Codex default" if value is None else ("live" if value else "off")
+
+
+def _ws_offered(catalogue: Any) -> tuple[bool, frozenset[str]]:
+    """(provider can search, actions offered) from Codex's own
+    modelProvider/capabilities + configRequirements reads (None: unknown,
+    so everything is offered and Codex validates)."""
+    if catalogue is None:
+        return True, frozenset(_WS_ACTIONS)
+    if catalogue.web_search_supported is False:
+        return False, frozenset()
+    allowed = catalogue.web_search_allowed
+    return True, frozenset(
+        key
+        for key, (_value, mode) in _WS_ACTIONS.items()
+        if mode is None or allowed is None or mode in allowed
+    )
+
+
+async def _page_web_search(ctx: CommandContext, action: str | None = None) -> None:
+    from pathlib import Path
+
+    from ...runners import codex_reads
+    from ..chat_prefs import shared_prefs_store
+    from ..engine_overrides import WEB_SEARCH_SUPPORTED_ENGINES, with_override
+
+    back = [[{"text": "← Back", "callback_data": "config:home"}]]
+    config_path = ctx.config_path
+    if config_path is None:
+        await _respond(
+            ctx, f"<b>🌐 Web search</b>\n\nUnavailable {NO_CONFIG_PATH}", back
+        )
+        return
+    current_engine, _ = await _resolve_effective_engine(ctx)
+    if current_engine not in WEB_SEARCH_SUPPORTED_ENGINES:
+        await _respond(ctx, "<b>🌐 Web search</b>\n\nAvailable for Codex.", back)
+        return
+    prefs = shared_prefs_store(config_path)
+    chat_id = ctx.message.channel_id
+
+    if action in _WS_ACTIONS:
+        # A tap never reads: check against the cached catalogue only.
+        _ok, offered = _ws_offered(codex_reads.peek_catalogue("codex"))
+        tapped = action
+        if tapped not in offered:
+            logger.warning(
+                "config.web_search.not_offered",
+                chat_id=chat_id,
+                sender_id=ctx.message.sender_id,
+                action=tapped,
+            )
+            await _page_home(ctx)
+            return
+        value = _WS_ACTIONS[action][0]
+        current = await prefs.get_engine_override(chat_id, current_engine)
+        await prefs.set_engine_override(
+            chat_id, current_engine, with_override(current, web_search=value)
+        )
+        logger.info(
+            "config.web_search.set",
+            chat_id=chat_id,
+            sender_id=ctx.message.sender_id,
+            value=_ws_label(value),
+        )
+        await _page_home(ctx)
+        return
+
+    catalogue = None
+    runner = None
+    try:
+        runner = ctx.runtime.resolve_runner(
+            resume_token=None, engine_override="codex"
+        ).runner
+    except Exception:  # noqa: BLE001 — the page still renders
+        runner = None
+    from ...runners.codex import CodexRunner
+
+    if isinstance(runner, CodexRunner):
+        cwd = str(await anyio.to_thread.run_sync(_chat_project_cwd, ctx) or Path.cwd())
+        with anyio.move_on_after(codex_reads.READ_TIMEOUT_S + 1.0):
+            try:
+                catalogue = await codex_reads.get_catalogue(runner, cwd)
+            except codex_reads.CodexReadError:
+                catalogue = None  # logged by the cache
+    can_search, offered = _ws_offered(catalogue)
+    override = await prefs.get_engine_override(chat_id, current_engine)
+    value = override.web_search if override else None
+    lines = [
+        "<b>🌐 Web search</b>",
+        "",
+        "<b>Codex default</b>: whatever your Codex config says (normally cached"
+        " search from an OpenAI index, no live browsing).",
+        "<b>Live</b>: Codex can search the live web.",
+        "<b>Off</b>: turns off Codex's built-in web search. ChatGPT apps"
+        " connected to your account can still reach the web.",
+        "",
+        "<i>A resumed session may keep the search tool it already used.</i>",
+        "",
+    ]
+    learn = _learn_more("inline-settings", "engine-aware-visibility")
+    if not can_search:
+        lines += ["This Codex model provider has no web search.", "", learn]
+        await _respond(ctx, "\n".join(lines), back)
+        return
+    lines += [f"Current: <b>{_ws_label(value)}</b>", "", learn]
+    labels = {"def": "Codex default", "live": "Live", "off": "Off"}
+    row = [
+        {
+            "text": _check(labels[key], active=_WS_ACTIONS[key][0] == value),
+            "callback_data": f"config:ws:{key}",
+        }
+        for key in _WS_ACTIONS
+        if key in offered
+    ]
+    await _respond(ctx, "\n".join(lines), [row, *back])
+
+
+# ---------------------------------------------------------------------------
 # Cost & usage (merged API cost + subscription usage)
 # ---------------------------------------------------------------------------
 
 
 async def _page_cost_usage(ctx: CommandContext, action: str | None = None) -> None:
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import (
         API_COST_SUPPORTED_ENGINES,
         SUBSCRIPTION_USAGE_SUPPORTED_ENGINES,
@@ -2344,12 +2836,12 @@ async def _page_cost_usage(ctx: CommandContext, action: str | None = None) -> No
     if config_path is None:
         await _respond(
             ctx,
-            "<b>💰 Cost & usage</b>\n\nUnavailable (no config path).",
+            f"<b>💰 Cost & usage</b>\n\nUnavailable {NO_CONFIG_PATH}",
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
 
-    prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+    prefs = shared_prefs_store(config_path)
     chat_id = ctx.message.channel_id
 
     current_engine, _ = await _resolve_effective_engine(ctx)
@@ -2455,7 +2947,7 @@ async def _page_cost_usage(ctx: CommandContext, action: str | None = None) -> No
     if has_sub_usage:
         su_label = "on" if (su if su is not None else su_default) else "off"
         lines.append(f"<b>Subscription usage</b>: {su_label}")
-        lines.append("  Show how much of your 5h/weekly quota is used.")
+        lines.append("  Show how much of your plan's usage limit is used.")
         lines.append("")
 
     # Budget section
@@ -2569,19 +3061,19 @@ async def _page_cost_usage(ctx: CommandContext, action: str | None = None) -> No
 
 
 async def _page_resume_line(ctx: CommandContext, action: str | None = None) -> None:
-    from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+    from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import with_override
 
     config_path = ctx.config_path
     if config_path is None:
         await _respond(
             ctx,
-            "<b>↩️ Resume line</b>\n\nUnavailable (no config path).",
+            f"<b>↩️ Resume line</b>\n\nUnavailable {NO_CONFIG_PATH}",
             [[{"text": "← Back", "callback_data": "config:home"}]],
         )
         return
 
-    prefs = ChatPrefsStore(resolve_prefs_path(config_path))
+    prefs = shared_prefs_store(config_path)
     chat_id = ctx.message.channel_id
     current_engine, _ = await _resolve_effective_engine(ctx)
 
@@ -2686,6 +3178,29 @@ async def _page_about(ctx: CommandContext, action: str | None = None) -> None:
 _TRIGGER_LIST_CAP = 10
 
 
+def _trigger_run_option_segs(trigger: Any) -> str:
+    """``model=`` / ``effort=`` / ``mode=`` segments for a cron or webhook row,
+    then the run budgets (#1125) and quiet end (#1220), only for the options
+    it sets (#743, #1122, #1412). Free-form, so escaped."""
+    segs = ""
+    if trigger.model:
+        model = html.escape(_truncate_field(redact_url_secrets(trigger.model)))
+        segs += f"model=<i>{model}</i> · "
+    if trigger.reasoning:
+        segs += f"effort=<i>{html.escape(trigger.reasoning)}</i> · "
+    if trigger.permission_mode:
+        segs += f"mode=<i>{html.escape(trigger.permission_mode)}</i> · "
+    if trigger.max_turns is not None:
+        segs += f"turns=<i>{trigger.max_turns}</i> · "
+    if trigger.max_budget_usd is not None:
+        segs += f"budget=<i>${trigger.max_budget_usd:.2f}</i> · "
+    if trigger.max_elapsed_s is not None:
+        segs += f"limit=<i>{trigger.max_elapsed_s}s</i> · "
+    if trigger.quiet_unless_output:
+        segs += "<i>quiet</i> · "
+    return segs
+
+
 def _format_trigger_relative(ts: float | None) -> str:
     """Render a unix timestamp as a relative-time hint for the triggers page.
 
@@ -2746,7 +3261,9 @@ async def _page_triggers(ctx: CommandContext, action: str | None = None) -> None
     webhook_count = mgr.webhook_count
     has_any = cron_count > 0 or webhook_count > 0
 
+    changed = False
     if action == "pause" and has_any and mgr.pause():
+        changed = True
         logger.info(
             "config.triggers.paused",
             chat_id=chat_id_int,
@@ -2755,12 +3272,24 @@ async def _page_triggers(ctx: CommandContext, action: str | None = None) -> None
             webhooks=webhook_count,
         )
     elif action == "resume" and mgr.resume():
+        changed = True
         logger.info(
             "config.triggers.resumed",
             chat_id=chat_id_int,
             sender_id=ctx.message.sender_id,
             crons=cron_count,
             webhooks=webhook_count,
+        )
+
+    if action in ("pause", "resume"):
+        # #1281: say what happened, not what the button asked for.
+        _set_late_toast(
+            ctx,
+            _TOAST_LABELS["tg"][action]
+            if changed
+            else "No crons or webhooks to pause"
+            if not has_any
+            else "Nothing changed",
         )
 
     is_paused = mgr.is_paused
@@ -2812,23 +3341,12 @@ async def _page_triggers(ctx: CommandContext, action: str | None = None) -> None
                     schedule_text = describe_cron(
                         cron.schedule, cron.timezone or default_tz
                     )
-                    last = _format_trigger_relative(get_last_fired(cron.id))
-                    # #743: free-form, so escaped (only shown when set).
-                    model_seg = (
-                        f"model=<i>{html.escape(_truncate_field(redact_url_secrets(cron.model)))}</i> · "
-                        if cron.model
-                        else ""
-                    )
-                    effort_seg = (
-                        f"effort=<i>{html.escape(cron.reasoning)}</i> · "
-                        if cron.reasoning
-                        else ""
-                    )
+                    last = _format_trigger_relative(get_last_fired("cron", cron.id))
                     lines.append(
                         f"<code>{cron.id}</code> · {schedule_text} · "
                         f"proj=<i>{_truncate_field(cron.project)}</i> · "
                         f"eng=<i>{_truncate_field(cron.engine)}</i> · "
-                        f"{model_seg}{effort_seg}"
+                        f"{_trigger_run_option_segs(cron)}"
                         f"last <i>{last}</i>"
                     )
                 overflow = len(chat_crons) - _TRIGGER_LIST_CAP
@@ -2840,12 +3358,13 @@ async def _page_triggers(ctx: CommandContext, action: str | None = None) -> None
             if chat_webhooks:
                 lines += ["", "<b>Webhooks</b>"]
                 for wh in chat_webhooks[:_TRIGGER_LIST_CAP]:
-                    last = _format_trigger_relative(get_last_fired(wh.id))
+                    last = _format_trigger_relative(get_last_fired("webhook", wh.id))
                     lines.append(
                         f"<code>{wh.id}</code> · <code>{wh.path}</code> · "
                         f"auth=<i>{wh.auth}</i> · "
                         f"proj=<i>{_truncate_field(wh.project)}</i> · "
                         f"eng=<i>{_truncate_field(wh.engine)}</i> · "
+                        f"{_trigger_run_option_segs(wh)}"
                         f"last <i>{last}</i>"
                     )
                 overflow = len(chat_webhooks) - _TRIGGER_LIST_CAP
@@ -2901,6 +3420,7 @@ _PAGES: dict[str, object] = {
     "ab": _page_about,
     "loop": _page_loop,
     "gt": _page_agy_gate,
+    "ws": _page_web_search,
 }
 
 # ---------------------------------------------------------------------------
@@ -2959,9 +3479,11 @@ _MUTATING_ACTIONS: dict[str, frozenset[str]] = {
     ),
     "rl": _ON_OFF_CLR,
     "ab": frozenset(),
-    # #980: read-only status; Re-check (`rc`) is in _OPEN_ACTIONS.
-    "gt": frozenset(),
+    # #980: read-only status; Re-check (`rc`) is in _OPEN_ACTIONS. #1032:
+    # Revoke trust (`rv`) removes this chat's Ask me trust record.
+    "gt": frozenset({"rv"}),
     "loop": _ON_OFF_CLR,
+    "ws": frozenset({"def", "live", "off"}),  # #423
 }
 
 # Pages whose action is a runtime value (Engine & model: an engine id, plus
@@ -2976,6 +3498,134 @@ _OPEN_ACTIONS: dict[str, frozenset[str]] = {
 }
 
 CONFIG_ADMIN_GATE = SETTINGS_ADMIN_GATE
+
+_TOAST_LABELS: dict[str, dict[str, str]] = {
+    "pm": {
+        "on": "Permission mode: on (plan)",
+        "off": "Permission mode: off (acceptEdits)",
+        "pa": "Permission mode: plan-auto",
+        "auto": "Permission mode: auto",
+        "clr": "Permission mode: cleared",
+        "fa": "Approval policy: full auto",
+        "ya": "Approval mode: full access",
+        "ae": "Approval mode: edit files",
+        "ro": "Approval mode: read-only",
+        "safe": "Approval policy: safe",
+        "ask": "Approval policy: ask me",  # #421
+        "aw": "Approval policy: ask before writes",
+        "rev": "Approval policy: auto-review",
+        "cxc": "Approval policy: cleared",  # #1155
+        "plan": "Approval policy: plan first",  # #965
+        # #558: Antigravity. #1037 / #1060 / #980 (R3-3): a
+        # conversation keeps the agent it started with, so a switch
+        # across Workspace / Plan first ↔ Ask me / Full access
+        # needs /new.
+        "agw": agy_mode.WORKSPACE_TOAST,
+        "agf": agy_mode.FULL_ACCESS_TOAST,
+        "agc": agy_mode.CLEARED_TOAST,
+        "aga": agy_mode.ASK_TOAST,
+        "agp": agy_mode.PLAN_FIRST_TOAST,
+    },
+    "vb": {
+        "on": "Verbose: on",
+        "off": "Verbose: off",
+        "clr": "Verbose: cleared",
+    },
+    "ag": {"clr": "Engine: cleared", "md_clr": "Model: cleared"},
+    "tr": {
+        "all": "Listen: all",
+        "men": "Listen: mentions",
+        "clr": "Listen: cleared",
+    },
+    "fu": {
+        "q": "Follow-up: queue",
+        "s": "Follow-up: steer",
+        "clr": "Follow-up: cleared",
+    },
+    "tg": {
+        "pause": "⏸ Triggers paused",
+        "resume": "▶️ Triggers resumed",
+    },
+    "md": {"clr": "Model: cleared"},
+    "rs": {
+        "low": "Reasoning: low",
+        "med": "Reasoning: medium",
+        "hi": "Reasoning: high",
+        "xhi": "Reasoning: xhigh",
+        "max": "Reasoning: max",
+        "ult": "Reasoning: ultra",
+        "off": "Reasoning: off",
+        "mini": "Reasoning: minimal",
+        "clr": "Reasoning: cleared",
+    },
+    "aq": {
+        "on": "Ask mode: on",
+        "off": "Ask mode: off",
+        "clr": "Ask mode: cleared",
+    },
+    "dp": {
+        "on": "Diff preview: on",
+        "off": "Diff preview: off",
+        "clr": "Diff preview: cleared",
+    },
+    "cu": {
+        "ac_on": "API cost: on",
+        "ac_off": "API cost: off",
+        "ac_clr": "API cost: cleared",
+        "su_on": "Sub usage: on",
+        "su_off": "Sub usage: off",
+        "su_clr": "Sub usage: cleared",
+        "bg_on": "Budget: on",
+        "bg_off": "Budget: off",
+        "bg_clr": "Budget: cleared",
+        "bc_on": f"{_STOP_AT_LIMIT}: on",
+        "bc_off": f"{_STOP_AT_LIMIT}: off",
+        "bc_clr": f"{_STOP_AT_LIMIT}: cleared",
+    },
+    "rl": {
+        "on": "Resume line: on",
+        "off": "Resume line: off",
+        "clr": "Resume line: cleared",
+    },
+    "loop": {
+        "on": "🔁 Loop mode: on",
+        "off": "🔁 Loop mode: off",
+        "clr": "🔁 Loop mode: cleared",
+    },
+    "ws": {
+        "def": "Web search: Codex default",
+        "live": "Web search: live",
+        "off": "Web search: off",
+    },
+}
+
+# #1281: pages whose change depends on live state (the chat's engine, which
+# engines can run, whether any triggers exist). A tap on them is answered
+# after the handler ran, with the toast for what it actually did, so a stale
+# button never announces a change it didn't make.
+_LATE_ANSWER_PAGES: frozenset[str] = frozenset({"pm", "ag", "tg"})
+_STALE_TOAST = "Out of date, nothing changed. Reopen /config."
+# callback query id -> toast; popped by the dispatch when it answers.
+_LATE_TOASTS: dict[str, str] = {}
+
+# #1281: the actions each engine's permission page offers as buttons.
+_PM_PAGE_ACTIONS: dict[str, frozenset[str]] = {
+    "claude": frozenset({*_PM_MODES, "clr"}),
+    "codex": frozenset({*_CODEX_PM_MODES, "cxc"}),
+    "antigravity": frozenset({*agy_mode.ANTIGRAVITY_PM_ACTIONS, "agc"}),
+    "gemini": frozenset({*_GEMINI_AM_MODES, "ro", "clr"}),
+}
+
+
+def _pm_page_offers(engine: str, action: str, *, transport: str | None = None) -> bool:
+    if engine == "codex" and transport != "app-server":
+        return action in _CODEX_EXEC_PM_ACTIONS  # #421: exec's page has two
+    return action in _PM_PAGE_ACTIONS.get(engine, frozenset())
+
+
+def _set_late_toast(ctx: CommandContext, text: str) -> None:
+    if ctx.callback_query_id is not None:
+        _LATE_TOASTS[ctx.callback_query_id] = text
 
 
 def parse_config_args(args_text: str) -> tuple[str | None, str | None]:
@@ -3011,6 +3661,19 @@ class ConfigCommand:
     answer_early = True
 
     @staticmethod
+    def defers_answer(args_text: str) -> bool:
+        """#1281: answer a change on a state-dependent page after ``handle``."""
+        page, _ = parse_config_args(args_text)
+        return (
+            page in _LATE_ANSWER_PAGES
+            and classify_config_action(args_text) == "mutating"
+        )
+
+    @staticmethod
+    def pop_late_toast(owner: str) -> str | None:
+        return _LATE_TOASTS.pop(owner, None)
+
+    @staticmethod
     def early_answer_toast(
         args_text: str, *, channel_id: int | None = None
     ) -> str | None:
@@ -3026,93 +3689,6 @@ class ConfigCommand:
         action = parts[1] if len(parts) > 1 else None
         if action is None:
             return None  # Sub-page navigation only
-        _TOAST_LABELS: dict[str, dict[str, str]] = {
-            "pm": {
-                "on": "Permission mode: on (plan)",
-                "off": "Permission mode: off (acceptEdits)",
-                "pa": "Permission mode: plan-auto",
-                "auto": "Permission mode: auto",
-                "clr": "Permission mode: cleared",
-                "fa": "Approval policy: full auto",
-                "ya": "Approval mode: full access",
-                "ae": "Approval mode: edit files",
-                "ro": "Approval mode: read-only",
-                "safe": "Approval policy: safe",
-                "cxc": "Approval policy: cleared",  # #1155
-                # #558: Antigravity. #1037 / #1060 / #980 (R3-3): a
-                # conversation keeps the agent it started with, so a switch
-                # across Workspace / Plan first ↔ Ask me / Full access
-                # needs /new.
-                "agw": agy_mode.WORKSPACE_TOAST,
-                "agf": agy_mode.FULL_ACCESS_TOAST,
-                "agc": agy_mode.CLEARED_TOAST,
-                "aga": agy_mode.ASK_TOAST,
-                "agp": agy_mode.PLAN_FIRST_TOAST,
-            },
-            "vb": {
-                "on": "Verbose: on",
-                "off": "Verbose: off",
-                "clr": "Verbose: cleared",
-            },
-            "ag": {"clr": "Engine: cleared", "md_clr": "Model: cleared"},
-            "tr": {
-                "all": "Listen: all",
-                "men": "Listen: mentions",
-                "clr": "Listen: cleared",
-            },
-            "fu": {
-                "q": "Follow-up: queue",
-                "s": "Follow-up: steer",
-                "clr": "Follow-up: cleared",
-            },
-            "tg": {
-                "pause": "⏸ Triggers paused",
-                "resume": "▶️ Triggers resumed",
-            },
-            "md": {"clr": "Model: cleared"},
-            "rs": {
-                "low": "Reasoning: low",
-                "med": "Reasoning: medium",
-                "hi": "Reasoning: high",
-                "xhi": "Reasoning: xhigh",
-                "max": "Reasoning: max",
-                "clr": "Reasoning: cleared",
-            },
-            "aq": {
-                "on": "Ask mode: on",
-                "off": "Ask mode: off",
-                "clr": "Ask mode: cleared",
-            },
-            "dp": {
-                "on": "Diff preview: on",
-                "off": "Diff preview: off",
-                "clr": "Diff preview: cleared",
-            },
-            "cu": {
-                "ac_on": "API cost: on",
-                "ac_off": "API cost: off",
-                "ac_clr": "API cost: cleared",
-                "su_on": "Sub usage: on",
-                "su_off": "Sub usage: off",
-                "su_clr": "Sub usage: cleared",
-                "bg_on": "Budget: on",
-                "bg_off": "Budget: off",
-                "bg_clr": "Budget: cleared",
-                "bc_on": f"{_STOP_AT_LIMIT}: on",
-                "bc_off": f"{_STOP_AT_LIMIT}: off",
-                "bc_clr": f"{_STOP_AT_LIMIT}: cleared",
-            },
-            "rl": {
-                "on": "Resume line: on",
-                "off": "Resume line: off",
-                "clr": "Resume line: cleared",
-            },
-            "loop": {
-                "on": "🔁 Loop mode: on",
-                "off": "🔁 Loop mode: off",
-                "clr": "🔁 Loop mode: cleared",
-            },
-        }
         page_labels = _TOAST_LABELS.get(page, {})
         if action in page_labels:
             return page_labels[action]

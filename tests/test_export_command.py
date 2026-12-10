@@ -445,6 +445,21 @@ def test_export_usage_header_labels_mixed_scopes() -> None:
     assert "**Usage:** 1.5s · 9 in / 2 out tokens · last run" in md
 
 
+def test_export_usage_header_claude_session_total_cost() -> None:
+    """#1266: Claude's total_cost_usd is session-cumulative, whereas num_turns
+    and duration_ms are per-run; /export must not label the running cost total
+    as 'last run'."""
+    claude = [{"type": "started", "engine": "claude", "title": "t"}]
+    usage = {"total_cost_usd": 2.5995, "num_turns": 2, "duration_ms": 5600}
+    md = _format_export_markdown("s", claude, usage)
+    assert "· last run\n" not in md
+    assert "$2.5995 (session total)" in md
+    assert "2 turns · 5.6s (last run)" in md
+    # Cost alone on Claude should still be labelled session total, not last run.
+    md_cost_only = _format_export_markdown("s", claude, {"total_cost_usd": 2.5995})
+    assert "**Usage:** $2.5995 · session total" in md_cost_only
+
+
 # --- #418: /export attaches the full transcript as a document ---------------
 
 
@@ -573,3 +588,108 @@ async def test_418_no_session_replies_have_no_attachment() -> None:
     assert result is not None
     assert result.text == "Session has no recorded events."
     assert result.attachment is None
+
+
+def _export_via_recorder(engine: str, started: list[tuple[str, dict | None]]) -> str:
+    """#1410: record started events through the real bridge recorder."""
+    from untether.events import EventFactory
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+
+    _reset()
+    factory = EventFactory(engine=engine)
+    token = ResumeToken(engine=engine, value="sess-1410")
+    for title, meta in started:
+        _record_export_event(factory.started(token, title=title, meta=meta), None)
+    _, events, usage = _SESSION_HISTORY[(0, "sess-1410")]
+    return _format_export_markdown("sess-1410", events, usage)
+
+
+def test_export_model_from_meta_not_title() -> None:
+    md = _export_via_recorder("codex", [("Codex", {"model": "gpt-6.1-sol"})])
+    assert "Model: gpt-6.1-sol\n" in md
+    assert "Model: Codex" not in md
+
+
+def test_export_model_from_pi_followup_started() -> None:
+    md = _export_via_recorder("pi", [("pi", None), ("pi", {"model": "kimi-k3"})])
+    assert "Model: kimi-k3\n" in md
+    assert "Model: pi" not in md
+
+
+def test_export_model_rerouted_last_wins() -> None:
+    md = _export_via_recorder(
+        "codex",
+        [("Codex", {"model": "gpt-6.1-sol"}), ("Codex", {"model": "gpt-6-astra"})],
+    )
+    assert "Model: gpt-6-astra\n" in md
+    assert "gpt-6.1-sol" not in md
+
+
+def test_export_no_model_line_when_unknown() -> None:
+    md = _export_via_recorder("opencode", [("opencode", {"cwd": "/tmp"})])
+    assert "## Session Started (opencode)" in md
+    assert "Model:" not in md
+
+
+def test_1516_export_redacts_url_secrets_in_errors_and_titles() -> None:
+    """#1516: engine error text recorded for /export is URL-redacted (all engines)."""
+    import json
+
+    from untether.events import EventFactory
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+
+    _reset()
+    url = "https://status.example.invalid/check?token=rc12FAKEtokenABC&user=x"
+    factory = EventFactory(engine="pi")
+    token = ResumeToken(engine="pi", value="sess-1516")
+    _record_export_event(factory.started(token, title="pi"), None)
+    _record_export_event(
+        factory.action_completed(
+            action_id="retry_1",
+            kind="note",
+            title=f"retry exhausted: 503 {url}",
+            ok=False,
+        ),
+        token,
+    )
+    _record_export_event(
+        factory.completed_error(
+            error=f"503 {url} key sk-rc12FAKEsecretKEY1234567890abcd",
+            answer=f"503 {url}",
+            resume=token,
+        ),
+        token,
+    )
+    _, events, usage = _SESSION_HISTORY[(0, "sess-1516")]
+    md = _format_export_markdown("sess-1516", events, usage)
+    as_json = json.dumps(events)
+    for text in (md, as_json):
+        assert "rc12FAKEtokenABC" not in text
+        assert "rc12FAKEsecretKEY" not in text  # credential-shaped, as on the card
+        assert "status.example.invalid/check?token=" in text
+
+
+def test_1516_export_keeps_successful_answer_urls() -> None:
+    """A successful answer is the agent's own text: its links stay intact."""
+    from untether.events import EventFactory
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+
+    _reset()
+    url = "https://example.com/search?q=untether"
+    factory = EventFactory(engine="pi")
+    token = ResumeToken(engine="pi", value="sess-1516b")
+    _record_export_event(
+        factory.action_completed(
+            action_id="fetch_1", kind="tool", title=f"fetch {url}", ok=True
+        ),
+        token,
+    )
+    _record_export_event(factory.completed_ok(answer=f"See {url}", resume=token), token)
+    _, events, _ = _SESSION_HISTORY[(0, "sess-1516b")]
+    assert events[-2]["action"]["title"] == (
+        "fetch https://example.com/search?q=[REDACTED]"
+    )
+    assert events[-1]["answer"] == f"See {url}"

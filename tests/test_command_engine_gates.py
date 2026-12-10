@@ -118,16 +118,18 @@ class TestResolveEffectiveEngine:
 
 class TestUsageEngineGate:
     @pytest.mark.anyio
-    async def test_usage_blocked_for_codex(self):
+    async def test_usage_for_codex_without_a_codex_runner(self):
+        """#966: Codex has its own /usage reply now; with no Codex runner on
+        the host it says so (no quota read, never Claude's fetch)."""
         ctx = FakeCommandContext(
             runtime=FakeTransportRuntime(default_engine="codex"),
         )
         cmd = UsageCommand()
         result = await cmd.handle(ctx)  # type: ignore[arg-type]
         assert result is not None
-        assert "not available" in result.text.lower()
-        assert "codex" in result.text.lower()
-        assert "/export" in result.text
+        assert result.text.startswith("📊 <b>Codex usage</b>")
+        assert "Codex CLI isn't available on this host" in result.text
+        assert "No completed codex run in this chat" in result.text
 
     @pytest.mark.anyio
     async def test_usage_blocked_for_pi(self):
@@ -239,7 +241,8 @@ class TestUsageNonClaudeTokens:
             resumed=True,
         )
         text = await _usage_reply("codex")
-        assert text.startswith("📊 <b>codex</b> · last session in this chat")
+        assert text.startswith("📊 <b>Codex usage</b>")
+        assert "<b>Last session in this chat</b>" in text
         assert "Session total:" in text
         assert "168k in" in text
         assert "2 runs" in text
@@ -325,9 +328,11 @@ class TestUsageNonClaudeTokens:
     @pytest.mark.anyio
     async def test_usage_ignores_other_engine_sessions(self, export_history):
         _seed_session("claude-sess", "claude", {"total_cost_usd": 1.0})
-        text = await _usage_reply("codex")
+        text = await _usage_reply("pi")
         assert "not available" in text
-        assert "no completed codex run" in text
+        assert "no completed pi run" in text
+        # Codex's own reply (#966) ignores them too.
+        assert "No completed codex run" in await _usage_reply("codex")
 
     @pytest.mark.anyio
     async def test_usage_html_escapes_session_id(self, export_history):
@@ -388,6 +393,32 @@ class TestUsageNonClaudeTokens:
         )
         text = await _usage_reply("codex")
         assert "includes earlier runs outside Untether" in text
+
+    @pytest.mark.anyio
+    async def test_usage_after_cancelled_first_run_and_codex_limits_text(
+        self, export_history
+    ):
+        """#1370: a session Untether started whose first run was cancelled
+        before reporting usage isn't "outside Untether"; and the limits line
+        no longer blames exec mode on app-server."""
+        from untether.session_costs import get_session_cost_ledger
+
+        _seed_session("sid-cancel", "codex", _codex_totals(90000, 800))
+        ledger = get_session_cost_ledger()
+        ledger.note_new_session("codex", "sid-cancel")
+        ledger.record_tokens(
+            "codex",
+            "sid-cancel",
+            _codex_totals(90000, 800),
+            scope="thread_cumulative",
+            resumed=True,
+        )
+        text = await _usage_reply("codex")
+        assert "outside Untether" not in text
+        assert "includes an earlier run that ended before reporting usage" in text
+        assert "its exec mode" not in text
+        # #966 replaced the #1370 "doesn't read app-server's yet" line.
+        assert "doesn't read app-server's yet" not in text
 
 
 # ---------------------------------------------------------------------------
@@ -490,8 +521,14 @@ class TestUsageAntigravity:
                 "AI credits: couldn't read (timeout).",
             ),
             (
+                # #1195: never the internal kind.
+                lambda q: q.AgySlashError("prespawn_blocked"),
+                "AI credits: couldn't read (the host is short of memory or at"
+                " its run limit right now; try /usage again in a minute).",
+            ),
+            (
                 lambda q: RuntimeError("secret <path> /home/nathan/token"),
-                "AI credits: couldn't read (RuntimeError).",
+                "AI credits: couldn't read (unexpected error).",
             ),
             (lambda q: {"remaining_credits": "<b>lots</b>"}, None),
             (lambda q: q.AntigravityNotSignedIn(), None),
@@ -593,7 +630,7 @@ class TestUsageAntigravity:
             ),
             (
                 lambda q: RuntimeError("secret <path> /home/nathan/token"),
-                "RuntimeError",
+                "(unexpected error)",
                 "/home/nathan",
             ),
             (
@@ -636,13 +673,19 @@ class TestUsageAntigravity:
         # #979: the /config subscription-footer toggle shows for agy now
         # that the footer dispatch has an entry for it — one never without
         # the other.
-        assert {"claude", "antigravity"} == SUBSCRIPTION_USAGE_SUPPORTED_ENGINES
+        # #966: Codex too (both transports).
+        assert {
+            "claude",
+            "antigravity",
+            "codex",
+        } == SUBSCRIPTION_USAGE_SUPPORTED_ENGINES
         assert set(SUBSCRIPTION_FOOTERS) == SUBSCRIPTION_USAGE_SUPPORTED_ENGINES
 
 
 class TestPlanModeEngineGate:
     @pytest.mark.anyio
-    async def test_planmode_blocked_for_codex(self):
+    async def test_planmode_blocked_for_codex_on_exec(self):
+        """#965: Codex plan mode is app-server only; exec gets the fix."""
         ctx = FakeCommandContext(
             args_text="on",
             config_path=Path("/tmp/fake.toml"),
@@ -651,8 +694,7 @@ class TestPlanModeEngineGate:
         cmd = PlanModeCommand()
         result = await cmd.handle(ctx)  # type: ignore[arg-type]
         assert result is not None
-        assert "only available for claude" in result.text.lower()
-        assert "codex" in result.text.lower()
+        assert "plan mode needs the app-server transport" in result.text.lower()
 
     @pytest.mark.anyio
     async def test_planmode_blocked_for_codex_with_config_hint(self):
@@ -709,7 +751,7 @@ class TestPlanModeEngineGate:
 
     @pytest.mark.anyio
     async def test_planmode_blocked_for_project_engine_codex(self):
-        """Even if global default is claude, project engine codex should block."""
+        """Even if global default is claude, a project's Codex on exec blocks."""
         ctx = FakeCommandContext(
             args_text="on",
             config_path=Path("/tmp/fake.toml"),
@@ -720,7 +762,7 @@ class TestPlanModeEngineGate:
         cmd = PlanModeCommand()
         result = await cmd.handle(ctx)  # type: ignore[arg-type]
         assert result is not None
-        assert "only available for claude" in result.text.lower()
+        assert "app-server transport" in result.text.lower()
 
 
 class TestUsageDebugMode:

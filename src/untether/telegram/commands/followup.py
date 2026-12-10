@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING
 
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...logging import get_logger
-from ..chat_prefs import ChatPrefsStore, resolve_prefs_path
+from ...utils.error_display import NO_CONFIG_PATH
+from ..chat_prefs import ChatPrefsStore, shared_prefs_store
 from ..followup_mode import FollowupMode, resolve_followup_mode
 from ..topic_state import TopicStateStore
 from ..topics import _topic_key
@@ -33,8 +34,8 @@ logger = get_logger(__name__)
 
 _DESCRIPTIONS: dict[FollowupMode, str] = {
     "steer": (
-        "messages sent while a Claude run is working go straight into it — "
-        "Claude picks them up at its next step."
+        "messages sent while a run is working go straight into it — "
+        "the agent picks them up at its next step."
     ),
     "queue": "messages sent while a run is working wait until it finishes.",
 }
@@ -58,10 +59,21 @@ def followup_state_text(
                 " on the host (`untether agy-gate install`); until then its runs"
                 " queue follow-ups."
             )
+    elif mode == "steer" and engine == "codex":
+        from ...live_sessions import live_backend
+
+        # #1444: Codex steers on the app-server transport only (#964).
+        backend = live_backend("codex")
+        if backend is None or not backend.supports_steer:
+            lines.append(
+                "note: Codex steers on the app-server transport"
+                ' (`transport = "app-server"` under `[engines.codex]`); on exec'
+                " its runs queue follow-ups."
+            )
     elif mode == "steer" and engine is not None and engine != "claude":
         lines.append(
-            "note: steer works on Claude Code and Antigravity only —"
-            f" {engine} runs still queue follow-ups."
+            "note: steer works on Claude Code, Codex (app-server) and Antigravity"
+            f" only — {engine} runs still queue follow-ups."
         )
     return "\n\n".join(lines)
 
@@ -103,14 +115,22 @@ async def handle_followup_default_command(
         await chat_prefs.set_followup_mode(msg.chat_id, mode)
         scope = "this chat"
     else:
-        await reply(text="follow-up settings are unavailable (no config path).")
+        await reply(text=f"follow-up settings are unavailable {NO_CONFIG_PATH}")
         return
     engine = None
     try:
+        # #1174: as /agent does, so a chat bound by `[projects.*] chat_id`
+        # (topics off) names its project's engine, not the global default.
+        resolved = cfg.runtime.resolve_message(
+            text="",
+            reply_text=msg.reply_to_text,
+            ambient_context=ambient_context,
+            chat_id=msg.chat_id,
+        )
         engine = (
             await resolve_engine_for_message(
                 runtime=cfg.runtime,
-                context=ambient_context,
+                context=resolved.context,
                 explicit_engine=None,
                 chat_id=msg.chat_id,
                 topic_key=tkey,
@@ -149,10 +169,10 @@ class FollowupCommand:
             )
         if ctx.config_path is None:
             return CommandResult(
-                text="follow-up settings are unavailable (no config path).",
+                text=f"follow-up settings are unavailable {NO_CONFIG_PATH}",
                 notify=False,
             )
-        prefs = ChatPrefsStore(resolve_prefs_path(ctx.config_path))
+        prefs = shared_prefs_store(ctx.config_path)
         await prefs.set_followup_mode(ctx.message.channel_id, self._mode)
         logger.info(
             "followup.set",

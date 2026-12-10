@@ -31,11 +31,14 @@ def _make_ctx(
     engine_ids: tuple[str, ...] = ("codex", "claude"),
     default_engine: str = "codex",
     missing: tuple[str, ...] = (),
+    callback_query_id: str | None = None,
 ) -> MagicMock:
     """Build a minimal CommandContext-like object for testing.
 
-    ``missing`` engines are known but not installed (#1165)."""
+    ``missing`` engines are known but not installed (#1165).
+    ``callback_query_id`` marks a button tap (#1281); ``None`` = typed."""
     ctx = MagicMock()
+    ctx.callback_query_id = callback_query_id
     ctx.args_text = args_text
     ctx.text = text
     ctx.message.channel_id = chat_id
@@ -718,6 +721,148 @@ class TestLoopMode:
         assert "config:loop" not in _buttons_data(msg)
 
 
+def _app_server(ctx: MagicMock) -> MagicMock:
+    """#421: the Codex runner this ctx resolves runs the app-server transport."""
+    ctx.runtime.resolve_runner.return_value.runner.transport = "app-server"
+    return ctx
+
+
+class TestCodexTiers421:
+    """#421: five tiers on app-server, two on exec, the stale-tap rule, the
+    home label and Diff preview."""
+
+    @pytest.mark.anyio
+    async def test_app_server_page_offers_five_tiers(self, tmp_path):
+        ctx = _app_server(
+            _make_ctx(
+                args_text="pm",
+                text="config:pm",
+                config_path=tmp_path / "prefs.json",
+                default_engine="codex",
+            )
+        )
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        data = _buttons_data(msg)
+        for action in ("fa", "safe", "ask", "aw", "rev", "cxc"):
+            assert f"config:pm:{action}" in data
+        assert "Ask before writes" in msg.text
+        assert "Cron and webhook runs never ask" in msg.text
+
+    @pytest.mark.anyio
+    async def test_exec_page_offers_two_tiers(self, tmp_path):
+        ctx = _make_ctx(
+            args_text="pm",
+            text="config:pm",
+            config_path=tmp_path / "prefs.json",
+            default_engine="codex",
+        )
+        await ConfigCommand().handle(ctx)
+        data = _buttons_data(_last_edit_msg(ctx))
+        assert [d for d in data if d.startswith("config:pm:")] == [
+            "config:pm:fa",
+            "config:pm:safe",
+            "config:pm:cxc",
+        ]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("action", "stored", "toast"),
+        [
+            ("ask", "ask", "Approval policy: ask me"),
+            ("aw", "ask-writes", "Approval policy: ask before writes"),
+            ("rev", "review", "Approval policy: auto-review"),
+        ],
+    )
+    async def test_each_tier_tap_stores_its_mode(self, tmp_path, action, stored, toast):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+
+        state_path = tmp_path / "prefs.json"
+        ctx = _app_server(
+            _make_ctx(
+                args_text=f"pm:{action}",
+                text=f"config:pm:{action}",
+                config_path=state_path,
+                default_engine="codex",
+                callback_query_id="cb-t",
+            )
+        )
+        await ConfigCommand().handle(ctx)
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        override = await prefs.get_engine_override(123, "codex")
+        assert override is not None and override.permission_mode == stored
+        assert ConfigCommand.pop_late_toast("cb-t") == toast
+
+    @pytest.mark.anyio
+    async def test_app_server_tier_tap_on_exec_is_stale(self, tmp_path):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.commands.config import _STALE_TOAST
+
+        state_path = tmp_path / "prefs.json"
+        ctx = _make_ctx(
+            args_text="pm:ask",
+            text="config:pm:ask",
+            config_path=state_path,
+            default_engine="codex",
+            callback_query_id="cb-s",
+        )
+        await ConfigCommand().handle(ctx)
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        assert await prefs.get_engine_override(123, "codex") is None
+        assert ConfigCommand.pop_late_toast("cb-s") == _STALE_TOAST
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("transport", "label"),
+        [("app-server", "ask me"), ("exec", "ask me (needs app-server)")],
+    )
+    async def test_home_label_per_transport(self, tmp_path, transport, label):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        state_path = tmp_path / "prefs.json"
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        await prefs.set_engine_override(
+            123, "codex", EngineOverrides(permission_mode="ask")
+        )
+        ctx = _make_ctx(config_path=state_path, default_engine="codex")
+        if transport == "app-server":
+            _app_server(ctx)
+        await ConfigCommand().handle(ctx)
+        text = _last_send_msg(ctx).text
+        assert label in text
+        # Codex's own hint, never Antigravity's "asks before shell, web, MCP".
+        assert "shell, web, MCP" not in text
+        if transport == "app-server":
+            assert "asks before network or outside files" in text
+
+    @pytest.mark.anyio
+    async def test_diff_preview_shown_on_app_server_only(self, tmp_path):
+        ctx = _make_ctx(config_path=tmp_path / "prefs.json", default_engine="codex")
+        await ConfigCommand().handle(ctx)
+        assert "config:dp" not in _buttons_data(_last_send_msg(ctx))
+        ctx = _app_server(
+            _make_ctx(config_path=tmp_path / "prefs.json", default_engine="codex")
+        )
+        await ConfigCommand().handle(ctx)
+        assert "config:dp" in _buttons_data(_last_send_msg(ctx))
+
+    @pytest.mark.anyio
+    async def test_diff_preview_page_codex_note(self, tmp_path):
+        ctx = _app_server(
+            _make_ctx(
+                args_text="dp",
+                text="config:dp",
+                config_path=tmp_path / "prefs.json",
+                default_engine="codex",
+            )
+        )
+        await ConfigCommand().handle(ctx)
+        text = _last_edit_msg(ctx).text
+        assert "Ask before writes" in text
+        assert "config:dp:on" in _buttons_data(_last_edit_msg(ctx))
+
+
 class TestCodexApprovalPolicy:
     @pytest.mark.anyio
     async def test_approval_policy_page_renders(self, tmp_path):
@@ -864,7 +1009,7 @@ class TestCodexApprovalPolicy:
 
     @pytest.mark.anyio
     async def test_codex_home_hint_safe_read_only(self, tmp_path):
-        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.chat_prefs import shared_prefs_store
         from untether.telegram.engine_overrides import EngineOverrides
 
         state_path = tmp_path / "prefs.json"
@@ -873,7 +1018,8 @@ class TestCodexApprovalPolicy:
         await cmd.handle(ctx)
         assert "Codex's own sandbox" in _last_send_msg(ctx).text
 
-        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        # The command's own store: a second store can miss a write in the same mtime tick.
+        prefs = shared_prefs_store(state_path)
         await prefs.set_engine_override(
             123, "codex", EngineOverrides(permission_mode="safe")
         )
@@ -2082,6 +2228,149 @@ class TestModel:
 # ---------------------------------------------------------------------------
 
 
+def _seed_codex_catalogue() -> None:
+    from tests.test_codex_reads import seed_catalogue
+
+    seed_catalogue()
+
+
+def _codex_page_ctx(tmp_path, monkeypatch, *, fail: bool = False) -> MagicMock:
+    """A Reasoning page open on Codex whose catalogue read returns the
+    0.171.0 Pro fixture (or fails)."""
+    from tests.test_codex_reads import fixture_catalogue
+    from untether.runners import codex_reads
+    from untether.runners.codex import CodexRunner
+
+    calls: list[str | None] = []
+    max_ages: list[float | None] = []
+
+    async def get_catalogue(runner, cwd, *, max_age_s=None):
+        calls.append(cwd)
+        max_ages.append(max_age_s)
+        if fail:
+            raise codex_reads.CodexReadError("timeout")
+        return fixture_catalogue()
+
+    monkeypatch.setattr(codex_reads, "get_catalogue", get_catalogue)
+    ctx = _make_ctx(
+        args_text="rs",
+        text="config:rs",
+        config_path=tmp_path / "prefs.json",
+        default_engine="codex",
+    )
+    ctx.runtime.resolve_runner.return_value.runner = CodexRunner(
+        codex_cmd="codex", extra_args=[]
+    )
+    ctx.runtime.resolve_run_cwd.return_value = None
+    ctx.catalogue_calls = calls
+    ctx.catalogue_max_ages = max_ages
+    return ctx
+
+
+class TestCodexReasoningCatalogue:
+    """#846: the Codex Reasoning page from Codex's own model/list + config."""
+
+    @pytest.mark.anyio
+    async def test_config_model_lists_six_levels_with_codex_descriptions(
+        self, tmp_path, monkeypatch
+    ):
+        ctx = _codex_page_ctx(tmp_path, monkeypatch)
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        assert ctx.catalogue_calls  # read on page open
+        # #1412 item 3: the page re-reads a catalogue older than 60 s.
+        assert ctx.catalogue_max_ages == [60.0]
+        assert "Model: <b>gpt-6.1-sol</b> (from your Codex config)" in msg.text
+        assert "Current: <b>default (low)</b>" in msg.text
+        assert "• <b>low</b> — Fast responses with lighter reasoning" in msg.text
+        assert (
+            "• <b>ultra</b> — Maximum reasoning with automatic task delegation"
+            " (Codex may start sub-agents)" in msg.text
+        )
+        # Codex's descriptions replace the fixed ones; no level is listed twice.
+        assert "most thorough (slowest)" not in msg.text
+        assert "deepest thinking" not in msg.text
+        assert msg.text.count("• <b>max</b>") == 1
+        buttons = [
+            d
+            for d in _buttons_data(msg)
+            if d.startswith("config:rs:") and d != "config:rs:clr"
+        ]
+        assert buttons == [
+            "config:rs:low",
+            "config:rs:med",
+            "config:rs:hi",
+            "config:rs:xhi",
+            "config:rs:max",
+            "config:rs:ult",
+        ]
+        assert all(len(d.encode()) <= 64 for d in buttons)
+
+    @pytest.mark.anyio
+    async def test_model_without_ultra_has_five_and_ignores_a_saved_ultra(
+        self, tmp_path, monkeypatch
+    ):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        prefs = ChatPrefsStore(resolve_prefs_path(tmp_path / "prefs.json"))
+        await prefs.set_engine_override(
+            123, "codex", EngineOverrides(model="gpt-6-luna", reasoning="ultra")
+        )
+        ctx = _codex_page_ctx(tmp_path, monkeypatch)
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        assert "Model: <b>gpt-6-luna</b> (this chat)" in msg.text
+        assert "ultra isn't available for this model" in msg.text
+        assert "config:rs:ult" not in _buttons_data(msg)
+        assert "config:rs:max" in _buttons_data(msg)
+
+    @pytest.mark.anyio
+    async def test_read_failure_falls_back_to_the_usual_four(
+        self, tmp_path, monkeypatch
+    ):
+        ctx = _codex_page_ctx(tmp_path, monkeypatch, fail=True)
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        assert "Couldn't ask Codex which levels this model supports" in msg.text
+        assert "config:rs:max" not in _buttons_data(msg)
+        assert "config:rs:xhi" in _buttons_data(msg)
+
+    @pytest.mark.anyio
+    async def test_codex_default_when_config_sets_no_model(self, tmp_path, monkeypatch):
+        import dataclasses
+
+        from tests.test_codex_reads import fixture_catalogue
+        from untether.runners import codex_reads
+
+        catalogue = dataclasses.replace(
+            fixture_catalogue(), config=codex_reads.ConfigInfo(None, None, None)
+        )
+        ctx = _codex_page_ctx(tmp_path, monkeypatch)
+
+        async def get_catalogue(runner, cwd, **_kw):
+            return catalogue
+
+        monkeypatch.setattr(codex_reads, "get_catalogue", get_catalogue)
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        assert "Model: <b>gpt-6.2-sol</b> (Codex default)" in msg.text
+        assert "Current: <b>default (low)</b>" in msg.text
+
+    @pytest.mark.anyio
+    async def test_button_tap_never_reads(self, tmp_path, monkeypatch):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+
+        ctx = _codex_page_ctx(tmp_path, monkeypatch)
+        ctx.args_text = "rs:max"
+        ctx.text = "config:rs:max"
+        await ConfigCommand().handle(ctx)
+        assert ctx.catalogue_calls == []
+        prefs = ChatPrefsStore(resolve_prefs_path(tmp_path / "prefs.json"))
+        override = await prefs.get_engine_override(123, "codex")
+        assert override is not None and override.reasoning == "max"
+
+
 class TestReasoning:
     @pytest.mark.anyio
     async def test_reasoning_page_renders(self, tmp_path):
@@ -2220,25 +2509,36 @@ class TestReasoning:
                 )
 
     @pytest.mark.anyio
-    async def test_reasoning_set_max_rejected_for_codex(self, tmp_path):
-        """#309 regression: codex does not support `max`; manual callback_data
-        attempting `rs:max` against codex must be rejected, not silently
-        persisted."""
-        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+    async def test_reasoning_set_ultra_rejected_for_a_model_without_it(self, tmp_path):
+        """#309 regression, per model since #846: crafted `rs:ult` for a Codex
+        model whose catalogue entry has no `ultra` is rejected, not persisted."""
+        from untether.telegram.chat_prefs import shared_prefs_store
+        from untether.telegram.engine_overrides import EngineOverrides
 
+        _seed_codex_catalogue()
         state_path = tmp_path / "prefs.json"
+        # The command's own store: a second store can miss a write in the same mtime tick.
+        prefs = shared_prefs_store(state_path)
+        await prefs.set_engine_override(
+            123, "codex", EngineOverrides(model="gpt-6-luna")
+        )
         cmd = ConfigCommand()
         ctx = _make_ctx(
-            args_text="rs:max",
-            text="config:rs:max",
+            args_text="rs:ult",
+            text="config:rs:ult",
             config_path=state_path,
             default_engine="codex",
         )
         await cmd.handle(ctx)
-        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
         override = await prefs.get_engine_override(123, "codex")
-        # Either no override at all, or reasoning is None — but never `max`.
-        assert override is None or override.reasoning != "max"
+        assert override is not None and override.reasoning is None
+        # The same tap on a model that lists it is saved.
+        await prefs.set_engine_override(
+            123, "codex", EngineOverrides(model="gpt-6.1-sol")
+        )
+        await cmd.handle(ctx)
+        override = await prefs.get_engine_override(123, "codex")
+        assert override is not None and override.reasoning == "ultra"
 
     @pytest.mark.anyio
     async def test_reasoning_set_min_rejected_for_codex(self, tmp_path):
@@ -2305,7 +2605,9 @@ class TestReasoning:
         assert "minimal not supported" in text
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize("engine", ["claude", "codex", "antigravity"])
+    @pytest.mark.parametrize(
+        "engine", ["claude", "codex", "antigravity", "pi", "opencode"]
+    )
     async def test_reasoning_page_renders_every_allowed_level(self, tmp_path, engine):
         """Guards the `_LEVEL_BUTTON_MAP[level]` lookup against tuple edits."""
         from untether.telegram.engine_overrides import (
@@ -2327,12 +2629,88 @@ class TestReasoning:
             for d in _buttons_data(_last_edit_msg(ctx))
             if d.startswith("config:rs:") and d != "config:rs:clr"
         ]
-        assert len(level_buttons) == len(allowed_reasoning_levels(engine))
+        if engine == "codex":
+            # #846: no Codex catalogue here, so the usual four.
+            from untether.telegram.engine_overrides import CODEX_FALLBACK_LEVELS
+
+            assert len(level_buttons) == len(CODEX_FALLBACK_LEVELS)
+        elif engine == "antigravity":
+            # #1475: no agy runner here, so no probe: the usual three.
+            from untether.telegram.engine_overrides import AGY_FALLBACK_LEVELS
+
+            assert len(level_buttons) == len(AGY_FALLBACK_LEVELS)
+        else:
+            assert len(level_buttons) == len(allowed_reasoning_levels(engine))
 
     def test_reasoning_supported_engines_all_parametrised(self):
         from untether.telegram.engine_overrides import REASONING_SUPPORTED_ENGINES
 
-        assert set(REASONING_SUPPORTED_ENGINES) == {"claude", "codex", "antigravity"}
+        assert set(REASONING_SUPPORTED_ENGINES) == {
+            "claude",
+            "codex",
+            "antigravity",
+            "pi",
+            "opencode",
+        }
+
+    @pytest.mark.anyio
+    async def test_reasoning_page_pi_levels(self, tmp_path):
+        """#1519: Pi's own `--thinking` levels, including off and minimal."""
+        cmd = ConfigCommand()
+        ctx = _make_ctx(
+            args_text="rs",
+            text="config:rs",
+            config_path=tmp_path / "prefs.json",
+            default_engine="pi",
+        )
+        await cmd.handle(ctx)
+        msg = _last_edit_msg(ctx)
+        data = _buttons_data(msg)
+        assert "config:rs:off" in data
+        assert "config:rs:mini" in data
+        assert "config:rs:max" in data
+        assert "Thinking" in msg.text
+
+    @pytest.mark.anyio
+    async def test_reasoning_set_minimal_for_pi(self, tmp_path):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+
+        state_path = tmp_path / "prefs.json"
+        cmd = ConfigCommand()
+        ctx = _make_ctx(
+            args_text="rs:mini",
+            text="config:rs:mini",
+            config_path=state_path,
+            default_engine="pi",
+        )
+        await cmd.handle(ctx)
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        override = await prefs.get_engine_override(123, "pi")
+        assert override is not None and override.reasoning == "minimal"
+
+    @pytest.mark.anyio
+    async def test_reasoning_page_opencode_custom_variant(self, tmp_path):
+        """#1519: a provider-specific variant set via /reasoning shows as
+        current (not ignored), escaped, with the provider-specific note."""
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        state_path = tmp_path / "prefs.json"
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        await prefs.set_engine_override(
+            123, "opencode", EngineOverrides(reasoning="think<deep>")
+        )
+        cmd = ConfigCommand()
+        ctx = _make_ctx(
+            args_text="rs",
+            text="config:rs",
+            config_path=state_path,
+            default_engine="opencode",
+        )
+        await cmd.handle(ctx)
+        text = _last_edit_msg(ctx).text
+        assert "Current: <b>think&lt;deep&gt;</b>" in text
+        assert "depend on the provider and model" in text
 
     @pytest.mark.anyio
     async def test_reasoning_clear_returns_home(self, tmp_path):
@@ -2641,6 +3019,29 @@ class TestAntigravityEffortPage:
         assert calls == [None]
 
     @pytest.mark.anyio
+    async def test_1475_antigravity_reasoning_page_offers_xhigh(
+        self, tmp_path, monkeypatch
+    ):
+        """#1475: agy 1.5.25's default model (Gemini 4 Neon) takes xhigh, so
+        the page offers it, and a stored xhigh is kept and ticked."""
+        self._stub(
+            monkeypatch,
+            {
+                "adjustable": True,
+                "current": "high",
+                "available": ["low", "medium", "high", "xhigh"],
+            },
+        )
+        await self._set(tmp_path, reasoning="xhigh")
+        ctx = self._ctx(tmp_path)
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        assert "supports low, medium, high, xhigh" in msg.text
+        assert "config:rs:xhi" in _buttons_data(msg)
+        assert "config:rs:max" not in _buttons_data(msg)
+        assert "Current: <b>xhigh</b>" in msg.text
+
+    @pytest.mark.anyio
     async def test_antigravity_reasoning_page_filters_by_model(
         self, tmp_path, monkeypatch
     ):
@@ -2678,7 +3079,13 @@ class TestAntigravityEffortPage:
         ctx = self._ctx(tmp_path)
         await ConfigCommand().handle(ctx)
         msg = _last_edit_msg(ctx)
-        assert _buttons_labels(msg)[:3] == ["Low", "Medium", "High"]
+        assert _buttons_labels(msg) == [
+            "Low",
+            "Medium",
+            "High",
+            "Clear override",
+            "← Back",
+        ]
         assert (
             "Couldn't ask agy which levels this model supports — showing the"
             " usual three" in msg.text
@@ -2710,8 +3117,8 @@ class TestAntigravityEffortPage:
         assert override.model == "gemini-3.8-flash"
         assert override.permission_mode == "full"
         assert calls == []
-        # xhigh / max aren't agy levels: a crafted tap stores nothing.
-        await ConfigCommand().handle(self._ctx(tmp_path, "max"))
+        # ultra isn't an agy level: a crafted tap stores nothing.
+        await ConfigCommand().handle(self._ctx(tmp_path, "ult"))
         assert (await self._override(tmp_path)).reasoning == "high"
 
     def test_antigravity_model_hint_static(self):
@@ -2752,6 +3159,11 @@ class TestReasoningToasts:
     def test_toast_reasoning_minimal_removed(self):
         # #416: no toast for the retired `min` action.
         assert ConfigCommand.early_answer_toast("rs:min") is None
+
+    def test_toast_reasoning_pi_levels(self):
+        # #1519: Pi off / minimal.
+        assert ConfigCommand.early_answer_toast("rs:off") == "Reasoning: off"
+        assert ConfigCommand.early_answer_toast("rs:mini") == "Reasoning: minimal"
 
     def test_toast_reasoning_low(self):
         assert ConfigCommand.early_answer_toast("rs:low") == "Reasoning: low"
@@ -3886,6 +4298,22 @@ class TestCostUsage:
         assert "config:cu:su_off" in buttons
 
     @pytest.mark.anyio
+    async def test_cost_page_codex_mentions_no_5h_weekly(self, tmp_path):
+        """#1412 item 4: the subscription line is engine-neutral (Codex's
+        buckets aren't 5h/weekly)."""
+        ctx = _make_ctx(
+            args_text="cu",
+            text="config:cu",
+            config_path=tmp_path / "prefs.json",
+            default_engine="codex",
+        )
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        assert "Subscription usage" in msg.text
+        assert "5h" not in msg.text and "weekly" not in msg.text
+        assert "Show how much of your plan's usage limit is used." in msg.text
+
+    @pytest.mark.anyio
     async def test_cost_usage_page_renders_for_opencode(self, tmp_path):
         """OpenCode sees API cost but not subscription usage."""
         state_path = tmp_path / "prefs.json"
@@ -3907,14 +4335,15 @@ class TestCostUsage:
 
     @pytest.mark.anyio
     async def test_cost_usage_guard_unsupported_engine(self, tmp_path):
-        """Codex/Pi show guard message — no cost data available."""
+        """Pi shows the guard message — no cost data available (Codex has
+        subscription usage since #966)."""
         state_path = tmp_path / "prefs.json"
         cmd = ConfigCommand()
         ctx = _make_ctx(
             args_text="cu",
             text="config:cu",
             config_path=state_path,
-            default_engine="codex",
+            default_engine="pi",
         )
         await cmd.handle(ctx)
         msg = _last_edit_msg(ctx)
@@ -4096,15 +4525,27 @@ class TestCostUsage:
         assert "config:cu" in _buttons_data(msg)
 
     @pytest.mark.anyio
-    async def test_cost_usage_hidden_on_home_for_codex(self, tmp_path):
-        """Cost & usage button should NOT appear on home for Codex."""
+    async def test_cost_usage_shown_on_home_for_codex(self, tmp_path):
+        """#966: Codex has a subscription-usage footer, so Cost & usage shows
+        with the subscription toggle only (no API cost for Codex)."""
         state_path = tmp_path / "prefs.json"
         cmd = ConfigCommand()
         ctx = _make_ctx(config_path=state_path, default_engine="codex")
         await cmd.handle(ctx)
         msg = _last_send_msg(ctx)
-        assert "Cost & usage:" not in msg.text
-        assert "config:cu" not in _buttons_data(msg)
+        assert "Cost & usage:" in msg.text
+        assert "config:cu" in _buttons_data(msg)
+        ctx = _make_ctx(
+            args_text="cu",
+            text="config:cu",
+            config_path=state_path,
+            default_engine="codex",
+        )
+        await cmd.handle(ctx)
+        page = _last_edit_msg(ctx)
+        assert "Subscription usage" in page.text
+        assert "config:cu:su_on" in _buttons_data(page)
+        assert "config:cu:ac_off" not in _buttons_data(page)
 
     @pytest.mark.anyio
     async def test_cost_usage_hidden_on_home_for_pi(self, tmp_path):
@@ -5106,6 +5547,75 @@ class TestTriggersPagePerChat:
         assert "/webhooks/github" in text
         assert "auth=<i>hmac-sha256</i>" in text
         assert "untether" in text
+        assert "model=" not in text and "mode=" not in text
+
+    @pytest.mark.anyio
+    async def test_1122_webhook_row_shows_run_options(self, tmp_path):
+        from untether.triggers.manager import TriggerManager
+        from untether.triggers.settings import parse_trigger_config
+
+        cfg = parse_trigger_config(
+            {
+                "enabled": True,
+                "webhooks": [
+                    {
+                        "id": "qa",
+                        "path": "/hooks/qa",
+                        "auth": "none",
+                        "prompt_template": "x",
+                        "chat_id": 123,
+                        "engine": "claude",
+                        "permission_mode": "auto",
+                        "model": "sonnet",
+                        "reasoning": "low",
+                    },
+                ],
+            }
+        )
+        cmd = ConfigCommand()
+        ctx = _make_ctx(args_text="tg", text="config:tg", chat_id=123)
+        ctx.trigger_manager = TriggerManager(cfg)
+        await cmd.handle(ctx)
+        text = _last_edit_msg(ctx).text
+        (row,) = [line for line in text.splitlines() if line.startswith("<code>qa")]
+        assert "model=<i>sonnet</i> · effort=<i>low</i> · mode=<i>auto</i>" in row
+        assert "turns=" not in row and "limit=" not in row and "quiet" not in row
+
+    @pytest.mark.anyio
+    async def test_trigger_row_shows_run_budgets(self, tmp_path):
+        """#1412 item 13: #1125's budgets and #1220's quiet end show on the
+        row, only when set."""
+        from untether.triggers.manager import TriggerManager
+        from untether.triggers.settings import parse_trigger_config
+
+        cfg = parse_trigger_config(
+            {
+                "enabled": True,
+                "crons": [
+                    {
+                        "id": "nightly",
+                        "schedule": "0 3 * * *",
+                        "prompt": "x",
+                        "chat_id": 123,
+                        "engine": "claude",
+                        "max_turns": 5,
+                        "max_budget_usd": 0.5,
+                        "max_elapsed_s": 600,
+                        "quiet_unless_output": True,
+                    },
+                ],
+            }
+        )
+        cmd = ConfigCommand()
+        ctx = _make_ctx(args_text="tg", text="config:tg", chat_id=123)
+        ctx.trigger_manager = TriggerManager(cfg)
+        await cmd.handle(ctx)
+        text = _last_edit_msg(ctx).text
+        (row,) = [line for line in text.splitlines() if "nightly" in line]
+        assert (
+            "turns=<i>5</i> · budget=<i>$0.50</i> · limit=<i>600s</i> · <i>quiet</i>"
+            in row
+        )
 
     @pytest.mark.anyio
     async def test_filters_to_current_chat(self, tmp_path):
@@ -5201,7 +5711,7 @@ class TestTriggersPagePerChat:
         from untether.triggers.settings import parse_trigger_config
 
         history.init_history(tmp_path / "untether.toml")
-        history.record_fired("morning")
+        history.record_fired("cron", "morning")
 
         cfg = parse_trigger_config(
             {
@@ -5356,3 +5866,297 @@ def test_903_no_field_by_field_override_rebuilds():
         and re.search(r"\bEngineOverrides\(\s*\n\s*\w+=", path.read_text())
     ]
     assert offenders == []
+
+
+class TestStaleButtons1281:
+    """#1281: stale /config buttons never change another engine's setting,
+    and the toast says what actually happened."""
+
+    @pytest.mark.anyio
+    async def test_stale_claude_clear_keeps_codex_safe(self, tmp_path):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.commands.config import _LATE_TOASTS, _STALE_TOAST
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        state_path = tmp_path / "prefs.json"
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        await prefs.set_engine_override(
+            123, "codex", EngineOverrides(permission_mode="safe")
+        )
+        ctx = _make_ctx(
+            args_text="pm:clr",
+            text="config:pm:clr",
+            config_path=state_path,
+            default_engine="codex",
+            callback_query_id="cb-stale",
+        )
+        await ConfigCommand().handle(ctx)
+        override = await prefs.get_engine_override(123, "codex")
+        assert override is not None and override.permission_mode == "safe"
+        assert ConfigCommand.pop_late_toast("cb-stale") == _STALE_TOAST
+        # #1473: the stale page is left alone, not redrawn for Codex.
+        ctx.executor.edit.assert_not_called()
+        assert _LATE_TOASTS == {}
+
+    @pytest.mark.anyio
+    async def test_stale_codex_page_never_turns_into_claude_page_1473(self, tmp_path):
+        """#1473: Safe then Clear override on an old Codex page, chat now on
+        Claude in plan mode: both taps are stale and Claude keeps plan."""
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.commands.config import _STALE_TOAST
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        state_path = tmp_path / "prefs.json"
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        await prefs.set_engine_override(
+            123, "claude", EngineOverrides(permission_mode="plan")
+        )
+        for n, action in enumerate(("safe", "cxc")):
+            ctx = _make_ctx(
+                args_text=f"pm:{action}",
+                text=f"config:pm:{action}",
+                config_path=state_path,
+                default_engine="claude",
+                callback_query_id=f"cb-{n}",
+            )
+            await ConfigCommand().handle(ctx)
+            assert ConfigCommand.pop_late_toast(f"cb-{n}") == _STALE_TOAST
+            # Pre-fix the Safe tap redrew the message as Claude's page, whose
+            # Clear override (`pm:clr`) then cleared Claude's plan mode.
+            ctx.executor.edit.assert_not_called()
+        override = await prefs.get_engine_override(123, "claude")
+        assert override is not None and override.permission_mode == "plan"
+
+    @pytest.mark.anyio
+    async def test_stale_codex_safe_on_claude_stores_nothing(self, tmp_path):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.commands.config import _STALE_TOAST
+
+        state_path = tmp_path / "prefs.json"
+        ctx = _make_ctx(
+            args_text="pm:safe",
+            text="config:pm:safe",
+            config_path=state_path,
+            default_engine="claude",
+            callback_query_id="cb-1",
+        )
+        await ConfigCommand().handle(ctx)
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        assert await prefs.get_engine_override(123, "claude") is None
+        assert await prefs.get_engine_override(123, "codex") is None
+        assert ConfigCommand.pop_late_toast("cb-1") == _STALE_TOAST
+
+    @pytest.mark.anyio
+    async def test_valid_tap_toasts_the_change(self, tmp_path):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+
+        state_path = tmp_path / "prefs.json"
+        ctx = _make_ctx(
+            args_text="pm:safe",
+            text="config:pm:safe",
+            config_path=state_path,
+            default_engine="codex",
+            callback_query_id="cb-2",
+        )
+        await ConfigCommand().handle(ctx)
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        override = await prefs.get_engine_override(123, "codex")
+        assert override is not None and override.permission_mode == "safe"
+        assert ConfigCommand.pop_late_toast("cb-2") == "Approval policy: safe"
+
+    @pytest.mark.anyio
+    async def test_unavailable_engine_and_empty_triggers(self, tmp_path):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.commands.config import _STALE_TOAST
+
+        state_path = tmp_path / "prefs.json"
+        ctx = _make_ctx(
+            args_text="ag:pi",
+            text="config:ag:pi",
+            config_path=state_path,
+            callback_query_id="cb-3",
+        )
+        await ConfigCommand().handle(ctx)
+        prefs = ChatPrefsStore(resolve_prefs_path(state_path))
+        assert await prefs.get_default_engine(123) is None
+        assert ConfigCommand.pop_late_toast("cb-3") == _STALE_TOAST
+
+        ctx = _make_ctx(
+            args_text="tg:pause", text="config:tg:pause", callback_query_id="cb-4"
+        )
+        ctx.trigger_manager = MagicMock()
+        ctx.trigger_manager.cron_ids.return_value = []
+        ctx.trigger_manager.webhook_count = 0
+        ctx.trigger_manager.is_paused = False
+        await ConfigCommand().handle(ctx)
+        ctx.trigger_manager.pause.assert_not_called()
+        assert ConfigCommand.pop_late_toast("cb-4") == "No crons or webhooks to pause"
+
+    def test_only_state_dependent_changes_defer(self):
+        assert ConfigCommand.defers_answer("pm:safe")
+        assert ConfigCommand.defers_answer("ag:codex")
+        assert ConfigCommand.defers_answer("tg:pause")
+        assert not ConfigCommand.defers_answer("pm")
+        assert not ConfigCommand.defers_answer("vb:on")
+
+
+def test_ultra_tap_has_a_toast() -> None:
+    """#846: every Reasoning button confirms what it set."""
+    assert ConfigCommand.early_answer_toast("rs:ult") == "Reasoning: ultra"
+
+
+# --- #423: Web search page (Codex) -----------------------------------------
+
+
+def _ws_ctx(tmp_path, monkeypatch, args: str = "ws", catalogue=None) -> MagicMock:
+    from tests.test_codex_reads import fixture_catalogue
+    from untether.runners import codex_reads
+    from untether.runners.codex import CodexRunner
+
+    reads_seen: list[object] = []
+
+    async def get_catalogue(runner, cwd):
+        reads_seen.append(cwd)
+        return catalogue or fixture_catalogue()
+
+    monkeypatch.setattr(codex_reads, "get_catalogue", get_catalogue)
+    ctx = _make_ctx(
+        args_text=args,
+        text=f"config:{args}",
+        config_path=tmp_path / "prefs.json",
+        default_engine="codex",
+    )
+    ctx.runtime.resolve_runner.return_value.runner = CodexRunner(
+        codex_cmd="codex", extra_args=[]
+    )
+    ctx.runtime.resolve_run_cwd.return_value = None
+    ctx.reads_seen = reads_seen
+    return ctx
+
+
+class TestWebSearch:
+    @pytest.mark.anyio
+    async def test_page_states_and_buttons(self, tmp_path, monkeypatch):
+        ctx = _ws_ctx(tmp_path, monkeypatch)
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        assert "<b>🌐 Web search</b>" in msg.text
+        assert "Current: <b>Codex default</b>" in msg.text
+        # Off can't stop ChatGPT app connectors from browsing; the page says so.
+        assert "ChatGPT apps" in msg.text
+        assert [d for d in _buttons_data(msg) if d.startswith("config:ws:")] == [
+            "config:ws:def",
+            "config:ws:live",
+            "config:ws:off",
+        ]
+        assert ctx.reads_seen  # read on page open
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("action", "stored", "label"),
+        [("live", True, "live"), ("off", False, "off"), ("def", None, "Codex default")],
+    )
+    async def test_taps_store_and_never_read(
+        self, tmp_path, monkeypatch, action, stored, label
+    ):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        prefs = ChatPrefsStore(resolve_prefs_path(tmp_path / "prefs.json"))
+        await prefs.set_engine_override(
+            123, "codex", EngineOverrides(web_search=True, model="m")
+        )
+        ctx = _ws_ctx(tmp_path, monkeypatch, args=f"ws:{action}")
+        await ConfigCommand().handle(ctx)
+        assert ctx.reads_seen == []
+        override = await prefs.get_engine_override(123, "codex")
+        assert override is not None and override.web_search is stored
+        home = _last_edit_msg(ctx) if ctx.executor.edit.called else _last_send_msg(ctx)
+        assert f"Web search: <b>{label}</b>" in home.text
+        assert ConfigCommand.early_answer_toast(f"ws:{action}") is not None
+
+    @pytest.mark.anyio
+    async def test_hidden_when_the_provider_cannot_search(self, tmp_path, monkeypatch):
+        import dataclasses
+
+        from tests.test_codex_reads import fixture_catalogue, seed_catalogue
+
+        no_search = dataclasses.replace(fixture_catalogue(), web_search_supported=False)
+        ctx = _ws_ctx(tmp_path, monkeypatch, catalogue=no_search)
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        assert "has no web search" in msg.text
+        assert not [d for d in _buttons_data(msg) if d.startswith("config:ws:")]
+        # Home: shown with no cached read, hidden once a read says no search.
+        home = _make_ctx(config_path=tmp_path / "prefs.json", default_engine="codex")
+        await ConfigCommand().handle(home)
+        assert "config:ws" in _buttons_data(_last_send_msg(home))
+        from untether.runners import codex_reads
+
+        seed_catalogue()
+        key = next(iter(codex_reads._CATALOGUE.values))
+        at, _ = codex_reads._CATALOGUE.values[key]
+        codex_reads._CATALOGUE.values[key] = (at, no_search)
+        home = _make_ctx(config_path=tmp_path / "prefs.json", default_engine="codex")
+        await ConfigCommand().handle(home)
+        assert "config:ws" not in _buttons_data(_last_send_msg(home))
+        assert "Web search:" not in _last_send_msg(home).text
+
+    @pytest.mark.anyio
+    async def test_managed_policy_limits_the_choices(self, tmp_path, monkeypatch):
+        import dataclasses
+
+        from tests.test_codex_reads import fixture_catalogue
+
+        managed = dataclasses.replace(
+            fixture_catalogue(), web_search_allowed=("disabled", "cached")
+        )
+        ctx = _ws_ctx(tmp_path, monkeypatch, catalogue=managed)
+        await ConfigCommand().handle(ctx)
+        assert [
+            d for d in _buttons_data(_last_edit_msg(ctx)) if d.startswith("config:ws:")
+        ] == ["config:ws:def", "config:ws:off"]
+
+    @pytest.mark.anyio
+    async def test_other_engines_get_the_guard(self, tmp_path):
+        ctx = _make_ctx(
+            args_text="ws",
+            text="config:ws",
+            config_path=tmp_path / "prefs.json",
+            default_engine="claude",
+        )
+        await ConfigCommand().handle(ctx)
+        assert "Available for Codex." in _last_edit_msg(ctx).text
+        home = _make_ctx(config_path=tmp_path / "prefs.json", default_engine="claude")
+        await ConfigCommand().handle(home)
+        assert "config:ws" not in _buttons_data(_last_send_msg(home))
+
+
+# ---------------------------------------------------------------------------
+# #1528: a typed /config waits for an earlier settings change to land. Since
+# #1539 the dispatch does the wait for every typed settings command
+# (tests/test_settings_barrier.py); the handler itself never waits.
+# ---------------------------------------------------------------------------
+
+
+class TestSettingsBarrier:
+    @pytest.mark.anyio
+    async def test_config_tap_does_not_wait(self, tmp_path):
+        import anyio
+
+        from untether.telegram import settings_barrier
+
+        release = anyio.Event()
+        ctx = _make_ctx(
+            args_text="home",
+            text="config:home",
+            config_path=tmp_path / "prefs.json",
+            callback_query_id="cb-1",
+        )
+        ctx.message.message_id = 21
+        async with anyio.create_task_group() as tg:
+            settings_barrier.start_soon(tg, 123, 20, release.wait)
+            with anyio.fail_after(1):
+                await ConfigCommand().handle(ctx)
+            ctx.executor.edit.assert_called_once()
+            release.set()

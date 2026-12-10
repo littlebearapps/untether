@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -12,6 +13,7 @@ from ...context import RunContext
 from ...directives import DirectiveError
 from ...logging import get_logger
 from ...transport_runtime import ResolvedMessage
+from ...utils.error_display import DIRECTIVE_NEXT_STEP, RUN_CWD_NEXT_STEP, error_reply
 from ..context import _format_context
 from ..files import (
     PathAccess,
@@ -42,6 +44,8 @@ logger = get_logger(__name__)
 
 FILE_PUT_USAGE = "usage: `/file put <path>`"
 FILE_GET_USAGE = "usage: `/file get <path>`"
+# #1365: a caption prompt whose file couldn't be saved is never run.
+PROMPT_NOT_SENT = "your message wasn't sent either. Send the file again with it."
 
 
 @dataclass(slots=True)
@@ -211,7 +215,7 @@ async def _prepare_file_put_plan(
             chat_id=msg.chat_id,
         )
     except DirectiveError as exc:
-        await reply(text=f"error:\n{exc}")
+        await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
         return None
     topic_key = _topic_key(msg, cfg) if topic_store is not None else None
     await _maybe_update_topic_context(
@@ -225,9 +229,12 @@ async def _prepare_file_put_plan(
         await reply(text="no project context available for file upload.")
         return None
     try:
-        run_root = cfg.runtime.resolve_run_cwd(resolved.context)
+        # #1298: off the event loop (a branch context may add a worktree).
+        run_root = await anyio.to_thread.run_sync(
+            cfg.runtime.resolve_run_cwd, resolved.context
+        )
     except ConfigError as exc:
-        await reply(text=f"error:\n{exc}")
+        await reply(text=error_reply(exc, RUN_CWD_NEXT_STEP, keep_paths=True))
         return None
     if run_root is None:
         await reply(text="no project context available for file upload.")
@@ -281,7 +288,7 @@ async def _save_document_payload(
             name=name,
             rel_path=None,
             size=None,
-            error="failed to fetch file metadata.",
+            error="couldn't get the file from Telegram, so it wasn't saved.",
         )
     file_path = file_info.file_path
     name = default_upload_name(document.file_name, file_path)
@@ -340,7 +347,7 @@ async def _save_document_payload(
             name=name,
             rel_path=None,
             size=None,
-            error="failed to download file.",
+            error="couldn't download the file from Telegram, so it wasn't saved.",
         )
     if len(payload) > cfg.files.max_upload_bytes:
         return _FilePutResult(
@@ -643,7 +650,7 @@ async def _handle_file_get(
             chat_id=msg.chat_id,
         )
     except DirectiveError as exc:
-        await reply(text=f"error:\n{exc}")
+        await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
         return
     topic_key = _topic_key(msg, cfg) if topic_store is not None else None
     await _maybe_update_topic_context(
@@ -657,9 +664,12 @@ async def _handle_file_get(
         await reply(text="no project context available for file download.")
         return
     try:
-        run_root = cfg.runtime.resolve_run_cwd(resolved.context)
+        # #1298: off the event loop (a branch context may add a worktree).
+        run_root = await anyio.to_thread.run_sync(
+            cfg.runtime.resolve_run_cwd, resolved.context
+        )
     except ConfigError as exc:
-        await reply(text=f"error:\n{exc}")
+        await reply(text=error_reply(exc, RUN_CWD_NEXT_STEP, keep_paths=True))
         return
     if run_root is None:
         await reply(text="no project context available for file download.")
@@ -685,13 +695,17 @@ async def _handle_file_get(
     if target.is_dir():
         try:
             # Walk and deny-check the real path; keep the requested names
-            # in the archive (#390 D5b).
-            payload = zip_directory(
-                check.root,
-                check.rel,
-                cfg.files.deny_globs,
-                max_bytes=cfg.files.max_download_bytes,
-                arc_prefix=rel_path,
+            # in the archive (#390 D5b). Off the event loop: walking and
+            # deflating up to the cap stalls every chat otherwise (#1298).
+            payload = await anyio.to_thread.run_sync(
+                partial(
+                    zip_directory,
+                    check.root,
+                    check.rel,
+                    cfg.files.deny_globs,
+                    max_bytes=cfg.files.max_download_bytes,
+                    arc_prefix=rel_path,
+                )
             )
         except ZipTooLargeError:
             await reply(text="file is too large to send.")

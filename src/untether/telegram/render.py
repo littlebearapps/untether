@@ -8,6 +8,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from markdown_it import MarkdownIt
+from markdown_it.common.normalize_url import validateLink
 from markdown_it.rules_inline.state_inline import StateInline
 from markdown_it.token import Token
 from sulguk import transform_html
@@ -103,8 +104,19 @@ else:
         "linkify-it-py not available — URLs will not be auto-linked"
     )
     _MD_RENDERER = MarkdownIt("commonmark", {"html": False})
+
+
+def _validate_link(url: str) -> bool:
+    # #1250: parse file: links too, so _sanitise_entities shows the label as code.
+    return url.strip().lower().startswith("file:") or validateLink(url)
+
+
+_MD_RENDERER.validateLink = _validate_link
 _BULLET_RE = re.compile(r"(?m)^(\s*)•")
-_FENCE_RE = re.compile(r"^(?P<indent>[ \t]*)(?P<fence>[`~]{3,})(?P<info>.*)$")
+# CommonMark opener: 0-3 spaces, then 3+ backticks (no backtick in the info) or 3+ tildes.
+_FENCE_RE = re.compile(
+    r"^(?P<indent> {0,3})(?P<fence>`{3,}(?=[^`]*$)|~{3,})(?P<info>.*)$"
+)
 _ORDERED_ITEM_RE = re.compile(r"^(?P<indent>[ \t]{0,3})(?P<marker>\d+[.)])\s+")
 _UNORDERED_ITEM_RE = re.compile(r"^(?P<indent>[ \t]{0,3})[-+*]\s+")
 
@@ -681,8 +693,20 @@ def _render_html(md: str) -> str:
     return _MD_RENDERER.renderer.render(tokens, _MD_RENDERER.options, env)
 
 
+# #1221: lxml (under sulguk) raises ValueError on XML-illegal characters, and
+# tool output carries them (direnv's `\x1b[m`). Drop ANSI CSI sequences whole,
+# then any stray C0 control (bar tab/LF/CR), lone surrogate or U+FFFE/U+FFFF.
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_XML_ILLEGAL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _strip_control_chars(md: str) -> str:
+    return _XML_ILLEGAL_RE.sub("", _ANSI_CSI_RE.sub("", md))
+
+
 def render_markdown(md: str) -> tuple[str, list[dict[str, Any]]]:
-    html = _render_html(_normalize_nested_list_markers(md or ""))
+    md = _strip_control_chars(md or "")
+    html = _render_html(_normalize_nested_list_markers(md))
     rendered = transform_html(html)
 
     text = _BULLET_RE.sub(r"\1-", rendered.text)
@@ -880,14 +904,27 @@ def _split_block(
 
 
 def _update_fence_state(line: str, state: _FenceState | None) -> _FenceState | None:
-    match = _FENCE_RE.match(line)
-    if match is None:
-        return state
-    fence = match.group("fence")
-    indent = match.group("indent")
+    """Track a top-level fenced block the way CommonMark does (#1249), for
+    closing and reopening a fence across chunk splits.
+
+    shortcut: a fence inside a list item or blockquote isn't reopened in its
+    container after a split; model containers here if that shows up. The
+    footer check (`_close_open_fence`) asks markdown-it, so it isn't affected.
+    """
     if state is None:
-        return _FenceState(fence=fence, indent=indent, header=line)
-    if fence[0] == state.fence[0] and len(fence) >= len(state.fence):
+        match = _FENCE_RE.match(line)
+        if match is None:
+            return None
+        return _FenceState(
+            fence=match.group("fence"), indent=match.group("indent"), header=line
+        )
+    # Closer: 0-3 spaces, a run of the opener's char at least as long, then
+    # only whitespace (so ```sh inside a ``` block is content, not a closer).
+    rest = line.lstrip(" ")
+    if len(line) - len(rest) > 3:
+        return state
+    run = len(rest) - len(rest.lstrip(state.fence[0]))
+    if run >= len(state.fence) and not rest[run:].strip():
         return None
     return state
 
@@ -906,6 +943,24 @@ def _ensure_trailing_newline(text: str) -> str:
 
 def _close_fence_chunk(text: str, state: _FenceState) -> str:
     return _ensure_trailing_newline(text) + f"{state.indent}{state.fence}\n"
+
+
+# A line no answer contains, standing in for the footer.
+_FOOTER_PROBE = "\ufdd0footer"
+
+
+def _close_open_fence(text: str) -> str:
+    """Close a fence the body leaves open, so the footer isn't code (#1249).
+
+    markdown-it decides (#1271): a fence in a list item or blockquote ends
+    with its container, so only one that would take in the footer is closed.
+    """
+    tokens = _MD_RENDERER.parse(f"{text}\n\n{_FOOTER_PROBE}")
+    for token in tokens:
+        if token.type == "fence" and _FOOTER_PROBE in token.content:
+            # The footer line ends every container, so this fence is top-level.
+            return _ensure_trailing_newline(text) + f"{token.markup}\n"
+    return text
 
 
 def _reopen_fence_prefix(state: _FenceState) -> str:
@@ -961,9 +1016,10 @@ def trim_body(body: str | None, *, max_chars: int = MAX_BODY_CHARS) -> str | Non
 
 
 def prepare_telegram(parts: MarkdownParts) -> tuple[str, list[dict[str, Any]]]:
+    trimmed_body = trim_body(parts.body, max_chars=MAX_BODY_CHARS)
     trimmed = MarkdownParts(
         header=parts.header or "",
-        body=trim_body(parts.body, max_chars=MAX_BODY_CHARS),
+        body=trimmed_body and _close_open_fence(trimmed_body),
         footer=parts.footer,
     )
     return render_markdown(assemble_markdown_parts(trimmed))
@@ -975,6 +1031,8 @@ def prepare_telegram_multi(
     body = parts.body
     if body is not None and not body.strip():
         body = None
+    if body is not None:
+        body = _close_open_fence(body)
     body_chunks = split_markdown_body(body, max_body_chars) if body is not None else []
     if not body_chunks:
         body_chunks = [""]

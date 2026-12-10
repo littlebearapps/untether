@@ -5,9 +5,14 @@ from typing import TYPE_CHECKING, NamedTuple
 from ...context import RunContext
 from ...logging import get_logger
 from ...markdown import MarkdownParts
-from ...runner_bridge import RunningTasks, running_task_is_idle_after_result
+from ...runner_bridge import (
+    RunningTasks,
+    running_task_is_delivered_teardown,
+    running_task_is_idle_after_result,
+)
 from ...transport import RenderedMessage, SendOptions
 from ...transport_runtime import TransportRuntime
+from ...utils.error_display import error_reply
 from ..chat_prefs import ChatPrefsStore
 from ..chat_sessions import ChatSessionStore
 from ..context import (
@@ -73,6 +78,7 @@ def _cancel_chat_tasks_counted(
     """
     cancelled = 0
     idle = 0
+    delivered = 0
     skipped: set[int] = set()
     if running_tasks:
         for ref, task in running_tasks.items():
@@ -82,11 +88,16 @@ def _cancel_chat_tasks_counted(
                 # #776: a live run sits under several refs — count it once.
                 skipped.add(id(task))
                 continue
+            task.cancel_requested.set()
+            if running_task_is_delivered_teardown(task):
+                # #1372: its answer is out and only the process is exiting,
+                # so the reply mustn't claim a cancel (#1176's /cancel rule).
+                delivered += 1
+                continue
             if running_task_is_idle_after_result(task):
                 idle += 1
-            task.cancel_requested.set()
             cancelled += 1
-    if cancelled or skipped:
+    if cancelled or skipped or delivered:
         logger.info(
             "new.cancel_scope",
             chat_id=chat_id,
@@ -94,6 +105,7 @@ def _cancel_chat_tasks_counted(
             scoped=thread_filter is not None,
             cancelled=cancelled,
             idle=idle,
+            delivered_teardown=delivered,
             skipped_other_threads=len(skipped),
         )
     # #1157: messages waiting on a first run that hasn't reported its
@@ -197,12 +209,16 @@ async def _handle_ctx_command(
         )
         if error is not None:
             await reply(
-                text=f"error:\n{error}\n{_usage_ctx_set(chat_project=chat_project)}",
+                text=error_reply(
+                    error,
+                    _usage_ctx_set(chat_project=chat_project),
+                    keep_paths=True,
+                ),
             )
             return
         if context is None:
             await reply(
-                text=f"error:\n{_usage_ctx_set(chat_project=chat_project)}",
+                text=f"\N{CROSS MARK} {_usage_ctx_set(chat_project=chat_project)}",
             )
             return
         await store.set_context(*tkey, context)
@@ -321,11 +337,13 @@ async def _handle_chat_ctx_command(
         )
         if error is not None:
             await reply(
-                text=f"error:\n{error}\n{_usage_ctx_set(chat_project=None)}",
+                text=error_reply(
+                    error, _usage_ctx_set(chat_project=None), keep_paths=True
+                ),
             )
             return
         if context is None:
-            await reply(text=f"error:\n{_usage_ctx_set(chat_project=None)}")
+            await reply(text=f"\N{CROSS MARK} {_usage_ctx_set(chat_project=None)}")
             return
         await chat_prefs.set_context(msg.chat_id, context)
         logger.info(
@@ -378,6 +396,21 @@ def _cancel_for_new(
     return cancelled
 
 
+async def _retire_plan_cards(
+    cfg: TelegramBridgeConfig, msg: TelegramIncomingMessage
+) -> None:
+    """#1474: ``/new`` leaves no plan card that can still be approved (an
+    Approve would resume the old thread). Same scope as ``/new``'s cancel."""
+    from ...runner import RETIRED_CARDS_KEY
+    from ...runner_bridge import _retire_review_cards
+    from ...utils import antigravity_plan
+
+    ids = antigravity_plan.supersede_chat(msg.chat_id, thread_filter_for(msg))
+    if ids:
+        retired = antigravity_plan.retire(ids, "closed")
+        await _retire_review_cards(cfg.exec_cfg.transport, {RETIRED_CARDS_KEY: retired})
+
+
 def _cleared_label(cancelled: _CancelCounts) -> str:
     label = _cancelled_label(cancelled)
     return f"{label} and cleared" if label else "cleared"
@@ -407,6 +440,7 @@ async def _handle_new_command(
         await reply(text="this command only works inside a topic.")
         return
     cancelled = _cancel_for_new(msg, running_tasks)
+    await _retire_plan_cards(cfg, msg)
     await store.clear_sessions(*tkey)
     await reply(
         text=f"\N{BROOM} {_cleared_label(cancelled)} stored sessions for this topic."
@@ -422,6 +456,7 @@ async def _handle_chat_new_command(
 ) -> None:
     reply = make_reply(cfg, msg)
     cancelled = _cancel_for_new(msg, running_tasks)
+    await _retire_plan_cards(cfg, msg)
     if session_key is None and not cancelled.cancelled:
         await reply(text="no stored sessions to clear for this chat.")
         return
@@ -463,7 +498,8 @@ async def _handle_topic_command(
     )
     if error is not None or context is None:
         usage = _usage_topic(chat_project=chat_project)
-        text = f"error:\n{error}\n{usage}" if error else usage
+        # #1439: the same shape as every other command's error reply.
+        text = error_reply(error, usage, keep_paths=True) if error else usage
         await reply(text=text)
         return
     title = _topic_title(runtime=cfg.runtime, context=context)

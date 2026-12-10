@@ -38,6 +38,24 @@ class EngineRunOptions:
     # inherited from the chat or TOML look identical; only the agy runner
     # reads this, so unattended runs never inherit Full access.
     trigger_permission_mode: str | None = None
+    # #1118: a trigger's own Claude allowlist; replaces the engine-wide
+    # `allowed_tools` for that run (``()`` = send no ``--allowedTools``).
+    # ``None`` keeps the engine config. Only ClaudeRunner reads it.
+    allowed_tools: tuple[str, ...] | None = None
+    # #1121: a trigger's own Claude Code agent (``--agent=<name>``) for that
+    # run only. Only ClaudeRunner reads it.
+    agent: str | None = None
+    # #423: Codex's `web_search` per chat — True = "live", False = "disabled",
+    # None = Codex's own config (default "cached"). Only the Codex runners
+    # read it.
+    web_search: bool | None = None
+    # #1125: a trigger's run budgets. Claude passes ``--max-turns`` /
+    # ``--max-budget-usd`` (per query) and the bridge checks both across a
+    # live session's turns; Antigravity maps ``max_elapsed_s`` to
+    # ``--print-timeout``; the bridge enforces it for every engine.
+    max_turns: int | None = None
+    max_budget_usd: float | None = None
+    max_elapsed_s: int | None = None
 
 
 # Permission modes the Claude Code CLI accepts for ``--permission-mode``.
@@ -120,9 +138,25 @@ ANTIGRAVITY_PERMISSION_MODES: frozenset[str] = frozenset(
     {"workspace", "ask", "plan", "full"}
 )
 
+# Codex tiers (#421, #963): exec runs Full auto (``auto``, stored as None by
+# /config) or Safe; app-server adds three that prompt (Ask me, Ask before
+# writes, Auto-review) and Plan first (``plan`` / ``plan-auto``, #965). An
+# app-server-only mode on exec is refused before spawn
+# (``runners/codex.py``); an unknown stored mode fails closed to
+# read-only on app-server and open on exec (webhooks: safe, #1142).
+CODEX_PERMISSION_MODES_EXEC: frozenset[str] = frozenset({"auto", "safe"})
+CODEX_APP_SERVER_ONLY_MODES: frozenset[str] = frozenset(
+    {"ask", "ask-writes", "review", "plan", "plan-auto"}
+)
+CODEX_PLAN_MODES: frozenset[str] = frozenset({"plan", "plan-auto"})
+CODEX_PERMISSION_MODES_APP_SERVER: frozenset[str] = (
+    CODEX_PERMISSION_MODES_EXEC | CODEX_APP_SERVER_ONLY_MODES
+)
+
 VALID_PERMISSION_MODES_BY_ENGINE: dict[str, frozenset[str]] = {
     "claude": CLAUDE_CLI_PERMISSION_MODES | {CLAUDE_PLAN_AUTO_MODE},
     "antigravity": ANTIGRAVITY_PERMISSION_MODES,
+    "codex": CODEX_PERMISSION_MODES_APP_SERVER,
 }
 
 
@@ -176,9 +210,10 @@ def is_claude_prompting_mode(mode: str | None) -> bool:
     mode.  See docs/findings/2026-08-13-claude-permission-modes.md.
     **Probe G no longer holds on CLI 2.1.285**: plan mode raises a
     ``can_use_tool`` (``decision_reason_type: "mode"``) for a non-plan-file
-    ``Write`` instead of blocking it, and this classification lets stage 6
-    approve it — see the 2026-09-30 findings addenda (#383, §Q3a). Open
-    issue; not changed by #751.
+    ``Write`` instead of blocking it (2026-09-30 findings, #383, §Q3a). Plan
+    stays non-prompting here; since #882 stage 6 routes ``mode`` requests and
+    no-reason non-research tools in plan to buttons
+    (``runners/claude.py`` ``_autonomous_ask_reason``).
 
     ``auto``, ``dontAsk`` and ``bypassPermissions`` are False because each
     resolves permissions elsewhere: ``auto`` at the stage-4 classifier,

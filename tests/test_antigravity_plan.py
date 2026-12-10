@@ -178,7 +178,11 @@ def test_note_plan_write_keeps_write_targets_only() -> None:
     plan_mod.note_plan_write(writes, "write_to_file", None)
     plan_mod.note_plan_write(writes, "write_to_file", {"TargetFile": "/c.md"})
     plan_mod.note_plan_write(writes, "replace_file_content", {"TargetFile": "/d.md"})
-    assert writes == ["/c.md", "/d.md"]
+    # #1272: agy 1.5.x ``write_file`` / ``edit_file`` with ``Path``.
+    plan_mod.note_plan_write(writes, "read_file", {"Path": "/e.md"})
+    plan_mod.note_plan_write(writes, "write_file", {"Path": "/f.md"})
+    plan_mod.note_plan_write(writes, "edit_file", {"Path": "/g.md"})
+    assert writes == ["/c.md", "/d.md", "/f.md", "/g.md"]
     for i in range(100):
         plan_mod.note_plan_write(writes, "write_to_file", {"TargetFile": f"/{i}"})
     assert len(writes) == 32
@@ -394,6 +398,23 @@ def test_plan_turn_posts_the_plan_and_a_card(home: Path, run_vars: RunContext) -
     assert "antigravity.plan.card" in events_seen
 
 
+def test_1272_plan_turn_with_agy_15_tool_names(home: Path) -> None:
+    """agy 1.5.x writes the plan with ``write_file`` (``Path``): the card
+    still comes (the same turn as ``context_turn``, renamed as 1.5.12 does)."""
+    lines = [
+        ln.replace('"write_to_file"', '"write_file"')
+        .replace('"view_file"', '"read_file"')
+        .replace('"TargetFile"', '"Path"')
+        .replace('"AbsolutePath"', '"Path"')
+        for ln in _lines("context_turn")
+    ]
+    _write_plan(home)
+    events, _ = _replay(lines, options=PLAN)
+    done = _completed(events)
+    assert done.answer.startswith(f"📋 **Plan** — `{PLAN_NAME}`")
+    assert review_card(done.usage) is not None
+
+
 def test_plan_turn_without_a_plan_is_an_ordinary_answer(home: Path) -> None:
     with structlog.testing.capture_logs() as logs:
         events, _ = _replay(_lines("context_turn"), options=PLAN)  # no file
@@ -542,7 +563,7 @@ def test_append_review_card_adds_a_trailing_message_with_buttons() -> None:
     buttons = plan_mod.keyboard("abc")
     usage = {REVIEW_CARD_KEY: {"text": "card", "buttons": buttons}}
     base = RenderedMessage(text="final", extra={"entities": []})
-    out = _append_review_card(base, usage)
+    out = _append_review_card(base, usage, None)
     (chunk,) = out.extra["followups"]
     assert chunk.text == "card"
     assert chunk.extra["reply_markup"] == {"inline_keyboard": buttons}
@@ -550,12 +571,12 @@ def test_append_review_card_adds_a_trailing_message_with_buttons() -> None:
     split = RenderedMessage(
         text="one", extra={"followups": [RenderedMessage(text="two")]}
     )
-    out = _append_review_card(split, usage)
+    out = _append_review_card(split, usage, None)
     assert [m.text for m in out.extra["followups"]] == ["two", "card"]
     for bad in (None, {}, {REVIEW_CARD_KEY: {"text": "x"}}, {REVIEW_CARD_KEY: "x"}):
-        assert _append_review_card(base, bad) is base
+        assert _append_review_card(base, bad, None) is base
     bad_rows = {REVIEW_CARD_KEY: {"text": "x", "buttons": [[]]}}
-    assert _append_review_card(base, bad_rows) is base
+    assert _append_review_card(base, bad_rows, None) is base
 
 
 def test_unattended_footer_uses_the_engines_hint(
@@ -818,9 +839,12 @@ async def test_bridge_edits_a_retired_card_it_posted() -> None:
     from untether.transport import MessageRef
 
     usage = {REVIEW_CARD_KEY: {"id": "old1", "text": "card", "buttons": [[{}]]}}
-    chunk = _append_review_card(RenderedMessage(text="f"), usage).extra["followups"][0]
+    transport = FakeTransport()
+    chunk = _append_review_card(RenderedMessage(text="f"), usage, transport)
+    chunk = chunk.extra["followups"][0]
     card_ref = MessageRef(channel_id=123, message_id=77, thread_id=None)
-    chunk.extra["on_sent"](card_ref)  # what the Telegram transport does
+    await chunk.extra["on_sent"](card_ref)  # what the Telegram transport does
+    assert transport.edit_calls == []  # not retired: only its ref is kept
 
     runner = ScriptRunner(
         [
@@ -838,7 +862,6 @@ async def test_bridge_edits_a_retired_card_it_posted() -> None:
         engine="antigravity",
         resume_value=CID,
     )
-    transport = FakeTransport()
     cfg = ExecBridgeConfig(
         transport=transport, presenter=MarkdownPresenter(), final_notify=True
     )
@@ -902,6 +925,37 @@ def test_early_toast_claims_for_the_tap_and_release_frees_it() -> None:
         "This plan has expired"
     )
     assert cmd.early_answer_toast("bogus:x") is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("decision", "toast", "words"),
+    [
+        ("superseded", "A newer plan replaced this one", "Replaced by a newer plan"),
+        ("closed", "This plan is no longer current", "No longer current"),
+    ],
+)
+async def test_1506_a_retired_cards_tap_matches_how_it_closed(
+    decision: str, toast: str, words: str
+) -> None:
+    """#1506: a card /new closed says "no longer current" on a tap, not
+    "a newer plan replaced this one"."""
+    plan = _register()
+    ids = plan_mod.supersede(CID)
+    assert plan_mod.retire(ids, decision)
+    cmd = AntigravityPlanCommand
+    rid = plan.request_id
+    assert cmd.early_answer_toast(f"approve:{rid}", channel_id=4242) == toast
+    assert (
+        cmd.early_answer_toast(f"approve:{rid}", channel_id=4242, claim_owner="a")
+        == toast
+    )
+    executor = _Executor()
+    assert await cmd().handle(_ctx("approve", rid, executor=executor)) is None
+    assert executor.enqueued == []
+    ((_, card),) = executor.edits
+    assert words in card.text
+    assert card.extra["reply_markup"] == {"inline_keyboard": []}
 
 
 def test_only_the_originator_may_answer_when_configured() -> None:
@@ -1000,6 +1054,62 @@ async def test_planmode_antigravity_on_off_show_clear(tmp_path: Path) -> None:
     assert stored == "plan"
     text, stored = await _planmode(tmp_path, "clear")
     assert stored is None and "override cleared" in text
+
+
+@pytest.mark.anyio
+async def test_1373_settings_commands_read_the_shared_store(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """While the prefs file can't be read, /planmode shows the last good
+    state (what runs use) and a change says it wasn't saved."""
+    import os
+
+    from untether.telegram.chat_prefs import (
+        ChatPrefsNotSaved,
+        resolve_prefs_path,
+        shared_prefs_store,
+    )
+
+    await _planmode(tmp_path, "on")
+    path = resolve_prefs_path(tmp_path / "untether.toml")
+    good = path.read_bytes()
+    runs = shared_prefs_store(tmp_path / "untether.toml")  # the loop's store
+    assert (
+        await runs.get_engine_override(100, "antigravity")
+    ).permission_mode == "plan"
+
+    real_read = Path.read_bytes
+
+    def failing_read(self):
+        if self == path:
+            raise PermissionError(13, "Permission denied")
+        return real_read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", failing_read)
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+    from tests.test_command_engine_gates import FakeCommandContext, FakeTransportRuntime
+    from untether.telegram.commands.planmode import PlanModeCommand
+
+    def ctx(args: str):
+        return FakeCommandContext(
+            args_text=args,
+            config_path=tmp_path / "untether.toml",
+            runtime=FakeTransportRuntime(
+                default_engine="antigravity",
+                runner=SimpleNamespace(default_permission_mode=None),
+            ),
+        )
+
+    result = await PlanModeCommand().handle(ctx("show"))  # type: ignore[arg-type]
+    assert result is not None and "<b>plan first</b>" in result.text
+    with pytest.raises(ChatPrefsNotSaved, match="couldn't save this setting"):
+        await PlanModeCommand().handle(ctx("off"))  # type: ignore[arg-type]
+    assert (
+        await runs.get_engine_override(100, "antigravity")
+    ).permission_mode == "plan"
+    assert real_read(path) == good
 
 
 @pytest.mark.anyio

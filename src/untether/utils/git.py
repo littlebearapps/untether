@@ -4,10 +4,15 @@ import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
+# #1298: no git call may hang a worker thread (and the run waiting on it)
+# forever. Reads are quick; past this they count as a failed git call.
+GIT_TIMEOUT_S = 30.0
+
 
 def _run_git(
-    args: Sequence[str], *, cwd: Path
+    args: Sequence[str], *, cwd: Path, timeout: float = GIT_TIMEOUT_S
 ) -> subprocess.CompletedProcess[str] | None:
+    """None when git isn't on PATH; raises ``subprocess.TimeoutExpired``."""
     try:
         # #202: partial-path "git" is intentional — we rely on the user's
         # PATH (homebrew, system git, etc.) just like interactive shells do.
@@ -18,19 +23,23 @@ def _run_git(
             check=False,
             text=True,
             capture_output=True,
+            timeout=timeout,
         )
     except FileNotFoundError:
         return None
 
 
 def git_run(
-    args: Sequence[str], *, cwd: Path
+    args: Sequence[str], *, cwd: Path, timeout: float = GIT_TIMEOUT_S
 ) -> subprocess.CompletedProcess[str] | None:
-    return _run_git(args, cwd=cwd)
+    return _run_git(args, cwd=cwd, timeout=timeout)
 
 
 def git_stdout(args: Sequence[str], *, cwd: Path) -> str | None:
-    result = _run_git(args, cwd=cwd)
+    try:
+        result = _run_git(args, cwd=cwd)
+    except subprocess.TimeoutExpired:
+        return None
     if result is None or result.returncode != 0:
         return None
     output = result.stdout.strip()
@@ -38,7 +47,10 @@ def git_stdout(args: Sequence[str], *, cwd: Path) -> str | None:
 
 
 def git_ok(args: Sequence[str], *, cwd: Path) -> bool:
-    result = _run_git(args, cwd=cwd)
+    try:
+        result = _run_git(args, cwd=cwd)
+    except subprocess.TimeoutExpired:
+        return False
     return result is not None and result.returncode == 0
 
 

@@ -286,6 +286,26 @@ async def test_chat_new_command_cancels_running(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_1372_new_after_final_does_not_claim_a_cancel(tmp_path: Path) -> None:
+    """The rc2 Pi repro: /new ~1 s after the final, while the process exits."""
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    store = ChatSessionStore(tmp_path / "sessions.json")
+    msg = _msg("/new", chat_type="private")
+    task = RunningTask(final_sent=True, engine="pi")
+    running_tasks = {MessageRef(channel_id=msg.chat_id, message_id=42): task}
+
+    await _handle_chat_new_command(
+        cfg, msg, store, session_key=(msg.chat_id, None), running_tasks=running_tasks
+    )
+
+    assert task.cancel_requested.is_set()  # the teardown still finishes
+    text = transport.send_calls[-1]["message"].text
+    assert "cancelled" not in text
+    assert "cleared" in text
+
+
+@pytest.mark.anyio
 async def test_chat_new_command_cancel_only_no_sessions(tmp_path: Path) -> None:
     """'/new' with running task but no stored sessions still succeeds."""
     transport = FakeTransport()
@@ -883,6 +903,102 @@ async def test_895_stateless_new_idle_live_session() -> None:
 
     assert task.cancel_requested.is_set()
     assert replies == ["closed the idle session for this chat."]
+
+
+@pytest.mark.anyio
+async def test_1474_new_retires_this_topics_open_plan_cards(tmp_path: Path) -> None:
+    """#1474: /new leaves no plan card that could still be approved (an
+    Approve would resume the old thread); another topic's card is kept."""
+    from untether.runner import note_review_card_ref
+    from untether.utils import antigravity_plan
+
+    antigravity_plan._reset_for_tests()
+
+    def card(thread_id: int) -> str:
+        plan = antigravity_plan.register(
+            conversation_id=f"thread-{thread_id}",
+            name="Count only",
+            channel_id=FORUM,
+            thread_id=thread_id,
+            context=None,
+            cwd=None,
+            originator=1,
+            engine="codex",
+        )
+        note_review_card_ref(
+            plan.request_id, MessageRef(channel_id=FORUM, message_id=500 + thread_id)
+        )
+        return plan.request_id
+
+    mine, other = card(7), card(8)
+    transport = FakeTransport()
+    try:
+        await _handle_chat_new_command(
+            make_cfg(transport),
+            _forum_msg(7),
+            ChatSessionStore(tmp_path / "sessions.json"),
+            session_key=(FORUM, 7),
+        )
+        assert antigravity_plan.peek(mine, FORUM).status == "superseded"
+        assert antigravity_plan.peek(other, FORUM).status == "pending"
+        [edit] = transport.edit_calls
+        assert edit["ref"].message_id == 507
+        assert "No longer current" in edit["message"].text
+        assert edit["message"].extra["reply_markup"] == {"inline_keyboard": []}
+    finally:
+        antigravity_plan._reset_for_tests()
+
+
+@pytest.mark.anyio
+async def test_1506_new_closes_a_plan_card_still_queued_once_it_lands(
+    tmp_path: Path,
+) -> None:
+    """#1506: /new before the outbox posts a plan card: the card is closed
+    (no buttons) as soon as it lands, once; a later /new leaves it alone."""
+    from untether.runner import REVIEW_CARD_KEY, pop_review_card_ref
+    from untether.runner_bridge import _append_review_card
+    from untether.transport import RenderedMessage
+    from untether.utils import antigravity_plan
+
+    antigravity_plan._reset_for_tests()
+    plan = antigravity_plan.register(
+        conversation_id="thread-queued",
+        name="Count only",
+        channel_id=FORUM,
+        thread_id=7,
+        context=None,
+        cwd=None,
+        originator=1,
+        engine="codex",
+    )
+    rid = plan.request_id
+    transport = FakeTransport()
+    usage = {REVIEW_CARD_KEY: {"id": rid, "text": "card", "buttons": [[{}]]}}
+    final = _append_review_card(RenderedMessage(text="final"), usage, transport)
+    (chunk,) = final.extra["followups"]
+    store = ChatSessionStore(tmp_path / "sessions.json")
+    try:
+        await _handle_chat_new_command(
+            make_cfg(transport), _forum_msg(7), store, session_key=(FORUM, 7)
+        )
+        assert transport.edit_calls == []  # nothing posted yet to edit
+        card_ref = MessageRef(channel_id=FORUM, message_id=601, thread_id=7)
+        with capture_logs() as logs:
+            await chunk.extra["on_sent"](card_ref)  # the outbox posts it now
+        [edit] = transport.edit_calls
+        assert edit["ref"] == card_ref
+        assert "No longer current" in edit["message"].text
+        assert edit["message"].extra["reply_markup"] == {"inline_keyboard": []}
+        assert [r["card_id"] for r in logs if r["event"] == "review_card.retired"] == [
+            rid
+        ]
+        assert pop_review_card_ref(rid) is None  # closed, not kept for later
+        await _handle_chat_new_command(
+            make_cfg(transport), _forum_msg(7), store, session_key=(FORUM, 7)
+        )
+        assert len(transport.edit_calls) == 1
+    finally:
+        antigravity_plan._reset_for_tests()
 
 
 def test_895_live_alias_refs_count_once() -> None:

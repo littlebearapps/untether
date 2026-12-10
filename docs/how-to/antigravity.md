@@ -19,15 +19,15 @@ flags and sessions, and a Gemini CLI setup doesn't carry over.
 | Permission modes | Workspace (default), Plan first, Ask me, Full access. Full access applies only when you choose it (in `/config`, `[antigravity] permission_mode` or a cron's own setting) |
 | Approval buttons (Ask me), question buttons, `/steer` | Yes, with [Untether's agy plugin](#telegram-questions-and-steer) installed on the host |
 | `/usage` | agy's quota groups and AI credits, at no token cost |
-| `/compact` | Yes: agy's own compaction of the chat's conversation (agy 1.3.5 or newer). No other agy slash command is passed through |
+| `/compact` | Yes, where agy offers it headless: agy's own compaction of the chat's conversation. No other agy slash command is passed through |
 | Cost | Tokens only, no dollar figure, so `[cost_budget]` never trips |
-| Live sessions | No: each message is its own agy run |
+| Live sessions | Opt-in (`live_sessions = true`, off by default): Workspace and Full access chats keep agy running between messages. See [Live sessions](#live-sessions) |
 
 ## Before you start
 
 You need:
 
-- **agy 1.3.1 or newer** on the machine that runs Untether (tested on 1.4.10). An older agy is refused before
+- **agy 1.3.1 or newer** on the machine that runs Untether (tested on 1.5.18). An older agy is refused before
   anything starts. agy updates itself; `agy update` forces it.
 - **agy signed in** on that machine. Untether never signs in for you.
 - **A project** for the chat. Antigravity edits files where it runs, so Untether won't run it in a chat with no
@@ -50,22 +50,22 @@ message's "installed engines" line shows whether it was found; if it lists `anti
 
 ### Sign in
 
-!!! warning "Google's terms and Google account sign-ins"
-    Google's [Antigravity terms](https://antigravity.google/terms) don't allow third-party tools to use a Google
-    account sign-in, and Google may suspend the account. Untether runs Google's own `agy` binary and never reads your
-    Google credentials, but it is still third-party software driving the CLI.
-
-    **We recommend a Gemini API key or a Gemini Enterprise sign-in.** If you use a Google account sign-in anyway, you
-    accept that risk for that account. Read the full note in
-    [Switch engines](switch-engines.md#antigravity-cli) first. This isn't legal advice.
+!!! note "Google's terms and Google account sign-ins"
+    Google's revised [Antigravity terms](https://antigravity.google/terms) (§6, December 2026) permit running the
+    unmodified `agy` headless or wrapped by another tool, which is how Untether runs it; Untether never reads your
+    Google credentials. They still forbid "sharing, pooling, or reselling individual entitlements across multiple
+    users", so **don't let several people drive one person's Google sign-in**, for example in a group chat where
+    several members send Antigravity prompts. For a shared bot, use a Gemini API key or a Gemini Enterprise sign-in.
+    The full quotes are in the [runner reference](../reference/runners/antigravity/runner.md). This isn't legal
+    advice.
 
 Pick one sign-in route:
 
 | Route | What to set |
 |---|---|
-| **Gemini API key** (recommended) | `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json` **and** `GEMINI_API_KEY` in Untether's environment. You need both. Google bills this per token |
-| **Gemini Enterprise / Google Cloud** (recommended) | `AGY_ADC_AUTH=true`, `GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_CLOUD_LOCATION` in Untether's environment, with Application Default Credentials on the host |
-| **Google account** | Run `agy` once in a terminal on the host and finish the sign-in. Chats on this route get a one-time notice about Google's terms on their first Antigravity answer |
+| **Gemini API key** | `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json` **and** `GEMINI_API_KEY` in Untether's environment. You need both. Google bills this per token |
+| **Gemini Enterprise / Google Cloud** | `AGY_ADC_AUTH=true`, `GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_CLOUD_LOCATION` in Untether's environment, with Application Default Credentials on the host |
+| **Google account** | Run `agy` once in a terminal on the host and finish the sign-in. It is one person's entitlement: keep it to chats only that person uses. Chats on this route get a one-time notice about Google's terms on their first Antigravity answer |
 
 "Untether's environment" means the service's, not your shell's: on a systemd install put the variables in
 `~/.untether/.env` (see [Systemd service](operations.md#systemd-service-linux)). The steps for each route are in
@@ -189,7 +189,7 @@ To set a default for every Antigravity chat, use `permission_mode` under `[antig
 
 ### Ask me
 
-Ask me ([#980](https://github.com/littlebearapps/untether/issues/980)) is Antigravity's equivalent of Claude Code's
+Ask me is Antigravity's equivalent of Claude Code's
 approval buttons. agy runs with all its tools, and Untether's agy plugin holds each tool call until Untether answers:
 
 - **Runs on its own:** reading, listing and searching files inside the project; creating and editing files there
@@ -210,8 +210,7 @@ command, **✅ Always allow this command here** lets that exact command (in that
 rest of the conversation. A Deny, or no answer within 15 minutes, blocks the tool and agy is told not to retry it;
 the row reads `blocked: denied in Telegram`. A subagent's own tool calls ask too, labelled with the subagent's role.
 
-`/config` → **Diff preview** works here as it does for Claude Code
-([#1090](https://github.com/littlebearapps/untether/issues/1090)), and only matters in Ask me: **on** makes edits
+`/config` → **Diff preview** works here as it does for Claude Code, and only matters in Ask me: **on** makes edits
 inside the project ask too, with the diff; **off** leaves the diff off the cards (an edit card still names the file,
 and commands always show). Left unset, in-project edits run on their own and the cards that do appear show the diff.
 
@@ -228,6 +227,24 @@ reads **🔒 Ask me — set up** and opens the plugin's status page. Untether ch
 - agy loads hooks, plugins, agents or MCP servers there that Untether doesn't manage (in the project's `.agents/`
   folder or your own `~/.gemini/config/`). They run their own commands without asking, so Ask me can't promise to
   ask. An empty `mcp_config.json` is fine: Untether asks agy (`agy mcp list`) whether any server is configured.
+  If you set that config up yourself, tap **🔓 Trust current config…** on the refusal (see below).
+
+### Trust your own agy hooks or MCP servers for Ask me
+
+When Ask me is refused only because of agy config Untether doesn't manage, the reply has a **🔓 Trust current
+config…** button. Tap it to see exactly what will be trusted (the files and hook groups, and a short digest)
+and what that gives up, then tap **✅ Trust**. Send your message again: Ask me now runs in this chat's project, and the
+footer says `ask me · trusted agy config`.
+
+- Trusted hooks and MCP servers run their own commands without asking, and they can see each tool call and add
+  instructions for agy. agy's own tool calls still need your approval as usual.
+- While Ask me runs on a trusted config, **every file edit in the project asks for approval**, because a trusted hook
+  could run what was edited. Reads still run on their own.
+- Any change to that config, or an agy update, asks again. Scheduled runs (crons and webhooks) never use it.
+- In a group, only an admin can trust or revoke. The button works once, in the chat it was posted in, for an hour.
+- It can't be offered when agy also loads another `PreToolUse` hook (it could approve or change a call after
+  Untether's check) or a custom agent with its own hooks; the reply says so.
+- Revoke it any time in `/config` → 🔐 Telegram approvals → **🔒 Revoke trust**.
 
 Workspace and Full access still work in those projects. To shorten the wait for an answer, set
 `approval_timeout_s` under `[antigravity]` (60 s or more, never longer than the plugin's own wait).
@@ -307,8 +324,9 @@ untether agy-gate uninstall
 Useful options: `install --dry-run` prints the files and where they would go without writing anything;
 `install --wait-s <seconds>` sets how long a question or approval waits for an answer (900 by default);
 `status --canary` also sends one trivial agy turn (about 13k tokens) to check the hooks really reach Untether;
-`--agy <path>` points any of them at a particular agy binary (otherwise `[antigravity] cmd`, then `agy` on
-`PATH`). `status` exits with status 1 when the plugin isn't ready.
+`--agy <path>` points any of them at a particular agy binary (otherwise the `cmd` under `[engines.antigravity]` or
+`[antigravity]` in the instance's config, then `agy` on `PATH`); `--config-path <file>` picks the config (default:
+`UNTETHER_CONFIG_PATH`, then `~/.untether/untether.toml`), so a second instance uses the agy it runs. `status` exits with status 1 when the plugin isn't ready.
 
 <!-- TODO: capture screenshot: antigravity-agy-gate-status — terminal output of `untether agy-gate status --project <folder>` with the plugin installed and loaded (crop out the home folder path) -->
 <!-- <img src="../assets/screenshots/antigravity-agy-gate-status.jpg" alt="Terminal output of untether agy-gate status --project showing the plugin installed and loaded for the project" width="360" loading="lazy" /> -->
@@ -340,8 +358,9 @@ without questions or steer, and scheduled agy runs are held.
   the level, and Untether passes no `--effort` with it. The same id without the suffix (`gemini-3.8-flash`) lets
   you pick the level in `/config` → **Effort**; with none picked, agy 1.3.4 and newer use the model's default
   level (agy 1.3.1 to 1.3.3 refuse to start, and the run stops with `That model needs an effort level`).
-- **Effort.** `/config` → **Effort** offers Low, Medium and High, narrowed to what the chat's model accepts. A
-  Gemini Pro id, for example, offers Low and High only, and a fixed-effort model shows no level buttons.
+- **Effort.** `/config` → **Effort** offers the levels agy lists for the chat's model, from Low up to Xhigh or Max
+  where the model takes them. A Gemini Pro id, for example, offers Low and High only, and a fixed-effort model
+  shows no level buttons.
 
 If a saved level isn't one the model accepts, the run drops it and shows
 `⚠️ Effort <level> isn't available for <model>, so agy used its default`. See
@@ -349,8 +368,10 @@ If a saved level isn't one the model accepts, the run drops it and shows
 
 **Context use.** With a model set for the chat, the first line of a progress message and answer can end with
 `~3% ctx`: the tokens the model last read, as a share of the context window Google publishes for that model. It
-is an estimate. agy doesn't report a window, and it compacts a conversation on its own schedule without saying so,
-so a low figure doesn't mean compaction is far off ([`/compact`](#compact-the-conversation) compacts on demand).
+is an estimate. agy doesn't report a window, and it compacts a conversation on its own schedule, so a low figure
+doesn't mean compaction is far off ([`/compact`](#compact-the-conversation) compacts on demand). After a compaction,
+yours or agy's own, a count follows in brackets: `~5% ctx (1)`, or `🗜️ 1` with no model set. The count stays with
+the conversation and starts again after `/new`.
 With no model set (agy's default), or a model Untether has no published figure for, no percentage is shown. Details:
 [Context use](../reference/runners/antigravity/runner.md#context-use-n-ctx).
 
@@ -366,6 +387,9 @@ still reaches the model as text) and answers
 so there is no token figure: the `~N% ctx` on your next message shows the drop. `/compact <message>` compacts and
 then answers the message, under a `🗜️ Context compacted.` line.
 
+- Some agy releases (such as 1.5.25) don't offer `/compact` headless. Untether checks first, at no token cost, and
+  if it isn't offered replies `Compaction isn't available: …` and starts nothing. agy still compacts long
+  conversations on its own.
 - In a new chat, or after `/new`, there is nothing to compact: Untether replies
   `Nothing to compact: this chat has no Antigravity conversation yet.` and starts nothing.
 - Sent while a run is working, `/compact` waits its turn like any follow-up and runs when that run ends. It is
@@ -400,7 +424,8 @@ Sample output: [Cost budgets → Antigravity](cost-budgets.md#antigravity).
 Cron and webhook runs work with Antigravity, with these rules that differ from chat:
 
 - **They never inherit Full access or Ask me.** A cron gets either only from its own `permission_mode` (`"full"` or
-  `"ask"`). A webhook run never gets either: webhooks have no `permission_mode` of their own. A chat's (or
+  `"ask"`), and a webhook the same way (from v0.36.2; `"full"` on a webhook also needs
+  `allow_unsafe_permission_mode = true`, see [Webhook run options](webhooks-and-cron.md#webhook-run-options)). A chat's (or
   `untether.toml`'s) Full access or Ask me runs a scheduled run as Workspace. A cron with `permission_mode = "ask"`
   has nobody to tap Approve: reads and in-project edits run, everything that would ask is denied at once, and the
   answer ends with a `🔒 unattended … nobody to approve` footer. A scheduled run in **Plan first** (the chat's mode or
@@ -432,6 +457,36 @@ prompt = "Update docs/notes.md from today's commits."
 
 See [Schedule tasks](schedule-tasks.md) and [Webhooks and cron](webhooks-and-cron.md).
 
+## Live sessions
+
+Off by default. Turn them on and an Antigravity chat in **Workspace** or **Full access** keeps its agy process
+running for about a minute after each answer. A message you send in that minute goes straight into the same
+process as the next turn, so it skips agy's start-up (about two seconds) and the reply carries `✓ turn complete`.
+After a minute with nothing sent, the process closes by itself, without a message in the chat. The next message
+starts agy again on the same conversation, as before.
+
+```toml
+[antigravity]
+live_sessions = true
+```
+
+With `watch_config = true` the setting is picked up without a restart; otherwise restart Untether after changing it. Each warm chat holds one agy process of about 270 MB.
+
+- **Ask me, Plan first, scheduled runs and `/compact` always start agy afresh**, with the setting on or off.
+- **Changing the chat's model, effort, permission mode or project** closes the warm process; your message then
+  starts agy with the new setting.
+- **`/cancel` while agy is answering** stops the process, as it always has. The conversation is kept, and the next
+  message picks it up.
+- **`/steer` works the same way:** it needs [Untether's agy plugin](#telegram-questions-and-steer) and reaches the
+  turn that is running.
+- `/new`, `/continue` and `/compact` close an idle process first, so only one agy ever works on the conversation.
+
+!!! warning "Don't resume a warm conversation in a terminal"
+    Untether can't see agy sessions you start yourself. If you run `agy --conversation <id>` (or `agy -r`) on a
+    conversation while its Telegram chat still has agy running, two agy processes write to the same
+    conversation. Wait a minute after the last answer, or send `/cancel` in the chat, before you resume it in a
+    terminal.
+
 ## Project config Untether warns about
 
 agy runs its own hooks, plugins, custom agents and `.agents/mcp_config.json` MCP servers in **every** mode,
@@ -452,14 +507,16 @@ This is a tripwire with known limits, not isolation. The limits are listed in th
 
 ## Not supported yet
 
-- Ask me in a project with agy hooks, plugins, agents or MCP servers that Untether doesn't manage: Ask me is
-  refused there, and there is no "trust this config" option yet. Workspace and Full access still work.
+- Ask me beside another agy `PreToolUse` hook, or a custom agent with its own hooks: refused, and that config
+  can't be trusted. Other agy config Untether doesn't manage can be trusted (see above).
 - Approval buttons, question buttons and `/steer` without [Untether's agy plugin](#telegram-questions-and-steer)
   on the host.
-- Live sessions: each message is its own agy run (a steer goes into the run that is in flight), so there is no
-  status message after the answer and no `🔔 Background task finished` follow-up.
+- Live sessions in Ask me and Plan first, and by default: unless you turn them on, each message is its own agy run.
+  Even when they are on there is no status message after the answer and no `🔔 Background task finished`
+  follow-up (agy holds its answer until its background work ends).
 - Claude Code's extras: the Pause & Outline Plan button, Loop mode and a
-  notice when the conversation is compacted automatically (agy doesn't report that; `/compact` is confirmed).
+  progress row when the conversation is compacted automatically (agy's own compactions are only counted in the
+  status line; `/compact` is confirmed).
 - agy's other slash commands: only `/compact` is passed through (see
   [Compact the conversation](#compact-the-conversation)); any other `/`-leading message reaches the model as
   text.
@@ -493,7 +550,7 @@ is listed in the [error reference](../reference/errors.md#antigravity-messages).
 
 ## Configuration
 
-All four keys are optional.
+All five keys are optional.
 
 === "untether config"
 
@@ -510,6 +567,7 @@ All four keys are optional.
     cmd = "~/.local/bin/agy"           # path to agy (default: agy on PATH, then ~/.local/bin/agy)
     permission_mode = "workspace"      # workspace (default) | ask | plan | full
     approval_timeout_s = 900           # Ask me: how long a card waits (60–3000 s)
+    live_sessions = false              # true: keep agy running between messages (Workspace / Full access)
     ```
 
 `permission_mode = "full"` makes Full access the default for every Antigravity chat that hasn't picked a mode.

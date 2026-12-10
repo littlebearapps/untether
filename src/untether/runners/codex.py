@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from ..logging import get_logger
 from ..model import ActionPhase, EngineId, ResumeToken, UntetherEvent
 from ..runner import (
     _URL_RE,
+    PRESPAWN_BLOCKED_KEY,
     JsonlSubprocessRunner,
     ResumeTokenMixin,
     Runner,
@@ -25,7 +28,14 @@ from ..runner import (
 )
 from ..schemas import codex as codex_schema
 from ..utils import engine_argv
-from ..utils.paths import relativize_command, relativize_path
+from ..utils.env_policy import (
+    NETWORK_ENV_NAMES,
+    filtered_env,
+    load_env_extras,
+    log_dropped_once,
+    log_user_extensions_once,
+)
+from ..utils.paths import get_run_base_dir, relativize_command, relativize_path
 from .extra_args_guard import (
     SECURITY_DOC_REF,
     BlockedArg,
@@ -37,11 +47,32 @@ from .extra_args_guard import (
     normalise_value,
     option_value,
 )
-from .run_options import EngineRunOptions, get_run_options
+from .run_options import (
+    CODEX_APP_SERVER_ONLY_MODES,
+    CODEX_PERMISSION_MODES_APP_SERVER,
+    EngineRunOptions,
+    get_run_options,
+    permission_mode_source,
+)
 
 logger = get_logger(__name__)
 
 ENGINE: EngineId = "codex"
+
+# #1241: Codex-only env names on top of the global allowlist (codex-cli
+# 0.170.0). ``CODEX_*`` covers CODEX_HOME, CODEX_SQLITE_HOME, CODEX_API_KEY,
+# CODEX_ACCESS_TOKEN and CODEX_CA_CERTIFICATE; the ChatGPT login is found via
+# HOME (~/.codex), and the keyring credential store needs D-Bus. The #962
+# app-server child reuses these two tuples.
+_CODEX_ENV_EXTRAS: tuple[str, ...] = (
+    "RUST_LOG",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "OPENAI_FEDERATION_RULE_ID",
+    "OPENAI_IDENTITY_TOKEN_FILE",
+    "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+    *NETWORK_ENV_NAMES,
+)
+_CODEX_ENV_PREFIXES: tuple[str, ...] = ("CODEX_",)
 
 __all__ = [
     "CODEX_SAFE_PERMISSION_MODE",
@@ -104,16 +135,57 @@ _CODEX_SAFE_SANDBOX = "read-only"
 # button to "auto" (stored as None); engine_overrides documents it too.
 _CODEX_FULL_AUTO_MODES = frozenset({"auto"})
 _UNKNOWN_PM_WARNED: set[str] = set()
+# #1521: threads last run under Safe. `codex exec resume` restores a thread's
+# saved sandbox when no --sandbox is passed (and resume takes none), so Full
+# auto on such a thread stays read-only until /new; we say so (Nathan's call:
+# a row, not a --sandbox). In memory only: a restart forgets it.
+_READ_ONLY_THREADS: set[str] = set()
+_READ_ONLY_THREAD_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} This Codex session last ran"
+    " read-only (Safe) and Codex keeps that sandbox on resume: use /new to"
+    " leave read-only."
+)
 # #1142: (trigger, mode) pairs whose webhook run was moved to ``safe``.
 _WEBHOOK_UNKNOWN_PM_WARNED: set[tuple[str, str]] = set()
 _WEBHOOK_UNKNOWN_PM_WARNED_MAX = 256
 
 
 def _is_unknown_permission_mode(mode: str | None) -> bool:
-    return (
-        mode is not None
-        and mode != CODEX_SAFE_PERMISSION_MODE
-        and mode not in _CODEX_FULL_AUTO_MODES
+    # The app-server tiers (#421) are known on exec too: refused before
+    # spawn there, never run as something else.
+    return mode is not None and mode not in CODEX_PERMISSION_MODES_APP_SERVER
+
+
+CODEX_MODE_NEEDS_APP_SERVER_BLOCK = "codex_mode_needs_app_server"
+# #421: tier labels (DEC-5 wording), for the footer and the exec refusal.
+CODEX_MODE_LABELS: dict[str, str] = {
+    "auto": "Full auto",
+    "safe": "Safe",
+    "ask": "Ask me",
+    "ask-writes": "Ask before writes",
+    "review": "Auto-review",
+    "plan": "Plan first",  # #965
+    "plan-auto": "Plan first (auto)",
+}
+
+
+def codex_mode_needs_app_server_event(
+    mode: str | None, resume: ResumeToken | None
+) -> UntetherEvent | None:
+    """#421: an app-server-only tier on the exec transport is refused before
+    spawn, naming the fix; never a silent downgrade. Keeps the session."""
+    if mode not in CODEX_APP_SERVER_ONLY_MODES:
+        return None
+    logger.warning("codex.permission_mode.needs_app_server", mode=mode)
+    return EventFactory(ENGINE).completed_error(
+        error=(
+            f"\N{OCTAGONAL SIGN} Codex's {CODEX_MODE_LABELS[mode]} mode needs the"
+            ' app-server transport. Set `transport = "app-server"` under'
+            " `[engines.codex]`, or pick Full auto or Safe in /config →"
+            " Approval policy."
+        ),
+        resume=resume,
+        usage={PRESPAWN_BLOCKED_KEY: CODEX_MODE_NEEDS_APP_SERVER_BLOCK},
     )
 
 
@@ -155,7 +227,7 @@ def _warn_unknown_permission_mode(mode: str) -> None:
     logger.warning(
         "codex.permission_mode.unknown",
         mode=mode,
-        note="unknown Codex permission_mode runs as full auto; valid: safe",
+        note="unknown Codex permission_mode runs as full auto; valid: auto, safe",
     )
 
 
@@ -201,6 +273,12 @@ _CODEX_WORKSPACE_HINT = (
     "is managed by Untether: Untether sets the working directory from the"
     " project (`/ctx`, worktrees)"
 )
+_CODEX_REMOTE_HINT = (
+    "runs Codex on another app server; Untether can't apply its permission modes there"
+)
+_CODEX_CLOUD_HINT = (
+    "opens the session on Codex Cloud; Untether can't apply its permission modes there"
+)
 _CODEX_BLOCKED: dict[str, tuple[BlockedCategory, str]] = {
     # managed (existing #407 set, every spelling)
     "--skip-git-repo-check": ("managed", _CODEX_MANAGED_HINT),
@@ -232,6 +310,21 @@ _CODEX_BLOCKED: dict[str, tuple[BlockedCategory, str]] = {
     # workspace
     "--cd": ("workspace", _CODEX_WORKSPACE_HINT),
     "--worktree": ("workspace", _CODEX_WORKSPACE_HINT),
+    # 0.169.0, exec-only: persists project trust for future chats (#1040)
+    "--trust": (
+        "workspace",
+        "saves project trust for this and future Codex chats and is not accepted"
+        ' in `extra_args`; set `[projects."<path>"] trust_level` in'
+        " `~/.codex/config.toml` yourself",
+    ),
+    # 0.171.0 (#1394): exec accepts them too; the run would use another app
+    # server's config, sandbox, approvals and credentials, outside Untether.
+    "--remote": ("workspace", _CODEX_REMOTE_HINT),
+    "--remote-auth-token-env": ("workspace", _CODEX_REMOTE_HINT),
+    # 0.174.0 (#1514): root-level, and clap accepts them before `exec`; the
+    # session would open on Codex Cloud, outside Untether's permission modes.
+    "--cloud": ("workspace", _CODEX_CLOUD_HINT),
+    "--env": ("workspace", _CODEX_CLOUD_HINT),
     "--": (
         "separator",
         "is not accepted: a bare `--` would turn `exec …` into prompt text",
@@ -313,6 +406,33 @@ def find_blocked_codex_args(extra_args: list[str]) -> list[BlockedArg]:
                     )
                 )
     return dedupe_hits(hits)
+
+
+# #962: `codex app-server --help` (0.170.0) options a user may set; the rest
+# are transport/auth plumbing Untether owns, or exec-only.
+_APP_SERVER_ALLOWED_FLAGS = frozenset(
+    {"--config", "--enable", "--disable", "--strict-config"}
+)
+
+
+def find_non_app_server_args(extra_args: list[str]) -> list[BlockedArg]:
+    """Flags `transport = "app-server"` refuses: everything but the allow-list."""
+    return dedupe_hits(
+        [
+            BlockedArg(
+                flag=tok.flag,
+                category="managed",
+                hint='is not accepted with `transport = "app-server"`; only'
+                " `-c`, `--enable`, `--disable` and `--strict-config` are",
+            )
+            for tok in iter_option_tokens(
+                extra_args,
+                short_aliases=_CODEX_SHORT_ALIASES,
+                short_value_flags=_CODEX_SHORT_VALUE_FLAGS,
+            )
+            if tok.flag not in _APP_SERVER_ALLOWED_FLAGS
+        ]
+    )
 
 
 def _parse_reconnect_message(message: str) -> tuple[int, int] | None:
@@ -766,6 +886,19 @@ def _warning_display_text(message: str) -> str:
     return _WARNING_PATH_RE.sub(_replace, text)
 
 
+# #1240: codex-cli >= 0.169.0 prints this on stderr only, before the JSON
+# stream, when an untrusted project has a .codex/ folder. Match the stable
+# prefix; the rest of the sentence changes between versions.
+_UNTRUSTED_PROJECT_PREFIX = "warning: Untrusted project-local configuration is disabled"
+_UNTRUSTED_PROJECT_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Codex skipped this project's"
+    " `.codex/` settings (MCP servers, hooks, rules) because the project isn't"
+    " trusted. Untether doesn't trust projects for you: add"
+    ' `[projects."<repo root>"] trust_level = "trusted"` to'
+    " `~/.codex/config.toml`."
+)
+
+
 def translate_codex_event(
     event: codex_schema.ThreadEvent,
     *,
@@ -804,6 +937,11 @@ class CodexRunState:
     # The argv build_args produced for this run (the prompt goes via stdin),
     # kept for the #830 `codex.argv.rejected` diagnostic.
     argv: list[str] | None = None
+    # #1240: Codex said on stderr that it disabled the project's .codex/ layer.
+    untrusted_project_config: bool = False
+    untrusted_note_sent: bool = False
+    # #1360: the started event named a model (else one may follow later).
+    model_shown: bool = False
 
 
 class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
@@ -811,6 +949,10 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     resume_re = _RESUME_RE
     model: str | None = None
     logger = logger
+    # How failures name the process ("codex app-server" on #962's transport).
+    process_label = "codex exec"
+    # #421: which tiers /config offers and whether diff preview applies.
+    transport = "exec"
 
     def __init__(
         self,
@@ -825,6 +967,20 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
     def command(self) -> str:
         return self.codex_cmd
+
+    async def run_impl(
+        self, prompt: str, resume: ResumeToken | None
+    ) -> AsyncIterator[UntetherEvent]:
+        # #421: exec can't ask, so the prompting tiers are refused here.
+        refusal = codex_mode_needs_app_server_event(self._permission_mode(), resume)
+        if refusal is not None:
+            yield refusal
+            return
+        async with contextlib.aclosing(
+            JsonlSubprocessRunner.run_impl(self, prompt, resume)
+        ) as events:
+            async for evt in events:
+                yield evt
 
     def check_resume_value(self, value: Any) -> str:
         """#1065: only a thread UUID — anything else would start an orphan
@@ -858,6 +1014,10 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         f"model_reasoning_effort={run_options.reasoning}",
                     ]
                 )
+        # #423: after extra_args (a later -c wins), before `exec`.
+        web_search = run_options.web_search if run_options is not None else None
+        if web_search is not None:
+            args.extend(["-c", f'web_search="{"live" if web_search else "disabled"}"'])
         # No --ask-for-approval: `codex exec` never reads the root -a and forces
         # approval=never itself; `untrusted` is rejected from 0.149.0 (#830).
         args.extend(
@@ -900,8 +1060,155 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             return CODEX_SAFE_PERMISSION_MODE
         return run_options.permission_mode if run_options is not None else None
 
+    def permission_mode_label(self) -> str | None:
+        """#1529: the footer's mode label before ``thread.started`` (bridge
+        seed); exec labels only Safe."""
+        if self._permission_mode() == CODEX_SAFE_PERMISSION_MODE:
+            return CODEX_SAFE_PERMISSION_MODE
+        return None
+
     def new_state(self, prompt: str, resume: ResumeToken | None) -> CodexRunState:
         return CodexRunState(factory=EventFactory(ENGINE))
+
+    def _late_model_meta(
+        self, state: CodexRunState, found_session: ResumeToken | None
+    ) -> list[UntetherEvent]:
+        """#1360: the first run's warm-up read usually lands after
+        ``thread.started``; a supplementary started event carries the model
+        once it is known (3-event contract allows meta-only repeats)."""
+        if state.model_shown or found_session is None:
+            return []
+        model = self._codex_config_model()
+        if not model:
+            return []
+        state.model_shown = True
+        return [
+            state.factory.started(
+                found_session, title=self.session_title, meta={"model": model}
+            )
+        ]
+
+    def _codex_config_model(self) -> str | None:
+        """#1360: the model Codex runs with no chat override, from the cached
+        config/read + model/list for this run's cwd. Peek only."""
+        if "--profile" in self.extra_args:
+            # shortcut: a profile can name its own model, and the read has no
+            # --profile (DEC-19); show no model rather than a wrong one.
+            return None
+        from . import codex_reads
+
+        return codex_reads.peek_effective_model(
+            self.codex_cmd, str(get_run_base_dir() or Path.cwd())
+        )
+
+    def on_spawned(self, *, state: Any, pid: int) -> None:
+        # DEC-27 (#966/#846): fill the quota and catalogue caches in the
+        # background once the run's own process exists; never awaited.
+        from . import codex_reads
+
+        codex_reads.maybe_warm_up(self, str(get_run_base_dir() or Path.cwd()))
+
+    def on_stderr_line(self, line: str, *, state: Any, proc: Any) -> None:
+        # #1240: Untether never grants trust (no `--trust`); it only reports it.
+        if state.untrusted_project_config or not line.startswith(
+            _UNTRUSTED_PROJECT_PREFIX
+        ):
+            return
+        state.untrusted_project_config = True
+        logger.info("codex.project_config_untrusted", cwd=str(get_run_base_dir()))
+
+    def _untrusted_note(self, state: CodexRunState) -> list[UntetherEvent]:
+        """The #1240 ⚠️ row, at most once per run."""
+        if not state.untrusted_project_config or state.untrusted_note_sent:
+            return []
+        state.untrusted_note_sent = True
+        return [
+            state.factory.action_completed(
+                action_id="codex.untrusted_project",
+                kind="warning",
+                title=_UNTRUSTED_PROJECT_NOTE,
+                ok=True,
+                level="warning",
+            )
+        ]
+
+    def _read_only_thread_note(
+        self, state: CodexRunState, thread_id: str
+    ) -> list[UntetherEvent]:
+        """The #1521 ⚠️ row: a non-Safe run resuming a thread Safe last ran."""
+        if self._permission_mode() == CODEX_SAFE_PERMISSION_MODE:
+            _READ_ONLY_THREADS.add(thread_id)
+            return []
+        if thread_id not in _READ_ONLY_THREADS:
+            return []
+        return [
+            state.factory.action_completed(
+                action_id="codex.read_only_thread",
+                kind="warning",
+                title=_READ_ONLY_THREAD_NOTE,
+                ok=True,
+                level="warning",
+            )
+        ]
+
+    def env(self, *, state: Any) -> dict[str, str] | None:
+        """#1241: the allowlisted env, not Untether's whole service env.
+        Codex's own ``shell_environment_policy`` stays the user's second layer."""
+        user_exact, user_prefix = load_env_extras()
+        log_user_extensions_once(user_exact, user_prefix)
+        env = filtered_env(
+            extra_allow=(*user_exact, *_CODEX_ENV_EXTRAS),
+            extra_prefix=(*user_prefix, *_CODEX_ENV_PREFIXES),
+        )
+        log_dropped_once(ENGINE, os.environ, env)
+        return env
+
+    @staticmethod
+    def _untrusted_usage(
+        state: CodexRunState, usage: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """#1240: rows aren't kept in the final, so the bridge's footer line
+        reads this flag from ``usage["project_config_untrusted"]``."""
+        if not state.untrusted_project_config:
+            return usage
+        return {**(usage or {}), "project_config_untrusted": True}
+
+    def _read_only_unattended(
+        self, usage: dict[str, Any] | None, label: str | None
+    ) -> dict[str, Any] | None:
+        """#1525: an unattended run on a read-only tier (*label*: Safe, Ask
+        before writes) has approval ``never``, so nothing is denied and the
+        #835 footer never fires. Mark it ``read_only`` (the bridge shows it
+        once per trigger) and give Codex's own remedy, not Claude's modes."""
+        run_options = get_run_options()
+        trigger = run_options.unattended_trigger if run_options else None
+        if not trigger or label is None:
+            return usage
+        from ..utils import antigravity_plan
+
+        out = dict(usage or {})
+        raw = dict(out.get("unattended") or {})
+        raw.setdefault("trigger", trigger)
+        raw.setdefault("mode", self._permission_mode())
+        raw.setdefault("denied", {})
+        raw["read_only"] = label
+        if trigger.startswith(WEBHOOK_TRIGGER_PREFIX):
+            raw["hint"] = antigravity_plan.unattended_hint(
+                trigger, permission_mode_source(run_options), engine=ENGINE
+            )
+        else:
+            raw["hint"] = (
+                'set permission_mode = "auto" on the cron to let it make changes'
+            )
+        out["unattended"] = raw
+        return out
+
+    def _exec_usage(
+        self, state: CodexRunState, usage: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        safe = self._permission_mode() == CODEX_SAFE_PERMISSION_MODE
+        usage = self._read_only_unattended(usage, "safe" if safe else None)
+        return self._untrusted_usage(state, usage)
 
     def start_run(
         self,
@@ -939,7 +1246,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         )
 
     def pipes_error_message(self) -> str:
-        return "codex exec failed to open subprocess pipes"
+        return f"{self.process_label} failed to open subprocess pipes"
 
     def translate(
         self,
@@ -970,11 +1277,14 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             case codex_schema.TurnFailed(error=error):
                 resume_for_completed = found_session or resume
                 return [
+                    *self._untrusted_note(state),
+                    *self._late_model_meta(state, found_session),
                     factory.completed_error(
                         error=error.message,
                         answer=state.final_answer or "",
                         resume=resume_for_completed,
-                    )
+                        usage=self._untrusted_usage(state, None),
+                    ),
                 ]
             case codex_schema.TurnStarted():
                 action_id = f"turn_{state.turn_index}"
@@ -991,11 +1301,13 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             case codex_schema.TurnCompleted(usage=usage):
                 resume_for_completed = found_session or resume
                 return [
+                    *self._untrusted_note(state),
+                    *self._late_model_meta(state, found_session),
                     factory.completed_ok(
                         answer=state.final_answer or "",
                         resume=resume_for_completed,
-                        usage=msgspec.to_builtins(usage),
-                    )
+                        usage=self._exec_usage(state, msgspec.to_builtins(usage)),
+                    ),
                 ]
             case codex_schema.ItemCompleted(
                 item=codex_schema.AgentMessageItem(text=text, phase=message_phase)
@@ -1017,31 +1329,35 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             case _:
                 pass
 
-        # Build meta from runner config + run options.
-        # Always include a model name — use override, runner config, or CLI default.
-        meta: dict[str, Any] | None = None
-        model = self.model
+        # Build meta from run options. #1360: exec JSON never names the model,
+        # so the footer shows the chat's override, else the model Codex's own
+        # config/catalogue resolves to (cached read), else no model at all —
+        # never a guess.
+        meta: dict[str, Any] = {}
         run_options = get_run_options()
-        if run_options is not None and run_options.model:
-            model = run_options.model
-        if model is None:
-            model = "codex-mini-latest"
-        meta = {"model": str(model)}
+        model = (run_options.model if run_options is not None else None) or self.model
+        if model is None and isinstance(data, codex_schema.ThreadStarted):
+            model = self._codex_config_model()
+        if model:
+            meta["model"] = str(model)
+            if isinstance(data, codex_schema.ThreadStarted):
+                state.model_shown = True
         if run_options is not None and run_options.reasoning:
-            if meta is None:
-                meta = {}
             meta["effort"] = run_options.reasoning
         if self._permission_mode() == CODEX_SAFE_PERMISSION_MODE:
-            if meta is None:
-                meta = {}
             meta["permissionMode"] = CODEX_SAFE_PERMISSION_MODE
 
-        return translate_codex_event(
+        events = translate_codex_event(
             data,
             title=self.session_title,
             factory=factory,
-            meta=meta,
+            meta=meta or None,
         )
+        if isinstance(data, codex_schema.ThreadStarted):
+            # #1240: the row goes right after StartedEvent (3-event contract).
+            events.extend(self._untrusted_note(state))
+            events.extend(self._read_only_thread_note(state, data.thread_id))
+        return events
 
     def process_error_events(
         self,
@@ -1052,7 +1368,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state: CodexRunState,
         stderr_lines: list[str] | None = None,
     ) -> list[UntetherEvent]:
-        parts = [f"codex exec failed ({_rc_label(rc)})."]
+        parts = [f"{self.process_label} failed ({_rc_label(rc)})."]
         session = _session_label(found_session, resume)
         if session:
             parts.append(f"session: {session}")
@@ -1139,7 +1455,23 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
             f"Invalid `codex.extra_args` in {config_path}; expected a list of strings."
         )
 
+    # #962: install-wide transport; exec stays the default (DEC-2).
+    transport = config.get("transport", "exec")
+    if transport not in ("exec", "app-server"):
+        logger.warning(
+            "codex.config.invalid",
+            error="transport must be exec or app-server",
+            config_path=str(config_path),
+        )
+        raise ConfigError(
+            f'Invalid `codex.transport` in {config_path}; expected "exec" or'
+            ' "app-server".'
+        )
+    app_server = transport == "app-server"
+
     blocked = find_blocked_codex_args(extra_args)
+    if app_server:
+        blocked = dedupe_hits([*blocked, *find_non_app_server_args(extra_args)])
     if blocked:
         # Flag names only — never the values (a `-c` value can hold a secret).
         logger.warning(
@@ -1153,6 +1485,17 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
 
     title = "Codex"
     profile_value = config.get("profile")
+    if profile_value and app_server:
+        # DEC-19: `codex app-server` has no --profile; don't guess a mapping.
+        logger.warning(
+            "codex.config.invalid",
+            error="profile is not supported on the app-server transport",
+            config_path=str(config_path),
+        )
+        raise ConfigError(
+            f"Invalid `codex.profile` in {config_path}: `codex app-server` has no"
+            ' `--profile`. Remove it, or use `transport = "exec"`.'
+        )
     if profile_value:
         if not isinstance(profile_value, str):
             logger.warning(
@@ -1166,6 +1509,18 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
         extra_args.extend(["--profile", profile_value])
         title = profile_value
 
+    from . import codex_app_server  # imports this module
+
+    # #964: steer needs app-server; exec keeps "Steer isn't supported".
+    codex_app_server.APP_SERVER_ACTIVE = app_server
+    # #1450: a live session spawned with other extra_args is respawned.
+    codex_app_server.SPAWN_EXTRA_ARGS = tuple(extra_args)
+    if app_server:
+        runner = codex_app_server.CodexAppServerRunner(
+            codex_cmd=codex_cmd, extra_args=extra_args
+        )
+        runner.keep_live = True  # #964-3b: live sessions (per run, per settings)
+        return runner
     return CodexRunner(codex_cmd=codex_cmd, extra_args=extra_args, title=title)
 
 
@@ -1173,4 +1528,6 @@ BACKEND = EngineBackend(
     id="codex",
     build_runner=build_runner,
     install_cmd="npm install -g @openai/codex",
+    # #419: turn.completed.usage is the thread's total, across exec resume.
+    usage_scope={"tokens": "thread_cumulative"},
 )

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from ...context import RunContext
 from ...directives import DirectiveError
 from ...transport_runtime import ResolvedMessage
+from ...utils.error_display import DIRECTIVE_NEXT_STEP, error_reply
 from ..context import _merge_topic_context
 from ..files import parse_file_command
 from ..topic_state import TopicStateStore
@@ -13,6 +14,7 @@ from ..topics import _topic_key, _topics_chat_project
 from ..types import TelegramIncomingMessage
 from .file_transfer import (
     FILE_PUT_USAGE,
+    PROMPT_NOT_SENT,
     _format_file_put_failures,
     _handle_file_put_group,
     _save_file_put_group,
@@ -96,7 +98,7 @@ async def _handle_media_group(
                         chat_id=command_msg.chat_id,
                     )
                 except DirectiveError as exc:
-                    await reply(text=f"error:\n{exc}")
+                    await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return
             else:
                 resolved = await resolve_prompt(
@@ -113,12 +115,16 @@ async def _handle_media_group(
                 topic_store,
             )
             if saved_group is None:
+                if resolved.prompt.strip():
+                    await reply(text=PROMPT_NOT_SENT)
                 return
             if not saved_group.saved:
                 failure_text = _format_file_put_failures(saved_group.failed)
                 text = "failed to upload files."
                 if failure_text is not None:
                     text = f"{text}\n\n{failure_text}"
+                if resolved.prompt.strip():
+                    text = f"{text}\n\n{PROMPT_NOT_SENT}"
                 await reply(text=text)
                 return
             if saved_group.failed:

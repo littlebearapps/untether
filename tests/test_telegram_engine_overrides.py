@@ -317,7 +317,16 @@ def test_codex_reasoning_levels_exclude_minimal() -> None:
     from untether.telegram.engine_overrides import allowed_reasoning_levels
 
     assert "minimal" not in allowed_reasoning_levels("codex")
-    assert allowed_reasoning_levels("codex") == ("low", "medium", "high", "xhigh")
+    # #846: Codex's whole vocabulary; each model's own levels come from the
+    # cached catalogue (codex_reasoning_levels).
+    assert allowed_reasoning_levels("codex") == (
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+    )
 
 
 def test_no_engine_offers_minimal() -> None:
@@ -328,7 +337,8 @@ def test_no_engine_offers_minimal() -> None:
     )
 
     assert "minimal" not in REASONING_LEVELS
-    for engine in REASONING_SUPPORTED_ENGINES:
+    # #1519: Pi and OpenCode take `minimal` natively; only Codex retired it.
+    for engine in REASONING_SUPPORTED_ENGINES - {"pi", "opencode"}:
         assert "minimal" not in allowed_reasoning_levels(engine), engine
 
 
@@ -416,12 +426,23 @@ async def test_resolve_engine_run_options_sanitises_stale_chat_and_topic_minimal
 # ── Antigravity effort (#558 phase 05, D29) ─────────────────────────────────
 
 
-def test_antigravity_reasoning_levels_low_medium_high() -> None:
-    """The static button ceiling: no agy model accepts xhigh or max
-    (probes/1.3.x/z-model-effort-combos.txt); the drift suite re-checks."""
-    from untether.telegram.engine_overrides import allowed_reasoning_levels
+def test_antigravity_reasoning_levels_are_agys_effort_flag_values() -> None:
+    """#1475: the ceiling is ``agy --effort``'s own list (1.5.25: Gemini 4
+    Neon and Hydrogen take xhigh); /config narrows it per model from the
+    ``-p /effort`` probe and falls back to the usual three."""
+    from untether.telegram.engine_overrides import (
+        AGY_FALLBACK_LEVELS,
+        allowed_reasoning_levels,
+    )
 
-    assert allowed_reasoning_levels("antigravity") == ("low", "medium", "high")
+    assert allowed_reasoning_levels("antigravity") == (
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    )
+    assert AGY_FALLBACK_LEVELS == ("low", "medium", "high")
 
 
 def test_reasoning_levels_global_unchanged() -> None:
@@ -433,16 +454,28 @@ def test_reasoning_levels_global_unchanged() -> None:
 
 
 @pytest.mark.parametrize("level", ["xhigh", "max"])
-def test_drop_unsupported_reasoning_antigravity_xhigh_and_max_dropped(
+def test_1475_drop_unsupported_reasoning_antigravity_keeps_xhigh_and_max(
     level: str,
 ) -> None:
+    """#1475: both are ``agy --effort`` values; the runner drops one a model
+    refuses (``_effort_flag``), not the override."""
     from untether.runners.run_options import EngineRunOptions
     from untether.telegram.engine_overrides import drop_unsupported_reasoning
 
     out = drop_unsupported_reasoning("antigravity", EngineRunOptions(reasoning=level))
     assert out is not None
+    assert out.reasoning == level
+    assert out.ignored_reasoning is None
+
+
+def test_drop_unsupported_reasoning_antigravity_ultra_dropped() -> None:
+    from untether.runners.run_options import EngineRunOptions
+    from untether.telegram.engine_overrides import drop_unsupported_reasoning
+
+    out = drop_unsupported_reasoning("antigravity", EngineRunOptions(reasoning="ultra"))
+    assert out is not None
     assert out.reasoning is None
-    assert out.ignored_reasoning == level
+    assert out.ignored_reasoning == "ultra"
 
 
 def test_antigravity_reasoning_label_effort() -> None:
@@ -458,8 +491,21 @@ def test_antigravity_supports_reasoning_for_cron_validation() -> None:
     )
 
     assert supports_reasoning("antigravity") is True
-    # Nobody else joined or left.
-    assert frozenset({"claude", "codex", "antigravity"}) == REASONING_SUPPORTED_ENGINES
+    # Nobody else joined or left (#1519 added Pi and OpenCode).
+    assert (
+        frozenset({"claude", "codex", "antigravity", "pi", "opencode"})
+        == REASONING_SUPPORTED_ENGINES
+    )
+
+
+def test_1519_pi_levels_and_opencode_free_form() -> None:
+    from untether.telegram.engine_overrides import reasoning_level_allowed
+
+    assert reasoning_level_allowed("pi", "off")
+    assert not reasoning_level_allowed("pi", "ultra")
+    assert reasoning_level_allowed("opencode", "any-provider-variant")
+    assert not reasoning_level_allowed("opencode", "--version")
+    assert not reasoning_level_allowed("opencode", "a b")
 
 
 def test_antigravity_defaults_never_read_agy_settings() -> None:
@@ -478,3 +524,100 @@ def test_plan_exit_tool_engines_is_claude_only() -> None:
     from untether.telegram.engine_overrides import PLAN_EXIT_TOOL_ENGINES
 
     assert frozenset({"claude"}) == PLAN_EXIT_TOOL_ENGINES
+
+
+# --- #846: Codex levels from the cached catalogue ----------------------------
+
+
+def test_codex_drop_uses_the_cached_catalogue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from structlog.testing import capture_logs
+
+    from tests.test_codex_reads import seed_catalogue
+    from untether.runners import codex_reads
+    from untether.runners.run_options import EngineRunOptions
+    from untether.telegram.engine_overrides import drop_unsupported_reasoning
+
+    luna = EngineRunOptions(model="gpt-6-luna", reasoning="ultra")
+    sol = EngineRunOptions(model="gpt-6.1-sol", reasoning="ultra")
+    # No catalogue cached: the vocabulary (a level was checked when saved).
+    assert drop_unsupported_reasoning("codex", luna) == luna
+    seed_catalogue()
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("the drop must never read")
+
+    monkeypatch.setattr(codex_reads, "app_server_read", boom)
+    with capture_logs() as logs:
+        dropped = drop_unsupported_reasoning("codex", luna)
+        kept = drop_unsupported_reasoning("codex", sol)
+        # No chat model: Codex's config model (gpt-6.1-sol) lists ultra.
+        default = drop_unsupported_reasoning(
+            "codex", EngineRunOptions(reasoning="ultra")
+        )
+    assert logs == []  # pure: no log, no spawn
+    assert dropped is not None
+    assert dropped.reasoning is None and dropped.ignored_reasoning == "ultra"
+    assert kept == sol
+    assert default is not None and default.reasoning == "ultra"
+    # Unknown model: vocabulary.
+    other = EngineRunOptions(model="gpt-future", reasoning="max")
+    assert drop_unsupported_reasoning("codex", other) == other
+
+
+def test_codex_engine_defaults_peek_the_catalogue() -> None:
+    from tests.test_codex_reads import seed_catalogue
+    from untether.telegram.engine_overrides import (
+        get_engine_default_model,
+        get_engine_default_reasoning,
+    )
+
+    assert get_engine_default_model("codex") is None
+    assert get_engine_default_reasoning("codex") is None
+    seed_catalogue()
+    assert get_engine_default_model("codex") == "gpt-6.1-sol"
+    assert get_engine_default_reasoning("codex") == "low"
+
+
+def test_codex_default_level_prefers_config_effort_the_model_lists() -> None:
+    import dataclasses
+
+    from tests.test_codex_reads import fixture_catalogue
+    from untether.runners.codex_reads import ConfigInfo
+    from untether.telegram.engine_overrides import codex_default_level
+
+    catalogue = fixture_catalogue()
+    assert codex_default_level(catalogue, "gpt-6-luna") == "low"  # config effort
+    odd = dataclasses.replace(catalogue, config=ConfigInfo(None, "ultra", None))
+    assert codex_default_level(odd, "gpt-6-luna") == "medium"  # model default
+    assert codex_default_level(catalogue, "no-such-model") is None
+
+
+# --- #423: Web search override ------------------------------------------------
+
+
+def test_web_search_normalise_and_merge() -> None:
+    from untether.telegram.engine_overrides import (
+        EngineOverrides,
+        merge_overrides,
+        normalize_overrides,
+    )
+
+    only = normalize_overrides(EngineOverrides(web_search=False))
+    assert only is not None and only.web_search is False
+    assert normalize_overrides(EngineOverrides()) is None
+    topic = EngineOverrides(web_search=True)
+    chat = EngineOverrides(web_search=False, model="m")
+    merged = merge_overrides(topic, chat)
+    assert merged is not None and merged.web_search is True
+    merged = merge_overrides(EngineOverrides(model="t"), chat)
+    assert merged is not None and merged.web_search is False
+    merged = merge_overrides(EngineOverrides(model="t"), EngineOverrides(model="c"))
+    assert merged is not None and merged.web_search is None
+
+
+def test_web_search_is_codex_only() -> None:
+    from untether.telegram.engine_overrides import WEB_SEARCH_SUPPORTED_ENGINES
+
+    assert frozenset({"codex"}) == WEB_SEARCH_SUPPORTED_ENGINES

@@ -1,7 +1,10 @@
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from untether.utils.git import (
+    GIT_TIMEOUT_S,
     git_is_worktree,
     git_ok,
     git_run,
@@ -135,3 +138,29 @@ def test_git_is_worktree_matches_path(monkeypatch) -> None:
         lambda *_a, **_k: "/repo",
     )
     assert git_is_worktree(Path("/repo")) is True
+
+
+def test_1298_git_calls_carry_a_timeout(monkeypatch) -> None:
+    seen: dict[str, object] = {}
+
+    def _fake(*_args, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(
+            args=["git"], returncode=0, stdout="", stderr=""
+        )
+
+    monkeypatch.setattr("untether.utils.git.subprocess.run", _fake)
+    git_ok(["status"], cwd=Path("/repo"))
+    assert seen["timeout"] == GIT_TIMEOUT_S
+
+
+def test_1298_git_reads_treat_a_timeout_as_failure(monkeypatch) -> None:
+    def _hang(*_args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd="git", timeout=kwargs["timeout"])
+
+    monkeypatch.setattr("untether.utils.git.subprocess.run", _hang)
+    assert git_stdout(["status"], cwd=Path("/repo")) is None
+    assert git_ok(["status"], cwd=Path("/repo")) is False
+    # git_run hands the timeout to its caller, which owns the error text.
+    with pytest.raises(subprocess.TimeoutExpired):
+        git_run(["status"], cwd=Path("/repo"), timeout=5)

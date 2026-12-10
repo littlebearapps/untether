@@ -24,7 +24,7 @@ This page is a high-level map of Untether’s internal modules: what they do and
 | `error_hints.py` | Maps engine error text to the actionable hints shown in Telegram. |
 | `shutdown.py` | Graceful shutdown state and drain logic. |
 | `live_followup.py` | Writes a queued follow-up into a still-running Claude session (live sessions) instead of resuming a new process. |
-| `live_sessions.py` | Engine-neutral seam for live sessions: the bridge, scheduler and steer code ask it for an engine's backend instead of importing the Claude runner. Claude is the only live backend today; Antigravity has a steer-only target (`steer_backend`) ([#977](https://github.com/littlebearapps/untether/issues/977)). |
+| `live_sessions.py` | Engine-neutral seam for live sessions: the bridge, scheduler and steer code ask it for an engine's backend instead of importing the Claude runner. The backends are Claude, Codex on the app-server transport ([#964](https://github.com/littlebearapps/untether/issues/964)) and Antigravity's warm `agy` process ([#977](https://github.com/littlebearapps/untether/issues/977)); `steer_backend` picks the steer target. |
 | `session_costs.py` | Per-session cost and token ledger, so a resumed session's running totals are recorded per run. |
 | `session_quarantine.py` | Persisted markers for sessions that must not be resumed (empty-resume recovery). |
 | `permission_audit.py` | Startup / reload audit of Claude permission modes and crons that would wait for an approval tap. |
@@ -66,7 +66,9 @@ This page is a high-level map of Untether’s internal modules: what they do and
 | `telegram/outbox_delivery.py` | Agent-initiated file delivery: scan outbox, send files as Telegram documents, cleanup. |
 | `telegram/progress_persistence.py` | Active progress message persistence for orphan cleanup on restart. |
 | `telegram/first_start.py` | Holds a message sent while a chat's first run hasn't reported its session yet, so it resumes that conversation instead of starting a second; `/cancel` and `/new` drop it ([#1157](https://github.com/littlebearapps/untether/issues/1157)). |
-| `telegram/steer.py`, `telegram/followup_mode.py` | `/steer` / `/queue` and the per-chat follow-up mode (Claude live sessions; Antigravity runs through the agy gate). |
+| `telegram/steer.py`, `telegram/followup_mode.py` | `/steer` / `/queue` and the per-chat follow-up mode (Claude live sessions, Codex app-server `turn/steer`; Antigravity runs through the agy gate). |
+| `telegram/settings_barrier.py` | Makes a prompt (or a settings readout) wait for the settings commands sent before it in the same chat, so it runs with the new setting ([#1265](https://github.com/littlebearapps/untether/issues/1265), [#1539](https://github.com/littlebearapps/untether/issues/1539)). |
+| `telegram/pending_finals.py` | Keeps a final answer whose send certainly failed (`pending_finals.json`) and sends it again once Telegram answers or after a restart ([#1207](https://github.com/littlebearapps/untether/issues/1207)). |
 | `telegram/arrival_order.py` | Keeps a session scope's follow-ups in the order they arrived ([#1164](https://github.com/littlebearapps/untether/issues/1164)). |
 | `telegram/files.py` | File-transfer path rules, including deny-glob matching shared by `/file`, outbox and `/browse`. |
 | `telegram/voice.py` | Voice-note transcription, including the default vocabulary hint. |
@@ -96,6 +98,9 @@ This page is a high-level map of Untether’s internal modules: what they do and
 | `runners/run_options.py` | Per-run options (model, reasoning, permission mode) and the Claude permission-mode tables. |
 | `runners/extra_args_guard.py` | Rejects approval- and sandbox-bypass flags in `extra_args`. |
 | `runners/tool_actions.py` | Shared tool-call → action kind and title mapping used by the runners' event translation. |
+| `runners/codex_app_server.py`, `runners/codex_rpc.py` | Codex's opt-in app-server transport (`transport = "app-server"`): the JSON-RPC peer for `codex app-server --listen stdio://` and the runner that maps its notifications to Untether events, plus approval tiers, plan mode and live sessions ([#962](https://github.com/littlebearapps/untether/issues/962)). |
+| `runners/codex_approvals.py` | Codex app-server approval cards: maps each button to Codex's own decision ([#963](https://github.com/littlebearapps/untether/issues/963)). |
+| `runners/codex_reads.py` | Zero-token reads from a short-lived `codex app-server`: plan quota for `/usage`, the model catalogue for the Reasoning page, config and web-search support ([#966](https://github.com/littlebearapps/untether/issues/966), [#846](https://github.com/littlebearapps/untether/issues/846)). |
 | `schemas/*` | msgspec schemas / decoders for engine JSONL streams. |
 | `interactive/*` | Engine-neutral registry of approval and question cards awaiting an answer, their button callback data, diff / command previews, and the unattended-run reply ([#960](https://github.com/littlebearapps/untether/issues/960)). |
 
@@ -114,6 +119,8 @@ This page is a high-level map of Untether’s internal modules: what they do and
 | `utils/antigravity_context.py` | Published context windows per Antigravity model, used for the estimated `~N% ctx` in the header ([#979](https://github.com/littlebearapps/untether/issues/979)). |
 | `telegram/commands/_antigravity_mode_text.py` | How the Antigravity permission modes read in Telegram (`/config`, `/planmode`). |
 | `antigravity/gate_*.py` | Untether's agy gate plugin: files and install (`gate_plugin`), readiness precheck (`gate_precheck`), per-run socket (`gate_server`), hook command (`gate_hook`), Ask me safe list and approval card (`gate_policy`), hook canary (`gate_canary`) ([#980](https://github.com/littlebearapps/untether/issues/980)). |
+| `antigravity/gate_trust.py` | "Trust current config" for Ask me: fingerprints the agy hooks, plugins, agents and MCP servers a chat admin agreed to trust ([#1032](https://github.com/littlebearapps/untether/issues/1032)). |
+| `antigravity/live.py` | Registry of warm `agy` processes for opt-in live sessions (`[antigravity] live_sessions`) ([#977](https://github.com/littlebearapps/untether/issues/977)). |
 
 ## Triggers
 
@@ -129,6 +136,7 @@ This page is a high-level map of Untether’s internal modules: what they do and
 | `triggers/actions.py`, `triggers/fetch.py` | Non-agent webhook actions (`file_write`, `http_forward`, `notify_only`) and cron `fetch` steps. |
 | `triggers/auth.py`, `triggers/ssrf.py` | Webhook authentication and the SSRF guard for outbound trigger requests. |
 | `triggers/rate_limit.py`, `triggers/templating.py` | Token-bucket rate limiting for webhooks and prompt templating from webhook payloads. |
+| `triggers/journal.py` | The run journal: one JSON line per cron or webhook run in `triggers_runs.jsonl` (owner-only, never the prompt or answer) ([#1123](https://github.com/littlebearapps/untether/issues/1123)). |
 | `triggers/run_once_state.py` | Persists fired and pending `run_once` crons (`run_once_fired.json`, `run_once_pending.json`) so one-shots never re-fire and a failed announce is retried. |
 
 ## Configuration and persistence

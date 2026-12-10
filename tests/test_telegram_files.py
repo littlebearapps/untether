@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -44,6 +45,67 @@ def test_zip_directory_limits_size(tmp_path: Path) -> None:
 
     with pytest.raises(ZipTooLargeError):
         zip_directory(root, Path("dir"), deny_globs=(), max_bytes=10)
+
+
+def test_zip_directory_stops_mid_member_when_over_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1213: the cap is checked while a member streams in, not only after a
+    whole (possibly multi-GB) file has been read and deflated into memory."""
+    import builtins
+
+    root = tmp_path / "root"
+    target = root / "dir"
+    target.mkdir(parents=True)
+    big = target / "big.bin"
+    big.write_bytes(os.urandom(8 * 1024 * 1024))
+    read_bytes = 0
+    real_open = builtins.open
+
+    class _Counting:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def read(self, *args):
+            nonlocal read_bytes
+            data = self._handle.read(*args)
+            read_bytes += len(data)
+            return data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._handle.close()
+
+        def __getattr__(self, name):
+            return getattr(self._handle, name)
+
+    def counting_open(file, *args, **kwargs):
+        handle = real_open(file, *args, **kwargs)
+        return _Counting(handle) if str(file) == str(big) else handle
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+
+    with pytest.raises(ZipTooLargeError):
+        zip_directory(root, Path("dir"), deny_globs=(), max_bytes=1024 * 1024)
+
+    assert 0 < read_bytes <= 3 * 1024 * 1024
+
+
+def test_zip_directory_compressible_member_under_cap_succeeds(
+    tmp_path: Path,
+) -> None:
+    """#1213: no raw-size pre-check — a big file that zips small still goes."""
+    root = tmp_path / "root"
+    target = root / "dir"
+    target.mkdir(parents=True)
+    (target / "log.txt").write_bytes(b"x" * (4 * 1024 * 1024))
+
+    payload = zip_directory(root, Path("dir"), deny_globs=(), max_bytes=1024 * 1024)
+
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        assert archive.read("dir/log.txt") == b"x" * (4 * 1024 * 1024)
 
 
 def test_split_command_args_falls_back_on_bad_quotes() -> None:

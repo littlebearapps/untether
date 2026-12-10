@@ -48,7 +48,7 @@ async def test_scheduler_skips_resume_when_injected() -> None:
     async def run_job(job: ThreadJob) -> None:
         ran.append(job)
 
-    async def inject(job: ThreadJob) -> bool:
+    async def inject(job: ThreadJob, **_: Any) -> bool:
         return True
 
     async with anyio.create_task_group() as tg:
@@ -68,7 +68,7 @@ async def test_scheduler_falls_back_to_resume(outcome: str) -> None:
     async def run_job(job: ThreadJob) -> None:
         ran.append(job)
 
-    async def inject(job: ThreadJob) -> bool:
+    async def inject(job: ThreadJob, **_: Any) -> bool:
         if outcome == "raises":
             raise RuntimeError("boom")
         return False
@@ -155,6 +155,71 @@ async def test_second_followup_waits_for_first_turn_to_start(cleanup) -> None:
     assert done.is_set() and len(pipe.sent) == 2
 
 
+async def _held_by_inject_when_idle(sched: ThreadScheduler) -> None:
+    """Wait until the scheduler has handed the job to the injector."""
+    with anyio.fail_after(2):
+        while not sched._injecting:
+            await anyio.sleep(0.01)
+
+
+async def test_935_cancel_from_card_while_inject_when_idle_holds_it(
+    cleanup,
+) -> None:
+    """#935: a follow-up waiting in ``inject_when_idle`` for the turn to end
+    is still listed for /cancel; cancelling it from its queued card drops it
+    — nothing is written into the session and it never resumes either."""
+    live, pipe = _install("sid-inj", idle=False)  # a turn is running
+    ran: list[ThreadJob] = []
+
+    async def run_job(job: ThreadJob) -> None:
+        ran.append(job)
+
+    async def inject(job: ThreadJob, **kwargs: Any) -> bool:
+        return await inject_live_followup(job, **kwargs)
+
+    async with anyio.create_task_group() as tg:
+        sched = ThreadScheduler(task_group=tg, run_job=run_job, inject_job=inject)
+        await sched.enqueue(_job("sid-inj"))
+        await _held_by_inject_when_idle(sched)
+        assert [j.progress_ref for j in sched.queued_for_chat(123)] == [
+            MessageRef(channel_id=123, message_id=99)
+        ]
+        with capture_logs() as logs:
+            job = await sched.cancel_queued(123, 99)
+            assert job is not None
+            with anyio.fail_after(2):
+                while sched._injecting:
+                    await anyio.sleep(0.01)
+            live.state.turn_open = False  # the turn ends: nothing to write
+            await anyio.sleep(0.3)
+        tg.cancel_scope.cancel()
+    assert pipe.sent == []
+    assert ran == []
+    assert sched.queued_for_chat(123) == []
+    assert [e for e in logs if e.get("event") == "scheduler.injecting_job_dropped"]
+
+
+async def test_935_cancel_loses_to_a_claimed_write(cleanup) -> None:
+    """#935: once the injector has claimed the job for its write, /cancel
+    leaves it alone (it is now the session's next turn)."""
+    from untether.scheduler import InjectCancel
+
+    sched = ThreadScheduler(
+        task_group=None,  # type: ignore[arg-type]
+        run_job=None,  # type: ignore[arg-type]
+    )
+    job = _job()
+    token = sched._take_for_inject(job)
+    sched._queued_by_progress[(123, 99)] = job
+    assert isinstance(token, InjectCancel) and token.claim()
+    assert await sched.cancel_queued(123, 99) is None
+    assert not token.cancelled
+    # And the other order: a cancelled token can't be claimed.
+    other = InjectCancel()
+    other.cancelled = True
+    assert other.claim() is False
+
+
 async def test_injection_after_closing_falls_back(cleanup) -> None:
     live, pipe = _install("sid-inj", idle=True)
     live.closing = True
@@ -188,6 +253,153 @@ def test_drain_followup_anchors_returns_leftovers_for_session() -> None:
     assert rb.drain_followup_anchors("s1") == [(ref, ph)]
     assert list(rb._FOLLOWUP_ANCHORS) == ["b"]
     rb._FOLLOWUP_ANCHORS.clear()
+
+
+# ── #1173: several injected lines folded into one turn ─────────────────────
+
+
+def _fold_state(*uuids: str, turn_open: bool = False):
+    from untether.events import EventFactory
+
+    state = ClaudeStreamState()
+    state.live_mode = True
+    state.completed_turns = 1
+    state.turn_open = turn_open
+    factory = EventFactory(engine="claude")
+    factory.started(ResumeToken(engine="claude", value="sid-fold"), title="claude")
+    for n, uuid in enumerate(uuids):
+        state.injected_commands[uuid] = time.monotonic() + n
+        state.awaiting_injected[uuid] = time.monotonic() + n
+    return state, factory
+
+
+def _lifecycle(uuid: str, cmd_state: str):
+    import msgspec
+
+    from untether.schemas import claude as claude_schema
+
+    line = {"type": "command_lifecycle", "command_uuid": uuid, "state": cmd_state}
+    return msgspec.json.decode(
+        msgspec.json.encode(line), type=claude_schema.StreamJsonMessage
+    )
+
+
+def _absorbed_ids(events: list[Any]) -> list[str]:
+    return [
+        e.action.detail["absorbed_command_uuid"]
+        for e in events
+        if getattr(e, "phase", None) == "completed"
+        and "absorbed_command_uuid" in (e.action.detail or {})
+    ]
+
+
+def _translate(state, factory, event) -> list[Any]:
+    return claude_mod.translate_claude_event(
+        event, title="claude", state=state, factory=factory
+    )
+
+
+def test_1252_line_without_own_frame_is_not_guessed(cleanup) -> None:
+    state, factory = _fold_state("u1", "u2")
+    assert _translate(state, factory, _lifecycle("u2", "started")) == []
+    events = claude_mod._open_turn_events(state, factory)
+    assert state.turn_command_uuid == "u2"
+    # No FIFO inference: u1 had no frame of its own yet, so it still waits.
+    assert _absorbed_ids(events) == []
+    assert list(state.awaiting_injected) == ["u1"]
+    # Its own completed frame absorbs it.
+    events = _translate(state, factory, _lifecycle("u1", "completed"))
+    assert _absorbed_ids(events) == ["u1"]
+    assert claude_mod._awaiting_injected(state) is False
+    # The bridge drops u1's anchor, so it is never reported as not run.
+    ref = MessageRef(channel_id=1, message_id=5)
+    rb.register_followup_anchor(
+        "u1", session_id="sid-fold", reply_to=ref, placeholder=None
+    )
+    for evt in events:
+        rb._consume_absorbed_anchor(evt)
+    assert rb.drain_followup_anchors("sid-fold") == []
+
+
+def test_1173_two_started_frames_before_the_turn_opens(cleanup) -> None:
+    state, factory = _fold_state("u1", "u2")
+    _translate(state, factory, _lifecycle("u1", "started"))
+    _translate(state, factory, _lifecycle("u2", "started"))
+    events = claude_mod._open_turn_events(state, factory)
+    assert state.turn_command_uuid == "u2"
+    assert _absorbed_ids(events) == ["u1"]
+    assert state.awaiting_injected == {}
+    assert state.superseded_started == []
+
+
+def test_1252_mid_turn_absorbs_each_line_on_its_own_started(cleanup) -> None:
+    state, factory = _fold_state("u1", "u2", "u3", turn_open=True)
+    events = _translate(state, factory, _lifecycle("u2", "started"))
+    assert _absorbed_ids(events) == ["u2"]
+    events = _translate(state, factory, _lifecycle("u1", "started"))
+    assert _absorbed_ids(events) == ["u1"]
+    assert list(state.awaiting_injected) == ["u3"]
+
+
+def test_1252_capture_sequence_from_issue(cleanup) -> None:
+    """#1252 capture (CLI 2.1.327): A running; B, C, D each get queued,
+    started and completed before A's completed."""
+    state, factory = _fold_state("B", "C", "D", turn_open=True)
+    absorbed: list[str] = []
+    for uuid in ("B", "C", "D"):
+        assert _translate(state, factory, _lifecycle(uuid, "queued")) == []
+        absorbed += _absorbed_ids(
+            _translate(state, factory, _lifecycle(uuid, "started"))
+        )
+        assert _translate(state, factory, _lifecycle(uuid, "completed")) == []
+    assert _translate(state, factory, _lifecycle("A", "completed")) == []
+    assert absorbed == ["B", "C", "D"]
+    assert state.awaiting_injected == {}
+
+
+def test_1252_wakeup_started_is_not_superseded(cleanup) -> None:
+    state, factory = _fold_state("u1")
+    _translate(state, factory, _lifecycle("wake", "started"))
+    _translate(state, factory, _lifecycle("u1", "started"))
+    events = claude_mod._open_turn_events(state, factory)
+    assert _absorbed_ids(events) == []
+    assert state.superseded_started == []
+    assert state.turn_reason == "followup"
+    assert state.turn_command_uuid == "u1"
+
+
+def test_1173_completed_without_start_is_absorbed(cleanup) -> None:
+    state, factory = _fold_state("u1")
+    events = _translate(state, factory, _lifecycle("u1", "completed"))
+    assert _absorbed_ids(events) == ["u1"]
+    assert state.awaiting_injected == {}
+
+
+@pytest.mark.parametrize("cmd_state", ["cancelled", "discarded", "refused"])
+def test_1173_line_that_never_ran_releases_the_hold_keeps_anchor(
+    cleanup, cmd_state: str
+) -> None:
+    state, factory = _fold_state("u1")
+    with capture_logs() as logs:
+        events = _translate(state, factory, _lifecycle("u1", cmd_state))
+    assert events == []
+    assert state.awaiting_injected == {}
+    assert "u1" not in state.absorbed_commands
+    assert any(
+        e["event"] == "claude.live_session.injected_not_run"
+        and e["lifecycle_state"] == cmd_state
+        for e in logs
+    )
+
+
+def test_1173_single_line_turn_unchanged(cleanup) -> None:
+    state, factory = _fold_state("u1")
+    _translate(state, factory, _lifecycle("u1", "started"))
+    events = claude_mod._open_turn_events(state, factory)
+    assert _absorbed_ids(events) == []
+    assert state.turn_command_uuid == "u1"
+    # Its own completed frame after the turn opened changes nothing.
+    assert _translate(state, factory, _lifecycle("u1", "completed")) == []
 
 
 # ── end to end ──────────────────────────────────────────────────────────────
@@ -303,7 +515,7 @@ async def test_scheduler_offers_next_job_while_a_live_run_is_in_flight() -> None
         if job.text == "first":
             await release.wait()  # a live run: lasts until its session closes
 
-    async def inject(job: ThreadJob) -> bool:
+    async def inject(job: ThreadJob, **_: Any) -> bool:
         if job.text == "first":
             return False
         injected.append(job.text)
@@ -333,7 +545,7 @@ async def test_scheduler_pump_keeps_job_queued_when_not_injectable() -> None:
         if job.text == "first":
             await release.wait()
 
-    async def inject(job: ThreadJob) -> bool:
+    async def inject(job: ThreadJob, **_: Any) -> bool:
         nonlocal attempts
         if job.text == "second":
             attempts += 1
@@ -1381,5 +1593,338 @@ async def test_inject_live_followup_logs_use_engine_namespace(
         "source": "scheduler",
     }
     assert [(sid, text) for sid, text, _ in injected] == [("sid-inj", "again")] * 2
-    assert injected[-1][2] == {"command_uuid": command_uuid}
+    kwargs = dict(injected[-1][2])
+    assert callable(kwargs.pop("recheck"))  # #1433: re-checked before the write
+    assert kwargs == {"command_uuid": command_uuid}
     assert closes == []
+
+
+# ── #1275: a queued /continue doesn't wait for the idle timer ───────────────
+
+
+async def test_1275_queued_continue_closes_the_idle_live_session_at_once(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live QA: a /continue sent during a live /continue run's turn queues
+    behind it (every /continue shares one scheduler key). Once that turn
+    ends, the queued /continue closes the clean-idle session (``continue``)
+    instead of waiting ~60 s for its idle close, then runs."""
+    continue_token = ResumeToken(engine="claude", value="", is_continue=True)
+    live, _pipe = _install("sid-inj", idle=False)  # A: a turn in progress
+    session_closed = anyio.Event()
+    closes: list[tuple[str, str]] = []
+
+    async def close(sid: str, reason: str, **_: Any) -> bool:
+        closes.append((sid, reason))
+        claude_mod._LIVE_SESSIONS.pop(sid, None)  # A's process exits
+        session_closed.set()
+        return True
+
+    monkeypatch.setattr(claude_mod, "close_live_session", close)
+    ran: list[str] = []
+
+    async def run_job(job: ThreadJob) -> None:
+        ran.append(job.text)
+        if job.text == "first":
+            await session_closed.wait()  # A's live run lasts until it closes
+
+    def job(text: str, msg_id: int) -> ThreadJob:
+        return ThreadJob(
+            chat_id=123, user_msg_id=msg_id, text=text, resume_token=continue_token
+        )
+
+    async with anyio.create_task_group() as tg:
+        sched = ThreadScheduler(
+            task_group=tg,
+            run_job=run_job,
+            inject_job=functools.partial(inject_live_followup, cwd_for=_cwd(None)),
+        )
+        sched._live_pump_interval_s = 0.01
+        await sched.enqueue(job("first", 10))
+        await anyio.sleep(0.05)
+        await sched.enqueue(job("hi", 11))
+        await anyio.sleep(0.1)
+        assert ran == ["first"] and closes == []  # busy: queued, not closed
+        live.state.turn_open = False  # the turn ends: clean idle
+        with anyio.fail_after(2):
+            while ran != ["first", "hi"]:
+                await anyio.sleep(0.01)
+    assert closes == [("sid-inj", "continue")]
+
+
+# --- #1433: checks re-run just before the write -------------------------------
+
+
+async def _wait_then_change(live: LiveSession, change: Any) -> dict[str, Any]:
+    """Queue a follow-up while a turn runs, ``change()`` the chat's settings,
+    then end the turn; returns the injector's result."""
+    result: dict[str, Any] = {}
+
+    async def go(inject: Any) -> None:
+        result["ok"] = await inject()
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(go, change.inject)
+            await anyio.sleep(0.1)
+            change()
+            live.state.turn_open = False
+    return result
+
+
+async def test_1433_options_changed_while_waiting_close_instead_of_writing(
+    cleanup,
+) -> None:
+    """/planmode on while a follow-up waits for the turn: it must not run in
+    the acceptEdits process, it resumes one spawned in plan mode."""
+    from untether.runners.run_options import EngineRunOptions
+
+    live, pipe = _install("sid-inj", idle=False)
+    live.state.spawn_run_options = EngineRunOptions(permission_mode="acceptEdits")
+    closed: list[bool] = []
+
+    async def aclose() -> None:
+        closed.append(True)
+
+    pipe.aclose = aclose  # type: ignore[method-assign]
+    mode = ["acceptEdits"]
+
+    async def options_for(job: ThreadJob) -> EngineRunOptions:
+        return EngineRunOptions(permission_mode=mode[0])
+
+    def change() -> None:
+        mode[0] = "plan"
+
+    change.inject = lambda: inject_live_followup(  # type: ignore[attr-defined]
+        _job("sid-inj"), options_for=options_for
+    )
+    result = await _wait_then_change(live, change)
+    assert result["ok"] is False
+    assert pipe.sent == []
+    assert closed == [True]
+    assert live.state.live_close_reason == "options_changed"
+
+
+async def test_1433_cwd_changed_while_waiting_close_instead_of_writing(
+    cleanup, tmp_path
+) -> None:
+    """#996 at write time: /ctx set while the follow-up waits."""
+    live, pipe = _install("sid-inj", idle=False)
+    live.state.spawn_cwd = tmp_path
+    cwd = [tmp_path]
+
+    async def cwd_for(job: ThreadJob):
+        return cwd[0]
+
+    def change() -> None:
+        cwd[0] = tmp_path / "other"
+
+    change.inject = lambda: inject_live_followup(  # type: ignore[attr-defined]
+        _job("sid-inj"), cwd_for=cwd_for
+    )
+    result = await _wait_then_change(live, change)
+    assert result["ok"] is False
+    assert pipe.sent == []
+    assert live.state.live_close_reason == "options_changed"
+
+
+async def test_1433_unchanged_settings_still_write_after_the_wait(cleanup) -> None:
+    from untether.runners.run_options import EngineRunOptions
+
+    live, pipe = _install("sid-inj", idle=False)
+    live.state.spawn_run_options = EngineRunOptions(permission_mode="plan")
+
+    async def options_for(job: ThreadJob) -> EngineRunOptions:
+        return EngineRunOptions(permission_mode="plan")
+
+    def change() -> None:
+        pass
+
+    change.inject = lambda: inject_live_followup(  # type: ignore[attr-defined]
+        _job("sid-inj"), options_for=options_for
+    )
+    result = await _wait_then_change(live, change)
+    assert result["ok"] is True
+    assert len(pipe.sent) == 1
+
+
+async def test_1433_options_change_during_the_cwd_recheck_is_seen(
+    cleanup, tmp_path
+) -> None:
+    """The cwd lookup is a worker-thread hop: a /planmode landing during it
+    must still be seen (options are read after the cwd, last before the
+    write) — Codex review."""
+    from untether.runners.run_options import EngineRunOptions
+
+    live, pipe = _install("sid-inj", idle=True)
+    live.state.spawn_run_options = EngineRunOptions(permission_mode="acceptEdits")
+    live.state.spawn_cwd = tmp_path
+    mode = ["acceptEdits"]
+    calls = [0]
+
+    async def options_for(job: ThreadJob) -> EngineRunOptions:
+        return EngineRunOptions(permission_mode=mode[0])
+
+    async def cwd_for(job: ThreadJob):
+        calls[0] += 1
+        if calls[0] == 2:  # the recheck's lookup, under the session lock
+            mode[0] = "plan"
+        return tmp_path
+
+    with anyio.fail_after(10):
+        ok = await inject_live_followup(
+            _job("sid-inj"), options_for=options_for, cwd_for=cwd_for
+        )
+    assert ok is False
+    assert pipe.sent == []
+    assert live.state.live_close_reason == "options_changed"
+
+
+# --- #1467: a hot reload of argv-affecting [claude] settings --------------------
+
+_OLD = ("old-settings",)
+_NEW = ("new-settings",)
+
+
+def _closable(pipe: _Pipe) -> list[bool]:
+    closed: list[bool] = []
+
+    async def aclose() -> None:
+        closed.append(True)
+
+    pipe.aclose = aclose  # type: ignore[method-assign]
+    return closed
+
+
+async def test_1467_reload_closes_idle_session_instead_of_writing(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`[claude] extra_args` (or a permission key) changed since spawn: the
+    follow-up must not run in the old process; it resumes a fresh one."""
+    live, pipe = _install("sid-inj", idle=True)
+    live.state.spawn_settings = _OLD
+    closed = _closable(pipe)
+    monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _NEW)
+    with anyio.fail_after(10):
+        ok = await inject_live_followup(_job("sid-inj"))
+    assert ok is False
+    assert pipe.sent == []
+    assert closed == [True]
+    assert live.state.live_close_reason == "options_changed"
+
+
+async def test_1467_reload_mid_turn_never_kills_the_running_turn(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reload lands while a turn runs: the turn keeps its process; the
+    queued follow-up closes it only once the turn has ended."""
+    live, pipe = _install("sid-inj", idle=False)
+    live.state.spawn_settings = _OLD
+    closed = _closable(pipe)
+
+    def change() -> None:
+        monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _NEW)
+        assert closed == [] and not live.closing  # still mid-turn
+
+    change.inject = lambda: inject_live_followup(_job("sid-inj"))  # type: ignore[attr-defined]
+    result = await _wait_then_change(live, change)
+    assert result["ok"] is False
+    assert pipe.sent == []
+    assert closed == [True]
+    assert live.state.live_close_reason == "options_changed"
+
+
+async def test_1467_unchanged_settings_still_write(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, pipe = _install("sid-inj", idle=True)
+    live.state.spawn_settings = _OLD
+    monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _OLD)
+    with anyio.fail_after(10):
+        assert await inject_live_followup(_job("sid-inj")) is True
+    assert len(pipe.sent) == 1
+
+
+async def test_1467_idle_steer_after_reload_takes_queue_path(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, pipe = _install("sid-inj", idle=True)
+    live.state.spawn_settings = _OLD
+    monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _NEW)
+    outcome = await claude_mod.steer_into_session("sid-inj", "hi", command_uuid="u1")
+    assert outcome == "options_changed"
+    assert pipe.sent == []
+
+
+async def test_1467_mid_turn_steer_after_reload_still_folds(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A running turn is never cut short by a reload: a steer folds into it."""
+    live, pipe = _install("sid-inj", idle=False)
+    live.state.spawn_settings = _OLD
+    monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _NEW)
+    outcome = await claude_mod.steer_into_session("sid-inj", "hi", command_uuid="u1")
+    assert outcome == "steered"
+    assert len(pipe.sent) == 1
+
+
+def test_1467_build_runner_records_the_settings_a_spawn_uses(tmp_path) -> None:
+    base = claude_mod.build_runner({"extra_args": ["--chrome"]}, tmp_path)
+    assert claude_mod._spawn_settings(base) == claude_mod.SPAWN_SETTINGS
+    for change in (
+        {"extra_args": []},
+        {"extra_args": ["--chrome"], "allowed_tools": ["Read"]},
+        {"extra_args": ["--chrome"], "dangerously_skip_permissions": True},
+        {"extra_args": ["--chrome"], "permission_mode": "plan"},
+        {"extra_args": ["--chrome"], "model": "opus"},
+        {"extra_args": ["--chrome"], "use_api_billing": True},
+    ):
+        other = claude_mod.build_runner(change, tmp_path)
+        assert claude_mod._spawn_settings(other) != claude_mod._spawn_settings(base)
+        assert claude_mod._spawn_settings(other) == claude_mod.SPAWN_SETTINGS
+
+
+async def test_1467_live_process_records_its_settings_and_reload_resumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End to end (real ClaudeRunner + fake CLI): the live process records
+    the settings it was spawned with; after a reload changes them, a
+    follow-up closes it and takes the resume path (no injection)."""
+    _watchdog(monkeypatch, post_result_limbo_grace=1.0)
+    resumed: list[ThreadJob] = []
+    seen: list[Any] = []
+
+    async def run_job(job: ThreadJob) -> None:
+        resumed.append(job)
+
+    async def follow_up(sched: ThreadScheduler) -> None:
+        with anyio.fail_after(20):
+            while True:
+                live = claude_mod.get_live_session(SID)
+                if live is not None and live.idle:
+                    break
+                await anyio.sleep(0.02)
+        seen.append(live.state.spawn_settings)
+        monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _NEW)  # the reload
+        await sched.enqueue(_job())
+
+    with capture_logs() as logs:
+        async with anyio.create_task_group() as tg:
+            sched = ThreadScheduler(
+                task_group=tg, run_job=run_job, inject_job=inject_live_followup
+            )
+            tg.start_soon(follow_up, sched)
+            tg.start_soon(_drive, "followup")
+
+    assert seen and seen[0] is not None and seen[0] != _NEW
+    assert [j.text for j in resumed] == ["again"]
+    assert not any(e["event"] == "claude.live_session.injected" for e in logs)
+    closes = [
+        e
+        for e in logs
+        if e["event"] == "claude.live_session.stdin_closed"
+        and e.get("reason") == "options_changed"
+    ]
+    assert closes
+    assert rb._FOLLOWUP_ANCHORS == {}
+    os.environ.pop("FAKE_CLAUDE_SCENARIO", None)

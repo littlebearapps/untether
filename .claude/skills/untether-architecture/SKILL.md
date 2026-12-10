@@ -68,7 +68,7 @@ class Runner(Protocol):
 type UntetherEvent = StartedEvent | ActionEvent | CompletedEvent | TurnEvent
 ```
 
-Every run emits: `StartedEvent` (once) -> `ActionEvent`s (zero+) -> `CompletedEvent` (once). A Claude live session (#776) may follow it with `TurnEvent(started) -> ActionEvent* -> TurnEvent(completed)` segments, delivered by `FollowupTurnRouter` as separate Telegram messages.
+Every run emits: `StartedEvent` (once) -> `ActionEvent`s (zero+) -> `CompletedEvent` (once). A live session (Claude #776, Codex app-server #964, opt-in Antigravity #977) may follow it with `TurnEvent(started) -> ActionEvent* -> TurnEvent(completed)` segments, delivered by `FollowupTurnRouter` as separate Telegram messages.
 
 ### RunnerBridge (`runner_bridge.py`)
 
@@ -147,6 +147,7 @@ permission_mode = "plan"
 
 [codex]
 profile = "Codex"
+transport = "exec"   # or "app-server" (#962)
 
 [projects.untether]
 path = "/home/nathan/untether"
@@ -169,7 +170,8 @@ UntetherSettings (pydantic-settings, TOML source)
 
 - Config loaded from `~/.untether/untether.toml`
 - Engine configs in `[engine_id]` sections (flat) or `[engines.engine_id]` (nested)
-- Environment overrides: `UNTETHER__` prefix with `__` nesting
+- Environment overrides: `UNTETHER__` prefix with `__` nesting; never passed to an engine (`apply_run_env`, #1219)
+- `untether.toml` and its backups are written owner-only (0600); a group/world-readable one warns once with the `chmod` fix (#1219)
 
 ### ChatPrefsStore
 
@@ -228,7 +230,7 @@ Discovery: `importlib.metadata.entry_points(group="untether.engine_backends")`
 | `claude_control.py` | Approve/Deny/Discuss handlers, outline-gate wiring; `IaControlCommand` (`ia:`) answers engine-neutral cards (#960), e.g. Antigravity's Ask me approvals incl. `always` |
 | `antigravity_plan.py` | Antigravity Plan first card: Approve Plan / Deny / Let's discuss (`agy_plan:<action>:<id>`, #981) |
 | `planmode.py` | `/planmode` toggle |
-| `usage.py` | `/usage` — Claude subscription quota; Antigravity quota groups + AI credits (#979); token totals for other engines (#417) |
+| `usage.py` | `/usage` — Claude subscription quota; Codex plan quota via a zero-token app-server read (#966); Antigravity quota groups + AI credits (#979); token totals for other engines (#417) |
 | `model.py` | `/model` override |
 | `reasoning.py` | `/reasoning` override |
 | `listen.py` | `/listen` (formerly `/trigger`, still accepted) — all-messages vs mentions-only |
@@ -257,7 +259,7 @@ Callback data format: `<prefix>:<action>:<id>` (max 64 bytes).
 - `claude_control:discuss:<request_id>` — pause & outline plan
 - `claude_control:chat:<request_id>` — let's discuss (holds the request open)
 - `ia:<approve|deny|always>:<request_id>` — engine-neutral approval card (Antigravity's agy gate)
-- synthetic post-outline buttons carry a `da:<session_id>` request id; AskUserQuestion options use `aq:opt:<i>` / `aq:other`
+- synthetic post-outline buttons carry a `da:<session_id>` request id; AskUserQuestion options use `aq:opt:<i>:<request_id>` / `aq:other:<request_id>` (#1274)
 - opt-in `[transports.telegram] approval_originator_only` (#388): `claude_control:` / `ia:` / `aq:` / `agy_plan:` taps (and typed AskUserQuestion answers) are accepted only from the user whose message started the run; cron / webhook / `/at` / loop runs have no originator, so any allowed user may answer
 
 ## Running tasks
@@ -305,7 +307,7 @@ Triggers let external events or schedules start agent runs automatically. Opt-in
 
 ### Webhooks
 
-`run_webhook_server()` runs an aiohttp server. Each `[[triggers.webhooks]]` maps a URL path to auth (bearer/HMAC-SHA256/SHA1) + prompt template with `{{field.path}}` substitutions. Rate-limited per-webhook and globally.
+`run_webhook_server()` runs an aiohttp server. Each `[[triggers.webhooks]]` maps a URL path to auth (bearer/HMAC-SHA256/SHA1) + prompt template with `{{field.path}}` substitutions. Rate-limited per-webhook and globally. A secret can come from `secret_env` / `secret_file` instead of the toml (#1219). `[triggers] webhook_defaults = "strict"` gives `agent_run` webhooks safe defaults (asking mode, no pre-approved tools, unsafe modes need `allow_unsafe_permission_mode`, no project or a <32-char secret → skipped); the default `compat` only warns (#1118).
 
 ### Dispatch
 
@@ -316,7 +318,8 @@ Both crons and webhooks feed into `TriggerDispatcher.dispatch_cron()`/`dispatch_
   (`plan-auto`, `auto`, `dontAsk`). A reply to the run continues attended. `/at` runs still ask. Antigravity crons get
   Full access or Ask me only from their own `permission_mode` (otherwise Workspace); a gated cron denies every tool off the
   safe list, and a Plan first cron posts the plan with no card.
-- Per-cron `permission_mode` / `model` / `reasoning` overrides apply to that run only (`_apply_trigger_overrides`).
+- Per-trigger `permission_mode` / `model` / `reasoning` / `allowed_tools` (crons and webhooks alike, one builder: `dispatcher.build_run_context`, #1122) apply to that run only (`_apply_trigger_overrides`).
+- Each trigger run gets a `run_id`; the engine sees `UNTETHER_RUN_ID` / `UNTETHER_TRIGGER` (#1120). A webhook whose announce failed is not recorded as fired (#1123).
 
 ### Loop mode (`loop_scheduler.py`)
 

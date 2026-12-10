@@ -424,7 +424,7 @@ def _pi_refused(value: str) -> None:
     "value",
     [
         _PI_UUID,
-        "019e81c8",  # Untether's saved short id (``_short_session_id``)
+        "019e81c8",  # a short id saved before #1264 (still resumable)
         "ccd569e0",
         "my-session_1.2",  # Pi's own grammar (``--session-id``)
     ],
@@ -512,7 +512,7 @@ def test_pi_new_run_path_and_saved_id_still_resume(
 ) -> None:
     """The path Untether hands a new Pi run, and the id it saves from the run
     (what a later message resumes), both pass the narrowed check."""
-    from untether.runners.pi import PiRunner, _short_session_id, check_pi_resume
+    from untether.runners.pi import PiRunner, check_pi_resume
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
     runner = PiRunner(extra_args=[], model=None, provider=None)
@@ -524,11 +524,14 @@ def test_pi_new_run_path_and_saved_id_still_resume(
         reset_run_base_dir(token)
     new_path = args[args.index("--session") + 1]
     assert new_path.startswith(str(pi_agent_dir / "sessions"))
-    saved = _short_session_id(_PI_UUID)
-    assert check_pi_resume(saved) == saved
-    resumed = ResumeToken(engine="pi", value=saved)
-    args = runner.build_args("again", resumed, state=runner.new_state("again", resumed))
-    assert args[args.index("--session") + 1] == saved
+    # #1264: the full id is saved now; a short prefix saved by an older
+    # Untether still resumes (Pi looks prefixes up itself).
+    for saved in (_PI_UUID, _PI_UUID.split("-", 1)[0]):
+        assert check_pi_resume(saved) == saved
+        resumed = ResumeToken(engine="pi", value=saved)
+        state = runner.new_state("again", resumed)
+        args = runner.build_args("again", resumed, state=state)
+        assert args[args.index("--session") + 1] == saved
 
 
 def test_pi_continue_is_untouched(pi_agent_dir: Path) -> None:
@@ -607,3 +610,50 @@ async def test_narrowed_resume_refused_before_spawn(
     # Only the inert, cut preview (#1034) — never a URL or a path.
     assert line["preview"] == engine_argv.safe_preview(value)
     assert "/" not in line["preview"]
+
+
+# ── #1519: /reasoning reaches Pi as --thinking and OpenCode as --variant ────
+
+
+def _reasoning_args(engine: str, reasoning: str | None, *, resume: bool) -> list[str]:
+    runner = _runner(engine)
+    token = ResumeToken(engine=engine, value=VALID_RESUMES[engine]) if resume else None
+    options = EngineRunOptions(reasoning=reasoning) if reasoning else None
+    with apply_run_options(options):
+        return runner.build_args("hello", token, state=runner.new_state("hello", token))
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("level", ["off", "minimal", "high", "max"])
+def test_pi_passes_thinking(level: str, resume: bool) -> None:
+    args = _reasoning_args("pi", level, resume=resume)
+    # Pi's parser has no joined form; it takes the next token as the value.
+    assert args[args.index("--thinking") + 1] == level
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("variant", ["high", "max", "Thinking-Deep_2"])
+def test_opencode_passes_variant_joined(variant: str, resume: bool) -> None:
+    args = _reasoning_args("opencode", variant, resume=resume)
+    assert f"--variant={variant}" in args
+    assert "--thinking" not in args  # only shows thinking blocks
+    assert args.index(f"--variant={variant}") < args.index("--")
+
+
+@pytest.mark.parametrize("engine", ["pi", "opencode"])
+def test_no_reasoning_flag_when_unset(engine: str) -> None:
+    args = _reasoning_args(engine, None, resume=False)
+    assert not any(a.startswith(("--thinking", "--variant")) for a in args)
+
+
+@pytest.mark.parametrize("hostile", [*HOSTILE, "a b", "a\nb", "x" * 65])
+@pytest.mark.parametrize("engine", ["pi", "opencode"])
+def test_hostile_reasoning_never_reaches_argv(engine: str, hostile: str) -> None:
+    with pytest.raises(EngineArgvError) as err:
+        _reasoning_args(engine, hostile, resume=False)
+    assert err.value.field == "reasoning"
+
+
+def test_reasoning_problem() -> None:
+    assert engine_argv.reasoning_problem("high") is None
+    assert engine_argv.reasoning_problem("-x") == "must not start with a dash"

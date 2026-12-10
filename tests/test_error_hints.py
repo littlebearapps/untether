@@ -5,7 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from untether.error_hints import _HINT_PATTERNS, get_error_hint
+import pytest
+
+from untether.error_hints import (
+    _HINT_PATTERNS,
+    CODEX_ERROR_INFO_HINTS,
+    codex_error_info_hint,
+    get_error_hint,
+)
 
 _FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -49,12 +56,12 @@ class TestGetErrorHint:
     def test_rate_limit(self):
         hint = get_error_hint("429 rate limit exceeded")
         assert hint is not None
-        assert "retry" in hint.lower()
+        assert "send your message again" in hint
 
     def test_session_not_found(self):
         hint = get_error_hint("Session not found for the given ID")
         assert hint is not None
-        assert "--session" in hint
+        assert "/new" in hint
 
     def test_connection_refused(self):
         hint = get_error_hint("Connection refused on port 8080")
@@ -183,7 +190,7 @@ class TestGetErrorHint:
     def test_too_many_requests(self):
         hint = get_error_hint("429 Too Many Requests")
         assert hint is not None
-        assert "retry" in hint.lower()
+        assert "send your message again" in hint
 
     # --- Network errors (extended) ---
 
@@ -562,6 +569,16 @@ class TestAntigravityHints:
         )
         assert hint is not None and "agy models" in hint
 
+    def test_pi_unknown_model(self):
+        # #1518: Pi 1.7's wording, with the CLI-exit line the runner adds,
+        # gets a model hint, not the generic "send it again".
+        hint = get_error_hint(
+            'Model "nosuchprov/model-x" not found. Use --list-models to see'
+            " available models.\npi failed (rc=1)."
+        )
+        assert hint is not None
+        assert "pi --list-models" in hint and "/model clear" in hint
+
     def test_effort_errors_outrank_invalid_model(self):
         effort_hint = _hint_for('" effort (available:')
         for msg in (
@@ -614,7 +631,8 @@ class TestAntigravityHints:
 
     def test_status_canceled(self):
         hint = get_error_hint("antigravity ended with status CANCELED: x") or ""
-        assert "antigravity-cli#902" in hint
+        assert "split the task" in hint
+        assert "#902" not in hint  # #1439: no issue numbers on a card
 
     def test_quota_and_credits_point_at_usage(self):
         from untether.runners.antigravity import CREDITS_TEXT, QUOTA_TEXT
@@ -629,3 +647,95 @@ class TestAntigravityHints:
         assert get_error_hint("gemini result status: weird") == (
             "Gemini returned an unexpected result. Try a fresh session with /new."
         )
+
+
+class TestCodexErrorInfoHints:
+    """#962: app-server's typed ``codexErrorInfo`` (codex-cli 0.170.0 schema)."""
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "usageLimitExceeded",
+            "rateLimitExceeded",
+            "serverOverloaded",
+            "policyCapacityUnavailable",
+            "contextWindowExceeded",
+            "modelNotFound",
+            "unauthorized",
+            "cyberPolicy",
+            "bioPolicy",
+            "inferenceHookDenied",
+        ],
+    )
+    def test_each_code_has_a_hint(self, code: str) -> None:
+        hint = codex_error_info_hint(code)
+        assert hint
+        assert hint == CODEX_ERROR_INFO_HINTS[code]
+
+    def test_specific_wording(self) -> None:
+        # #1369: with no model in Codex's config a resumed thread keeps it.
+        assert "/model" in (codex_error_info_hint("modelNotFound") or "")
+        assert "/new" in (codex_error_info_hint("modelNotFound") or "")
+        assert "codex login" in (codex_error_info_hint("unauthorized") or "")
+        assert "/new" in (codex_error_info_hint("contextWindowExceeded") or "")
+
+    def test_cap_hit_names_the_reset(self) -> None:
+        """#966: the reset comes from Codex's own rate-limit data."""
+        import time
+
+        resets = int(time.time()) + 2 * 86400 + 4 * 3600 + 30
+        hint = codex_error_info_hint("usageLimitExceeded", resets) or ""
+        assert hint == (
+            CODEX_ERROR_INFO_HINTS["usageLimitExceeded"] + " It resets in 2d 4h."
+        )
+        # Only the cap hit, and only with an epoch-seconds int.
+        assert (
+            codex_error_info_hint("rateLimitExceeded", resets)
+            == (CODEX_ERROR_INFO_HINTS["rateLimitExceeded"])
+        )
+        assert (
+            codex_error_info_hint("usageLimitExceeded", "soon")
+            == (CODEX_ERROR_INFO_HINTS["usageLimitExceeded"])
+        )
+
+    @pytest.mark.parametrize("code", [None, "", "other", 3, {"x": 1}])
+    def test_unknown_or_missing_code_has_none(self, code: object) -> None:
+        assert codex_error_info_hint(code) is None
+
+    def test_typed_code_outranks_the_text_in_the_run_hint(self) -> None:
+        from untether.runner_bridge import _run_error_hint
+
+        # The text alone would match the generic rate-limit hint.
+        hint = _run_error_hint(
+            "rate limit: usage exceeded",
+            usage={"codex_error_info": "usageLimitExceeded"},
+            close_reason=None,
+        )
+        assert hint == CODEX_ERROR_INFO_HINTS["usageLimitExceeded"]
+        assert _run_error_hint(
+            "rate limit", usage=None, close_reason=None
+        ) == get_error_hint("rate limit")
+
+
+# --- #1380: Claude Code's logged-out result names the host ------------------
+
+
+def test_claude_logged_out_hint_names_the_host(monkeypatch) -> None:
+    import socket
+
+    monkeypatch.setattr(socket, "gethostname", lambda: "lba-1")
+    hint = get_error_hint(
+        "Not logged in \N{MIDDLE DOT} Please run /login\nsession: 157eda21"
+    )
+    assert hint is not None
+    assert hint.startswith("Claude Code on `lba-1` isn't logged in.")
+    assert "send your message again" in hint
+    assert "`claude auth login`" in hint and hint.endswith("on `lba-1`.")
+
+
+def test_claude_logged_out_hint_without_a_hostname(monkeypatch) -> None:
+    import socket
+
+    monkeypatch.setattr(socket, "gethostname", lambda: "")
+    hint = get_error_hint("Not logged in \N{MIDDLE DOT} Please run /login") or ""
+    assert hint.startswith("Claude Code on `the host` isn't logged in.")

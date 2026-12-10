@@ -64,6 +64,21 @@ Only a run's progress message acts on it
   survive a restart: after one, the tap gets the usual `nothing is currently
   running for that message.`
 
+A final whose `sendMessage` **certainly failed in a way worth repeating** — it
+never left (connect error, after the one retry) or Telegram answered 5xx — is
+kept by `TelegramTransport.pending_finals` with the chunks still owed
+([#1207](https://github.com/littlebearapps/untether/issues/1207)). A rare
+duplicate after a 5xx is accepted over a lost answer; an unknown outcome or a 4xx
+is never stored. Entries live in `pending_finals.json` beside the config (WARNING
+`final.pending_saved`). After any successful `getUpdates` (and at the next start)
+a background pass, at most every 30 s, sends them again in order, as a reply to
+the original message, and the first chunk replaces the progress card (INFO
+`final.redelivered`). A 5xx again counts an attempt; an unknown or refused
+outcome drops the entry without a second send. After 5 attempts or 24 h the entry
+is dropped (ERROR `final.redelivery_abandoned`) and the card, if still there, is
+edited to the "couldn't be sent" note. A failed later chunk of a multi-chunk final
+keeps only that chunk and the ones after it, so nothing is posted twice. The outcome is reported by the request itself (`send_message(on_failure=…)`), inside the outbox op, so another send to the same chat can't blur it and a final is kept even when its waiter was cut short by the early-delivery bound; after such a cut each queued chunk is kept on its own, so a redelivered chunk may arrive out of order but never twice. A final the outbox fails before sending it (shutdown's bounded flush gives up, the outbox is closed, or its worker dies) counts as never sent and is kept the same way ([#1286](https://github.com/littlebearapps/untether/issues/1286), `OutboxOp.on_dropped`); a send replaced by a newer one is not.
+
 ## Incoming messages
 
 `parse_incoming_update` accepts text messages (and media captions), voice
@@ -76,7 +91,7 @@ from chats outside the allowed set are dropped.
 When a message replies to another message, `parse_incoming_update` keeps the
 replied message's text (falling back to its caption) and any selected Telegram
 quote (`message.quote.text`). Before the prompt reaches the runner — a new run,
-a resumed session, a follow-up into a running Claude session or a steer —
+a resumed session, a follow-up into a live session or a steer —
 `telegram/reply_context.py` appends it as a `<telegram_reply_context>` block
 (`<selected_quote>` when a quote was selected, otherwise `<replied_message>`).
 The block says it is reference data rather than directives, has resume lines
@@ -90,6 +105,9 @@ no context. See [Chat sessions → Replying to a message or a quote](../../how-t
 If voice transcription is enabled, untether downloads the voice payload from Telegram,
 transcribes it with OpenAI, and routes the transcript through the same command and
 directive pipeline as typed text.
+Transcription runs off the update loop, so a slow speech-to-text endpoint holds up only
+the chat or topic the voice note came from: later messages there wait their turn, while
+other chats and button taps carry on ([#1285](https://github.com/littlebearapps/untether/issues/1285)).
 
 Configuration (under `[transports.telegram]`):
 
@@ -257,14 +275,14 @@ Behaviour:
 
 ### Follow-up mode (steer / queue)
 
-What a message sent while a Claude run is still working does is set by
+What a message sent while a run is still working does is set by
 `followup_mode` ([#775](https://github.com/littlebearapps/untether/issues/775)):
 
 - `queue` (default): the message waits for the running turn to end, then runs
   as its own turn.
-- `steer`: the message is written into the live Claude session straight away
-  (`↪️ Steered into the current run.`). Mid-tool, Claude folds it into the turn
-  it is already running; after the turn's last tool call it runs as the next
+- `steer`: the message is written into the running session straight away
+  (`↪️ Steered into the current run.`). On Claude, mid-tool it is folded into the
+  turn already running; after the turn's last tool call it runs as the next
   turn in the same process.
 
 Resolution: topic override → chat default → `[transports.telegram]
@@ -272,12 +290,14 @@ followup_mode` → `queue`. `/steer <text>` and `/queue <text>` override once;
 bare `/steer` / `/queue` set the chat (or topic) default, as does the `/config`
 Follow-up page. Only plain text and voice transcripts steer — files, media
 groups, forwards and commands always queue, and a pending `AskUserQuestion`
-takes the message as its answer first. Steering works on Claude Code and, with
+takes the message as its answer first. Steering works on Claude Code, on Codex's
+app-server transport (Codex's own `turn/steer`;
+[#964](https://github.com/littlebearapps/untether/issues/964)) and, with
 Untether's agy plugin on the host, on Antigravity CLI (the steer reaches the agy
 run before its next step; [#981](https://github.com/littlebearapps/untether/issues/981)).
-Other engines, or a chat with no running Claude or Antigravity turn, fall back to
-queueing with a one-line notice (`↪️ Steer isn't supported on <engine> — queued
-instead.`). See
+Other engines (and Codex on exec), or a chat with no running turn to steer into,
+fall back to queueing with a one-line notice (`↪️ Steer isn't supported on <engine> — queued
+instead.`; Codex on exec names the app-server transport instead, #1524). See
 [Steer follow-ups](../../how-to/steer-follow-ups.md).
 
 === "toml"
@@ -569,7 +589,12 @@ Keys (include `chat_id` to avoid cross-chat collisions):
 Scheduling:
 
 - Ordered by `(priority, queued_at)`.
-- Priorities: send=0, delete=1, edit=2.
+- Priorities: keyboard edit=-1, send=0, delete=1, edit=2. A progress edit that
+  changes the approval buttons is sent as `message_kind("keyboard")`, so the
+  swap after a tap goes before the tap's feedback send and the push delete
+  ([#1411](https://github.com/littlebearapps/untether/issues/1411)).
+- When a newer edit replaces a pending one of the same message, it keeps the
+  older edit's queue time and the higher (smaller) of the two priorities.
 - Within a priority tier, the oldest pending op runs first.
 
 ## Callback answering
@@ -579,7 +604,7 @@ toggles, `AskUserQuestion` options) produce Telegram `callback_query` updates.
 The Bot API requires us to call `answerCallbackQuery` within **30 seconds** of
 the press; if we don't, the *user's* Telegram client surfaces
 `BotResponseTimeoutError`. The work Untether then performs (writing control
-responses to Claude's PTY, editing feedback messages, etc.) happens
+responses to the engine's stdin, editing feedback messages, etc.) happens
 independently — answering just clears the spinner.
 
 Callbacks are accepted only from allowed senders (`allowed_user_ids`, #377).

@@ -6,6 +6,19 @@ of the installed binary (native build) or ``cli.js`` (npm build) — no model
 turn, no tokens. Same posture as the #741 permission-mode drift test in
 ``test_claude_permission_modes.py``: skip when the CLI is absent or the
 minified shape stops matching, fail loudly when the values move.
+
+Hybrid since CLI 2.1.339 (#1514): the native build no longer carries readable
+minified JS (its strings sit in an atom table, and npm no longer ships a
+``cli.js``), so the probes come in two tiers:
+
+- structural probes (zod enums, emitter shapes, schema windows) take the
+  ``js_blob`` fixture, which skips when the ``_JS_SENTINEL`` is absent. On a JS
+  build they run and fail exactly as before;
+- ``test_bare_word_present`` runs on every build and checks each keyword
+  Untether keys behaviour off (schema tags, enum constants, system subtypes) is
+  still in the binary as a bare string. It proves presence, not shape.
+
+Probes that only look for a bare literal keep ``cli_blob`` and run everywhere.
 """
 
 from __future__ import annotations
@@ -31,8 +44,9 @@ from untether.schemas.claude import (
     CLAUDE_RATE_LIMIT_TYPES,
 )
 
-# Last CLI these constants were re-derived against.
-PROBED_CLI_VERSION = "2.1.302"
+# Last CLI these constants were re-derived against. The structural (js_blob)
+# probes were last run green on 2.1.337, the last build with readable JS.
+PROBED_CLI_VERSION = "2.1.340"
 
 # A minified JS identifier character. Names can contain ``$`` (CLI 2.1.301
 # names the auto-refusal helper ``$lr``; 2.1.302 names the aborted predicate
@@ -115,6 +129,128 @@ def cli_blob() -> Iterator[mmap.mmap]:
         fh.close()
 
 
+# Every JS build emits its system frames as `{type:"system",subtype:…}` object
+# literals (93 sites in 2.1.337), so one stray reformat can't hide them all; a
+# single literal such as `subtype:"init"` (1 site) could. The 2.1.339+ native
+# build has none of them: its strings sit in an atom table with no JS around them.
+_JS_SENTINEL = b'type:"system",subtype:'
+# ELF, PE, Mach-O (both byte orders), fat Mach-O: the only CLIs that may lack the sentinel.
+_NATIVE_MAGIC = (
+    b"\x7fELF",
+    b"MZ",
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xca\xfe\xba\xbe",
+)
+_NATIVE_SKIP = (
+    "native build has no readable JS (2.1.339+); structural probe skipped — "
+    "test_bare_word_present covers presence"
+)
+
+
+@pytest.fixture(scope="module")
+def js_blob(cli_blob: mmap.mmap) -> mmap.mmap:
+    """``cli_blob`` for the structural (minified-JS) probes: skipped on a
+    build with no readable JS, so they still fail loudly on a JS build."""
+    if cli_blob.find(_JS_SENTINEL) == -1:
+        # Only a native executable may lack the sentinel: a JS build
+        # (``cli.js``, node shebang) without it means the shape moved.
+        if not bytes(cli_blob[:4]).startswith(_NATIVE_MAGIC):
+            pytest.fail(
+                f"JS build without {_JS_SENTINEL!r}: the minified shape moved;"
+                " re-derive the structural probes"
+            )
+        pytest.skip(_NATIVE_SKIP)
+    return cli_blob
+
+
+def _distinctive(word: str) -> bool:
+    """Compound identifiers only (snake_case or camelCase): a plain word like
+    ``allowed`` or ``success`` is in any 300 MB binary and proves nothing.
+
+    shortcut: a plain substring match (the native atom table has no
+    delimiters), so a word inside a longer one (``tool_use`` in
+    ``server_tool_use``) can't fail alone; the structural probes cover that
+    on JS builds."""
+    return "_" in word or word[1:] != word[1:].lower()
+
+
+def _bare_words() -> list[str]:
+    import msgspec
+
+    import untether.schemas.claude as schemas
+    from untether.runners.claude import _ASK_CLASS_ALL_MODES
+
+    # Every msgspec tag the schemas decode on (message types, control
+    # request/response subtypes) plus the enum constants Untether branches on.
+    tags = {
+        cls.__struct_config__.tag
+        for cls in vars(schemas).values()
+        if isinstance(cls, type)
+        and issubclass(cls, msgspec.Struct)
+        and isinstance(cls.__struct_config__.tag, str)
+    }
+    words = {
+        *tags,
+        *CLAUDE_ABORTED_TERMINAL_REASONS,
+        *CLAUDE_RATE_LIMIT_STATUSES,
+        *CLAUDE_RATE_LIMIT_TYPES,
+        *CLAUDE_OVERAGE_STATUSES,
+        *_ASK_CLASS_ALL_MODES,
+        # system subtypes and keys the runner reads, which have no constant;
+        # taken from the structural probes below
+        "api_retry",
+        "retry_delay_ms",
+        "model_refusal_fallback",
+        "model_refusal_no_fallback",
+        "model_fallback",
+        "stop_details",
+        "terminal_reason",
+        "compact_boundary",
+        "contextWindow",
+        "get_context_usage",
+        "hook_started",
+        "hook_progress",
+        "hook_response",
+        "task_started",
+        "task_progress",
+        "task_updated",
+        "task_notification",
+        "background_tasks_changed",
+        "is_backgrounded",
+        "local_agent",
+        "permissionMode",
+        "pending_permission_requests",
+        "auto_mode_settings",
+        "safetyCheck",
+        "api_error",
+        "unifiedWindows",
+        "isUsingOverage",
+        "TaskOutput",
+        "ExitPlanMode",
+        "CronCreate",
+        "CronDelete",
+    }
+    return sorted(w for w in words if _distinctive(w))
+
+
+def test_bare_words_are_distinctive() -> None:
+    assert not _distinctive("allowed") and not _distinctive("success")
+    assert _distinctive("dontAsk") and _distinctive("api_retry")
+    assert len(_bare_words()) >= 50
+
+
+@pytest.mark.parametrize("word", _bare_words())
+def test_bare_word_present(cli_blob: mmap.mmap, word: str) -> None:
+    """Runs on every build, native or JS: a keyword Untether keys behaviour
+    off is still in the installed CLI as a bare byte string."""
+    assert cli_blob.find(word.encode()) != -1, (
+        f"{word!r} is gone from the installed CLI — the frame, key or value "
+        f"Untether reads was renamed or removed (last green on CLI "
+        f"{PROBED_CLI_VERSION})"
+    )
+
+
 def _zod_enum(blob: mmap.mmap, pattern: bytes) -> tuple[str, ...] | None:
     """Values of the first ``<key>:<fn>([...])`` zod enum matching *pattern*.
 
@@ -138,9 +274,9 @@ def _require(values: tuple[str, ...] | None, what: str) -> tuple[str, ...]:
     return values
 
 
-def test_rate_limit_status_enum_matches(cli_blob: mmap.mmap) -> None:
+def test_rate_limit_status_enum_matches(js_blob: mmap.mmap) -> None:
     declared = _require(
-        _zod_enum(cli_blob, rb"status:[\w$]{1,4}\(\[([^\]]*)\]\),resetsAt:"),
+        _zod_enum(js_blob, rb"status:[\w$]{1,4}\(\[([^\]]*)\]\),resetsAt:"),
         "rate_limit_info.status",
     )
     assert set(declared) == set(CLAUDE_RATE_LIMIT_STATUSES), (
@@ -151,9 +287,9 @@ def test_rate_limit_status_enum_matches(cli_blob: mmap.mmap) -> None:
     )
 
 
-def test_rate_limit_type_enum_matches(cli_blob: mmap.mmap) -> None:
+def test_rate_limit_type_enum_matches(js_blob: mmap.mmap) -> None:
     declared = _require(
-        _zod_enum(cli_blob, rb"rateLimitType:[\w$]{1,4}\(\[([^\]]*)\]\)"),
+        _zod_enum(js_blob, rb"rateLimitType:[\w$]{1,4}\(\[([^\]]*)\]\)"),
         "rate_limit_info.rateLimitType",
     )
     assert set(declared) == set(CLAUDE_RATE_LIMIT_TYPES), (
@@ -162,15 +298,15 @@ def test_rate_limit_type_enum_matches(cli_blob: mmap.mmap) -> None:
     )
 
 
-def test_overage_status_enum_matches(cli_blob: mmap.mmap) -> None:
+def test_overage_status_enum_matches(js_blob: mmap.mmap) -> None:
     declared = _require(
-        _zod_enum(cli_blob, rb"overageStatus:[\w$]{1,4}\(\[([^\]]*)\]\)"),
+        _zod_enum(js_blob, rb"overageStatus:[\w$]{1,4}\(\[([^\]]*)\]\)"),
         "rate_limit_info.overageStatus",
     )
     assert set(declared) == set(CLAUDE_OVERAGE_STATUSES)
 
 
-def test_rate_limit_snapshot_keys_present(cli_blob: mmap.mmap) -> None:
+def test_rate_limit_snapshot_keys_present(js_blob: mmap.mmap) -> None:
     """The keys the #790 schema decodes must still exist upstream."""
     for key in (
         b"unifiedWindows",
@@ -179,7 +315,7 @@ def test_rate_limit_snapshot_keys_present(cli_blob: mmap.mmap) -> None:
         b"credits_required",
         b'"rate_limit_event"',
     ):
-        assert cli_blob.find(key) != -1, f"{key!r} missing from the installed CLI"
+        assert js_blob.find(key) != -1, f"{key!r} missing from the installed CLI"
 
 
 # ---------------------------------------------------------------------------
@@ -198,10 +334,10 @@ API_RETRY_KEYS = (
 )
 
 
-def test_api_retry_subtype_and_counter_keys_present(cli_blob: mmap.mmap) -> None:
+def test_api_retry_subtype_and_counter_keys_present(js_blob: mmap.mmap) -> None:
     """The keys `_translate_api_retry` reads must still be declared on the
     CLI's ``system/api_retry`` schema."""
-    m = re.search(rb'subtype:[\w$]{1,4}\("api_retry"\)', cli_blob)
+    m = re.search(rb'subtype:[\w$]{1,4}\("api_retry"\)', js_blob)
     if m is None:
         pytest.fail(
             'installed CLI no longer declares subtype "api_retry" — #792 '
@@ -210,7 +346,7 @@ def test_api_retry_subtype_and_counter_keys_present(cli_blob: mmap.mmap) -> None
     # The schema object follows the subtype literal; its describe() strings
     # make it long, so take a generous window and strip them.
     window = re.sub(
-        rb'\.describe\("(?:[^"\\]|\\.)*"\)', b"", cli_blob[m.end() : m.end() + 4000]
+        rb'\.describe\("(?:[^"\\]|\\.)*"\)', b"", js_blob[m.end() : m.end() + 4000]
     )
     window = window.split(b"session_id:", 1)[0]
     missing = [k for k in API_RETRY_KEYS if f"{k}:".encode() not in window]
@@ -242,11 +378,11 @@ def _schema_window(blob: mmap.mmap, subtype: str, size: int = 4000) -> bytes:
     return window.split(b"session_id:", 1)[0]
 
 
-def test_informational_notice_present(cli_blob: mmap.mmap) -> None:
+def test_informational_notice_present(js_blob: mmap.mmap) -> None:
     """``system/informational`` keeps ``content`` + the ``level`` enum the
     runner branches on, and the safeguard notice text still matches the
     runner's patterns."""
-    window = _schema_window(cli_blob, "informational")
+    window = _schema_window(js_blob, "informational")
     assert b"content:" in window
     level = _require(
         _zod_enum(window, rb"level:[\w$]{1,4}\(\[([^\]]*)\]\)"), "informational.level"
@@ -258,7 +394,7 @@ def test_informational_notice_present(cli_blob: mmap.mmap) -> None:
     m = re.search(
         rb"`\$\{[\w$]{1,4}\([\w$]{1,4}\)\}('s safeguards stopped the response above"
         rb"[^`]{0,80})`",
-        cli_blob,
+        js_blob,
     )
     if m is None:
         pytest.fail(
@@ -272,14 +408,14 @@ def test_informational_notice_present(cli_blob: mmap.mmap) -> None:
     assert model is not None and model.group(1) == "Opus 5.5"
 
 
-def test_refusal_stop_details_present(cli_blob: mmap.mmap) -> None:
+def test_refusal_stop_details_present(js_blob: mmap.mmap) -> None:
     """The CLI still reads ``stop_reason === "refusal"`` and
     ``stop_details.category`` off the API message it passes through."""
-    assert re.search(rb'\.stop_reason==="refusal"', cli_blob), (
+    assert re.search(rb'\.stop_reason==="refusal"', js_blob), (
         'no `stop_reason==="refusal"` check left in the installed CLI '
         f"(last green on CLI {PROBED_CLI_VERSION})"
     )
-    assert re.search(rb"stop_details\??\.category", cli_blob), (
+    assert re.search(rb"stop_details\??\.category", js_blob), (
         "stop_details.category no longer read by the installed CLI"
     )
 
@@ -299,11 +435,11 @@ def test_refusal_stop_details_present(cli_blob: mmap.mmap) -> None:
     ],
 )
 def test_model_refusal_subtypes_present(
-    cli_blob: mmap.mmap, subtype: str, keys: tuple[str, ...]
+    js_blob: mmap.mmap, subtype: str, keys: tuple[str, ...]
 ) -> None:
     """The undocumented refusal/fallback subtypes keep the keys the #814
     handlers read."""
-    window = _schema_window(cli_blob, subtype)
+    window = _schema_window(js_blob, subtype)
     missing = [k for k in keys if f"{k}:".encode() not in window]
     assert not missing, (
         f"system/{subtype} schema lost keys {missing} "
@@ -318,10 +454,10 @@ _ABORTED_PREDICATE_RE = re.compile(
 )
 
 
-def test_terminal_reason_aborted_values_present(cli_blob: mmap.mmap) -> None:
+def test_terminal_reason_aborted_values_present(js_blob: mmap.mmap) -> None:
     """#806 (phase 03): the CLI's own "was this turn aborted?" predicate
     names exactly CLAUDE_ABORTED_TERMINAL_REASONS."""
-    m = _ABORTED_PREDICATE_RE.search(cli_blob)
+    m = _ABORTED_PREDICATE_RE.search(js_blob)
     if m is None:
         pytest.fail(
             "the CLI's aborted-terminal predicate moved — re-derive the probe "
@@ -335,11 +471,11 @@ def test_terminal_reason_aborted_values_present(cli_blob: mmap.mmap) -> None:
     )
 
 
-def test_taskoutput_in_removed_tools(cli_blob: mmap.mmap) -> None:
+def test_taskoutput_in_removed_tools(js_blob: mmap.mmap) -> None:
     """#813 (phase 06): ``TaskOutput`` is still in the CLI's removed-tools
     list, so a wake turn collects a task's output with ``Read`` — which
     COLLECTION_TOOLS must keep treating as read-only."""
-    m = re.search(rb'\[((?:"[A-Za-z]+",)*"TaskOutput"(?:,"[A-Za-z]+")*)\]', cli_blob)
+    m = re.search(rb'\[((?:"[A-Za-z]+",)*"TaskOutput"(?:,"[A-Za-z]+")*)\]', js_blob)
     if m is None:
         pytest.fail(
             "TaskOutput is no longer in a removed-tools list in the installed "
@@ -351,12 +487,12 @@ def test_taskoutput_in_removed_tools(cli_blob: mmap.mmap) -> None:
     assert "Read" in COLLECTION_TOOLS
 
 
-def test_hook_event_flag_and_subtypes_present(cli_blob: mmap.mmap) -> None:
+def test_hook_event_flag_and_subtypes_present(js_blob: mmap.mmap) -> None:
     """#812: ``--include-hook-events`` is still an option, the three hook
     lifecycle frames still carry the keys the runner pairs on, the
     ``outcome`` enum is unchanged, and a CLI-started turn's result origin is
     still ``task-notification`` (rewake retro-attribution)."""
-    if cli_blob.find(b'.option("--include-hook-events"') < 0:
+    if js_blob.find(b'.option("--include-hook-events"') < 0:
         pytest.fail(
             "--include-hook-events is no longer a CLI option — the #812 hold "
             "can't see background hooks; the --help probe will stop passing "
@@ -365,12 +501,12 @@ def test_hook_event_flag_and_subtypes_present(cli_blob: mmap.mmap) -> None:
     started = re.search(
         rb'subtype:"hook_started",hook_id:[\w$]{1,4},hook_name:[\w$]{1,4},'
         rb"hook_event:[\w$]{1,4}",
-        cli_blob,
+        js_blob,
     )
-    progress = cli_blob.find(b'subtype:"hook_progress",hook_id:')
+    progress = js_blob.find(b'subtype:"hook_progress",hook_id:')
     # The emitter's object literal nests ``{exit_code:…}``, so take a
     # bounded window rather than matching braces.
-    response = re.search(rb'subtype:"hook_response",hook_id:[^;]{0,300}', cli_blob)
+    response = re.search(rb'subtype:"hook_response",hook_id:[^;]{0,300}', js_blob)
     if started is None or progress < 0 or response is None:
         pytest.fail(
             "the hook_started / hook_progress / hook_response emitters moved "
@@ -381,14 +517,14 @@ def test_hook_event_flag_and_subtypes_present(cli_blob: mmap.mmap) -> None:
     for key in (b"hook_name:", b"hook_event:", b"exit_code:", b"outcome:"):
         assert key in body, f"hook_response lost {key!r}"
     outcome = _require(
-        _zod_enum(cli_blob, rb'outcome:[\w$]{1,4}\((\[[^\]]*"cancelled"[^\]]*\])\)'),
+        _zod_enum(js_blob, rb'outcome:[\w$]{1,4}\((\[[^\]]*"cancelled"[^\]]*\])\)'),
         "hook_response.outcome",
     )
     assert set(outcome) == {"success", "error", "cancelled"}, (
         f"hook_response.outcome is now {outcome} — review the rewake / "
         "cancelled branches in _apply_hook_event"
     )
-    if re.search(rb'kind:[\w$]{1,4}\("task-notification"\)', cli_blob) is None:
+    if re.search(rb'kind:[\w$]{1,4}\("task-notification"\)', js_blob) is None:
         pytest.fail(
             "result origin kind 'task-notification' moved — hook_rewake "
             f"retro-attribution is dead code (last green on CLI {PROBED_CLI_VERSION})"
@@ -425,14 +561,14 @@ def _hook_spawn_call_re(emitter: bytes) -> bytes:
     )
 
 
-def test_hook_started_precedes_a_detached_hook_spawn(cli_blob: mmap.mmap) -> None:
+def test_hook_started_precedes_a_detached_hook_spawn(js_blob: mmap.mmap) -> None:
     """#812: the hook-process evidence rests on two CLI facts — the CLI
     emits ``hook_started`` *before* spawning the hook (so a hook's process
     never predates its frame: ``HOOK_START_SLACK_S``), and it spawns command
     hooks ``detached`` off Windows (own process group: the baseline and the
     MCP/LSP-name exemptions only apply to the CLI's own group). If either
     moves, those exemptions could release a running ``asyncRewake`` hook."""
-    emitter = _HOOK_STARTED_EMITTER_RE.search(cli_blob)
+    emitter = _HOOK_STARTED_EMITTER_RE.search(js_blob)
     if emitter is None:
         pytest.skip(
             "hook_started emitter not found — re-derive the probe "
@@ -440,13 +576,11 @@ def test_hook_started_precedes_a_detached_hook_spawn(cli_blob: mmap.mmap) -> Non
         )
     name = re.escape(emitter.group(1))
     command_spawns: list[tuple[bytes, bytes]] = []
-    for call in re.finditer(_hook_spawn_call_re(name), cli_blob):
-        fn = re.search(
-            rb"async function " + re.escape(call.group(1)) + rb"\(", cli_blob
-        )
+    for call in re.finditer(_hook_spawn_call_re(name), js_blob):
+        fn = re.search(rb"async function " + re.escape(call.group(1)) + rb"\(", js_blob)
         if fn is None:
             continue
-        window = cli_blob[fn.start() : fn.start() + 12000]
+        window = js_blob[fn.start() : fn.start() + 12000]
         command_spawns.extend(
             (detached, window)
             for detached in set(re.findall(rb"detached:([\w$]+)", window))
@@ -538,6 +672,7 @@ CLAUDE_FLAGS_CLASSIFIED_2_1_301: dict[str, str] = {
     "--include-partial-messages": "allowed",
     "--json-schema": "allowed",
     "--max-budget-usd": "allowed",
+    "--max-turns": "allowed",  # hidden from --help since 2.1.325 (#1124)
     "--mcp-config": "allowed",
     "--model": "allowed",
     "--name": "allowed",
@@ -582,6 +717,9 @@ CLAUDE_FLAGS_CLASSIFIED_2_1_301: dict[str, str] = {
 _209_HIDDEN = {
     "--permission-prompt-tool": "hidden since before 2.1.228 (#750)",
     "--client-data-url": "hidden since 2.1.301 (#1156)",
+    # Still parsed and honoured without -p (probe 8, CLI 2.1.328); #1125
+    # builds trigger turn caps on it, so its removal must fail loudly.
+    "--max-turns": "hidden since 2.1.325 (#1124 probe 8, gates #1125)",
 }
 
 _HELP_FLAG_RE = re.compile(
@@ -748,6 +886,27 @@ def test_209_hidden_flags_still_parsed(flag: str, tmp_path) -> None:
     )
 
 
+def test_1124_spawn_flags_listed_and_bare_not_print_default() -> None:
+    """#1124: Untether sends `--fallback-model` (config key) and documents
+    `--permission-prompts` as managed, so both must stay in `--help`. `--bare`
+    never reads OAuth/keychain: if the CLI ever makes it the `-p` default
+    (its help text says so, or a `--no-bare` opt-out appears), the legacy
+    `-p` path loses subscription auth — fail loudly instead of assuming."""
+    text = _claude_help().split("\nCommands:")[0]
+    for flag in ("--fallback-model", "--permission-prompts", "--bare"):
+        assert re.search(rf"^  {flag}\b", text, re.MULTILINE), (
+            f"{flag} is gone from `claude --help` — re-check #1124 (last green "
+            f"on CLI {PROBED_CLI_VERSION})"
+        )
+    bare = re.search(r"^  --bare\b.*?(?=^  -)", text, re.MULTILINE | re.DOTALL)
+    assert bare is not None
+    assert "--no-bare" not in text, "a --no-bare opt-out exists: --bare is a default"
+    assert not re.search(r"default|--print|\B-p\b", bare.group(0)), (
+        "the --bare help text now mentions a default / --print — check whether "
+        "the legacy `-p` path still reads OAuth (#1124, #1118)"
+    )
+
+
 def test_209_snapshot_matches_the_deny_list() -> None:
     """The snapshot's blocked/managed rows are exactly what the guard refuses."""
     from untether.runners.claude import find_blocked_claude_args
@@ -760,10 +919,10 @@ def test_209_snapshot_matches_the_deny_list() -> None:
 # ── #383: permission-mode edges and the plan re-arm ──────────────────────────
 
 
-def test_permission_mode_status_frame_present(cli_blob: mmap.mmap) -> None:
+def test_permission_mode_status_frame_present(js_blob: mmap.mmap) -> None:
     """#383 tracks the CLI's effective mode from the `system/status` frame the
     CLI emits on every mode change (plan exit, set_permission_mode)."""
-    if cli_blob.find(b'subtype:"status",status:null,permissionMode:') == -1:
+    if js_blob.find(b'subtype:"status",status:null,permissionMode:') == -1:
         pytest.fail(
             "the system/status permissionMode frame literal is gone from the "
             "installed CLI — #383's effective-mode tracking falls back to the "
@@ -771,13 +930,13 @@ def test_permission_mode_status_frame_present(cli_blob: mmap.mmap) -> None:
         )
 
 
-def test_set_permission_mode_subtype_handled(cli_blob: mmap.mmap) -> None:
+def test_set_permission_mode_subtype_handled(js_blob: mmap.mmap) -> None:
     """#383 re-arms plan mode with the parent-initiated set_permission_mode."""
     for literal in (
         b'subtype==="set_permission_mode"',
         b'subtype:"set_permission_mode"',
     ):
-        if cli_blob.find(literal) == -1:
+        if js_blob.find(literal) == -1:
             pytest.fail(
                 f"{literal.decode()} is gone from the installed CLI — the #383 "
                 "plan re-arm would go unanswered; re-derive (last green on CLI "
@@ -785,11 +944,11 @@ def test_set_permission_mode_subtype_handled(cli_blob: mmap.mmap) -> None:
             )
 
 
-def test_exit_plan_mode_restores_pre_plan_mode(cli_blob: mmap.mmap) -> None:
+def test_exit_plan_mode_restores_pre_plan_mode(js_blob: mmap.mmap) -> None:
     """Approving ExitPlanMode moves the CLI to ``prePlanMode ?? "default"`` —
     the reason a live session stays out of plan mode (#383)."""
     for literal in (b'prePlanMode??"default"', b'trigger:"exit_plan_mode"'):
-        if cli_blob.find(literal) == -1:
+        if js_blob.find(literal) == -1:
             pytest.fail(
                 f"{literal.decode()} is gone from the installed CLI — re-check "
                 "what an approved plan leaves the session in (#383; last green "
@@ -840,7 +999,7 @@ def _refusal_codes_from_validator(cli_blob: mmap.mmap, body: bytes) -> set[str]:
     return codes
 
 
-def test_set_permission_mode_refusal_codes(cli_blob: mmap.mmap) -> None:
+def test_set_permission_mode_refusal_codes(js_blob: mmap.mmap) -> None:
     """Guards #383's no-wait FIFO decision (plan §4 alt. 7): the follow-up is
     written right behind the re-arm without waiting for its ack, which is only
     safe while the CLI can't refuse a ``plan`` request."""
@@ -848,13 +1007,13 @@ def test_set_permission_mode_refusal_codes(cli_blob: mmap.mmap) -> None:
         "re-derive; if plan can now be refused, revisit §4 alternative 7 of the "
         f"#383 plan (last green on CLI {PROBED_CLI_VERSION})"
     )
-    match = _SET_MODE_VALIDATOR_RE.search(cli_blob)
+    match = _SET_MODE_VALIDATOR_RE.search(js_blob)
     if match is None:
         pytest.fail(f"set_permission_mode validator not found — {hint}")
     body = match.group(1)
     lists = {
         frozenset(c.decode() for c in re.findall(rb'"([a-z_]+)"', m.group(1)))
-        for m in _REFUSAL_CODE_ARRAY_RE.finditer(cli_blob)
+        for m in _REFUSAL_CODE_ARRAY_RE.finditer(js_blob)
     }
     if len(lists) > 1:
         pytest.fail(f"{len(lists)} different refusal-code lists — {hint}")
@@ -868,7 +1027,7 @@ def test_set_permission_mode_refusal_codes(cli_blob: mmap.mmap) -> None:
                 f"refusal-code list — {hint}"
             )
     else:
-        codes = _refusal_codes_from_validator(cli_blob, body)
+        codes = _refusal_codes_from_validator(js_blob, body)
     expected = {
         "invalid_mode",
         "bypass_restricted",
@@ -890,7 +1049,7 @@ def test_set_permission_mode_refusal_codes(cli_blob: mmap.mmap) -> None:
 # ── #819: context-window use and compaction ──────────────────────────────────
 
 
-def test_compaction_frames_present(cli_blob: mmap.mmap) -> None:
+def test_compaction_frames_present(js_blob: mmap.mmap) -> None:
     """The compaction frames #819's rows and ``% ctx`` reset are built on:
     ``system/status`` (``compacting`` → null + ``compact_result``) and
     ``system/compact_boundary`` + ``compact_metadata``."""
@@ -906,13 +1065,13 @@ def test_compaction_frames_present(cli_blob: mmap.mmap) -> None:
         b"logical_parent_uuid",
         b"isCompactSummary",
     ):
-        if cli_blob.find(literal) == -1:
+        if js_blob.find(literal) == -1:
             pytest.fail(
                 f"{literal.decode()} is gone from the installed CLI — the #819 "
                 "compaction handling reads it; re-derive (last green on CLI "
                 f"{PROBED_CLI_VERSION})"
             )
-    status = _schema_window(cli_blob, "status")
+    status = _schema_window(js_blob, "status")
     result = _require(
         _zod_enum(status, rb"compact_result:[\w$]{1,4}\(\[([^\]]*)\]\)"),
         "system/status compact_result",
@@ -922,7 +1081,7 @@ def test_compaction_frames_present(cli_blob: mmap.mmap) -> None:
         "outcomes (success / failed / skipped)"
     )
     assert b"permissionMode:" in status, "system/status lost permissionMode (#383)"
-    boundary = _schema_window(cli_blob, "compact_boundary")
+    boundary = _schema_window(js_blob, "compact_boundary")
     trigger = _require(
         _zod_enum(boundary, rb"trigger:[\w$]{1,4}\(\[([^\]]*)\]\)"),
         "compact_metadata.trigger",
@@ -937,7 +1096,7 @@ def test_compaction_frames_present(cli_blob: mmap.mmap) -> None:
         )
 
 
-def test_context_window_literals_present(cli_blob: mmap.mmap) -> None:
+def test_context_window_literals_present(js_blob: mmap.mmap) -> None:
     """#819's ``% ctx`` denominator is ``result.modelUsage[<model>]
     .contextWindow``; its numerator is the assistant ``usage`` input side —
     the same parts the CLI's own ``/context`` reads."""
@@ -949,13 +1108,13 @@ def test_context_window_literals_present(cli_blob: mmap.mmap) -> None:
         b"cache_creation_input_tokens",
         b"cache_read_input_tokens",
     ):
-        if cli_blob.find(literal) == -1:
+        if js_blob.find(literal) == -1:
             pytest.fail(
                 f"{literal.decode()} is gone from the installed CLI — re-check "
                 f"the #819 context maths (last green on CLI {PROBED_CLI_VERSION})"
             )
     if not re.search(
-        rb"costUSD:[\w$]{1,4}\(\),contextWindow:[\w$]{1,4}\(\)\.int\(\)", cli_blob
+        rb"costUSD:[\w$]{1,4}\(\),contextWindow:[\w$]{1,4}\(\)\.int\(\)", js_blob
     ):
         pytest.fail(
             "result.modelUsage no longer declares an int contextWindow — the "
@@ -978,7 +1137,7 @@ def test_get_context_usage_present(cli_blob: mmap.mmap) -> None:
             )
 
 
-def test_compact_heartbeat_interval_present(cli_blob: mmap.mmap) -> None:
+def test_compact_heartbeat_interval_present(js_blob: mmap.mmap) -> None:
     """The CLI re-sends ``status: "compacting"`` on a 30 s interval while a
     compaction runs — the #819 liveness latch is sized from it (four missed
     heartbeats)."""
@@ -986,7 +1145,7 @@ def test_compact_heartbeat_interval_present(cli_blob: mmap.mmap) -> None:
         rb"([\w$]{1,4})=(\d+);function [\w$]{1,4}\([\w$]\)\{let [\w$]=setInterval\("
         rb"[\w$]{1,4},\1,[\w$]\);return\(\)=>clearInterval\([\w$]\)\}"
         rb'function [\w$]{1,4}\([\w$]\)\{[^}]{0,80}type:"sdk_status",status:"compacting"',
-        cli_blob,
+        js_blob,
     )
     if m is None:
         pytest.skip(
@@ -1004,7 +1163,19 @@ def test_compact_heartbeat_interval_present(cli_blob: mmap.mmap) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_684_control_cancel_request_frame_present(cli_blob: mmap.mmap) -> None:
+def test_837_initialize_reply_lists_pending_requests(cli_blob: mmap.mmap) -> None:
+    """#837's probe reads ``pending_permission_requests`` off an
+    ``initialize`` reply (zero-token probe on CLI 2.1.330). A CLI without it
+    only makes the probe answer ``unknown``, but the probe is then useless."""
+    if cli_blob.find(b"pending_permission_requests") == -1:
+        pytest.fail(
+            "pending_permission_requests is gone from the installed CLI — "
+            "re-check the initialize reply before trusting #837's probe "
+            f"(last green on CLI {PROBED_CLI_VERSION})"
+        )
+
+
+def test_684_control_cancel_request_frame_present(js_blob: mmap.mmap) -> None:
     """#684 retires a request on the CLI's ``control_cancel_request`` frame
     (findings 2026-09-30 Q1 §3, probe Z4). If the frame is gone, withdrawn
     requests would hold a live session until the 4 h cap again."""
@@ -1012,7 +1183,7 @@ def test_684_control_cancel_request_frame_present(cli_blob: mmap.mmap) -> None:
         b'type:"control_cancel_request",request_id:',
         b"enqueueCancelRequest(",
     ):
-        if cli_blob.find(literal) == -1:
+        if js_blob.find(literal) == -1:
             pytest.fail(
                 f"{literal.decode()} is gone from the installed CLI — re-check "
                 "how the CLI withdraws a pending permission request before "
@@ -1043,12 +1214,12 @@ def test_684_stdin_close_rejection_text_present(cli_blob: mmap.mmap) -> None:
         )
 
 
-def test_init_frame_carries_permission_mode(cli_blob: mmap.mmap) -> None:
+def test_init_frame_carries_permission_mode(js_blob: mmap.mmap) -> None:
     """#751: ``system/init`` still declares ``permissionMode`` — the only
     signal of the mode the CLI actually runs (``auto`` on Haiku silently
     runs as ``default``, findings Q3). The runtime mismatch check and its
     stage-6 re-arm depend on it."""
-    window = _schema_window(cli_blob, "init")
+    window = _schema_window(js_blob, "init")
     assert b"permissionMode:" in window, (
         "system/init no longer declares permissionMode "
         f"(last green on CLI {PROBED_CLI_VERSION})"
@@ -1058,7 +1229,7 @@ def test_init_frame_carries_permission_mode(cli_blob: mmap.mmap) -> None:
 # --- #872: declared background waits ------------------------------------------
 
 
-def test_872_background_bash_time_limit_present(cli_blob: mmap.mmap) -> None:
+def test_872_background_bash_time_limit_present(js_blob: mmap.mmap) -> None:
     """#872 rests on the CLI enforcing a background command's ``timeout``
     itself: 30 min default, 2 h maximum, then "stopped after reaching its
     background time limit". If the defaults move, the hold's grace and the
@@ -1066,7 +1237,7 @@ def test_872_background_bash_time_limit_present(cli_blob: mmap.mmap) -> None:
     limits = re.search(
         rb"var [\w$]{1,4}=(\d+);function [\w$]{1,4}\(\)\{return "
         rb"Math\.min\(Math\.max\((\d+),",
-        cli_blob,
+        js_blob,
     )
     if limits is None:
         pytest.skip(
@@ -1078,7 +1249,7 @@ def test_872_background_bash_time_limit_present(cli_blob: mmap.mmap) -> None:
         f"{limits.group(1).decode()} / {limits.group(2).decode()} ms — review "
         "#872's declared-wait docs"
     )
-    if cli_blob.find(b"stopped after reaching its background time limit") < 0:
+    if js_blob.find(b"stopped after reaching its background time limit") < 0:
         pytest.fail(
             "the CLI no longer stops background commands at their time limit "
             "(notice text gone) — a declared wait now ends only at Untether's "
@@ -1110,7 +1281,7 @@ _HOOK_MARKER_KEYS = (
 
 
 def test_828_hook_frames_still_carry_no_async_or_agent_marker(
-    cli_blob: mmap.mmap,
+    js_blob: mmap.mmap,
 ) -> None:
     """#828 tells a background subagent's sync hook from an asyncRewake one
     by *when it started* (it must outlive its turn), because neither frame
@@ -1119,10 +1290,10 @@ def test_828_hook_frames_still_carry_no_async_or_agent_marker(
     started = re.search(
         rb'subtype:"hook_started",hook_id:[\w$]{1,4},hook_name:[\w$]{1,4},'
         rb"hook_event:[\w$]{1,4}[^}]{0,200}\}",
-        cli_blob,
+        js_blob,
     )
     response = re.search(
-        rb'subtype:"hook_response",[^;]{0,600}?outcome:[\w$.]+\}\)', cli_blob
+        rb'subtype:"hook_response",[^;]{0,600}?outcome:[\w$.]+\}\)', js_blob
     )
     if started is None or response is None:
         pytest.skip(
@@ -1144,7 +1315,7 @@ def test_828_hook_frames_still_carry_no_async_or_agent_marker(
 # --- #825 / #876: foreground -> background transitions -------------------------
 
 
-def test_825_task_updated_patch_reports_is_backgrounded(cli_blob: mmap.mmap) -> None:
+def test_825_task_updated_patch_reports_is_backgrounded(js_blob: mmap.mmap) -> None:
     """The ``task_updated`` patch differ emits ``is_backgrounded`` when the CLI
     moves a running foreground task to the background — #876's primary
     signal (the snapshot listing and the idle-notification fallback remain)."""
@@ -1152,10 +1323,10 @@ def test_825_task_updated_patch_reports_is_backgrounded(cli_blob: mmap.mmap) -> 
         rb'"isBackgrounded"in [\w$]{1,4}\?[\w$]{1,4}\.isBackgrounded:void 0;'
         rb"if\([\w$]{1,4}!==[\w$]{1,4}&&[\w$]{1,4}!==void 0\)"
         rb"[\w$]{1,4}\.is_backgrounded=[\w$]{1,4}",
-        cli_blob,
+        js_blob,
     )
     if differ is None:
-        if re.search(rb"[\w$]\.is_backgrounded=[\w$]", cli_blob) is None:
+        if re.search(rb"[\w$]\.is_backgrounded=[\w$]", js_blob) is None:
             pytest.fail(
                 "foreground→background transitions are no longer reported on "
                 "task_updated — #876's snapshot / idle-notification fallback is "
@@ -1189,33 +1360,64 @@ def test_743_effort_choices_match_untether_levels() -> None:
 
 # --- #922 (rc20) ---------------------------------------------------------------
 # The #701 action-required cap latch reads the result's `api_error*` fields
-# first and the headless cap wording second. Re-derived against CLI 2.1.289.
+# first and the headless cap wording second. Re-derived against CLI 2.1.327
+# (#1238).
 
-# The headless builder's templates: `<cap sentence> Switch to another model${K}
-# to continue.` — the cap sentence is a literal or a `${g}` / `${h}` placeholder.
+# The credits builder's templates: `<cap sentence> Switch to another model${K}
+# to continue.` — the cap sentence is a literal or a placeholder.
 _922_HEADLESS_TEMPLATE_RE = re.compile(
     rb"`([^`]{0,90}?) Switch to another model\$\{[\w$]{1,4}\} to continue\.`"
 )
 _922_PLACEHOLDER_RE = re.compile(r"\$\{[\w$]{1,4}\}")
-# What the builder's `${g}` / `${h}` expand to (each literal is asserted present).
+# What the builder's placeholders expand to.
 _922_CAP_SENTENCES = (
-    "You've reached your Fable limit.",
+    "You've hit your team's pooled group budget.",
+    "You've hit your team's pooled group budget. It resets Dec 1, 9am (UTC).",
     "Opus 5.5 requires usage credits.",
     "You've hit your monthly spend limit.",
     "You've hit your channel's monthly spend limit.",
 )
+# #1238: the plan-limit path (every other 429) appends the remedy to the shared
+# rate-limit head `You've hit your <name> · resets <time>` through a nested
+# `${cond?…:""}` template the regex above can't see.
+_1238_PLAN_LIMIT_REMEDY = b"`. Switch to another model${"
+# Head name -> expected (model, kind); None = never this class.
+_1238_PLAN_LIMIT_HEADS = {
+    "Fable limit": ("Fable", "model"),
+    "team's pooled group budget": ("", "team_budget"),
+    "monthly spend limit": ("", "spend"),
+    "channel's monthly spend limit": ("", "spend"),
+    "individual spend limit": ("", "spend"),
+    "org's monthly spend limit": ("", "spend"),
+    "channel's monthly usage limit": ("", "usage_limit"),
+    "individual usage limit": ("", "usage_limit"),
+    "org's monthly usage limit": ("", "usage_limit"),
+    "5-hour limit": None,
+    "weekly limit": None,
+    "Opus limit": None,
+    "Sonnet limit": None,
+}
 _922_CAP_LITERALS = (
-    b"You've reached your Fable limit.",
+    b"team's pooled group budget",
     b" requires usage credits.",
     b"You've hit your monthly spend limit.",
     b"You've hit your channel's monthly spend limit.",
+    b'"Fable limit"',
+    b"individual spend limit",
+    b"org's monthly spend limit",
+    b"individual usage limit",
+    b"channel's monthly usage limit",
+    b"org's monthly usage limit",
+    # The CLI's model-family regex; _ACTION_CAP_RE names the same families.
+    b"(?:Fable|Haiku|Mythos|Opus|Sonnet)",
 )
 # `${K}`: empty when the account can't buy credits, else the personal or the
 # Team/Enterprise usage URL.
 _922_K_VARIANTS = (
     "",
-    ", or manage usage credits at claude.ai/settings/usage?from=cc_cli_limit_message,",
-    ", or manage usage credits at claude.ai/admin-settings/usage,",
+    ", or manage usage credits at "
+    "https://claude.ai/settings/usage?from=cc_cli_limit_message,",
+    ", or manage usage credits at https://claude.ai/admin-settings/usage,",
 )
 
 
@@ -1231,20 +1433,23 @@ def _922_render(prefix: str) -> list[str]:
     ]
 
 
-def test_922_headless_cap_wording_matches_parser(cli_blob: mmap.mmap) -> None:
+def test_922_headless_cap_wording_matches_parser(js_blob: mmap.mmap) -> None:
     """Every headless cap message the CLI can emit must arm the latch. This
     probe FAILS (never skips) when the wording moves — that is the drift it
     exists to catch (#922 review amendment 1)."""
-    from untether.runners.claude import _parse_action_required_cap
+    from untether.runners.claude import (
+        _classify_action_required_cap,
+        _parse_action_required_cap,
+    )
 
     for literal in _922_CAP_LITERALS:
-        assert cli_blob.find(literal) != -1, (
+        assert js_blob.find(literal) != -1, (
             f"cap sentence {literal!r} missing from the installed CLI — the "
             "cap wording moved; re-derive _ACTION_CAP_RE / _ACTION_CAP_CLAUSES"
         )
     templates = [
         m.group(1).decode("utf-8", "replace")
-        for m in _922_HEADLESS_TEMPLATE_RE.finditer(cli_blob)
+        for m in _922_HEADLESS_TEMPLATE_RE.finditer(js_blob)
     ]
     assert templates, (
         "no `… Switch to another model${K} to continue.` template in the "
@@ -1259,18 +1464,34 @@ def test_922_headless_cap_wording_matches_parser(cli_blob: mmap.mmap) -> None:
     ]
     assert not unparsed, f"cap wording the latch no longer recognises: {unparsed}"
 
+    assert js_blob.find(_1238_PLAN_LIMIT_REMEDY) != -1, (
+        "the plan-limit remedy `. Switch to another model${…}` moved — "
+        "re-derive _ACTION_REMEDY_RE (#1238)"
+    )
+    wrong = {}
+    for name, expected in _1238_PLAN_LIMIT_HEADS.items():
+        for k in _922_K_VARIANTS:
+            text = (
+                f"You've hit your {name} · resets Nov 25, 5pm "
+                f"(Australia/Melbourne). Switch to another model{k} to continue."
+            )
+            got = _classify_action_required_cap(text)
+            if got != (None if expected is None else (*expected, "result_text")):
+                wrong[text] = got
+    assert not wrong, f"plan-limit heads misclassified: {wrong}"
 
-def test_922_result_schema_carries_api_error_fields(cli_blob: mmap.mmap) -> None:
+
+def test_922_result_schema_carries_api_error_fields(js_blob: mmap.mmap) -> None:
     for key in (b"api_error_status:", b"api_error_code:", b"api_error:"):
-        assert cli_blob.find(key) != -1, f"{key!r} missing from the installed CLI"
+        assert js_blob.find(key) != -1, f"{key!r} missing from the installed CLI"
     if (
         re.search(
             rb"api_error_status:[\w$]{1,4}\(\)\.int\(\)\.nullable\(\)\.optional\(\),"
             rb"api_error_code:",
-            cli_blob,
+            js_blob,
         )
         is None
-        or re.search(rb"\{api_error:[\w$]{1,4}\.api_error\}", cli_blob) is None
+        or re.search(rb"\{api_error:[\w$]{1,4}\.api_error\}", js_blob) is None
     ):
         pytest.skip(
             "result api_error_* schema / spread shape moved; re-derive the probe "
@@ -1278,14 +1499,14 @@ def test_922_result_schema_carries_api_error_fields(cli_blob: mmap.mmap) -> None
         )
 
 
-def test_922_api_error_enum_keeps_credit_kinds(cli_blob: mmap.mmap) -> None:
+def test_922_api_error_enum_keeps_credit_kinds(js_blob: mmap.mmap) -> None:
     from untether.runners.claude import (
         _ACTION_REQUIRED_API_ERRORS,
         _NOT_ACTION_API_ERRORS,
     )
 
     declared = _require(
-        _zod_enum(cli_blob, rb"api_error:[\w$]{1,4}\(\[([^\]]*)\]\)"), "api_error"
+        _zod_enum(js_blob, rb"api_error:[\w$]{1,4}\(\[([^\]]*)\]\)"), "api_error"
     )
     missing = (_ACTION_REQUIRED_API_ERRORS | _NOT_ACTION_API_ERRORS) - set(declared)
     assert not missing, (
@@ -1294,12 +1515,12 @@ def test_922_api_error_enum_keeps_credit_kinds(cli_blob: mmap.mmap) -> None:
     )
 
 
-def test_922_cap_builder_tags_api_error(cli_blob: mmap.mmap) -> None:
+def test_922_cap_builder_tags_api_error(js_blob: mmap.mmap) -> None:
     for literal in (
         b'apiError:"model_requires_usage_credits"',
         b'apiError:"long_context_credits_required"',
     ):
-        assert cli_blob.find(literal) != -1, f"{literal!r} missing from the CLI"
+        assert js_blob.find(literal) != -1, f"{literal!r} missing from the CLI"
 
 
 # --- #929 (rc20) ---------------------------------------------------------------
@@ -1317,28 +1538,28 @@ _929_IDS_RE = re.compile(
 )
 
 
-def test_929_can_use_tool_carries_agent_and_tool_use_id(cli_blob: mmap.mmap) -> None:
+def test_929_can_use_tool_carries_agent_and_tool_use_id(js_blob: mmap.mmap) -> None:
     """#929: the stage-6 ``can_use_tool`` request names its own tool call and
     agent (the bridge maps the approval by ``tool_use_id`` and labels the
     standalone approval message by ``agent_id``) and why it asks."""
-    assert _929_REASON_RE.search(cli_blob) is not None, (
+    assert _929_REASON_RE.search(js_blob) is not None, (
         "can_use_tool no longer sends decision_reason_type — the #929 surface "
         "loses its hook-reason line (last green on CLI "
         f"{PROBED_CLI_VERSION})"
     )
-    assert _929_IDS_RE.search(cli_blob) is not None, (
+    assert _929_IDS_RE.search(js_blob) is not None, (
         "can_use_tool no longer sends tool_use_id + agent_id together — #929's "
         "per-request mapping falls back to the newest tool_use and the "
         f"surface to its generic copy (last green on CLI {PROBED_CLI_VERSION})"
     )
 
 
-def test_929_local_agent_task_id_is_agent_id(cli_blob: mmap.mmap) -> None:
+def test_929_local_agent_task_id_is_agent_id(js_blob: mmap.mmap) -> None:
     """#929 (best-effort): a background agent's task id is its ``agentId``,
     so ``can_use_tool.agent_id`` looks up ``ClaudeStreamState.tasks``. If this
     drifts the surface falls back to the generic label and the latest-turn
     reply anchor."""
-    if re.search(rb'type:"local_agent",status:"running",agentId:', cli_blob) is None:
+    if re.search(rb'type:"local_agent",status:"running",agentId:', js_blob) is None:
         pytest.skip(
             "local_agent task registration shape moved — re-derive the probe "
             f"(last green on CLI {PROBED_CLI_VERSION})"
@@ -1349,22 +1570,22 @@ def test_929_local_agent_task_id_is_agent_id(cli_blob: mmap.mmap) -> None:
 
 
 def test_923_async_rewake_exit_2_enqueues_a_next_priority_wake(
-    cli_blob: mmap.mmap,
+    js_blob: mmap.mmap,
 ) -> None:
     """#923's open-time idle candidate assumes an asyncRewake hook's exit 2
     enqueues the wake as a ``next``-priority task-notification, so the
     parent's turn opens right after the ``hook_response``. ``"Stop hook
     feedback"`` occurs several times (schema ``describe`` strings first), so
     every occurrence is scanned."""
-    hits = [m.start() for m in re.finditer(rb'"Stop hook feedback"', cli_blob)]
+    hits = [m.start() for m in re.finditer(rb'"Stop hook feedback"', js_blob)]
     assert any(
-        re.search(rb'priority:"next",stopHookActive:!0', cli_blob[pos : pos + 400])
+        re.search(rb'priority:"next",stopHookActive:!0', js_blob[pos : pos + 400])
         for pos in hits
     ), (
         "asyncRewake wake delivery changed — re-verify #923's open-time idle "
         f"candidate (last green on CLI 2.1.289; {len(hits)} occurrence(s) scanned)"
     )
-    assert cli_blob.find(b'mode:"task-notification",agentId:') != -1, (
+    assert js_blob.find(b'mode:"task-notification",agentId:') != -1, (
         "asyncRewake wake delivery changed (no task-notification enqueue with "
         "agentId) — re-verify #923's open-time idle candidate (last green on "
         "CLI 2.1.289)"
@@ -1397,21 +1618,23 @@ def test_928_no_query_dispatch_paths_present(cli_blob: mmap.mmap) -> None:
 # F3/F8; live probe G1 on CLI 2.1.289). Zero-token string probes.
 
 
-def _require_bytes(blob: mmap.mmap, needles: tuple[bytes, ...], why: str) -> None:
+def _require_bytes(
+    blob: mmap.mmap, needles: tuple[bytes, ...], why: str, last_green: str = "2.1.289"
+) -> None:
     missing = [n.decode() for n in needles if blob.find(n) == -1]
     if missing:
         pytest.fail(
             f"installed CLI lost {missing} — {why} "
-            "(last green on CLI 2.1.289; see the 2026-10-04 cron findings note)"
+            f"(last green on CLI {last_green}; see the 2026-10-04 cron findings note)"
         )
 
 
-def test_925_hook_callback_protocol_present(cli_blob: mmap.mmap) -> None:
+def test_925_hook_callback_protocol_present(js_blob: mmap.mmap) -> None:
     """``initialize.hooks`` callback registration, the ``hook_callback``
     request, the PreToolUse deny output and the ``hook error:`` text the
     denied tool_result carries (CLI 2.1.289)."""
     _require_bytes(
-        cli_blob,
+        js_blob,
         (
             b"hookCallbackIds",
             b'subtype:"hook_callback"',
@@ -1422,11 +1645,11 @@ def test_925_hook_callback_protocol_present(cli_blob: mmap.mmap) -> None:
     )
 
 
-def test_925_cron_tools_and_bind_text_present(cli_blob: mmap.mmap) -> None:
+def test_925_cron_tools_and_bind_text_present(js_blob: mmap.mmap) -> None:
     """The tools the hooks match by exact name, and the result text
     ``_LOOP_CRON_ID_RE`` binds (CLI 2.1.289)."""
     _require_bytes(
-        cli_blob,
+        js_blob,
         (b'"CronCreate"', b'"CronDelete"', b"Scheduled recurring job"),
         "the hook matchers / upstream id binding no longer match the CLI",
     )
@@ -1455,14 +1678,52 @@ def test_926_disable_cron_env_present(cli_blob: mmap.mmap) -> None:
     )
 
 
-def test_926_recurring_max_age_default(cli_blob: mmap.mmap) -> None:
-    """The 7-day resurrect window ``loop_scheduler.CLI_CRON_MAX_AGE_S``
-    mirrors (CLI 2.1.289). Fails loudly if the default moves."""
+def test_926_recurring_max_age_default(js_blob: mmap.mmap) -> None:
+    """The 30-day resurrect window ``loop_scheduler.CLI_CRON_MAX_AGE_S``
+    mirrors (#1376: CLI 2.1.330; 2.1.328 and earlier used 7 days, which 30
+    covers). Fails loudly if the default moves."""
     from untether.loop_scheduler import CLI_CRON_MAX_AGE_S
 
-    assert CLI_CRON_MAX_AGE_S * 1000 == 604800000
+    assert CLI_CRON_MAX_AGE_S * 1000 == 2592000000
     _require_bytes(
-        cli_blob,
-        (b"recurringMaxAgeMs:604800000",),
+        js_blob,
+        (b"recurringMaxAgeMs:2592000000",),
         "the CLI's session-cron max age moved — update CLI_CRON_MAX_AGE_S",
+        last_green="2.1.330",
+    )
+
+
+def test_882_decision_reason_types_and_ask_flags_present(js_blob: mmap.mmap) -> None:
+    """#882: the ``can_use_tool`` reason enum and the four ask flags
+    ``_autonomous_ask_reason`` reads (CLI 2.1.327). A new reason value is a
+    card in plan anyway (fail-closed); this makes the drift visible."""
+    from untether.runners.claude import _NEVER_ROUTINE_REASONS
+
+    m = re.search(rb'\[((?:"[A-Za-z]+",)*"safetyCheck"(?:,"[A-Za-z]+")*)\]', js_blob)
+    if m is None:
+        pytest.fail("the CLI's decision_reason_type enum moved — re-run the #882 probe")
+    declared = {v.decode() for v in re.findall(rb'"([^"]+)"', m.group(1))}
+    assert declared == {
+        "rule",
+        "mode",
+        "subcommandResults",
+        "permissionPromptTool",
+        "hook",
+        "asyncAgent",
+        "sandboxOverride",
+        "workingDir",
+        "safetyCheck",
+        "classifier",
+        "other",
+    }
+    assert declared >= _NEVER_ROUTINE_REASONS
+    _require_bytes(
+        js_blob,
+        (
+            b"classifier_approvable",
+            b"matched_ask_rule",
+            b"requires_user_interaction",
+            b"default_to_no",
+        ),
+        "a #882 ask flag left the can_use_tool schema — re-run the probe",
     )

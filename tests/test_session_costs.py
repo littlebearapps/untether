@@ -163,10 +163,10 @@ async def test_live_followup_turn_budget_sees_delta(
     seen: list[float] = []
     real_check = rb._check_cost_budget
 
-    def _spy(usage: dict[str, Any] | None):
+    def _spy(usage: dict[str, Any] | None, **kwargs: Any):
         if usage is not None:
             seen.append(usage["total_cost_usd"])
-        return real_check(usage)
+        return real_check(usage, **kwargs)
 
     monkeypatch.setattr(rb, "_check_cost_budget", _spy)
     sid = "fake-live-session"
@@ -558,3 +558,136 @@ def test_apply_token_delta_antigravity_footer_is_the_run_not_the_thread() -> Non
     assert out["token_delta_source"] == "engine_run"
     line = rb._format_run_cost(out, thread_cumulative=True)
     assert line == "14.5k/41"
+
+
+# --- #850: runner-declared usage scope replaces the bridge engine tables ---
+
+
+@pytest.mark.parametrize(
+    ("engine", "scope"),
+    [
+        ("claude", {"cost": "session_cumulative"}),
+        ("codex", {"tokens": "thread_cumulative"}),
+        ("antigravity", {"tokens": "thread_cumulative"}),
+        ("opencode", {"tokens": "per_run"}),
+        ("pi", {}),
+        ("no-such-engine", {}),
+    ],
+)
+def test_usage_scope_comes_from_the_engine_backend(
+    engine: str, scope: dict[str, str]
+) -> None:
+    from untether.session_costs import usage_scope
+
+    assert usage_scope(engine) == scope
+
+
+def test_no_engine_table_for_usage_scope_in_the_bridge() -> None:
+    assert not hasattr(rb, "_TOKEN_LEDGER_SCOPES")
+
+
+@pytest.mark.parametrize("engine", ["pi", "no-such-engine"])
+def test_engine_without_a_declaration_gets_no_delta(engine: str) -> None:
+    sid = f"undeclared-{engine}"
+    for i, cost in enumerate((1.0, 3.0)):
+        usage = {"total_cost_usd": cost, "input_tokens": 10 * (i + 1)}
+        usage["output_tokens"] = 1
+        assert rb._apply_cost_delta(engine, sid, usage, resumed=i > 0) is usage
+        assert rb._apply_token_delta(engine, sid, usage, resumed=i > 0) is usage
+    assert get_session_cost_ledger().session_tokens(engine, sid) is None
+
+
+def test_usage_marker_overrides_the_backend_declaration() -> None:
+    """A result can declare its own scope (e.g. a second transport for the
+    same engine): the marker wins over the backend's declaration."""
+    marker = {"usage_scope": {"tokens": "thread_cumulative"}}
+    first = {**marker, "input_tokens": 100, "output_tokens": 10}
+    rb._apply_token_delta("pi", "pi-marked", first, resumed=False)
+    second = {**marker, "input_tokens": 250, "output_tokens": 30}
+    out = rb._apply_token_delta("pi", "pi-marked", second, resumed=True)
+    assert out is not None
+    assert (out["input_tokens"], out["output_tokens"]) == (150, 20)
+    assert out["token_delta_source"] == "ledger"
+    # An explicit empty marker turns a declared engine's delta off.
+    claude = {"usage_scope": {}, "total_cost_usd": 2.0}
+    assert rb._apply_cost_delta("claude", "c-marked", claude, resumed=True) is claude
+
+
+def test_token_ledger_cancelled_first_run_is_not_outside_untether() -> None:
+    """#1370: /new, a run cancelled before it reported usage, then a resumed
+    run: the earlier run was Untether's, so the source isn't
+    ``baseline_unknown`` ("outside Untether")."""
+    ledger = SessionCostLedger(path=None)
+    ledger.note_new_session("codex", "t")
+    ledger.note_new_session("codex", "t")  # a second StartedEvent: no-op
+    assert ledger.session_tokens("codex", "t") is None
+    r = ledger.record_tokens(
+        "codex", "t", _tok(300, 20), scope="thread_cumulative", resumed=True
+    )
+    assert (r.source, r.delta["input_tokens"], r.runs) == ("unreported_runs", 300, 1)
+    unseen = ledger.record_tokens(
+        "codex", "u", _tok(300, 20), scope="thread_cumulative", resumed=True
+    )
+    assert unseen.source == "baseline_unknown"
+
+
+# ── #1182: per-session compaction count ─────────────────────────────────────
+
+
+def test_bump_compactions_counts_per_session(tmp_path: Path) -> None:
+    ledger = SessionCostLedger.load(tmp_path / "session_costs.json")
+    assert ledger.bump_compactions("claude", "s1") == 1
+    assert ledger.bump_compactions("claude", "s1") == 2
+    assert ledger.bump_compactions("claude", "s2") == 1
+    assert ledger.compactions("claude", "s1") == 2
+    assert ledger.compactions("claude", "s2") == 1
+
+
+def test_compactions_zero_for_unknown_session(tmp_path: Path) -> None:
+    ledger = SessionCostLedger.load(tmp_path / "session_costs.json")
+    assert ledger.compactions("claude", "nope") == 0
+    ledger.record("claude", "cost-only", 1.0, resumed=False)
+    assert ledger.compactions("claude", "cost-only") == 0
+
+
+def test_compactions_survive_reload(tmp_path: Path) -> None:
+    path = tmp_path / "session_costs.json"
+    ledger = SessionCostLedger.load(path)
+    ledger.bump_compactions("claude", "s1")
+    ledger.bump_compactions("claude", "s1")
+    assert SessionCostLedger.load(path).compactions("claude", "s1") == 2
+
+
+def test_compactions_keyed_per_engine(tmp_path: Path) -> None:
+    ledger = SessionCostLedger.load(tmp_path / "session_costs.json")
+    ledger.bump_compactions("claude", "same")
+    assert ledger.compactions("codex", "same") == 0
+
+
+def test_compactions_merge_with_cost_and_token_entry(tmp_path: Path) -> None:
+    path = tmp_path / "session_costs.json"
+    ledger = SessionCostLedger.load(path)
+    ledger.record("claude", "s1", 1.5, resumed=False)
+    ledger.bump_compactions("claude", "s1")
+    ledger.record("claude", "s1", 2.0, resumed=True)
+    entry = json.loads(path.read_text())["claude:s1"]
+    assert entry["cost"] == 2.0
+    assert entry["compactions"] == 1
+
+
+def test_bump_refreshes_ts_for_prune(tmp_path: Path) -> None:
+    path = tmp_path / "session_costs.json"
+    old = time.time() - 29 * 24 * 3600
+    path.write_text(json.dumps({"claude:s1": {"compactions": 3, "ts": old}}))
+    ledger = SessionCostLedger.load(path)
+    assert ledger.bump_compactions("claude", "s1") == 4
+    assert json.loads(path.read_text())["claude:s1"]["ts"] > old + 24 * 3600
+
+
+@pytest.mark.parametrize("bad", ["2", True, -1, None, 1.5])
+def test_compactions_malformed_value_reads_zero(tmp_path: Path, bad: Any) -> None:
+    path = tmp_path / "session_costs.json"
+    path.write_text(json.dumps({"claude:s1": {"compactions": bad, "ts": time.time()}}))
+    ledger = SessionCostLedger.load(path)
+    assert ledger.compactions("claude", "s1") == 0
+    assert ledger.bump_compactions("claude", "s1") == 1

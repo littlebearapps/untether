@@ -17,7 +17,7 @@ from .model import EngineId, ResumeToken
 from .plugins import normalize_allowlist
 from .router import AutoRouter, EngineStatus
 from .runner import Runner
-from .worktrees import WorktreeError, resolve_run_cwd
+from .worktrees import WorktreeError, branch_exists, resolve_run_cwd
 
 type ContextSource = Literal[
     "reply_ctx",
@@ -35,6 +35,10 @@ class ResolvedMessage:
     engine_override: EngineId | None
     context: RunContext | None
     context_source: ContextSource = "none"
+    # #1269: a directive or a reply's `dir:` line chose another project or
+    # branch than the chat's own, so the chat's stored session (saved for
+    # the chat's own directory) must not be resumed or replaced by this run.
+    leaves_chat_context: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,15 +208,21 @@ class TransportRuntime:
         ambient_context: RunContext | None = None,
         chat_id: int | None = None,
     ) -> ResolvedMessage:
+        chat_project = self._projects.project_for_chat(chat_id)
+        default_project = chat_project or self._projects.default_project
+        # #1383: the project a bare `@name` would branch in (see _resolve_context).
+        ambient_project = ambient_context.project if ambient_context else None
+        branch_project = self._projects.projects.get(
+            ambient_project or default_project or ""
+        )
         directives = parse_directives(
             text,
             engine_ids=self._router.engine_ids,
             projects=self._projects,
+            branch_exists=lambda name: branch_exists(branch_project, name),
         )
         reply_ctx = parse_context_line(reply_text, projects=self._projects)
         resume_token = self._router.resolve_resume(directives.prompt, reply_text)
-        chat_project = self._projects.project_for_chat(chat_id)
-        default_project = chat_project or self._projects.default_project
 
         context, context_source = self._resolve_context(
             directives=directives,
@@ -223,6 +233,14 @@ class TransportRuntime:
         engine_override = self._resolve_engine_override(
             directives_engine=directives.engine,
         )
+        chat_context, _ = self._resolve_context(
+            directives=ParsedDirectives(
+                prompt="", engine=None, project=None, branch=None
+            ),
+            reply_ctx=None,
+            ambient_context=ambient_context,
+            default_project=default_project,
+        )
 
         return ResolvedMessage(
             prompt=directives.prompt,
@@ -230,6 +248,7 @@ class TransportRuntime:
             engine_override=engine_override,
             context=context,
             context_source=context_source,
+            leaves_chat_context=context != chat_context,
         )
 
     def project_default_engine(self, context: RunContext | None) -> EngineId | None:

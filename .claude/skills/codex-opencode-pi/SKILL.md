@@ -3,8 +3,9 @@ name: codex-opencode-pi
 description: >
   Codex CLI, OpenCode CLI, and Pi CLI runner protocols for Untether.
   Covers JSONL event types, event translation, resume mechanisms,
-  and key differences between engines. All three are non-interactive
-  (no control channel).
+  and key differences between engines. OpenCode and Pi are non-interactive;
+  Codex is too on the default exec transport, while its opt-in app-server
+  transport adds approvals, plan mode and steer (detail in the Codex runner.md).
 triggers:
   - working on Codex runner code
   - working on OpenCode runner code
@@ -18,7 +19,7 @@ triggers:
 
 Antigravity CLI (`agy`) has its own skill, `antigravity-cli` (pre-run permission modes + the agy gate).
 
-These three engines are **non-interactive only** — no control channel, no permission prompts. They extend `JsonlSubprocessRunner` and use its `run_impl` (ClaudeRunner replaces it; OpenCodeRunner only wraps it with a pre-spawn version check, #970).
+OpenCode, Pi and Codex on the default `exec` transport are **non-interactive** — no control channel, no permission prompts. They extend `JsonlSubprocessRunner` and use its `run_impl` (OpenCodeRunner and CodexRunner only wrap it with a pre-spawn check: OpenCode 2.x, #970; a prompting Codex tier on exec, #421). Codex's opt-in `app-server` transport (`CodexAppServerRunner`, #962) replaces `run_impl` with a JSON-RPC session that adds approval cards, plan mode, steer and live sessions; it is documented in `docs/reference/runners/codex/runner.md`, not here.
 
 A failed **resumed** run keeps the chat's saved session unless the error names the resume itself (`_RESUME_FAILURE_RE` in `runner_bridge.py`: Codex `no rollout found`, OpenCode `Session not found`, Pi `No session found`, …) — none of the three reports `num_turns`, so the Claude-style 0-turn rule can't apply (#952). A new "session not found" wording must be added there.
 
@@ -29,7 +30,7 @@ A failed **resumed** run keeps the chat's saved session unless the error names t
 | **CLI** | `codex exec --json` | `opencode run --format json` | `pi --print --mode json` |
 | **Event model** | Turn-based (items in turns) | Step-based (tools in steps) | Agent-based (messages + tools) |
 | **Resume line** | `` `codex resume <thread_id>` `` | `` `opencode --session ses_XXX` `` | `` `pi --session <token>` `` |
-| **Resume token** | thread_id (UUID) | ses_XXXX (26+ chars) | UUID short (8 chars) or path |
+| **Resume token** | thread_id (UUID) | `ses_` + alphanumerics | full session UUID (#1264) or path |
 | **Final answer** | `agent_message` item | Accumulated `text` events | `message_end` assistant content |
 | **Error signal** | `turn.failed` | `error` event / missing `step_finish` | `stopReason` in `message_end` |
 
@@ -45,19 +46,22 @@ A failed **resumed** run keeps the chat's saved session unless the error names t
 | `src/untether/schemas/codex.py` | msgspec structs for Codex events |
 | `docs/reference/runners/codex/exec-json-cheatsheet.md` | JSONL event shapes |
 | `docs/reference/runners/codex/untether-events.md` | Event mapping spec |
+| `docs/reference/runners/codex/runner.md` | Transports (exec vs app-server), approvals and tiers, plan mode, live sessions, drift probe + support gate, native-vs-custom register |
+| `src/untether/runners/codex_app_server.py`, `src/untether/schemas/codex_app_server.py` | App-server runner (#962), support gate (#961) and the protocol contract it checks |
+| `src/untether/runners/codex_rpc.py`, `codex_approvals.py`, `codex_reads.py` | JSON-RPC peer, approval cards (#963), zero-token reads (quota, models, config) |
 
-### CLI invocation
+### CLI invocation (exec transport)
 
 ```bash
 codex [extra_args…] [--profile P] [--model MODEL] [-c model_reasoning_effort=LEVEL] \
-  exec --json --skip-git-repo-check --color=never \
+  [-c web_search="live"|"disabled"] exec --json --skip-git-repo-check --color=never \
   [--sandbox read-only] [resume <thread_id> | resume --last] -
 ```
 
 - Prompt on stdin (trailing `-` means read stdin)
 - Resume: `resume <thread_id> -` (`resume --last -` for `/continue`)
 - Safe mode is genuinely read-only: `--sandbox read-only` (exec-level, so it outranks a root-level sandbox flag), only in `safe` permission mode and before `resume` (`codex exec resume` has no `--sandbox`); no `--ask-for-approval` — `codex exec` forces approval `never` itself (#830)
-- `extra_args` sit at the root (before `exec`) and are checked by `runners/extra_args_guard.py`: bypass/sandbox-escape flags (`--yolo`, `--sandbox danger-full-access`, `-c …danger…`, `-C/--cd`, …) disable the engine at load (#209)
+- `extra_args` sit at the root (before `exec`) and are checked by `runners/extra_args_guard.py`: bypass/sandbox-escape flags (`--yolo`, `--sandbox danger-full-access`, `-c …danger…`, `-C/--cd`, …) disable the engine at load (#209); `--trust` (0.169.0) is refused too, since it saves project trust for future chats (#1040); `--cloud` / `--env` (0.174.0) are refused because they move the session to Codex Cloud, outside Untether's permission modes (#1514)
 - `--skip-git-repo-check --color=never` for clean output
 
 ### JSONL events
@@ -96,8 +100,9 @@ Multiple `agent_message` items may appear. Selection:
 
 ```toml
 [codex]
-profile = "Codex"        # Codex profile name
-extra_args = []           # additional CLI flags
+transport = "exec"        # or "app-server" (#962); exec is the default
+profile = "Codex"         # Codex profile name (exec only; refused on app-server)
+extra_args = []           # additional CLI flags (app-server accepts only -c/--enable/--disable/--strict-config)
 ```
 
 ---
@@ -117,19 +122,22 @@ extra_args = []           # additional CLI flags
 ### CLI invocation
 
 ```bash
-opencode run --format json [--session SESSION_ID] [--model MODEL] -- <prompt>
+opencode run --format json [--session=SESSION_ID | --continue] [--model=MODEL] [--variant=LEVEL] -- <prompt>
 ```
 
-- Prompt as positional arg after `--`
-- Resume: `--session ses_XXX`
-- Session IDs: `ses_` prefix + 20+ chars
+- Prompt as positional arg after `--`; flag values use the joined `--flag=value` form (#1034: yargs reads a
+  dash-leading separate token as another flag)
+- Resume: `--session=ses_XXX`
+- `/reasoning` → `--variant` (names depend on the provider; common ones are suggested, any other passes through;
+  not `--thinking`, which only shows thinking blocks) (#1519)
+- Session IDs: `ses_` prefix + alphanumerics; `/continue` passes `--continue`
 - **Supported CLI: OpenCode 1.x (npm `opencode-ai`) only** (#970). `run_impl` probes `opencode --version` off the
   event loop (cached per binary path + mtime; failed probes aren't cached) and refuses 2.x (`@opencode/cli`, which runs
   prompts on a shared background service outside Untether's process control) with one `completed_error` carrying
   `PRESPAWN_BLOCKED_KEY`, so nothing spawns and the saved session is kept. An unparsable version fails open
   (`opencode.version.unknown`). Tests stub the probe via an autouse fixture in `tests/conftest.py`
 - `run` auto-**rejects** `ask` permissions (never auto-approves; only `--dangerously-skip-permissions`, which Untether
-  doesn't pass) and denies `question`/`plan_enter`/`plan_exit`. OpenCode does auto-compact, but `run --format json`
+  doesn't pass) and denies `question`/`plan_enter`/`plan_exit`. A run that ends on such a rejection ends as an error naming the permission, not "done" (#1384). OpenCode does auto-compact, but `run --format json`
   doesn't report it (#969)
 
 ### JSONL events
@@ -149,6 +157,7 @@ opencode run --format json [--session SESSION_ID] [--model MODEL] -- <prompt>
 |------|-----------|
 | `bash`, `shell` | `command` |
 | `edit`, `write`, `multiedit` | `file_change` |
+| `apply_patch` (GPT models) | `file_change`, files from OpenCode's own list (#1520) |
 | `read`, `glob`, `grep` | `tool` |
 | `websearch`, `web_search`, `webfetch`, `web_fetch` | `web_search` |
 | `todowrite`, `todoread` | `note` |
@@ -185,12 +194,14 @@ model = "anthropic/claude-sonnet-5-5"   # must be OpenCode's provider/model form
 ### CLI invocation
 
 ```bash
-pi --print --mode json [--session SESSION_PATH] \
-  [--provider PROVIDER] [--model MODEL] <prompt>
+pi [extra_args…] --print --mode json [--provider PROVIDER] [--model MODEL] \
+  [--thinking LEVEL] (--session TOKEN | --continue) <prompt>
 ```
 
 - Prompt as positional arg (prefixed with space if starts with `-`)
-- Resume: `--session <token>` (short ID or full path)
+- `/reasoning` → `--thinking` (Pi's own levels, `off` to `max`); an explicit `--thinking` beats a `--model id:<level>`
+  suffix (#1519)
+- Resume: `--session <token>` (full session id, an older short prefix, or a session-file path); `/continue` passes `--continue`
 - Minimum version: 0.45.1
 - Environment: `NO_COLOR=1`, `CI=1` (set by runner)
 
@@ -198,20 +209,22 @@ pi --print --mode json [--session SESSION_PATH] \
 
 | Event | Untether mapping |
 |-------|-----------------|
-| `session` | Session ID extraction, possible ID promotion |
-| `agent_start` | `StartedEvent(resume=session_token)` |
+| `session` | Session ID extraction, possible ID promotion, `StartedEvent(resume=session_token)` (first other event starts it if no header) |
 | `tool_execution_start` | `ActionEvent(phase="started")` |
 | `tool_execution_end` | `ActionEvent(phase="completed", ok=!isError)` |
-| `message_end` (assistant) | Final answer + usage stored |
-| `agent_end` | `CompletedEvent(ok=..., answer=last_text)` |
+| `message_end` (assistant) | Final answer + usage stored (the latest assistant message decides, so a retry's answer clears an earlier error) |
+| `auto_retry_start` / `auto_retry_end` | `retrying provider` action (#460); a failed attempt's row closes ✗ when Pi retries again (#1517), and URL query values in the error are masked (#1516) |
+| `compaction_start` / `compaction_end` (`auto_compaction_*` before Pi 0.66.1) | 🗜️ compaction action; `detail["compaction"]` feeds the session count (#1182) |
+| `agent_end` | Outcome recorded only: Pi may still retry, compact or run queued messages (#1255) |
+| `agent_settled` (Pi ≥ 0.80.5) or process exit (older Pi) | `CompletedEvent(ok=..., answer=last_text)` |
 
 ### Session ID promotion
 
 Pi has a unique resume mechanism:
 1. For new runs, Untether generates a session `.jsonl` file path
-2. If a `session` header arrives with a UUID, the resume token is promoted to the 8-char short ID
+2. If a `session` header arrives with a UUID, the resume token is promoted to the full session id (#1264: a UUIDv7's 8-hex prefix collides within ~65 s)
 3. `allow_id_promotion` flag ensures this only happens once
-4. This gives a user-friendly resume token instead of a long path
+4. This gives an id resume token instead of a long path
 
 Session path format: `~/.pi/agent/sessions/--<sanitized-cwd>--/<date>-<uuid>.jsonl`
 
@@ -227,7 +240,7 @@ Session path format: `~/.pi/agent/sessions/--<sanitized-cwd>--/<date>-<uuid>.jso
 ### Error detection
 
 - `stopReason` in `message_end`: `"error"` or `"aborted"` -> `ok=False`
-- No `agent_end` received -> `CompletedEvent(ok=False, error="stream ended...")`
+- No `agent_end` received -> `CompletedEvent(ok=False, error="pi finished without an agent_end event")` (see `untether-events.md` §4.8)
 
 ### Config keys
 

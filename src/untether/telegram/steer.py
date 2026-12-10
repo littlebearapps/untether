@@ -82,6 +82,12 @@ def fallback_notice(reason: FallbackReason, engine: str) -> str:
                 f"{arrow} Steer needs Untether's agy plugin on this host "
                 "(<code>untether agy-gate install</code>) — queued instead."
             )
+        if engine == "codex":
+            # #1524: Codex steers, but only on app-server (#964, #1444).
+            return (
+                f"{arrow} Codex steers on the app-server transport "
+                '(transport = "app-server" under [engines.codex]) — queued instead.'
+            )
         return f"{arrow} Steer isn't supported on {engine} — queued instead."
     if reason == "closing":
         return f"{arrow} The current run is ending — queued instead."
@@ -99,6 +105,8 @@ def fallback_notice(reason: FallbackReason, engine: str) -> str:
         )
     if engine == "antigravity":
         return f"{arrow} No running Antigravity turn to steer — queued instead."
+    if engine == "codex":
+        return f"{arrow} No running Codex turn to steer — queued instead."
     return f"{arrow} No live Claude run to steer — queued instead."
 
 
@@ -223,10 +231,14 @@ async def maybe_steer(
         resume_token = await resolve_token()
 
     target_engine = resume_token.engine if resume_token is not None else engine
-    if target_engine == "antigravity":
-        from ..utils.antigravity_argv import native_compact_prompt
+    if target_engine in ("antigravity", "codex"):
+        from ..utils.antigravity_argv import COMPACT_COMMAND, native_compact_prompt
 
-        if native_compact_prompt(prompt_text) is not None:
+        native = native_compact_prompt(prompt_text)
+        # #964: Codex's is only the bare command (D6).
+        if native is not None and (
+            target_engine == "antigravity" or native == COMPACT_COMMAND
+        ):
             # #1114: agy's /compact is a run of its own on the conversation;
             # injected into a running turn it would be text for the model.
             # It queues, like every command.
@@ -249,7 +261,10 @@ async def maybe_steer(
         # in live-session state.
         from ..interactive.questions import get_pending_ask_request
 
-        if get_pending_ask_request(channel_id=chat_id) is not None:
+        if (
+            get_pending_ask_request(channel_id=chat_id, thread_filter=thread_filter)
+            is not None
+        ):
             # The CLI is blocked on the question; an answer, not a steer, is
             # what it needs. Plain text already answered it upstream.
             logger.info("steer.skipped", chat_id=chat_id, reason="ask_pending")
@@ -387,6 +402,12 @@ async def maybe_steer(
         notify = True
     elif active is None:
         # Default steer mode with nothing running: the message simply runs.
+        notify = False
+    elif (active_engine := getattr(running_tasks[active], "engine", None)) and (
+        active_engine != target_engine
+    ):
+        # #1177: a `/<engine>` directive for another engine was never a steer
+        # of the busy run — it starts on its own, so "queued instead" is wrong.
         notify = False
     else:
         notify = _should_notice(

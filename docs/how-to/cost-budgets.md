@@ -47,14 +47,14 @@ These override the global `[cost_budget]` settings for the specific chat. Clear 
 
 After each run completes, Untether checks the reported cost against your budgets:
 
-1. **Per-run check**: if the run cost reaches `max_cost_per_run`, you get an alert
+1. **Per-run check**: if the run cost reaches `max_cost_per_run`, you get an alert. A live session's run cost is the total of all its turns so far (follow-ups and background wake-ups included), the same total **Stop at limit** uses ([#1323](https://github.com/littlebearapps/untether/issues/1323))
 2. **Daily check**: if the cumulative daily cost reaches `max_cost_per_day`, you get an alert
 3. **Warning threshold**: at `warn_at_pct` (default 70%) of either budget, you get an early warning
 
 Only one alert is shown per run, and the per-run check comes first: a run that trips the per-run warning or limit doesn't also report the daily one.
 
 !!! note "Claude costs are per run"
-    Claude reports a running total for the whole session, including earlier runs you resumed. Since v0.36.0 Untether subtracts what the session had already cost, so budgets, `/stats` and the footer see only this run's spend. A turn that Claude runs on its own after a background task counts as its own small run ([#778](https://github.com/littlebearapps/untether/issues/778)). When a reply's cost includes what background agents spent since the previous reply, the footer says so (`💰 … · incl. 2 bg agents`, [#821](https://github.com/littlebearapps/untether/issues/821)).
+    Claude reports a running total for the whole session, including earlier runs you resumed. Since v0.36.0 Untether subtracts what the session had already cost, so budgets, `/stats` and the footer see only this run's spend. A turn that Claude runs on its own after a background task shows its own cost in the footer, and adds to the live session's run total for the per-run budget ([#778](https://github.com/littlebearapps/untether/issues/778)). When a reply's cost includes what background agents spent since the previous reply, the footer says so (`💰 … · incl. 2 bg agents`, [#821](https://github.com/littlebearapps/untether/issues/821)).
 
 !!! note "Token-only engines"
     Engines that don't report USD costs (Codex, and OpenCode on its free tier) show token counts in the footer instead, marked `🔢` (e.g. `🔢12.3k/400`, input/output); `💰` means the footer carries a cost ([#417](https://github.com/littlebearapps/untether/issues/417)). Codex reports a running total for the whole thread, so since v0.36.0 Untether shows each run's own share; a figure that is still the whole thread (for example the first `/continue` of a thread started outside Untether) is labelled `· thread total` ([#419](https://github.com/littlebearapps/untether/issues/419)). Pi currently shows no cost or token footer: its usage block isn't in a shape the footer reads. Gemini CLI and AMP (both deprecated) surface `total_cost_usd` when their CLI reports one. Budget alerts apply only to the USD-reporting path.
@@ -95,9 +95,11 @@ Set `auto_cancel = true` (or turn on **Stop at limit** in `/config` → **💰 C
         🛑 Daily budget reached ($10.20 of $10.00). New runs are paused until midnight.
 
     Crons, webhooks and loop fires are skipped with a one-line message instead (no button), for example `🛑 Daily budget reached ($10.20 of $10.00). Skipped cron:daily-review; new runs are paused until midnight.` You get that line once a day per cron, webhook or loop, not on every fire. A refused cron or webhook isn't announced and its fetch step doesn't run, and a `run_once` cron isn't used up: it stays scheduled and fires at its next schedule match (logged as `triggers.cron.run_once_refused`). Every refusal is logged as `cost_budget.run_blocked`, whether or not a message was sent (`notice_sent`). A plugin command that runs an engine with `mode="capture"` gets a refused result (`RunResult.refused = "daily_budget"`) instead of a message.
-- **Per-run budget passed:** when a reply takes the run's total past `max_cost_per_run`, that reply is delivered with a `🛑 Stopped: run cost $2.30 passed the per-run budget $2.00` line, then the session is closed, so no background wake-ups or follow-ups add to it. The run's total counts every turn of a live session, not only the last one. Background tasks still running are stopped and named. The same happens, with `🛑 Stopped: today's cost … reached the daily budget …`, when a reply takes the day's total to `max_cost_per_day`. Logged as `cost_budget.run_stopped`.
+- **Per-run budget passed:** when a reply takes the run's total past `max_cost_per_run`, that reply is delivered with a `🛑 Stopped: run cost $2.30 passed the per-run budget $2.00` line, then the session is closed, so no background wake-ups or follow-ups add to it. The run's total counts every turn of a live session, not only the last one. A run can go over the limit by up to one turn: Claude reports a turn's cost only when it finishes, so the turn that crosses the limit always runs in full. Background tasks still running are stopped and named. The same happens, with `🛑 Stopped: today's cost … reached the daily budget …`, when a reply takes the day's total to `max_cost_per_day`. Logged as `cost_budget.run_stopped`.
 
 Your next message after a per-run stop starts a new run with a fresh per-run total. That includes a message you sent while the stopping reply was still being written: it is never added to the stopped session as another turn. A session stopped by the daily budget stays paused until midnight unless you tap **Run anyway**.
+
+A cron or webhook can also cap its own runs, separately from `[cost_budget]`: `max_budget_usd` and `max_turns` for Claude (enforced by Claude Code's own limits) and `max_elapsed_s` for any engine. Both kinds of limit apply, and the first one reached stops the run. See [Webhooks and cron → Limit a trigger's turns, cost and time](webhooks-and-cron.md#limit-a-triggers-turns-cost-and-time).
 
 ### Daily reset
 
@@ -152,14 +154,14 @@ A limit that hasn't been touched shows no reset time. Because agy reports a runn
 
 ### Other engines
 
-Codex, OpenCode and the other engines don't report subscription quota, so in their chats `/usage` shows the token totals of the chat's last session of that engine instead: the session total, the last run, the run count, and the last run's cost when the engine reports one. Codex reports a running total for the whole thread, so Untether records each run's difference — the footer (`🔢12.3k/400`) shows *this run's* tokens, and `/usage` shows the thread total. A token-only footer uses `🔢`; `💰` means the footer carries a cost.
+Codex shows its own ChatGPT plan quota first ([Subscription usage → Codex](subscription-usage.md#codex), [#966](https://github.com/littlebearapps/untether/issues/966)), then the same last-session block. OpenCode and the other engines don't report subscription quota, so in their chats `/usage` shows the token totals of the chat's last session of that engine instead: the session total, the last run, the run count, and the last run's cost when the engine reports one. Codex reports a running total for the whole thread, so Untether records each run's difference — the footer (`🔢12.3k/400`) shows *this run's* tokens, and `/usage` shows the thread total. A token-only footer uses `🔢`; `💰` means the footer carries a cost. Codex reports no dollar cost on ChatGPT plans, so `[cost_budget]` limits don't trip for it.
 
 !!! untether "Untether"
-    📊 **codex** · last session in this chat<br>
-    Session `019dc356…` · 3 runs<br>
+    📊 **opencode** · last session in this chat<br>
+    Session `ses_3f1a…` · 3 runs<br>
     **Session total:** 168k in (142k cached) · 1.6k out (reasoning 900)<br>
     **Last run:** 12k in · 400 out<br>
-    Quota and plan limits are not available for codex — its exec mode doesn't report them. Transcript: /export
+    Quota and plan limits are not available for opencode — its CLI doesn't report them. Transcript: /export
 
 The history behind `/usage` is kept in memory, so straight after a restart it says there is no completed run yet; send a prompt first.
 

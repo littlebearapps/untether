@@ -16,7 +16,7 @@ Provide the **`pi`** engine backend so Untether can:
 
 * Interactive TUI flows (session picker, prompts, etc.)
 * RPC mode (requires a long-running process and JSON commands)
-* Approvals, plan mode, AskUserQuestion, live sessions and steer: these are Claude Code features (Antigravity CLI has its own, without live sessions). Pi runs non-interactively.
+* Approvals, plan mode, AskUserQuestion, live sessions and steer: these are Claude Code features (Codex's app-server transport and Antigravity CLI have their own). Pi runs non-interactively.
 
 ---
 
@@ -32,13 +32,15 @@ Provide the **`pi`** engine backend so Untether can:
 Untether appends a **single backticked** resume line at the end of the message, like:
 
 ```text
-`pi --session ccd569e0`
+`pi --session 019b2f6e-5c3a-7d41-9e8f-0a1b2c3d4e5f`
 ```
 
 Notes:
 
 * `pi --resume/-r` opens an interactive session picker, so Untether uses `--session <token>` instead.
-* The resume token is the **session id** (short prefix), derived from the session
+* The resume token is the **full session id** ([#1264](https://github.com/littlebearapps/untether/issues/1264): Pi's ids are UUIDv7, so the 8-hex prefix older Untether
+  versions saved was shared by every session started within about 65 s; those short tokens still resume, through
+  Pi's own prefix lookup), derived from the session
   header line (`{"type":"session", ...}`) emitted to stdout in `--mode json`.
   This requires **pi-coding-agent >= 0.45.1**.
 * If the path contains spaces, the runner will quote it.
@@ -104,8 +106,10 @@ Expose a module-level `BACKEND = EngineBackend(...)`.
 The runner should launch Pi in headless JSON mode:
 
 ```text
-pi [extra_args] --print --mode json [--provider <provider>] [--model <model>] --session <session.jsonl> <prompt>
+pi [extra_args] --print --mode json [--provider <provider>] [--model <model>] [--thinking <level>] --session <session.jsonl> <prompt>
 ```
+
+`--thinking` carries the chat's `/reasoning` level ([#1519](https://github.com/littlebearapps/untether/issues/1519)): Pi 1.7.0 accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and Untether offers exactly those. It is passed on new, resumed and `/continue` runs (Pi applies an explicit `--thinking` to a resumed session too). A model id with a `:<level>` suffix (`sonnet:high`) still works, but Pi gives an explicit `--thinking` precedence over the suffix, so a `/reasoning` level wins; clear it with `/reasoning clear` to use the suffix. The level also appears in the footer.
 
 The model and session token stay separate tokens: Pi's own parser (0.78.0) has no `--model=` / `--session=` form and takes the next token as the value unconditionally. Untether still refuses a dash-leading value or one with control characters before spawning ([#1034](https://github.com/littlebearapps/untether/issues/1034)).
 
@@ -125,13 +129,24 @@ The runner should translate:
 
 * `tool_execution_start` -> `action` (phase: started)
 * `tool_execution_end` -> `action` (phase: completed)
-* `agent_end` -> `completed`
+* `agent_settled` (Pi ≥ 0.80.5) or process exit (older Pi) -> `completed`,
+  using the last `agent_end`'s outcome; `agent_end` alone doesn't end the run,
+  because Pi may still retry or compact (#1255)
 
 For the final answer, use the most recent assistant message text (from
 `message_end` events). For errors, if the assistant stopReason is `error` or
-`aborted`, emit `completed(ok=false, error=...)`. `auto_compaction_*` and
-`auto_retry_*` become note actions; see [Untether events](untether-events.md)
+`aborted`, emit `completed(ok=false, error=...)`. `compaction_*` (Pi ≥ 0.66.1;
+the older `auto_compaction_*` names still decode, #1239) and `auto_retry_*`
+become note actions; see [Untether events](untether-events.md)
 for the full mapping.
+
+Session compaction count ([#1182](https://github.com/littlebearapps/untether/issues/1182)): a `compaction_end` that is neither `aborted` nor
+carries `errorMessage` gets `detail["compaction"] = True`, and the bridge counts it
+per session in `session_costs.json`. Pi reports no context % on `--mode json`
+(`contextUsage` is RPC-only, `get_session_stats`, Pi 1.5.2), so the header shows the
+count on its own: `done · pi · 2m 10s · step 6 · 🗜️ 1`. If Pi promotes the session id
+mid-run (the supplementary `StartedEvent`), the count follows the new id, so that
+session restarts at 0.
 
 **Footer model display.** When no model override is set for the chat, Pi extracts the model name from the `message_end` JSONL event and emits a supplementary `StartedEvent` with populated `meta`. The base runner's `handle_started_event` passes this duplicate through whenever `event.meta` is truthy, and `ProgressTracker.note_event` merges meta idempotently, so the completion footer shows the actual default model instead of a blank. ([#225](https://github.com/littlebearapps/untether/issues/225))
 

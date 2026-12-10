@@ -6,13 +6,14 @@ stdin writers, the async-hook hold, plan re-arm, or parent-initiated control req
 
 ## (former rule body)
 
-## PTY lifecycle
+## Stdin lifecycle
 
-ClaudeRunner uses `pty.openpty()` for stdin (not `subprocess.PIPE`):
+Control-channel runs (any permission mode) use `subprocess.PIPE` stdin, kept open for control responses
+(`_proc_stdin`). Only the legacy `-p` path (no permission mode) uses a PTY:
 1. `master_fd, slave_fd = pty.openpty()`
 2. `tty.setraw(master_fd)` for raw byte passthrough
-3. Slave FD passed to subprocess as stdin
-4. Master FD wrapped in `anyio.AsyncFile` for async writes
+3. Slave FD passed to subprocess as stdin, closed in the parent once the child starts
+4. Writes go through `os.write(_pty_master_fd, …)`
 5. **Always close master FD in `finally`** — FD leaks break subsequent runs
 
 ## Session registries
@@ -144,7 +145,7 @@ control_request via the Telegram buttons and watch for an immediate re-issue.
 After the outline-gate auto-deny, synthetic Approve/Deny/Let's discuss buttons (✅/❌/📋 emoji prefixes) appear in Telegram:
 - User clicks "Approve Plan" → session added to `_DISCUSS_APPROVED`, outline-pending cleared
 - User clicks "Deny" → outline-pending cleared, no auto-approve flag set
-- User clicks "Let's discuss" → control request held open (never responded to) so Claude stays alive; the 5-minute sweep (`CONTROL_REQUEST_TIMEOUT_SECONDS = 300.0`) is event-driven (it runs when the next control event arrives, not on a timer) and records the request `expired`; a request nothing can answer is logged `control_request.unanswerable` by the bridge (#684, detect-only, `[watchdog] detect_unanswerable_control_requests`)
+- User clicks "Let's discuss" → control request held open (never responded to) so Claude stays alive; nothing expires it (the 5-minute sweep was retired in #844 — the CLI has no permission deadline); a request nothing can answer is logged `control_request.unanswerable` by the bridge (#684, detect-only, `[watchdog] detect_unanswerable_control_requests`)
 - Next `ExitPlanMode` checks `_DISCUSS_APPROVED` → auto-approves if present
 - #383: an approval not consumed when its turn ends survives exactly ONE live turn boundary (`_DISCUSS_CARRY`), then is cleared; consuming it discards both sets
 - Synthetic callback_data prefix: `da:` (fits 64-byte Telegram limit)
@@ -171,7 +172,7 @@ Denial with message:
 
 ## Stdin writers and live sessions (#776)
 
-Stdin is written from several tasks (control responses, the auto-approve/deny/catalog drains, follow-up injection, the live-session close), so every write goes through `_locked_send` (a per-pipe `anyio.Lock`). `write_user_message(session_id, text, command_uuid=…)` writes a stream-json `user` line with `uuid` — the CLI echoes it as `command_lifecycle.command_uuid`, which attributes the turn. Never write a follow-up mid-turn outside steer mode: `inject_when_idle` waits until the session is idle (a mid-turn write is folded into the running turn). `LiveSession.lock` serialises injection against `close_live_session` (the race guard). Closing a live session closes stdin; if the CLI hasn't exited `_live_close_grace_s` (15 s) later, `_await_live_exit_or_force` logs `claude.live_session.close_grace_expired` with a proc snapshot, sends SIGINT, then SIGTERM/SIGKILL after `_live_close_sigint_grace_s` (5 s). `forced_teardown_after_result` quarantine is skipped when `LiveSession.closed_idle_clean` still holds (#791). #829 B2: background **agents** ignore stdin EOF (they run to completion), so a close over one always reaches SIGINT; an Untether-initiated close (`_STOPPED_CLEAN_REASONS`: `max_hold`/`cancel`/`new`/`drain`/`options_changed`) whose turn was closed at close time (`LiveSession.closed_turn_idle`) decides its quarantine **after** the SIGINT wait (shielded) — rc 0 → `exited_after_sigint stopped_clean=True`, not quarantined; `error`, rc ≠ 0, the SIGTERM path and an `abs_cap` close of a turn that outlived the cap's 30 min grace keep it (#887: `abs_cap` waits for the turn boundary and then qualifies like `max_hold`). The live-session background hold counts quiet time (`latest_background_progress`; `[watchdog] bg_hold_rearm_on_progress`). `_SESSION_STDIN` still means "a process owns this session"; use `is_session_accepting()` to ask "can I write a follow-up into it".
+Stdin is written from several tasks (control responses, the auto-approve/deny/catalog drains, follow-up injection, the live-session close), so every write goes through `_locked_send` (a per-pipe `anyio.Lock`). `write_user_message(session_id, text, command_uuid=…)` writes a stream-json `user` line with `uuid` — the CLI echoes it as `command_lifecycle.command_uuid`, which attributes the turn. Never write a follow-up mid-turn outside steer mode: `inject_when_idle` waits until the session is idle (a mid-turn write is folded into the running turn). Folded lines are matched by their own `command_lifecycle` frames (each gets a `started` frame on CLI 2.1.327+; a terminal state without a turn of its own ends it), never by write order (#1173, #1252). `LiveSession.lock` serialises injection against `close_live_session` (the race guard). Closing a live session closes stdin; if the CLI hasn't exited `_live_close_grace_s` (15 s) later, `_await_live_exit_or_force` logs `claude.live_session.close_grace_expired` with a proc snapshot, sends SIGINT, then SIGTERM/SIGKILL after `_live_close_sigint_grace_s` (5 s). `forced_teardown_after_result` quarantine is skipped when `LiveSession.closed_idle_clean` still holds (#791). #829 B2: background **agents** ignore stdin EOF (they run to completion), so a close over one always reaches SIGINT; an Untether-initiated close (`_STOPPED_CLEAN_REASONS`: `max_hold`/`cancel`/`new`/`drain`/`options_changed`) whose turn was closed at close time (`LiveSession.closed_turn_idle`) decides its quarantine **after** the SIGINT wait (shielded) — rc 0 → `exited_after_sigint stopped_clean=True`, not quarantined; `error`, rc ≠ 0, the SIGTERM path and an `abs_cap` close of a turn that outlived the cap's 30 min grace keep it (#887: `abs_cap` waits for the turn boundary and then qualifies like `max_hold`). The live-session background hold counts quiet time (`latest_background_progress`; `[watchdog] bg_hold_rearm_on_progress`). `_SESSION_STDIN` still means "a process owns this session"; use `is_session_accepting()` to ask "can I write a follow-up into it".
 
 ## Async-hook hold (#812)
 
@@ -283,6 +284,30 @@ The second user is the **#383 plan re-arm**:
 - **Idle boundary: written BEFORE the turn-closing `CompletedEvent` / `TurnEvent(completed)` is yielded** (`_drain_plan_rearm_pre_yield` in `_iter_jsonl_events`), at every live turn close whatever the outcome. Never move it to the post-yield drains: the bridge's `on_completed` / turn router run inside the yield (up to 60 s), and a wake turn the CLI starts from a queued notification reads no stdin line first. A post-yield `_drain_plan_rearm` is only a backstop.
 - Follow-up (`inject_when_idle`) and idle steer (`steer_into_session`) write it again under `live.lock` immediately before the user line if still needed — FIFO on stdin; no ack wait (a `plan` request can't be refused on 2.1.285; drift test `test_set_permission_mode_refusal_codes`).
 - Its `system/status` / `control_response` frames arrive while idle; that is only safe because re-arms are live-only (the #470 `last_event_type` check).
+
+The **#837 pending-requests probe** (`[watchdog] control_request_cli_probe`, default off) is a second `initialize`:
+```json
+{"type":"control_request","request_id":"ut_pending_probe_<sid>_<seq>","request":{"subtype":"initialize","hooks":null}}
+```
+- `ClaudeStreamState.cli_pending_check()` writes it from the run-level monitor (`ProgressEdits._finish_cli_pending_checks`,
+  after a `control_request.unanswerable` flag) and waits on `cli_probe_waiters`; the `StreamControlResponse` arm for
+  `ut_pending_probe_` ids stores `ControlSuccessResponse.pending_permission_requests` (None when absent). Zero-token
+  probe on 2.1.330: no `system/init` again, no hook re-run, one `background_tasks_changed` snapshot.
+
+The third is the **#845 interrupt** on `/cancel` (and anything else that sets `cancel_requested`, e.g. `/new`):
+```json
+{"type":"control_request","request_id":"ut_interrupt_<sid>_<seq>","request":{"subtype":"interrupt"}}
+```
+- Written by `interrupt_pending_turn()` (via the live backend's `interrupt_pending_turn`, from the bridge's
+  `wait_cancel`) only while the turn's `result` is outstanding (`result_received_at is None`, not live-idle) **and** a
+  control request is pending for the session (`pending_control_requests_for_session`). Otherwise the old stop path runs.
+- The ack is not parsed (it falls to the debug catch-all). The CLI (2.1.330 probe, ~40 ms) sends
+  `control_cancel_request` for the pending id (`_handle_control_cancel` strips the keyboard), a synthetic rejection
+  tool_result, `[Request interrupted by user for tool use]` and a `result` with `terminal_reason: "aborted_tools"`, with
+  no model call. Untether waits for `result_received_at` up to `INTERRUPT_RESULT_GRACE_S` (5 s; stops early if the
+  session's stdin is gone), then a live-idle session closes with `cancel`, an errored first result closes its own
+  stdin (`error`) and the bridge waits up to `_INTERRUPTED_EXIT_WAIT_S` for the exit. No result in time →
+  `claude.interrupt.no_result` WARN and the old stdin-close / signal path.
 
 ## After changes
 

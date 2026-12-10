@@ -1,24 +1,25 @@
 # Codex -> Untether event mapping
 
-This document describes how Codex exec --json events are translated to Untether's normalised event model.
+This document describes how Codex exec --json events are translated to Untether's normalised event model. The opt-in app-server transport (#962) is mapped in [its own section](#app-server-transport-962) at the end.
 
 > **Authoritative source:** The schema definitions are in `src/untether/schemas/codex.py` and the translation logic is in `src/untether/runners/codex.py`. When in doubt, refer to the code.
 
 ## Invocation
 
-Untether runs Codex non-interactively; it never stops to ask for approval, and approvals, plan mode, AskUserQuestion, live sessions and steer are Claude Code features (Antigravity CLI has its own, without live sessions). The argv (prompt on stdin) is:
+On exec, Untether runs Codex non-interactively: it never stops to ask for approval, and has no plan mode, questions, live sessions or steer. The app-server transport has all of them (see [runner.md](runner.md)). The argv (prompt on stdin) is:
 
 ```text
 codex [extra_args] [--profile <p>] [--model=<m>] [-c model_reasoning_effort=<level>] \
-  exec --json --skip-git-repo-check --color=never [--sandbox read-only] \
+  [-c web_search="live"|"disabled"] exec --json --skip-git-repo-check --color=never [--sandbox read-only] \
   [resume <thread_id> | resume --last] -
 ```
 
-* **`extra_args`** default to `["-c", "notify=[]"]` and sit at the root, before `exec`. A deny-list rejects managed flags (`--json`, `--skip-git-repo-check`, `--color`, `--output-schema`, `--output-last-message`, `--ask-for-approval`/`-a`, exec-only `--ignore-rules`/`--ignore-user-config`), bypass flags (`--yolo`, `--dangerously-bypass-approvals-and-sandbox`, `--approve-for-me`, `--not-so-yolo`, `--dangerously-bypass-hook-trust`, `--sandbox danger-full-access`, `-c` values mentioning `danger-full-access`, `:danger`, `bypass` or `dangerously`), workspace flags (`--cd`/`-C`, `--worktree`) and a bare `--`, in every spelling. A blocked flag stops the Codex engine loading, and the error names the flag ([#209](https://github.com/littlebearapps/untether/issues/209), see [Engine CLI flags](../../../how-to/security.md#engine-cli-flags-extra_args)). Root `--sandbox read-only|workspace-write` stays allowed.
+* **`extra_args`** default to `["-c", "notify=[]"]` and sit at the root, before `exec`. A deny-list rejects managed flags (`--json`, `--skip-git-repo-check`, `--color`, `--output-schema`, `--output-last-message`, `--ask-for-approval`/`-a`, exec-only `--ignore-rules`/`--ignore-user-config`), bypass flags (`--yolo`, `--dangerously-bypass-approvals-and-sandbox`, `--approve-for-me`, `--not-so-yolo`, `--dangerously-bypass-hook-trust`, `--sandbox danger-full-access`, `-c` values mentioning `danger-full-access`, `:danger`, `bypass` or `dangerously`), workspace flags (`--cd`/`-C`, `--worktree`, exec-level `--trust` from codex-cli 0.169.0, which would save project trust for future chats, [#1040](https://github.com/littlebearapps/untether/issues/1040), and `--remote` / `--remote-auth-token-env`, which from codex-cli 0.171.0 run the turn on another app server outside Untether's permission modes, [#1394](https://github.com/littlebearapps/untether/issues/1394)) and a bare `--`, in every spelling. A blocked flag stops the Codex engine loading, and the error names the flag ([#209](https://github.com/littlebearapps/untether/issues/209), see [Engine CLI flags](../../../how-to/security.md#engine-cli-flags-extra_args)). Root `--sandbox read-only|workspace-write` stays allowed.
 * **Approval policy** (`/config` → Approval policy): **full auto** (default) adds no sandbox flag, so Codex uses its own sandbox setting. **safe** adds `--sandbox read-only` at the `exec` level (before `resume`, which has no `--sandbox`), so it outranks root-level sandbox flags and `config.toml`. Untether never passes `--ask-for-approval`: `codex exec` ignores it and forces approval to `never` ([#830](https://github.com/littlebearapps/untether/issues/830)). Any other `permission_mode` value logs `codex.permission_mode.unknown` once per value and runs full auto, except on a webhook run, which runs safe instead and logs `codex.webhook_unknown_mode_safe` ([#1142](https://github.com/littlebearapps/untether/issues/1142)).
 * **Model and resume id** are validated before spawn (no leading dash, no control characters; `runner.argv.invalid_value`). The model is joined to its flag; the thread id is positional in `exec resume`, where clap (0.160.1) reads a dash-leading token as an option, so validation is the whole defence there ([#1034](https://github.com/littlebearapps/untether/issues/1034)).
 * **Resume value = thread UUID only** ([#1065](https://github.com/littlebearapps/untether/issues/1065), checked on codex-cli 0.162.1, 2026-10-13). `codex exec resume [SESSION_ID]` natively takes a thread id **or a thread name**, but an unknown name (or any other non-UUID value, such as a URL) silently starts a **new** thread instead of failing, while an unknown UUID fails cleanly (`no rollout found for thread id …`). Untether keys sessions on the `thread.started` UUID, so a name never resumed under Untether anyway (the run failed the "emitted session id … but expected …" check after the new thread was created). `CodexRunner.check_resume_value` therefore refuses anything but a UUID before spawning. Native gap recorded here: thread names are not available on Untether's surface; revisit if Codex adds a strict lookup (fail when the name is unknown) or reports the name with the thread id.
-* **Reasoning** (`/config` → Reasoning): `low`, `medium`, `high` or `xhigh`, passed as `-c model_reasoning_effort=<level>`. `minimal` is not offered ([#416](https://github.com/littlebearapps/untether/issues/416)).
+* **Reasoning** (`/config` → Reasoning): the levels the model lists in Codex's `model/list` (`low` … `max`, and `ultra` where listed, [#846](https://github.com/littlebearapps/untether/issues/846)), passed as `-c model_reasoning_effort=<level>`; the usual four when the catalogue can't be read. `minimal` is not offered ([#416](https://github.com/littlebearapps/untether/issues/416)).
+* **Web search** (`/config` → Web search, [#423](https://github.com/littlebearapps/untether/issues/423)): Live adds `-c web_search="live"`, Off `-c web_search="disabled"`, after `extra_args` so it wins over an operator's own `-c web_search`; Codex default adds nothing.
 * **Exit code 2** with a clap argv error on stderr (`error: unexpected argument …` and similar) also logs `codex.argv.rejected` with the argv, to flag upstream flag drift.
 
 ## The 3-event Untether schema
@@ -39,7 +40,7 @@ Emitted once **as soon as you know the resume token** (Codex: `thread.started.th
 }
 ```
 
-Note: Codex JSONL does not include model or permission info in its event stream. The runner populates `meta.model` from the `/config` model override (falling back to `codex-mini-latest` for display), `meta.effort` when a reasoning level is set, and `meta.permissionMode` only when the approval policy is `safe` (non-default). See [Invocation](#invocation) for what each setting does to argv.
+Note: Codex JSONL does not include model or permission info in its event stream. The runner populates `meta.model` from the `/config` model override, else the model Codex's own config resolves to from a cached zero-token app-server read (`runners/codex_reads.py`; a later supplementary `started` carries it when that read lands mid-run), else leaves it out — never a guessed name ([#1360](https://github.com/littlebearapps/untether/issues/1360)). `meta.effort` is set when a reasoning level is set, and `meta.permissionMode` only when the approval policy is `safe` (non-default). See [Invocation](#invocation) for what each setting does to argv.
 
 ### 2) `action`
 
@@ -461,3 +462,48 @@ Even though you *learn* the final answer at `agent_message`, you generally want 
 * you still use `agent_message` as the authoritative answer payload.
 
 That still matches your intent (“completed is when we get final answer”) because the answer comes from `agent_message`; you just *publish* it at the terminal boundary.
+
+---
+
+## App-server transport ([#962](https://github.com/littlebearapps/untether/issues/962))
+
+With `transport = "app-server"` under `[codex]`, the same engine id runs `codex app-server --listen stdio://` and
+reads JSON-RPC notifications instead of `exec --json` lines (checked on codex-cli 0.170.0). Every item is mapped to
+the exec item it corresponds to and rendered by the exec translation, so the rows, titles and `ok` values are the
+same on both transports. Transport choice, permissions and the native-vs-custom register: [runner.md](runner.md).
+
+Handshake: `initialize` (`experimentalApi: false`, or `true` for plan mode, #965; deltas opted out) → `config/read` (Full auto only, for the trust
+check) → `thread/start`, `thread/resume` or `thread/list` (`/continue`) → `turn/start {threadId, input, effort?,
+turnTrigger: "untether"}`. Stdin closes after `turn/completed` and Codex exits by itself.
+
+| App-server message | Untether |
+|---|---|
+| `thread/start` / `thread/resume` result | `started`; `meta.model` is the result's `model` (the real model in the footer) |
+| `item/started`, `item/completed` | `action` started/completed, via exec's item translation: `commandExecution` (`inProgress` → `in_progress`), `fileChange` (`kind {type}` → `kind`; completed only, like exec), `mcpToolCall` (`structuredContent`), `webSearch` (`openPage`/`findInPage` → exec's names), `reasoning` (summary text; completed only), `agentMessage` with `phase: "commentary"` (note row) |
+| `collabAgentToolCall`, `imageView` | a `subagent` / `tool` row (exec has no such items) |
+| `subAgentActivity` (codex-cli 0.172, [#1448](https://github.com/littlebearapps/untether/issues/1448)) | a `subagent` row `<verb> <name>` (shown as `subagent: started explorer`): `kind` `started` / `interacted` → messaged / `interrupted` (failed row) / `completed` → finished; the name is the last segment of `agentPath` |
+| any other item type | a generic `tool` row titled with the type; `codex.app_server.unknown_item` logged once per type. `userMessage`, `hookPrompt` and `plan` get no row |
+| `contextCompaction` | a `note` row: `🗜️ Compacting context…` on `item/started`, `🗜️ Context compacted` on `item/completed` (Claude's wording); `usage.compaction = {count, trigger: "auto"}` → `runner.completed compactions=N` (#832) |
+| `thread/tokenUsage/updated` | a `telemetry` action (`context_pct`, `context_used`, `context_window`, `model`) from `last.totalTokens / modelContextWindow`, only when (pct, window) changes and never without a window; the header's `N% ctx`. `total` is kept for the final's usage |
+| `agentMessage` | the answer: the last `phase: "final_answer"`, else the last unnamed message, else the last message. `moderation.moderated` logs `codex.app_server.moderated mode=…` once per run; the text is shown as sent |
+| `turn/completed` `completed` | `completed` ok; `usage` carries exec's five token keys from the last update's `total` (thread-cumulative, as exec's `turn.completed.usage`), `context {pct, used, window, model}` and `compaction` when there was one |
+| `turn/completed` `failed` / `interrupted` | every row still open is closed (`ok: false`, `detail.status` `failed` / `cancelled`; Codex never completes them, Δ D19), then `completed` error with the turn's message and any answer so far. `usage.codex_error_info` carries `TurnError.codexErrorInfo` (an object variant by its key), which picks the hint (`error_hints.CODEX_ERROR_INFO_HINTS`) |
+| `error` `willRetry: true` | exec's reconnect row (`codex.reconnect`, started then updated) |
+| `error` `willRetry: false` | a failed note, as exec shows its `error` line |
+| `warning`, `configWarning`, `deprecationNotice` | one ⚠️ row per message per run (#987), paths and URLs masked (#1066, #1151); `deprecationNotice` also logs `codex.app_server.deprecation`. The untrusted-project `configWarning` gives exec's #1240 row and footer instead |
+| `item/commandExecution\|fileChange\|permissions/requestApproval` ([#963](https://github.com/littlebearapps/untether/issues/963)) | an approval card: `action` started, `kind: warning`, `detail {request_id, request_type, inline_keyboard, line_breaks}`; logs `codex.app_server.approval`. A tap writes Codex's decision (`codex.app_server.approval.answered action=… decision=…`) |
+| `serverRequest/resolved` | closes the card (`action` completed, same id) with the answer (`✅ Approved: …`, `🔁 Allowed for session`, `📌 Always allowed`, `❌ Denied`, `🛑 Stopped`) or `⏹️ Withdrawn by Codex` when nobody answered (`codex.app_server.approval.withdrawn`); cards still open at `turn/completed` are closed the same way |
+| `item/fileChange/patchUpdated` | refreshes the cached diff for that item's card (no row) |
+| `item/autoApprovalReview/started` / `completed` | a 🛡️ `note` row: `🛡️ Auto-review: <action>…`, then allowed / denied (`ok: false`, `level: warning`, with the rationale) / timed out / stopped; `codex.app_server.auto_review` logged. Payload read as a dict (`[UNSTABLE]`) |
+| `guardianWarning` | a ⚠️ row like `warning` |
+| approval request in a cron or webhook run | declined by the peer; one 🔒 row per run, `permission.unattended_deny` per request, `usage.unattended {trigger, mode, denied}` for the footer |
+| `item/tool/requestUserInput` ([#965](https://github.com/littlebearapps/untether/issues/965), Plan mode only) | attended with Ask mode on: a question card on the shared ask keyboard (`codex.app_server.question`), answered as `{answers: {<id>: {answers: [..]}}}`; its `serverRequest/resolved` closes the row `❓ answered` (`(hidden)` for `isSecret`) or withdraws it. Cron/webhook runs and Ask mode off: the peer answers `{answers: {}}` (🔒 row / ❓ note) |
+| `plan` item, `turn/plan/updated`, `thread/settings/updated` (#965) | the completed `plan` text is a plan turn's final (and its plan card); a `📋 Plan` checklist row; `collaborationMode.mode` only (`codex.app_server.thread_settings`). See [runner.md](runner.md#plan-mode-and-questions-965) |
+| any other server request (MCP elicitation, …) | declined by the peer, plus one ⚠️ row per request |
+| `account/rateLimits/updated` | merged into the quota cache (`runners/codex_reads.merge_push`; sparse, null never clears): the final's quota footer and a cap-hit's `usage.codex_resets_at` ("It resets in …" on the `usageLimitExceeded` hint) ([#966](https://github.com/littlebearapps/untether/issues/966)) |
+| `model/rerouted` (this thread) | a supplementary `started` with `meta.model = toModel`, so the footer names the model that ran; logs `codex.app_server.model_rerouted` ([#846](https://github.com/littlebearapps/untether/issues/846)) |
+
+Rows raised before the thread exists (a `configWarning` right after `initialize`) wait until `started` has gone out.
+Items, errors, usage updates and turns of another thread (a sub-agent's) are ignored, except that a sub-agent's
+`fileChange` item is cached for its approval card, which says "(sub-agent)". A notification Untether
+doesn't read is logged once per method at debug (`codex.app_server.notification_ignored`).

@@ -1061,3 +1061,341 @@ def test_opencode_version_probe_failure_not_cached(
     )
     assert opencode_mod.opencode_cli_version(str(script)) is None
     assert opencode_mod.opencode_cli_version(str(script)) == "2.0.23"
+
+
+# ── #1241: OpenCode gets a filtered environment ────────────────────────────
+
+
+def _opencode_env() -> dict[str, str]:
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    env = runner.env(state=runner.new_state("hi", None))
+    assert env is not None
+    return env
+
+
+def test_opencode_env_drops_canary(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    leaks = ("ZZ_CANARY_SECRET", "MY_WEBHOOK_SECRET", "DATABASE_URL", "X_TOKEN")
+    for name in leaks:
+        monkeypatch.setenv(name, "leak")
+    env = _opencode_env()
+    for name in leaks:
+        assert name not in env
+    assert env["PATH"] == os.environ["PATH"]
+
+
+def test_opencode_env_keeps_opencode_and_provider_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kept = {
+        "HOME": "/home/u",  # auth.json lives in ~/.local/share/opencode
+        "XDG_DATA_HOME": "/home/u/.local/share",
+        "OPENCODE_CONFIG": "/c.json",
+        "OPENCODE_PERMISSION": "{}",
+        "OPENROUTER_API_KEY": "k",  # D1: the *_API_KEY suffix rule
+        "AWS_ACCESS_KEY_ID": "k",  # D1: the 1.19.6 provider snapshot
+        "AWS_PROFILE": "dev",
+        "GOOGLE_VERTEX_PROJECT": "p",
+        "HF_TOKEN": "k",
+        "HTTPS_PROXY": "http://p:3128",
+        "NO_PROXY": "localhost",
+        "NODE_EXTRA_CA_CERTS": "/ca.pem",
+    }
+    for name, value in kept.items():
+        monkeypatch.setenv(name, value)
+    env = _opencode_env()
+    assert {k: env.get(k) for k in kept} == kept
+
+
+def test_opencode_env_honours_user_extras(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "untether.toml"
+    config.write_text(
+        '[transports.telegram]\nbot_token = "tok"\nchat_id = 123\n'
+        "allow_any_user = true\n\n[security]\n"
+        'env_extra_allow = ["MY_PROVIDER_SECRET"]\n'
+        'env_extra_prefix_allow = ["VAULT_"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("UNTETHER_CONFIG_PATH", str(config))
+    monkeypatch.setenv("MY_PROVIDER_SECRET", "k")
+    monkeypatch.setenv("VAULT_TOKEN", "v")
+    env = _opencode_env()
+    assert env["MY_PROVIDER_SECRET"] == "k"
+    assert env["VAULT_TOKEN"] == "v"
+
+
+def test_opencode_env_then_apply_run_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from untether.context import RunContext
+    from untether.utils.env_policy import apply_run_env
+
+    monkeypatch.setenv("UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN", "t")
+    monkeypatch.setenv("UNTETHER_RUN_ID", "stale")
+    ctx = RunContext(trigger_source="cron:c", run_id="r")
+    env = apply_run_env(_opencode_env(), ctx)
+    assert env is not None
+    assert env["UNTETHER_TRIGGER"] == "cron:c"
+    assert env["UNTETHER_RUN_ID"] == "r"
+    assert not any(k.startswith("UNTETHER__") for k in env)
+
+
+def test_opencode_env_logs_dropped_names_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from structlog.testing import capture_logs
+
+    from untether.utils.env_policy import _reset_log_latch_for_tests
+
+    _reset_log_latch_for_tests()
+    monkeypatch.setenv("ZZ_CANARY_SECRET", "leak-value")
+    try:
+        with capture_logs() as logs:
+            _opencode_env()
+            _opencode_env()
+    finally:
+        _reset_log_latch_for_tests()
+    dropped = [r for r in logs if r.get("event") == "env_policy.dropped"]
+    assert len(dropped) == 1
+    assert dropped[0]["engine"] == "opencode"
+    assert "ZZ_CANARY_SECRET" in dropped[0]["names"]
+    assert "leak-value" not in repr(dropped[0])
+
+
+# ---------------------------------------------------------------------------
+# #1384: an auto-rejected permission is not the answer
+# ---------------------------------------------------------------------------
+
+_PERMISSION_STDERR = (
+    "\x1b[1;33m!\x1b[0m permission requested: external_directory "
+    "(/nonexistent/file/*); auto-rejecting"
+)
+
+
+def _run_permission_fixture(
+    runner: OpenCodeRunner, *, stderr: str | None
+) -> list[CompletedEvent]:
+    state = OpenCodeStreamState()
+    if stderr is not None:
+        runner.on_stderr_line(stderr, state=state, proc=None)
+    events = []
+    for event in _load_fixture("opencode_permission_auto_rejected.jsonl"):
+        events.extend(translate_opencode_event(event, title="opencode", state=state))
+    assert not any(isinstance(e, CompletedEvent) for e in events)
+    session = ResumeToken(engine=ENGINE, value="ses_permreject01")
+    return [
+        e
+        for e in runner.stream_end_events(
+            resume=None, found_session=session, state=state
+        )
+        if isinstance(e, CompletedEvent)
+    ]
+
+
+def test_permission_auto_rejected_ends_as_error_with_note() -> None:
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    [completed] = _run_permission_fixture(runner, stderr=_PERMISSION_STDERR)
+    assert completed.ok is False
+    assert "user rejected" not in completed.answer
+    assert "`external_directory` (`/nonexistent/file/*`)" in completed.answer
+    assert "opencode.json" in completed.answer
+    assert completed.error == completed.answer
+    assert completed.resume == ResumeToken(engine=ENGINE, value="ses_permreject01")
+
+
+def test_permission_auto_rejected_without_stderr_detail() -> None:
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    [completed] = _run_permission_fixture(runner, stderr=None)
+    assert completed.ok is False
+    assert completed.answer.startswith("OpenCode needed permission, and")
+
+
+def test_permission_rejected_with_text_keeps_answer() -> None:
+    """The model explained the refusal itself: keep its text as a success."""
+    state = OpenCodeStreamState(session_id="ses_test", permission_rejected=True)
+    state.last_text = "I couldn't read that file."
+    event = opencode_schema.StepFinish(part={"reason": "stop"})
+    [completed] = translate_opencode_event(event, title="opencode", state=state)
+    assert completed.ok is True
+    assert completed.answer == "I couldn't read that file."
+
+
+def test_permission_rejected_stop_without_text_is_error() -> None:
+    state = OpenCodeStreamState(session_id="ses_test", permission_rejected=True)
+    event = opencode_schema.StepFinish(part={"reason": "stop"})
+    [completed] = translate_opencode_event(event, title="opencode", state=state)
+    assert completed.ok is False
+    assert "opencode run" in completed.answer
+
+
+def test_other_tool_error_still_falls_back_ok() -> None:
+    """#150 behaviour is unchanged for errors that are not a rejection."""
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    state = OpenCodeStreamState(saw_step_finish=True)
+    runner.on_stderr_line("some unrelated stderr", state=state, proc=None)
+    state.last_tool_error = "ENOENT: no such file"
+    session = ResumeToken(engine=ENGINE, value="ses_test")
+    [completed] = runner.stream_end_events(
+        resume=None, found_session=session, state=state
+    )
+    assert completed.ok is True
+    assert completed.answer == "ENOENT: no such file"
+    assert state.rejected_permission is None
+
+
+# ---------------------------------------------------------------------------
+# #1518: an unknown model reaches us as UnknownError "Unexpected server error"
+# (captured from OpenCode 1.19.6, 2026-12-09)
+# ---------------------------------------------------------------------------
+
+_UNKNOWN_MODEL_ERROR = {
+    "type": "error",
+    "sessionID": "ses_bad_model",
+    "error": {
+        "name": "UnknownError",
+        "data": {
+            "message": "Unexpected server error. Check server logs for details.",
+            "ref": "err_c2d71df4",
+        },
+    },
+}
+
+
+def test_unknown_error_with_model_override_gets_model_hint() -> None:
+    from untether.runner import ERROR_EXPLAINED_KEY
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    with apply_run_options(EngineRunOptions(model="openai/gpt-nonexistent-9")):
+        state = runner.new_state("hi", None)
+    [completed] = translate_opencode_event(
+        _decode_event(_UNKNOWN_MODEL_ERROR), title="opencode", state=state
+    )
+    assert isinstance(completed, CompletedEvent)
+    # The error stays OpenCode's own text; the hint follows it in the answer.
+    assert completed.error == "Unexpected server error. Check server logs for details."
+    answer = completed.answer
+    assert answer.startswith("Unexpected server error.")
+    assert "openai/gpt-nonexistent-9" in answer
+    assert "opencode models" in answer
+    assert "/model clear" in answer
+    assert (completed.usage or {}).get(ERROR_EXPLAINED_KEY) is True
+
+
+def test_unknown_error_after_output_keeps_send_again_hint() -> None:
+    """A mid-run UnknownError on a model that already answered isn't a bad id."""
+    from untether.runner import ERROR_EXPLAINED_KEY
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    with apply_run_options(EngineRunOptions(model="openai/gpt-6.1-sol")):
+        state = runner.new_state("hi", None)
+    state.last_text = "partial answer"
+    [completed] = translate_opencode_event(
+        _decode_event(_UNKNOWN_MODEL_ERROR), title="opencode", state=state
+    )
+    assert isinstance(completed, CompletedEvent)
+    assert "opencode models" not in completed.answer
+    assert not (completed.usage or {}).get(ERROR_EXPLAINED_KEY)
+
+
+def test_unknown_error_without_model_override_is_unchanged() -> None:
+    from untether.runner import ERROR_EXPLAINED_KEY
+
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    state = runner.new_state("hi", None)
+    [completed] = translate_opencode_event(
+        _decode_event(_UNKNOWN_MODEL_ERROR), title="opencode", state=state
+    )
+    assert isinstance(completed, CompletedEvent)
+    assert completed.error == "Unexpected server error. Check server logs for details."
+    assert not (completed.usage or {}).get(ERROR_EXPLAINED_KEY)
+
+
+# ---------------------------------------------------------------------------
+# #1520: apply_patch lists its files natively in state.metadata.files
+# (shape captured from OpenCode 1.19.6 with openai/gpt-6.1-sol, 2026-12-09)
+# ---------------------------------------------------------------------------
+
+_APPLY_PATCH_EVENT = {
+    "type": "tool_use",
+    "sessionID": "ses_patch",
+    "part": {
+        "id": "prt_1",
+        "type": "tool",
+        "callID": "call_patch",
+        "tool": "apply_patch",
+        "state": {
+            "status": "completed",
+            "input": {
+                "patchText": "*** Begin Patch\n*** Update File: /repo/a.py\n@@\n"
+                "-    return 1\n+    return 2\n*** Add File: /repo/b.py\n"
+                "+X = 1\n*** End Patch"
+            },
+            "output": "Success. Updated the following files:\nM a.py\nA b.py",
+            "title": "Success. Updated the following files:\nM a.py\nA b.py",
+            "metadata": {
+                "diff": "...",
+                "files": [
+                    {
+                        "filePath": "/repo/a.py",
+                        "relativePath": "a.py",
+                        "type": "update",
+                        "patch": "...",
+                        "additions": 1,
+                        "deletions": 1,
+                    },
+                    {
+                        "filePath": "/repo/b.py",
+                        "relativePath": "b.py",
+                        "type": "add",
+                        "patch": "...",
+                        "additions": 1,
+                        "deletions": 0,
+                    },
+                    {
+                        "filePath": "/repo/old.py",
+                        "relativePath": "new.py",
+                        "type": "move",
+                        "movePath": "/repo/new.py",
+                    },
+                ],
+                "diagnostics": {},
+                "truncated": False,
+            },
+        },
+    },
+}
+
+
+def test_apply_patch_is_a_file_change_with_native_changes() -> None:
+    [event] = translate_opencode_event(
+        _decode_event(_APPLY_PATCH_EVENT), title="opencode", state=OpenCodeStreamState()
+    )
+    assert isinstance(event, ActionEvent)
+    assert event.ok is True
+    assert event.action.kind == "file_change"
+    assert "Success" not in event.action.title
+    assert event.action.detail["changes"] == [
+        {"path": "/repo/a.py", "kind": "update"},
+        {"path": "/repo/b.py", "kind": "add"},
+        {"path": "/repo/new.py", "kind": "move"},
+    ]
+
+
+def test_apply_patch_error_without_files_keeps_tool_name_title() -> None:
+    payload = json.loads(json.dumps(_APPLY_PATCH_EVENT))
+    payload["part"]["state"] = {
+        "status": "error",
+        "input": {"patchText": "*** Begin Patch\n*** End Patch"},
+        "error": "patch rejected: empty patch",
+    }
+    [event] = translate_opencode_event(
+        _decode_event(payload), title="opencode", state=OpenCodeStreamState()
+    )
+    assert isinstance(event, ActionEvent)
+    assert event.ok is False
+    assert event.action.kind == "file_change"
+    assert event.action.title == "apply_patch"
+    assert "changes" not in event.action.detail

@@ -470,6 +470,7 @@ class GateRun:
         channel_id: int | None = None,
         outbox_dir: str = gate_policy.DEFAULT_OUTBOX_DIR,
         outside: tuple[Path, ...] = (),
+        trusted_config: bool = False,
     ) -> None:
         self.key = secrets.token_hex(6)
         self.session_key = f"agy-gate:{self.key}"
@@ -490,6 +491,9 @@ class GateRun:
         # and the projects' ``@branch`` worktree roots (outside the project).
         self.outbox_dir = outbox_dir
         self.outside = outside
+        # #1032: the run uses "Trust current config": every in-project edit
+        # asks (``gate_policy`` reason ``trusted``).
+        self.trusted_config = trusted_config
         # The agy process this run spawned (L1: hook connections must come
         # from below it); set by the runner at spawn.
         self.agy_pid: int | None = None
@@ -509,6 +513,8 @@ class GateRun:
         self.steer_queue: deque[SteerItem] = deque()
         self.injected: deque[SteerItem] = deque()
         self.steer_open = True
+        # #977: ``close_steer_window`` (a cancel) — never reopened per turn.
+        self.steer_shut = False
         self.closed = False
         self.dead = False  # hooks don't run for this run (liveness)
         self.preinvocation_seen = False
@@ -627,6 +633,37 @@ class GateRun:
 
     def note_result(self) -> None:
         """agy's result arrived: nothing more can be injected."""
+        self.steer_open = False
+
+    def drain_unrun(self) -> list[str]:
+        """#977: a warm turn's result arrived — the steers still queued or
+        injected but never delivered won't run (logged; their command uuids,
+        for the per-turn "send it again" notice). Never carried into the
+        next turn."""
+        items = (*self.injected, *self.steer_queue)
+        for item in items:
+            logger.warning(
+                "antigravity.steer.not_run",
+                run=self.key,
+                session_id=self.conversation_id,
+                command_uuid=item.command_uuid,
+            )
+        self.injected.clear()
+        self.steer_queue.clear()
+        return [item.command_uuid for item in items]
+
+    def note_turn_start(self) -> None:
+        """#977: a warm agy started its next turn. Steers left from the last
+        turn never ran (logged, never carried into this one); the window
+        reopens unless the gate is closed, dead or shut by a cancel."""
+        self.drain_unrun()
+        self.stop_not_idle = None
+        self.steer_open = not (self.closed or self.dead or self.steer_shut)
+
+    def shut_steer(self) -> None:
+        """#775 / #977: a cancel — nothing more is injected (the hook reads
+        ``steer_open`` synchronously), and no later turn reopens it."""
+        self.steer_shut = True
         self.steer_open = False
 
     def awaiting_answer(self, step: int) -> bool:
@@ -867,7 +904,8 @@ class GateRun:
             fully_idle = payload.get("fullyIdle")
             if isinstance(fully_idle, bool):
                 self.stop_not_idle = not fully_idle
-            logger.debug(
+            # info: the cancel note (#1372) depends on it, once per turn
+            logger.info(
                 "antigravity.gate.stop",
                 run=self.key,
                 fully_idle=fully_idle,
@@ -967,7 +1005,7 @@ class GateRun:
     ) -> dict[str, Any] | None:
         # Read the arguments the way agy (a Go program) does; arguments that
         # could mean two things are refused before anything else.
-        args, ambiguous = gate_policy.normalise_args(raw_args)
+        args, ambiguous = gate_policy.normalise_args(raw_args, tool)
         if args is None:
             self._decision_log("deny", "policy", step, tool=tool, source="ambiguous")
             logger.warning(
@@ -989,6 +1027,7 @@ class GateRun:
                 outside=self.outside,
                 config_path=self.config_path,
                 artifact_path=payload.get("artifactDirectoryPath"),
+                trusted_config=self.trusted_config,
             )
             if own
             # A conversation Untether didn't start (13 §5): never on the
@@ -1478,9 +1517,10 @@ RESPONDER = _GateResponder()
 class _AgySteer:
     """Steer into a running agy turn through ``PreInvocation.injectSteps``.
 
-    Not a live-session backend: agy keeps no warm process (R2-1). A steer
-    succeeds while a gated run for that conversation is in flight and agy
-    hasn't sent its result; it is injected before agy's next model call."""
+    ``live_sessions._AgyLive`` delegates steer here, warm or one-shot
+    (#977). A steer succeeds while a gated run for that conversation is in
+    flight and agy hasn't sent its turn's result; it is injected before
+    agy's next model call."""
 
     engine = ENGINE
     display_name = "Antigravity"

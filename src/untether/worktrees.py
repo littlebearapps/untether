@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 from .config import ProjectConfig, ProjectsConfig
@@ -15,6 +16,11 @@ from .utils.git import (
 
 class WorktreeError(RuntimeError):
     pass
+
+
+# #1298: checkout hooks or git-lfs smudge can make `worktree add` slow; past
+# this it fails with a clear error instead of holding the run forever.
+WORKTREE_ADD_TIMEOUT_S = 120.0
 
 
 def resolve_run_cwd(
@@ -33,6 +39,18 @@ def resolve_run_cwd(
     if _matches_project_branch(project.path, branch):
         return project.path
     return ensure_worktree(project, branch)
+
+
+def branch_exists(project: ProjectConfig | None, branch: str) -> bool:
+    """True when `branch` has a worktree, a local branch or an origin branch."""
+    if project is None:
+        return False
+    if (project.worktrees_root / branch).is_dir():
+        return True
+    return any(
+        git_ok(["show-ref", "--verify", "--quiet", ref], cwd=project.path)
+        for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
+    )
 
 
 def ensure_worktree(project: ProjectConfig, branch: str) -> Path:
@@ -101,7 +119,20 @@ def _git_worktree_add(
     else:
         args = ["worktree", "add", str(worktree_path), branch]
 
-    result = git_run(args, cwd=root)
+    try:
+        result = git_run(args, cwd=root, timeout=WORKTREE_ADD_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        # A half-checked-out worktree must never pass as ready next time.
+        git_ok(
+            ["worktree", "remove", "--force", "--force", str(worktree_path)], cwd=root
+        )
+        message = (
+            f"git worktree add for {branch!r} timed out after "
+            f"{WORKTREE_ADD_TIMEOUT_S:.0f} s (slow checkout hook or git-lfs?)"
+        )
+        if worktree_path.exists():
+            message += f"; remove {worktree_path} before trying again"
+        raise WorktreeError(message) from None
     if result is None:
         raise WorktreeError("git not available on PATH")
     if result.returncode != 0:

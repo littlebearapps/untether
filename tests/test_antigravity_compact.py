@@ -237,6 +237,101 @@ def test_a_checkpoint_in_an_ordinary_run_is_not_a_manual_compaction() -> None:
     assert "compaction" not in done.usage
 
 
+# ── #1182: every DONE ``checkpoint`` step is one counted compaction ─────────
+
+# agy 1.5.17 auto compaction (probe 1182-0, AGY_CLI_AUTO_COMPACT_OVERRIDE=20K):
+# a ``checkpoint`` step mid-turn, after the tool output that crossed the
+# threshold, with no ``/compact``; the turn then answers normally.
+_AUTO = "be1cb8ef-84ce-409e-a2f7-cf9fda229e47"
+AUTO_COMPACT_LINES = [
+    json.dumps({"event": "init", "conversation_id": _AUTO, "init": {"cwd": "/p"}}),
+    *(
+        json.dumps(
+            {"event": "step_update", "step_update": {"conversation_id": _AUTO, **s}}
+        )
+        for s in (
+            {"step_index": 12, "state": "DONE", "step_type": "user_input"},
+            {"step_index": 13, "state": "DONE", "step_type": "system_message"},
+            {
+                "step_index": 16,
+                "state": "DONE",
+                "step_type": "checkpoint",
+                "duration_seconds": 11.39,
+                "usage": {
+                    "input_tokens": 13299,
+                    "output_tokens": 941,
+                    "thinking_tokens": 0,
+                    "cache_read_tokens": 6283,
+                    "total_tokens": 14240,
+                },
+            },
+            {
+                "step_index": 17,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "text_delta": "done\n",
+            },
+        )
+    ),
+    json.dumps(
+        {
+            "event": "result",
+            "result": {
+                "conversation_id": _AUTO,
+                "status": "SUCCESS",
+                "response": "done\n",
+                "num_turns": 4,
+            },
+        }
+    ),
+]
+
+
+def _flagged(events: list[Any]) -> list[ActionEvent]:
+    return [
+        e
+        for e in events
+        if isinstance(e, ActionEvent)
+        and e.phase == "completed"
+        and (e.action.detail or {}).get("compaction") is True
+    ]
+
+
+def test_compact_success_emits_flagged_telemetry() -> None:
+    events = _replay("/compact")
+    [flag] = _flagged(events)
+    assert flag.action.kind == "telemetry"  # no new row: the final says it
+    assert _completed(events).usage["compaction"] == MANUAL_SUCCESS
+
+
+def test_compact_without_checkpoint_emits_no_flag() -> None:
+    lines = [line for line in _fixture_lines() if '"checkpoint"' not in line]
+    assert _flagged(_replay("/compact", lines)) == []
+
+
+def test_normal_run_checkpoint_flagged() -> None:
+    """Probe 1182-0: agy reports its automatic compaction as a ``checkpoint``
+    step, so an ordinary run's checkpoint counts too (not a manual one)."""
+    events = _replay("read the file", AUTO_COMPACT_LINES, resume=None)
+    [flag] = _flagged(events)
+    assert flag.action.kind == "telemetry"
+    done = _completed(events)
+    assert done.answer.strip() == "done"
+    assert "compaction" not in (done.usage or {})
+
+
+def test_checkpoint_not_done_not_flagged() -> None:
+    lines = [
+        line.replace(
+            '"state": "DONE", "step_type": "checkpoint"',
+            '"state": "ERROR", "step_type": "checkpoint"',
+        )
+        for line in AUTO_COMPACT_LINES
+    ]
+    assert any('"ERROR"' in line for line in lines)
+    assert _flagged(_replay("read the file", lines, resume=None)) == []
+
+
 def test_compact_with_a_message_keeps_the_answer_under_a_confirmation() -> None:
     lines = _fixture_lines()
     result = json.loads(lines[-1])
@@ -356,8 +451,127 @@ async def test_compact_with_no_conversation_never_spawns(
     assert "subprocess.spawn" not in names
 
 
+# ── #1472: agy without a print-mode /compact ────────────────────────────────
+
+# agy 1.5.25's own `-p /help` answer (zero tokens, probed 2026-12-06): no
+# `compact`, so a `/compact` would reach the model as a prompt.
+HELP_1_5_25 = {
+    "commands": [
+        {"name": name}
+        for name in (
+            "agents",
+            "changelog",
+            "credits",
+            "effort",
+            "help",
+            "hooks",
+            "model",
+            "permissions",
+            "plugin",
+            "skills",
+        )
+    ]
+    + [
+        {"name": "config", "aliases": ["settings"]},
+        {"name": "usage", "aliases": ["quota"]},
+    ]
+}
+
+
+def _stub_help(monkeypatch: pytest.MonkeyPatch, data: Any) -> list[str]:
+    from untether.utils import antigravity_quota
+
+    calls: list[str] = []
+
+    async def _probe(runner: object) -> Any:
+        calls.append("help")
+        return data
+
+    monkeypatch.setattr(antigravity_quota, "_probe_headless_commands", _probe)
+    return calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("prompt", ["/compact", "/compact keep the notes"])
+async def test_1472_compact_not_in_agy_help_never_spawns(
+    project: Path, record: Path, monkeypatch: pytest.MonkeyPatch, prompt: str
+) -> None:
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCENARIO", "compact")
+    calls = _stub_help(monkeypatch, HELP_1_5_25)
+    with structlog.testing.capture_logs() as logs:
+        events = await _run(prompt, RESUME)
+    assert not record.exists(), "agy must not get /compact as a prompt"
+    (done,) = events
+    assert isinstance(done, CompletedEvent) and done.ok is False
+    assert done.error == agy.COMPACT_UNAVAILABLE_TEXT
+    assert done.resume == RESUME
+    assert done.usage == {PRESPAWN_BLOCKED_KEY: agy.COMPACT_UNAVAILABLE_BLOCK}
+    names = [e["event"] for e in logs]
+    assert "antigravity.compact.unavailable" in names
+    assert "subprocess.spawn" not in names
+    # Cached per agy binary: a second /compact doesn't ask again.
+    await _run(prompt, RESUME)
+    assert calls == ["help"]
+
+
+@pytest.mark.anyio
+async def test_1472_compact_listed_in_agy_help_is_passed_through(
+    project: Path, record: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCENARIO", "compact")
+    listed = {"commands": [*HELP_1_5_25["commands"], {"name": "compact"}]}
+    _stub_help(monkeypatch, listed)
+    done = _completed(await _run("/compact", RESUME))
+    assert done.ok is True and done.usage["compaction"] == MANUAL_SUCCESS
+    assert "--disable-slash-commands" not in json.loads(record.read_text())["argv"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("version", "asked"), [("1.5.18", []), ("1.5.25", ["help"])])
+async def test_1472_agy_up_to_1_5_18_still_compacts_without_asking(
+    project: Path,
+    record: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    asked: list[str],
+) -> None:
+    """The last agy seen compacting headlessly keeps the #1114 passthrough;
+    a newer one is asked."""
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCENARIO", "compact")
+    monkeypatch.setattr(agy, "_probe_agy_version", lambda path: version)
+    calls = _stub_help(monkeypatch, HELP_1_5_25)
+    done = (await _run("/compact", RESUME))[-1]
+    assert isinstance(done, CompletedEvent)
+    assert calls == asked
+    assert record.exists() is (not asked)
+    assert done.ok is (not asked)
+
+
+@pytest.mark.anyio
+async def test_1472_other_prompts_never_ask_agy_help(
+    project: Path, record: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCENARIO", "ok")
+    calls = _stub_help(monkeypatch, HELP_1_5_25)
+    assert isinstance((await _run("/review the README", RESUME))[-1], CompletedEvent)
+    assert calls == []
+
+
+def test_1472_parse_headless_commands() -> None:
+    from untether.utils.antigravity_quota import parse_headless_commands
+
+    names = parse_headless_commands(HELP_1_5_25)
+    assert names is not None
+    assert {"usage", "quota", "config", "settings", "help"} <= names
+    assert "compact" not in names
+    assert parse_headless_commands({"commands": "x"}) is None
+    assert parse_headless_commands(None) is None
+    assert parse_headless_commands({"commands": [1, {"name": 2}]}) == frozenset()
+
+
 def test_texts_are_plain() -> None:
     for text in (
+        agy.COMPACT_UNAVAILABLE_TEXT,
         agy.NOTHING_TO_COMPACT_TEXT,
         agy.COMPACT_UNCONFIRMED_TEXT,
         agy.COMPACTED_TEXT,

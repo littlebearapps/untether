@@ -343,6 +343,45 @@ def test_translate_step_id_mismatch_is_conversation_gone() -> None:
     assert _completed(events).error == CONVERSATION_GONE_TEXT
 
 
+def test_translate_not_found_result_is_conversation_gone() -> None:
+    """#1471: agy ≥ 1.5.20 answers an unknown id with an ERROR result naming
+    that same id (no init). It must not be adopted (saved) as the session."""
+    resume = ResumeToken(engine=ENGINE, value="00000000-1111-2222-3333-444444444444")
+    with structlog.testing.capture_logs() as logs:
+        events, state = _replay("unknown_conversation_1525", resume=resume)
+    assert not any(isinstance(e, StartedEvent) for e in events)
+    done = _completed(events)
+    assert done.ok is False
+    assert done.error == CONVERSATION_GONE_TEXT
+    assert done.answer == ""
+    assert done.resume == resume
+    assert state.conversation_missing is True
+    assert state.session_id is None
+    (missing,) = [e for e in logs if e["event"] == "antigravity.conversation.missing"]
+    assert missing["detected_by"] == "result"
+
+
+def test_translate_not_found_result_without_resume_is_plain_error() -> None:
+    """No --conversation asked for: the error isn't a resume failure."""
+    with structlog.testing.capture_logs():
+        events, _ = _replay("unknown_conversation_1525")
+    done = _completed(events)
+    assert done.ok is False
+    assert done.error != CONVERSATION_GONE_TEXT
+
+
+@pytest.mark.parametrize(
+    ("line", "kind"),
+    [
+        ('warning: conversation "00000000-1111" not found', "conversation_gone"),
+        ('error: conversation "00000000-1111" not found', "conversation_gone"),
+        ("error: something else not found", None),
+    ],
+)
+def test_stderr_kill_kind_conversation_not_found(line: str, kind: str | None) -> None:
+    assert agy.stderr_kill_kind(line) == kind
+
+
 def test_translate_ignored_step_types_emit_nothing() -> None:
     runner = _runner()
     state = runner.new_state("p", None)
@@ -355,9 +394,10 @@ def test_translate_ignored_step_types_emit_nothing() -> None:
         resume=None,
         found_session=None,
     )
+    # ``checkpoint`` left out: since #1182 it emits one compaction telemetry
+    # event (tests/test_antigravity_compact.py).
     for step_type in (
         "system_message",
-        "checkpoint",
         "unknown",
         "user_input",
         "finish",
@@ -536,6 +576,10 @@ def test_tool_name_mapping() -> None:
         ("view_file", {"AbsolutePath": "/x/test.py"}, "tool", "test.py"),
         ("write_to_file", {"TargetFile": "/x/foo.py"}, "file_change", "foo.py"),
         ("replace_file_content", {"TargetFile": "/x/foo.py"}, "file_change", "foo.py"),
+        # #1272: agy 1.5.x names (live on 1.5.12), path in ``Path``.
+        ("read_file", {"Path": "/x/hello.py"}, "tool", "hello.py"),
+        ("write_file", {"Path": "/x/new.py"}, "file_change", "new.py"),
+        ("edit_file", {"Path": "/x/foo.py"}, "file_change", "foo.py"),
         ("run_command", {"CommandLine": "ls -la"}, "command", "ls -la"),
         ("grep_search", {"Query": "needle", "SearchPath": "/x"}, "tool", "needle"),
         ("find_by_name", {"Pattern": "*.py", "SearchDirectory": "/x"}, "tool", "*.py"),
@@ -660,6 +704,29 @@ def test_session_started_logs_agy_version(monkeypatch: pytest.MonkeyPatch) -> No
     assert started["agy_version"] == "1.3.2"
     assert started["resumed"] is False
     assert started["session_id"] == "90ca6744-e8d4-46d4-b5fc-64a30ae2fa6d"
+
+
+@pytest.mark.anyio
+async def test_agy_version_survives_a_self_update_before_spawn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # #1212: agy updated itself (new mtime) between the version check and
+    # the spawn; the run still records the version it was checked against.
+    script = tmp_path / "agy"
+    script.write_text("#!/bin/sh\necho 1.4.10\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(agy, "_VERSION_CACHE", {})
+    monkeypatch.setattr(agy, "_probe_agy_version", agy._run_agy_version)
+    runner = AntigravityRunner(antigravity_cmd=str(script))
+    assert await runner._unsupported_version_event(None) is None
+    os.utime(script, (1, 1))
+    assert agy.cached_agy_version(str(script)) is None
+    state = runner.new_state("hi", None)
+    runner.start_run("hi", None, state=state)
+    assert state.agy_version == "1.4.10"
+    # Consumed: a later run in the same context never reuses it.
+    runner.start_run("hi", None, state=state)
+    assert state.agy_version is None
 
 
 # ── env ─────────────────────────────────────────────────────────────────────
@@ -884,17 +951,17 @@ async def test_version_guard_fails_open_on_garbage(
 async def test_version_guard_quiet_on_probed_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#1091, #1156, #1160, #1209: the drift suite was re-run on agy 1.4.10, so
-    neither a 1.4.10 run nor an older one logs ``newer_than_probed`` on every
-    message."""
-    for version in ("1.3.5", "1.3.6", "1.4.0", "1.4.10"):
+    """#1091, #1156, #1160, #1209, #1254, #1272, #977: the drift suite was
+    re-run on agy 1.5.18, so neither a 1.5.18 run nor an older one logs
+    ``newer_than_probed`` on every message."""
+    for version in ("1.3.5", "1.4.10", "1.5.12", "1.5.17", "1.5.18"):
         monkeypatch.setattr(agy, "agy_cli_version", lambda cmd, v=version: v)
         with structlog.testing.capture_logs() as logs:
             assert await _runner()._unsupported_version_event(None) is None
         assert not any(
             e["event"] == "antigravity.version.newer_than_probed" for e in logs
         ), version
-    for version in ("1.4.11", "1.5.0"):
+    for version in ("1.5.19", "1.6.0"):
         monkeypatch.setattr(agy, "agy_cli_version", lambda cmd, v=version: v)
         with structlog.testing.capture_logs() as logs:
             assert await _runner()._unsupported_version_event(None) is None
@@ -985,9 +1052,11 @@ def _clean_effort_cache() -> Any:
         ("medium", "medium"),
         ("high", "high"),
         (None, None),
+        # #1475: `agy --effort` values (Gemini 4 Neon/Hydrogen take xhigh).
+        ("xhigh", "xhigh"),
+        ("max", "max"),
         # Outside agy's tuple (the executor already told the user, #416).
-        ("xhigh", None),
-        ("max", None),
+        ("ultra", None),
         ("minimal", None),
         ("--dangerously-skip-permissions", None),
     ],
@@ -1324,3 +1393,17 @@ def test_background_row_retitled_after_five_seconds(
     assert not closed[0].action.title.startswith("⏳")  # finished: no hourglass
     assert isinstance(rest[-1], CompletedEvent)
     assert rest[-1].answer.startswith("STARTED\n")
+
+
+@pytest.mark.parametrize(
+    ("mode", "label"),
+    [(None, "workspace"), ("full", "full access"), ("plan", "plan first")],
+)
+def test_1529_permission_mode_label_matches_the_footer(
+    mode: str | None, label: str
+) -> None:
+    """#1529: the bridge's pre-init seed is the label normal runs show."""
+    runner = _runner()
+    with apply_run_options(EngineRunOptions(permission_mode=mode)):
+        assert runner.permission_mode_label() == label
+        assert runner.new_state("prompt", None).mode_label == label

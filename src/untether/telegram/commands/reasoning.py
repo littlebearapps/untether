@@ -4,9 +4,13 @@ from typing import TYPE_CHECKING
 
 from ...context import RunContext
 from ...logging import get_logger
+from ...utils.error_display import NO_CONFIG_PATH
 from ..chat_prefs import ChatPrefsStore
 from ..engine_overrides import (
+    FREE_FORM_REASONING_ENGINES,
     allowed_reasoning_levels,
+    codex_reasoning_levels,
+    reasoning_level_allowed,
     resolve_override_value,
     with_override,
 )
@@ -32,6 +36,13 @@ logger = get_logger(__name__)
 REASONING_USAGE = (
     "usage: `/reasoning`, `/reasoning set <level>`, "
     "`/reasoning set <engine> <level>`, or `/reasoning clear [engine]`"
+)
+
+# #1519: OpenCode variants depend on the provider and model.
+_FREE_FORM_LINE = (
+    "suggested levels: {levels}\n"
+    "Variant names depend on the provider and model; any other name your "
+    "model defines also works (no spaces, can't start with a dash)."
 )
 
 
@@ -94,8 +105,20 @@ async def _handle_reasoning_command(
             "unavailable" if chat_prefs is None else resolution.chat_value or "none"
         )
         defaults_line = f"defaults: topic: {topic_label}, chat: {chat_label}"
-        available_levels = ", ".join(allowed_reasoning_levels(engine))
+        if engine == "codex":
+            # #846: the model's own levels when Codex's catalogue is cached.
+            model = resolve_override_value(
+                topic_override=topic_override,
+                chat_override=chat_override,
+                field="model",
+            ).value
+            levels = codex_reasoning_levels(model)
+        else:
+            levels = allowed_reasoning_levels(engine)
+        available_levels = ", ".join(levels)
         available_line = f"available levels: {available_levels}"
+        if engine in FREE_FORM_REASONING_ENGINES:
+            available_line = _FREE_FORM_LINE.format(levels=available_levels)
         await reply(
             text="\n\n".join(
                 [engine_line, reasoning_line, defaults_line, available_line]
@@ -138,13 +161,13 @@ async def _handle_reasoning_command(
                 return
         normalized_level = level.strip().lower()
         allowed = allowed_reasoning_levels(engine)
-        if normalized_level not in allowed:
-            await reply(
-                text=(
-                    f"unknown reasoning level `{level}`.\n"
-                    f"available levels: {', '.join(allowed)}"
-                )
+        if not reasoning_level_allowed(engine, normalized_level):
+            levels_line = (
+                _FREE_FORM_LINE.format(levels=", ".join(allowed))
+                if engine in FREE_FORM_REASONING_ENGINES
+                else f"available levels: {', '.join(allowed)}"
             )
+            await reply(text=f"unknown reasoning level `{level}`.\n{levels_line}")
             return
         try:
             scope = await apply_engine_override(
@@ -158,7 +181,7 @@ async def _handle_reasoning_command(
                     current, reasoning=normalized_level
                 ),
                 topic_unavailable="topic reasoning overrides are unavailable.",
-                chat_unavailable="chat reasoning overrides are unavailable (no config path).",
+                chat_unavailable=f"chat reasoning overrides are unavailable {NO_CONFIG_PATH}",
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -239,7 +262,7 @@ async def _handle_reasoning_command(
                 engine=engine,
                 update=lambda current: with_override(current, reasoning=None),
                 topic_unavailable="topic reasoning overrides are unavailable.",
-                chat_unavailable="chat reasoning overrides are unavailable (no config path).",
+                chat_unavailable=f"chat reasoning overrides are unavailable {NO_CONFIG_PATH}",
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(

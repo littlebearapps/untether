@@ -209,9 +209,10 @@ def _cleanup():
 class _Busy:
     """A RunningTask stand-in doing work (not live-idle, not done)."""
 
-    def __init__(self) -> None:
+    def __init__(self, engine: str | None = None) -> None:
         self.done = anyio.Event()
         self.edits = None
+        self.engine = engine
 
 
 def _cfg(followup_mode: str = "queue") -> Any:
@@ -344,6 +345,69 @@ async def test_non_claude_engine_falls_back(explicit: bool) -> None:
     assert "codex" in _texts(cfg)[0]
 
 
+async def test_codex_app_server_steer_writes_and_acks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#964: on app-server a running Codex turn takes the steer (the target's
+    own turn/steer path is in test_codex_app_server_steer.py)."""
+    from untether.runners import codex_app_server as cas_runner
+
+    monkeypatch.setattr(cas_runner, "APP_SERVER_ACTIVE", True)
+    calls: list[tuple[str, str, str]] = []
+
+    async def steer(session_id: str, text: str, **kwargs: Any) -> str:
+        calls.append((session_id, text, kwargs["command_uuid"]))
+        return "steered"
+
+    monkeypatch.setattr(cas_runner.STEER_BACKEND, "get", lambda _sid: object())
+    monkeypatch.setattr(cas_runner.STEER_BACKEND, "steer", steer)
+    cfg = _cfg("steer")
+    running = {MessageRef(channel_id=CHAT, message_id=9): _Busy()}
+    token = ResumeToken(engine="codex", value="thread-1")
+    ok = await _steer(cfg, engine="codex", token=token, running=running)
+    assert ok is True
+    assert _texts(cfg) == [STEERED_ACK]
+    [(sid, text, uuid)] = calls
+    assert (sid, text) == ("thread-1", "also the hostname")
+    assert uuid in rb._FOLLOWUP_ANCHORS  # kept until the steer received row
+
+
+async def test_codex_app_server_without_running_turn_names_codex(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from untether.runners import codex_app_server as cas_runner
+
+    monkeypatch.setattr(cas_runner, "APP_SERVER_ACTIVE", True)
+    cfg = _cfg("steer")
+    running = {MessageRef(channel_id=CHAT, message_id=9): _Busy()}
+    token = ResumeToken(engine="codex", value="thread-1")
+    ok = await _steer(
+        cfg, engine="codex", token=token, running=running, override="steer"
+    )
+    assert ok is False
+    assert _texts(cfg) == [fallback_notice("no_live", "codex")]
+    assert "Codex" in _texts(cfg)[0]
+
+
+async def test_codex_compact_is_never_steered() -> None:
+    """#964: Codex's bare /compact is its own run (thread/compact/start);
+    it queues quietly, while /compact <text> is a prompt like any other."""
+    cfg = _cfg("steer")
+    running = {MessageRef(channel_id=CHAT, message_id=9): _Busy()}
+    token = ResumeToken(engine="codex", value="thread-1")
+    with structlog.testing.capture_logs() as logs:
+        ok = await _steer(
+            cfg, engine="codex", token=token, running=running, text="/compact"
+        )
+    assert ok is False
+    assert _texts(cfg) == []
+    assert [log["reason"] for log in logs if log["event"] == "steer.skipped"] == [
+        "native_command"
+    ]
+    await _steer(cfg, engine="codex", token=token, running=running, text="/compact x")
+    assert _texts(cfg) == [fallback_notice("engine", "codex")]
+
+
 async def test_live_backend_without_steer_falls_back_with_engine_reason(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -389,6 +453,29 @@ async def test_default_mode_notice_only_once_per_run() -> None:
     running = {MessageRef(channel_id=CHAT, message_id=10): _Busy()}
     await _steer(cfg, engine="codex", token=token, running=running)
     assert len(_texts(cfg)) == 2
+
+
+@pytest.mark.parametrize(
+    ("active_engine", "explicit", "noticed"),
+    [("claude", False, False), ("claude", True, True), ("codex", False, True)],
+)
+async def test_1177_directive_to_other_engine_is_silent(
+    active_engine: str, explicit: bool, noticed: bool
+) -> None:
+    """#1177: a default-mode ``/codex`` message while a Claude run is busy
+    starts on its own — no "queued instead" notice. Explicit ``/steer`` and a
+    busy run of the same engine keep it."""
+    cfg = _cfg("steer")
+    running = {MessageRef(channel_id=CHAT, message_id=9): _Busy(active_engine)}
+    ok = await _steer(
+        cfg,
+        engine="codex",
+        token=ResumeToken(engine="codex", value="thread-1"),
+        override="steer" if explicit else None,
+        running=running,
+    )
+    assert ok is False
+    assert _texts(cfg) == ([fallback_notice("engine", "codex")] if noticed else [])
 
 
 # ── #990: the busy-run lookup is scoped to the sender's thread ───────────────
@@ -832,21 +919,81 @@ async def test_bare_steer_in_topic_sets_topic_default(
     assert "this topic" in _texts(cfg)[0]
 
 
-async def test_bare_steer_on_non_claude_engine_notes_claude_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("app_server", [True, False])
+async def test_bare_steer_codex_note_follows_the_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, app_server: bool
 ) -> None:
+    """#1444: Codex steers on app-server (#964), so only exec gets a note."""
+    from untether.runners import codex_app_server
     from untether.telegram import engine_defaults
 
     async def fake_resolve(**_kw: Any) -> Any:
         return MagicMock(engine="codex")
 
     monkeypatch.setattr(engine_defaults, "resolve_engine_for_message", fake_resolve)
+    monkeypatch.setattr(codex_app_server, "APP_SERVER_ACTIVE", app_server)
     prefs = ChatPrefsStore(tmp_path / "prefs.json")
     cfg = _command_cfg("codex")
     await handle_followup_default_command(
         cfg, _cmd_msg("/steer"), "steer", None, None, prefs
     )
-    assert "Claude Code and Antigravity only" in _texts(cfg)[0]
+    (sent,) = _texts(cfg)
+    if app_server:
+        assert "note:" not in sent
+    else:
+        assert "Codex steers on the app-server transport" in sent
+        assert "on exec its runs queue follow-ups" in sent
+
+
+def test_steer_note_names_every_steering_engine() -> None:
+    text = followup_state_text("steer", scope="this chat", engine="pi")
+    assert "Claude Code, Codex (app-server) and Antigravity only" in text
+    assert "pi runs still queue" in text
+
+
+@pytest.mark.parametrize(
+    ("project_engine", "note"), [("claude", None), ("pi", "pi runs still queue")]
+)
+async def test_1174_bare_steer_names_the_bound_projects_engine(
+    tmp_path: Path, project_engine: str, note: str | None
+) -> None:
+    """#1174: topics off, chat bound by `[projects.*] chat_id` — the note names
+    the project's engine, never the global default (codex)."""
+    from untether.config import ProjectConfig, ProjectsConfig
+    from untether.router import AutoRouter, RunnerEntry
+    from untether.runners.mock import Return, ScriptRunner
+    from untether.transport_runtime import TransportRuntime
+
+    router = AutoRouter(
+        entries=[
+            RunnerEntry(engine=e, runner=ScriptRunner([Return(answer="ok")], engine=e))
+            for e in ("codex", "claude", "pi")
+        ],
+        default_engine="codex",
+    )
+    projects = ProjectsConfig(
+        projects={
+            "proj": ProjectConfig(
+                alias="proj",
+                path=tmp_path,
+                worktrees_dir=Path(".worktrees"),
+                default_engine=project_engine,
+                chat_id=CHAT,
+            )
+        },
+        chat_map={CHAT: "proj"},
+    )
+    cfg = _command_cfg()
+    cfg.runtime = TransportRuntime(router=router, projects=projects)
+    prefs = ChatPrefsStore(tmp_path / "prefs.json")
+    await handle_followup_default_command(
+        cfg, _cmd_msg("/steer"), "steer", None, None, prefs
+    )
+    (sent,) = _texts(cfg)
+    if note is None:
+        assert "still queue" not in sent
+    else:
+        assert note in sent
 
 
 async def test_bare_command_denied_for_group_non_admin(tmp_path: Path) -> None:
@@ -1221,15 +1368,20 @@ async def test_agy_steer_after_result_falls_back(agy_gate_installed: None) -> No
     assert not gate.steer_queue
 
 
-def test_agy_is_a_steer_target_not_a_live_session() -> None:
+def test_agy_steer_target_is_its_live_backend() -> None:
+    """#977: Antigravity's live backend (warm processes, switch off by
+    default) is its steer target; it delegates steer to the gate."""
     from untether import live_sessions
 
-    assert live_sessions.live_backend("antigravity") is None
     assert not live_sessions.supports_live_session("antigravity")
     target = live_sessions.steer_backend("antigravity")
+    assert target is live_sessions.live_backend("antigravity")
     assert target is not None and target.engine == "antigravity"
     assert live_sessions.steer_backend("claude") is live_sessions.live_backend("claude")
-    assert live_sessions.steer_backend("codex") is None
+    # #964: Codex's live-session backend (app-server) is its steer target.
+    assert live_sessions.steer_backend("codex") is live_sessions.live_backend("codex")
+    assert live_sessions.steer_backend("codex").engine == "codex"
+    assert live_sessions.steer_backend("opencode") is None
 
 
 async def test_1164_queued_ahead_defers_a_default_steer_but_not_an_explicit_one() -> (

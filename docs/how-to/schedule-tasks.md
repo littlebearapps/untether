@@ -79,7 +79,7 @@ Autonomous loops consume API credits or your Claude subscription quota. A 24-hou
 
 With Loop mode off there is nothing to stop: Claude can't schedule on its own, and a self-paced wait ends with `/cancel` or `/new`.
 
-A session that may still hold an older Claude-side scheduled task (one created before v0.36.0, in a chat without a permission mode, or with `own_schedule = false`) resumes with Claude's scheduling switched off for up to 7 days, so the old task can't restart; the progress message says so. `/new` starts a session that can schedule again. A legacy task in a Loop-off session can still fire up to twice after the upgrade (the first time before your reply) before Untether catches it.
+A session that may still hold an older Claude-side scheduled task (one created before v0.36.0, in a chat without a permission mode, or with `own_schedule = false`) resumes with Claude's scheduling switched off for up to 30 days, so the old task can't restart; the progress message says so. `/new` starts a session that can schedule again. A legacy task in a Loop-off session can still fire up to twice after the upgrade (the first time before your reply) before Untether catches it.
 
 ## Telegram scheduling
 
@@ -205,10 +205,10 @@ prompt = "Review last week's merged PRs for design problems."
 - **Precedence:** cron `model` / `reasoning` > the topic's or chat's `/model` and reasoning > engine config (`[engines.claude] model`) > the CLI default. Unset inherits, as before.
 - **Set `engine` too**, so the model name matches the engine that runs it (a Claude alias like `sonnet` fails on Codex).
 - `model` is free-form, like `/model set`; an unknown name fails the run with the engine's own error. It can't start with `-` or contain spaces.
-- `reasoning` must be a level the engine accepts — Claude `low`, `medium`, `high`, `xhigh`, `max`; Codex `low` … `xhigh`; Antigravity `low`, `medium`, `high` — checked at config load when `engine` is set. OpenCode and Pi don't take it. Some models don't support every effort level (Claude Code says the levels available depend on the model), so pair `max` with a model that has it.
+- `reasoning` must be a level the engine accepts — Claude `low`, `medium`, `high`, `xhigh`, `max`; Codex `low`, `medium`, `high`, `xhigh`, `max`, `ultra`; Antigravity `low` … `max`; Pi `off` … `max`; OpenCode any variant name — checked at config load when `engine` is set. Some models don't support every effort level (Claude Code says the levels available depend on the model), so pair `max` with a model that has it.
 - A reply to the cron's message runs on the **chat's** model, not the cron's; if the cron's session is still open for background work it is closed and resumed with the chat's settings.
 - The footer and the `runner.completed` log show the model that actually ran; `trigger.cron.model_override` / `trigger.cron.reasoning_override` are logged when the cron's value differs from the chat's, and `/config → ⏰ Triggers` shows `model=` / `effort=` on that cron's row.
-- Webhooks can't pick a model yet ([#332](https://github.com/littlebearapps/untether/issues/332)).
+- Webhooks take the same `model` / `reasoning` keys ([#1122](https://github.com/littlebearapps/untether/issues/1122)); see [Webhook run options](webhooks-and-cron.md#webhook-run-options).
 
 ## Trigger provenance and history
 

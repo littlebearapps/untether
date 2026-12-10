@@ -1,16 +1,18 @@
 # Interactive approval
 
-When Claude Code runs in permission mode, Untether shows inline buttons in Telegram so you can approve or deny tool calls from your phone. Antigravity CLI gets its own approval buttons in **Ask me** mode and a plan card in **Plan first**; see [Antigravity CLI — Permission mode](#antigravity-cli-permission-mode). Most of this page describes Claude Code.
+When Claude Code runs in permission mode, Untether shows inline buttons in Telegram so you can approve or deny tool calls from your phone. Antigravity CLI gets its own approval buttons in **Ask me** mode and a plan card in **Plan first**; see [Antigravity CLI — Permission mode](#antigravity-cli-permission-mode). Codex CLI on the app-server transport has approval cards, a plan card in **Plan first** and question buttons; see [Codex CLI — Approval policy](#codex-cli-approval-policy). Most of this page describes Claude Code.
 
 ## When buttons appear
 
 What raises a button depends on the permission mode:
 
-- **Plan mode** (`plan`) — when Claude Code wants to **exit plan mode** (ExitPlanMode) or **ask you a question** (AskUserQuestion). Every other tool request that reaches Untether is auto-approved by Untether.
-- **`plan-auto`** — only questions. Untether approves the plan itself.
-- **`auto`, `bypassPermissions`** — only questions; there is no plan step.
+- **Plan mode** (`plan`) — when Claude Code wants to **exit plan mode** (ExitPlanMode), **ask you a question** (AskUserQuestion), or tries an edit before you approve the plan.
+- **`plan-auto`** — questions, plus anything Claude Code itself asks about (see below). Untether approves the plan itself, and the edits that carry it out.
+- **`auto`, `bypassPermissions`** — questions, plus anything Claude Code itself asks about; there is no plan step.
 - **`dontAsk`** — nothing: only pre-approved tools run, and anything that would ask (questions included) is denied.
 - **Accept edits** (`/planmode off`) and `default` / `manual` — any action the mode doesn't cover asks for approval, whatever the tool ([#749](https://github.com/littlebearapps/untether/issues/749)).
+
+In the autonomous modes (`plan`, `plan-auto`, `auto`, `bypassPermissions`), Claude Code still hands some requests back to the host on purpose: one of your `permissions.ask` rules, a hook that answers `ask`, a risky `rm` its safety check can't rule out, or, in `auto`, an action its classifier blocked several times in a row. Untether shows Approve / Deny for these instead of approving them for you ([#882](https://github.com/littlebearapps/untether/issues/882)); routine work doesn't reach Untether in those modes, so no extra buttons appear for it. A few requests are marked by Claude Code as needing you at the session itself (for example an MCP tool flagged `requiresUserInteraction`). Untether denies those in every mode and shows the `claude --resume` line so you can finish them in a terminal. Cron and webhook runs deny all of these.
 
 With **Diff preview** turned on in `/config`, an Edit, Write or Bash request that reaches Untether in one of these autonomous modes waits for a tap, with the diff, instead of being approved for you. Which requests reach Untether is up to Claude Code and the mode ([#1147](https://github.com/littlebearapps/untether/issues/1147)):
 
@@ -25,7 +27,7 @@ A **background agent** can ask for approval after Claude has already replied —
 
 ## The approval buttons
 
-When a permission request arrives, you see a message with the tool name and a compact diff preview, plus buttons:
+When a permission request arrives, you see a message with the tool name and a compact diff preview, plus buttons. When Claude Code says why it's asking (a hook, a permission rule or the auto-mode classifier), that reason follows on a `🪝` line ([#939](https://github.com/littlebearapps/untether/issues/939)):
 
 | Button | What it does |
 |--------|-------------|
@@ -100,6 +102,8 @@ Toggle ask mode on or off via `/config` → Ask mode. When off, questions are au
 
 **Antigravity** asks through its own `ask_question` tool, and you get the same card: option buttons, **Other (type reply)**, or a text reply. This needs [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) on the host; without it agy skips the question and carries on with its own default. agy shows your answer to the model and the progress row becomes `❓ answered: …`. If nobody answers within 15 minutes, agy is told to use its best judgement and say what it assumed (`⏱️ No answer — agy carried on`). Cron and webhook runs never show the card.
 
+**Codex** asks only in [Plan first](#codex-plan-first), on the app-server transport ([#965](https://github.com/littlebearapps/untether/issues/965)). You get the same card: option buttons, **Other (type reply)**, or a text reply, for up to three questions. The toggle is `/config` → **Questions (plan mode only)**; when it's off, and in cron and webhook runs, Codex gets no answer and carries on with its best judgement. If Codex marks a question as secret, Untether never repeats your typed answer, shows it in the progress message or logs it; your own message stays in the chat, so delete it yourself if you need to.
+
 <img src="../assets/screenshots/ask-text-reply-howto.jpg" alt="AskUserQuestion with option buttons and &quot;Other (type reply)&quot;" width="360" loading="lazy" />
 
 <div markdown>
@@ -123,13 +127,13 @@ Toggle ask mode on or off via `/config` → Ask mode. When off, questions are au
 
 Each request can be answered once. A second tap (yours or someone else's in a group) doesn't send anything to Claude Code; you get a popup instead ([#685](https://github.com/littlebearapps/untether/issues/685), [#684](https://github.com/littlebearapps/untether/issues/684)):
 
-- **Already answered** — plus a silent `ℹ️ Already answered — approved` (or `denied`, …) line saying what the first tap did
+- **Already answered — approved** (or `denied`, …) — the toast says what the first tap did; nothing is posted in the chat ([#945](https://github.com/littlebearapps/untether/issues/945))
 - **No longer needed** — Claude Code withdrew the request, for example because the turn ended; its buttons are removed
-- **This request has expired** — the request timed out, or Untether no longer knows about it (for example after a restart)
+- **This request has expired** — a newer request replaced it, or Untether no longer knows about it (for example after a restart)
 
 Buttons only work in the chat they were posted in: a forged approval sent from another chat reads as expired and changes nothing ([#388](https://github.com/littlebearapps/untether/issues/388)).
 
-An unanswered request is denied automatically after 5 minutes (`⏱️ Timed out: auto-denied after 5 min`). Untether checks for this when another approval request arrives, so a single request on its own waits for you.
+An unanswered request waits for you: Claude Code has no deadline on it, and Untether no longer denies it after 5 minutes ([#844](https://github.com/littlebearapps/untether/issues/844)). You get reminders while it waits, and the session closes at its 4-hour cap.
 
 ## Who can answer in a group
 
@@ -151,18 +155,85 @@ To change this behaviour, adjust the permission mode. See [Plan mode](plan-mode.
 
 ## Engine-specific approval policies
 
-Claude Code has the fullest set of mid-run approval buttons. Antigravity CLI has them in **Ask me** mode (with Untether's agy plugin on the host) and a plan card in **Plan first**. The other engines offer only pre-run policies that control what the agent is allowed to do before it starts:
+Claude Code has the fullest set of mid-run approval buttons. Antigravity CLI has them in **Ask me** mode (with Untether's agy plugin on the host) and a plan card in **Plan first**. Codex CLI has them on the app-server transport in **Ask me** and **Ask before writes**, and a plan card in **Plan first**. The other engines offer only pre-run policies that control what the agent is allowed to do before it starts:
 
 ### Codex CLI — Approval policy
 
-Toggle via `/config` → **Approval policy**:
+Toggle via `/config` → **Approval policy**. Which policies you get depends on the transport set under `[engines.codex]`:
 
-| Policy | CLI flag | Behaviour |
-|--------|----------|-----------|
-| **Full auto** (default) | (none) | Codex uses your own Codex sandbox setting (`sandbox_mode` in `~/.codex/config.toml`, or the project's trust level). For a trusted project that is usually `workspace-write`, so Codex can edit files there |
-| **Safe** | `codex exec --sandbox read-only` | Reads and read-only commands only. Edits and writes fail and are reported back to the model; shell network access is blocked |
+| Policy | Transport | What Codex gets | Behaviour |
+|--------|-----------|-----------------|-----------|
+| **Full auto** (default) | both | exec: no flag; app-server: `approvalPolicy: never`, no `sandbox` | Codex uses your own Codex sandbox setting (`sandbox_mode` in `~/.codex/config.toml`, or the project's trust level). For a trusted project that is usually `workspace-write`, so Codex can edit files there. No prompts |
+| **Safe** | both | exec: `--sandbox read-only`; app-server: `sandbox: read-only` | Reads and read-only commands only. Edits and writes fail and are reported back to the model; shell network access is blocked. No prompts |
+| **Ask me** | app-server | `on-request` + `workspace-write` | Edits files in this project on its own; asks you here before network access, files outside the project, or commands its rules flag |
+| **Ask before writes** | app-server | `on-request` + `read-only` | Read-only; asks you before every file change and every command that needs more |
+| **Auto-review** | app-server | `on-request` + `workspace-write` + Codex's reviewer | Like Ask me, but Codex's own reviewer decides instead of you (extra Codex usage). Each review shows as a 🛡️ row; nothing waits for you |
+| **Plan first** | app-server | `on-request` + `read-only` + Codex's Plan mode | Codex plans without changing anything, then you approve the plan on a card. See [Codex: Plan first](#codex-plan-first) |
 
-This is a pre-run policy — Codex doesn't pause mid-run to ask for permission. `codex exec` never asks for approval, so the policy picks Codex's sandbox before the run starts.
+Codex asks when an action needs more than its sandbox allows, not before every tool as Claude Code does. To see every
+write, pick **Ask before writes**. On the exec transport `codex exec` never asks, so Ask me, Ask before writes and
+Auto-review need `transport = "app-server"`: an exec run in one of them stops before it starts and says so (your
+session is kept).
+
+**The buttons on a Codex card** (each sends Codex's own answer):
+
+- **✅ Approve**: this once.
+- **🔁 Allow for session**: this command (or these files, or this host) without asking again for the rest of this run.
+- **📌 Always allow `<command prefix>` / `<host>`**: saved to Codex's rules on this host
+  (`~/.codex/rules/default.rules`), so it applies to every later Codex session there, including your own terminal.
+  Shown only when Codex offers it.
+- **❌ Deny**: Codex skips it and carries on.
+- **🛑 Stop**: Codex stops the turn. Tell it what to do differently in your next message.
+
+A command card shows the exact command that runs (and Codex's reading of it); a file-change card shows the diff when
+**Diff preview** is on or unset. A card Codex no longer needs (the turn ended, or you sent `/cancel`) closes as
+"Withdrawn by Codex", and a late tap changes nothing. In group chats, `approval_originator_only` applies as for
+Claude.
+
+**Projects Codex doesn't trust yet.** Ask me and Auto-review need to write in the project. In a project with no
+`[projects."<path>"]` entry in `~/.codex/config.toml`, a writable sandbox would make Codex trust it for this and
+future chats, so Untether runs these read-only and says so. Add the entry yourself to allow writes; Untether never
+trusts a project for you. Codex looks for an entry for the working folder, then for its git repo root, and never a
+parent folder: a repo nested inside a trusted folder, a linked worktree or a submodule needs its own
+`[projects."<repo root>"] trust_level = "trusted"`. Full auto on app-server follows the same rule.
+
+**Cron and webhook runs never ask:** every policy runs with Codex's `never` approval policy, so actions that need
+approval fail inside the sandbox and the model is told. If a request still arrives, it is declined and the final
+message says so. A trigger in a Safe or Ask before writes chat therefore runs read-only, and its final says so once
+(`🔒 unattended … · read-only`); set `permission_mode = "auto"` on the trigger if it should write.
+
+<a id="codex-plan-first"></a>
+
+#### Codex: Plan first
+
+App-server only ([#965](https://github.com/littlebearapps/untether/issues/965)). Send `/planmode on` (or pick **Plan
+first** in `/config` → **Approval policy**), then ask for a change as usual:
+
+1. Codex plans in its own Plan mode. It reads the project and changes nothing; anything more than reading raises an
+   approval card. The footer says `plan first`.
+2. The answer is the plan, followed by a card, "📋 Codex's plan is ready — <title>", with three buttons:
+    - **✅ Approve Plan**: Codex carries out the plan in **Ask me** mode, on the same thread. Its footer says
+      `ask me` and its answer starts `📋 Plan (approved)`.
+    - **❌ Deny**: nothing runs.
+    - **💬 Keep planning**: nothing runs. Reply with what to change, and Codex posts a revised plan with a new card.
+3. The chat stays in Plan first, so your next request is planned first too. `/planmode off` goes back to the chat's
+   usual policy (Full auto unless `untether.toml` sets another), and your next message takes the thread out of plan
+   mode.
+
+Good to know:
+
+- `/planmode plan-auto` approves the plan for you: the card arrives already approved (`plan first (auto)` in the
+  footer) and Codex starts carrying it out with no tap.
+- A newer plan replaces the older card, which loses its buttons. If Codex answers without a plan, there's no card.
+- A card you leave unanswered also loses its buttons when you send a message after `/planmode off`, or send `/new`.
+  It then says `No longer current — nothing was changed.`
+- Cron and webhook runs in Plan first post the plan and change nothing, with a 🔒 footer. Set
+  `permission_mode = "auto"` on a cron that should make the change.
+- If the thread is still in plan mode when it shouldn't be (after a restart, say), you get one
+  `⚠️ This Codex thread was still in Plan mode…` row; send your message again.
+- On the exec transport `/planmode` says plan mode needs the app-server transport. If you switch a chat that used
+  Plan first to `transport = "exec"`, send `/new`: exec can't take the thread out of plan mode.
+
 
 !!! warning "Safe blocks every sandboxed write"
     The read-only sandbox blocks **all** filesystem writes from Codex's commands, not just edits inside the project: caches (`.pytest_cache`, `__pycache__`, `npm`/`uv` caches), build output and `/tmp` too. Tests, builds and package installs fail in Safe. Switch the chat to **Full auto** when you want Codex to run them. MCP tools run outside Codex's command sandbox, so Safe does not restrict what an MCP server does.
@@ -225,7 +296,7 @@ An edit shows the file and the lines added and removed (`📝 src/app.py`, `-` /
 
 Reminders, push notifications and [who can answer](#who-can-answer-in-a-group) work as for Claude Code. Cron runs get Ask me only from their own `permission_mode = "ask"`; with nobody to tap, everything that would ask is denied at once and the answer ends with a `🔒 unattended` footer. A chat's Ask me runs scheduled runs as Workspace.
 
-Ask me is refused (nothing runs) when the plugin isn't ready for the project, when the project contains Untether's own code, or when agy loads hooks, plugins, agents or MCP servers there that Untether doesn't manage — those run commands without asking. The reply says which and what to do; see [Troubleshooting](troubleshooting.md#antigravity-ask-me-is-refused).
+Ask me is refused (nothing runs) when the plugin isn't ready for the project, when the project contains Untether's own code, or when agy loads hooks, plugins, agents or MCP servers there that Untether doesn't manage — those run commands without asking. In that last case, if you set the config up yourself, a chat admin can tap **🔓 Trust current config…** on the reply and confirm, and Ask me then runs there until the config changes [#1032](https://github.com/littlebearapps/untether/issues/1032). The reply says which and what to do; see [Troubleshooting](troubleshooting.md#antigravity-ask-me-is-refused).
 
 #### Antigravity: Plan first
 
@@ -283,7 +354,7 @@ A blocked shell command (a row such as `⚠️ Blocked: shell command (RunComman
 
 **Allow rules.** Exact rules in `permissions.allow` in agy's own settings file (`~/.gemini/antigravity-cli/settings.json`), for example `command(git status)`, only matter where agy has a shell tool to block, which is the cases in the paragraph above. A Workspace conversation on the no-shell agent has no shell tool, so an allow rule doesn't give it one; use Full access. Exact commands are the reliable form; prefix patterns don't match consistently in headless runs. When agy's settings carry allow rules, or let it reach files outside the project, Untether shows a ⚠️ row saying so.
 
-**Defaults and scheduled runs.** Set a default with `permission_mode = "full"` (or `"workspace"`, `"ask"` or `"plan"`) under `[antigravity]` in `untether.toml`. Unknown values are rejected at startup, and an unknown stored value runs as Workspace. Cron and webhook runs never inherit Full access or Ask me from the chat or `untether.toml`: a cron gets either only from its own `permission_mode`, and webhook runs never get Full access.
+**Defaults and scheduled runs.** Set a default with `permission_mode = "full"` (or `"workspace"`, `"ask"` or `"plan"`) under `[antigravity]` in `untether.toml`. Unknown values are rejected at startup, and an unknown stored value runs as Workspace. Cron and webhook runs never inherit Full access or Ask me from the chat or `untether.toml`: a cron gets either only from its own `permission_mode`, and a webhook gets Full access only from its own `permission_mode = "full"` with `allow_unsafe_permission_mode = true` (v0.36.2).
 
 **agy's own settings can override the mode.** If agy's settings file sets `toolPermission` to anything other than `request-review` or `strict` (for example `always-proceed`), agy would approve tools by itself, so Untether refuses to run Workspace and tells you to set it back or pick Full access.
 

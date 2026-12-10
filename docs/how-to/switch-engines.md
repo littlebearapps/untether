@@ -44,7 +44,7 @@ Selection precedence (highest to lowest): resume token → `/<engine-id>` direct
 ## Engine installation
 
 Untether shells out to engine CLIs. Install them and make sure they’re on your `PATH`
-(`codex`, `claude`, `opencode`, `pi`, `agy`). Authentication is handled by each CLI. For OpenCode, install the 1.x CLI (`npm install -g opencode-ai@1`): OpenCode 2.x (`@opencode/cli`) isn't supported yet, and Untether refuses a run on it before anything starts ([#970](https://github.com/littlebearapps/untether/issues/970)).
+(`codex`, `claude`, `opencode`, `pi`, `agy`). Authentication is handled by each CLI. For OpenCode, install the 1.x CLI (`npm install -g opencode-ai@1`): OpenCode 2.x (`@opencode/cli`) isn't supported yet, and Untether refuses a run on it before anything starts.
 
 !!! warning "Deprecated engines"
 
@@ -59,25 +59,31 @@ Untether shells out to engine CLIs. Install them and make sure they’re on your
     [deprecated engines](https://github.com/littlebearapps/untether#deprecated-engines)
     in the README.
 
+## Codex
+
+Install Codex with `npm i -g @openai/codex` and sign in with `codex login` on the host (or `/auth codex` from
+Telegram). By default Untether runs it non-interactively over `codex exec`, with **Full auto** or **Safe** picked in
+`/config` → **Approval policy**. Set `transport = "app-server"` under `[codex]` to add approval cards, plan mode,
+question buttons, `/steer`, live sessions, `/compact` and context %. It's the same `codex` engine either way, and a
+chat keeps its thread when you switch. See [Use Codex](codex.md).
+
 ## Antigravity CLI
 
 Antigravity CLI (`agy`) is Google's successor to Gemini CLI. Untether supports agy 1.3.1 or newer as the
-`antigravity` engine ([#558](https://github.com/littlebearapps/untether/issues/558)), separate from the deprecated
+`antigravity` engine, separate from the deprecated
 `gemini` engine: select it with `/antigravity` or `/agent set antigravity`, never `/gemini`. This section covers install and
 sign-in; for day-to-day use (permission modes, effort, quota, scheduled runs) see [Use Antigravity CLI](antigravity.md).
 
-!!! warning "Read this before using Antigravity with a Google account sign-in"
-    Google's [Antigravity terms](https://antigravity.google/terms) say: "Using third party software, tools, or
-    services to access the Service (e.g. using OpenClaw with Antigravity OAuth) is a breach of this Agreement. Such
-    actions may be grounds for suspension or termination of your Antigravity and/or Gemini CLI accounts." The
-    [Antigravity FAQ](https://antigravity.google/docs/faq) recommends "a Gemini Enterprise or Google AI Studio API
-    key" for third-party coding agents.
-
-    Untether runs Google's own `agy` binary on your machine and never reads or reuses your Google credentials, but it
-    is still third-party software driving the CLI, and Google does block accounts. **We recommend a Gemini API key or
-    an Enterprise sign-in.** If you use a Google account sign-in anyway, you accept that risk for that account. This
-    isn't legal advice. The full quotes are in the
-    [Antigravity runner reference](../reference/runners/antigravity/runner.md).
+!!! note "Google's terms for using agy through Untether"
+    Google's revised [Antigravity terms](https://antigravity.google/terms) (§6, December 2026) say that "running the
+    unmodified Antigravity harness through its supported interfaces", including "using the Antigravity CLI in
+    headless mode", "is permitted". Untether runs Google's own, unmodified `agy` binary headless on your machine and
+    never reads or reuses your Google credentials. The terms still forbid using Antigravity OAuth tokens directly in
+    other software, modifying the runtime, and "sharing, pooling, or reselling individual entitlements across
+    multiple users": **don't let several people drive one person's Google sign-in**, for example in a group chat.
+    For a bot several people use, pick a Gemini API key or an Enterprise sign-in. A breach can suspend your
+    Antigravity access (with an appeal path), not your wider Google account. The full quotes are in the
+    [Antigravity runner reference](../reference/runners/antigravity/runner.md). This isn't legal advice.
 
 **1. Install agy** on the machine that runs Untether:
 
@@ -122,15 +128,17 @@ buttons (Ask me), question buttons and `/steer` to Antigravity chats; see
     in Full access keeps its shell after you switch back. Send `/new`: the new mode applies from the next new
     conversation.
 
-Not available for Antigravity: live sessions (each message is its own agy run). If something goes wrong, see
+Live sessions are opt-in for Antigravity (`live_sessions = true` under `[antigravity]`, Workspace and Full access
+chats only; see [Use Antigravity CLI](antigravity.md#live-sessions)). If something goes wrong, see
 [Troubleshooting](troubleshooting.md#antigravity-cli).
 
 ## Feature differences
 
-Not all features are available on every engine. See the [engine compatibility matrix](../reference/runners/index.md) for a full breakdown of which features (interactive permissions, plan mode, reasoning levels, etc.) each engine supports.
+Not all features are available on every engine. Claude Code has the fullest set of interactive features; Codex gets approval cards, plan mode, steer and live sessions on its app-server transport; Antigravity CLI has its permission modes and, with Untether's agy plugin, approval and question buttons and steer; OpenCode and Pi run non-interactively. See the [engine compatibility matrix](../reference/runners/index.md#engine-compatibility) for the full breakdown.
 
 ## Related
 
+- [Use Codex](codex.md)
 - [Use Antigravity CLI](antigravity.md)
 - [Commands & directives](../reference/commands-and-directives.md)
 - [Config reference](../reference/config.md)

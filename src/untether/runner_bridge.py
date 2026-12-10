@@ -8,7 +8,7 @@ import re
 import signal as _signal
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -30,8 +30,12 @@ from .background_status import (
     unregister_live_count_source,
     wake_fold_decision,
 )
-from .context import RunContext
+from .context import RunContext, unattended_trigger
+from .error_hints import CLI_EXIT_HINT as _CLI_EXIT_HINT
+from .error_hints import FALLBACK_HINT
+from .error_hints import SESSION_NOT_FOUND_HINT as _SESSION_NOT_FOUND_HINT
 from .error_hints import SESSION_NOT_LOADED_HINT as _SESSION_NOT_LOADED_HINT
+from .error_hints import codex_error_info_hint as _codex_error_info_hint
 from .error_hints import get_error_hint as _get_error_hint
 from .events import EventFactory
 from .interactive.buttons import CONTROL_CALLBACK_PREFIXES
@@ -49,13 +53,23 @@ from .model import (
 )
 from .orphan_approvals import OrphanApprovalSurface
 from .presenter import Presenter
-from .progress import ProgressState, ProgressTracker, keyboard_action, keyboard_actions
+from .progress import (
+    ProgressState,
+    ProgressTracker,
+    close_open_actions,
+    keyboard_action,
+    keyboard_actions,
+)
 from .runner import (
     _APPROVAL_PENDING_REFIRE_S,
+    ERROR_EXPLAINED_KEY,
+    PRESPAWN_BUTTONS_KEY,
     Runner,
     RunStreamHandle,
     _sanitise_stderr,
+    note_pending_retire,
     note_review_card_ref,
+    pop_pending_retire,
     pop_review_card_ref,
     prespawn_blocked_reason,
     reset_run_stream_handle,
@@ -63,7 +77,7 @@ from .runner import (
     review_card,
     set_run_stream_handle,
 )
-from .session_costs import RUN_TOKENS_KEY, TokenScope, token_counts
+from .session_costs import RUN_TOKENS_KEY, token_counts, usage_scope
 from .session_quarantine import QuarantineStore, get_quarantine_store
 from .transport import (
     ChannelId,
@@ -76,7 +90,7 @@ from .transport import (
     message_kind,
 )
 from .utils import engine_argv
-from .utils.error_display import redact_url_secrets
+from .utils.error_display import redact_error_secrets, redact_url_secrets
 
 logger = get_logger(__name__)
 
@@ -140,6 +154,14 @@ def _passed_model(runner: Any) -> str | None:
         return run_options.model
     model = getattr(runner, "model", None)
     return model if isinstance(model, str) and model else None
+
+
+def _passed_mode(runner: Any) -> str | None:
+    """#1529: the permission-mode footer label from the runner's optional
+    ``permission_mode_label()`` hook, or None when it has none."""
+    hook = getattr(runner, "permission_mode_label", None)
+    label = hook() if callable(hook) else None
+    return label if isinstance(label, str) and label else None
 
 
 # ---------------------------------------------------------------------------
@@ -229,6 +251,44 @@ def clear_ask_action_model(request_id: str) -> None:
     _ASK_ACTION_MODEL_TS.pop(request_id, None)
 
 
+# ---------------------------------------------------------------------------
+# #1411: answered-request keyboard registry
+# ---------------------------------------------------------------------------
+# The runner's #229 reconcile drops an answered request's keyboard only when
+# the CLI sends its next frame — seconds later, or (after a Deny) not before
+# the final. The tap handler retires it in the model instead (the #709
+# pattern: a separate edit would be repainted by the next heartbeat).
+
+_KEYBOARD_ACTIONS: dict[str, tuple[ProgressEdits, str]] = {}
+_KEYBOARD_ACTIONS_TS: dict[str, float] = {}
+
+
+def retire_answered_keyboard(request_id: str) -> bool:
+    """Drop *request_id*'s buttons from its progress card now and repaint.
+
+    The next request's buttons (if any) take their place at once. False when
+    the request has no tracked keyboard (already retired, or not rendered by
+    a progress card)."""
+    _KEYBOARD_ACTIONS_TS.pop(request_id, None)
+    entry = _KEYBOARD_ACTIONS.pop(request_id, None)
+    if entry is None:
+        return False
+    edits, action_id = entry
+    detail = edits.tracker.action_detail(action_id)
+    if not detail or "inline_keyboard" not in detail:
+        return False
+    stripped = {k: v for k, v in detail.items() if k != "inline_keyboard"}
+    if not edits.tracker.update_action(action_id, detail=stripped):
+        return False
+    edits._bump_heartbeat()
+    logger.info(
+        "progress_edits.keyboard_retired",
+        request_id=request_id,
+        action_id=action_id,
+    )
+    return True
+
+
 # Outline message cleanup registry.
 # Maps session_id → (transport, list of outline refs).
 # Populated by ProgressEdits._send_outline(), consumed by
@@ -299,6 +359,11 @@ def sweep_stale_registries(now: float | None = None) -> int:
         if now - ts > _REGISTRY_TTL_SECONDS:
             _ASK_ACTION_MODEL.pop(rid, None)
             _ASK_ACTION_MODEL_TS.pop(rid, None)
+            pruned += 1
+    for rid, ts in list(_KEYBOARD_ACTIONS_TS.items()):
+        if now - ts > _REGISTRY_TTL_SECONDS:
+            _KEYBOARD_ACTIONS.pop(rid, None)
+            _KEYBOARD_ACTIONS_TS.pop(rid, None)
             pruned += 1
     if pruned:
         logger.info("runner_bridge.registries_swept", pruned=pruned)
@@ -642,7 +707,10 @@ def _format_outbox_stale_notice(
             f"Moved to {archived_to} — /file get {graveyard} fetches them as a zip."
         )
     elif not cleanup:
-        lines.append("Left in place (outbox_cleanup is off).")
+        lines.append(
+            "Left in place \N{EM DASH} turn on `outbox_cleanup` in"
+            " `untether.toml` to move them aside."
+        )
     else:
         lines.append("Left in place (moving them aside failed).")
     return "\n".join(lines)
@@ -668,7 +736,8 @@ def _format_outbox_overflow_notice(
     )
     return (
         f"\U0001f4ce {count} more {noun} {verb} sent "
-        f"(limit outbox_max_files = {max_files}): {names} — {where}."
+        f"(the limit is {max_files} per run, `outbox_max_files` in"
+        f" `untether.toml`): {names} \N{EM DASH} {where}."
     )
 
 
@@ -763,7 +832,42 @@ def _format_stream_idle_retry_notice(retried_count: int) -> str:
     return notice
 
 
-def _stream_idle_retry_budget_blocked(usage: dict[str, Any] | None) -> bool:
+def _claude_per_run_cost_usage(
+    usage: dict[str, Any] | None,
+    *,
+    engine: str | None = None,
+    session_id: str | None = None,
+) -> dict[str, Any] | None:
+    """#1322: return a shallow copy of ``usage`` with a session-cumulative
+    ``total_cost_usd`` (Claude's) replaced by the read-only per-run delta.
+    Read-only because the guard runs before ``_apply_cost_delta`` records."""
+    if not engine or usage is None:
+        return usage
+    if usage_scope(engine, usage).get("cost") != "session_cumulative":
+        return usage
+    raw_cost = usage.get("total_cost_usd")
+    if not isinstance(raw_cost, (int, float)) or isinstance(raw_cost, bool):
+        return usage
+    from .session_costs import get_session_cost_ledger
+
+    previous = (
+        get_session_cost_ledger().last(engine, session_id) if session_id else None
+    )
+    if previous is None:
+        baseline = usage.get("session_cost_baseline")
+        if isinstance(baseline, (int, float)) and not isinstance(baseline, bool):
+            previous = float(baseline)
+    if previous is None:
+        return usage
+    return {**usage, "total_cost_usd": max(0.0, float(raw_cost) - float(previous))}
+
+
+def _stream_idle_retry_budget_blocked(
+    usage: dict[str, Any] | None,
+    *,
+    engine: str | None = None,
+    session_id: str | None = None,
+) -> bool:
     """#572: read-only cost-budget guard for the Type-A auto-retry.
 
     True when the failed run's cost already trips the per-run cap or the
@@ -789,7 +893,10 @@ def _stream_idle_retry_budget_blocked(usage: dict[str, Any] | None) -> bool:
             budget_enabled = budget_cfg.enabled
         if not budget_enabled:
             return False
-        cost = float((usage or {}).get("total_cost_usd") or 0.0)
+        effective_usage = _claude_per_run_cost_usage(
+            usage, engine=engine, session_id=session_id
+        )
+        cost = float((effective_usage or {}).get("total_cost_usd") or 0.0)
         budget = CostBudget(
             max_cost_per_run=budget_cfg.max_cost_per_run,
             max_cost_per_day=budget_cfg.max_cost_per_day,
@@ -814,6 +921,8 @@ def _should_stream_idle_retry(
     retried_count: int,
     proc_returncode: int | None,
     usage: dict[str, Any] | None,
+    engine: str | None = None,
+    session_id: str | None = None,
 ) -> bool:
     """#572: whether the bounded Type-A stream-idle auto-retry acts on a
     failed result. Type-B (cold-start zero-byte stall) never retries.
@@ -832,7 +941,11 @@ def _should_stream_idle_retry(
         return False
     if _is_signal_death(proc_returncode):
         return False
-    return not _stream_idle_retry_budget_blocked(usage)
+    # The guard derives Claude's per-run delta itself; passing engine/session_id
+    # through keeps that the single place the baseline is subtracted.
+    return not _stream_idle_retry_budget_blocked(
+        usage, engine=engine, session_id=session_id
+    )
 
 
 _PREAMBLE_HEAD = (
@@ -960,7 +1073,7 @@ def _load_preamble_settings():
         return PreambleSettings()
 
 
-def _apply_preamble(prompt: str, engine: str) -> str:
+def _apply_preamble(prompt: str, engine: str, *, transport: str | None = None) -> str:
     """Prepend the context preamble to the prompt if enabled.
 
     Capability-driven (#558, D23): only engines with question buttons are
@@ -968,13 +1081,26 @@ def _apply_preamble(prompt: str, engine: str) -> str:
     get the plan-mode block. Claude's text is byte-identical to before; a
     ``[preamble] text`` override is used verbatim for every engine.
     """
-    if engine == "antigravity":
-        from .utils.antigravity_argv import native_compact_prompt
+    if engine == "antigravity" or (engine == "codex" and transport == "app-server"):
+        from .utils.antigravity_argv import COMPACT_COMMAND, native_compact_prompt
 
-        if native_compact_prompt(prompt) is not None:
+        native = native_compact_prompt(prompt)
+        # #964: Codex takes only a bare /compact (D6); with text it's a prompt.
+        if native is not None and (
+            engine == "antigravity" or native == COMPACT_COMMAND
+        ):
             # #1114: agy's own /compact must reach it as the command itself;
             # the preamble in front would make it text for the model.
             logger.info("preamble.skipped", reason="native_command")
+            return prompt
+    if engine == "codex" and transport == "app-server":
+        from .runners.run_options import CODEX_PLAN_MODES, get_run_options
+
+        run_opts = get_run_options()
+        if run_opts is not None and run_opts.permission_mode in CODEX_PLAN_MODES:
+            # #965: Codex's own plan template governs a plan turn's output;
+            # the preamble's summary format fights its <proposed_plan>.
+            logger.info("preamble.skipped", reason="codex_plan_mode")
             return prompt
     cfg = _load_preamble_settings()
     if not cfg.enabled:
@@ -1268,6 +1394,32 @@ async def _maybe_append_antigravity_quota_footer(
         return msg
 
 
+async def _maybe_append_codex_quota_footer(
+    msg: RenderedMessage,
+    *,
+    always_show: bool = False,
+    runner: Any = None,
+) -> RenderedMessage:
+    """Codex's quota footer (#966), both transports: peeks what ``/usage``,
+    an app-server ``account/rateLimits/updated`` push or the DEC-27 warm-up
+    cached (≤ 15 min). Never spawns: exec has no rate-limit event and no
+    process after the run (Codex register gap row)."""
+    try:
+        from .runners import codex_reads
+
+        command = getattr(runner, "command", None)
+        cmd = command() if callable(command) else None
+        usage = codex_reads.peek_usage(cmd if isinstance(cmd, str) else "codex")
+        if usage is None:
+            return msg
+        for line in codex_reads.format_usage_footer(usage, always_show=always_show):
+            msg = _insert_footer_line(msg, f"\n{line}")
+        return msg
+    except Exception:  # noqa: BLE001 — cosmetic footer must never block final message
+        logger.debug("usage_footer.failed", exc_info=True)
+        return msg
+
+
 # #979: engine → its subscription-usage footer. The keys are
 # ``SUBSCRIPTION_USAGE_SUPPORTED_ENGINES`` (which also shows the /config
 # toggle). Each entry looks its function up when called. ``engine_state`` is
@@ -1283,6 +1435,9 @@ SUBSCRIPTION_FOOTERS: dict[str, Callable[..., Awaitable[RenderedMessage]]] = {
         _maybe_append_antigravity_quota_footer(
             msg, always_show=always_show, runner=runner
         )
+    ),
+    "codex": lambda msg, *, always_show, runner, engine_state=None: (
+        _maybe_append_codex_quota_footer(msg, always_show=always_show, runner=runner)
     ),
 }
 
@@ -1326,11 +1481,13 @@ def _apply_cost_delta(
     """Return ``usage`` with ``total_cost_usd`` replaced by the spend since
     the previous result of the same session (#778).
 
-    Claude only: its ``total_cost_usd`` is session-cumulative (probe F12).
-    Other engines' values are per-run as far as we know and pass through.
-    The cumulative value is kept as ``session_total_cost_usd``.
+    Only for an engine whose runner declares ``cost="session_cumulative"``
+    (#850; Claude, probe F12). Other engines' values are per-run and pass
+    through. The cumulative value is kept as ``session_total_cost_usd``.
     """
-    if engine != "claude" or not usage or not session_id:
+    if not usage or not session_id:
+        return usage
+    if usage_scope(engine, usage).get("cost") != "session_cumulative":
         return usage
     raw = usage.get("total_cost_usd")
     if not isinstance(raw, (int, float)):
@@ -1379,16 +1536,14 @@ def _engine_note(stream: Any, name: str) -> str | None:
     return note if isinstance(note, str) and note else None
 
 
-# #419: engines whose CompletedEvent token usage needs the session ledger.
-# Codex's turn.completed.usage is the thread's running total (every earlier
-# ``exec resume`` run included), so runs report the delta.
-_TOKEN_LEDGER_SCOPES: dict[str, TokenScope] = {
-    "codex": "thread_cumulative",
-    # #558: agy's result.usage is cumulative across --conversation resumes.
-    "antigravity": "thread_cumulative",
-    # #417: OpenCode reports per run; the ledger keeps a session total.
-    "opencode": "per_run",
-}
+def _note_new_session(engine: str, session_id: str) -> None:
+    """#1370: see ``SessionCostLedger.note_new_session``."""
+    from .session_costs import get_session_cost_ledger
+
+    try:
+        get_session_cost_ledger().note_new_session(engine, session_id)
+    except Exception:  # noqa: BLE001 — accounting must never break a run
+        logger.warning("usage.note_new_session_failed", exc_info=True)
 
 
 def _apply_token_delta(
@@ -1400,10 +1555,12 @@ def _apply_token_delta(
 ) -> dict[str, Any] | None:
     """Return ``usage`` with its token fields rewritten to this run's share
     (#419). Passthrough (the same object, no ``token_delta_source``) when the
-    engine is not in ``_TOKEN_LEDGER_SCOPES``, there is no session id, or the
-    usage carries no token counts."""
-    scope = _TOKEN_LEDGER_SCOPES.get(engine)
-    if scope is None or not usage or not session_id:
+    runner declares no ``tokens`` usage scope (#850), there is no session id,
+    or the usage carries no token counts."""
+    if not usage or not session_id:
+        return usage
+    scope = usage_scope(engine, usage).get("tokens")
+    if scope is None:
         return usage
     counts = token_counts(usage)
     if counts is None:
@@ -1499,6 +1656,7 @@ def _format_run_cost(
         if thread_cumulative and usage.get("token_delta_source") in (
             None,
             "baseline_unknown",
+            "unreported_runs",
         ):
             token_part += " · thread total"
         parts.append(token_part)
@@ -1696,12 +1854,18 @@ def _check_run_cost_outlier(usage: dict[str, Any] | None) -> str | None:
 
 def _check_cost_budget(
     usage: dict[str, Any] | None,
+    *,
+    run_cost: float | None = None,
 ) -> tuple[str | None, object | None]:
     """Check run cost against budget.
 
     Returns ``(alert_text, alert_object)`` where *alert_object* is a
     :class:`CostAlert` (or *None*) containing ``ratio`` and ``level`` fields
     for inline budget suffix rendering.
+
+    ``usage`` is this result's cost (added to the daily total). ``run_cost``
+    (#1323) is the run's total so far, every turn of a live session, which
+    the per-run alert compares, the same total "Stop at limit" uses.
 
     Per-chat overrides for ``budget_enabled`` and ``budget_auto_cancel``
     are read from :func:`get_run_options` when available.
@@ -1750,7 +1914,7 @@ def _check_cost_budget(
             warn_at_pct=budget_cfg.warn_at_pct,
             auto_cancel=auto_cancel,
         )
-        alert = check_run_budget(cost, budget)
+        alert = check_run_budget(cost if run_cost is None else run_cost, budget)
         if alert is not None:
             return format_cost_alert(alert), alert
         return None, None
@@ -1776,22 +1940,39 @@ class _CompletionAccounting:
     outlier_text: str | None
     # #896: "Stop at limit" footer line when this result ends the session.
     budget_stop_text: str | None = None
+    # #1220: the run's journal line, when the caller writes it itself (a
+    # quiet-end candidate, decided only after the accounting).
+    journal_fields: dict[str, Any] | None = None
+
+
+def _add_budget_run_cost(
+    state: dict[str, Any], run_usage: dict[str, Any] | None
+) -> float:
+    """#896: add a result's spend (the #778 per-run / per-turn delta) to the
+    run's cumulative cost, the whole live run's spend; returns the total."""
+    cost = (run_usage or {}).get("total_cost_usd")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0:
+        state["run_cost"] += float(cost)
+    # #1125: the run's model turns too, for a trigger's run-wide max_turns.
+    turns = (run_usage or {}).get("num_turns")
+    if isinstance(turns, int) and not isinstance(turns, bool) and turns > 0:
+        state["run_turns"] = state.get("run_turns", 0) + turns
+    return state["run_cost"]
 
 
 def _note_budget_run_cost(
     state: dict[str, Any],
-    run_usage: dict[str, Any] | None,
     *,
     engine: str,
     session_id: str | None,
 ) -> str | None:
-    """#896: add a result's spend to the run's cumulative cost and decide
-    whether its live session must end after this reply.
+    """#896: decide whether a live session must end after this reply, from
+    the run's cumulative cost (``_add_budget_run_cost`` has added this
+    result already).
 
-    ``run_usage`` is the #778 per-run / per-turn delta, so the running sum is
-    the whole live run's spend. Returns the stop line the first time the
-    budget is passed (the session id is then kept in ``state["sid"]`` for
-    ``close`` after delivery); ``None`` otherwise. Never raises.
+    Returns the stop line the first time the budget is passed (the session
+    id is then kept in ``state["sid"]`` for ``close`` after delivery);
+    ``None`` otherwise. Never raises.
 
     Synchronous on purpose: when it stops, the live session refuses further
     input (``stop_live_session_input``) before the caller awaits anything, so
@@ -1799,9 +1980,6 @@ def _note_budget_run_cost(
     while the stopping reply is still being sent. Either way the result is
     then marked accounted, releasing any follow-up waiting on the check.
     """
-    cost = (run_usage or {}).get("total_cost_usd")
-    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0:
-        state["run_cost"] += float(cost)
     if engine != "claude" or not session_id:
         return None
     try:
@@ -1824,7 +2002,11 @@ def _decide_budget_stop(state: dict[str, Any], session_id: str) -> str | None:
         live = get_live_session(session_id)
         if live is None or getattr(live, "closing", False):
             return None  # the run has already ended: nothing to stop
-        stop = run_stop(state["run_cost"], get_run_options())
+        stop = run_stop(
+            state["run_cost"],
+            get_run_options(),
+            run_turns=state.get("run_turns", 0),
+        )
         if stop is not None:
             # Before any await: nothing queued behind this reply may start
             # another paid turn. A follow-up refused here takes the resume
@@ -1860,6 +2042,17 @@ def _format_budget_suffix(alert: object) -> str:
     return ""
 
 
+def _export_error(error: str | None) -> str | None:
+    """#1516: an engine's error text in /export, secrets masked as on the card."""
+    return redact_error_secrets(error) if error else error
+
+
+def _export_answer(answer: str | None, *, ok: bool | None) -> str | None:
+    """#1516: a failed run's answer is usually the error text; a successful
+    answer is the agent's own text, so its links stay as written."""
+    return redact_error_secrets(answer) if answer and ok is False else answer
+
+
 def _record_export_event(
     evt: UntetherEvent, resume: ResumeToken | None, *, channel_id: ChannelId = 0
 ) -> None:
@@ -1887,18 +2080,27 @@ def _record_export_event(
         if isinstance(evt, StartedEvent):
             event_dict["engine"] = evt.engine
             event_dict["title"] = evt.title
+            # #1410: Codex/Pi/OpenCode carry the model in meta, not the title.
+            model = (evt.meta or {}).get("model")
+            if isinstance(model, str) and model:
+                event_dict["model"] = model
         elif isinstance(evt, ActionEvent):
             event_dict["phase"] = evt.phase
             event_dict["ok"] = evt.ok
             event_dict["action"] = {
                 "id": evt.action.id,
                 "kind": evt.action.kind,
-                "title": evt.action.title,
+                # #1516: an export file travels further than the card, so URL
+                # secrets are masked on every row; a failed row's title can
+                # quote engine error text, so it gets the card's redactor.
+                "title": redact_error_secrets(evt.action.title)
+                if evt.ok is False
+                else redact_url_secrets(evt.action.title),
             }
         elif isinstance(evt, CompletedEvent):
             event_dict["ok"] = evt.ok
-            event_dict["answer"] = evt.answer
-            event_dict["error"] = evt.error
+            event_dict["answer"] = _export_answer(evt.answer, ok=evt.ok)
+            event_dict["error"] = _export_error(evt.error)
             if evt.usage:
                 record_session_usage(session_id, evt.usage, channel_id=channel_id)
         elif isinstance(evt, TurnEvent):
@@ -1912,8 +2114,8 @@ def _record_export_event(
                 event_dict = {
                     "type": "completed",
                     "ok": evt.ok,
-                    "answer": evt.answer,
-                    "error": evt.error,
+                    "answer": _export_answer(evt.answer, ok=evt.ok),
+                    "error": _export_error(evt.error),
                 }
                 if evt.usage:
                     # Session-cumulative for the live process, i.e. this
@@ -1936,6 +2138,27 @@ def _record_export_event(
             error=str(exc),
             error_type=exc.__class__.__name__,
         )
+
+
+def _close_cancelled_actions(
+    state: ProgressState, *, channel_id: ChannelId
+) -> ProgressState:
+    """#962's ✗ rows for a cancelled card, recorded for /export too (#1371),
+    so the transcript no longer lists a stopped command as still running."""
+    factory = EventFactory(engine=state.engine)
+    for a in state.actions:
+        if not a.completed:
+            _record_export_event(
+                factory.action_completed(
+                    action_id=a.action.id,
+                    kind=a.action.kind,
+                    title=a.action.title,
+                    ok=False,
+                ),
+                state.resume,
+                channel_id=channel_id,
+            )
+    return close_open_actions(state)
 
 
 def _log_runner_event(evt: UntetherEvent) -> None:
@@ -2028,7 +2251,7 @@ def _insert_into_chunk(msg: RenderedMessage, insertion: str) -> RenderedMessage:
 
 
 def _append_review_card(
-    msg: RenderedMessage, usage: Mapping[str, Any] | None
+    msg: RenderedMessage, usage: Mapping[str, Any] | None, transport: Transport
 ) -> RenderedMessage:
     """#981: add the engine's review card (``usage[REVIEW_CARD_KEY]``) as a
     trailing follow-up message carrying its own buttons. The final's own
@@ -2049,38 +2272,81 @@ def _append_review_card(
     card_id = card.get("id")
     if isinstance(card_id, str) and card_id:
         # #1074: remember where it landed, so a newer card can retire it.
-        extra["on_sent"] = functools.partial(note_review_card_ref, card_id)
+        extra["on_sent"] = functools.partial(_note_review_card_sent, transport, card_id)
     chunk = RenderedMessage(text=card["text"], extra=extra)
     return RenderedMessage(
         text=msg.text, extra={**msg.extra, "followups": [*existing, chunk]}
     )
 
 
+async def _note_review_card_sent(
+    transport: Transport, card_id: str, ref: MessageRef
+) -> None:
+    """#1074: remember where a card landed. #1506: a card retired while it
+    was still queued (``/new`` before the outbox posted it) is closed now."""
+    text = pop_pending_retire(card_id)
+    if text is None:
+        note_review_card_ref(card_id, ref)
+    else:
+        await _edit_retired_card(transport, card_id, ref, text)
+
+
+async def _edit_retired_card(
+    transport: Transport, card_id: str, ref: MessageRef, text: str
+) -> None:
+    try:
+        with message_kind("review_card"):
+            await transport.edit(
+                ref=ref,
+                message=RenderedMessage(
+                    text=text,
+                    extra={"entities": [], "reply_markup": {"inline_keyboard": []}},
+                ),
+                wait=False,
+            )
+    except Exception:  # noqa: BLE001 — the old card is cosmetic
+        logger.debug("review_card.retire_failed", card_id=card_id, exc_info=True)
+        return
+    logger.info("review_card.retired", card_id=card_id)
+
+
 async def _retire_review_cards(
     transport: Transport, usage: Mapping[str, Any] | None
 ) -> None:
     """#1074: edit each card the engine says can no longer be answered (a
-    newer plan replaced it) to its closing text, without buttons. A card
-    whose message isn't known (sent before a restart, or never confirmed) is
-    left for its tap to retire."""
+    newer plan replaced it) to its closing text, without buttons. A card not
+    posted yet is closed when it lands (#1506); one sent before a restart
+    is left for its tap to retire."""
     for card_id, text in retired_cards(dict(usage) if usage is not None else None):
         ref = pop_review_card_ref(card_id)
         if ref is None:
+            note_pending_retire(card_id, text)
             continue
-        try:
-            with message_kind("review_card"):
-                await transport.edit(
-                    ref=ref,
-                    message=RenderedMessage(
-                        text=text,
-                        extra={"entities": [], "reply_markup": {"inline_keyboard": []}},
-                    ),
-                    wait=False,
-                )
-        except Exception:  # noqa: BLE001 — the old card is cosmetic
-            logger.debug("review_card.retire_failed", card_id=card_id, exc_info=True)
-            continue
-        logger.info("review_card.retired", card_id=card_id)
+        await _edit_retired_card(transport, card_id, ref, text)
+
+
+async def _queue_auto_approved(
+    usage: Mapping[str, Any] | None, *, reply_to: MessageRef | None
+) -> None:
+    """#965 plan-auto: the card went out already approved; queue the
+    approved run in the chat, the same follow-up an Approve tap queues."""
+    card = review_card(dict(usage) if usage is not None else None)
+    if card is None or card.get("auto_approve") is not True or reply_to is None:
+        return
+    from .utils import antigravity_plan
+
+    card_id = str(card.get("id") or "")
+    try:
+        queued = await antigravity_plan.enqueue_approved(
+            card_id, reply_to=reply_to.message_id
+        )
+    except Exception:  # noqa: BLE001 — the final is out either way
+        logger.warning("codex.plan.auto_enqueue_failed", card_id=card_id, exc_info=True)
+        return
+    if queued:
+        logger.info("codex.plan.auto_enqueued", card_id=card_id)
+    else:
+        logger.warning("codex.plan.auto_enqueue_unavailable", card_id=card_id)
 
 
 def _insert_footer_line(msg: RenderedMessage, insertion: str) -> RenderedMessage:
@@ -2148,6 +2414,15 @@ def _safeguard_usage(usage: Mapping[str, Any] | None) -> dict[str, Any] | None:
     return raw
 
 
+# #1240: Codex skipped an untrusted project's .codex/ folder. The progress row
+# isn't kept in the final, so the runner flags ``usage["project_config_untrusted"]``.
+_UNTRUSTED_PROJECT_FOOTER = (
+    "\n\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Codex skipped this project's"
+    " .codex/ settings (untrusted): https://littlebearapps.com/help/untether/"
+    "troubleshooting/#codex-ignores-my-projects-mcp-servers-or-codexconfigtoml"
+)
+
+
 # #835: unattended (cron / webhook) runs. The runner carries the turn's
 # denials on ``usage["unattended"]``; the final gets one footer line and, once
 # per trigger per process, what to change (bounded, oldest evicted first).
@@ -2161,9 +2436,13 @@ def _unattended_usage(usage: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     denied = raw.get("denied")
-    if not isinstance(denied, dict) or not denied:
-        return None
-    return raw
+    if isinstance(denied, dict) and denied:
+        return raw
+    if raw.get("read_only") and str(raw.get("trigger") or "?") not in (
+        _UNATTENDED_HINTED
+    ):
+        return raw  # #1525: a read-only tier with nothing denied, once per trigger
+    return None
 
 
 def _webhook_unattended_hint(source: object) -> str:
@@ -2198,14 +2477,21 @@ def _unattended_footer(unattended: Mapping[str, Any]) -> str:
     approve`` plus, the first time a trigger hits it, what to change."""
     trigger = str(unattended.get("trigger") or "?")
     parts = []
-    denied: Mapping[str, Any] = unattended["denied"]
+    denied: Mapping[str, Any] = unattended.get("denied") or {}
     for tool, count in denied.items():
         n = count if isinstance(count, int) and not isinstance(count, bool) else 1
         parts.append(f"{tool} \N{MULTIPLICATION SIGN}{n}" if n > 1 else str(tool))
-    line = (
-        f"\n\N{LOCK} unattended ({trigger}) \N{MIDDLE DOT} denied "
-        f"{', '.join(parts)} \N{EM DASH} nobody to approve"
-    )
+    if parts:
+        line = (
+            f"\n\N{LOCK} unattended ({trigger}) \N{MIDDLE DOT} denied "
+            f"{', '.join(parts)} \N{EM DASH} nobody to approve"
+        )
+    else:  # #1525
+        line = (
+            f"\n\N{LOCK} unattended ({trigger}) \N{MIDDLE DOT} read-only "
+            f"({unattended.get('read_only')}) \N{EM DASH} writes fail, nobody to "
+            "approve them"
+        )
     if trigger in _UNATTENDED_HINTED:
         return line
     _UNATTENDED_HINTED[trigger] = None
@@ -2276,6 +2562,85 @@ def _compaction_usage(usage: Mapping[str, Any] | None) -> dict[str, Any] | None:
     return raw if isinstance(raw, dict) else None
 
 
+_COMPACTIONS_TELEMETRY_ID = "untether.compactions"
+
+
+async def _with_compaction_counts(
+    events: AsyncIterator[UntetherEvent],
+    *,
+    engine: str,
+    resume: ResumeToken | None,
+) -> AsyncIterator[UntetherEvent]:
+    """#1182: the session compaction count, at the one ``runner.run`` call site.
+
+    Yields every runner event unchanged. A completed ``ActionEvent`` whose
+    ``detail["compaction"] is True`` (each runner flags only a *successful*
+    compaction) bumps the session ledger once per action id, then a
+    ``telemetry`` event ``{"compactions": n}`` follows it. Each
+    ``StartedEvent`` and live ``TurnEvent(started)`` is followed by the
+    ledger's count when it is above 0, so a resumed run and a fresh live-turn
+    tracker show it from the start. Telemetry is never exported and never
+    forces a turn's progress message. Ledger errors are logged, never raised.
+    """
+    from .session_costs import get_session_cost_ledger
+
+    session_id = resume.value if resume is not None and resume.value else None
+    counted: set[str] = set()
+    factory = EventFactory(engine=engine)
+
+    def telemetry(count: int) -> ActionEvent:
+        return factory.action_updated(
+            action_id=_COMPACTIONS_TELEMETRY_ID,
+            kind="telemetry",
+            title="compactions",
+            detail={"compactions": count},
+        )
+
+    try:
+        async for evt in events:
+            yield evt
+            count = 0
+            try:
+                if isinstance(evt, StartedEvent):
+                    session_id = evt.resume.value or session_id
+                    if session_id:
+                        count = get_session_cost_ledger().compactions(
+                            engine, session_id
+                        )
+                elif isinstance(evt, TurnEvent) and evt.phase == "started":
+                    if session_id:
+                        count = get_session_cost_ledger().compactions(
+                            engine, session_id
+                        )
+                elif (
+                    isinstance(evt, ActionEvent)
+                    and evt.phase == "completed"
+                    and (evt.action.detail or {}).get("compaction") is True
+                    and session_id
+                ):
+                    action_id = str(evt.action.id or "")
+                    if action_id not in counted:
+                        counted.add(action_id)
+                        count = get_session_cost_ledger().bump_compactions(
+                            engine, session_id
+                        )
+                        logger.info(
+                            "session.compaction_counted",
+                            engine=engine,
+                            session_id=session_id,
+                            count=count,
+                            action_id=action_id,
+                        )
+            except Exception:  # noqa: BLE001 — accounting must never break delivery
+                logger.warning("session.compaction_count_failed", exc_info=True)
+                count = 0
+            if count > 0:
+                yield telemetry(count)
+    finally:
+        # #614: close the runner's generator in this (the bridge's) task.
+        await _close_runner_events(events)
+
+
 def _compaction_manual_success(usage: Mapping[str, Any] | None) -> bool:
     """#819 §4.5: the narrow exemption from the #596/#631 empty-result
     recovery — only a successful *manual* compaction (the runner checks
@@ -2303,6 +2668,22 @@ def _compaction_empty_body(compaction: Mapping[str, Any]) -> str:
     return body
 
 
+# #1196: the stall watchdog's cancel notices. The reason codes
+# (``max_warnings``, untether#322 / claude-code#39700) go to the log only.
+_AUTO_CANCEL_NOTICE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Auto-cancelled: this run"
+    " stopped making progress. Send your message again to carry on; if it"
+    " keeps happening, /new starts a fresh session."
+)
+_STUCK_AFTER_TOOL_RESULT_NOTICE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Auto-cancelled: the engine"
+    " stopped responding after a tool finished. Send your message again to"
+    " carry on; if it keeps happening, /new starts a fresh session."
+)
+# #1196: a runner exception with no message. The class name stays in the log.
+_NO_DETAIL_ERROR = "Untether hit an unexpected error with no details."
+
+
 def _format_error(error: BaseException) -> str:
     cancel_exc = anyio.get_cancelled_exc_class()
     flattened = [
@@ -2311,12 +2692,12 @@ def _format_error(error: BaseException) -> str:
         if not isinstance(exc, cancel_exc)
     ]
     if len(flattened) == 1:
-        return str(flattened[0]) or flattened[0].__class__.__name__
+        return str(flattened[0]) or _NO_DETAIL_ERROR
     if not flattened:
-        return str(error) or error.__class__.__name__
+        return str(error) or _NO_DETAIL_ERROR
     messages = [str(exc) for exc in flattened if str(exc)]
     if not messages:
-        return str(error) or error.__class__.__name__
+        return str(error) or _NO_DETAIL_ERROR
     if len(messages) == 1:
         return messages[0]
     return "\n".join(messages)
@@ -2357,6 +2738,14 @@ class RunningTask:
     # #1159: the run's engine, known before its session is — the drain-timeout
     # notice names it ("starting /codex"), never a hardcoded /claude.
     engine: str | None = None
+    # #1176: the run's final has been handed to the transport.
+    final_sent: bool = False
+    # #1125: why Untether itself stopped the run (``"max_elapsed"``: a
+    # trigger's time limit); None for a user's /cancel.
+    stop_reason: str | None = None
+    # #1412: the time limit only closed an answered session with nothing in
+    # flight (no work was stopped).
+    stopped_idle: bool = False
 
 
 RunningTasks = dict[MessageRef, RunningTask]
@@ -2502,8 +2891,20 @@ def engine_background_busy(engine_state: Any) -> bool:
     return False
 
 
+def stream_holds_background(stream: Any) -> bool:
+    """#1412: a live session still holding background work for its run."""
+    engine_state = getattr(stream, "engine_state", None)
+    return bool(getattr(engine_state, "live_mode", False)) and engine_background_busy(
+        engine_state
+    )
+
+
 # #1077: the push sent with a question card names the engine asking.
-_QUESTION_ENGINE_NAMES = {"claude": "Claude Code", "antigravity": "Antigravity"}
+_QUESTION_ENGINE_NAMES = {
+    "claude": "Claude Code",
+    "antigravity": "Antigravity",
+    "codex": "Codex",
+}
 
 
 def question_notify_text(engine: str) -> str:
@@ -2628,6 +3029,7 @@ class ProgressEdits:
         # repaints whenever it differs from ``rendered_seq``.
         self.event_seq = 0
         self.rendered_seq = 0
+        self._render_failed_logged: bool = False  # #1221: warn once per run
         # #994: engine events this monitor has received, and nothing else —
         # the ``no_pid_no_events`` auto-cancel's "never started" signal.
         self.engine_event_count = 0
@@ -2645,6 +3047,9 @@ class ProgressEdits:
         self.control_surface_probe: Callable[[], frozenset[str]] | None = None
         self._detect_unanswerable: bool = True
         self._unanswerable_warned: set[str] = set()
+        # #837: flagged requests whose WARN waits for the CLI probe.
+        self._cli_probe: bool = False
+        self._cli_probe_due: list[tuple[Any, list[str], dict[str, Any]]] = []
         # #929: standalone pushed approval messages for requests with no
         # visible keyboard (a background agent asking while live-idle). Owned
         # by the run-level edits; follow-up turn edits get a read-only
@@ -2670,6 +3075,9 @@ class ProgressEdits:
 
     async def run(self) -> None:
         if self.progress_ref is None:
+            # #1284: no card to repaint, but the run still needs its stall
+            # watchdog (notices and auto-cancel are separate messages).
+            await self._stall_monitor()
             return
         stall_scope = anyio.CancelScope()
 
@@ -2945,6 +3353,7 @@ class ProgressEdits:
             # #684: before the live-idle ``continue`` below, so it also covers
             # a live session held open by a request nobody can answer.
             self._check_unanswerable_control_requests()
+            await self._finish_cli_pending_checks()
             elapsed = self.clock() - self._last_event_at
             # #787: a live session between turns is silent by design (its
             # runner lifecycle owns teardown). Its hold must not read as a
@@ -3384,9 +3793,7 @@ class ProgressEdits:
                 try:
                     await self.transport.send(
                         channel_id=self.channel_id,
-                        message=RenderedMessage(
-                            text=f"Auto-cancelled: session appears stuck ({auto_cancel_reason})."
-                        ),
+                        message=RenderedMessage(text=_AUTO_CANCEL_NOTICE),
                         options=SendOptions(thread_id=self.thread_id),
                     )
                 except Exception:  # noqa: BLE001
@@ -3716,15 +4123,16 @@ class ProgressEdits:
                     and diag.state in _STOPPED_PROC_STATES | _BLOCKED_PROC_STATES
                 ):
                     # #953: say what the engine process itself is doing.
+                    # #1439: the process state letter goes to the logs only.
                     if diag.state in _STOPPED_PROC_STATES:
                         parts = [
-                            f"⏳ Engine process is stopped (state {diag.state},"
-                            f" {mins} min)"
+                            f"⏳ Engine process is stopped ({mins} min) \N{EM DASH}"
+                            " something on the host paused it"
                         ]
                     else:
                         parts = [
-                            f"⏳ Engine process is blocked on I/O (state"
-                            f" {diag.state}, {mins} min)"
+                            f"⏳ Engine process is waiting on disk or network"
+                            f" ({mins} min)"
                         ]
                 elif mcp_server is not None:
                     parts = [f"⏳ MCP tool running: {mcp_server} ({mins} min)"]
@@ -3893,7 +4301,7 @@ class ProgressEdits:
         return self.clock() - since
 
     def _is_live_session_idle(self) -> bool:
-        """#776: a live Claude session sitting between turns (the runner's
+        """#776: a live session sitting between turns (the runner's
         live-session lifecycle owns its teardown, so it is never limbo)."""
         stream = self.stream
         engine_state = getattr(stream, "engine_state", None) if stream else None
@@ -4127,24 +4535,69 @@ class ProgressEdits:
                 if not reasons:
                     continue
                 self._unanswerable_warned.add(snap.request_id)
-                logger.warning(
-                    "control_request.unanswerable",
-                    request_id=snap.request_id,
-                    session_id=snap.session_id,
-                    channel_id=self.channel_id,
-                    tool_name=snap.tool_name,
-                    kind=snap.kind,
-                    age_s=round(snap.age_s, 1),
-                    reasons=reasons,
-                    live_idle=live_idle,
-                    holds_live_session=live_idle,
-                    visible_buttons=len(visible or ()),
+                fields = {
+                    "live_idle": live_idle,
+                    "holds_live_session": live_idle,
+                    "visible_buttons": len(visible or ()),
                     # #929: queued / shown on a standalone approval message.
-                    rescued=snap.request_id in rescued,
-                    pid=self.pid,
-                )
+                    "rescued": snap.request_id in rescued,
+                }
+                if (
+                    self._cli_probe
+                    and snap.kind != "synthetic"
+                    and callable(getattr(es, "cli_pending_check", None))
+                ):
+                    # #837: WARN once the CLI has said whether it still waits.
+                    self._cli_probe_due.append((snap, reasons, fields))
+                    continue
+                self._warn_unanswerable(snap, reasons, fields)
         except Exception as exc:  # noqa: BLE001 - monitor loop must not die
             logger.debug("progress_edits.unanswerable_probe_failed", error=str(exc))
+
+    def _warn_unanswerable(
+        self, snap: Any, reasons: list[str], fields: dict[str, Any]
+    ) -> None:
+        logger.warning(
+            "control_request.unanswerable",
+            request_id=snap.request_id,
+            session_id=snap.session_id,
+            channel_id=self.channel_id,
+            tool_name=snap.tool_name,
+            kind=snap.kind,
+            age_s=round(snap.age_s, 1),
+            reasons=reasons,
+            pid=self.pid,
+            **fields,
+        )
+
+    async def _finish_cli_pending_checks(self) -> None:
+        """#837: one CLI probe for the requests the detector just flagged,
+        then their WARNs (``cli_not_pending`` added when the CLI no longer
+        lists one). Detect-only: nothing is pruned or answered."""
+        due, self._cli_probe_due = self._cli_probe_due, []
+        if not due:
+            return
+        verdicts: dict[str, bool | None] = {}
+        try:
+            es = getattr(self.stream, "engine_state", None) if self.stream else None
+            verdicts = await es.cli_pending_check([s.request_id for s, _r, _f in due])
+        except Exception as exc:  # noqa: BLE001 - monitor loop must not die
+            logger.debug("control_request.cli_probe_failed", error=str(exc))
+        for snap, reasons, fields in due:
+            pending = verdicts.get(snap.request_id)
+            logger.info(
+                "control_request.cli_pending_check",
+                request_id=snap.request_id,
+                session_id=snap.session_id,
+                pending="unknown" if pending is None else pending,
+            )
+            if pending is False:
+                reasons = [*reasons, "cli_not_pending"]
+            self._warn_unanswerable(
+                snap,
+                reasons,
+                {**fields, "cli_pending": "unknown" if pending is None else pending},
+            )
 
     def _has_pending_approval(self) -> bool:
         """True while the run is blocked on a user approval.
@@ -4678,12 +5131,7 @@ class ProgressEdits:
             try:
                 await self.transport.send(
                     channel_id=self.channel_id,
-                    message=RenderedMessage(
-                        text=(
-                            "Auto-cancelled: stuck after tool_result "
-                            "(see untether#322 / claude-code#39700)."
-                        )
-                    ),
+                    message=RenderedMessage(text=_STUCK_AFTER_TOOL_RESULT_NOTICE),
                     options=SendOptions(thread_id=self.thread_id),
                 )
             except Exception:  # noqa: BLE001
@@ -4739,19 +5187,32 @@ class ProgressEdits:
 
             seq_at_render = self.event_seq
             now = self.clock()
-            state = self.tracker.snapshot(
-                resume_formatter=self.resume_formatter,
-                context_line=self.context_line,
-                meta_formatter=format_meta_line,
-            )
-            if (block := self._background_block()) is not None:
-                state = dataclasses.replace(state, background=block)
-            rendered = self.presenter.render_progress(
-                state,
-                elapsed_s=now - self.started_at,
-                label=self.label,
-                now=now,
-            )
+            try:
+                state = self.tracker.snapshot(
+                    resume_formatter=self.resume_formatter,
+                    context_line=self.context_line,
+                    meta_formatter=format_meta_line,
+                )
+                if (block := self._background_block()) is not None:
+                    state = dataclasses.replace(state, background=block)
+                rendered = self.presenter.render_progress(
+                    state,
+                    elapsed_s=now - self.started_at,
+                    label=self.label,
+                    now=now,
+                )
+            except Exception:  # noqa: BLE001
+                # #1221: a progress repaint is best-effort; a render error
+                # escaping here cancelled the whole run. Skip this edit.
+                if not self._render_failed_logged:
+                    self._render_failed_logged = True
+                    logger.warning(
+                        "progress.render_failed",
+                        channel_id=self.channel_id,
+                        exc_info=True,
+                    )
+                self.rendered_seq = seq_at_render
+                continue
             # Detect approval button transitions for push notification
             new_kb = rendered.extra.get("reply_markup", {}).get("inline_keyboard", [])
             old_kb = (
@@ -4931,7 +5392,12 @@ class ProgressEdits:
                             message_id=self.progress_ref.message_id,
                             rendered=rendered.text,
                         )
-                        with message_kind("progress"):
+                        # #1411: a change of approval buttons jumps the
+                        # outbox queue (KEYBOARD_PRIORITY).
+                        kb_changed = new_kb != old_kb and (
+                            len(new_kb) > 1 or len(old_kb) > 1
+                        )
+                        with message_kind("keyboard" if kb_changed else "progress"):
                             edited = await self.transport.edit(
                                 ref=self.progress_ref,
                                 message=rendered,
@@ -5061,6 +5527,16 @@ class ProgressEdits:
             _ask_rid = evt.action.detail.get("request_id")
             if isinstance(_ask_rid, str) and _ask_rid:
                 register_ask_action_model(_ask_rid, self.tracker, str(evt.action.id))
+        # #1411: any request's buttons can be retired by its tap handler.
+        if (
+            isinstance(evt, ActionEvent)
+            and evt.phase == "started"
+            and evt.action.detail.get("inline_keyboard")
+        ):
+            _kb_rid = evt.action.detail.get("request_id")
+            if isinstance(_kb_rid, str) and _kb_rid:
+                _KEYBOARD_ACTIONS[_kb_rid] = (self, str(evt.action.id))
+                _KEYBOARD_ACTIONS_TS[_kb_rid] = time.monotonic()
         # #929: a keyboard action reaching the run-level edits after the run's
         # final was delivered (``_finalizing``) has no visible host — the
         # turn router took no turn for it (a background agent asking while
@@ -5077,8 +5553,8 @@ class ProgressEdits:
                 and evt.action.detail.get("inline_keyboard")
             ):
                 orphans.offer(evt.action)
-        if self.progress_ref is None:
-            return
+        # #1284: stall bookkeeping runs without a progress message too, or
+        # the monitor would read a busy run as silent.
         now = self.clock()
         if self._stall_warned:
             elapsed_stall = now - self._last_event_at
@@ -5356,6 +5832,7 @@ async def send_initial_progress(
     resume_formatter: Callable[[ResumeToken], str] | None = None,
     context_line: str | None = None,
     thread_id: ThreadId | None = None,
+    trigger: str | None = None,
 ) -> ProgressMessageState:
     last_rendered: RenderedMessage | None = None
 
@@ -5413,6 +5890,7 @@ async def send_initial_progress(
                 session_key,
                 int(channel_id),
                 int(sent_ref.message_id),
+                trigger=trigger,  # #1515
             )
 
     return ProgressMessageState(
@@ -5440,6 +5918,119 @@ class RunOutcome:
 _EARLY_DELIVERY_TIMEOUT_S = 60.0
 
 
+# #845: after a native interrupt ended the turn, how long /cancel lets the
+# engine process exit by itself before the cancel scope tears it down.
+_INTERRUPTED_EXIT_WAIT_S = 5.0
+
+# #1125: the card of a trigger run stopped at its ``max_elapsed_s``.
+_TIME_LIMIT_LABEL = "`stopped: time limit`"
+_TIME_LIMIT_FOOTER = (
+    "\N{STOPWATCH}\N{VARIATION SELECTOR-16} Stopped at this trigger's time "
+    "limit (max_elapsed_s)"
+)
+
+# #1125: engines that enforce a trigger's ``max_elapsed_s`` themselves
+# (Antigravity's ``--print-timeout``) get the bridge's timer this much later,
+# as a backstop for an engine that doesn't stop.
+_NATIVE_ELAPSED_ENGINES: frozenset[str] = frozenset({"antigravity"})
+_NATIVE_ELAPSED_BACKSTOP_S = 30.0
+
+
+def outbox_has_files(cfg: ExecBridgeConfig, since: float | None = None) -> bool:
+    """#1220: an outbox entry this run would deliver (or report as skipped)
+    keeps a quiet run posting. Uses delivery's own scan, so Untether's
+    ``.skipped`` graveyard and files older than *since* don't count."""
+    oc = _load_outbox_settings(cfg)
+    if cfg.send_file is None or oc is None:
+        return False
+    from .telegram.outbox_delivery import _OUTBOX_FRESH_GRACE_S, classify_outbox
+    from .utils.paths import get_run_base_dir
+
+    run_root = get_run_base_dir()
+    if run_root is None:
+        return False
+    send_after = (
+        since - _OUTBOX_FRESH_GRACE_S
+        if since is not None and getattr(oc, "outbox_stale_policy", "archive") != "send"
+        else None
+    )
+    try:
+        scan = classify_outbox(
+            run_root,
+            outbox_dir=oc.outbox_dir,
+            deny_globs=(),  # a denied file still gets a notice: count it
+            max_download_bytes=1 << 62,
+            max_files=1 << 30,
+            send_after=send_after,
+        )
+    except OSError:
+        return False
+    return bool(scan.files or scan.skipped)
+
+
+#: #1220: the journal keeps at most this much of a quiet run's sentinel line.
+_QUIET_LINE_MAX = 200
+
+
+def quiet_end_line(answer: str | None, sentinel: str) -> str | None:
+    """#1220: the answer's first non-blank line (stripped, at most 200
+    characters) when it starts with *sentinel*, else None."""
+    for line in (answer or "").splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped[:_QUIET_LINE_MAX] if stripped.startswith(sentinel) else None
+    return None
+
+
+def trigger_journal_outcome(
+    usage: Mapping[str, Any] | None, *, ok: bool | None, stop_reason: str | None
+) -> str:
+    """#1123/#1125: a trigger run's journal ``outcome`` from its first result.
+
+    ``max_elapsed`` (the bridge's time limit, or agy's ``--print-timeout``),
+    ``max_turns`` / ``max_budget`` (Claude's ``error_max_turns`` /
+    ``error_max_budget_usd`` result subtypes), ``cancelled`` (an interrupted
+    turn), else ``ok`` / ``error``.
+    """
+    from .schemas.claude import CLAUDE_ABORTED_TERMINAL_REASONS
+
+    usage = usage or {}
+    if stop_reason == "max_elapsed" or usage.get("limit") == "max_elapsed":
+        return "max_elapsed"
+    subtype = usage.get("subtype")
+    if subtype == "error_max_turns":
+        return "max_turns"
+    if subtype == "error_max_budget_usd":
+        return "max_budget"
+    if usage.get("terminal_reason") in CLAUDE_ABORTED_TERMINAL_REASONS:
+        return "cancelled"
+    return "ok" if ok else "error"
+
+
+def trigger_elapsed_limit(engine: str, context: RunContext | None) -> float | None:
+    """#1125: seconds after which the bridge stops a trigger run, or None.
+
+    A Claude limit above ``[watchdog] live_session_max_s`` is clamped to it
+    (the session can't outlive that cap anyway) with a WARN.
+    """
+    limit = context.max_elapsed_s if context is not None else None
+    if limit is None:
+        return None
+    if engine in _NATIVE_ELAPSED_ENGINES:
+        return float(limit) + _NATIVE_ELAPSED_BACKSTOP_S
+    if engine == "claude":
+        cap = getattr(_load_watchdog_settings(), "live_session_max_s", None)
+        if isinstance(cap, (int, float)) and limit > cap:
+            logger.warning(
+                "trigger.max_elapsed.clamped",
+                trigger=context.trigger_source if context else None,
+                max_elapsed_s=limit,
+                live_session_max_s=cap,
+            )
+            return float(cap)
+    return float(limit)
+
+
 async def run_runner_with_cancel(
     runner: Runner,
     *,
@@ -5454,7 +6045,10 @@ async def run_runner_with_cancel(
     deliver_error_early: Callable[[CompletedEvent, RunOutcome], bool] | None = None,
     on_started: Callable[[ResumeToken], None] | None = None,
     on_delivered: Callable[[CompletedEvent, RunOutcome], Awaitable[None]] | None = None,
+    run_since: float | None = None,
 ) -> RunOutcome:
+    """``run_since``: wall-clock dispatch time (``outbox_since``); a trigger's
+    time limit counts from it across recovery re-entries (#1412)."""
     outcome = RunOutcome()
     if running_task is not None and running_task.cancel_requested.is_set():
         # #1082: /cancel (or /new) arrived while the run was starting — its
@@ -5492,7 +6086,11 @@ async def run_runner_with_cancel(
         async with anyio.create_task_group() as tg:
 
             async def run_runner() -> None:
-                events = runner.run(prompt, resume_token)
+                events = _with_compaction_counts(
+                    runner.run(prompt, resume_token),
+                    engine=runner.engine,
+                    resume=resume_token,
+                )
                 try:
                     async for evt in events:
                         _log_runner_event(evt)
@@ -5519,6 +6117,8 @@ async def run_runner_with_cancel(
                             await turn_router.on_event(evt)
                             continue
                         if isinstance(evt, StartedEvent):
+                            if resume_token is None and outcome.resume is None:
+                                _note_new_session(runner.engine, evt.resume.value)
                             outcome.resume = evt.resume
                             bind_run_context(
                                 resume=evt.resume.value,
@@ -5671,9 +6271,35 @@ async def run_runner_with_cancel(
                         runner_finished.set()
                     tg.cancel_scope.cancel()
 
+            async def elapsed_deadline(task: RunningTask, limit_s: float) -> None:
+                """#1125: a trigger's ``max_elapsed_s`` — stop the run through
+                the /cancel path below, marked as a time-limit stop. #1412:
+                counted from the dispatch, so a recovery re-entry (auto-continue,
+                resend, retry) doesn't restart it. Both sides are wall clock."""
+                spent = time.time() - run_since if run_since is not None else 0.0
+                await anyio.sleep(max(0.0, limit_s - max(0.0, spent)))
+                if task.cancel_requested.is_set():
+                    return
+                task.stop_reason = "max_elapsed"
+                # #1412: closing an answered session with nothing in flight is
+                # routine; stopping work is what deserves the WARNING.
+                idle = running_task_is_idle_after_result(task)
+                task.stopped_idle = idle
+                (logger.info if idle else logger.warning)(
+                    "trigger.max_elapsed.reached",
+                    trigger=task.context.trigger_source if task.context else None,
+                    run_id=task.context.run_id if task.context else None,
+                    engine=runner.engine,
+                    limit_s=limit_s,
+                    live_idle=running_task_is_live_idle(task),
+                    idle=idle,
+                )
+                task.cancel_requested.set()
+
             async def wait_cancel(task: RunningTask) -> None:
                 await task.cancel_requested.wait()
                 outcome.cancelled = True
+                time_limit = task.stop_reason == "max_elapsed"
                 # #977: the engine's live-session backend (None: the engine
                 # keeps no process live, so there is nothing to close).
                 live = (
@@ -5686,6 +6312,19 @@ async def run_runner_with_cancel(
                     # would be killed with the process. Later messages fall
                     # back to the queue path (and --resume).
                     await live.close_steer_window(task.resume.value, "cancel")
+                # #845: a turn waiting on an approval ends through the CLI's
+                # native interrupt (no further model call); a live session is
+                # then idle and closes cleanly just below.
+                # #1125: a time-limit stop interrupts the turn natively even
+                # with nothing pending (no further model call, session kept).
+                interrupted = (
+                    task.resume is not None
+                    and live is not None
+                    and not running_task_is_live_idle(task)
+                    and await live.interrupt_pending_turn(
+                        task.resume.value, any_turn=time_limit
+                    )
+                )
                 # #776: /cancel (or /new) on a live session that is only
                 # holding between turns closes its stdin — the CLI stops its
                 # background tasks and exits cleanly (no SIGTERM, nothing
@@ -5694,9 +6333,18 @@ async def run_runner_with_cancel(
                     running_task_is_live_idle(task)
                     and task.resume is not None
                     and live is not None
-                    and await live.close(task.resume.value, "cancel", notice=True)
+                    and await live.close(
+                        task.resume.value,
+                        "max_elapsed" if time_limit else "cancel",
+                        notice=True,
+                    )
                 ):
                     with anyio.move_on_after(20):
+                        await runner_finished.wait()
+                elif interrupted:
+                    # The turn is over (an errored first result closes its
+                    # own stdin): let the CLI exit before falling back.
+                    with anyio.move_on_after(_INTERRUPTED_EXIT_WAIT_S):
                         await runner_finished.wait()
                 tg.cancel_scope.cancel()
 
@@ -5714,6 +6362,9 @@ async def run_runner_with_cancel(
             if running_task is not None:
                 edits.cancel_event = running_task.cancel_requested
                 tg.start_soon(wait_cancel, running_task)
+                limit_s = trigger_elapsed_limit(runner.engine, running_task.context)
+                if limit_s is not None:
+                    tg.start_soon(elapsed_deadline, running_task, limit_s)
     except BaseExceptionGroup as eg:
         # Unwrap ExceptionGroup from anyio TaskGroup so callers' `except Exception`
         # handlers can catch the real error.  Filter out cancellation exceptions
@@ -5965,7 +6616,7 @@ def unique_running_tasks(
 
 
 def running_task_is_live_idle(task: Any) -> bool:
-    """True when the run is a live Claude session sitting between turns — it
+    """True when the run is a live session sitting between turns — it
     is holding for background work or a follow-up, not doing work (#776)."""
     stream = getattr(getattr(task, "edits", None), "stream", None)
     engine_state = getattr(stream, "engine_state", None)
@@ -5995,6 +6646,15 @@ def running_task_shows_progress(task: Any, ref: MessageRef) -> bool:
     return not shows_final
 
 
+def running_task_is_delivered_teardown(task: Any) -> bool:
+    """#1176: a run (not a live session) whose final is out while its process
+    is still being torn down — nothing the user can see is running."""
+    if not getattr(task, "final_sent", False):
+        return False
+    stream = getattr(getattr(task, "edits", None), "stream", None)
+    return not getattr(getattr(stream, "engine_state", None), "live_mode", False)
+
+
 def running_task_is_idle_after_result(task: Any) -> bool:
     """#895: a live session that has answered and has nothing left in flight
     — between turns, no background task holding it open (#801) and no queued
@@ -6009,9 +6669,14 @@ def running_task_is_idle_after_result(task: Any) -> bool:
     ):
         return False
     resume = getattr(task, "resume", None)
-    return resume is None or all(
-        entry[0] != resume.value for entry in _FOLLOWUP_ANCHORS.values()
-    )
+    if resume is None:
+        return True
+    # #1267: a Codex plugin job holding the session is work /cancel stops —
+    # the close's "⏹ Stopped …" notice is then the only reply.
+    live = live_backend(resume.engine)
+    if live is not None and live.holds_background_jobs(resume.value):
+        return False
+    return all(entry[0] != resume.value for entry in _FOLLOWUP_ANCHORS.values())
 
 
 async def close_idle_live_sessions(
@@ -6254,7 +6919,22 @@ def _run_error_hint(
       user to send /new would throw away a resumable conversation."""
     if close_reason == "abs_cap":
         return _ABS_CAP_HINT
-    hint = _get_error_hint(raw_error)
+    # #962: Codex app-server's typed error outranks the text patterns.
+    # #1196: Claude's turn / budget limit, whatever the result text says.
+    subtype = (usage or {}).get("subtype")
+    limit_hint = (
+        _get_error_hint(subtype)
+        if subtype in ("error_max_turns", "error_max_budget_usd")
+        else None
+    )
+    hint = (
+        _codex_error_info_hint(
+            (usage or {}).get("codex_error_info"),
+            (usage or {}).get("codex_resets_at"),
+        )
+        or limit_hint
+        or _get_error_hint(raw_error)
+    )
     if hint == _SESSION_NOT_LOADED_HINT:
         turns = (usage or {}).get("num_turns")
         if isinstance(turns, int) and not isinstance(turns, bool) and turns > 0:
@@ -6268,6 +6948,12 @@ _CLOSING_NOTICE_FINAL_WAIT_S = 10.0
 _CLOSING_NOTICE_POLL_S = 0.05
 
 
+_CODEX_JOBS_CLOSED_LINE = (
+    "Codex plugin jobs stop when the session closes, and their results can't "
+    "be fetched afterwards."
+)
+
+
 def _live_closing_notice(
     reason: str,
     tasks: list[str],
@@ -6278,9 +6964,13 @@ def _live_closing_notice(
     rearm_on_progress: bool = True,
     mid_turn: bool = False,
     max_s: float | None = None,
+    codex_jobs: list[str] | None = None,
 ) -> str:
     """User-facing text for a live session closing over running background
     tasks (#776) or background hooks (#812, automatic closes only).
+
+    #1186 step 3: ``codex_jobs`` (Codex plugin jobs the close stops) are
+    named with the tasks, plus a line saying their results are gone.
 
     #829: it never promises "reply to continue" — whether the next message
     continues the same session is only known once the process has exited
@@ -6289,6 +6979,18 @@ def _live_closing_notice(
     #887: ``mid_turn`` — an ``abs_cap`` close cut a running turn short (it
     outlived the grace after ``max_s``, the session time limit). That is
     announced even with no task to name."""
+    if codex_jobs:
+        text = _live_closing_notice(
+            reason,
+            [*tasks, *codex_jobs],
+            hooks,
+            hook_count,
+            max_hold_s=max_hold_s,
+            rearm_on_progress=rearm_on_progress,
+            mid_turn=mid_turn,
+            max_s=max_s,
+        )
+        return f"{text}\n{_CODEX_JOBS_CLOSED_LINE}"
     if hooks:
         hook_text = _live_closing_hooks_notice(hooks, hook_count)
         if not tasks and not (reason == "abs_cap" and mid_turn):
@@ -6326,6 +7028,7 @@ def _live_closing_notice(
             "max_hold": "the background hold limit",
             "abs_cap": "the session time limit",
             "budget_stop": "the cost budget",  # #896
+            "max_elapsed": "the trigger's time limit",  # #1125
         }.get(reason, "the session limit")
         why = f"at {limit}"
     return (
@@ -6369,6 +7072,7 @@ def _live_died_notice(
     signal_name: str | None,
     tasks: list[str],
     quarantined: bool,
+    name: str = "Claude",
 ) -> str:
     """#1001: an idle live session's process died without a close by
     Untether (killed from outside, OOM, a crash between turns). Says how it
@@ -6382,7 +7086,7 @@ def _live_died_notice(
         how = f"exit code {rc}"
     else:
         how = "the process exited"
-    head = f"\N{WARNING SIGN}\N{VARIATION SELECTOR-16} The Claude session ended unexpectedly ({how})"
+    head = f"\N{WARNING SIGN}\N{VARIATION SELECTOR-16} The {name} session ended unexpectedly ({how})"
     n = len(tasks)
     if n:
         names = ", ".join(t[:60] for t in tasks[:3])
@@ -6863,6 +7567,10 @@ _SESSION_NOT_LOADED_CLEARED_HINT = (
     " archived or expired it. Just send your message again to start a fresh"
     " session."
 )
+_SESSION_NOT_FOUND_CLEARED_HINT = (
+    "The saved session wasn't found \N{EM DASH} it may have been deleted or"
+    " expired. Just send your message again to start a fresh session."
+)
 # #1047: pre-spawn refusals (``usage[PRESPAWN_BLOCKED_KEY]``) that are
 # answered with their own text alone, in place of the progress card: no
 # error header, code block or footers, and ``session.summary.no_events`` at
@@ -6870,7 +7578,8 @@ _SESSION_NOT_LOADED_CLEARED_HINT = (
 # conversation of this project's own to resume (#1039) is an answer, not a
 # failure; so is an Antigravity "Ask me" run refused because Telegram
 # approvals aren't ready for the project (#980: the text says what to do),
-# and so is Antigravity's /compact with no conversation to compact (#1114).
+# and so is Antigravity's /compact with no conversation to compact (#1114)
+# or on an agy that offers no headless /compact (#1472).
 # The other pre-spawn refusals (RAM, concurrency, OpenCode 2.x, Antigravity's
 # other blocks) still render as an error card.
 _PLAIN_PRESPAWN_BLOCKS = frozenset(
@@ -6881,6 +7590,8 @@ _PLAIN_PRESPAWN_BLOCKS = frozenset(
         "gate_foreign_config",
         "gate_self_protect",
         "compact_no_conversation",
+        "compact_unavailable",  # #1472
+        "codex_mode_needs_app_server",  # #1444
     }
 )
 
@@ -6921,6 +7632,121 @@ def _plain_prespawn_refusal(usage: dict[str, Any] | None) -> str | None:
     None (#1047)."""
     reason = prespawn_blocked_reason(usage)
     return reason if reason in _PLAIN_PRESPAWN_BLOCKS else None
+
+
+# #1032: the only callback prefix a pre-spawn refusal may carry.
+_PRESPAWN_BUTTON_PREFIXES = ("agy_trust:",)
+
+
+def _prespawn_buttons(usage: dict[str, Any] | None) -> list[list[dict[str, str]]]:
+    """A plain refusal's keyboard (``usage[PRESPAWN_BUTTONS_KEY]``): rows of
+    ``{text, callback_data}`` with an allow-listed prefix within Telegram's
+    64 bytes. Anything else is dropped (and logged), never half-rendered."""
+    raw = (usage or {}).get(PRESPAWN_BUTTONS_KEY)
+    if raw is None:
+        return []
+    ok = isinstance(raw, list) and all(
+        isinstance(row, list)
+        and row
+        and all(
+            isinstance(b, dict)
+            and set(b) == {"text", "callback_data"}
+            and isinstance(b["text"], str)
+            and b["text"]
+            and isinstance(b["callback_data"], str)
+            and b["callback_data"].startswith(_PRESPAWN_BUTTON_PREFIXES)
+            and len(b["callback_data"].encode("utf-8")) <= 64
+            for b in row
+        )
+        for row in raw
+    )
+    if not ok:
+        logger.warning("handle.prespawn_buttons_dropped", kind=type(raw).__name__)
+        return []
+    return raw
+
+
+# #1388: a prompt the RAM guard would refuse is held, not dropped.
+_RAM_HOLD_POLL_S = 15.0
+_RAM_HOLD_MAX_S = 300.0
+_RAM_HOLD_QUOTE_MAX = 1500
+_RAM_HOLD_TEXT = (
+    "⏳ Not enough free RAM to start this run yet, so it's on hold. It starts"
+    " by itself when memory frees up (checked every 15 s, for up to 5 min)."
+    " /cancel drops it."
+)
+
+
+async def _hold_for_ram(
+    cfg: ExecBridgeConfig,
+    runner: Runner,
+    *,
+    resume_token: ResumeToken | None,
+    running_task: RunningTask | None,
+    incoming: IncomingMessage,
+    user_ref: MessageRef,
+) -> None:
+    """#1388: while the pre-spawn RAM guard would refuse this run, wait
+    (bounded, /cancel-able) instead of refusing at once. The run stays the
+    chat's running task, so queued follow-ups keep their order and /cancel
+    works as usual. Returns when RAM frees, on /cancel or at the time limit;
+    the runner's own guard then decides as before. Never raises."""
+    check = getattr(runner, "_check_prespawn_ram_guard", None)
+    if check is None:
+        return
+    notice_ref: MessageRef | None = None
+    try:
+        block = check(resume_token)
+        if block is None or prespawn_blocked_reason(block.usage) != "ram":
+            return
+        started = anyio.current_time()
+        logger.info("prespawn.ram_hold.started", engine=runner.engine)
+        notice_ref = await cfg.transport.send(
+            channel_id=incoming.channel_id,
+            message=RenderedMessage(text=_RAM_HOLD_TEXT, extra={}),
+            options=SendOptions(
+                reply_to=user_ref, notify=True, thread_id=incoming.thread_id
+            ),
+        )
+        cancel = running_task.cancel_requested if running_task else anyio.Event()
+        outcome = "timeout"
+        while anyio.current_time() - started < _RAM_HOLD_MAX_S:
+            with anyio.move_on_after(_RAM_HOLD_POLL_S):
+                await cancel.wait()
+            if cancel.is_set():
+                outcome = "cancelled"
+                break
+            block = check(resume_token)
+            if block is None or prespawn_blocked_reason(block.usage) != "ram":
+                outcome = "freed"
+                break
+        logger.info(
+            "prespawn.ram_hold.ended",
+            engine=runner.engine,
+            outcome=outcome,
+            waited_s=round(anyio.current_time() - started, 1),
+        )
+        if notice_ref is None:
+            return
+        if outcome != "timeout":
+            await cfg.transport.delete(ref=notice_ref)
+            return
+        # Never lose the prompt (a voice transcript exists nowhere else).
+        quote = incoming.text.strip()
+        if len(quote) > _RAM_HOLD_QUOTE_MAX:
+            quote = quote[:_RAM_HOLD_QUOTE_MAX] + "…"
+        await cfg.transport.edit(
+            ref=notice_ref,
+            message=RenderedMessage(
+                text=(
+                    "⌛ Still not enough free RAM after 5 min, so this run wasn't"
+                    " started. Your message, to send again:\n\n" + quote
+                ),
+                extra={},
+            ),
+        )
+    except Exception:  # noqa: BLE001 — the hold must never break the run
+        logger.warning("prespawn.ram_hold.failed", exc_info=True)
 
 
 def _resume_failure_clears_session(
@@ -7041,9 +7867,9 @@ async def handle_message(
     #
     # The wait is condition-based and bounded: it returns the moment the prior
     # owner deregisters, and on timeout we quarantine and go fresh rather than
-    # racing. Only for an engine with a live-session backend (#977; Claude
-    # today) — no other engine has the limbo behaviour or a registry of
-    # session owners to wait on.
+    # racing. Only for an engine with a live-session backend (#977: Claude,
+    # Codex app-server, Antigravity) — no other engine keeps a process that
+    # holds the session, or a registry of owners to wait on.
     _live = live_backend(runner.engine)
     if resume_token is not None and _live is not None:
         _ac_cfg = _load_auto_continue_settings()
@@ -7208,7 +8034,9 @@ async def handle_message(
     is_resume_line = runner.is_resume_line
     resume_strip = strip_resume_line or is_resume_line
     runner_text = _strip_resume_lines(incoming.text, is_resume_line=resume_strip)
-    runner_text = _apply_preamble(runner_text, runner.engine)
+    runner_text = _apply_preamble(
+        runner_text, runner.engine, transport=getattr(runner, "transport", None)
+    )
 
     progress_tracker = ProgressTracker(engine=runner.engine, clock=clock)
     # rc4 (#271): seed trigger source into meta so the footer renders it.
@@ -7228,6 +8056,12 @@ async def handle_message(
     # the footer. The engine's own StartedEvent.meta merges over this.
     if passed_model := _passed_model(runner):
         progress_tracker.meta = {**(progress_tracker.meta or {}), "model": passed_model}
+    # #1529: likewise the permission mode (agy's bad model fails before init).
+    if passed_mode := _passed_mode(runner):
+        progress_tracker.meta = {
+            **(progress_tracker.meta or {}),
+            "permissionMode": passed_mode,
+        }
 
     # #269: refresh progress settings on the default presenter so edits
     # to [progress].max_actions / [progress].verbosity in untether.toml
@@ -7272,6 +8106,7 @@ async def handle_message(
             resume_formatter=runner.format_resume,
             context_line=context_line,
             thread_id=incoming.thread_id,
+            trigger=unattended_trigger(context),  # #1515
         )
         sent = True
     finally:
@@ -7301,16 +8136,13 @@ async def handle_message(
         # fails.
         min_render_interval=progress_cfg.min_render_interval,
     )
-    if running_task is not None and running_tasks is not None:
-        # #1082: from the start-up key to the run's progress message.
-        if progress_ref is not None:
-            running_task.edits = edits
-            running_tasks[progress_ref] = running_task
-        elif not running_task.cancel_requested.is_set():
-            # No progress message: untracked, as before. A cancel asked for
-            # during start-up is still honoured (the runner never starts).
-            running_task.done.set()
-            running_task = None
+    # #1082: from the start-up key to the run's progress message. #1284:
+    # with no progress message the run stays under its start-up key, so
+    # /cancel and the stall watchdog still reach it.
+    task_ref = progress_ref or starting_ref
+    if running_task is not None and running_tasks is not None and task_ref:
+        running_task.edits = edits
+        running_tasks[task_ref] = running_task
 
     # Apply watchdog settings to runner and edits
     edits.run_level = True
@@ -7338,6 +8170,7 @@ async def handle_message(
         )
         target._bash_grace_seconds = watchdog.bash_grace_seconds
         target._detect_unanswerable = watchdog.detect_unanswerable_control_requests
+        target._cli_probe = watchdog.control_request_cli_probe
 
     if watchdog is not None:
         edits._stall_repeat_seconds = watchdog.stall_repeat_seconds
@@ -7359,6 +8192,7 @@ async def handle_message(
         edits._bash_grace_seconds = watchdog.bash_grace_seconds
         # #684: kill switch for the detect-only unanswerable canary.
         edits._detect_unanswerable = watchdog.detect_unanswerable_control_requests
+        edits._cli_probe = watchdog.control_request_cli_probe  # #837
         if hasattr(runner, "_LIVENESS_TIMEOUT_SECONDS"):
             runner._LIVENESS_TIMEOUT_SECONDS = watchdog.liveness_timeout
         if hasattr(runner, "_stall_auto_kill"):
@@ -7402,6 +8236,20 @@ async def handle_message(
     # when that early path did not run or failed — from the post-return
     # flow below. ``final_delivery["sent"]`` keeps the two paths idempotent.
     final_delivery = {"sent": False}
+    # #1123: the run's triggers_runs.jsonl line is written once. #1412: the
+    # first result's line is held while a live session still holds background
+    # work under a time limit (``deferred``), so a limit that stops that work
+    # records ``max_elapsed``; otherwise it is written when the run ends.
+    journal_state: dict[str, Any] = {"written": False, "deferred": None}
+
+    def _journal(outcome: str, *, ok: bool, **fields: Any) -> None:
+        if journal_state["written"] or not (context and context.trigger_source):
+            return
+        journal_state["written"] = True
+        from .triggers.journal import record_run
+
+        record_run(context, outcome=outcome, ok=ok, engine=runner.engine, **fields)
+
     # #596: set by _deliver_final when an empty-result no-op resume is detected
     # and eligible for a single automatic resend. Read by the post-return
     # auto-resend block below (independent of final_delivery["sent"], since the
@@ -7434,7 +8282,12 @@ async def handle_message(
 
     # #896: this run's cumulative spend (every turn of a live session) and,
     # once "Stop at limit" fires, the session to close after delivery.
-    budget_stop: dict[str, Any] = {"run_cost": 0.0, "sid": None, "closed": False}
+    budget_stop: dict[str, Any] = {
+        "run_cost": 0.0,
+        "run_turns": 0,  # #1125
+        "sid": None,
+        "closed": False,
+    }
 
     async def _budget_stop_close() -> None:
         """#896: end the live session after the reply that passed the budget.
@@ -7463,6 +8316,7 @@ async def handle_message(
         turn: _TurnCtx | None,
         elapsed_s: float,
         answer_len: int,
+        defer_journal: bool = False,
     ) -> _CompletionAccounting:
         """#806: the accounting every delivered result owes, whatever it
         renders as — the #778 session-cost delta (and its ledger write), the
@@ -7518,6 +8372,13 @@ async def handle_message(
         if (compaction := _compaction_usage(completed.usage)) is not None:
             usage_log["compactions"] = compaction.get("count")
             usage_log["compaction_trigger"] = compaction.get("trigger")
+        # #1182: the session's count so far (seeded from the ledger).
+        if t_tracker.compactions > 0:
+            usage_log["session_compactions"] = t_tracker.compactions
+        # #1123: this result's throttling (Claude reports a per-result delta).
+        throttle = (completed.usage or {}).get("throttle")
+        if isinstance(throttle, dict):
+            usage_log.update(throttle)
         logger.info(
             "runner.completed",
             ok=completed.ok,
@@ -7532,6 +8393,37 @@ async def handle_message(
             # previously logged with no record of which model produced it.
             **_model_log_fields(t_tracker.meta),
         )
+        journal_fields: dict[str, Any] | None = None
+        if turn is None:
+            # #1123: the run's first result is its journal line; a live
+            # session's later turns are human follow-ups or wake turns.
+            journal_fields = {
+                "outcome": trigger_journal_outcome(
+                    completed.usage,
+                    ok=completed.ok,
+                    stop_reason=running_task.stop_reason if running_task else None,
+                ),
+                "ok": bool(completed.ok),
+                "error": completed.error,
+                "session_id": resume_value,
+                "model": _model_log_fields(t_tracker.meta).get("model"),
+                "elapsed_s": elapsed_s,
+                "usage": {
+                    **(completed.usage or {}),
+                    "total_cost_usd": (cost_usage or {}).get("total_cost_usd"),
+                },
+            }
+            if defer_journal:
+                pass
+            elif (
+                running_task is not None
+                and running_task.context is not None
+                and running_task.context.max_elapsed_s is not None
+                and stream_holds_background(edits.stream)
+            ):
+                journal_state["deferred"] = journal_fields
+            else:
+                _journal(**journal_fields)
         # Record session stats for /stats command
         from .session_stats import record_run as _record_stats_run
 
@@ -7542,7 +8434,10 @@ async def handle_message(
             triggered=bool(context and context.trigger_source),
         )
         # Records the daily total (record_run_cost) as well as checking it.
-        alert_text, alert = _check_cost_budget(run_usage)
+        # #1323: the per-run alert reads the same run total as Stop at limit.
+        alert_text, alert = _check_cost_budget(
+            run_usage, run_cost=_add_budget_run_cost(budget_stop, run_usage)
+        )
         acct = _CompletionAccounting(
             resume_value=resume_value,
             run_usage=run_usage,
@@ -7550,11 +8445,9 @@ async def handle_message(
             cost_alert=alert,
             outlier_text=_check_run_cost_outlier(run_usage),
             budget_stop_text=_note_budget_run_cost(
-                budget_stop,
-                run_usage,
-                engine=runner.engine,
-                session_id=resume_value,
+                budget_stop, engine=runner.engine, session_id=resume_value
             ),
+            journal_fields=journal_fields,
         )
         if turn is not None:
             turn.accounting = acct
@@ -7695,7 +8588,8 @@ async def handle_message(
             # and query values masked (a model id the user set, a provider's
             # callback link). The hint and the resume checks read the raw
             # text; the ``runner.completed`` log has its own redaction.
-            shown_error = redact_url_secrets(raw_error)
+            # #1196: credential-shaped tokens (``sk-…``, Bearer) are masked too.
+            shown_error = redact_error_secrets(raw_error)
             # #887: the hint depends on why the session ended and on whether
             # the run had any turns, not just on the error text.
             hint = (
@@ -7715,6 +8609,25 @@ async def handle_message(
             # don't also tell the user to send /new.
             if _session_auto_cleared and hint == _SESSION_NOT_LOADED_HINT:
                 hint = _SESSION_NOT_LOADED_CLEARED_HINT
+            elif _session_auto_cleared and hint == _SESSION_NOT_FOUND_HINT:
+                hint = _SESSION_NOT_FOUND_CLEARED_HINT
+            elif _session_auto_cleared and hint == _CLI_EXIT_HINT:
+                # #1439: the cleared notice is the next step, as for the
+                # fallback (this hint is the fallback plus "the CLI exited").
+                hint = None
+            # #1196: every error card names a next step. A cleared session's
+            # notice is its own ("your next message starts a new session").
+            # #1439: so is a refusal or error Untether wrote with its own next
+            # step (any pre-spawn block, ``ERROR_EXPLAINED_KEY``) — "send
+            # your message again" can't help there.
+            if (
+                not hint
+                and not _session_auto_cleared
+                and not (completed.usage or {}).get("user_stopped")
+                and not (completed.usage or {}).get(ERROR_EXPLAINED_KEY)
+                and prespawn_blocked_reason(completed.usage) is None
+            ):
+                hint = FALLBACK_HINT
             if final_answer.strip():
                 # Deduplicate: if the answer already starts with the error's
                 # first line (common when runner sets both answer and error
@@ -7727,7 +8640,7 @@ async def handle_message(
                     # #1151: here the answer IS the error text (OpenCode with
                     # no assistant text, a Claude error result) — mask it too.
                     _, _, remainder = shown_error.partition("\n")
-                    parts: list[str] = [redact_url_secrets(final_answer)]
+                    parts: list[str] = [redact_error_secrets(final_answer)]
                     if hint:
                         parts.append(f"\N{ELECTRIC LIGHT BULB} {hint}")
                     if remainder.strip():
@@ -7864,10 +8777,10 @@ async def handle_message(
                 )
             else:
                 final_answer = (
-                    "\N{WARNING SIGN} engine returned an empty result "
-                    "(0 turns, no API work) — the resumed session may "
-                    "consider itself complete. Resend your message, or "
-                    "start fresh with /new."
+                    "\N{WARNING SIGN} The engine returned an empty result with "
+                    "no work done \N{EM DASH} the resumed session may consider "
+                    "itself finished. Send your message again, or start fresh "
+                    "with /new."
                 )
 
         if (
@@ -7912,13 +8825,53 @@ async def handle_message(
             )
         )
         final_resume = completed.resume or run_outcome.resume
+        # #1220: a trigger's opt-in quiet end — only a clean, successful
+        # first result whose answer opens with the sentinel, with nothing
+        # else to show (no denial, safeguard, time limit or outbox file).
+        quiet_line = (
+            quiet_end_line(completed.answer, context.quiet_sentinel)
+            if turn is None
+            and context is not None
+            and context.quiet_sentinel
+            and run_ok is True
+            and status == "done"
+            and not run_outcome.cancelled
+            and not empty_result_anomaly
+            and safeguard is None
+            and unattended is None
+            and not plain_refusal
+            and (running_task is None or running_task.stop_reason is None)
+            else None
+        )
+        if quiet_line is not None and outbox_has_files(cfg, run_outbox_since):
+            quiet_line = None
         acct = _account_completion(
             completed,
             final_resume,
             turn=turn,
             elapsed_s=elapsed_final,
             answer_len=len(final_answer or ""),
+            defer_journal=quiet_line is not None,
         )
+        if quiet_line is not None:
+            quiet = (
+                acct.cost_alert is None
+                and not acct.outlier_text
+                and not acct.budget_stop_text
+                and await _quiet_end(t_edits, t_progress_ref)
+            )
+            if acct.journal_fields is not None:
+                _journal(
+                    **acct.journal_fields,
+                    quiet=quiet,
+                    quiet_line=quiet_line if quiet else None,
+                )
+            if quiet:
+                delivery["sent"] = True
+                if running_task is not None:
+                    running_task.final_sent = True
+                _release_progress(t_progress_ref, reason="quiet")
+                return
         resume_value = acct.resume_value
         run_usage = acct.run_usage
         sync_resume_token(t_tracker, final_resume)
@@ -7991,7 +8944,8 @@ async def handle_message(
             cost_line = _format_run_cost(
                 run_usage,
                 thread_cumulative=(
-                    _TOKEN_LEDGER_SCOPES.get(runner.engine) == "thread_cumulative"
+                    usage_scope(runner.engine, run_usage).get("tokens")
+                    == "thread_cumulative"
                 ),
             )
             if cost_line:
@@ -8029,6 +8983,15 @@ async def handle_message(
             final_rendered = _insert_footer_line(
                 final_rendered, f"\n{acct.budget_stop_text}"
             )
+        if (
+            turn is None
+            and running_task is not None
+            and running_task.stop_reason == "max_elapsed"
+        ):
+            # #1125: the interrupted turn's own result reached the chat.
+            final_rendered = _insert_footer_line(
+                final_rendered, f"\n{_TIME_LIMIT_FOOTER}"
+            )
 
         if safeguard is not None:
             final_rendered = _insert_footer_line(
@@ -8044,11 +9007,18 @@ async def handle_message(
                 final_rendered, _unattended_footer(unattended)
             )
 
+        if (completed.usage or {}).get("project_config_untrusted") is True:
+            final_rendered = _insert_footer_line(
+                final_rendered, _UNTRUSTED_PROJECT_FOOTER
+            )
+
         if plain_refusal:
             # #1047: the refusal's own text replaces the card — no header,
             # resume line or footers (nothing ran), and no Cancel button.
             refusal_text, refusal_entities = _code_span_entities(final_answer)
-            refusal_extra: dict[str, Any] = {"reply_markup": {"inline_keyboard": []}}
+            refusal_extra: dict[str, Any] = {
+                "reply_markup": {"inline_keyboard": _prespawn_buttons(completed.usage)}
+            }
             if refusal_entities:
                 refusal_extra["entities"] = refusal_entities
             final_rendered = RenderedMessage(text=refusal_text, extra=refusal_extra)
@@ -8125,7 +9095,9 @@ async def handle_message(
 
         # #981: an engine's decision card (Antigravity Plan first) goes out
         # as the final's last message — after every footer above.
-        final_rendered = _append_review_card(final_rendered, completed.usage)
+        final_rendered = _append_review_card(
+            final_rendered, completed.usage, cfg.transport
+        )
 
         can_edit_final = t_progress_ref is not None
         edit_ref = None if t_notify or not can_edit_final else t_progress_ref
@@ -8144,6 +9116,8 @@ async def handle_message(
         # multi-chunk final cut short part-way queues its remaining chunks
         # in the transport, so it is neither duplicated nor left partial.
         delivery["sent"] = True
+        if running_task is not None:
+            running_task.final_sent = True
         try:
             final_ref = await send_result_message(
                 cfg,
@@ -8174,6 +9148,7 @@ async def handle_message(
                 status=status,
             )
         await _retire_review_cards(cfg.transport, completed.usage)
+        await _queue_auto_approved(completed.usage, reply_to=t_reply_to)
         if (
             capped_head is not None
             and final_ref is not None
@@ -8219,6 +9194,35 @@ async def handle_message(
             - _OUTBOX_FRESH_GRACE_S
         )
         return send_after, archive_before
+
+    async def _quiet_end(
+        t_edits: ProgressEdits | None, t_progress_ref: MessageRef | None
+    ) -> bool:
+        """#1220: delete the run's progress message and its trigger label
+        instead of sending a final. False (send the final as usual) when the
+        progress message couldn't be deleted."""
+        if t_edits is not None:
+            await t_edits.stop_repaints()
+        if t_progress_ref is not None:
+            try:
+                with message_kind("progress"):
+                    deleted = await cfg.transport.delete(ref=t_progress_ref)
+            except Exception:  # noqa: BLE001 — fall back to a normal final
+                deleted = False
+            if not deleted:
+                logger.warning(
+                    "trigger.quiet_end.delete_failed",
+                    trigger=context.trigger_source if context else None,
+                )
+                return False
+        with contextlib.suppress(Exception):
+            await cfg.transport.delete(ref=user_ref)  # the trigger's label
+        logger.info(
+            "trigger.quiet_end",
+            trigger=context.trigger_source if context else None,
+            run_id=context.run_id if context else None,
+        )
+        return True
 
     async def _deliver_outbox_now(reply_to_msg_id: MessageId) -> None:
         """Deliver ``.untether-outbox/`` right after a live turn's final —
@@ -8309,6 +9313,8 @@ async def handle_message(
             ),
             tasks=tasks,
             quarantined=payload.get("quarantined") is True,
+            # #964: Codex app-server sessions die too.
+            name=getattr(live_backend(runner.engine), "display_name", "Claude"),
         )
         try:
             await cfg.transport.send(
@@ -8341,6 +9347,11 @@ async def handle_message(
         )
 
     async def _on_live_notice(kind: str, payload: dict[str, Any]) -> None:
+        if kind == "not_run":
+            # Per turn, the first one included (no #887 gate: it isn't a
+            # session notice).
+            await _on_steers_not_run(payload)
+            return
         if not live_notices["all"] and payload.get("reason") != "abs_cap":
             return  # #887: before the first result only the time limit speaks
         if kind == "died":
@@ -8370,6 +9381,7 @@ async def handle_message(
             return
         tasks = [t for t in payload.get("tasks", []) if isinstance(t, str)]
         hooks = [h for h in payload.get("hooks", []) if isinstance(h, str)]
+        codex_jobs = [j for j in payload.get("codex_jobs", []) if isinstance(j, str)]
         raw_count = payload.get("hook_count")
         hook_count = (
             raw_count
@@ -8383,7 +9395,7 @@ async def handle_message(
         cap_mid_turn = (
             payload.get("reason") == "abs_cap" and payload.get("mid_turn") is True
         )
-        if not tasks and not hooks and not cap_mid_turn:
+        if not tasks and not hooks and not codex_jobs and not cap_mid_turn:
             if payload.get("reason") == "wake_cap":
                 # #925 §14.4: say why the self-paced loop stopped.
                 try:
@@ -8420,8 +9432,9 @@ async def handle_message(
                 if isinstance(raw_max, int | float) and not isinstance(raw_max, bool)
                 else None
             ),
+            codex_jobs=codex_jobs,
         )
-        if tasks or cap_mid_turn:
+        if tasks or codex_jobs or cap_mid_turn:
             closing_named_tasks["reason"] = str(payload.get("reason"))
         if payload.get("reason") == "abs_cap" and not cap_mid_turn:
             await _await_final_handed_off()
@@ -8467,16 +9480,19 @@ async def handle_message(
         completed: CompletedEvent, run_outcome: RunOutcome, watchdog: Any
     ) -> bool:
         stream = edits.stream
+        resume = completed.resume or run_outcome.resume
         return _should_stream_idle_retry(
             watchdog=watchdog,
             # #905: the run's own class, not the engine state's latest.
             stream_idle_class=run_outcome.stream_idle_class,
             run_ok=completed.ok,
             cancelled=run_outcome.cancelled,
-            resume_present=(completed.resume or run_outcome.resume) is not None,
+            resume_present=resume is not None,
             retried_count=_stream_idle_retried_count,
             proc_returncode=stream.proc_returncode if stream else None,
             usage=completed.usage,
+            engine=completed.engine,
+            session_id=resume.value if resume is not None else None,
         )
 
     def _deliver_error_early(
@@ -8576,6 +9592,7 @@ async def handle_message(
             resume_formatter=runner.format_resume,
             context_line=context_line,
             thread_id=incoming.thread_id,
+            trigger=unattended_trigger(context),  # #1515
         )
         if st.ref is None:
             ctx.progress_gave_up = st.unconfirmed  # #1029
@@ -8623,11 +9640,24 @@ async def handle_message(
 
     async def _close_turn_progress(ctx: _TurnCtx) -> None:
         if ctx.edits is not None:
-            await ctx.edits.delete_ephemeral()
+            # #1468: off the event pull. Each delete waits out the chat's
+            # pacing (lowest priority), which held a live engine's reader
+            # ~12 s after a Deny and delayed a queued follow-up.
+            tg = turn_task_group["tg"]
+            if tg is not None:
+                tg.start_soon(_delete_turn_ephemeral, ctx.edits)
+            else:
+                await ctx.edits.delete_ephemeral()
         if ctx.edits_scope is not None:
             ctx.edits_scope.cancel()
         if ctx.progress_ref is not None and running_tasks is not None:
             running_tasks.pop(ctx.progress_ref, None)
+
+    async def _delete_turn_ephemeral(turn_edits: ProgressEdits) -> None:
+        # Shielded and bounded (as the run-end ``turn_router.aclose``), so a
+        # /cancel can't leave the turn's approval push or feedback behind.
+        with anyio.move_on_after(60, shield=True):
+            await turn_edits.delete_ephemeral()
 
     async def _discard_turn_progress(ctx: _TurnCtx) -> None:
         """#1015: delete a turn's progress message that no final will
@@ -8652,12 +9682,16 @@ async def handle_message(
         error. One send — it runs under the run-end shielded timeout."""
         if ctx.delivery["sent"]:
             return
+        ctx.delivery["cancel_tried"] = True
         # #890: a cancelled turn ends a run of capped repeats too.
         capped_wake_error.clear()
-        state = ctx.tracker.snapshot(
-            resume_formatter=runner.format_resume,
-            context_line=context_line,
-            meta_formatter=format_meta_line,
+        state = _close_cancelled_actions(
+            ctx.tracker.snapshot(
+                resume_formatter=runner.format_resume,
+                context_line=context_line,
+                meta_formatter=format_meta_line,
+            ),
+            channel_id=incoming.channel_id,
         )
         rendered = effective_presenter.render_progress(
             state,
@@ -8686,7 +9720,16 @@ async def handle_message(
         from .schemas.claude import CLAUDE_ABORTED_TERMINAL_REASONS
 
         terminal_reason = (completed.usage or {}).get("terminal_reason")
-        if terminal_reason in CLAUDE_ABORTED_TERMINAL_REASONS:
+        # #1443: other engines (Codex, Antigravity) end a cancelled turn as
+        # an error — the same /cancel gate the first turn uses. Once a
+        # ``cancelled`` render has failed, ``aclose``'s fallback final stays.
+        user_cancelled = (
+            not completed.ok
+            and not ctx.delivery.get("cancel_tried")
+            and running_task is not None
+            and running_task.cancel_requested.is_set()
+        )
+        if terminal_reason in CLAUDE_ABORTED_TERMINAL_REASONS or user_cancelled:
             # #806: the CLI reported the turn as interrupted.
             logger.info(
                 "live_turn.cancelled",
@@ -8727,35 +9770,63 @@ async def handle_message(
         # to resolve — wait (bounded) for its verdict before draining.
         await _await_in_flight_followups(sid.value)
         for reply_to, placeholder in drain_followup_anchors(sid.value):
-            text = (
+            await _send_unrun_notice(
+                sid.value,
+                reply_to,
+                placeholder,
                 "\N{WARNING SIGN} The session ended before this message ran "
-                "— please send it again."
+                "— please send it again.",
             )
-            try:
-                # #823: name the surface on a failed edit/send's error line.
-                with message_kind("followup_notice"):
-                    if placeholder is not None:
-                        await cfg.transport.edit(
-                            ref=placeholder, message=RenderedMessage(text=text)
-                        )
-                    else:
-                        await cfg.transport.send(
-                            channel_id=reply_to.channel_id,
-                            message=RenderedMessage(text=text),
-                            options=SendOptions(
-                                reply_to=reply_to, thread_id=reply_to.thread_id
-                            ),
-                        )
-            except Exception:  # noqa: BLE001
-                logger.debug("live_followup.unrun_notice_failed", exc_info=True)
-            # #1083: an Antigravity steer that never ran logs under its own
-            # engine's name; Claude's event name is unchanged.
-            logger.warning(
-                "claude.live_session.followup_not_run"
-                if runner.engine == "claude"
-                else f"{runner.engine}.steer.not_run",
-                session_id=sid.value,
-                user_msg_id=reply_to.message_id,
+
+    async def _send_unrun_notice(
+        session_id: str,
+        reply_to: MessageRef,
+        placeholder: MessageRef | None,
+        text: str,
+    ) -> None:
+        try:
+            # #823: name the surface on a failed edit/send's error line.
+            with message_kind("followup_notice"):
+                if placeholder is not None:
+                    await cfg.transport.edit(
+                        ref=placeholder, message=RenderedMessage(text=text)
+                    )
+                else:
+                    await cfg.transport.send(
+                        channel_id=reply_to.channel_id,
+                        message=RenderedMessage(text=text),
+                        options=SendOptions(
+                            reply_to=reply_to, thread_id=reply_to.thread_id
+                        ),
+                    )
+        except Exception:  # noqa: BLE001
+            logger.debug("live_followup.unrun_notice_failed", exc_info=True)
+        # #1083: an Antigravity steer that never ran logs under its own
+        # engine's name; Claude's event name is unchanged.
+        logger.warning(
+            "claude.live_session.followup_not_run"
+            if runner.engine == "claude"
+            else f"{runner.engine}.steer.not_run",
+            session_id=session_id,
+            user_msg_id=reply_to.message_id,
+        )
+
+    async def _on_steers_not_run(payload: dict[str, Any]) -> None:
+        """#977: a warm Antigravity turn ended with steers its gate never
+        delivered. They won't run in a later turn, so say so now rather
+        than when the whole process ends."""
+        sid = progress_tracker.resume
+        for command_uuid in payload.get("command_uuids", []):
+            anchor = pop_followup_anchor(command_uuid)
+            if anchor is None or sid is None:
+                continue
+            reply_to, placeholder = anchor
+            await _send_unrun_notice(
+                sid.value,
+                reply_to,
+                placeholder,
+                "\N{WARNING SIGN} Antigravity finished its turn before this "
+                "message reached it — please send it again.",
             )
 
     turn_task_group: dict[str, Any] = {"tg": None}
@@ -9012,13 +10083,20 @@ async def handle_message(
     error: Exception | None = None
 
     async with anyio.create_task_group() as tg:
-        if progress_ref is not None:
-            tg.start_soon(run_edits)
+        tg.start_soon(run_edits)
         tg.start_soon(_run_bg_status)
         turn_task_group["tg"] = tg
         turn_router.bind_task_group(tg)
 
         try:
+            await _hold_for_ram(
+                cfg,
+                runner,
+                resume_token=resume_token,
+                running_task=running_task,
+                incoming=incoming,
+                user_ref=user_ref,
+            )
             outcome = await run_runner_with_cancel(
                 runner,
                 prompt=runner_text,
@@ -9032,6 +10110,7 @@ async def handle_message(
                 deliver_error_early=_deliver_error_early,
                 on_started=_subscribe_live_notices,
                 on_delivered=_after_run_delivered,
+                run_since=run_outbox_since,  # #1412
             )
         except Exception as exc:
             error = exc
@@ -9055,8 +10134,8 @@ async def handle_message(
             unregister_live_count_source(_bg_count_token)
             if running_task is not None and running_tasks is not None:
                 running_task.done.set()
-                if progress_ref is not None:
-                    running_tasks.pop(progress_ref, None)
+                if task_ref is not None and running_tasks.get(task_ref) is running_task:
+                    running_tasks.pop(task_ref, None)
             if not outcome.cancelled and error is None:
                 # Give pending progress edits a chance to flush if they're ready.
                 await anyio.lowlevel.checkpoint()
@@ -9091,14 +10170,22 @@ async def handle_message(
 
         if error is not None:
             release_reason = "error"
+            _journal(
+                "error",
+                ok=False,
+                error=f"{error.__class__.__name__}: {error}",
+                session_id=outcome.resume.value if outcome.resume else None,
+                elapsed_s=elapsed,
+            )
             sync_resume_token(progress_tracker, outcome.resume)
             raw_err = _format_error(error)
-            hint = _get_error_hint(raw_err)
+            hint = _get_error_hint(raw_err) or FALLBACK_HINT
             # #1065: a runner exception can quote a user-typed value (the
             # "emitted session id … but expected …" check) or a path, so the
             # card gets the shared stderr sanitiser (#1033: URLs incl. their
             # query string, then absolute paths). The log keeps the raw text.
-            err_body = _sanitise_stderr(raw_err)
+            # #1439: and credential-shaped tokens masked, as on the final card.
+            err_body = redact_error_secrets(_sanitise_stderr(raw_err))
             if hint:
                 err_body = f"\N{ELECTRIC LIGHT BULB} {hint}\n\n```\n{err_body}\n```"
             else:
@@ -9152,6 +10239,23 @@ async def handle_message(
                 resume=outcome.resume.value if outcome.resume else None,
                 elapsed_s=elapsed,
             )
+            # #1412: the time limit stopped the background work the held
+            # first-result line was waiting on.
+            deferred = journal_state["deferred"]
+            if (
+                deferred is not None
+                and running_task is not None
+                and running_task.stop_reason == "max_elapsed"
+                and not running_task.stopped_idle
+            ):
+                _journal(
+                    **{
+                        **deferred,
+                        "outcome": "max_elapsed",
+                        "ok": False,
+                        "elapsed_s": elapsed,
+                    }
+                )
             return
 
         if outcome.cancelled:
@@ -9169,10 +10273,23 @@ async def handle_message(
                 resume=resume.value if resume else None,
                 elapsed_s=elapsed,
             )
-            state = progress_tracker.snapshot(
-                resume_formatter=runner.format_resume,
-                context_line=context_line,
-                meta_formatter=format_meta_line,
+            # #1125: a trigger's time limit stopped it, not a user.
+            time_limit = running_task is not None and (
+                running_task.stop_reason == "max_elapsed"
+            )
+            _journal(
+                "max_elapsed" if time_limit else "cancelled",
+                ok=False,
+                session_id=resume.value if resume else None,
+                elapsed_s=elapsed,
+            )
+            state = _close_cancelled_actions(
+                progress_tracker.snapshot(
+                    resume_formatter=runner.format_resume,
+                    context_line=context_line,
+                    meta_formatter=format_meta_line,
+                ),
+                channel_id=incoming.channel_id,
             )
             # #1061: an engine holding its answer for background work
             # (Antigravity) says where the answer went.
@@ -9182,7 +10299,7 @@ async def handle_message(
             final_rendered = effective_presenter.render_progress(
                 state,
                 elapsed_s=elapsed,
-                label="`cancelled`",
+                label=_TIME_LIMIT_LABEL if time_limit else "`cancelled`",
             )
             await send_result_message(
                 cfg,
@@ -9190,8 +10307,11 @@ async def handle_message(
                 reply_to=user_ref,
                 progress_ref=progress_ref,
                 message=final_rendered,
-                notify=False,
-                edit_ref=progress_ref,
+                # #1125: nobody asked for this stop, so the chat is told.
+                # #1412: as a new message replacing the card — an edit of
+                # the card would not push.
+                notify=time_limit,
+                edit_ref=None if time_limit else progress_ref,
                 replace_ref=progress_ref,
                 delete_tag="cancel",
                 thread_id=incoming.thread_id,
@@ -9631,3 +10751,6 @@ async def handle_message(
     finally:
         if release_reason is not None:
             _release_progress(progress_ref, reason=release_reason)
+        # #1412: a held first-result line nothing overrode (no-op if written).
+        if journal_state["deferred"] is not None:
+            _journal(**journal_state["deferred"])

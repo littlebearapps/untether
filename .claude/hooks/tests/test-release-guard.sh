@@ -19,10 +19,24 @@ trap 'rm -rf "$TMP"' EXIT
 # Stub gh for `gh pr view N`:
 #   1 → base dev            2 → dev→master, CI green    3 → dev→master, a check pending
 #   4 → feature→master      5 → dev→master, no checks   other → lookup fails
-# With -q it prints the base branch (release-guard-mcp.sh); otherwise JSON.
+# With -q it prints the base branch (release-guard-mcp.sh); otherwise JSON,
+# with a `url` in the repo gh "resolved" (STUB_GH_REPO, default untether; #917).
+# `gh alias list` prints a fixed set of aliases for the #917 alias checks.
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/gh" <<'EOF'
 #!/bin/bash
+if [ "${1:-} ${2:-}" = "alias list" ]; then
+  cat <<'ALIASES'
+co: pr checkout
+issue mine: issue list --mention @me
+land: pr merge --squash --admin
+multi: |-
+    pr merge
+    --admin
+sh1: '!gh pr merge "$1" --admin'
+ALIASES
+  exit 0
+fi
 n=""; q=false
 for a in "$@"; do
   case "$a" in -q) q=true ;; *) [[ -z "$n" && "$a" =~ ^[0-9]+$ ]] && n="$a" ;; esac
@@ -36,7 +50,11 @@ case "$n" in
   5) base=master; json='{"baseRefName":"master","headRefName":"dev","title":"release: v9.9.9","statusCheckRollup":[]}' ;;
   *) exit 1 ;;
 esac
-if $q; then echo "$base"; else echo "$json"; fi
+if $q; then
+  echo "$base"
+else
+  echo "$json" | jq -c --arg u "https://github.com/${STUB_GH_REPO:-littlebearapps/untether}/pull/$n" '. + {url: $u}'
+fi
 EOF
 chmod +x "$TMP/bin/gh"
 export PATH="$TMP/bin:$PATH"
@@ -49,6 +67,8 @@ git -C "$TMP/repo" remote add origin https://github.com/littlebearapps/untether.
 git -C "$TMP" init -q other
 git -C "$TMP/other" remote add origin https://github.com/littlebearapps/other.git
 cd "$TMP/repo" || exit 2
+# The hooks treat paths outside $CLAUDE_PROJECT_DIR as another project's (#940).
+export CLAUDE_PROJECT_DIR="$TMP/repo"
 
 PASS=0
 FAIL=0
@@ -79,6 +99,58 @@ bash_check "git push -u origin feature/x"                 allow
 bash_check "git push -u origin fix/main-menu"             allow
 bash_check "git push -u origin feature/v0.36.0rc1"       allow
 bash_check "git push origin dev"                          allow
+# #1236: prose mentioning push with an unbalanced quote must not trip xargs
+bash_check "sed -i 's/old/dev recreated via git push it'\"'\"'s fine/' notes.md"  allow
+bash_check "echo \"we push it's done\""                   allow
+bash_check "git push origin \"feature/x\""                allow
+# #1236 hardening: on master every push without a feature target is denied
+git -C "$TMP" init -q -b master onmaster 2>/dev/null
+cd "$TMP/onmaster" || exit 2
+bash_check "git push origin feature/x; git push"          deny
+bash_check "git push origin @"                            deny
+bash_check "git push origin \"HEAD\""                     deny
+bash_check "git push -u origin feature/x"                 allow
+cd "$TMP/repo" || exit 2
+# The hooks treat paths outside $CLAUDE_PROJECT_DIR as another project's (#940).
+export CLAUDE_PROJECT_DIR="$TMP/repo"
+# After cd / git -C the hook can't see the branch: a push needs a target
+bash_check "cd ../onmaster && git push"                   deny
+bash_check "git -C ../onmaster push"                      deny
+bash_check "cd ../onmaster && git push origin HEAD"       deny
+bash_check "cd ../repo && git push -u origin feature/x"   allow
+bash_check "git push"                                     deny
+# #1390: every push names a literal branch, wherever it runs
+bash_check "git push -u origin HEAD"                     deny
+bash_check "git push origin \$BRANCH"                    deny
+bash_check "git push --force-with-lease"                 deny
+bash_check "direnv exec . git push -q origin fix/x"      allow
+bash_check "git push origin HEAD:feature/x"              allow
+# text that only mentions push is not a push
+bash_check "git commit -m 'fix the git push args'"      allow
+bash_check "grep -rn 'git push' docs/"                  allow
+# #1390 review: hidden pushes fail closed, git aliases, every ref
+bash_check "if git push; then :; fi"                     deny
+bash_check "git push origin fix/x; if git push; then :; fi"  deny
+bash_check "\\git push"                                 deny
+bash_check "git -c alias.p=push p"                       deny
+bash_check "git config alias.p push"                     deny
+bash_check "git push origin fix/x HEAD"                  deny
+bash_check "git push -o ci.skip origin fix/x"            allow
+bash_check "git stash push -m wip"                       allow
+bash_check "if git push origin fix/stash; then :; fi"   deny
+# an existing git alias for push is denied outright (it would skip the master checks)
+git config alias.pp push
+bash_check "git pp origin master"                        deny
+bash_check "git pp origin fix/x"                         deny
+git config --unset alias.pp
+bash_check "direnv exec . git push -q origin fix/x 2>&1 | tail -1"  allow
+bash_check "git push origin fix/x >/dev/null"            allow
+bash_check "GIT_DIR=../onmaster/.git git push"            deny
+bash_check "env -C ../onmaster git push"                  deny
+bash_check "bash -c 'git push'"                           deny
+bash_check "eval git push"                                deny
+bash_check "git -c core.worktree=../onmaster push"        deny
+bash_check "GIT_DIR=../onmaster/.git git push origin fix/y"  allow
 bash_check "git tag v0.36.0"                              deny
 bash_check "git tag -l"                                   allow
 bash_check "gh release create v0.36.0"                    deny
@@ -145,6 +217,125 @@ bash_check "systemctl --user status untether"             allow
 bash_check "scripts/staging.sh install 0.36.0rc1 && systemctl --user restart untether" allow
 bash_check "uv run pytest"                                allow
 
+echo "== release-guard.sh: restart + settings matchers (#940) =="
+# Text that only mentions a restart is not a restart.
+bash_check 'grep -rn "systemctl --user restart untether" docs/ src/' allow
+bash_check "grep -rnE 'systemctl.*restart.*untether' ~/.untether/logs" allow
+check "heredoc HANDOVER naming the restart" allow release-guard.sh "$(bash_in $'cat > incoming/HANDOVER.md <<\'EOF\'\nNever run systemctl --user restart untether from a session.\nEOF')"
+bash_check "echo systemctl --user restart untether"       allow
+bash_check "printf '%s\n' \"then: systemctl --user restart untether\"" allow
+bash_check 'git commit -m "docs: never systemctl --user restart untether from a session"' allow
+bash_check "systemctl --user restart untether-dev && journalctl --user -u untether -n 50" allow
+# Real restarts, through wrappers and separators, still ask.
+bash_check "sudo -E systemctl --user restart untether.service" ask
+bash_check "cd ~/untether && systemctl --user restart untether" ask
+bash_check "bash -c 'systemctl --user restart untether'"  ask
+bash_check 'out=$(systemctl --user restart untether)'     ask
+bash_check "ssh nsd systemctl --user restart untether"    ask
+bash_check "watch -n 60 systemctl --user restart untether" ask
+check "restart split by a line continuation" ask release-guard.sh "$(bash_in $'systemctl --user \\\n  restart untether')"
+# Settings file: only writes to this repo's file count.
+check "issue comment naming the settings file" allow release-guard.sh "$(bash_in 'gh issue comment 940 --body "The guard blocks rm of .claude/settings.json in a test project"')"
+check "rm a test project's .agents/hooks.json" allow release-guard.sh "$(bash_in "rm -rf /tmp/qa-proj/.agents/hooks.json")"
+check "rm another project's settings file" allow release-guard.sh "$(bash_in "rm -f /tmp/qa-proj/.claude/settings.json")"
+check "rm this repo's settings file by absolute path" deny release-guard.sh "$(bash_in "rm $TMP/repo/.claude/settings.json")"
+CLAUDE_PROJECT_DIR= check "absolute path counts when the project dir is unknown" deny release-guard.sh "$(bash_in "rm -f /tmp/qa-proj/.claude/settings.json")"
+bash_check "git diff dev -- .claude/settings.json > /tmp/settings.diff" allow
+bash_check "git checkout dev && cat .claude/settings.json" allow
+bash_check "sed -n 1,20p .claude/settings.json"           allow
+bash_check "echo {} > .claude/settings.json"              deny
+bash_check "cat /tmp/x.json | tee .claude/settings.json"  deny
+bash_check 'F=.claude/settings.json; rm "$F"'             deny
+bash_check "bash -c 'rm .claude/settings.json'"           deny
+bash_check "python3 -c \"open('.claude/settings.json','w')\"" deny
+bash_check "vim .claude/settings.json"                    deny
+# Fail closed where the hook can't see the target or the command word (#940 security review).
+bash_check 'rm "$HOME"/untether/.claude/settings.json'   deny
+bash_check 'rm ".claude/settings.json"'                   deny
+bash_check "if rm .claude/settings.json; then echo; fi"   deny
+bash_check "env -i rm .claude/settings.json"             deny
+bash_check "echo .claude/settings.json | xargs rm"        deny
+bash_check "if systemctl --user restart untether; then :; fi" ask
+bash_check "env -i systemctl --user restart untether"     ask
+
+echo "== release-guard.sh: sibling paths (#917) =="
+# 1. gh aliases — setting one, and using one that hides a merge/release.
+bash_check "gh alias set x y"                             deny
+bash_check "gh alias set land 'pr merge --squash --admin'" deny
+bash_check "gh alias import aliases.yml"                  deny
+bash_check "direnv exec . gh alias set x 'release create'" deny
+bash_check "true && gh alias set x y"                     deny
+bash_check "bash -c 'gh alias set x y'"                   deny
+bash_check "echo \"\$(gh alias set x y)\""                deny
+bash_check "gh land 2"                                    deny
+bash_check "gh sh1 2"                                     deny
+bash_check "gh multi 2"                                   deny
+bash_check "gh alias list"                                allow
+bash_check "gh alias delete land"                         allow
+bash_check "gh co 12"                                     allow
+bash_check "gh issue mine"                                allow
+bash_check "gh issue comment 5 --body 'do not run gh alias set here'" allow
+bash_check "gh issue comment 5 --body 'then: gh land 2'"  allow
+bash_check "git commit -m \"docs: explain why gh alias set is blocked\"" allow
+# Quoted text and heredoc bodies that only mention a command are not the command.
+check "PR body heredoc mentioning alias/edit/curl" allow release-guard.sh "$(bash_in $'gh pr create --base dev --title x --body "$(cat <<\'EOF\'\nRun `gh alias set` never.\ngh pr edit 7 --base master\ncurl -X PUT https://api.github.com/x\nEOF\n)"')"
+check "commit message heredoc mentioning the token command" allow release-guard.sh "$(bash_in $'git commit -m "$(cat <<\'EOF\'\ndocs: guard notes\n\ngh auth token asks; "gh alias set" is denied.\nEOF\n)"')"
+check "heredoc written to a file" allow release-guard.sh "$(bash_in $'cat > /tmp/notes.md <<\'EOF\'\ngh alias set x y\nEOF')"
+check "heredoc fed to a shell" deny release-guard.sh "$(bash_in $'bash <<\'EOF\'\ngh alias set x y\nEOF')"
+check "substitution inside an unquoted heredoc" deny release-guard.sh "$(bash_in $'gh pr comment 5 --body "$(cat <<EOF\n$(gh alias set x y)\nEOF\n)"')"
+bash_check "echo 'say \"hi'; gh alias set a \"b\""        deny
+bash_check "gh pr comment 5 --body \"it's fine; gh alias set x\"" allow
+# 2. Retargeting a PR onto master.
+bash_check "gh pr edit 7 --base master"                   deny
+bash_check "gh pr edit 7 --base=main"                     deny
+bash_check "gh pr edit 7 -B master"                       deny
+bash_check "gh pr edit 7 --base \"master\""               deny
+bash_check "gh pr edit 7 --base \"\$TARGET\""             deny
+bash_check "gh pr edit --base master 7 --title x"         deny
+bash_check "gh pr -R littlebearapps/untether edit 7 --base master" deny
+bash_check "echo 7 | xargs -I{} gh pr edit {} --base master" deny
+bash_check "for n in 7 8; do gh pr edit \$n --base master; done" deny
+bash_check "gh api -X PATCH repos/o/r/pulls/7 -f base=master" deny
+bash_check "gh api repos/{owner}/{repo}/pulls/7 -X PATCH -f 'base=main'" deny
+bash_check "gh api -X PATCH repos/o/r/pulls/7 -F base=@b.txt" deny
+bash_check "gh api -X PATCH repos/o/r/pulls/7 --input body.json" ask
+bash_check "gh api graphql -f query='mutation { updatePullRequest(input:{pullRequestId:\"x\", baseRefName:\"master\"}) { clientMutationId } }'" deny
+bash_check "gh pr edit 7 --base dev"                      allow
+bash_check "gh pr edit 7 --base feature/main-menu"        allow
+bash_check "gh pr edit 7 --title 'retarget to master'"    allow
+bash_check "gh pr edit 7 --body 'was: gh pr edit 7 --base master'" allow
+bash_check "gh pr create --base master --head dev --title 'release: v9.9.9'" allow
+bash_check "gh api -X PATCH repos/o/r/pulls/7 -f base=dev" allow
+bash_check "gh api -X PATCH repos/o/r/pulls/7 -f title=x" allow
+bash_check "gh api repos/o/r/pulls/7/comments -f body='set base=master'" allow
+bash_check "gh api graphql -f query='{ repository(owner:\"o\",name:\"r\"){ pullRequest(number:1){ baseRefName } } }'" allow
+# 3. curl/wget writes to the GitHub API, and reading the gh token.
+bash_check "curl -X PUT -H \"Authorization: Bearer \$(gh auth token)\" https://api.github.com/repos/o/r/pulls/2/merge" deny
+bash_check "curl -s -H \"Authorization: token \$GH_TOKEN\" -d '{\"tag_name\":\"v1\"}' https://api.github.com/repos/o/r/releases" deny
+bash_check "curl -sXPOST https://api.github.com/repos/o/r/git/refs --json '{}'" deny
+bash_check "curl -H \"Authorization: Bearer \$(gh auth token | tr -d x)\" https://api.github.com/repos/o/r/pulls/2/merge -X PUT" deny
+bash_check "T=\$(gh auth token); curl -X PATCH -H \"Authorization: Bearer \$T\" 'https://api.github.com/repos/o/r/pulls/7' -d '{\"base\":\"master\"}'" deny
+bash_check "wget --method=PUT --header=\"Authorization: Bearer \$(gh auth token)\" https://api.github.com/repos/o/r/pulls/2/merge" deny
+bash_check "wget --post-data='{}' https://api.github.com/repos/o/r/releases" deny
+bash_check "gh auth token"                                ask
+bash_check "GH_TOKEN=\$(gh auth token) some-tool"         ask
+bash_check "gh auth status --show-token"                  ask
+bash_check "gh auth status"                               allow
+bash_check "curl -s https://api.github.com/repos/o/r/pulls/2" allow
+bash_check "curl -s https://api.github.com/repos/o/r/pulls | grep -F dev" allow
+bash_check "curl -X POST https://example.com/hook -d '{\"a\":1}'" allow
+bash_check "curl -fsSL https://raw.githubusercontent.com/o/r/master/install.sh" allow
+bash_check "wget -T 10 https://api.github.com/repos/o/r/releases/latest" allow
+bash_check "gh issue comment 5 --body 'use curl -X PUT https://api.github.com/x'" allow
+bash_check "git commit -m 'docs: never run gh auth token in a script'" allow
+# 4. Repo resolution — gh may act on a repo other than origin.
+bash_check "gh repo set-default banteg/takopi"            ask
+bash_check "gh repo set-default --unset"                  ask
+bash_check "gh repo set-default --view"                   allow
+bash_check "gh repo view"                                 allow
+STUB_GH_REPO=banteg/takopi check "gh resolves a dev PR to another repo (upstream remote)" deny release-guard.sh "$(bash_in "gh pr merge 1 --squash")"
+STUB_GH_REPO=banteg/takopi check "gh resolves the release PR to another repo" deny release-guard.sh "$(bash_in "gh pr merge 2 --squash --admin")"
+
 echo "== release-guard-protect.sh =="
 check "Edit release-guard.sh"            deny  release-guard-protect.sh "$(file_in "$PWD/.claude/hooks/release-guard.sh")"
 check "Edit help-faq-protect.sh"         deny  release-guard-protect.sh "$(file_in "$PWD/.claude/hooks/help-faq-protect.sh")"
@@ -153,6 +344,9 @@ check "Edit worktree .claude/settings.json" deny release-guard-protect.sh "$(fil
 check "Edit .claude/./settings.json"     deny  release-guard-protect.sh "$(file_in "$PWD/.claude/./settings.json")"
 check "Edit .claude//settings.json"      deny  release-guard-protect.sh "$(file_in "$PWD/.claude//settings.json")"
 check "Edit .claude/hooks/../settings.json" deny release-guard-protect.sh "$(file_in "$PWD/.claude/hooks/../settings.json")"
+check "Edit another project's settings.json (#940)" allow release-guard-protect.sh "$(file_in "/tmp/qa-proj/.claude/settings.json")"
+check "Edit another project's hooks.json (#940)" allow release-guard-protect.sh "$(file_in "/tmp/qa-proj/.claude/hooks.json")"
+CLAUDE_PROJECT_DIR= check "Edit any settings.json when the project dir is unknown" deny release-guard-protect.sh "$(file_in "/tmp/qa-proj/.claude/settings.json")"
 check "Edit .claude/settings.local.json" allow release-guard-protect.sh "$(file_in "$PWD/.claude/settings.local.json" '"allow": []')"
 check "disableAllHooks in settings.local.json" deny release-guard-protect.sh "$(file_in "$PWD/.claude/settings.local.json" '"disableAllHooks": true')"
 check "Edit ~/.claude/settings.json"     allow release-guard-protect.sh "$(file_in "$HOME/.claude/settings.json" '"effortLevel": "high"')"
@@ -166,6 +360,12 @@ check "MCP merge release PR (use gh pr merge)" deny release-guard-mcp.sh '{"tool
 check "MCP push_files to master"  deny  release-guard-mcp.sh '{"tool_name":"mcp__github__push_files","tool_input":{"branch":"master"}}'
 check "MCP push_files no branch"  deny  release-guard-mcp.sh '{"tool_name":"mcp__github__push_files","tool_input":{}}'
 check "MCP push_files to feature" allow release-guard-mcp.sh '{"tool_name":"mcp__github__push_files","tool_input":{"branch":"fix/x"}}'
+check "MCP update PR title only"  allow release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"title":"t"}}'
+check "MCP update PR base dev"    allow release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"base":"dev"}}'
+check "MCP update PR base master" deny  release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"base":"master"}}'
+check "MCP update PR base main"   deny  release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"base":"main"}}'
+check "MCP update PR base null"   deny  release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"base":null}}'
+check "MCP update PR base feature" deny release-guard-mcp.sh '{"tool_name":"mcp__github__update_pull_request","tool_input":{"owner":"o","repo":"r","pullNumber":1,"base":"fix/x"}}'
 
 echo "== .claude/settings.json registration =="
 reg() { # desc jq-filter
@@ -179,6 +379,7 @@ reg "release-guard.sh on Bash" '.hooks.PreToolUse[] | select(.matcher=="Bash") |
 reg "help-faq-protect.sh on Bash" '.hooks.PreToolUse[] | select(.matcher=="Bash") | .hooks[] | select(.command | test("help-faq-protect\\.sh"))'
 reg "release-guard-protect.sh on Edit|Write" '.hooks.PreToolUse[] | select(.matcher | test("Edit")) | select(.matcher | test("Write")) | .hooks[] | select(.command | test("release-guard-protect\\.sh"))'
 reg "release-guard-mcp.sh on GitHub MCP writes" '.hooks.PreToolUse[] | select(.matcher | test("merge_pull_request")) | .hooks[] | select(.command | test("release-guard-mcp\\.sh"))'
+reg "release-guard-mcp.sh on MCP update_pull_request" '.hooks.PreToolUse[] | select(.matcher | test("update_pull_request")) | .hooks[] | select(.command | test("release-guard-mcp\\.sh"))'
 reg "commands use \$CLAUDE_PROJECT_DIR" '[.hooks[][] | .hooks[] | .command | test("CLAUDE_PROJECT_DIR")] | all'
 for cmd in $(jq -r '.hooks[][] | .hooks[] | .command' "$SETTINGS" | grep -oE '\.claude/hooks/[a-z-]+\.sh'); do
   if [ -x "$HOOKS/../../$cmd" ]; then

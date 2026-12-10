@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import socket
+
 # (pattern_substring, hint_text) — first match wins.
 # Order: end-of-life/unsupported-client → CLI argv/config drift (#830) → the
 # generic "no longer supported" fallback → auth → subscription/billing
@@ -14,6 +16,25 @@ from __future__ import annotations
 SESSION_NOT_LOADED_HINT = (
     "The session could not be loaded \N{EM DASH} Claude Code may have"
     " archived or expired it. Send /new to start a fresh session."
+)
+# #1196: OpenCode's NotFoundError for a resumed session. The bridge swaps it
+# for a "just send again" wording when it has already cleared the session.
+SESSION_NOT_FOUND_HINT = (
+    "The saved session wasn't found \N{EM DASH} it may have been deleted or"
+    " expired. Send /new to start a fresh session."
+)
+# #1196: the next step on an error card when no hint matches the error text,
+# so every error card says what to do.
+FALLBACK_HINT = (
+    "Send your message again. If it keeps failing, /new starts a fresh"
+    " session \N{EM DASH} or /export this chat and report it."
+)
+# #1439: any other non-zero CLI exit ("codex failed (rc=1)."). Named so the
+# bridge drops it, like the fallback, when it has just cleared the session.
+CLI_EXIT_HINT = (
+    "The engine CLI exited with an error before finishing; its last output"
+    " is below. Send your message again \N{EM DASH} if it keeps failing,"
+    " /new starts a fresh session, or /export this chat and report it."
 )
 
 _HINT_PATTERNS: list[tuple[str, str]] = [
@@ -89,7 +110,9 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
     # --- Authentication ---
     (
         "isn't signed in on this host",
-        'On a server, the Gemini API key route (`modelProvider: "gemini"` +'
+        "Run `agy` once in a terminal on the host to sign in, then send your"
+        " message again. On a server, the Gemini API key route"
+        ' (`modelProvider: "gemini"` +'
         " `GEMINI_API_KEY`) or Enterprise ADC (`AGY_ADC_AUTH=true`) avoids"
         " interactive sign-in.",
     ),
@@ -134,6 +157,21 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         " Check your API key configuration and try again.",
     ),
     # --- Subscription / billing limits ---
+    # #1439 (fleet sample): Claude Code's model caps and credit refusals name
+    # the remedy themselves ("Switch to another model …"); without a hint
+    # the card added "send your message again", which fails the same way.
+    (
+        "switch to another model",
+        "Claude Code can't use this model right now (its usage limit or"
+        " credits). Pick another model with /model, or wait for the reset,"
+        " then send your message again.",
+    ),
+    (
+        "switch models with /model",
+        "Claude Code can't use this model right now (its usage limit or"
+        " credits). Pick another model with /model, or wait for the reset,"
+        " then send your message again.",
+    ),
     (
         "out of extra usage",
         "Subscription usage limit reached. Your session is saved"
@@ -141,6 +179,13 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
     ),
     (
         "hit your limit",
+        "Subscription usage limit reached. Your session is saved"
+        " \N{EM DASH} wait for the reset window shown above, then resume.",
+    ),
+    # #1439 (fleet sample): "You've hit your weekly limit · resets …",
+    # "… session limit · resets …" — the shapes "hit your limit" misses.
+    (
+        "limit \N{MIDDLE DOT} resets",
         "Subscription usage limit reached. Your session is saved"
         " \N{EM DASH} wait for the reset window shown above, then resume.",
     ),
@@ -179,6 +224,18 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "Anthropic API is overloaded. This is temporary"
         " \N{EM DASH} your session is saved. Try again in a few minutes.",
     ),
+    # #1439 (fleet sample): Claude Code's short form.
+    (
+        "api error: overloaded",
+        "The API server is overloaded. This is temporary"
+        " \N{EM DASH} your session is saved. Try again in a few minutes.",
+    ),
+    (
+        "stream idle timeout",
+        "The API stopped streaming partway through the answer (usually"
+        " temporary). Your session is saved \N{EM DASH} send your message"
+        " again to carry on.",
+    ),
     (
         "server is overloaded",
         "The API server is overloaded. This is temporary"
@@ -207,11 +264,11 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
     # --- Rate limits ---
     (
         "rate limit",
-        "Rate limited \N{EM DASH} the engine will retry automatically.",
+        "Rate limited \N{EM DASH} wait a minute, then send your message again.",
     ),
     (
         "too many requests",
-        "Rate limited \N{EM DASH} the engine will retry automatically.",
+        "Rate limited \N{EM DASH} wait a minute, then send your message again.",
     ),
     # --- Model errors ---
     # Antigravity (#558): every agy model/effort rejection starts "invalid
@@ -238,6 +295,19 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "invalid model selection",
         "Antigravity doesn't recognise that model. Run `agy models` on the host"
         " for the list, or `/model clear`.",
+    ),
+    # #1518: Pi's unknown model ('Model "x" not found. Use --list-models …').
+    (
+        "not found. use --list-models",
+        "Pi doesn't recognise that model. Run `pi --list-models` on the host"
+        " for the list, or `/model clear`.",
+    ),
+    # #1439 (dev sample): Codex refuses some models on a ChatGPT sign-in.
+    (
+        "not supported when using codex with a chatgpt account",
+        "That model isn't available when Codex signs in with a ChatGPT"
+        " account. Pick another with /model, or `/model clear` for Codex's"
+        " default.",
     ),
     (
         "model_not_found",
@@ -327,12 +397,14 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
     # --- Session errors ---
     (
         "session not found",
-        "Try a fresh session without --session flag.",
+        SESSION_NOT_FOUND_HINT,
     ),
     # --- Network / connection errors ---
     (
         "connection refused",
-        "Check that the target service is running.",
+        "The engine couldn't reach a service it needs (connection refused)."
+        " Check that the service (a local model server or proxy, for example)"
+        " is running on the host, then send your message again.",
     ),
     (
         "connecttimeout",
@@ -412,6 +484,19 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         " This usually means it crashed during startup."
         " Check that the engine CLI is installed and working, then try again.",
     ),
+    # --- Claude result limits (a trigger's max_turns / max_budget_usd) ---
+    (
+        "error_max_turns",
+        "Claude Code stopped at its turn limit before finishing (a trigger's"
+        " max_turns in untether.toml). Your session is saved \N{EM DASH} send"
+        " a message to carry on, or raise max_turns for the trigger.",
+    ),
+    (
+        "error_max_budget_usd",
+        "Claude Code stopped at its spending cap before finishing (a trigger's"
+        " max_budget_usd in untether.toml). Your session is saved \N{EM DASH}"
+        " send a message to carry on, or raise max_budget_usd for the trigger.",
+    ),
     # --- Engine-specific errors ---
     (
         "require paid credits",
@@ -424,8 +509,67 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
     ),
     (
         "antigravity ended with status canceled",
-        "Antigravity cancelled the turn upstream (long turns sometimes do,"
-        " antigravity-cli#902). Retry, or split the task into smaller steps.",
+        "Antigravity cancelled the turn itself (long turns sometimes end this"
+        " way). Send your message again, or split the task into smaller steps.",
+    ),
+    # #1439: INVALID / WAITING / RUNNING / a status newer than Untether.
+    (
+        "antigravity ended with status",
+        "Antigravity ended the turn without finishing it. Send your message"
+        " again \N{EM DASH} if it keeps happening, /new starts a fresh"
+        " conversation.",
+    ),
+    # #1439: agy's own ``retryable`` flag on a model / agent error.
+    (
+        "retryable=true",
+        "Antigravity's model hit a temporary error. Wait a moment, then send"
+        " your message again.",
+    ),
+    (
+        "retryable=false",
+        "Antigravity's model couldn't handle this request, and agy says"
+        " retrying won't help. Rephrase it, pick another model with /model,"
+        " or start a fresh conversation with /new.",
+    ),
+    # #1439: Codex app-server turns that end without Codex's own message.
+    (
+        "codex turn interrupted",
+        "Codex stopped the turn before it finished. Your session is saved"
+        " \N{EM DASH} send your message again to carry on.",
+    ),
+    (
+        "codex turn failed",
+        "Codex ended the turn with an error but didn't say why. Send your"
+        " message again \N{EM DASH} if it keeps failing, /new starts a fresh"
+        " session.",
+    ),
+    (
+        "codex app-server sent an unreadable",
+        "Untether couldn't read a reply from Codex \N{EM DASH} the installed"
+        " Codex CLI may be newer than this Untether. Update Untether, and"
+        " report it if it keeps happening.",
+    ),
+    # #1439: Pi runs that end without Pi's own error message.
+    (
+        "pi run error",
+        "Pi ended the run with an error but didn't say why. Send your message"
+        " again \N{EM DASH} if it keeps failing, check Pi's provider settings"
+        " on the host, or /new for a fresh session.",
+    ),
+    (
+        "pi run aborted",
+        "Pi aborted the run. Your session is saved \N{EM DASH} send your"
+        " message again to carry on.",
+    ),
+    (
+        "but produced no events",
+        "Pi exited before doing anything \N{EM DASH} often its MCP servers were"
+        " still starting. Send your message again.",
+    ),
+    (
+        "without an agent_end event",
+        "Pi's output stopped before the run finished. Your session is saved"
+        " \N{EM DASH} send your message again to carry on.",
     ),
     (
         "gemini result status:",
@@ -474,6 +618,9 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "The process was terminated by a signal (SIGTERM)."
         " Your session is saved \N{EM DASH} try resuming by sending a new message.",
     ),
+    # #1439: any other non-zero exit ("codex failed (rc=1)."), last so a
+    # recognised line in the stderr excerpt or a signal exit wins.
+    ("failed (rc=", CLI_EXIT_HINT),
 ]
 
 
@@ -500,11 +647,73 @@ def _needs_effort_hint(error_message: str) -> str:
     )
 
 
+# Codex app-server's typed ``TurnError.codexErrorInfo`` (#962), which the
+# runner passes as ``usage["codex_error_info"]``. Checked before the text
+# patterns: the type is exact, Codex's wording isn't stable.
+CODEX_ERROR_INFO_HINTS: dict[str, str] = {
+    "usageLimitExceeded": "Codex usage limit reached. Your session is saved"
+    " \N{EM DASH} wait for the limit to reset, then resume.",
+    "rateLimitExceeded": "Codex is rate limiting requests. Your session is saved"
+    " \N{EM DASH} try again in a minute.",
+    "serverOverloaded": "The Codex service is overloaded. This is temporary"
+    " \N{EM DASH} your session is saved. Try again in a few minutes.",
+    "policyCapacityUnavailable": "Codex has no capacity for this request right"
+    " now. Your session is saved \N{EM DASH} try again in a few minutes.",
+    "contextWindowExceeded": "Session context is too long. Start a fresh"
+    " session with /new.",
+    "modelNotFound": "Codex doesn't recognise that model. Check the name with"
+    " /model, or `/model clear` to use Codex's default (then `/new` if this"
+    " session stays on the old model).",
+    "unauthorized": "Run `codex login` to re-authenticate.",
+    "cyberPolicy": "Codex declined this request under OpenAI's cybersecurity"
+    " policy. Try rephrasing it.",
+    # 0.171.0 (F3).
+    "bioPolicy": "Codex declined this request under OpenAI's biosecurity"
+    " policy. Try rephrasing it.",
+    # #963: Auto-review's circuit breaker (with auto_review.circuit_break_action
+    # = "strict" in Codex's config).
+    "tooManyDenials": "Codex's auto-review denied too many actions and stopped"
+    " the turn. Switch to Ask me in /config → Approval policy to decide"
+    " yourself.",
+    "inferenceHookDenied": "Your Codex workspace's inference hook denied this"
+    " request. Check the hook in your Codex config.",
+}
+
+
+def codex_error_info_hint(code: object, resets_at: object = None) -> str | None:
+    """The hint for a Codex ``codexErrorInfo`` name, or None. A cap hit
+    names when the limit resets (*resets_at*, epoch seconds, #966)."""
+    hint = CODEX_ERROR_INFO_HINTS.get(code) if isinstance(code, str) else None
+    if hint and code == "usageLimitExceeded" and isinstance(resets_at, int):
+        from .runners.codex_reads import time_until
+
+        hint += f" It resets in {time_until(resets_at)}."
+    return hint
+
+
+# #1380: Claude Code's logged-out result, ``Not logged in · Please run /login``
+# (CLI 2.1.330). The user is on Telegram, so the hint names the host. A token
+# refresh by another Claude process on the host can cause it briefly.
+_CLAUDE_LOGGED_OUT_PATTERN = "please run /login"
+
+
+def _claude_logged_out_hint() -> str:
+    host = socket.gethostname() or "the host"
+    return (
+        f"Claude Code on `{host}` isn't logged in. If this happened mid-session,"
+        " send your message again \N{EM DASH} another Claude process on the"
+        " host may have been refreshing its login. If it keeps happening, run"
+        f" `claude auth login` (or `claude`, then `/login`) on `{host}`."
+    )
+
+
 def get_error_hint(error_message: str) -> str | None:
     """Return an actionable hint for a known error pattern, or None."""
     lower = error_message.lower()
     if _NEEDS_EFFORT_PATTERN in lower:
         return _needs_effort_hint(error_message)
+    if _CLAUDE_LOGGED_OUT_PATTERN in lower:
+        return _claude_logged_out_hint()
     for pattern, hint in _HINT_PATTERNS:
         if pattern in lower:
             return hint

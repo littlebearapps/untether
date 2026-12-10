@@ -5,6 +5,11 @@ three-event contract: one `StartedEvent`, any number of `ActionEvent`s, exactly 
 are in the [stream-json cheatsheet](stream-json-cheatsheet.md). Checked against agy 1.3.2;
 the subagent, timer and background rows against 1.3.3.
 
+A warm process ([live sessions](runner.md#live-sessions), #977, opt-in) keeps reading after its first `result`, which
+is still the run's only `CompletedEvent`. Each later turn is a `TurnEvent(started)` at its `user_input` step (carrying
+the follow-up's command uuid), the usual `ActionEvent`s, and a `TurnEvent(completed)` at its `result`, built with
+`EventFactory.turn_started` / `turn_completed`; the rows below apply inside each turn.
+
 ## Mapping
 
 | agy line | Untether event |
@@ -31,6 +36,7 @@ the subagent, timer and background rows against 1.3.3.
 | `result` `SUCCESS` of a Plan first run, after a `write_to_file` `DONE` into `brain/<conversation id>/` ([#981](https://github.com/littlebearapps/untether/issues/981)) | `CompletedEvent(ok=True)`: the answer is `📋 Plan — <file>`, the plan read from that file, then agy's reply. `usage["review_card"]` = `{"text", "buttons"}` (Approve Plan / Deny / Let's discuss, callback `agy_plan:<action>:<id>`), sent by the bridge as the final's last message. A cron or webhook run gets `usage["unattended"]` (`denied: {"plan approval": 1}`, `hint`) instead of the card. No plan file: the ordinary answer plus a one-line note |
 | `result` `SUCCESS` of a `/compact` run ([#1114](https://github.com/littlebearapps/untether/issues/1114)) | After a `checkpoint`: `CompletedEvent(ok=True)` with `usage["compaction"] = {count: 1, trigger: "manual", result: "success", manual_success: true}` and the empty answer (the bridge shows `🗜️ Context compacted (manual)`); `/compact <message>` keeps agy's answer under `🗜️ Context compacted.`. With no `checkpoint`, no `compaction` key and the answer `Antigravity finished /compact without reporting a compaction, …`. No plan review |
 | `/compact` with no conversation | Nothing spawns: one `CompletedEvent(ok=False)` `Nothing to compact: …` with `usage["prespawn_blocked"] = "compact_no_conversation"` (a plain reply on the bridge) |
+| `/compact` on agy without a headless `/compact` ([#1472](https://github.com/littlebearapps/untether/issues/1472)) | Nothing spawns: one `CompletedEvent(ok=False)` `Compaction isn't available: …` with `usage["prespawn_blocked"] = "compact_unavailable"` and the chat's resume token (a plain reply on the bridge) |
 | `result` `SUCCESS` of the run an Approve started | The answer starts `📋 Plan (approved) — <file>`; the footer label is `workspace · plan approved` |
 | Any `CompletedEvent` after ⚠️ rows | The answer gets those rows appended after it, once each, one per line (the post-run config re-check's rows included), because the final replaces the progress message that showed them ([#1045](https://github.com/littlebearapps/untether/issues/1045)). `⚠️ Blocked` rows are left out: the closing paragraph already explains them |
 | `result` `ERROR` + `interrupted` | `CompletedEvent(ok=False)`, resumable, "Antigravity was interrupted …" |
@@ -68,6 +74,7 @@ These yield a single `CompletedEvent(ok=False)` and keep the chat's saved sessio
 | `unsupported_version` | agy is older than 1.3.1 |
 | `continue_unresolved` | `/continue` found no conversation for this exact project directory, its latest one has also been run from another folder, or agy's record of recent conversations couldn't be read ([#1039](https://github.com/littlebearapps/untether/issues/1039)) |
 | `compact_no_conversation` | `/compact` in a chat with no Antigravity conversation yet (or after `/new`): nothing to compact ([#1114](https://github.com/littlebearapps/untether/issues/1114)) |
+| `compact_unavailable` | `/compact` on an agy newer than 1.5.18 whose `-p /help` doesn't list `compact` (agy 1.5.25 hands it to the model): `Compaction isn't available: …`, a plain reply ([#1472](https://github.com/littlebearapps/untether/issues/1472)) |
 | `config_changed` | Unattended run, and the project's agy config differs from what an attended run last showed |
 | `config_unchecked` | Unattended run, and that config couldn't be checked |
 | `agy_always_proceed` | Workspace run, and agy's own settings report a `toolPermission` other than `request-review` / `strict` |
@@ -96,7 +103,9 @@ own: the block is re-read whenever the progress message is drawn. Each entry is 
 
 The state also offers two lines the bridge duck-types ([#1061](https://github.com/littlebearapps/untether/issues/1061)): `background_hold_note()`, the last line
 of the `⏳ background` block, and `cancelled_hold_note()`, added to the cancelled progress message when a listed
-task was still running at `/cancel` (agy drops an answer it is holding when it is stopped).
+task was still running at `/cancel` (agy drops an answer it is holding when it is stopped). It says agy was holding
+its answer only when the gate's `Stop` hook reported `fullyIdle: false`; otherwise it says background work was still
+running and the answer, if agy had written one, is in the conversation ([#1372](https://github.com/littlebearapps/untether/issues/1372)).
 
 Only `run_command`, `schedule` and `manage_task` steps count for the background wait (`awaiting_background`); a
 subagent row never does.
@@ -106,9 +115,9 @@ subagent row never does.
 | agy tool | Shown as |
 |---|---|
 | `run_command` | `bash` (the command line is the title) |
-| `view_file` | `read` |
-| `write_to_file` | `write` |
-| `replace_file_content`, `multi_replace_file_content`, `sed_file` | `edit` |
+| `view_file`, `read_file` (1.5.x) | `read` |
+| `write_to_file`, `write_file` (1.5.x) | `write` |
+| `replace_file_content`, `multi_replace_file_content`, `sed_file`, `edit_file` (1.5.x) | `edit` |
 | `list_dir` | `ls` |
 | `find_by_name` | `glob` |
 | `grep_search` | `grep` |

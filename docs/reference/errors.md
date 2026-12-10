@@ -4,6 +4,33 @@ When an engine fails, Untether scans the error message and shows an actionable r
 
 This page lists all recognised error patterns grouped by category, in the order they are checked. Hints are matched by substring (case-insensitive) — first match wins, so the order is part of the behaviour.
 
+When no pattern matches, the card still ends with a next step: *Send your message again. If it keeps failing, /new starts a fresh session — or /export this chat and report it.* A card that says the saved session was just cleared skips this line, because that notice already says your next message starts a new session, and so does a deliberate stop (Codex's 🛑 Stop on an approval card already says what to do next) ([#1196](https://github.com/littlebearapps/untether/issues/1196)). So does an error Untether wrote with its own next step, where resending wouldn't help: any refusal before a run starts (a refused model or session id, the RAM or concurrency guard, an unsupported CLI version), OpenCode's auto-rejected permission, Antigravity's sign-in, account, quota, approvals and time-limit cards ([#1439](https://github.com/littlebearapps/untether/issues/1439)).
+
+## Message style guide
+
+Every error, warning and maintenance notice Untether shows follows these rules ([#1196](https://github.com/littlebearapps/untether/issues/1196)).
+
+**Pass through or explain.** If the engine's own error is already clear (a Claude Code or `agy` usage-limit message, Codex's own wording), show it as it is. If it's cryptic (an exit code, a JSON blob, a provider error code), add a plain-English hint above it and keep the raw text in the code block below.
+
+**Every error names a next step.** Say which of these applies:
+
+- **Just continue:** send your message again, perhaps after a wait (rate limits, short network errors, the RAM guard).
+- **Start fresh:** the session can't be resumed, so send `/new`, and say why.
+- **Act elsewhere:** sign the engine CLI in on the host, edit `untether.toml`, change a setting in `/config`, or upgrade the engine.
+- **Report it:** when it really is a bug, point to `/export` and the issue tracker.
+
+A bare "retry" isn't a next step: say who retries and how. `tests/test_error_next_steps.py` checks every hint for one.
+
+**Template:** what happened, then why (only if it helps), then what to do. One or two short sentences.
+
+**Same signs everywhere:** 🛑 blocked, ⚠️ warning, ❌ failed, ⏳ waiting, 💡 the hint line.
+
+**No internal names.** No Python class names, module names, reason codes, pids or issue numbers. Name a config key only when the user has to edit it, together with the file it lives in (`max_turns` in `untether.toml`). Reason codes go to the logs.
+
+**Australian English** (cancelled, recognise, behaviour).
+
+**Never leak secrets.** An engine error shown on a card has URL userinfo and query values masked, and credential-shaped tokens (`sk-…`, `Bearer …`, `api_key=…`) replaced with `[secret]` (`utils/error_display.redact_error_secrets`). Command replies quote an error only through `user_safe_error` (paths, URLs and secrets removed, length capped) or, when the user must fix a path (a project or `@branch` error), `redact_error_secrets` (secrets masked, paths kept), and `agy` text only through `redact_agy_text`.
+
 ## Engine end-of-life and CLI flag drift
 
 These are checked first. The end-of-life patterns must outrank the generic `invalid_request_error` pattern, which AMP's `426` payload would otherwise match with a misleading hint ([#721](https://github.com/littlebearapps/untether/issues/721)); the Codex retired-setting pattern must outrank the generic `no longer supported` fallback, which would otherwise blame the client version ([#830](https://github.com/littlebearapps/untether/issues/830)).
@@ -21,7 +48,7 @@ These are checked first. The end-of-life patterns must outrank the generic `inva
 
 | Pattern | Hint | Engines |
 |---------|------|---------|
-| `isn't signed in on this host` | On a server, the Gemini API key route (`modelProvider: "gemini"` + `GEMINI_API_KEY`) or Enterprise ADC (`AGY_ADC_AUTH=true`) avoids interactive sign-in. | Antigravity |
+| `isn't signed in on this host` | Run `agy` once in a terminal on the host to sign in, then send your message again. On a server, the Gemini API key route (`modelProvider: "gemini"` + `GEMINI_API_KEY`) or Enterprise ADC (`AGY_ADC_AUTH=true`) avoids interactive sign-in. | Antigravity |
 | `access token could not be refreshed` | Run `codex login --device-auth` to re-authenticate. | Codex |
 | `log out and sign in again` | Run `codex login` to re-authenticate. | Codex |
 | `anthropic_api_key` | Check that ANTHROPIC_API_KEY is set in your environment. | Claude, Pi |
@@ -41,6 +68,8 @@ These are checked first. The end-of-life patterns must outrank the generic `inva
 | `exceeded your current quota` | OpenAI billing quota exceeded. Check platform.openai.com and add credits. | Codex, OpenCode |
 | `billing_hard_limit_reached` | OpenAI billing hard limit reached. Increase your spend limit. | Codex, OpenCode |
 | `resource_exhausted` | Google API quota exhausted. Check console.cloud.google.com. | Gemini |
+| `switch to another model` / `switch models with /model` | Claude Code can't use this model right now (its usage limit or credits). Pick another model with /model, or wait for the reset ([#1439](https://github.com/littlebearapps/untether/issues/1439)). | Claude |
+| `limit · resets` | Subscription usage limit reached — wait for the reset window, then resume (Claude's weekly and session limits). | Claude |
 | `quota is used up` | /usage shows each quota group and when it resets. | Antigravity |
 | `ai credits balance is too low` | /usage shows each quota group and when it resets. | Antigravity |
 
@@ -49,7 +78,8 @@ These are checked first. The end-of-life patterns must outrank the generic `inva
 | Pattern | Hint | Engines |
 |---------|------|---------|
 | `overloaded_error` | Anthropic API is overloaded — temporary. Try again in a few minutes. | Claude |
-| `server is overloaded` | The API server is overloaded — temporary. Try again in a few minutes. | All |
+| `api error: overloaded` / `server is overloaded` | The API server is overloaded — temporary. Try again in a few minutes. | All |
+| `stream idle timeout` | The API stopped streaming partway through the answer — send your message again to carry on. | Claude |
 | `internal_server_error` | Internal server error — usually temporary. Try again shortly. | All |
 | `bad gateway` | Bad gateway error (502) — usually temporary. Try again shortly. | All |
 | `service unavailable` | API temporarily unavailable (503). Try again in a few minutes. | All |
@@ -59,8 +89,8 @@ These are checked first. The end-of-life patterns must outrank the generic `inva
 
 | Pattern | Hint | Engines |
 |---------|------|---------|
-| `rate limit` | Rate limited — the engine will retry automatically. | All |
-| `too many requests` | Rate limited — the engine will retry automatically. | All |
+| `rate limit` | Rate limited — wait a minute, then send your message again. | All |
+| `too many requests` | Rate limited — wait a minute, then send your message again. | All |
 
 ## Model errors
 
@@ -71,6 +101,8 @@ Every Antigravity model or effort rejection starts with `invalid model selection
 | `requires --effort` | That model needs an effort level — agy offers low, medium, high. Set one with `/reasoning set <level>` or in /config → Effort, then send your message again. The levels are the ones agy's refusal names, shown only when they are all levels Untether knows ([#1046](https://github.com/littlebearapps/untether/issues/1046)). | Antigravity |
 | `" effort (available:` / `invalid --effort` / `conflicts with --effort` | That effort level isn't available for this Antigravity model — pick another in /config → Effort, or use a model id without an effort suffix. | Antigravity |
 | `invalid model selection` | Antigravity doesn't recognise that model. Run `agy models` on the host for the list, or `/model clear`. | Antigravity |
+| `not found. use --list-models` | Pi doesn't recognise that model. Run `pi --list-models` on the host for the list, or `/model clear`. | Pi |
+| `not supported when using codex with a chatgpt account` | That model isn't available on a ChatGPT sign-in. Pick another with /model, or `/model clear`. | Codex |
 | `model_not_found` | Model not available. Check the model name in `/config`. | All |
 | `invalid_model` | Model not available. Check the model name in `/config`. | All |
 | `model not available` | Model not available. Check the model name in `/config`. | All |
@@ -115,13 +147,13 @@ These are checked before the generic `invalid_request_error` pattern, because th
 
 | Pattern | Hint | Engines |
 |---------|------|---------|
-| `session not found` | Try a fresh session without --session flag. | All |
+| `session not found` | The saved session wasn't found — it may have been deleted or expired. Send `/new` to start a fresh session. When the same card says the saved session was already cleared, the hint says to just send your message again instead. | All |
 
 ## Network and connection errors
 
 | Pattern | Hint | Engines |
 |---------|------|---------|
-| `connection refused` | Check that the target service is running. | All |
+| `connection refused` | The engine couldn't reach a service it needs (connection refused). Check that the service (a local model server or proxy, for example) is running on the host, then send your message again. | All |
 | `connecttimeout` | Connection timed out. Check your network, then try again. | All |
 | `readtimeout` | Connection timed out — usually transient. Try again. | All |
 | `name or service not known` | DNS resolution failed — check your network connection. | All |
@@ -154,6 +186,8 @@ These are checked before the generic `invalid_request_error` pattern, because th
 | `error_during_execution` | The session could not be loaded. Send `/new` to start a fresh session. When the same card says the saved session was already cleared, the hint says to just send your message again instead ([#1168](https://github.com/littlebearapps/untether/issues/1168)). Shown only when the run had no turns; a run that did work before failing gets no hint, and a session Untether closed at its time limit says so instead ([#887](https://github.com/littlebearapps/untether/issues/887)). When the failed session was named by a resume line and isn't the chat's saved one, the hint says the saved session isn't affected instead, on every engine, and the card carries no resume line for the failed session ([#1070](https://github.com/littlebearapps/untether/issues/1070)). | Claude |
 | `finished without a result event` | The engine exited before producing a final answer. Try sending a new message to resume. | All |
 | `finished but no session_id` | The engine crashed during startup. Check that the CLI is installed and working. | All |
+| `error_max_turns` | Claude Code stopped at its turn limit before finishing (a trigger's `max_turns` in `untether.toml`). Your session is saved — send a message to carry on, or raise `max_turns` for the trigger. Also matched on the result's subtype when the text doesn't name it. | Claude |
+| `error_max_budget_usd` | Claude Code stopped at its spending cap before finishing (a trigger's `max_budget_usd` in `untether.toml`). Your session is saved — send a message to carry on, or raise `max_budget_usd` for the trigger. Also matched on the result's subtype. | Claude |
 
 ## Engine-specific errors
 
@@ -161,7 +195,16 @@ These are checked before the generic `invalid_request_error` pattern, because th
 |---------|------|---------|
 | `require paid credits` | AMP execute mode requires paid credits. Add credits at ampcode.com/pay. | AMP (deprecated) |
 | `amp login` | Run `amp login` to authenticate with Sourcegraph. | AMP (deprecated) |
-| `antigravity ended with status canceled` | Antigravity cancelled the turn upstream (long turns sometimes do, antigravity-cli#902). Retry, or split the task into smaller steps. | Antigravity |
+| `antigravity ended with status canceled` | Antigravity cancelled the turn itself (long turns sometimes end this way). Send your message again, or split the task into smaller steps. | Antigravity |
+| `antigravity ended with status` | Antigravity ended the turn without finishing it. Send your message again; /new if it keeps happening. | Antigravity |
+| `retryable=true` / `retryable=false` | agy's own flag on a model error: a temporary error (wait, then send again), or one retrying won't fix (rephrase, /model, or /new). | Antigravity |
+| `codex turn interrupted` / `codex turn failed` | Codex ended the turn without its own message: send your message again (and /new if a failure repeats). | Codex (app-server) |
+| `codex app-server sent an unreadable` | Untether couldn't read a reply from Codex; the CLI may be newer than this Untether. Update Untether. | Codex (app-server) |
+| `pi run error` / `pi run aborted` | Pi ended the run without its own message: send your message again (check Pi's provider settings if an error repeats). | Pi |
+| `but produced no events` / `without an agent_end event` | Pi exited before doing anything (often MCP servers still starting), or its output stopped early: send your message again. | Pi |
+| `failed (rc=` | Any other non-zero CLI exit (checked last, so a stderr line or a signal exit wins): send your message again; /new or /export and report it if it keeps failing. Dropped, like the fallback, when the card says the saved session was cleared. | All |
+| OpenCode `Unexpected server error` with a `/model` override set | OpenCode reports a model it doesn't know only this way. Before any output, the card adds that the model may be the cause: check the id with `opencode models` on the host, or `/model clear` for the default. | OpenCode |
+| `🛑 Codex's … mode needs the app-server transport` | Refused before spawn: Ask me, Ask before writes, Auto-review and Plan first work only with `transport = "app-server"` under `[engines.codex]`. Set it, or pick Full auto or Safe in /config → Approval policy. The chat's session is kept. | Codex (exec) |
 | `gemini result status:` | Gemini returned an unexpected result. Try a fresh session with `/new`. | Gemini (deprecated) |
 
 ## Antigravity messages
@@ -200,6 +243,7 @@ Antigravity CLI (`agy`) errors are Untether's own messages, written when the run
 | `agy reported a model/agent error` | agy exited with a turn-level failure | Retry; check `/usage` |
 | `antigravity ended with status <status>` | agy finished with a status other than success or error | Retry, or split the task |
 | `antigravity failed (<exit>)` | agy exited without a result | Read the excerpt underneath; URLs, tokens and paths in it are redacted |
+| `Compaction isn't available` | This agy version has no headless `/compact` (agy 1.5.25, for example), so nothing was started | Nothing to do: agy still compacts long conversations on its own |
 
 ## Account errors
 

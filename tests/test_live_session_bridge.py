@@ -1146,6 +1146,105 @@ async def test_806_aborted_terminal_reason_turn_renders_cancelled() -> None:
     assert not any(TURN_COMPLETE_MARKER in t and "cancelled" in t for t in texts)
 
 
+async def _run_errored_turn(
+    monkeypatch: pytest.MonkeyPatch, *, cancel: bool
+) -> list[str]:
+    """#1443: a live follow-up turn whose engine ends it as an error
+    (``ok=False``, no Claude ``terminal_reason``) — Codex's interrupted
+    ``turn/completed``. With ``cancel`` the user's /cancel lands first and the
+    engine's native interrupt lets that error reach the bridge."""
+    from untether.runners.mock import Wait
+
+    release = anyio.Event()
+
+    class _Live:
+        supports_steer = False
+        log_ns = "codex"
+
+        def add_listener(self, sid: str, cb) -> bool:
+            return False
+
+        async def interrupt_pending_turn(self, sid: str, **kw) -> bool:
+            release.set()
+            return True
+
+        async def close(self, *a, **kw) -> bool:
+            return False
+
+    monkeypatch.setattr(rb, "live_backend", lambda engine: _Live())
+    first = CompletedEvent(engine="claude", resume=_TOKEN, ok=True, answer="FIRST")
+    transport = FakeTransport()
+    runner = ScriptRunner(
+        [
+            Emit(StartedEvent(engine="claude", resume=_TOKEN)),
+            Emit(first),
+            Emit(_turn("started", reason="followup")),
+            Emit(_action()),
+            *([Wait(release)] if cancel else []),
+            Emit(
+                _turn(
+                    "completed",
+                    reason="followup",
+                    ok=False,
+                    answer="",
+                    error="Codex turn interrupted",
+                )
+            ),
+            Return(answer="FIRST"),
+        ],
+        engine="claude",
+        resume_value=_TOKEN.value,
+    )
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    running: dict[MessageRef, rb.RunningTask] = {}
+
+    async def cancel_when_turn_open() -> None:
+        with anyio.fail_after(5):
+            while not any("FIRST" in c["message"].text for c in transport.send_calls):
+                await anyio.sleep(0.01)
+            await anyio.sleep(0.05)
+        (_, task), *_ = rb.unique_running_tasks(running)
+        task.cancel_requested.set()
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            if cancel:
+                tg.start_soon(cancel_when_turn_open)
+            await handle_message(
+                cfg,
+                runner=runner,
+                incoming=IncomingMessage(channel_id=1, message_id=10, text="go"),
+                resume_token=None,
+                running_tasks=running,
+            )
+    return [c["message"].text for c in (*transport.send_calls, *transport.edit_calls)]
+
+
+async def test_1443_cancelled_errored_turn_renders_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1443: /cancel during a later Codex turn renders ``cancelled``, not
+    ``error · codex`` with the "send again" line."""
+    from untether.error_hints import FALLBACK_HINT
+
+    texts = await _run_errored_turn(monkeypatch, cancel=True)
+    assert any("cancelled" in t for t in texts)
+    assert not any("Codex turn interrupted" in t for t in texts)
+    assert not any(FALLBACK_HINT in t for t in texts)
+
+
+async def test_1443_errored_turn_without_cancel_still_renders_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1443: the cancelled branch needs a /cancel — an engine error alone
+    keeps its error final."""
+    texts = await _run_errored_turn(monkeypatch, cancel=False)
+    assert any("Codex turn interrupted" in t for t in texts)
+    assert not any("`cancelled`" in t for t in texts)
+
+
 async def test_806_aborted_turn_still_accounts_its_cost(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2465,3 +2564,143 @@ async def test_1072_mid_turn_cap_notice_is_not_held(
         sent = [c["message"].text for c in transport.send_calls]
         assert any("Closing session" in t for t in sent)
         finish.set()
+
+
+_CODEX_LINE = (
+    "Codex plugin jobs stop when the session closes, and their results can't "
+    "be fetched afterwards."
+)
+
+
+def test_1186_closing_notice_names_codex_job() -> None:
+    """#1186 step 3: a Codex plugin job a close stops is named beside the
+    native tasks (same count and wording), plus one line saying its result
+    is gone; without jobs the text is exactly today's."""
+    job = "Codex Task task-mi3k2x-a8f9q1"
+    assert rb._live_closing_notice("cancel", [], codex_jobs=[job]) == (
+        f"\N{BLACK SQUARE FOR STOP} Stopped 1 background task: {job}.\n{_CODEX_LINE}"
+    )
+    # The abs_cap close that ends a hold: no native task, one job.
+    assert rb._live_closing_notice("abs_cap", [], codex_jobs=[job]) == (
+        "\N{HOURGLASS WITH FLOWING SAND} Closing session — 1 background task "
+        f"still running at the session time limit: {job}. Stopping it.\n{_CODEX_LINE}"
+    )
+    assert rb._live_closing_notice("drain", ["bg a"], codex_jobs=[job]) == (
+        "\N{HOURGLASS WITH FLOWING SAND} Untether is restarting — stopping "
+        f"2 background tasks: bg a, {job}.\n{_CODEX_LINE}"
+    )
+    for reason in ("cancel", "drain", "max_hold", "abs_cap"):
+        assert rb._live_closing_notice(
+            reason, ["a"], codex_jobs=[]
+        ) == rb._live_closing_notice(reason, ["a"])
+
+
+async def test_1186_closing_listener_announces_codex_job_only_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1186 step 3: a close whose only casualty is a Codex plugin job (no
+    native task, no hook) — the time-limit close that ends a hold — still
+    reaches the chat (it used to return early with nothing to name)."""
+    from untether.markdown import MarkdownPresenter
+    from untether.runners.mock import Return, ScriptRunner
+
+    listeners: list = []
+
+    class _Live:
+        def add_listener(self, sid: str, cb) -> bool:
+            listeners.append(cb)
+            return True
+
+    monkeypatch.setattr(rb, "live_backend", lambda engine: _Live())
+    transport = FakeTransport()
+    await rb.handle_message(
+        rb.ExecBridgeConfig(
+            transport=transport, presenter=MarkdownPresenter(), final_notify=True
+        ),
+        runner=ScriptRunner([Return(answer="DONE")], engine="codex"),
+        incoming=rb.IncomingMessage(channel_id=123, message_id=10, text="go"),
+        resume_token=None,
+    )
+    before = len(transport.send_calls)
+    with anyio.fail_after(2):
+        await listeners[0](
+            "closing",
+            {
+                "reason": "abs_cap",
+                "tasks": [],
+                "mid_turn": False,
+                "codex_jobs": ["Codex Task task-x"],
+            },
+        )
+    sent = [c["message"].text for c in transport.send_calls[before:]]
+    assert len(sent) == 1
+    assert "Codex Task task-x" in sent[0]
+    assert sent[0].endswith(_CODEX_LINE)
+
+
+# ── #1468: a turn's ephemeral cleanup never holds the event pull ─────────────
+
+
+async def test_1468_turn_ephemeral_cleanup_does_not_hold_the_reader() -> None:
+    """#1468: closing a live turn deletes its ephemeral messages (the
+    "❌ Denied" feedback a Deny tap leaves). Those deletes wait out group-chat
+    pacing (3 s each, lowest priority), so awaiting them inside the run's
+    event pull held Codex's reader ~12 s after a Deny, and a queued
+    follow-up waited. The runner must be resumed while they are pending,
+    and they still land before the run ends."""
+    turn_done = _turn("completed", reason="followup", ok=True, answer="TURN-2")
+    resumed = anyio.Event()
+    seen_resumed_in_delete: list[bool] = []
+    feedback_ids: set[int] = set()
+
+    class _Transport(FakeTransport):
+        async def send(self, *, channel_id, message, options=None):
+            ref = await super().send(
+                channel_id=channel_id, message=message, options=options
+            )
+            # Every message anchors a feedback message, as a Deny tap's does.
+            feedback = MessageRef(
+                channel_id=channel_id, message_id=1000 + ref.message_id
+            )
+            feedback_ids.add(feedback.message_id)
+            rb.register_ephemeral_message(channel_id, ref.message_id, feedback)
+            return ref
+
+        async def delete(self, *, ref: MessageRef) -> bool:
+            if ref.message_id in feedback_ids:
+                # Pre-fix this ran inside the pull, so the runner never
+                # resumed while it waited.
+                with anyio.move_on_after(1.0):
+                    await resumed.wait()
+                seen_resumed_in_delete.append(resumed.is_set())
+            return await super().delete(ref=ref)
+
+    class _Runner(ScriptRunner):
+        async def run(self, prompt, resume):
+            async for evt in super().run(prompt, resume):
+                yield evt
+                if evt is turn_done:
+                    resumed.set()  # the bridge pulled the next event
+
+    transport = _Transport()
+    runner = _Runner(
+        [
+            Emit(_turn("started", reason="followup")),
+            Emit(_action()),
+            Emit(turn_done),
+            Return(answer="FIRST"),
+        ],
+        engine="claude",
+        resume_value=_TOKEN.value,
+    )
+    with anyio.fail_after(10):
+        await handle_message(
+            ExecBridgeConfig(
+                transport=transport, presenter=MarkdownPresenter(), final_notify=True
+            ),
+            runner=runner,
+            incoming=IncomingMessage(channel_id=1, message_id=10, text="go"),
+            resume_token=None,
+        )
+    assert seen_resumed_in_delete, "the turn's feedback message was never deleted"
+    assert all(seen_resumed_in_delete)

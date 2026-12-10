@@ -31,7 +31,7 @@ from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.schemas.codex import CODEX_USAGE_FIELDS
 
 # Last CLI these probes were re-derived against.
-PROBED_CLI_VERSION = "0.157.1"
+PROBED_CLI_VERSION = "0.174.0"
 
 pytestmark = pytest.mark.skipif(
     shutil.which("codex") is None, reason="codex CLI not installed"
@@ -169,6 +169,7 @@ _209_EXEC_FLAGS = (
     "--ignore-rules",
     "--ignore-user-config",
     "--ephemeral",
+    "--trust",
 )
 # Inherited into exec from the ROOT position, where extra_args sit.
 _209_ROOT_LIVE = (
@@ -180,18 +181,24 @@ _209_ROOT_LIVE = (
     "--worktree",
 )
 # Exec-only: at the root they already fail every run loudly.
-_209_ROOT_REJECTED = ("--ignore-rules", "--ignore-user-config", "--ephemeral")
+_209_ROOT_REJECTED = (
+    "--ignore-rules",
+    "--ignore-user-config",
+    "--ephemeral",
+    "--trust",
+)
 
-# Every long flag in `codex --help` plus `codex exec --help` on 0.157.1, classified
+# Every long flag in `codex --help` plus `codex exec --help` on 0.169.0, classified
 # for #209: blocked (bypass/workspace), managed (Untether sets it / exec-only),
 # allowed (documented passthrough), d16 (non-security, deferred to #851), and
 # root-only (TUI/top-level; rejected or ignored by exec).
-CODEX_FLAGS_CLASSIFIED_0_157_1: dict[str, str] = {
+CODEX_FLAGS_CLASSIFIED_0_169_0: dict[str, str] = {
     "--dangerously-bypass-approvals-and-sandbox": "blocked",
     "--approve-for-me": "blocked",
     "--dangerously-bypass-hook-trust": "blocked",
     "--cd": "blocked",
     "--worktree": "blocked",
+    "--trust": "blocked",  # 0.169.0: persists project trust across chats (#1040)
     "--sandbox": "allowed",  # only the danger-full-access value is blocked (D3)
     "--config": "allowed",  # substring rule on the value (D5)
     "--ask-for-approval": "managed",
@@ -212,13 +219,17 @@ CODEX_FLAGS_CLASSIFIED_0_157_1: dict[str, str] = {
     "--local-provider": "allowed",
     "--profile": "allowed",
     "--search": "allowed",
-    "--cyber-access-program": "allowed",  # 0.162.1: model access tier, no sandbox/approval effect
+    "--cyber-access-program": "allowed",  # 0.162.1: server-authorised tier, no sandbox/approval effect
     "--help": "allowed",
     "--version": "allowed",
     "--ephemeral": "d16",
     "--thread-source": "d16",
-    "--remote": "root-only",
-    "--remote-auth-token-env": "root-only",
+    # 0.171.0: exec accepts them too (another app server runs the turn, #1394)
+    "--remote": "blocked",
+    "--remote-auth-token-env": "blocked",
+    # 0.174.0: root-level; the session opens on Codex Cloud (#1514)
+    "--cloud": "blocked",
+    "--env": "blocked",
     "--no-alt-screen": "root-only",
     "--no-daemon": "root-only",
 }
@@ -275,14 +286,14 @@ def test_209_codex_flag_snapshot(tmp_path: Path) -> None:
         assert proc.returncode == 0, _clap_error(proc.stderr)
         listed.update(_CODEX_HELP_FLAG_RE.findall(proc.stdout))
     assert listed, "parsed no flags from `codex --help` — the help layout moved"
-    unclassified = sorted(listed - CODEX_FLAGS_CLASSIFIED_0_157_1.keys())
+    unclassified = sorted(listed - CODEX_FLAGS_CLASSIFIED_0_169_0.keys())
     assert not unclassified, (
         f"new Codex flag(s) {unclassified} on the installed CLI — classify each "
         "for #209 (block / allow + document in docs/how-to/security.md) and add "
-        "it to CODEX_FLAGS_CLASSIFIED_0_157_1 (last green on codex-cli "
+        "it to CODEX_FLAGS_CLASSIFIED_0_169_0 (last green on codex-cli "
         f"{PROBED_CLI_VERSION})"
     )
-    removed = sorted(CODEX_FLAGS_CLASSIFIED_0_157_1.keys() - listed)
+    removed = sorted(CODEX_FLAGS_CLASSIFIED_0_169_0.keys() - listed)
     if removed:
         import warnings
 
@@ -292,7 +303,7 @@ def test_209_codex_flag_snapshot(tmp_path: Path) -> None:
 def test_209_snapshot_matches_the_deny_list() -> None:
     from untether.runners.codex import find_blocked_codex_args
 
-    for flag, cls in CODEX_FLAGS_CLASSIFIED_0_157_1.items():
+    for flag, cls in CODEX_FLAGS_CLASSIFIED_0_169_0.items():
         refused = bool(find_blocked_codex_args([flag]))
         assert refused is (cls in {"blocked", "managed"}), (flag, cls)
 
@@ -336,10 +347,11 @@ def test_bundled_catalogue_has_no_minimal(tmp_path: Path) -> None:
 
 
 def test_listed_models_support_untether_codex_levels(tmp_path: Path) -> None:
-    """D13: every user-visible model accepts every level /config offers."""
-    from untether.telegram.engine_overrides import allowed_reasoning_levels
+    """D13: every user-visible model accepts the levels /config falls back to
+    when Codex's catalogue can't be read (#846; with it, each model's own)."""
+    from untether.telegram.engine_overrides import CODEX_FALLBACK_LEVELS
 
-    wanted = set(allowed_reasoning_levels("codex"))
+    wanted = set(CODEX_FALLBACK_LEVELS)
     listed = [m for m in _bundled_models(tmp_path) if m.get("visibility") == "list"]
     assert listed, "no `visibility == list` models in the bundled catalogue"
     missing = {
@@ -350,6 +362,22 @@ def test_listed_models_support_untether_codex_levels(tmp_path: Path) -> None:
     assert not missing, (
         f"listed Codex model(s) lack a level /config offers: {missing} — a "
         "button would fail like #416; derive levels per model (follow-up)"
+    )
+
+
+def test_bundled_levels_are_in_untether_vocabulary(tmp_path: Path) -> None:
+    """#846: Codex's levels Untether has buttons for (low … ultra). A new
+    level would be silently ignored on the Reasoning page: add a button."""
+    from untether.runners.codex_reads import CODEX_REASONING_VOCAB
+
+    unknown = {
+        str(m["slug"]): sorted(set(_levels(m)) - set(CODEX_REASONING_VOCAB))
+        for m in _bundled_models(tmp_path)
+        if not set(_levels(m)) <= set(CODEX_REASONING_VOCAB)
+    }
+    assert not unknown, (
+        f"Codex model(s) list a level Untether has no button for: {unknown} — "
+        f"extend CODEX_REASONING_VOCAB (last green on codex-cli {PROBED_CLI_VERSION})"
     )
 
 

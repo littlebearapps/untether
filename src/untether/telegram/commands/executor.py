@@ -29,6 +29,11 @@ from ...runners.run_options import EngineRunOptions, apply_run_options
 from ...scheduler import ThreadScheduler
 from ...transport import MessageRef, RenderedMessage, SendOptions
 from ...transport_runtime import TransportRuntime
+from ...utils.error_display import (
+    ENGINE_UNAVAILABLE_NEXT_STEP,
+    RUN_CWD_NEXT_STEP,
+    error_reply,
+)
 from ...utils.paths import (
     reset_run_base_dir,
     reset_run_channel_id,
@@ -47,6 +52,7 @@ from ..approval_originator import message_sender
 from ..bridge import send_plain
 from ..engine_overrides import (
     allowed_reasoning_levels,
+    codex_reasoning_levels,
     drop_unsupported_reasoning,
     supports_reasoning,
 )
@@ -142,13 +148,27 @@ def _resolve_reasoning_override(
             engine=engine,
             # Not ``level=``: structlog's add_log_level overwrites that key.
             reasoning_level=level,
-            allowed=list(allowed_reasoning_levels(engine)),
+            # #1412: the list the level was checked against (Codex: the
+            # model's own levels), not the engine-wide vocabulary.
+            allowed=list(
+                codex_reasoning_levels(run_options.model)
+                if engine == "codex"
+                else allowed_reasoning_levels(engine)
+            ),
         )
-        message = (
-            f"reasoning level `{level}` isn't supported for `{engine}` any more;"
-            " using the engine default. Pick a level in /config \N{RIGHTWARDS ARROW}"
-            " Reasoning."
-        )
+        if level in allowed_reasoning_levels(engine):
+            # #846: a real level this model doesn't list (Codex catalogue).
+            message = (
+                f"reasoning level `{level}` isn't available for this model;"
+                " using the engine default. Pick a level in /config"
+                " \N{RIGHTWARDS ARROW} Reasoning."
+            )
+        else:
+            message = (
+                f"reasoning level `{level}` isn't supported for `{engine}` any"
+                " more; using the engine default. Pick a level in /config"
+                " \N{RIGHTWARDS ARROW} Reasoning."
+            )
         return run_options, _reasoning_note(engine, message)
     if run_options.reasoning and not supports_reasoning(engine):
         message = f"reasoning override is not supported for `{engine}`; ignoring."
@@ -184,7 +204,7 @@ async def _send_runner_unavailable(
         state,
         elapsed_s=0.0,
         status="error",
-        answer=f"error:\n{reason}",
+        answer=error_reply(reason, ENGINE_UNAVAILABLE_NEXT_STEP),
     )
     reply_to = MessageRef(channel_id=chat_id, message_id=user_msg_id)
     await exec_cfg.transport.send(
@@ -286,7 +306,7 @@ async def _run_engine(
                 engine_override=engine_override,
             )
         except RunnerUnavailableError as exc:
-            await reply(text=f"error:\n{exc}")
+            await reply(text=error_reply(exc, ENGINE_UNAVAILABLE_NEXT_STEP))
             return
         runner: Runner = entry.runner
         effective_resume = show_resume_line
@@ -314,9 +334,11 @@ async def _run_engine(
             )
             return
         try:
-            cwd = runtime.resolve_run_cwd(context)
+            # #1298: off the event loop - a branch context may add a
+            # worktree, which would stall every chat.
+            cwd = await anyio.to_thread.run_sync(runtime.resolve_run_cwd, context)
         except ConfigError as exc:
-            await reply(text=f"error:\n{exc}")
+            await reply(text=error_reply(exc, RUN_CWD_NEXT_STEP, keep_paths=True))
             return
         logger.info(
             "handle.engine_resolved",
@@ -348,6 +370,11 @@ async def _run_engine(
             if context is not None:
                 run_fields["project"] = context.project
                 run_fields["branch"] = context.branch
+                # #1120: so runner.completed can be tied to its trigger fire.
+                if context.trigger_source is not None:
+                    run_fields["trigger"] = context.trigger_source
+                if context.run_id is not None:
+                    run_fields["run_id"] = context.run_id
             if cwd is not None:
                 run_fields["cwd"] = str(cwd)
             bind_run_context(**run_fields)

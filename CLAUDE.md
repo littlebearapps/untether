@@ -4,7 +4,8 @@ Telegram bridge for Claude Code, Codex, OpenCode, Pi, Antigravity and other agen
 **Repo**: [littlebearapps/untether](https://github.com/littlebearapps/untether) · **Upstream**: [banteg/takopi](https://github.com/banteg/takopi).
 Untether adds interactive permission control (Telegram approval buttons, plan mode, AskUserQuestion), live sessions,
 cost/usage tracking and many UX fixes. Interactive features are **Claude Code's**, plus Antigravity's gate-based Ask me
-approvals, questions, steer and Plan first card; other engines run non-interactively.
+approvals, questions, steer and Plan first card, and Codex's approval cards, plan mode, questions and steer on the opt-in
+app-server transport (v0.36.2); OpenCode and Pi run non-interactively.
 
 <!-- Context budget: keep this file under ~200 lines / ~15k chars. Feature detail goes in
      docs/reference/feature-catalog.md, test-file detail in docs/reference/test-catalog.md.
@@ -16,7 +17,7 @@ approvals, questions, steer and Plan first card; other engines run non-interacti
 |---|---|
 | What a feature does / which file owns it | `docs/reference/feature-catalog.md` |
 | What each test file covers (+ counts) | `docs/reference/test-catalog.md` |
-| Engine protocol, event mapping | `docs/reference/runners/<engine>/{runner,stream-json-cheatsheet,untether-events}.md` (Codex: `exec-json-cheatsheet.md` + `untether-events.md`, no `runner.md`) |
+| Engine protocol, event mapping | `docs/reference/runners/<engine>/{runner,stream-json-cheatsheet,untether-events}.md` (Codex: `exec-json-cheatsheet.md` + `untether-events.md`; its `runner.md` holds the app-server drift/gate notes) |
 | Claude permission modes, live sessions, control channel | `docs/reference/runners/claude/runner.md` |
 | Antigravity permission modes, agy gate, `/continue`, native-vs-custom register | `docs/reference/runners/antigravity/runner.md` |
 | Telegram transport | `docs/reference/transports/telegram.md` |
@@ -34,7 +35,7 @@ Telegram <-> TelegramPresenter <-> RunnerBridge <-> Runner (claude/codex/opencod
                                   ProgressTracker
 ```
 
-- **Runners** (`src/untether/runners/`) — engine subprocess managers; `claude.py` holds all interactive features
+- **Runners** (`src/untether/runners/`) — engine subprocess managers; `claude.py` holds Claude's control channel; `codex_app_server.py` (+ `codex_rpc.py`, `codex_approvals.py`, `codex_reads.py`) is Codex's app-server transport; the engine-neutral approval/question registry is `src/untether/interactive/` (#960)
 - **RunnerBridge** (`src/untether/runner_bridge.py`) — runner ↔ presenter, preamble, auto-continue, empty-resume recovery
 - **TelegramPresenter** (`src/untether/telegram/bridge.py`) — progress, inline keyboards, answers
 - **Commands** (`src/untether/telegram/commands/`) — command/callback handlers
@@ -63,10 +64,16 @@ runner.** Security and doc-accuracy fixes still apply. Both are excluded from ev
 - **Antigravity CLI** (`antigravity`, #558) is its own engine from v0.36.1 and must never reuse the `gemini` id. The
   permission mode is chosen before the run: Workspace (default; no-shell agent), Plan first (agy plan mode + Approve
   Plan card), Full access (bypass), or Ask me (bypass only once Untether's agy-gate plugin is ready; the gate also
-  carries question buttons and steer). One `agy` process per message: warm/live agy sessions are deferred (#977
-  shipped only the `live_sessions.py` seam). Every value that reaches `agy`'s argv goes through
+  carries question buttons and steer). One `agy` process per message unless `[antigravity] live_sessions = true`
+  (#977, off by default: Workspace and Full access chat runs keep a warm process). Every value that reaches `agy`'s argv goes through
   `utils/antigravity_argv.py` (`--flag=value` only). Detail: the `antigravity-cli` skill.
-- Engine parity roadmap: v0.36.1 Antigravity (#558), v0.36.2 Codex app-server (#960–#968), v0.36.3 OpenCode ACP (#969–#974).
+- **Codex app-server** (v0.36.2, #1112) is not a new engine: it stays the `codex` id, chosen per install by
+  `[engines.codex] transport = "exec" | "app-server"` (#962). Exec is the default; app-server adds approval cards and
+  tiers, plan mode, questions, steer, live sessions, native `/compact`, context % and cancel via `turn/interrupt`, and
+  runs read-only in projects Codex doesn't trust. App-server counts as native despite the CLI's Experimental label;
+  use `experimentalApi` fields only for plan mode (#965). See the exception in `.claude/rules/runner-development.md`.
+- Engine parity roadmap: v0.36.1 Antigravity (#558) and v0.36.2 Codex app-server (#1112) shipped; next is v0.36.3,
+  OpenCode ACP (#971–#974) and Antigravity ACP (#1481).
 - OpenCode support means the 1.x CLI (npm `opencode-ai`); 2.x (`@opencode/cli`) is refused before spawning (#970).
 
 ## Commands
@@ -113,6 +120,10 @@ versions to PyPI. Third-party actions are pinned to SHAs.
   bypasses review and CI with `--admin`, so the local guard ([#915](https://github.com/littlebearapps/untether/issues/915),
   registered in `.claude/settings.json`) is what gates a Claude release merge. It denies master/main pushes, tags,
   releases and non-`dev`-head or red-CI `master` merges, and asks before a release merge, any `gh workflow run` / `gh run rerun`, or a non-dev Untether restart.
+  Its sibling-path checks ([#1242](https://github.com/littlebearapps/untether/issues/1242)) also deny retargeting a PR to `master`
+  (`gh pr edit --base`, `gh api …/pulls/<n>` with `base=`), risky `gh` aliases and curl/wget writes to the GitHub API,
+  and ask before `gh repo set-default` or showing the `gh` token. Every `git push` must name its branch
+  (`git push -u origin <branch>`): a bare push, `HEAD`, `@` or a variable target is denied ([#1390](https://github.com/littlebearapps/untether/issues/1390)).
   It's a tripwire, not a boundary — obey the rules regardless, and never work around a block. **Never edit
   `.claude/settings.json` or the guard scripts** (`.claude/hooks/release-guard*.sh`, `help-faq-protect.sh`); personal
   settings go in `.claude/settings.local.json`.

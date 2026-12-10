@@ -29,8 +29,9 @@ from .model import (
     StartedEvent,
     UntetherEvent,
 )
+from .utils.env_policy import apply_run_env
 from .utils.error_display import redact_url_secrets
-from .utils.paths import get_run_base_dir
+from .utils.paths import get_run_base_dir, get_run_context
 from .utils.streams import drain_stderr, iter_bytes_lines
 from .utils.subprocess import (
     kill_process,
@@ -124,12 +125,23 @@ class SessionLockMixin:
 # (value ``"concurrency"`` / ``"ram"``). The bridge reads it so a blocked
 # resume never auto-clears the chat's saved session.
 PRESPAWN_BLOCKED_KEY = "prespawn_blocked"
+# #1032: inline-keyboard rows (``[[{"text", "callback_data"}, …], …]``) for a
+# plain pre-spawn refusal (Antigravity's "Trust current config…"). The
+# bridge renders only an allow-listed callback prefix and drops the rest.
+PRESPAWN_BUTTONS_KEY = "prespawn_buttons"
+# #1439: ``CompletedEvent.usage`` flag for an error the runner wrote itself
+# with its own next step (OpenCode's auto-rejected permission, Antigravity's
+# sign-in / quota / approvals cards). The bridge adds no "send your message
+# again" fallback to it: resending wouldn't help.
+ERROR_EXPLAINED_KEY = "error_explained"
 
 
 # #981: ``CompletedEvent.usage`` key for a decision card an engine wants
 # posted right after the final (Antigravity's Plan first card):
 # ``{"text": str, "buttons": [[{"text", "callback_data"}, …], …]}``. The bridge
-# sends it as the final's last message, after the footers.
+# sends it as the final's last message, after the footers. #965: Codex's
+# plan-auto card is already approved: ``"auto_approve": True``, no buttons,
+# and the bridge queues the approved run (``antigravity_plan.enqueue_approved``).
 REVIEW_CARD_KEY = "review_card"
 
 
@@ -144,8 +156,10 @@ def review_card(usage: dict[str, Any] | None) -> dict[str, Any] | None:
     buttons = card.get("buttons")
     if not isinstance(text, str) or not text or not isinstance(buttons, list):
         return None
-    if not buttons or not all(isinstance(row, list) and row for row in buttons):
+    if not all(isinstance(row, list) and row for row in buttons):
         return None
+    if not buttons and card.get("auto_approve") is not True:
+        return None  # only a card already decided (#965 plan-auto) has none
     return card
 
 
@@ -159,15 +173,32 @@ _REVIEW_CARD_REFS: dict[str, Any] = {}
 _REVIEW_CARD_REFS_MAX = 256
 
 
+# #1506: closing text for a card retired before the transport reported
+# where it landed (still queued in the outbox); applied when it lands.
+_PENDING_RETIRES: dict[str, str] = {}
+
+
+def _bounded_put(store: dict[str, Any], key: str, value: Any) -> None:
+    store.pop(key, None)
+    store[key] = value
+    while len(store) > _REVIEW_CARD_REFS_MAX:
+        store.pop(next(iter(store)))
+
+
 def note_review_card_ref(card_id: str, ref: Any) -> None:
-    _REVIEW_CARD_REFS.pop(card_id, None)
-    _REVIEW_CARD_REFS[card_id] = ref
-    while len(_REVIEW_CARD_REFS) > _REVIEW_CARD_REFS_MAX:
-        _REVIEW_CARD_REFS.pop(next(iter(_REVIEW_CARD_REFS)))
+    _bounded_put(_REVIEW_CARD_REFS, card_id, ref)
 
 
 def pop_review_card_ref(card_id: str) -> Any:
     return _REVIEW_CARD_REFS.pop(card_id, None)
+
+
+def note_pending_retire(card_id: str, text: str) -> None:
+    _bounded_put(_PENDING_RETIRES, card_id, text)
+
+
+def pop_pending_retire(card_id: str) -> str | None:
+    return _PENDING_RETIRES.pop(card_id, None)
 
 
 def retired_cards(usage: dict[str, Any] | None) -> list[tuple[str, str]]:
@@ -341,6 +372,22 @@ _APPROVAL_RESOLVING_EVENT_LABELS = frozenset(
 )
 
 
+def _turn_in_flight(stream: JsonlStreamState) -> bool:
+    """True while the run's current turn is open (#1313).
+
+    Before the first result this is every run's whole life. A live runner
+    (``followup_turns``) keeps its process between turns, so after the first
+    result its later turns are read from the engine state's duck-typed
+    ``turn_open`` (Claude, Codex app-server, Antigravity); an idle warm
+    process between turns is not in flight.
+    """
+    if not stream.did_emit_completed:
+        return True
+    if not stream.followup_turns:
+        return False
+    return bool(getattr(stream.engine_state, "turn_open", False))
+
+
 def _approval_pending(stream: JsonlStreamState, logger: Any = None) -> bool:
     """True while the subprocess is awaiting a user approval on the control
     channel, rather than genuinely hung.
@@ -416,14 +463,21 @@ def _background_pending(stream: JsonlStreamState, logger: Any = None) -> int:
 
 
 def _event_type(raw: dict[str, Any]) -> str:
-    """The frame's event name: ``type`` (every engine but Antigravity), else
-    agy's ``event`` envelope key (#558), else ``"unknown"``."""
+    """The frame's event name: ``type`` (every engine but Antigravity and
+    Codex app-server), else agy's ``event`` envelope key (#558), else the
+    JSON-RPC ``method`` of an app-server notification or request (#1386),
+    ``"response"`` for a JSON-RPC response, else ``"unknown"``."""
     t = raw.get("type")
     if isinstance(t, str):
         return t
     e = raw.get("event")
     if isinstance(e, str):
         return e
+    m = raw.get("method")
+    if isinstance(m, str):
+        return m
+    if "id" in raw and ("result" in raw or "error" in raw):
+        return "response"
     return "unknown"
 
 
@@ -779,6 +833,26 @@ def publish_run_stream(stream: JsonlStreamState, pid: int | None) -> None:
     handle.ready.set()
 
 
+def _guard_clauses(idle_by_engine: dict[str, int], live_runs: int) -> tuple[str, str]:
+    """#1195: the pre-spawn block's idle-session clause and advice, shared by
+    the concurrency and RAM messages. The runs that fill the count are often
+    in other chats, so /cancel is pointed at the chat that owns the run, and
+    a restart is never suggested (it is for config errors)."""
+    idle_live = sum(idle_by_engine.values())
+    idle_clause = ""
+    if idle_live:
+        # #838: named "Claude" while every idle session is Claude's.
+        kind = "Claude" if idle_by_engine.get("claude", 0) == idle_live else "live"
+        idle_clause = (
+            f", including {idle_live} idle {kind} session(s) kept open for "
+            f"background work — they close on their own"
+        )
+    advice = "Wait a minute and send it again"
+    if live_runs:
+        advice += ", or /cancel a run in the chat that started it"
+    return idle_clause, advice + "."
+
+
 class JsonlSubprocessRunner(BaseRunner):
     # Diagnostics only: the most recent spawn on this (shared) runner
     # instance, in ANY chat. Never cleared, and never read by the bridge —
@@ -918,7 +992,8 @@ class JsonlSubprocessRunner(BaseRunner):
         line: str,
         state: Any,
     ) -> list[UntetherEvent]:
-        message = f"invalid JSON from {self.tag()}; ignoring line"
+        # #1439: neutral wording on the progress card; the line is in the detail.
+        message = f"Skipped a line from {self.tag()} that Untether couldn't read"
         return [self.note_event(message, state=state, detail={"line": line})]
 
     @staticmethod
@@ -968,7 +1043,7 @@ class JsonlSubprocessRunner(BaseRunner):
         error: Exception,
         state: Any,
     ) -> list[UntetherEvent]:
-        message = f"invalid event from {self.tag()}; ignoring line"
+        message = f"Skipped an event from {self.tag()} that Untether couldn't read"
         detail = {"line": line, "error": str(error)}
         return [self.note_event(message, state=state, detail=detail)]
 
@@ -979,7 +1054,7 @@ class JsonlSubprocessRunner(BaseRunner):
         error: Exception,
         state: Any,
     ) -> list[UntetherEvent]:
-        message = f"{self.tag()} translation error; ignoring event"
+        message = f"Skipped an event from {self.tag()} that Untether couldn't process"
         detail: dict[str, Any] = {"error": str(error)}
         if isinstance(data, dict):
             detail["type"] = data.get("type")
@@ -1099,7 +1174,10 @@ class JsonlSubprocessRunner(BaseRunner):
         *,
         logger: Any,
         resume: ResumeToken | None,
+        state: Any = None,
     ) -> None:
+        # ``state``: the run's own state, for runners that keep stdin open
+        # and talk to the process (Codex app-server, #962).
         if payload is not None:
             assert proc.stdin is not None
             await proc.stdin.send(payload)
@@ -1304,6 +1382,10 @@ class JsonlSubprocessRunner(BaseRunner):
             state, "background_observed", False
         ):
             stream.background_observed = True
+        # #1412: Codex app-server has no ``result`` frame; its runner latches
+        # the main thread's turn/completed on its own state instead.
+        if not stream.saw_result and getattr(state, "saw_result", False):
+            stream.saw_result = True
         # Peek at raw JSON for event timeline (engine-agnostic)
         try:
             raw_dict = json.loads(line)
@@ -1646,6 +1728,7 @@ class JsonlSubprocessRunner(BaseRunner):
         idle_by_engine = idle_live_session_counts()
         idle_live = sum(idle_by_engine.values())
         ctx: dict[str, Any] = {"idle_live_sessions": idle_live} if idle_live else {}
+        idle_clause, advice = _guard_clauses(idle_by_engine, live_runs)
         if max_runs > 0 and live_runs >= max_runs:
             logger.error(
                 "subprocess.prespawn.concurrency_blocked",
@@ -1654,25 +1737,14 @@ class JsonlSubprocessRunner(BaseRunner):
                 max_runs=max_runs,
                 **ctx,
             )
-            idle_clause = ""
-            if idle_live:
-                # Named "Claude" while every idle session is Claude's.
-                idle_kind = (
-                    "Claude" if idle_by_engine.get("claude", 0) == idle_live else "live"
-                )
-                idle_clause = (
-                    f" (including {idle_live} idle {idle_kind} session(s) kept open "
-                    f"for background work — they close on their own)"
-                )
             return CompletedEvent(
                 engine=self.engine,
                 ok=False,
                 answer="",
                 resume=resume,
                 error=(
-                    f"🛑 Too many engine runs in flight ({live_runs}/{max_runs})"
-                    f"{idle_clause}. Wait for one to finish, or /cancel an "
-                    f"active run."
+                    f"🛑 Too many engine runs open on this host "
+                    f"({live_runs}/{max_runs}{idle_clause}). {advice}"
                 ),
                 # #838: marks a guard block so the bridge never treats it as
                 # a broken resume (it would clear the chat's saved session).
@@ -1690,7 +1762,9 @@ class JsonlSubprocessRunner(BaseRunner):
         effective_block_mb = block_mb + per_run_reserve * live_runs
 
         if block_mb > 0 and avail_mb < effective_block_mb:
-            logger.error(
+            # #1388: WARN — an expected guard decision, and the bridge's
+            # RAM hold re-checks it every 15 s.
+            logger.warning(
                 "subprocess.prespawn.ram_blocked",
                 engine=self.engine,
                 avail_mb=avail_mb,
@@ -1701,18 +1775,18 @@ class JsonlSubprocessRunner(BaseRunner):
                 warn_mb=warn_mb,
                 **ctx,
             )
+            # #1195: live_runs is host-wide (every engine, every chat).
+            runs = f"{live_runs} engine run(s) already open on this host{idle_clause}"
             if live_runs > 0 and effective_block_mb > block_mb:
                 msg = (
                     f"🛑 Insufficient RAM to start engine ({avail_mb} MB free; "
-                    f"need {effective_block_mb} MB with {live_runs} run(s) "
-                    f"already in flight). Wait for one to finish, or /cancel "
-                    f"an active run."
+                    f"need {effective_block_mb} MB with {runs}). {advice}"
                 )
             else:
                 msg = (
                     f"🛑 Insufficient RAM to start engine ({avail_mb} MB free, "
-                    f"threshold {block_mb} MB). Cancel an active run or restart "
-                    f"the service."
+                    f"threshold {block_mb} MB{'; ' + runs if live_runs else ''}). "
+                    f"{advice}"
                 )
             return CompletedEvent(
                 engine=self.engine,
@@ -1760,6 +1834,12 @@ class JsonlSubprocessRunner(BaseRunner):
 
         liveness_warned = False
         prev_diag = None
+        # #1313: a live runner's later turns re-arm the liveness check. Idle
+        # is counted from the turn's start at the earliest, because a turn
+        # can open on a written line before its first stdout frame.
+        in_turn = True
+        turn_armed_at = 0.0
+        armed_turns: Any = None
         # #526 rc20 follow-up: pace ``subprocess.approval_pending`` INFO
         # so the watchdog emits at most once per 30 min while the user
         # deliberates. Tracked as a local rather than on the stream so
@@ -1788,13 +1868,25 @@ class JsonlSubprocessRunner(BaseRunner):
             if prev_diag is None:
                 prev_diag = collect_proc_diag(pid)
 
-            # Liveness stall detection
+            was_in_turn, in_turn = in_turn, _turn_in_flight(stream)
+            turns = getattr(stream.engine_state, "completed_turns", None)
             if (
-                not liveness_warned
-                and stream.last_stdout_at > 0
-                and not stream.did_emit_completed
+                in_turn
+                and stream.did_emit_completed
+                and (not was_in_turn or turns != armed_turns)
             ):
-                idle = time.monotonic() - stream.last_stdout_at
+                # #1313: a new live turn gets its own one-shot warning and a
+                # fresh CPU baseline (the old one would show the previous
+                # turn's work as activity and block the auto-kill). The turn
+                # count also catches a close and reopen within one poll.
+                armed_turns = turns
+                liveness_warned = False
+                turn_armed_at = time.monotonic()
+                prev_diag = collect_proc_diag(pid)
+
+            # Liveness stall detection
+            if not liveness_warned and stream.last_stdout_at > 0 and in_turn:
+                idle = time.monotonic() - max(stream.last_stdout_at, turn_armed_at)
                 if idle >= self._LIVENESS_TIMEOUT_SECONDS:
                     # #526 rc20 follow-up: when the subprocess is awaiting a
                     # user approval on the control channel, emit a paced
@@ -1952,7 +2044,8 @@ class JsonlSubprocessRunner(BaseRunner):
         logger = self.get_logger()
         cmd = [self.command(), *self.build_args(prompt, resume, state=state)]
         payload = self.stdin_payload(prompt, resume, state=state)
-        env = self.env(state=state)
+        # #1120: after env() so agy's own gate-key handling runs first.
+        env = apply_run_env(self.env(state=state), get_run_context())
         logger.info(
             "runner.start",
             engine=self.engine,
@@ -1982,7 +2075,7 @@ class JsonlSubprocessRunner(BaseRunner):
             orphan_pid_starttimes=getattr(state, "orphan_pid_starttimes", None),
             # #1062: a cancelled run never reaches the ``subprocess.exit``
             # line below, so the teardown logs the exit of the process it
-            # stopped. (Claude's runner spawns on its own path.)
+            # stopped. (Claude's runner passes it on its own path, #1194.)
             log_teardown_exit=True,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -2025,7 +2118,9 @@ class JsonlSubprocessRunner(BaseRunner):
             publish_run_stream(stream, proc.pid)
             self.on_spawned(state=state, pid=proc.pid)
 
-            await self._send_payload(proc, payload, logger=logger, resume=resume)
+            await self._send_payload(
+                proc, payload, logger=logger, resume=resume, state=state
+            )
 
             reader_done = anyio.Event()
 
@@ -2061,15 +2156,21 @@ class JsonlSubprocessRunner(BaseRunner):
                     logger,
                     proc.pid,
                 )
-                async for evt in self._iter_jsonl_events(
-                    stdout=proc.stdout,
-                    stream=stream,
-                    state=state,
-                    resume=resume,
-                    logger=logger,
-                    pid=proc.pid,
-                ):
-                    yield evt
+                # #962: close the reader in this task, before teardown, when
+                # the run is closed at a yield (a cancel landing in the bridge,
+                # #614): Codex app-server's reader sends turn/interrupt there.
+                async with contextlib.aclosing(
+                    self._iter_jsonl_events(
+                        stdout=proc.stdout,
+                        stream=stream,
+                        state=state,
+                        resume=resume,
+                        logger=logger,
+                        pid=proc.pid,
+                    )
+                ) as jsonl_events:
+                    async for evt in jsonl_events:
+                        yield evt
                 reader_done.set()
                 # #502 — Close our read end of stderr so drain_stderr
                 # exits even when a child (e.g. an MCP server) inherited

@@ -310,22 +310,24 @@ class TestCronModelReasoning:
         assert c.reasoning == level
 
     def test_cron_antigravity_reasoning_high_accepted(self):
-        """#558 phase 05: agy joins the reasoning engines (low/medium/high)."""
-        c = CronConfig(
-            id="x",
-            schedule="* * * * *",
-            prompt="Hi",
-            engine="antigravity",
-            reasoning="high",
-        )
-        assert c.reasoning == "high"
+        """#558 phase 05: agy joins the reasoning engines; #1475: with
+        `agy --effort`'s own list (low to max), never Codex's ultra."""
+        for level in ("high", "xhigh"):
+            c = CronConfig(
+                id="x",
+                schedule="* * * * *",
+                prompt="Hi",
+                engine="antigravity",
+                reasoning=level,
+            )
+            assert c.reasoning == level
         with pytest.raises(ValidationError, match="allowed values"):
             CronConfig(
                 id="x",
                 schedule="* * * * *",
                 prompt="Hi",
                 engine="antigravity",
-                reasoning="max",
+                reasoning="ultra",
             )
 
     def test_743_reasoning_normalised_to_lower_case(self):
@@ -336,7 +338,7 @@ class TestCronModelReasoning:
 
     @pytest.mark.parametrize(
         ("engine", "level"),
-        [("codex", "max"), ("claude", "minimal"), ("claude", "ultracode")],
+        [("codex", "minimal"), ("claude", "minimal"), ("claude", "ultracode")],
     )
     def test_743_reasoning_rejected_for_explicit_engine(self, engine: str, level: str):
         with pytest.raises(ValidationError, match="allowed values"):
@@ -354,9 +356,38 @@ class TestCronModelReasoning:
                 id="x",
                 schedule="* * * * *",
                 prompt="Hi",
-                engine="opencode",
+                engine="gemini",
                 reasoning="high",
             )
+
+    def test_1519_pi_and_opencode_reasoning(self):
+        """#1519: Pi takes its `--thinking` levels; OpenCode any safe variant."""
+        for engine, level in (("pi", "off"), ("pi", "minimal"), ("opencode", "max")):
+            c = CronConfig(
+                id="x",
+                schedule="* * * * *",
+                prompt="Hi",
+                engine=engine,
+                reasoning=level,
+            )
+            assert c.reasoning == level
+        c = CronConfig(
+            id="x",
+            schedule="* * * * *",
+            prompt="Hi",
+            engine="opencode",
+            reasoning="Custom-Variant",
+        )
+        assert c.reasoning == "custom-variant"
+        for engine, level in (("pi", "ultra"), ("opencode", "-x")):
+            with pytest.raises(ValidationError, match="allowed values"):
+                CronConfig(
+                    id="x",
+                    schedule="* * * * *",
+                    prompt="Hi",
+                    engine=engine,
+                    reasoning=level,
+                )
 
     def test_743_reasoning_engine_unset_uses_global_table(self):
         c = CronConfig(id="x", schedule="* * * * *", prompt="Hi", reasoning="high")

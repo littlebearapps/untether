@@ -17,14 +17,14 @@ Website: [untether.cc](https://untether.cc) · User guides: [help centre](https:
 
 - [Choose a mode](https://github.com/littlebearapps/untether/blob/master/docs/how-to/choose-a-mode.md): Assistant, workspace or handoff workflow
 - [Chat sessions](https://github.com/littlebearapps/untether/blob/master/docs/how-to/chat-sessions.md): Auto-resume and stateless session management
-- [Steer follow-ups](https://github.com/littlebearapps/untether/blob/master/docs/how-to/steer-follow-ups.md): Steer a message into a running Claude Code or Antigravity CLI run, or queue it
+- [Steer follow-ups](https://github.com/littlebearapps/untether/blob/master/docs/how-to/steer-follow-ups.md): Steer a message into a running Claude Code, Antigravity CLI or Codex (app-server) run, or queue it
 - [Cross-environment resume](https://github.com/littlebearapps/untether/blob/master/docs/how-to/cross-environment-resume.md): Pick up terminal sessions from Telegram with /continue
 - [Voice notes](https://github.com/littlebearapps/untether/blob/master/docs/how-to/voice-notes.md): Dictate tasks with Whisper-compatible transcription
 - [File transfer](https://github.com/littlebearapps/untether/blob/master/docs/how-to/file-transfer.md): Upload files to repos, download results back
 - [Forum topics](https://github.com/littlebearapps/untether/blob/master/docs/how-to/topics.md): Map Telegram topics to projects and branches
 - [Projects](https://github.com/littlebearapps/untether/blob/master/docs/how-to/projects.md): Register and manage project aliases
 - [Worktrees](https://github.com/littlebearapps/untether/blob/master/docs/how-to/worktrees.md): Isolated git worktrees for parallel branch work
-- [Interactive approval](https://github.com/littlebearapps/untether/blob/master/docs/how-to/interactive-approval.md): Approve, deny, and discuss tool calls from Telegram (Claude Code; Antigravity CLI's Ask me and Plan first)
+- [Interactive approval](https://github.com/littlebearapps/untether/blob/master/docs/how-to/interactive-approval.md): Approve, deny, and discuss tool calls from Telegram (Claude Code; Antigravity CLI's Ask me and Plan first; Codex on the app-server transport)
 - [Plan mode](https://github.com/littlebearapps/untether/blob/master/docs/how-to/plan-mode.md): Permission modes (on / plan-auto / auto / off) and plan-outline approval
 - [Model and reasoning](https://github.com/littlebearapps/untether/blob/master/docs/how-to/model-reasoning.md): Per-chat model and effort overrides
 - [Cost budgets](https://github.com/littlebearapps/untether/blob/master/docs/how-to/cost-budgets.md): Per-run and daily budget limits, warnings, and Stop at limit
@@ -60,6 +60,8 @@ Website: [untether.cc](https://untether.cc) · User guides: [help centre](https:
 - [Context resolution](https://github.com/littlebearapps/untether/blob/master/docs/reference/context-resolution.md): How Untether resolves project, branch, engine, and session context
 - [Specification](https://github.com/littlebearapps/untether/blob/master/docs/reference/specification.md): Normative behaviour spec
 - [Environment variables](https://github.com/littlebearapps/untether/blob/master/docs/reference/env-vars.md): Env var reference
+- [Errors](https://github.com/littlebearapps/untether/blob/master/docs/reference/errors.md): Recognised engine errors and their recovery hints
+- [Glossary](https://github.com/littlebearapps/untether/blob/master/docs/reference/glossary.md): Terms used across the docs
 - [Plugin API](https://github.com/littlebearapps/untether/blob/master/docs/reference/plugin-api.md): Plugin development API
 - [Triggers](https://github.com/littlebearapps/untether/blob/master/docs/reference/triggers/triggers.md): Webhook and cron trigger reference
 - [Changelog](https://github.com/littlebearapps/untether/blob/master/docs/reference/changelog.md): Version history
@@ -70,6 +72,7 @@ Website: [untether.cc](https://untether.cc) · User guides: [help centre](https:
 - [Claude Code runner](https://github.com/littlebearapps/untether/blob/master/docs/reference/runners/claude/runner.md): Permission modes, plan mode, cost tracking, interactive approvals
 - [Claude stream-json](https://github.com/littlebearapps/untether/blob/master/docs/reference/runners/claude/stream-json-cheatsheet.md): JSONL event shapes for Claude Code
 - [Claude event mapping](https://github.com/littlebearapps/untether/blob/master/docs/reference/runners/claude/untether-events.md): Claude JSONL to Untether event translation
+- [Codex runner](https://github.com/littlebearapps/untether/blob/master/docs/reference/runners/codex/runner.md): exec and app-server transports, approval policies, plan mode
 - [Codex exec-json](https://github.com/littlebearapps/untether/blob/master/docs/reference/runners/codex/exec-json-cheatsheet.md): JSONL event shapes for Codex
 - [Codex event mapping](https://github.com/littlebearapps/untether/blob/master/docs/reference/runners/codex/untether-events.md): Codex JSONL to Untether event translation
 - [OpenCode runner](https://github.com/littlebearapps/untether/blob/master/docs/reference/runners/opencode/runner.md): Supported 1.x CLI, model selection, providers, session IDs

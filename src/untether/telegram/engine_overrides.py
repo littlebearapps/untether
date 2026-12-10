@@ -5,30 +5,60 @@ from typing import Literal
 
 import msgspec
 
+from ..runners.codex_reads import CODEX_REASONING_VOCAB
 from ..runners.run_options import EngineRunOptions
+from ..utils.engine_argv import reasoning_problem
 
 OverrideSource = Literal["topic_override", "chat_default", "default"]
 
 # Fallback for engines without an entry below (they don't support reasoning).
-# #416: no `minimal` — every allowed tuple must only hold levels that have a
-# /config button.
+# #416: every allowed tuple must only hold levels that have a /config button.
 REASONING_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
-REASONING_SUPPORTED_ENGINES = frozenset({"claude", "codex", "antigravity"})
+REASONING_SUPPORTED_ENGINES = frozenset(
+    {"claude", "codex", "antigravity", "pi", "opencode"}
+)
+# #1519: OpenCode's `run --variant` names are provider-specific and there is
+# no list to check against, so any safe token passes (its tuple below is only
+# the suggestions /reasoning and /config show).
+FREE_FORM_REASONING_ENGINES = frozenset({"opencode"})
 
 _ENGINE_REASONING_LEVELS: dict[str, tuple[str, ...]] = {
     "claude": ("low", "medium", "high", "xhigh", "max"),
-    # #416: no model in Codex 0.157.1's catalogue lists `minimal`, and the
-    # server rejects it alongside the default web_search tool. Pinned by
-    # test_codex_cli_schema_drift.py::test_bundled_catalogue_has_no_minimal
-    # (and ::test_listed_models_support_untether_codex_levels).
-    "codex": ("low", "medium", "high", "xhigh"),
-    # #558 (D29): the ceiling for agy's buttons. Its CLI also names `xhigh`
-    # and `max`, but no model accepts them (Pro takes low/high only, gpt-oss
-    # a fixed medium), so /config narrows this per model from a cached
+    # #846: Codex's whole vocabulary (low … ultra, no retired `minimal`,
+    # #416); each model's own levels come from `model/list` via
+    # runners/codex_reads (``codex_reasoning_levels``). Pinned by
+    # test_codex_cli_schema_drift.py (::test_bundled_catalogue_has_no_minimal,
+    # ::test_bundled_levels_are_in_untether_vocabulary).
+    "codex": CODEX_REASONING_VOCAB,
+    # #558 (D29), #1475: the ceiling for agy's buttons is `agy --effort`'s
+    # own list (1.5.25: Gemini 4 Neon and Hydrogen take xhigh, Carbon tops out
+    # at high), and /config narrows it per model from a cached
     # `agy -p /effort` probe. Pinned by test_antigravity_cli_schema_drift.py
     # (::test_effort_values_superset, ::test_default_model_efforts).
-    "antigravity": ("low", "medium", "high"),
+    "antigravity": ("low", "medium", "high", "xhigh", "max"),
+    # #1519: Pi 1.7.0 `--thinking` (VALID_THINKING_LEVELS in its cli/args.js).
+    "pi": ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
+    # #1519: suggestions only (FREE_FORM_REASONING_ENGINES): the effort names
+    # OpenCode 1.19.6's bundled model catalogue uses.
+    "opencode": ("minimal", "low", "medium", "high", "xhigh", "max"),
 }
+
+# What /config offers for agy when the `-p /effort` probe can't answer.
+AGY_FALLBACK_LEVELS: tuple[str, ...] = ("low", "medium", "high")
+
+
+# #846: what the Codex page offers when the catalogue can't be read; every
+# listed model supports these (test_listed_models_support_untether_codex_levels).
+CODEX_FALLBACK_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+_CODEX_CMD = "codex"  # build_runner's command; the read caches key on it
+
+
+def codex_reasoning_levels(model: str | None) -> tuple[str, ...]:
+    """The levels *model* (None: Codex's effective model) lists in the
+    cached catalogue, else the whole vocabulary. Peek only: never spawns."""
+    from ..runners.codex_reads import peek_levels
+
+    return peek_levels(_CODEX_CMD, model) or CODEX_REASONING_VOCAB
 
 
 # Engines whose question buttons need nothing on the host. Antigravity's
@@ -36,12 +66,18 @@ _ENGINE_REASONING_LEVELS: dict[str, tuple[str, ...]] = {
 ASK_QUESTIONS_SUPPORTED_ENGINES = frozenset({"claude"})
 
 
-def ask_questions_supported(engine: str | None, cwd: object = None) -> bool:
+def ask_questions_supported(
+    engine: str | None, cwd: object = None, *, transport: str | None = None
+) -> bool:
     """Capability-driven (#980, D23): Claude always; Antigravity when
     Untether's agy plugin is installed (and, when *cwd*'s ``-p /hooks``
-    check already ran, it passed). Cheap: never runs agy."""
+    check already ran, it passed); Codex on the app-server transport only
+    (#965: Plan mode's ``requestUserInput``; exec never asks). Cheap: never
+    runs agy."""
     if engine in ASK_QUESTIONS_SUPPORTED_ENGINES:
         return True
+    if engine == "codex":
+        return transport == "app-server"
     if engine != "antigravity":
         return False
     from pathlib import Path
@@ -63,17 +99,23 @@ PERMISSION_MODE_SUPPORTED_ENGINES = frozenset(
 )
 
 
-def diff_preview_supported(engine: str | None, cwd: object = None) -> bool:
+def diff_preview_supported(
+    engine: str | None, cwd: object = None, *, transport: str | None = None
+) -> bool:
     """Claude always; Antigravity wherever Ask me can run (#1090): the toggle
     only changes Ask me's approval cards, and Ask me needs the same agy
-    plugin as Ask mode."""
-    return ask_questions_supported(engine, cwd)
+    plugin as Ask mode. Codex on the app-server transport only (#963): exec
+    never asks, so it has no card to show a diff on."""
+    return ask_questions_supported(engine, cwd, transport=transport)
 
 
 # Engines with a subscription-usage footer. Each needs an entry in
 # ``runner_bridge.SUBSCRIPTION_FOOTERS`` (#979): this set also shows the
 # /config → Cost & usage toggle, which does nothing without one.
-SUBSCRIPTION_USAGE_SUPPORTED_ENGINES = frozenset({"claude", "antigravity"})
+SUBSCRIPTION_USAGE_SUPPORTED_ENGINES = frozenset({"claude", "antigravity", "codex"})
+
+# #423: the per-chat Web search setting (Codex's `web_search` key).
+WEB_SEARCH_SUPPORTED_ENGINES = frozenset({"codex"})
 
 API_COST_SUPPORTED_ENGINES = frozenset({"claude", "opencode", "gemini", "amp"})
 
@@ -94,6 +136,7 @@ class EngineOverrides(msgspec.Struct, forbid_unknown_fields=False):
     budget_enabled: bool | None = None
     budget_auto_cancel: bool | None = None
     loop_enabled: bool | None = None
+    web_search: bool | None = None
 
 
 def with_override(
@@ -170,6 +213,7 @@ def normalize_overrides(overrides: EngineOverrides | None) -> EngineOverrides | 
     budget_enabled = overrides.budget_enabled
     budget_auto_cancel = overrides.budget_auto_cancel
     loop_enabled = overrides.loop_enabled
+    web_search = overrides.web_search
     if (
         model is None
         and reasoning is None
@@ -182,6 +226,7 @@ def normalize_overrides(overrides: EngineOverrides | None) -> EngineOverrides | 
         and budget_enabled is None
         and budget_auto_cancel is None
         and loop_enabled is None
+        and web_search is None
     ):
         return None
     return EngineOverrides(
@@ -196,6 +241,7 @@ def normalize_overrides(overrides: EngineOverrides | None) -> EngineOverrides | 
         budget_enabled=budget_enabled,
         budget_auto_cancel=budget_auto_cancel,
         loop_enabled=loop_enabled,
+        web_search=web_search,
     )
 
 
@@ -262,6 +308,11 @@ def merge_overrides(
         loop_enabled = topic.loop_enabled
     elif chat is not None:
         loop_enabled = chat.loop_enabled
+    web_search = None
+    if topic is not None and topic.web_search is not None:
+        web_search = topic.web_search
+    elif chat is not None:
+        web_search = chat.web_search
     return normalize_overrides(
         EngineOverrides(
             model=model,
@@ -275,6 +326,7 @@ def merge_overrides(
             budget_enabled=budget_enabled,
             budget_auto_cancel=budget_auto_cancel,
             loop_enabled=loop_enabled,
+            web_search=web_search,
         )
     )
 
@@ -321,6 +373,14 @@ def supports_reasoning(engine: str) -> bool:
     return engine in REASONING_SUPPORTED_ENGINES
 
 
+def reasoning_level_allowed(engine: str, level: str) -> bool:
+    """Engine-wide check of a level (Codex's per-model narrowing is separate).
+    #1519: OpenCode takes any safe token as a provider-specific variant."""
+    if engine in FREE_FORM_REASONING_ENGINES:
+        return reasoning_problem(level) is None
+    return level in allowed_reasoning_levels(engine)
+
+
 def drop_unsupported_reasoning(
     engine: str, options: EngineRunOptions | None
 ) -> EngineRunOptions | None:
@@ -338,7 +398,11 @@ def drop_unsupported_reasoning(
         return options
     if not supports_reasoning(engine):
         return options
-    if options.reasoning in allowed_reasoning_levels(engine):
+    if (
+        options.reasoning in codex_reasoning_levels(options.model)
+        if engine == "codex"
+        else reasoning_level_allowed(engine, options.reasoning)
+    ):
         return options
     return replace(options, reasoning=None, ignored_reasoning=options.reasoning)
 
@@ -390,7 +454,13 @@ def get_engine_default_model(engine: str) -> str | None:
         except (OSError, json.JSONDecodeError, TypeError):
             return None
         return None
-    # claude/codex/gemini auto-route; amp derives from mode — no stable
+    if engine == "codex":
+        # #846/#1360: Codex's own config/read + model/list, if a read is
+        # cached (page open, /usage, warm-up). Never spawns on a label.
+        from ..runners.codex_reads import peek_effective_model
+
+        return peek_effective_model(_CODEX_CMD, None)
+    # claude/gemini auto-route; amp derives from mode — no stable
     # settings-file source, keep the static hint. antigravity: agy's own
     # settings file is never read (D33), so the static hint too.
     return None
@@ -413,4 +483,24 @@ def get_engine_default_reasoning(engine: str) -> str | None:
                 return level
         except (OSError, json.JSONDecodeError, KeyError, TypeError):
             return None
+    if engine == "codex":
+        from ..runners.codex_reads import peek_catalogue
+
+        catalogue = peek_catalogue(_CODEX_CMD)
+        return codex_default_level(catalogue, None) if catalogue else None
     return None
+
+
+def codex_default_level(catalogue: object, model: str | None) -> str | None:
+    """#846: Codex's default for *model* (None: the effective model) — the
+    config's ``model_reasoning_effort`` when the model lists it, else the
+    model's ``defaultReasoningEffort``."""
+    from ..runners.codex_reads import CodexCatalogue, effective_model
+
+    if not isinstance(catalogue, CodexCatalogue):
+        return None
+    info = catalogue.models.get(model or effective_model(catalogue) or "")
+    if info is None:
+        return None
+    effort = catalogue.config.effort if catalogue.config else None
+    return effort if effort in info.levels else info.default_level

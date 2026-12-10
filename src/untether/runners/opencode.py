@@ -42,6 +42,7 @@ from ..model import (
     UntetherEvent,
 )
 from ..runner import (
+    ERROR_EXPLAINED_KEY,
     PRESPAWN_BLOCKED_KEY,
     JsonlSubprocessRunner,
     ResumeTokenMixin,
@@ -52,6 +53,13 @@ from ..runner import (
 )
 from ..schemas import opencode as opencode_schema
 from ..utils import engine_argv
+from ..utils.env_policy import (
+    NETWORK_ENV_NAMES,
+    filtered_env,
+    load_env_extras,
+    log_dropped_once,
+    log_user_extensions_once,
+)
 from ..utils.paths import relativize_path
 from .run_options import get_run_options
 from .tool_actions import tool_input_path, tool_kind_and_title
@@ -59,6 +67,63 @@ from .tool_actions import tool_input_path, tool_kind_and_title
 logger = get_logger(__name__)
 
 ENGINE: EngineId = "opencode"
+
+# #1241 (D1): provider credential names that don't end in ``_API_KEY``
+# (those pass by suffix in ``OpenCodeRunner.env``). Snapshot taken
+# 2026-11-18 from opencode-ai 1.19.6: the 34 non-suffix ``env`` names in
+# its bundled models.dev provider catalogue, plus the names its Bedrock /
+# Vertex / SAP AI Core loaders read directly (AWS_PROFILE ... AICORE_*).
+# Refresh with each OpenCode drift check; anything missing goes in
+# ``[security] env_extra_allow``.
+_OPENCODE_PROVIDER_ENV: tuple[str, ...] = (
+    "ABLIT_KEY",
+    "AICORE_SERVICE_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_REGION",
+    "AWS_SECRET_ACCESS_KEY",
+    "AZURE_COGNITIVE_SERVICES_RESOURCE_NAME",
+    "AZURE_RESOURCE_NAME",
+    "BAILING_API_TOKEN",
+    "CLARIFAI_PAT",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_GATEWAY_ID",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "DIGITALOCEAN_ACCESS_TOKEN",
+    "FRIENDLI_TOKEN",
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_VERTEX_LOCATION",
+    "GOOGLE_VERTEX_PROJECT",
+    "HF_TOKEN",
+    "INFOMANIAK_PRODUCT_ID",
+    "MODAL_PROXY_TOKEN",
+    "NEON_AI_GATEWAY_BASE_URL",
+    "NEON_AI_GATEWAY_TOKEN",
+    "RUNINFRA_GATEWAY_KEY",
+    "SNOWFLAKE_ACCOUNT",
+    "SNOWFLAKE_CORTEX_PAT",
+    "SUBMODEL_INSTAGEN_ACCESS_KEY",
+    "WATSONX_AI_APIKEY",
+    "WATSONX_AI_PROJECT_ID",
+    "ZENIFRA_AI_KEY",
+    # read by the provider loaders, not listed in the catalogue
+    "AWS_PROFILE",
+    "AWS_SESSION_TOKEN",
+    "AWS_DEFAULT_REGION",
+    "GCP_PROJECT",
+    "GCLOUD_PROJECT",
+    "VERTEX_LOCATION",
+    "AICORE_RESOURCE_GROUP",
+    "AICORE_DEPLOYMENT_ID",
+)
+# #1241 (D3): proxies/CA (OpenCode 1.x honours HTTP(S)_PROXY, NO_PROXY and
+# NODE_EXTRA_CA_CERTS; the last already passes by the NODE_ prefix).
+_OPENCODE_ENV_EXTRAS: tuple[str, ...] = (*_OPENCODE_PROVIDER_ENV, *NETWORK_ENV_NAMES)
+_OPENCODE_ENV_PREFIXES: tuple[str, ...] = ("OPENCODE_",)
 
 _RESUME_RE = re.compile(
     r"(?im)^\s*`?opencode(?:\s+run)?\s+(?:--session|-s)\s+(?P<token>ses_[A-Za-z0-9]+)`?\s*$"
@@ -72,6 +137,16 @@ _RESUME_RE = re.compile(
 # control (environment, cwd, cancel, stall watchdog), so only the 1.x CLI
 # (npm ``opencode-ai``) is supported until a v2 adapter is built.
 _SUPPORTED_MAJOR = 1
+
+# #1384: ``opencode run`` rejects every ``ask`` permission by itself (#969).
+# The tool then fails with OpenCode's PermissionRejectedError text, and the
+# permission and its patterns appear only in the stderr warning line.
+_PERMISSION_REJECTED_PREFIX = (
+    "The user rejected permission to use this specific tool call"
+)
+_PERMISSION_STDERR_RE = re.compile(
+    r"permission requested: (?P<permission>\S+) \((?P<patterns>.*)\); auto-rejecting"
+)
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 _VERSION_PROBE_TIMEOUT_S = 10.0
 _VERSION_CACHE: dict[tuple[str, float], str | None] = {}
@@ -178,8 +253,48 @@ class OpenCodeStreamState:
     session_id: str | None = None
     emitted_started: bool = False
     saw_step_finish: bool = False
+    # #1384: a tool call failed because ``opencode run`` auto-rejected its
+    # permission; ``rejected_permission`` names it when stderr said which.
+    permission_rejected: bool = False
+    rejected_permission: str | None = None
+    # #1518: the chat's ``/model`` override for this run, if any.
+    model_override: str | None = None
     accumulated_cost: float = 0.0
     accumulated_tokens: dict[str, int] = field(default_factory=dict)
+
+
+def _permission_rejected_completed(
+    state: OpenCodeStreamState,
+    *,
+    resume: ResumeToken | None,
+    usage: dict[str, Any] | None,
+) -> CompletedEvent | None:
+    """#1384: the run ended on an auto-rejected permission with no text, so
+    say what happened instead of passing OpenCode's "The user rejected"
+    wording off as the answer. None when that isn't the case."""
+    if state.last_text or not state.permission_rejected:
+        return None
+    what = f" for {state.rejected_permission}" if state.rejected_permission else ""
+    message = (
+        f"OpenCode needed permission{what}, and `opencode run` rejects "
+        "permission requests automatically, so that tool call did not run. "
+        "To allow it, add a rule to the `permission` settings in the "
+        "project's `opencode.json`."
+    )
+    logger.info(
+        "opencode.permission.auto_rejected",
+        session_id=state.session_id,
+        permission=state.rejected_permission,
+    )
+    return CompletedEvent(
+        engine=ENGINE,
+        ok=False,
+        answer=message,
+        resume=resume,
+        error=message,
+        # #1439: the message names the fix; resending is rejected the same way.
+        usage={**(usage or {}), ERROR_EXPLAINED_KEY: True},
+    )
 
 
 def _action_event(
@@ -275,6 +390,26 @@ def _normalize_tool_title(
     return title
 
 
+def _patch_changes(metadata: Any) -> list[dict[str, str]]:
+    """#1520: ``apply_patch`` lists the files it touched natively in
+    ``state.metadata.files`` (``filePath``, ``type`` add/update/move/delete,
+    ``movePath`` for a move). Empty for any other tool or a failed patch."""
+    files = metadata.get("files") if isinstance(metadata, dict) else None
+    if not isinstance(files, list):
+        return []
+    changes: list[dict[str, str]] = []
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("movePath") or entry.get("filePath")
+        kind = entry.get("type")
+        if isinstance(path, str) and path:
+            changes.append(
+                {"path": path, "kind": kind if isinstance(kind, str) else "update"}
+            )
+    return changes
+
+
 def _extract_tool_action(part: dict[str, Any]) -> Action | None:
     """Extract an Action from an OpenCode tool_use part."""
     state = part.get("state") or {}
@@ -291,9 +426,13 @@ def _extract_tool_action(part: dict[str, Any]) -> Action | None:
         tool_input = {}
 
     kind, title = _tool_kind_and_title(tool_name, tool_input)
+    changes = _patch_changes(state.get("metadata")) if kind == "file_change" else []
 
     state_title = state.get("title")
-    if isinstance(state_title, str) and state_title:
+    if changes:
+        # #1520: the state title is "Success. Updated the following files: …".
+        title = ", ".join(relativize_path(change["path"]) for change in changes)
+    elif isinstance(state_title, str) and state_title:
         title = _normalize_tool_title(state_title, tool_input=tool_input)
 
     detail: dict[str, Any] = {
@@ -302,7 +441,9 @@ def _extract_tool_action(part: dict[str, Any]) -> Action | None:
         "callID": call_id,
     }
 
-    if kind == "file_change":
+    if changes:
+        detail["changes"] = changes
+    elif kind == "file_change":
         path = tool_input.get("file_path") or tool_input.get("filePath")
         if path:
             detail["changes"] = [{"path": path, "kind": "update"}]
@@ -389,6 +530,8 @@ def translate_opencode_event(
                 if error is not None:
                     detail["error"] = error
                     state.last_tool_error = str(error)
+                    if str(error).startswith(_PERMISSION_REJECTED_PREFIX):
+                        state.permission_rejected = True
                 detail["exit_code"] = exit_code
 
                 state.pending_actions.pop(action.id, None)
@@ -438,6 +581,11 @@ def translate_opencode_event(
                     resume = ResumeToken(engine=ENGINE, value=state.session_id)
 
                 usage = _build_usage(state)
+                rejected = _permission_rejected_completed(
+                    state, resume=resume, usage=usage
+                )
+                if rejected is not None:
+                    return [rejected]
                 # When OpenCode handles errors internally (e.g. file not
                 # found), it may complete normally with no Text events.
                 # Fall back to the last tool error message.
@@ -485,13 +633,36 @@ def translate_opencode_event(
                 session_id=state.session_id,
                 error=str(message),
             )
+            answer = state.last_text or str(message)
+            usage = None
+            # #1518: OpenCode 1.19 reports an unknown model as a bare
+            # UnknownError ("Unexpected server error"); the provider's
+            # ProviderModelNotFoundError only reaches its own log. The hint
+            # goes in the answer so the card shows it as text, not in the
+            # error's code block.
+            # Only before the model has produced anything: a mid-run
+            # UnknownError on a working model keeps the send-again hint.
+            if (
+                state.model_override
+                and not state.last_text
+                and not state.saw_step_finish
+                and isinstance(raw_message, dict)
+                and raw_message.get("name") == "UnknownError"
+            ):
+                answer += (
+                    f"\n\nIf the model `{state.model_override}` is the cause, "
+                    "check the id with `opencode models` on the host; "
+                    "`/model clear` goes back to the default."
+                )
+                usage = {ERROR_EXPLAINED_KEY: True}
             return [
                 CompletedEvent(
                     engine=ENGINE,
                     ok=False,
-                    answer=state.last_text or str(message),
+                    answer=answer,
                     resume=resume,
                     error=str(message),
+                    usage=usage,
                 )
             ]
 
@@ -594,6 +765,14 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             args.append(
                 engine_argv.joined("--model", engine_argv.check_model(str(model)))
             )
+        if run_options is not None and run_options.reasoning:
+            # #1519: provider-specific effort (`run --variant`); not
+            # `--thinking`, which only shows thinking blocks.
+            args.append(
+                engine_argv.joined(
+                    "--variant", engine_argv.check_reasoning(run_options.reasoning)
+                )
+            )
         args.extend(["--", prompt])
         return args
 
@@ -607,7 +786,24 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         return None
 
     def new_state(self, prompt: str, resume: ResumeToken | None) -> OpenCodeStreamState:
-        return OpenCodeStreamState()
+        run_options = get_run_options()
+        return OpenCodeStreamState(
+            model_override=run_options.model if run_options is not None else None
+        )
+
+    def env(self, *, state: Any) -> dict[str, str] | None:
+        """#1241: the allowlisted env, not Untether's whole service env.
+        OpenCode 1.x has no native env filter for its shell tool or MCP
+        servers. Its login (auth.json) is found via HOME / XDG_DATA_HOME."""
+        user_exact, user_prefix = load_env_extras()
+        log_user_extensions_once(user_exact, user_prefix)
+        api_keys = [k for k in os.environ if k.endswith("_API_KEY")]  # D1 suffix rule
+        env = filtered_env(
+            extra_allow=(*user_exact, *_OPENCODE_ENV_EXTRAS, *api_keys),
+            extra_prefix=(*user_prefix, *_OPENCODE_ENV_PREFIXES),
+        )
+        log_dropped_once(ENGINE, os.environ, env)
+        return env
 
     def start_run(
         self,
@@ -618,6 +814,19 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     ) -> None:
         pass
 
+    def on_stderr_line(self, line: str, *, state: Any, proc: Any) -> None:
+        """#1384: remember which permission ``opencode run`` auto-rejected."""
+        if not isinstance(state, OpenCodeStreamState):
+            return
+        match = _PERMISSION_STDERR_RE.search(line)
+        if match is None:
+            return
+        permission = match.group("permission").replace("`", "")
+        patterns = match.group("patterns").replace("`", "").strip()
+        state.rejected_permission = (
+            f"`{permission}` (`{patterns}`)" if patterns else f"`{permission}`"
+        )
+
     def invalid_json_events(
         self,
         *,
@@ -625,7 +834,7 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         line: str,
         state: OpenCodeStreamState,
     ) -> list[UntetherEvent]:
-        message = "invalid JSON from opencode; ignoring line"
+        message = "Skipped a line from opencode that Untether couldn't read"
         return [self.note_event(message, state=state, detail={"line": raw})]
 
     def translate(
@@ -644,6 +853,8 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             model = run_options.model
         if model is not None:
             meta = {"model": str(model)}
+        if run_options is not None and run_options.reasoning:
+            meta = {**(meta or {}), "effort": run_options.reasoning}
 
         return translate_opencode_event(
             data,
@@ -673,7 +884,9 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 )
                 return [
                     self.note_event(
-                        f"opencode emitted unsupported event: {event_type}",
+                        # #1439: neutral wording; the type name is still shown.
+                        "Skipped an OpenCode event this Untether doesn't"
+                        f" know: {event_type}",
                         state=state,
                     )
                 ]
@@ -755,6 +968,12 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             ]
 
         if state.saw_step_finish:
+            usage = _build_usage(state)
+            rejected = _permission_rejected_completed(
+                state, resume=found_session, usage=usage
+            )
+            if rejected is not None:
+                return [rejected]
             answer = state.last_text or state.last_tool_error or ""
             return [
                 CompletedEvent(
@@ -762,7 +981,7 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     ok=True,
                     answer=answer,
                     resume=found_session,
-                    usage=_build_usage(state),
+                    usage=usage,
                 )
             ]
 
@@ -842,4 +1061,6 @@ BACKEND = EngineBackend(
     id="opencode",
     build_runner=build_runner,
     install_cmd="npm install -g opencode-ai@1",
+    # #417: tokens are per run; the ledger keeps the session total.
+    usage_scope={"tokens": "per_run"},
 )

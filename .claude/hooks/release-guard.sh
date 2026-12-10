@@ -4,6 +4,8 @@
 # `gh release create`. Merging the dev→master release PR is allowed only via
 # `gh pr merge <n>` with green CI, and always asks Nathan to confirm (#917).
 # Asks before restarting a non-dev Untether service.
+# Also closes the sibling paths to a master merge (#917): gh aliases, retargeting
+# a PR onto master, curl/wget writes to the GitHub API, and reading the gh token.
 # Feature branch pushes are ALLOWED.
 # Registered in .claude/settings.json (#915).
 # DO NOT MODIFY — protected by release-guard-protect.sh
@@ -72,20 +74,6 @@ if echo "$COMMAND" | grep -qPi '\bgit\b.*\bpush\b' && \
     REASON="git push of a version tag is blocked. Tags are created by auto-tag-on-master.yml."
   fi
 
-  # No explicit branch target — check if current branch is master/main
-  if [ "$BLOCKED" = false ]; then
-    PUSH_ARGS=$(echo "$COMMAND" | grep -oP '(?i)\bpush\b\K[^;&|]*' | head -1 || true)
-    PUSH_NOFLAG=$(echo "$PUSH_ARGS" | sed -E 's/(^|\s)--?[a-zA-Z][a-zA-Z0-9_-]*//g' | xargs)
-    PUSH_BRANCH=$(echo "$PUSH_NOFLAG" | awk '{print $2}')
-
-    if [ -z "$PUSH_BRANCH" ] || [ "$PUSH_BRANCH" = "HEAD" ]; then
-      CURRENT=$(git branch --show-current 2>/dev/null || echo "")
-      if [ "$CURRENT" = "master" ] || [ "$CURRENT" = "main" ]; then
-        BLOCKED=true
-        REASON="git push on master/main without explicit feature branch target is blocked. Use: git push -u origin <feature-branch>"
-      fi
-    fi
-  fi
 fi
 
 # ── git tag with version arg ─────────────────────────────────────
@@ -118,6 +106,300 @@ if echo "$COMMAND" | grep -qPi '\bgh\s+api\s+graphql\b' && \
    echo "$COMMAND" | grep -qPi '\b(mergePullRequest|enablePullRequestAutoMerge|mergeBranch|createRef|updateRefs?|deleteRef|createRelease|updateRelease)\b'; then
   BLOCKED=true
   REASON="gh api graphql merge, release or ref mutations are blocked. Use gh pr merge <number>."
+fi
+
+# Retargeting a PR onto master through GraphQL (the query is quoted text, so
+# this one matches keywords like the check above).
+if echo "$COMMAND" | grep -qPi '\bgh\s+api\s+graphql\b' && \
+   echo "$COMMAND" | grep -qP '\bupdatePullRequest\b' && \
+   echo "$COMMAND" | grep -qP '\bbaseRefName\b'; then
+  BLOCKED=true
+  REASON="Changing a PR's base branch through gh api graphql is blocked. Open the dev→master release PR with /pr-main instead."
+fi
+
+# ── Sibling paths to a master merge (#917, round 6) ──────────────
+#
+# The checks above match keywords anywhere in the command, so they also fire
+# on text that only mentions them. The checks below match structure instead:
+# STRUCT_COMMAND is the command with quoted free text blanked, and CMD_POS
+# anchors a match to the start of a simple command (after `;`, `&&`, `|`,
+# `$(`, env assignments or a wrapper such as `direnv exec .`).
+
+# Single-quoted strings, and double-quoted strings with no command
+# substitution, become "" — unless they are one plain word (a branch, URL or
+# field=value), which is kept bare so `--base "master"` still matches. A
+# double-quoted string holding `$(` or a backtick is kept, because it runs.
+# Heredoc bodies are dropped the same way — including the usual
+# `--body "$(cat <<'EOF' … EOF)"` — unless the delimiter is unquoted and the
+# body holds a substitution. An unterminated quote or heredoc keeps the rest
+# as-is (fail towards detection).
+struct_command() {
+  awk -v sq="'" '
+    function word(b) {  # one plain word stays bare; anything else is blanked
+      if (b ~ /^[A-Za-z0-9_.\/:=@%+,?&#~{}-]+$/) { gsub(/&/, "_", b); return b }
+      return "\"\""
+    }
+    function hd_op(s, k,    q, e) {  # k is just past "<<"; returns the index after the delimiter word, 0 if none
+      H_DASH = 0; H_QUOTED = 0; H_DELIM = ""
+      if (substr(s, k, 1) == "-") { H_DASH = 1; k++ }
+      while (substr(s, k, 1) == " " || substr(s, k, 1) == "\t") k++
+      q = substr(s, k, 1)
+      if (q == sq || q == "\"") {
+        e = index(substr(s, k + 1), q)
+        if (e < 2) return 0
+        H_QUOTED = 1; H_DELIM = substr(s, k + 1, e - 1); return k + e + 1
+      }
+      if (q == "\\") { H_QUOTED = 1; k++ }
+      if (!match(substr(s, k), /^[A-Za-z0-9_]+/)) return 0
+      H_DELIM = substr(s, k, RLENGTH); return k + RLENGTH
+    }
+    function hd_body(s, p,    e, line, t) {  # p is the first body char; sets H_BODY, returns the index after the end line, 0 if none
+      H_BODY = ""
+      while (p <= length(s)) {
+        e = index(substr(s, p), "\n")
+        line = (e ? substr(s, p, e - 1) : substr(s, p))
+        t = line; if (H_DASH) sub(/^\t+/, "", t)
+        if (t == H_DELIM) return p + length(line)
+        H_BODY = H_BODY line "\n"
+        if (!e) return 0
+        p += e
+      }
+      return 0
+    }
+    function hd_runs() { return !H_QUOTED && (index(H_BODY, "$(") || index(H_BODY, "`")) }
+    function cat_heredoc(s, j,    k, a) {  # length of a `$(cat <<EOF … EOF)` unit starting at j, 0 if it is not one
+      k = j + 2
+      while (substr(s, k, 1) == " ") k++
+      if (substr(s, k, 3) != "cat") return 0
+      k += 3
+      while (substr(s, k, 1) == " ") k++
+      if (substr(s, k, 2) != "<<" || substr(s, k, 3) == "<<<") return 0
+      k = hd_op(s, k + 2)
+      if (!k) return 0
+      while (substr(s, k, 1) == " ") k++
+      if (substr(s, k, 1) != "\n") return 0
+      a = hd_body(s, k + 1)
+      if (!a) return 0
+      while (a <= length(s) && index(" \t\n", substr(s, a, 1))) a++
+      if (substr(s, a, 1) != ")") return 0
+      return a - j + 1
+    }
+    function strip(s,    n, out, i, c, j, d, e, body, keep, closed, h, a, pend, pdash, pquoted, pdelim) {
+      n = length(s); out = ""; i = 1; pend = 0
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "\\") { out = out substr(s, i, 2); i += 2; continue }
+        if (c == "<" && !pend && substr(s, i, 2) == "<<" && substr(s, i, 3) != "<<<") {
+          j = hd_op(s, i + 2)
+          if (j) {
+            pend = 1; pdash = H_DASH; pquoted = H_QUOTED; pdelim = H_DELIM
+            out = out "<<" H_DELIM; i = j; continue
+          }
+        }
+        if (c == "\n" && pend) {
+          pend = 0; H_DASH = pdash; H_QUOTED = pquoted; H_DELIM = pdelim
+          a = hd_body(s, i + 1)
+          if (!a) { out = out substr(s, i); break }
+          out = out "\n" (hd_runs() ? H_BODY : "")
+          i = a; continue
+        }
+        if (c == sq) {
+          e = index(substr(s, i + 1), sq)
+          if (!e) { out = out substr(s, i); break }
+          out = out word(substr(s, i + 1, e - 1)); i += e + 1; continue
+        }
+        if (c == "\"") {
+          j = i + 1; body = ""; keep = 0; closed = 0
+          while (j <= n) {
+            d = substr(s, j, 1)
+            if (d == "\"") { closed = 1; break }
+            if (d == "\\") { body = body substr(s, j, 2); j += 2; continue }
+            if (d == "`") keep = 1
+            if (d == "$" && substr(s, j + 1, 1) == "(") {
+              h = cat_heredoc(s, j)
+              if (h) {
+                if (hd_runs()) { keep = 1; body = body substr(s, j, h) }
+                j += h; continue
+              }
+              keep = 1
+            }
+            body = body d; j++
+          }
+          if (!closed) { out = out substr(s, i); break }
+          out = out (keep ? " " strip(body) " " : word(body))
+          i = j + 1; continue
+        }
+        out = out c; i++
+      }
+      return out
+    }
+    { s = (NR == 1 ? "" : s "\n") $0 }
+    END { printf "%s", strip(s) }'
+}
+
+# True unless the value is a literal branch name other than master/main. A
+# value the hook can't read ($VAR, blanked quotes, @file) counts as master.
+base_is_protected() {
+  [[ ! "$1" =~ ^[A-Za-z0-9_./-]+$ ]] || [[ "$1" =~ ^(refs/heads/)?(master|main)$ ]]
+}
+
+CMD_POS='(?:^|[;&|(){`])\s*(?:(?:[A-Za-z_]\w*=\S*|env|command|exec|builtin|sudo|time|nohup|nice|then|do|else|!|timeout\s+\S+|xargs(?:\s+-\S+)*|direnv\s+exec\s+\S+)\s+)*'
+GH_POS="${CMD_POS}(?:[\\w./~-]*/)?gh"
+# The rest of one simple command: up to the next `;`, `&` or `|`, stepping over
+# `$(…)` and backtick substitutions so a pipe inside one doesn't end it early.
+SEG_TAIL='(?:\$\([^()]*(?:\([^()]*\)[^()]*)*\)|`[^`]*`|[^;&|])*'
+
+# A command that hands a quoted string to another shell (`bash -c '…'`, `eval`,
+# `ssh host '…'`, `xargs`, `bash <<EOF`) runs that string, so its quotes are
+# treated as command separators and nothing is blanked. Computed for every
+# command: the settings-file and restart checks below use it too (#940).
+if printf '%s' "$COMMAND" | grep -qP -- "${CMD_POS}(?:(?:ba|z|da|k)?sh\\s+(?:-\\w+\\s+)*-\\w*c\\b|(?:ba|z|da|k)?sh\\b[^;&|]*<<|eval\\b|ssh(?![\\w-])|su\\s[^;&|]*-c\\b|xargs\\b|watch\\b|parallel\\b)"; then
+  STRUCT_COMMAND=$(printf '%s' "$COMMAND" | tr "\"'" ';;')
+else
+  STRUCT_COMMAND=$(printf '%s' "$COMMAND" | struct_command)
+fi
+
+# None of this applies to a command that never mentions gh, curl or wget, so
+# those skip the extra work.
+if [[ "$COMMAND" =~ (^|[^A-Za-z0-9_])(gh|curl|wget|push|git)([^A-Za-z0-9_]|$) ]]; then
+  # 0. git push names its target (#1390, #1236). Every `git … push` in command
+  #    position must give at least one ref, and every ref must be a literal
+  #    branch or refspec other than HEAD/@; a bare push, a $VAR or a blanked
+  #    quote is denied. The hook's cwd is never trusted (cd, git -C, GIT_DIR,
+  #    sh -c all move the push elsewhere), and quoted text that only mentions
+  #    push is blanked, so it doesn't count. master/main targets are denied by
+  #    the keyword checks above.
+  #    Git aliases can hide a push: setting one is denied, and an existing alias
+  #    that expands to push is read as push.
+  if printf '%s' "$STRUCT_COMMAND" | grep -qP -- '\bgit\b[^;&|]*\s-c\s*alias\.|\bgit\b[^;&|]*\bconfig\b[^;&|]*\balias\.'; then
+    BLOCKED=true
+    REASON="Setting a git alias is blocked: an alias can hide a push from this guard. Run the full git command instead."
+  fi
+  PUSH_VERBS=push
+  while IFS= read -r ALIAS_LINE; do
+    ALIAS_NAME=${ALIAS_LINE%% *}
+    ALIAS_NAME=${ALIAS_NAME#alias.}
+    [[ "$ALIAS_NAME" =~ ^[A-Za-z0-9_.-]+$ ]] && PUSH_VERBS="$PUSH_VERBS|$(printf '%s' "$ALIAS_NAME" | sed 's/[.]/\\./g')"
+  done <<< "$(git config --get-regexp '^alias\.' 2>/dev/null | grep -P '^\S+\s.*\bpush\b' || true)"
+  PUSH_SEGS=$(printf '%s' "$STRUCT_COMMAND" | grep -oP -- "${CMD_POS}(?:(?:eval|env(?:\\s+(?:-\\S+(?:\\s+[^\\s;&|-]\\S*)?|[A-Za-z_]\\w*=\\S*))*)\\s+)*(?:[\\w./~-]*/)?git(?:\\s+-\\S+(?:\\s+[^\\s;&|-]\\S*)?)*?\\s+\\K(?:${PUSH_VERBS})\\b${SEG_TAIL}" || true)
+  while IFS= read -r PUSH_ARGS; do
+    [ -n "$PUSH_ARGS" ] || continue
+    # Drop redirections (2>&1 ends the segment at `&`), flags (and the value
+    # of the ones that take one), then quotes.
+    PUSH_NOFLAG=$(printf '%s\n' "$PUSH_ARGS" | sed -E 's/(^|\s)[0-9]*[<>]+\S*//g; s/(^|\s)(-o|--push-option|--repo|--receive-pack|--exec)(\s+|=)\S+//g; s/(^|\s)--?[a-zA-Z][a-zA-Z0-9_=-]*//g' | tr -d "'\"")
+    read -r -a PUSH_WORDS <<< "$PUSH_NOFLAG"
+    # A push through an alias skips the master/tag keyword checks: deny it.
+    if [ "${PUSH_WORDS[0]:-}" != "push" ]; then
+      BLOCKED=true
+      REASON="git push through an alias is blocked: run git push -u origin <feature-branch> directly."
+    fi
+    if [ "${#PUSH_WORDS[@]}" -lt 3 ]; then
+      BLOCKED=true
+      REASON="git push must name its branch: use git push -u origin <feature-branch> (no bare push, HEAD, @ or variable target)."
+    fi
+    for PUSH_REF in "${PUSH_WORDS[@]:2}"; do
+      if [[ ! "$PUSH_REF" =~ ^\+?[A-Za-z0-9_./:-]+$ ]] || [[ "$PUSH_REF" =~ ^\+?(HEAD|@)$ ]]; then
+        BLOCKED=true
+        REASON="git push must name its branch: use git push -u origin <feature-branch> (no bare push, HEAD, @ or variable target)."
+      fi
+    done
+  done <<< "$PUSH_SEGS"
+  # Fail closed: more git+push words in the blanked command than pushes found
+  # in command position means one was missed (if/while, nice -n, \git, …).
+  PUSH_KW=$(printf '%s' "$STRUCT_COMMAND" | grep -oP -- "\\bgit\\b(?:\\s+-\\S+(?:\\s+[^\\s;&|-]\\S*)?)*\\s+(?!stash\\b)[^;&|]*?\\b(?:${PUSH_VERBS})\\b" | wc -l || true)
+  if [ "$PUSH_KW" -gt "$(printf '%s' "$PUSH_SEGS" | grep -c . || true)" ]; then
+    BLOCKED=true
+    REASON="git push blocked: the guard couldn't read this push. Run it on its own: git push -u origin <feature-branch>"
+  fi
+
+  # Everything below is about gh, curl and wget only.
+  if [[ "$COMMAND" =~ (^|[^A-Za-z0-9_])(gh|curl|wget)([^A-Za-z0-9_]|$) ]]; then
+
+  # 1. gh aliases. An alias set in one command and used in the next hides a merge
+  #    or release from every check here. Setting one is never needed.
+  if printf '%s' "$STRUCT_COMMAND" | grep -qP -- "${GH_POS}\\s+alias\\s+(set|import)\\b"; then
+    BLOCKED=true
+    REASON="gh alias set/import is blocked: an alias can hide a merge or release command from this guard. Run the full gh command instead."
+  fi
+
+  #    Using an alias that already exists (set by hand, or in gh's config.yml):
+  #    look the name up and refuse when it expands to something the checks above
+  #    would want to see. Harmless aliases (`co` → `pr checkout`) pass.
+  if printf '%s' "$STRUCT_COMMAND" | grep -qP -- "${GH_POS}\\s"; then
+    while IFS= read -r ALIAS_LINE; do
+      case "$ALIAS_LINE" in '' | ' '* | $'\t'*) continue ;; esac  # body of a multi-line expansion
+      [[ "$ALIAS_LINE" == *": "* ]] || continue
+      ALIAS_NAME=${ALIAS_LINE%%: *}
+      ALIAS_EXP=${ALIAS_LINE#*: }
+      ALIAS_EXP=${ALIAS_EXP#[\"\']}
+      [[ "$ALIAS_NAME" =~ ^[A-Za-z0-9_-]+(\ [A-Za-z0-9_-]+)*$ ]] || continue
+      if printf '%s' "$STRUCT_COMMAND" | grep -qP -- "${GH_POS}\\s+${ALIAS_NAME// /\\s+}(?![\\w-])"; then
+        if [[ "$ALIAS_EXP" == '|'* || "$ALIAS_EXP" == '>'* ]] || \
+           printf '%s' "$ALIAS_EXP" | grep -qP '^!|\b(merge|release|api|workflow|rerun|alias|auth|set-default|extension)\b|\bpr\s+edit\b'; then
+          BLOCKED=true
+          REASON="gh alias '$ALIAS_NAME' expands to a shell, merge, release, API or workflow command, which this guard can't check through an alias. Run the expanded command directly."
+        fi
+      fi
+    done < <(gh alias list 2>/dev/null || true)
+  fi
+
+  # 2. Retargeting a PR onto master. With auto-merge on, `gh pr edit --base
+  #    master` turns a dev PR into a master merge. The release PR is opened
+  #    against master by /pr-main, never retargeted.
+  PR_EDIT_SEG=$(printf '%s' "$STRUCT_COMMAND" | grep -oP -- "${GH_POS}\\s+pr\\s+edit\\b${SEG_TAIL}" || true)
+  if [ -n "$PR_EDIT_SEG" ]; then
+    while IFS= read -r BASE_VAL; do
+      if base_is_protected "$BASE_VAL"; then
+        BLOCKED=true
+        REASON="gh pr edit --base master/main (or a base this guard can't read) is blocked. Open the dev→master release PR with /pr-main instead."
+      fi
+    done < <(printf '%s\n' "$PR_EDIT_SEG" | grep -oP -- '(?<=\s)(-B\s*|--base(=|\s+))\K\S+' || true)
+  fi
+
+  #    The same edit through the REST API: PATCH …/pulls/<n> with base=.
+  API_SEG=$(printf '%s' "$STRUCT_COMMAND" | grep -oP -- "${GH_POS}\\s+api\\b${SEG_TAIL}" || true)
+  if printf '%s' "$API_SEG" | grep -qP '/pulls/\d+(?![\w/])'; then
+    while IFS= read -r BASE_VAL; do
+      if base_is_protected "${BASE_VAL#base=}"; then
+        BLOCKED=true
+        REASON="gh api …/pulls/<n> with base=master/main (or a base this guard can't read) is blocked. Open the dev→master release PR with /pr-main instead."
+      fi
+    done < <(printf '%s\n' "$API_SEG" | grep -oP -- '(?<=\s)(-f|-F|--field|--raw-field)(=|\s*)\Kbase=\S*' || true)
+    # A request body from a file or stdin can carry "base" where the hook can't see it.
+    if printf '%s' "$API_SEG" | grep -qP '(^|\s)--input\b'; then
+      ASK=true
+      ASK_REASON="⚠️ This sends a request body the release guard can't read to a pull-request endpoint. A body with \"base\": \"master\" would retarget the PR onto master. Approve only if the body doesn't change the base branch."
+    fi
+  fi
+
+  # 3. curl/wget writes to the GitHub API. They carry Nathan's admin token
+  #    ($(gh auth token), GH_TOKEN) straight past every gh check above. Reads are
+  #    fine; every write has a gh equivalent this guard can check.
+  if printf '%s' "$COMMAND" | grep -qPi '(?<![\w.-])(api|uploads)\.github\.com\b|(?<![\w.-])github\.com/api/'; then
+    CURL_SEG=$(printf '%s' "$STRUCT_COMMAND" | grep -oP -- "${CMD_POS}(?:[\\w./~-]*/)?curl\\b${SEG_TAIL}" || true)
+    WGET_SEG=$(printf '%s' "$STRUCT_COMMAND" | grep -oP -- "${CMD_POS}(?:[\\w./~-]*/)?wget\\b${SEG_TAIL}" || true)
+    if printf '%s' "$CURL_SEG" | grep -qP '(^|\s)(-[a-zA-Z]*X\s*|--request(=|\s+))(?i:POST|PUT|PATCH|DELETE)\b|(^|\s)(-[dFT]|-[a-zA-Z]+[dFT](?![\w-])|--(data(-raw|-binary|-urlencode|-ascii)?|json|form(-string)?|upload-file)(?![\w-]))' || \
+       printf '%s' "$WGET_SEG" | grep -qP '(^|\s)--(method(=|\s+)(?i:POST|PUT|PATCH|DELETE)|post-data|post-file|body-data|body-file)\b'; then
+      BLOCKED=true
+      REASON="curl/wget writes to the GitHub API are blocked: they bypass the checks on gh. Use gh (gh pr …, gh issue …, gh api) so the guard can see the request."
+    fi
+  fi
+
+  #    Reading the token out of gh is the first half of the same path (save it
+  #    now, use it from a script later), so it asks.
+  if printf '%s' "$STRUCT_COMMAND" | grep -qP -- "${GH_POS}\\s+auth\\s+(token\\b|status\\b${SEG_TAIL}\\s(--show-token|-t)\\b)"; then
+    ASK=true
+    ASK_REASON="🔑 This reads Nathan's GitHub token out of gh. The token has admin rights, and a program holding it can write to GitHub without the release guard seeing it. Approve only if a tool really needs the raw token; gh and gh api don't."
+  fi
+
+  # 4. Repo resolution. `gh repo set-default` changes which repo every later gh
+  #    command acts on (the merge check below also confirms the resolved repo).
+  if printf '%s' "$STRUCT_COMMAND" | grep -qP -- "${GH_POS}\\s+repo\\s+set-default\\b" && \
+     ! printf '%s' "$STRUCT_COMMAND" | grep -qP -- "${GH_POS}\\s+repo\\s+set-default\\s+(--view|-v)\\s*(\$|[;&|)])"; then
+    ASK=true
+    ASK_REASON="⚠️ gh repo set-default changes which repository gh pr, gh release and gh workflow act on in this checkout. Approve only if Nathan asked for it."
+  fi
+  fi
 fi
 
 # ── Manually dispatching the release pipeline — ask first ────────
@@ -158,9 +440,17 @@ if printf '%s' "$ORIG_COMMAND" | grep -qP '\bgh\b' && printf '%s' "$ORIG_COMMAND
     REASON="gh pr merge from this session may only run in a littlebearapps/untether checkout (cwd origin: '${ORIGIN:-none}'; GH_REPO/GH_HOST must be unset)."
   else
   PR_NUM=$(echo "$ORIG_COMMAND" | grep -oP '\bmerge\s+\K\d+')
-    PR_JSON=$(gh pr view "$PR_NUM" --repo littlebearapps/untether --json baseRefName,headRefName,title,statusCheckRollup 2>/dev/null || echo '{}')
+    # Look the PR up the way `gh pr merge` will: from the session's cwd, with
+    # no --repo, so gh's own resolution applies (an `upstream` remote outranks
+    # `origin`, and `gh repo set-default` overrides both). The URL that comes
+    # back names the repo gh would merge in; it must be untether (#917).
+    PR_JSON=$(cd "${HOOK_CWD:-.}" 2>/dev/null && gh pr view "$PR_NUM" --json baseRefName,headRefName,title,statusCheckRollup,url 2>/dev/null || echo '{}')
     PR_BASE=$(echo "$PR_JSON" | jq -r '.baseRefName // "unknown"' 2>/dev/null || echo "unknown")
-    if [ "$PR_BASE" = "dev" ]; then
+    PR_URL=$(echo "$PR_JSON" | jq -r '.url // ""' 2>/dev/null || echo "")
+    if ! printf '%s' "$PR_URL" | grep -qiP "^https://github\\.com/littlebearapps/untether/pull/${PR_NUM}/?\$"; then
+      BLOCKED=true
+      REASON="gh pr merge blocked: gh resolves PR #$PR_NUM from this checkout to '${PR_URL:-nothing}', not littlebearapps/untether. An extra remote (e.g. upstream) or gh repo set-default changes which repo gh acts on; fix that, then retry."
+    elif [ "$PR_BASE" = "dev" ]; then
       : # Allow merges to dev (TestPyPI/staging)
     elif [ "$PR_BASE" = "master" ] || [ "$PR_BASE" = "main" ]; then
       PR_HEAD=$(echo "$PR_JSON" | jq -r '.headRefName // ""')
@@ -197,11 +487,52 @@ fi
 
 # The project .claude/settings.json registers these hooks. The user-level
 # ~/.claude/settings.json is not covered here (only disableAllHooks is).
-PROJECT_CMD=$(echo "$COMMAND" | sed -E "s#(~|\\\$HOME|\\\$\\{HOME\\}|${HOME})/\\.claude/settings#USER_SETTINGS#g")
-if echo "$PROJECT_CMD" | grep -qP '\.claude/settings\.json|hooks\.json' && \
-   echo "$PROJECT_CMD" | grep -qPi '\b(rm|mv|cp|install|dd|sed|awk|perl|python3?|ruby|node|tee|truncate|ln|checkout|restore)\b|>\s'; then
+# Only a write counts (#940), not a mention or a read: STRUCT_COMMAND has quoted
+# text and heredoc bodies blanked, and the write verb must be in command
+# position in the same simple command as the path. An absolute path outside
+# this repo (an engine test project's .claude) isn't ours; a relative, ~ or
+# $VAR path is, since the command may cd anywhere.
+ours_in() {  # true if $1 names this repo's .claude/settings.json or hooks.json
+  local T
+  while IFS= read -r T; do
+    case "$T" in
+      '') ;;
+      *[\$\"\`]*) return 0 ;;  # "$HOME"/…, $(…)/…: the hook can't tell where it points
+      /*) [ -z "${CLAUDE_PROJECT_DIR:-}" ] && return 0
+          [[ "$(realpath -m -- "$T")" == "$(realpath -m -- "$CLAUDE_PROJECT_DIR")"/* ]] && return 0 ;;
+      *) return 0 ;;
+    esac
+  done < <(printf '%s\n' "$1" | sed -E "s#(~|\\\$HOME|\\\$\\{HOME\\}|${HOME})/\\.claude/settings#USER_SETTINGS#g" | grep -oP -- "[^\\s<>;&|()',]*\\.claude/(?:settings|hooks)\\.json" || true)
+  return 1
+}
+SETTINGS_REASON="Cannot modify .claude/settings.json (the hook registration) via shell commands. For another project's .claude files, use an absolute path."
+# The restart and settings checks also step over `if`/`elif`/`while`/`until` and
+# `env` options (`env -i`), so those forms fail closed (#940 security review).
+HOOK_POS="${CMD_POS}(?:(?:if|elif|while|until|env(?:\\s+-\\S+)*|sudo|time|nohup|nice|command|exec|builtin|!)\\s+)*"
+WRITE_POS="${HOOK_POS}(?:[\\w./~-]*/)?(?:(?:rm|rmdir|mv|cp|install|ln|unlink|shred|truncate|dd|tee|rsync|chmod|chown|touch|sponge|patch|n?vim?|nano|emacs|ed)(?![\\w-])|sed\\s(?:[^;&|]*\\s)?(?:-[a-zA-Z]*i|--in-place)|g?awk\\s(?:[^;&|]*\\s)?-i\\s*inplace|git\\s(?:[^;&|]*\\s)?(?:checkout|restore|rm|mv|apply)(?![\\w-]))"
+# Gate on the raw command: a quoted path is blanked in STRUCT_COMMAND, and a
+# write segment whose argument is blanked ("") then fails closed below.
+if ours_in "$COMMAND"; then
+  # A write verb whose arguments name the file, or that the hook can't read ($VAR, blanked quotes).
+  while IFS= read -r SEG; do
+    if [ -n "$SEG" ] && { ours_in "$SEG" || printf '%s' "$SEG" | grep -qP '\$|""'; }; then
+      BLOCKED=true
+      REASON="$SETTINGS_REASON"
+    fi
+  done < <(printf '%s' "$STRUCT_COMMAND" | grep -oP -- "${WRITE_POS}${SEG_TAIL}" || true)
+  # A redirect into it.
+  if ours_in "$(printf '%s' "$STRUCT_COMMAND" | grep -oP -- '>>?\|?\s*\K\S+' || true)"; then
+    BLOCKED=true
+    REASON="$SETTINGS_REASON"
+  fi
+fi
+# An interpreter's program text is quoted (blanked above), and xargs takes its
+# arguments from stdin, so either one in command position plus the file named
+# anywhere in the raw command counts.
+if printf '%s' "$STRUCT_COMMAND" | grep -qP -- "${HOOK_POS}(?:uv\\s+run\\s+(?:-\\S+\\s+)*)?(?:[\\w./~-]*/)?(?:python[\\d.]*|node|deno|bun|ruby|perl|php|awk|gawk|xargs)\\b" && \
+   ours_in "$COMMAND"; then
   BLOCKED=true
-  REASON="Cannot modify .claude/settings.json (the hook registration) via shell commands."
+  REASON="$SETTINGS_REASON"
 fi
 
 if echo "$COMMAND" | grep -qF 'disableAllHooks' && \
@@ -218,8 +549,17 @@ fi
 # legitimate paths are scripts/staging.sh install, pipx upgrade and
 # scripts/fleet-rollout.sh, which restart internally.
 
-if echo "$COMMAND" | grep -qP '\bsystemctl\b.*\b(restart|start|stop|kill|reload|try-restart|reload-or-restart)\b.*(?<![\w-])untether(\.service)?(?![\w.-])' || \
-   echo "$COMMAND" | grep -qP '\blaunchctl\b.*\b(kickstart|stop|start|bootout|unload)\b.*com\.littlebearapps\.untether(?![\w.-])'; then
+#
+# Matched on STRUCT_COMMAND with systemctl/launchctl as the command word (#940):
+# a grep pattern, echo argument, commit message or heredoc body that only names
+# the restart doesn't count, and neither does a dev restart followed by
+# `&& journalctl -u untether`. ssh/sudo/nice/timeout/watch wrappers and their
+# options are stepped over; `bash -c '…'` and `ssh host '…'` already have their
+# quotes turned into separators.
+RESTART_CMD=${STRUCT_COMMAND//$'\\\n'/ }
+WRAP_POS="${HOOK_POS}(?:(?:sudo|doas|ssh|nice|nohup|timeout|watch)(?:\\s+-\\S+(?:\\s+[^\\s;&|-]\\S*)?)*(?:\\s+[^\\s;&|-]\\S*)?\\s+)*(?:[\\w./~-]*/)?"
+if printf '%s' "$RESTART_CMD" | grep -qP -- "${WRAP_POS}systemctl\\b[^;&|]*\\b(restart|start|stop|kill|reload|try-restart|reload-or-restart)\\b[^;&|]*(?<![\\w-])untether(\\.service)?(?![\\w.-])" || \
+   printf '%s' "$RESTART_CMD" | grep -qP -- "${WRAP_POS}launchctl\\b[^;&|]*\\b(kickstart|stop|start|bootout|unload)\\b[^;&|]*com\\.littlebearapps\\.untether(?![\\w.-])"; then
   if ! echo "$COMMAND" | grep -qP 'staging\.sh\s+install|pipx\s+(upgrade|install)\b.*\buntether\b'; then
     ASK=true
     ASK_REASON="⚠️ This restarts a non-dev Untether service (staging or a fleet host). Staging runs a PyPI/TestPyPI wheel, so local code changes have no effect on it — test with: systemctl --user restart untether-dev. Upgrade with scripts/staging.sh install or scripts/fleet-rollout.sh. Never restart from inside an active Untether session."

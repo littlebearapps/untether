@@ -316,7 +316,9 @@
       ],
       "control_request_snapshot": [
        {
+        "agent_id": null,
         "answerable_by_text": false,
+        "decision_reason": null,
         "input_details": "(command=`touch notes.txt`)",
         "kind": "tool",
         "request_id": "req-bash-1",
@@ -382,7 +384,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "⚠️ Control request not found or session ended"
+     "text": "⚠️ Control request not found or session ended — send a message to carry on"
     },
     {
      "callback_query_id": "cb-1",
@@ -395,10 +397,12 @@
   {
    "logs": [
     "debug callback.executed command=\"claude_control\" +[chat_id,logger_name]",
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
     "info callback.answered command=\"claude_control\" early=true has_toast=true +[chat_id,latency_ms,logger_name,queue_wait_ms,total_ms]",
     "info callback.dispatch command=\"claude_control\" +[chat_id,logger_name]",
     "info claude_control.sent approved=true request_id=\"req-bash-1\" tool_name=\"Bash\" +[logger_name]",
-    "info control_response.sent approved=true channel=\"pipe\" permission_mode=\"default\" request_id=\"req-bash-1\" session_id=\"golden-session-1\" tool_name=\"Bash\" +[logger_name]"
+    "info control_response.sent approved=true channel=\"pipe\" permission_mode=\"default\" request_id=\"req-bash-1\" session_id=\"golden-session-1\" tool_name=\"Bash\" +[logger_name]",
+    "info progress_edits.keyboard_retired request_id=\"req-bash-1\" +[action_id,logger_name]"
    ],
    "registry": {
     "handled": [
@@ -448,6 +452,26 @@
    ],
    "step": "do:tap data=claude_control:approve:req-bash-1",
    "telegram": [
+    {
+     "entities": [
+      "code@34+15",
+      "code@106+15",
+      "code@125+15",
+      "code@175+32"
+     ],
+     "id": 1,
+     "keyboard": [
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Permission Request [CanUseTool] - tool: Bash (command=touch notes.txt) $ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+    },
+    {
+     "id": 2,
+     "op": "delete"
+    },
     {
      "chat": 123,
      "id": 4,
@@ -534,10 +558,6 @@
      ],
      "op": "edit",
      "text": "working · claude · <t> · step 2\n\n✓ touch notes.txt\n✓ Permission resolved\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
-    },
-    {
-     "id": 2,
-     "op": "delete"
     }
    ]
   },
@@ -660,7 +680,9 @@
       ],
       "control_request_snapshot": [
        {
+        "agent_id": null,
         "answerable_by_text": false,
+        "decision_reason": null,
         "input_details": "(file_path=`/work/project/notes.txt`)",
         "kind": "tool",
         "request_id": "req-write-1",
@@ -715,10 +737,12 @@
   {
    "logs": [
     "debug callback.executed command=\"claude_control\" +[chat_id,logger_name]",
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
     "info callback.answered command=\"claude_control\" early=true has_toast=true +[chat_id,latency_ms,logger_name,queue_wait_ms,total_ms]",
     "info callback.dispatch command=\"claude_control\" +[chat_id,logger_name]",
     "info claude_control.sent approved=false request_id=\"req-write-1\" tool_name=\"Write\" +[logger_name]",
-    "info control_response.sent approved=false channel=\"pipe\" permission_mode=\"default\" request_id=\"req-write-1\" session_id=\"golden-session-1\" tool_name=\"Write\" +[logger_name]"
+    "info control_response.sent approved=false channel=\"pipe\" permission_mode=\"default\" request_id=\"req-write-1\" session_id=\"golden-session-1\" tool_name=\"Write\" +[logger_name]",
+    "info progress_edits.keyboard_retired request_id=\"req-write-1\" +[action_id,logger_name]"
    ],
    "registry": {
     "handled": [
@@ -771,6 +795,28 @@
    ],
    "step": "do:tap data=claude_control:deny:req-write-1",
    "telegram": [
+    {
+     "entities": [
+      "code@34+15",
+      "code@88+23",
+      "code@171+23",
+      "code@197+54",
+      "pre@197+54",
+      "code@285+32"
+     ],
+     "id": 1,
+     "keyboard": [
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 4\n\n✓ touch notes.txt\n✓ Permission resolved\n▸ files: update /work/project/notes.txt\n▸ Permission Request [CanUseTool] - tool: Write (file_path=/work/project/notes.txt)\n\n📝 /work/project/notes.txt\n+ first line\n+ second line\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+    },
+    {
+     "id": 5,
+     "op": "delete"
+    },
     {
      "chat": 123,
      "id": 6,
@@ -865,10 +911,6 @@
      ],
      "op": "edit",
      "text": "working · claude · <t> · step 4\n\n✓ touch notes.txt\n✓ Permission resolved\n✗ files: update /work/project/notes.txt\n✓ Permission resolved\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
-    },
-    {
-     "id": 5,
-     "op": "delete"
     }
    ]
   },
@@ -883,18 +925,10 @@
    "step": "do:tap data=claude_control:approve:req-bash-1",
    "telegram": [
     {
-     "chat": 123,
-     "id": 7,
-     "notify": false,
-     "op": "send",
-     "reply_to": 1,
-     "text": "ℹ️ Already answered — approved"
-    },
-    {
      "callback_query_id": "cb-4",
      "op": "answer_callback",
      "show_alert": null,
-     "text": "Already answered"
+     "text": "Already answered — approved"
     }
    ]
   },
@@ -910,11 +944,11 @@
    "telegram": [
     {
      "chat": 123,
-     "id": 8,
+     "id": 7,
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "⚠️ Control request not found or session ended"
+     "text": "⚠️ Control request not found or session ended — send a message to carry on"
     },
     {
      "callback_query_id": "cb-5",
@@ -995,7 +1029,7 @@
      "entities": [
       "code@153+32"
      ],
-     "id": 9,
+     "id": 8,
      "keyboard": [],
      "notify": true,
      "op": "send",
@@ -1068,10 +1102,6 @@
     },
     {
      "id": 7,
-     "op": "delete"
-    },
-    {
-     "id": 8,
      "op": "delete"
     }
    ]

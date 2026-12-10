@@ -13,9 +13,15 @@ answer acts on the *conversation*, not on a waiting process:
   rewrites the plan and posts a new card.
 
 Callback data: ``agy_plan:<approve|deny|discuss>:<request id>``.
+
+Codex's plan card (#965, D4) uses the same callback: the plan's ``engine``
+picks the resume token, the approve prompt ("Implement the plan.") and the
+approved run's mode (Ask me); "Let's discuss" reads "Keep planning".
 """
 
 from __future__ import annotations
+
+import anyio
 
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...logging import get_logger
@@ -26,8 +32,6 @@ from .ask_question import _ALREADY_ANSWERED_TOAST
 
 logger = get_logger(__name__)
 
-ENGINE = "antigravity"
-
 _EARLY_TOASTS = {
     "approve": "Approved",
     "deny": "Denied",
@@ -35,12 +39,14 @@ _EARLY_TOASTS = {
 }
 _EXPIRED_TOAST = "This plan has expired"
 _SUPERSEDED_TOAST = "A newer plan replaced this one"
+_CLOSED_TOAST = "This plan is no longer current"
 
 _EXPIRED_TEXT = (
     "⚠️ This plan card has expired (or Untether restarted) — send a message "
     "to keep planning, then approve the new plan."
 )
 _SUPERSEDED_TEXT = "ℹ️ A newer plan replaced this one — use the latest card."
+_CLOSED_TEXT = "ℹ️ This plan is no longer current — nothing was changed."
 _ALREADY_TEXT = f"ℹ️ {_ALREADY_ANSWERED_TOAST}"
 _UNAVAILABLE_TEXT = "⚠️ Untether couldn't start the approved run here — try again."
 _MOVED_TEXT = (
@@ -57,9 +63,17 @@ def _parse(args_text: str) -> tuple[str, str] | None:
     return action, request_id
 
 
+def _early_toast(action: str, plan: antigravity_plan.PendingPlan | None) -> str:
+    if action == "discuss" and plan is not None:
+        return antigravity_plan.discuss_toast(plan.engine)  # #965
+    return _EARLY_TOASTS[action]
+
+
 def _refusal_toast(reason: str) -> str:
     if reason == "superseded":
         return _SUPERSEDED_TOAST
+    if reason == "closed":
+        return _CLOSED_TOAST
     if reason == "expired":
         return _EXPIRED_TOAST
     return _ALREADY_ANSWERED_TOAST
@@ -68,6 +82,8 @@ def _refusal_toast(reason: str) -> str:
 def _refusal_text(reason: str) -> str:
     if reason == "superseded":
         return _SUPERSEDED_TEXT
+    if reason == "closed":
+        return _CLOSED_TEXT
     if reason == "expired":
         return _EXPIRED_TEXT
     return _ALREADY_TEXT
@@ -101,15 +117,17 @@ class AntigravityPlanCommand:
                 if plan is None:
                     return _EXPIRED_TOAST
                 if plan.status in ("pending", "discuss"):
-                    return _EARLY_TOASTS[action]
+                    return _early_toast(action, plan)
                 return _refusal_toast(
-                    "superseded" if plan.status == "superseded" else "answered"
+                    antigravity_plan.superseded_reason(plan)
+                    if plan.status == "superseded"
+                    else "answered"
                 )
-            reason, _plan = antigravity_plan.claim(request_id, channel_id, claim_owner)
+            reason, plan = antigravity_plan.claim(request_id, channel_id, claim_owner)
         except Exception:  # noqa: BLE001 — a toast must never take out the tap
             logger.debug("antigravity.plan.early_toast_failed", exc_info=True)
             return _EARLY_TOASTS[action]
-        return _EARLY_TOASTS[action] if reason == "ok" else _refusal_toast(reason)
+        return _early_toast(action, plan) if reason == "ok" else _refusal_toast(reason)
 
     @staticmethod
     def release_early_claim(owner: str) -> None:
@@ -158,7 +176,10 @@ class AntigravityPlanCommand:
                 # Never carry a plan out somewhere else than it was written
                 # for (a project's path or worktree can change in between).
                 try:
-                    cwd = ctx.runtime.resolve_run_cwd(context)
+                    # #1298: off the event loop (git calls).
+                    cwd = await anyio.to_thread.run_sync(
+                        ctx.runtime.resolve_run_cwd, context
+                    )
                 except Exception:  # noqa: BLE001 — treated as "moved"
                     cwd = None
                 if cwd is None or str(cwd) != plan.cwd:
@@ -168,13 +189,13 @@ class AntigravityPlanCommand:
                         request_id=request_id,
                         session_id=plan.conversation_id,
                     )
-                    await self._edit_card(ctx, card_ref, plan.name, "deny")
+                    await self._edit_card(ctx, card_ref, plan, "deny")
                     return CommandResult(text=_MOVED_TEXT, notify=True)
             antigravity_plan.resolve(request_id, "approve")
-            await self._edit_card(ctx, card_ref, plan.name, "approve")
+            await self._edit_card(ctx, card_ref, plan, "approve")
             await enqueue(
-                antigravity_plan.APPROVE_PROMPT,
-                ResumeToken(engine=ENGINE, value=plan.conversation_id),
+                antigravity_plan.approve_prompt(plan.engine),
+                ResumeToken(engine=plan.engine, value=plan.conversation_id),
                 context=context,
                 reply_to_message_id=ctx.message.message_id,
                 thread_id=plan.thread_id,
@@ -185,16 +206,18 @@ class AntigravityPlanCommand:
                 path="resume",
                 request_id=request_id,
                 session_id=plan.conversation_id,
+                engine=plan.engine,
             )
             return None
 
         antigravity_plan.resolve(request_id, action)
-        await self._edit_card(ctx, card_ref, plan.name, action)
+        await self._edit_card(ctx, card_ref, plan, action)
         logger.info(
             "antigravity.plan.decision",
             decision=action,
             request_id=request_id,
             session_id=plan.conversation_id,
+            engine=plan.engine,
         )
         return None
 
@@ -215,15 +238,24 @@ class AntigravityPlanCommand:
         else:
             if reason == "superseded":
                 antigravity_plan.mark_retired(plan.request_id)
-            text = antigravity_plan.card_text(plan.name, plan.status)
+            text = antigravity_plan.card_text(
+                plan.name,
+                "closed" if reason == "closed" else plan.status,
+                engine=plan.engine,
+            )
         return await cls._edit_text(ctx, ref, text)
 
     @classmethod
     async def _edit_card(
-        cls, ctx: CommandContext, ref: MessageRef, name: str, decision: str
+        cls,
+        ctx: CommandContext,
+        ref: MessageRef,
+        plan: antigravity_plan.PendingPlan,
+        decision: str,
     ) -> None:
         """The card shows the decision and loses its buttons."""
-        await cls._edit_text(ctx, ref, antigravity_plan.card_text(name, decision))
+        text = antigravity_plan.card_text(plan.name, decision, engine=plan.engine)
+        await cls._edit_text(ctx, ref, text)
 
     @staticmethod
     async def _edit_text(ctx: CommandContext, ref: MessageRef, text: str) -> bool:

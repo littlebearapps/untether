@@ -5,7 +5,8 @@ description: >
   (utils/antigravity_argv.py), the four permission modes (Workspace, Plan first,
   Full access, Ask me), Untether's agy-gate plugin (approvals, questions, steer),
   stream-json events and their translation, resume and /continue, errors and
-  redaction, and the gotchas. agy runs one process per message (no live sessions).
+  redaction, live sessions (opt-in warm process, antigravity/live.py), and the
+  gotchas. Without [antigravity] live_sessions, agy runs one process per message.
 triggers:
   - working on Antigravity runner code (runners/antigravity.py, utils/antigravity_*.py)
   - working on the agy gate (src/untether/antigravity/)
@@ -74,6 +75,9 @@ cannot stop mid-run to ask.
 - **`decide_antigravity_mode()` is the only source of the bypass flag**; `build_args` reads its `ModeDecision`. Ask
   me without a ready gate refuses (`gate_missing`, `gate_not_ready`, `gate_self_protect`, `gate_foreign_config`),
   never downgrades. Unknown stored values fail closed to Workspace.
+- The one exception to `gate_foreign_config` (#1032): an attended run whose foreign set matches this chat's trust
+  record exactly (`antigravity/gate_trust.py` fingerprint, `antigravity_trust.json`, `GateFacts.foreign_trusted`).
+  Never for a foreign `PreToolUse` hook or a custom agent with hooks; crons/webhooks never use it.
 - Precedence: chat/topic (or a cron's own `permission_mode`) → `[antigravity] permission_mode` → Workspace.
   Crons/webhooks never inherit Full access or Ask me from the chat or toml.
 - Workspace checks agy's own `toolPermission` twice (zero-token `-p /config`, cached 1 h, and `init.permission_mode`);
@@ -91,6 +95,8 @@ Opt-in agy plugin (`untether agy-gate install`, via `agy plugin validate` + `agy
 (steer via `injectSteps`, liveness), `Stop` (`fullyIdle: false` → background-hold note) — run
 `python -I -m untether.antigravity.gate_hook <Event>` only when `UNTETHER_AGY_GATE` is set, so the user's own agy
 sessions never start Python.
+`untether agy-gate` drives the same agy as the runner (#1180): `--agy`, else the `cmd` from `[engines.antigravity]` /
+`[antigravity]` in `--config-path` → `UNTETHER_CONFIG_PATH` → `~/.untether/untether.toml`, else `agy` on PATH.
 
 - Per run: precheck (plugin bytes match this version's templates, not disabled, `agy -p /hooks` lists it; cached 1 h),
   then a 0600 Unix socket under `$XDG_RUNTIME_DIR/untether/<inst8>/`, a 32-byte token, and peer checks
@@ -112,12 +118,14 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
 | agy | Untether |
 |-----|----------|
 | `init` with `conversation_id` | `StartedEvent`, resume `agy --conversation <id>`; meta model/effort/permissionMode |
-| `init` id ≠ requested `--conversation` | agy stopped; "conversation no longer exists" (agy silently starts a new one otherwise) |
+| `init` id ≠ requested `--conversation` (agy < 1.5.20) | agy stopped; "conversation no longer exists" (agy silently starts a new one otherwise) |
+| `result` `ERROR` naming the requested id, no `init` (agy ≥ 1.5.20) | Same "conversation no longer exists" reply; the id is never adopted (#1471) |
 | `step_update` `tool` ACTIVE / DONE / ERROR | `ActionEvent` started / completed (`ERROR` or `tool_info.error` → `ok=False`) |
 | `tool` DONE with no output for a blockable tool | Held; becomes `⚠️ Blocked: …` if `result.denied_actions` names its family |
 | `invoke_subagent` / `subagent` | `ActionEvent` kind `subagent` + `sub:` background rows |
 | `agent_response` | Text collected as fallback answer; DONE `usage` feeds `~N% ctx` (only when `--model` was passed) |
 | `user_input`, `system_message`, `checkpoint`, `unknown` | No event (steer receipt row, background map, `/compact` confirmation) |
+| `checkpoint` DONE | Also one compaction, `/compact` or agy's own automatic one: a telemetry action with no row that the bridge counts for `% ctx (N)` (#1182) |
 | `result` `SUCCESS` | `CompletedEvent(ok=True)`; answer `result.response` or collected text |
 | `result` `ERROR` + `interrupted` / other / other status | `CompletedEvent(ok=False)` (resumable / redacted text / `ended with status …`) |
 | `command_result` | Ignored in runs (only the `-p` probes read it) |
@@ -130,9 +138,12 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
 
 ## Resume and `/continue`
 
-- Resume line `` `agy --conversation <id>` ``; passed as `--conversation=<id>`. Unknown id: agy warns on stderr and
-  starts a new conversation, so Untether stops it and clears the saved session (`_RESUME_FAILURE_RE`:
-  `antigravity conversation not found`).
+- Resume line `` `agy --conversation <id>` ``; passed as `--conversation=<id>`. Unknown id: agy < 1.5.20 warns on
+  stderr and starts a new conversation (Untether stops it); agy ≥ 1.5.20 refuses with an error `result` and exit 1.
+  Either way Untether clears the saved session (`_RESUME_FAILURE_RE`: `antigravity conversation not found`) unless
+  the id came from `/continue`.
+- `/compact` uses agy's native command only when `-p /help` lists `compact` (or agy is no newer than the probed
+  version); otherwise it replies `Compaction isn't available` (`compact_unavailable`, #1472).
 - `/continue` never uses agy's `--continue` (it also matches parent/child dirs): it reads
   `~/.gemini/antigravity-cli/cache/last_conversations.json` for the exact realpath of the run directory, refuses an id
   listed under two paths, and never clears the chat's saved session on failure.
@@ -154,7 +165,11 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
 - Every running `run_command` counts as possible background work after 5 s (the stream carries no
   `WaitMsBeforeAsync`); subagent completions are attributed FIFO unless a timer's output names the sender.
 - Daemon commands outlive the run; Untether stops only child processes it saw agy start.
-- No live/warm sessions (#977 left only the `live_sessions.py` seam); steer is a steer-only backend through the gate.
+- Live sessions (#977) are opt-in (`[antigravity] live_sessions`, default off) and only for attended Workspace / Full
+  access runs: Ask me, Plan first, crons, webhooks and `/compact` stay one-shot (`_warm_eligibility`). A follow-up is
+  written only between turns (agy queues a mid-turn line, it never steers); steer stays on the gate, through
+  `_AgyLive` when warm and the steer-only backend otherwise. No turn-only interrupt: `/cancel` mid-turn ends the
+  process. A terminal `agy --conversation <id>` on a warm conversation forks it; Untether can't guard that.
 - agy hooks, plugins, agents and MCP servers run in every mode without a tool call; the planted-config scan warns on
   first sight, holds crons on change, and re-checks after each run (tripwire, not sandbox).
 - Never read agy state files beyond the recorded exceptions (`last_conversations.json`, the Plan first artifact +

@@ -43,6 +43,7 @@ import shutil
 import signal
 import subprocess
 import time
+from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -51,6 +52,7 @@ from typing import Any
 import anyio
 import msgspec
 
+from ..antigravity import live as agy_live
 from ..backends import EngineBackend, EngineConfig
 from ..background_status import escape_markdown, live_shown
 from ..background_tasks import EngineBackgroundTask
@@ -65,10 +67,13 @@ from ..model import (
     CompletedEvent,
     EngineId,
     ResumeToken,
+    TurnEvent,
     UntetherEvent,
 )
 from ..runner import (
+    ERROR_EXPLAINED_KEY,
     PRESPAWN_BLOCKED_KEY,
+    PRESPAWN_BUTTONS_KEY,
     RETIRED_CARDS_KEY,
     REVIEW_CARD_KEY,
     JsonlSubprocessRunner,
@@ -80,13 +85,15 @@ from ..runner import (
 from ..schemas import antigravity as agy_schema
 from ..session_costs import RUN_TOKENS_KEY
 from ..utils import antigravity_context, antigravity_quota, antigravity_scan
-from ..utils.antigravity_argv import native_compact_prompt
+from ..utils.antigravity_argv import MODEL_ID_PUNCTUATION_TEXT, native_compact_prompt
 from ..utils.antigravity_redact import redact_agy_text
 from ..utils.antigravity_state import (
     NOTICES_FILENAME,
     SEEN_CONFIG_FILENAME,
+    TRUST_FILENAME,
     NoticeStore,
     SeenConfigStore,
+    TrustStore,
 )
 from ..utils.paths import (
     get_run_base_dir,
@@ -118,9 +125,22 @@ CONVERSATION_GONE_TEXT = (
     "not found), so it wasn't resumed — send your message again to start a "
     "new one."
 )
+# #1125: agy's ``--print-timeout`` expired (a trigger's ``max_elapsed_s``).
+PRINT_TIMEOUT_FLAG = "antigravity.print_timeout"
+PRINT_TIMEOUT_TEXT = (
+    "Stopped at this trigger's time limit (`max_elapsed_s` in `untether.toml`)."
+    " Raise it for the trigger if the task needs longer, or send a message to"
+    " carry on."
+)
+
 INTERRUPTED_TEXT = (
     "Antigravity was interrupted — the conversation can be resumed by "
     "replying to its resume line."
+)
+# #977: a warm agy ended during a later turn without its result.
+WARM_TURN_EXITED_TEXT = (
+    "Antigravity stopped before it finished this message — send it again to "
+    "resume the conversation."
 )
 # The published help page with agy's install, sign-in routes and terms note
 # (GitHub-slugger anchor; pinned by ``tests/test_config_help_links.py``).
@@ -193,21 +213,31 @@ NOTHING_TO_COMPACT_TEXT = (
     "Send a normal message to start one."
 )
 COMPACT_NO_CONVERSATION_BLOCK = "compact_no_conversation"
+# #1472: agy's own ``-p /help`` doesn't list ``compact`` (agy 1.5.25), so it
+# would hand ``/compact`` to the model as a prompt: nothing is started.
+COMPACT_UNAVAILABLE_TEXT = (
+    "Compaction isn't available: this Antigravity CLI version doesn't offer "
+    "/compact to Untether, so nothing was sent. agy still compacts long "
+    "conversations on its own."
+)
+COMPACT_UNAVAILABLE_BLOCK = "compact_unavailable"
 # The bridge's own confirmation (``runner_bridge._compaction_empty_body``)
 # covers an empty answer; ``/compact <message>`` keeps agy's answer under
 # this line.
 COMPACTED_TEXT = "\N{COMPRESSION}\N{VARIATION SELECTOR-16} Context compacted."
 COMPACT_UNCONFIRMED_TEXT = (
     "Antigravity finished /compact without reporting a compaction, so the "
-    "conversation may not have been compacted."
+    "conversation may not have been compacted. Send /compact again, or /new "
+    "for a fresh conversation."
 )
 INVALID_ARGUMENT_BLOCK = "invalid_argument"
 # A model or conversation id that agy could read as a flag
 # (``utils/antigravity_argv.py``): refused before anything spawns.
 INVALID_MODEL_TEXT = (
     "🛑 That model id isn't valid for Antigravity, so nothing was started. "
-    "A model id uses letters, digits and . _ - : / only, with no spaces and "
-    "no leading dash (for example gemini-3.8-flash). Set one with /model set, "
+    "A model id uses letters, digits and "
+    f"{MODEL_ID_PUNCTUATION_TEXT} only, with no spaces and "
+    "no leading dash (for example gemini-4-hydrogen). Set one with /model set, "
     "or go back to the default with /model clear."
 )
 INVALID_CONVERSATION_TEXT = (
@@ -227,6 +257,10 @@ _TOOL_NAME_MAP: dict[str, str] = {
     "replace_file_content": "edit",
     "multi_replace_file_content": "edit",
     "sed_file": "edit",
+    # agy 1.5.x (#1272); path in ``Path``.
+    "read_file": "read",
+    "write_file": "write",
+    "edit_file": "edit",
     "list_dir": "ls",
     "find_by_name": "glob",
     "grep_search": "grep",
@@ -242,6 +276,7 @@ _PATH_KEYS = (
     "DirectoryPath",
     "SearchPath",
     "SearchDirectory",
+    "Path",
     "file_path",
     "path",
     "filePath",
@@ -250,22 +285,6 @@ _PATH_KEYS = (
 # 1.3.1 drift 1: a soft-denied step is ``DONE`` with no output and no error;
 # only ``result.denied_actions`` says it was denied. A DONE step of these
 # families with empty output is parked until a later step or the result.
-_DENIABLE_TOOLS = frozenset(
-    {
-        "run_command",
-        "read_url_content",
-        "search_web",
-        "call_mcp_tool",
-        "view_file",
-        "write_to_file",
-        "replace_file_content",
-        "multi_replace_file_content",
-        "sed_file",
-        "list_dir",
-        "find_by_name",
-        "grep_search",
-    }
-)
 _FILE_TOOLS = frozenset(
     {
         "view_file",
@@ -276,8 +295,18 @@ _FILE_TOOLS = frozenset(
         "list_dir",
         "find_by_name",
         "grep_search",
+        # agy 1.5.x names (#1272).
+        "read_file",
+        "write_file",
+        "edit_file",
     }
 )
+_DENIABLE_TOOLS = _FILE_TOOLS | {
+    "run_command",
+    "read_url_content",
+    "search_web",
+    "call_mcp_tool",
+}
 # ``result.denied_actions[].action`` → the tool names it covers (a trailing
 # ``*`` is a prefix) and how Telegram names it.
 _DENIED_FAMILY: dict[str, frozenset[str]] = {
@@ -381,9 +410,17 @@ def stderr_kill_kind(line: str) -> str | None:
         return "quota"
     if "ai credits balance is too low" in lower:
         return "credits"
-    if lower.startswith('warning: conversation "') and '" not found' in lower:
+    if _CONVERSATION_NOT_FOUND_RE.match(lower):
         return "conversation_gone"
     return None
+
+
+# An unknown ``--conversation`` id: agy < 1.5.20 warns on stderr and starts a
+# new conversation; agy ≥ 1.5.20 writes ``error: …`` to stderr and answers
+# with an ERROR result whose ``error`` is the bare form, then exits 1 (#1471).
+_CONVERSATION_NOT_FOUND_RE = re.compile(
+    r'(?:(?:warning|error):\s*)?conversation "[^"]*" not found', re.IGNORECASE
+)
 
 
 # Every piece of agy text that reaches a Telegram card or an INFO+ log goes
@@ -447,6 +484,9 @@ _BACKGROUND_TITLE_AFTER_S = 5.0
 # ``tool_info.error.message`` "context canceled", and names the task it
 # kills as ``<conversation id>/task-<step index>``.
 _CANCELLED_RE = re.compile(r"\bcancell?ed\b", re.IGNORECASE)
+# #1527: agy 1.5.27 ends a failed shell step DONE with no ``error``; the exit
+# code is only in ``tool_info.output`` (partial native, see the register).
+_SHELL_EXIT_RE = re.compile(r"^Command exited with code (-?\d{1,9})\.")
 _KILLED_TASK_RE = re.compile(r"(?:^|/)task-(\d+)$")
 # #1086: a ``schedule`` timer with a ``TimerCondition`` cut short by a message
 # (agy 1.3.5 output: "Timer cancelled early: its early-termination condition
@@ -475,7 +515,6 @@ _OUTPUT_PREVIEW_CHARS = 500
 # ``system_message`` and ``checkpoint`` don't count: a resumed run emits a
 # ``system_message`` before its first model call.
 _MODEL_STEP_TYPES = frozenset({"agent_response", "tool", "subagent", "finish"})
-_STEER_SNIPPET_CHARS = 80
 _ERROR_MESSAGE_CHARS = 300
 _INVALID_LINE_CHARS = 200
 
@@ -495,8 +534,11 @@ _AGY_ENV_EXTRAS: tuple[str, ...] = (
 
 _MIN_AGY_VERSION: tuple[int, ...] = (1, 3, 1)
 # The newest agy the fixtures and drift notes were checked against (#1091,
-# #1156, #1160, #1209).
-PROBED_CLI_VERSION = "1.4.10"
+# #1156, #1160, #1209, #1272, #977).
+PROBED_CLI_VERSION = "1.5.18"
+# #1472: the last agy seen compacting on a headless ``/compact`` (0.36.2rc6);
+# 1.5.25 hands it to the model instead.
+_LAST_HEADLESS_COMPACT_VERSION: tuple[int, ...] = (1, 5, 18)
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 _VERSION_PROBE_TIMEOUT_S = 10.0
 _VERSION_CACHE: dict[tuple[str, float], str | None] = {}
@@ -754,14 +796,56 @@ def gate_self_protect_message(path: str) -> str:
     )
 
 
-def gate_foreign_message(paths: list[str]) -> str:
-    return (
+_CANT_TRUST = "so this config can't be trusted for Ask me"
+# #1032: why a foreign set can't be trusted (``gate_trust`` reasons).
+_UNTRUSTABLE_TEXT = {
+    "foreign_pretooluse": "agy also loads another PreToolUse hook here "
+    "(`{detail}`), which runs before or after Untether's approval check and "
+    "can approve or change a tool call, " + _CANT_TRUST + ".",
+    "agent_hooks": "A custom agent here (`{detail}`) declares its own hooks, "
+    "which agy doesn't list, " + _CANT_TRUST + ".",
+    "agent_unreadable": "Untether can't read a custom agent here "
+    "(`{detail}`), " + _CANT_TRUST + ".",
+    "mcp_unknown": "Untether couldn't list agy's MCP servers (`agy mcp list` "
+    "failed), " + _CANT_TRUST + " right now. Try again later.",
+    "version_unknown": "Untether couldn't read agy's version, "
+    + _CANT_TRUST
+    + " right now. Try again later.",
+    "scan_incomplete": "Untether couldn't check all of this project's agy "
+    "config, " + _CANT_TRUST + ".",
+}
+
+
+def gate_foreign_message(
+    paths: list[str],
+    *,
+    offer: bool = False,
+    stale_at: float | None = None,
+    untrustable: tuple[str, str] | None = None,
+) -> str:
+    """Ask me's foreign-config refusal; with #1032's offer (the button is
+    added by the runner), the date a now-changed trust record was made, or
+    why the set can't be trusted."""
+    text = (
         "Ask me isn't available in this project: agy loads hooks, plugins, "
         "agents or MCP servers here that Untether doesn't manage "
         f"({_paths_text(paths)}), and they run their own commands without "
-        "asking in Telegram. " + _ASK_ELSEWHERE + " Remove them (or move them "
-        "out of the project) to use Ask me."
+        "asking in Telegram. " + _ASK_ELSEWHERE
     )
+    if offer:
+        text += (
+            " Remove them, or tap Trust current config… if you set them up yourself."
+        )
+    else:
+        text += " Remove them (or move them out of the project) to use Ask me."
+    if untrustable is not None:
+        why = _UNTRUSTABLE_TEXT.get(untrustable[0])
+        if why is not None:
+            text += " " + why.format(detail=untrustable[1])
+    if stale_at is not None:
+        day = time.strftime("%Y-%m-%d", time.localtime(stale_at))
+        text = f"The agy config here changed since it was trusted on {day}. " + text
+    return text
 
 
 @dataclass(frozen=True, slots=True)
@@ -772,6 +856,16 @@ class GateFacts:
     problem: str | None = None  # why the plugin or agy's listing isn't ready
     self_protect: str | None = None  # REVIEW-2 B3 path
     foreign: tuple[str, ...] = ()  # untrusted config in scope (REVIEW-2 B2)
+    # #1032: an attended run whose foreign set matches this chat's trust
+    # record exactly (``gate_trust``); lifts only the foreign refusal.
+    foreign_trusted: bool = False
+    # #1032: the one-shot offer token a refusal registered (complete
+    # fingerprint, attended); None otherwise.
+    trust_offer: str | None = None
+    # #1032: when this chat's now-outdated record was made (epoch s), and
+    # why the set can't be trusted ``(reason, detail)``; refusal text only.
+    trust_stale_at: float | None = None
+    trust_untrustable: tuple[str, str] | None = None
     listening: bool = False  # this run's socket is bound
 
 
@@ -785,6 +879,7 @@ class ModeDecision:
     no_shell_agent: bool = True  # --agent=untether-workspace (when it can)
     refusal: str | None = None  # refuse before spawn with this text
     block: str | None = None  # its PRESPAWN_BLOCKED_KEY value
+    trust_offer: str | None = None  # #1032: the refusal's Trust button token
 
 
 def decide_antigravity_mode(mode: str, gate: GateFacts | None = None) -> ModeDecision:
@@ -798,7 +893,8 @@ def decide_antigravity_mode(mode: str, gate: GateFacts | None = None) -> ModeDec
       asks questions.
     - Ask me: bypass **only** when the gate is ready — plugin installed and
       listed by agy for this project (``gate_precheck.check(...).ok``), no
-      untrusted hook / plugin / agent / MCP server in scope, the project
+      untrusted hook / plugin / agent / MCP server in scope (or, #1032, an
+      exact match of this chat's trust record for them), the project
       doesn't hold Untether's own code, and the socket is listening. Then the
       gate is required (deny-by-default) and agy runs on its default agent
       with no ``--mode`` (G1/G2: the no-shell agent would leave nothing to
@@ -827,11 +923,17 @@ def decide_antigravity_mode(mode: str, gate: GateFacts | None = None) -> ModeDec
             refusal=gate_self_protect_message(gate.self_protect),
             block=GATE_SELF_PROTECT_BLOCK,
         )
-    if gate.foreign:
+    if gate.foreign and not gate.foreign_trusted:
         return replace(
             refused,
-            refusal=gate_foreign_message(list(gate.foreign)),
+            refusal=gate_foreign_message(
+                list(gate.foreign),
+                offer=gate.trust_offer is not None,
+                stale_at=gate.trust_stale_at,
+                untrustable=gate.trust_untrustable,
+            ),
             block=GATE_FOREIGN_BLOCK,
+            trust_offer=gate.trust_offer,
         )
     if not gate.listening:
         return replace(
@@ -936,12 +1038,12 @@ def denial_paragraph(
         else ""
     )
     if trigger is not None and trigger.startswith("webhook:"):
-        tail = (
-            f"{rule.removeprefix(', or ')}, or run it from the chat"
-            if rule
-            else "run it from the chat"
+        # #1118: a webhook keeps Full access only when it sets it itself.
+        return (
+            f'{head} To allow it, set `permission_mode = "full"` and'
+            f" `allow_unsafe_permission_mode = true` on this webhook{rule},"
+            " or run it from the chat."
         )
-        return f"{head} Webhook runs never get Full access; {tail}."
     if trigger is not None:
         return f'{head} To allow it, set `permission_mode = "full"` on this cron{rule}.'
     if kept_shell:
@@ -1089,10 +1191,10 @@ def config_unchecked_row(reason: str) -> str:
 
 
 OAUTH_NOTICE_TEXT = (
-    "⚠️ This host signs Antigravity in with a Google account. Google's "
-    "Antigravity terms say third-party tools such as Untether mustn't use "
-    "that sign-in, and Google may suspend the account. A Gemini API key or "
-    "Enterprise sign-in avoids this: "
+    "ℹ️ This host signs Antigravity in with a Google account. Google's "
+    "Antigravity terms allow Untether to run agy with your own sign-in, but "
+    "not one person's sign-in shared by several people (for example everyone "
+    "in a group chat); Google may suspend Antigravity access for that. More: "
     f"{SIGN_IN_HELP_URL} "
     "(Shown once in this chat.)"
 )
@@ -1118,6 +1220,9 @@ class _RunPrecheck:
     config_key: tuple[str, str] | None = None  # (project root, settings digest)
     config_rows: list[tuple[str, str]] = field(default_factory=list)
     label_suffix: str = ""
+    # #1032: (chat id, project root, short digest) of the trust record this
+    # Ask me run used; the post-run re-scan revokes it on a change (D11).
+    trusted: tuple[int, str, str] | None = None
     auth_route: str = "oauth"
     # #1044 (Workspace only): why the check before the run gave no usable
     # ``toolPermission``; None when it gave one (``config.tool_permission``).
@@ -1139,9 +1244,18 @@ _FROM_CONTINUE: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _GATE: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "untether_agy_gate", default=None
 )
+# #1212: the version this run's pre-spawn check probed, read by ``start_run``.
+_PROBED_VERSION: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "untether_agy_probed_version", default=None
+)
 # #980 phase 14: same hand-off — how the run starts (``build_args``).
 _DECISION: contextvars.ContextVar[ModeDecision | None] = contextvars.ContextVar(
     "untether_agy_decision", default=None
+)
+# #977: same hand-off — whether this run keeps agy warm; ``new_state`` puts
+# the run's state in it for ``run_impl`` (the config re-check closes it).
+_WARM: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "untether_agy_warm", default=None
 )
 
 
@@ -1311,8 +1425,9 @@ def _error_text(error: Any) -> str | None:
 class AntigravityStreamState:
     """Per-run state. Exposed as ``stream.engine_state`` (08 §2), so attribute
     names must not collide with the Claude live-session probes the bridge
-    duck-types (``live_mode``, ``completed_turns``, ``turn_open``,
-    ``result_received_at``, ``live_wakeups`` …).
+    duck-types (``result_received_at``, ``live_wakeups`` …). A warm process
+    (#977) answers ``live_mode`` / ``completed_turns`` / ``turn_open`` on
+    purpose, read-only, so the bridge treats it as a live session.
 
     ``tasks`` is the one deliberate exception (#978): it is the neutral
     background-task map (``background_tasks.BackgroundTaskView``) that
@@ -1440,6 +1555,51 @@ class AntigravityStreamState:
     # wait each held command had before it counts as background.
     approval_steps: set[int] = field(default_factory=set)
     approval_held: dict[str, float | None] = field(default_factory=dict)
+    # #977: a warm process (``[antigravity] live_sessions``): stdin stays
+    # open and each later stdin line is a turn of its own (probe P1). The
+    # bridge sees it through the ``live_mode`` / ``completed_turns`` /
+    # ``turn_open`` properties below (977-3); the registry is
+    # ``antigravity/live.py``.
+    # ``warm_turns`` counts finished turns (the run's own is 1);
+    # ``warm_turn_open`` is true from a written line to its ``result``;
+    # ``warm_uuids`` holds the command uuid of each written follow-up, in
+    # order (agy runs queued lines one by one, P3); the oldest
+    # ``warm_expired`` of them are tombstones of lines whose turn never
+    # started in time (``live.FOLLOWUP_TURN_TIMEOUT_S``).
+    # ``warm_checking``: a turn ended and its planted-config re-scan hasn't
+    # passed yet — no follow-up may be written (it would run on a config
+    # that may have changed).
+    warm: bool = False
+    warm_turns: int = 0
+    warm_turn_open: bool = False
+    warm_turn_uuid: str | None = None
+    warm_uuids: deque[str | None] = field(default_factory=deque)
+    warm_expired: int = 0
+    warm_written_at: float = 0.0
+    warm_checking: bool = False
+    warm_exit_idle: bool = False
+    warm_proc: Any = None
+    warm_lock: anyio.Lock = field(default_factory=anyio.Lock)
+    warm_closing: str | None = None
+
+    # -- the bridge's live-session probes (#776 names; #977) -----------------
+
+    @property
+    def live_mode(self) -> bool:
+        return self.warm
+
+    @property
+    def completed_turns(self) -> int:
+        return self.warm_turns
+
+    @property
+    def turn_open(self) -> bool:
+        """Not between turns: a turn, its re-scan or a written line waits."""
+        return (
+            self.warm_turn_open
+            or self.warm_checking
+            or len(self.warm_uuids) > self.warm_expired
+        )
 
     def note_approval_wait(self, step: int, waiting: bool) -> None:
         """#1080: a step waiting on an approval card isn't background work —
@@ -1526,10 +1686,16 @@ class AntigravityStreamState:
 
     def cancelled_hold_note(self) -> str | None:
         """The cancelled progress message's note, when the run was cancelled
-        while a listed background task was still running."""
+        while a listed background task was still running. #1372: only the
+        gate's ``Stop`` hook (``fullyIdle: false``) shows an answer was being
+        held; a task listed after its 5 s foreground window says nothing about
+        whether the model had answered yet."""
         if not live_shown(self.tasks.values()):
             return None
-        return CANCELLED_HOLD_NOTE
+        gate = self.gate
+        if gate is not None and gate.stop_not_idle:
+            return CANCELLED_HOLD_NOTE
+        return CANCELLED_BACKGROUND_NOTE
 
 
 # #1061. The held answer stays in agy's conversation (probe rc4-h2: a
@@ -1546,6 +1712,11 @@ CANCELLED_HOLD_NOTE = (
     "⏳ Cancelled while agy was holding its answer for background work, so"
     " it wasn't shown. The conversation kept it: send a message such as"
     ' "repeat your last answer" to see it.'
+)
+CANCELLED_BACKGROUND_NOTE = (
+    "⏳ Cancelled while background work was still running. If agy had"
+    " already written an answer, the conversation kept it: send a message"
+    ' such as "repeat your last answer" to see it.'
 )
 
 
@@ -1589,12 +1760,16 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     # ``[antigravity] approval_timeout_s`` (#980): Ask me's approval wait,
     # capped by the gate plugin's own (set at ``untether agy-gate install``).
     approval_timeout_s: int | None = None
+    # ``[antigravity] live_sessions`` (#977): keep agy warm between messages
+    # (Workspace and Full access chat runs only). Default off.
+    live_sessions: bool = False
     # untether.toml; the small state files live beside chat_prefs.json.
     config_path: Path | None = None
     logger = logger
     _EXPOSE_ENGINE_STATE = True
     _seen_store: SeenConfigStore | None = field(default=None, init=False, repr=False)
     _notice_store: NoticeStore | None = field(default=None, init=False, repr=False)
+    _trust_store: TrustStore | None = field(default=None, init=False, repr=False)
     _config_rows_shown: set[tuple[str, str]] = field(
         default_factory=set, init=False, repr=False
     )
@@ -1652,6 +1827,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if version_block is not None:
             yield version_block
             return
+        compact_block = await self._compact_unavailable_refusal(prompt, resume)
+        if compact_block is not None:
+            yield compact_block
+            return
         precheck_block, precheck = await self._precheck(resume)
         if precheck_block is not None:
             yield precheck_block
@@ -1666,13 +1845,20 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             from ..antigravity import gate_policy
 
             gate_policy.forget_grants(resume.value)
+        warm: dict[str, Any] | None = None
+        if self.live_sessions:
+            eligible, why = self._warm_eligibility(prompt, decision, precheck)
+            logger.info("antigravity.live_session.eligible", warm=eligible, reason=why)
+            warm = {"warm": eligible, "state": None}
         # Consumed by ``new_state`` inside the base run_impl (same task).
         _PRECHECK.set(precheck)
         _FROM_CONTINUE.set(from_continue)
         _GATE.set(gate)
         _DECISION.set(decision)
+        _WARM.set(warm)
         _log_tos_notice_once()
-        # #1045: the ⚠️ rows shown on the progress message, for the final.
+        # #1045: the ⚠️ rows shown on the progress message, for the final
+        # (a warm process: for the turn's own end, #977).
         warnings: list[str] = []
         try:
             # Explicit parent ref: zero-arg super() breaks in @dataclass(slots=True).
@@ -1680,11 +1866,12 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 JsonlSubprocessRunner.run_impl(self, prompt, resume)
             ) as events:
                 async for evt in events:
-                    if (
-                        isinstance(evt, CompletedEvent)
-                        and precheck is not None
-                        and precheck.scan is not None
-                    ):
+                    turn_end = isinstance(evt, CompletedEvent) or (
+                        isinstance(evt, TurnEvent) and evt.phase == "completed"
+                    )
+                    if isinstance(evt, TurnEvent) and evt.phase == "started":
+                        warnings = []
+                    if turn_end and precheck is not None and precheck.scan is not None:
                         # Off the event loop: the re-scan is bounded but blocking.
                         rows: list[UntetherEvent] | None = None
                         with anyio.move_on_after(antigravity_scan.SCAN_TIMEOUT_S):
@@ -1694,21 +1881,69 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                                 abandon_on_cancel=True,
                             )
                         if rows is None:
+                            self._revoke_trust(precheck, "recheck_failed")
                             rows = [_recheck_warning("the check timed out")]
                         for row in rows:
                             _note_warning(warnings, row)
                             yield row
-                    if isinstance(evt, CompletedEvent):
+                        state = warm["state"] if warm is not None else None
+                        if rows and state is not None and state.warm:
+                            # R3: agy loaded its config at spawn; the next
+                            # message respawns and runs every check again.
+                            await self.close_warm(state, "config_changed")
+                    state = warm["state"] if warm is not None else None
+                    if turn_end and state is not None and state.warm:
+                        # Only now is the session between turns (#977-3).
+                        await agy_live.turn_ended(state)
+                    if turn_end:
                         evt = _with_warning_block(evt, warnings)
-                    else:
+                    elif not isinstance(evt, TurnEvent):
                         _note_warning(warnings, evt)
                     yield evt
         finally:
             _GATE.set(None)
             _DECISION.set(None)
+            _WARM.set(None)
             if gate is not None:
                 with anyio.CancelScope(shield=True):
                     await gate.aclose()
+            state = warm["state"] if warm is not None else None
+            if state is not None and state.warm:
+                # The process has exited: the conversation is free (#977-3).
+                with anyio.CancelScope(shield=True), anyio.move_on_after(5):
+                    await agy_live.ended(state, died=state.warm_exit_idle)
+
+    def _warm_eligibility(
+        self, prompt: str, decision: ModeDecision, pre: _RunPrecheck | None
+    ) -> tuple[bool, str]:
+        """#977 §5.1: whether this run keeps agy warm, and the first check
+        that failed. Workspace and Full access chat runs only (D4): Ask me's
+        safety rests on per-run liveness, the tripwire and the approval
+        timers; Plan first respawns under another ``--mode``; nothing is
+        kept warm for an unattended run; agy's own ``/compact`` needs a
+        process without ``--disable-slash-commands``."""
+        from .. import live_sessions
+
+        if not self.live_sessions:
+            return False, "switch_off"
+        if live_sessions.live_backend(ENGINE) is None:
+            # Nothing would route the next message to the warm process: it
+            # would spawn a second agy on the same conversation (a silent
+            # fork). ``live_sessions._AgyLive`` (977-3) is that route.
+            return False, "no_backend"
+        options = get_run_options()
+        if (
+            options is not None and options.unattended_trigger is not None
+        ) or get_run_trigger_source() is not None:
+            return False, "unattended"
+        if decision.mode not in {"workspace", "full"}:
+            return False, f"mode_{decision.mode}"
+        if native_compact_prompt(prompt) is not None:
+            return False, "compact"
+        if pre is not None and pre.trusted is not None:
+            # #1032: trust is per run and the post-run re-scan revokes it.
+            return False, "trusted_config"
+        return True, "ok"
 
     def _no_project_refusal(self, resume: ResumeToken | None) -> UntetherEvent | None:
         """REVIEW B1 / D16: agy edits files in its cwd, so never run it in the
@@ -1881,6 +2116,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             mode = "workspace"
         return mode
 
+    def permission_mode_label(self) -> str:
+        """#1529: the footer's mode label before ``init`` (bridge seed)."""
+        return _mode_label(self._effective_mode())
+
     def _gate_missing_refusal(self, resume: ResumeToken | None) -> UntetherEvent | None:
         """Ask me with no gate plugin on this host: refuse at once with the
         install hint (before the version check and the scans). A plugin that
@@ -1903,10 +2142,22 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             mode=decision.mode,
             reason=decision.block,
         )
+        usage: dict[str, Any] = {PRESPAWN_BLOCKED_KEY: decision.block}
+        if decision.trust_offer is not None:
+            from ..antigravity import gate_trust
+
+            usage[PRESPAWN_BUTTONS_KEY] = [
+                [
+                    {
+                        "text": gate_trust.OFFER_BUTTON_TEXT,
+                        "callback_data": gate_trust.callback_data(
+                            "ask", decision.trust_offer
+                        ),
+                    }
+                ]
+            ]
         return EventFactory(ENGINE).completed_error(
-            error=decision.refusal,
-            resume=resume,
-            usage={PRESPAWN_BLOCKED_KEY: decision.block},
+            error=decision.refusal, resume=resume, usage=usage
         )
 
     def _seen(self) -> SeenConfigStore:
@@ -1928,6 +2179,17 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
             self._notice_store = NoticeStore(path)
         return self._notice_store
+
+    def _trust(self) -> TrustStore:
+        """#1032 trust records (``antigravity_trust.json``, fails closed)."""
+        if self._trust_store is None:
+            path = (
+                self.config_path.with_name(TRUST_FILENAME)
+                if self.config_path is not None
+                else None
+            )
+            self._trust_store = TrustStore(path)
+        return self._trust_store
 
     async def _precheck(
         self, resume: ResumeToken | None
@@ -2214,6 +2476,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             channel_id=get_run_channel_id(),
             outbox_dir=outbox_dir,
             outside=worktree_roots,
+            # #1032: a trusted run's every in-project edit asks.
+            trusted_config=decision.gated and pre.trusted is not None,
         )
         try:
             await gate.open()
@@ -2248,13 +2512,19 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 problem=f"Untether couldn't check this project's agy config ({why})",
             )
         foreign = await gate_precheck.foreign_config(self, result, pre.scan)
-        if foreign:
+        trust: dict[str, Any] = {}
+        if foreign and result.self_protect is None:
+            trust = await self._trust_check(pre, result, foreign)
+        if foreign and not trust.get("foreign_trusted"):
+            why = trust.get("trust_untrustable")
             logger.warning(
                 "antigravity.gate.precheck_failed",
                 reason="foreign_config",
                 paths=list(foreign)[:20],
                 cwd=str(pre.cwd),
+                trust=why[0] if why else trust.get("skipped"),
             )
+        trust.pop("skipped", None)
         if result.self_protect is not None:
             logger.warning(
                 "antigravity.gate.precheck_failed",
@@ -2267,12 +2537,109 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             self_protect=result.self_protect,
             foreign=foreign,
             listening=True,
+            **trust,
         )
+
+    async def _trust_check(
+        self, pre: _RunPrecheck, result: Any, foreign: tuple[str, ...]
+    ) -> dict[str, Any]:
+        """#1032: the trust fields of :class:`GateFacts` for an Ask me run
+        refused only for foreign config (plus ``skipped`` for the log).
+        Attended runs in a known chat only: a cron or webhook never uses a
+        record or gets an offer (an ``/at`` or loop fire counts as attended,
+        D6)."""
+        from ..antigravity import gate_precheck, gate_trust
+
+        options = get_run_options()
+        chat_id = get_run_channel_id()
+        if chat_id is None or (options is not None and options.unattended_trigger):
+            return {"skipped": "unattended"}
+        assert pre.scan is not None  # _ask_facts refused an unfinished scan
+        agent = await anyio.to_thread.run_sync(gate_trust.agent_problem, pre.scan)
+        mcp: str | None = gate_precheck.MCP_NONE
+        if gate_precheck.USER_MCP_KEY in pre.scan.agy:
+            mcp = await gate_precheck.user_mcp_digest(self)
+        fp = gate_trust.fingerprint(
+            cwd=pre.cwd,
+            scan=pre.scan,
+            precheck=result,
+            foreign=foreign,
+            agy_version=_PROBED_VERSION.get(),
+            mcp=mcp,
+            agent_problem=agent,
+        )
+        root = os.path.realpath(pre.scan.root)
+        gate_trust.note_latest(
+            chat_id, root, fp.digest if isinstance(fp, gate_trust.Fingerprint) else None
+        )
+        record = self._trust().get(chat_id, root)
+        if (
+            isinstance(fp, gate_trust.Fingerprint)
+            and record is not None
+            and record.fp == fp.digest
+        ):
+            logger.info(
+                "antigravity.config_trust_used",
+                chat_id=chat_id,
+                root=root,
+                fp=fp.short,
+            )
+            pre.label_suffix += " · trusted agy config"
+            pre.trusted = (chat_id, root, fp.short)
+            return {"foreign_trusted": True}
+        untrustable = fp.reason if isinstance(fp, gate_trust.Untrustable) else None
+        out: dict[str, Any] = {}
+        if record is not None:
+            out["trust_stale_at"] = record.at
+            logger.warning(
+                "antigravity.config_trust_stale",
+                chat_id=chat_id,
+                root=root,
+                was=record.fp[:12],
+                now=fp.short if isinstance(fp, gate_trust.Fingerprint) else None,
+                untrustable=untrustable,
+            )
+        if isinstance(fp, gate_trust.Untrustable):
+            out["trust_untrustable"] = (fp.reason, fp.detail)
+            return out
+        token = gate_trust.register_offer(chat_id, root, fp)
+        logger.info(
+            "antigravity.config_trust_offered",
+            chat_id=chat_id,
+            root=root,
+            fp=fp.short,
+            paths=list(fp.paths)[:20],
+            groups=list(fp.groups)[:20],
+        )
+        out["trust_offer"] = token
+        return out
+
+    def _revoke_trust(self, pre: _RunPrecheck, reason: str) -> bool:
+        """D11: drop the record a trusted run used. True when one was
+        removed (the in-memory record goes even if the file can't be saved)."""
+        if pre.trusted is None:
+            return False
+        chat_id, root, short = pre.trusted
+        pre.trusted = None
+        store = self._trust()
+        had = store.get(chat_id, root) is not None
+        saved = store.revoke(chat_id, root)
+        if had:
+            logger.warning(
+                "antigravity.config_trust_revoked",
+                reason=reason,
+                chat_id=chat_id,
+                root=root,
+                fp=short,
+                saved=saved,
+            )
+        return had
 
     async def _unsupported_version_event(
         self, resume: ResumeToken | None
     ) -> UntetherEvent | None:
         version = await anyio.to_thread.run_sync(agy_cli_version, self.antigravity_cmd)
+        _PROBED_VERSION.set(version)
         parsed = parse_agy_version(version) if version else None
         if parsed is None:
             # Fail open: a slow or odd ``--version`` must never block a run;
@@ -2302,6 +2669,31 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
         return None
 
+    async def _compact_unavailable_refusal(
+        self, prompt: str, resume: ResumeToken | None
+    ) -> UntetherEvent | None:
+        """#1472: send ``/compact`` only while agy's own ``-p /help`` lists
+        ``compact`` (cached per agy binary), or to an agy no newer than the
+        last one seen compacting headlessly (the list may never have named
+        it). A failed check keeps the #1114 passthrough, whose missing
+        ``checkpoint`` is reported as unconfirmed."""
+        if native_compact_prompt(prompt) is None:
+            return None
+        version = parse_agy_version(_PROBED_VERSION.get() or "")
+        if version is not None and version <= _LAST_HEADLESS_COMPACT_VERSION:
+            return None
+        from ..utils import antigravity_quota
+
+        commands = await antigravity_quota.agy_headless_commands(self)
+        if commands is None or "compact" in commands:
+            return None
+        logger.info("antigravity.compact.unavailable", version=_PROBED_VERSION.get())
+        return EventFactory(ENGINE).completed_error(
+            error=COMPACT_UNAVAILABLE_TEXT,
+            resume=resume,
+            usage={PRESPAWN_BLOCKED_KEY: COMPACT_UNAVAILABLE_BLOCK},
+        )
+
     def build_args(
         self,
         prompt: str,
@@ -2322,13 +2714,21 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         from ..utils.antigravity_argv import AgyArgvError, agy_flag
 
         mode = self._effective_mode()
+        # #1125: a trigger's `max_elapsed_s` uses agy's own limit; the
+        # completion turns its partial "SUCCESS" into a time-limit error, and
+        # the bridge's wall-clock timer stays as the backstop.
+        options = get_run_options()
+        max_elapsed = options.max_elapsed_s if options is not None else None
         args = [
             "--input-format",
             "stream-json",
             "--output-format",
             "stream-json",
-            "--print-timeout",
-            "0",
+            *(
+                [agy_flag("--print-timeout", max_elapsed)]
+                if max_elapsed is not None
+                else ["--print-timeout", "0"]
+            ),
         ]
         if mode != "plan" and native_compact_prompt(prompt) is None:
             # C7: the flag turns ``--mode=plan`` into a no-op, so a plan run
@@ -2469,6 +2869,98 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         line = {"event": "user", "message": {"content": prompt}}
         return (json.dumps(line, ensure_ascii=False) + "\n").encode()
 
+    async def _send_payload(
+        self,
+        proc: Any,
+        payload: bytes | None,
+        *,
+        logger: Any,
+        resume: ResumeToken | None,
+        state: Any = None,
+    ) -> None:
+        if not (isinstance(state, AntigravityStreamState) and state.warm):
+            await JsonlSubprocessRunner._send_payload(
+                self, proc, payload, logger=logger, resume=resume, state=state
+            )
+            return
+        # #977: write the first line and keep stdin open (probe P1); later
+        # lines come from ``send_followup``, EOF from ``close_warm``.
+        assert proc.stdin is not None and payload is not None
+        state.warm_proc = proc
+        state.warm_turn_open = True
+        # #977-3: from spawn until exit, the conversation's live session.
+        agy_live.register(
+            self, state, options=get_run_options(), cwd=get_run_base_dir()
+        )
+        async with state.warm_lock:
+            await proc.stdin.send(payload)
+        logger.info(
+            "subprocess.stdin.send",
+            pid=proc.pid,
+            resume=resume.value if resume else None,
+            bytes=len(payload),
+            keep_open=True,
+        )
+
+    async def send_followup(
+        self,
+        state: AntigravityStreamState,
+        prompt: str,
+        *,
+        command_uuid: str | None = None,
+    ) -> str:
+        """#977: write one more ``user`` line into a warm agy. agy runs it as
+        its own turn, after the current one if a turn is running (P3: queued,
+        never merged), so nothing waits here. Outcomes: ``written``,
+        ``closed`` (not warm, closing or gone; nothing written), ``refused``
+        (agy's own ``/compact``: the warm process runs with
+        ``--disable-slash-commands``, §5.4)."""
+        proc = state.warm_proc
+        if not state.warm or state.warm_closing or proc is None or proc.stdin is None:
+            return "closed"
+        if native_compact_prompt(prompt) is not None:
+            return "refused"
+        # Built like the first line, so the prompt never reaches argv.
+        payload = self.stdin_payload(prompt, None, state=state)
+        assert payload is not None
+        async with state.warm_lock:
+            if state.warm_closing:
+                return "closed"
+            # Before the write: agy's ``user_input`` step may come back first.
+            state.warm_uuids.append(command_uuid)
+            state.warm_written_at = time.monotonic()
+            try:
+                await proc.stdin.send(payload)
+            except (anyio.BrokenResourceError, anyio.ClosedResourceError, OSError):
+                state.warm_uuids.pop()
+                state.warm_closing = "stdin_closed"
+                return "closed"
+        logger.info(
+            "antigravity.live_session.written",
+            session_id=state.session_id,
+            command_uuid=command_uuid,
+            bytes=len(payload),
+            queued=state.warm_turn_open,
+        )
+        return "written"
+
+    async def close_warm(self, state: AntigravityStreamState, reason: str) -> None:
+        """#977: close a warm agy's stdin; agy finishes any turn it is in and
+        exits rc 0 (P6), which ends the run. Idempotent."""
+        proc = state.warm_proc
+        async with state.warm_lock:
+            if state.warm_closing or proc is None or proc.stdin is None:
+                return
+            state.warm_closing = reason
+            logger.info(
+                "antigravity.live_session.closing",
+                session_id=state.session_id,
+                reason=reason,
+                turn_open=state.warm_turn_open,
+            )
+            with contextlib.suppress(Exception):
+                await proc.stdin.aclose()
+
     def env(self, *, state: Any) -> dict[str, str] | None:
         from ..utils.env_policy import (
             filtered_env,
@@ -2506,16 +2998,28 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     ) -> AsyncIterator[UntetherEvent]:
         """#980: with a gate, merge the events its socket raises (question
         cards and their answers) into agy's own stream, and serve the socket
-        and the tripwire for as long as agy's stdout is read."""
-        base = JsonlSubprocessRunner._iter_jsonl_events(
-            self,
-            stdout=stdout,
-            stream=stream,
-            state=state,
-            resume=resume,
-            logger=logger,
-            pid=pid,
-        )
+        and the tripwire for as long as agy's stdout is read (a warm
+        process's whole life, #977)."""
+        if getattr(state, "warm", False):
+            stream.followup_turns = True
+            base = self._iter_warm_events(
+                stdout=stdout,
+                stream=stream,
+                state=state,
+                resume=resume,
+                logger=logger,
+                pid=pid,
+            )
+        else:
+            base = JsonlSubprocessRunner._iter_jsonl_events(
+                self,
+                stdout=stdout,
+                stream=stream,
+                state=state,
+                resume=resume,
+                logger=logger,
+                pid=pid,
+            )
         gate = getattr(state, "gate", None)
         if gate is None:
             async with contextlib.aclosing(base) as events:
@@ -2543,6 +3047,49 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 async for evt in receive:
                     yield evt
             tg.cancel_scope.cancel()
+
+    async def _iter_warm_events(
+        self,
+        *,
+        stdout: Any,
+        stream: Any,
+        state: AntigravityStreamState,
+        resume: ResumeToken | None,
+        logger: Any,
+        pid: int,
+    ) -> AsyncIterator[UntetherEvent]:
+        """#977: read past the first result until agy exits. The #505 guard
+        (a grandchild holding stdout) is the base watchdog's post-exit drain,
+        armed by ``stream.followup_turns``. The live session's idle close
+        and time limit run beside the reader (977-3)."""
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(agy_live.lifecycle, state)
+            try:
+                async for raw_line in self.iter_json_lines(stdout):
+                    for evt in self._handle_jsonl_line(
+                        raw_line=raw_line,
+                        stream=stream,
+                        state=state,
+                        resume=resume,
+                        logger=logger,
+                        pid=pid,
+                    ):
+                        yield evt
+            finally:
+                tg.cancel_scope.cancel()
+        # Idle at EOF with no close asked for: agy died (#1001 notice).
+        state.warm_exit_idle = agy_live.is_idle(state)
+        if state.warm_turn_open and state.warm_turns:
+            # A later turn agy never finished (exit, a stop on stderr).
+            yield state.factory.turn_completed(
+                turn=state.warm_turns + 1,
+                ok=False,
+                answer=self._answer(state, None),
+                reason="followup",
+                error=WARM_TURN_EXITED_TEXT,
+                command_uuid=state.warm_turn_uuid,
+            )
+            state.warm_turn_open = False
 
     def new_state(
         self, prompt: str, resume: ResumeToken | None
@@ -2583,10 +3130,12 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             # ``run_impl``: decide without gate facts (Ask me then never
             # gets the bypass flag).
             decision = decide_antigravity_mode(mode)
-        return AntigravityStreamState(
+        warm = _WARM.get()
+        state = AntigravityStreamState(
             factory=factory,
             gate=gate,
             decision=decision,
+            warm=bool(warm and warm["warm"]),
             expected_resume=expected or None,
             from_continue=from_continue,
             resumed=resume is not None,
@@ -2612,6 +3161,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             superseded_cards=superseded,
             compact=compact,
         )
+        if warm is not None:
+            warm["state"] = state
+        return state
 
     @staticmethod
     def _plan_bookkeeping(
@@ -2646,7 +3198,12 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state: AntigravityStreamState,
     ) -> None:
         state.t_spawn = time.monotonic()
-        state.agy_version = cached_agy_version(self.antigravity_cmd)
+        probed = _PROBED_VERSION.get()
+        _PROBED_VERSION.set(None)
+        # #1212: an agy self-update since the check above changes the mtime,
+        # so the cache misses; log the version the run was checked against
+        # (the pre-update one if the update landed in between).
+        state.agy_version = cached_agy_version(self.antigravity_cmd) or probed
 
     def on_spawned(self, *, state: Any, pid: int) -> None:
         if isinstance(state, AntigravityStreamState):
@@ -2674,7 +3231,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             self._note_stderr_once(state, "antigravity.mode.rejected", stripped)
         elif lower.startswith("[agy] print timeout after"):
             # agy then reports SUCCESS with a partial answer (REVIEW m2).
-            self._note_stderr_once(state, "antigravity.print_timeout", stripped)
+            self._note_stderr_once(state, PRINT_TIMEOUT_FLAG, stripped)
         elif lower.startswith("jetski: no output produced"):
             state.stderr_flags.add("no_output")
             logger.debug("antigravity.stderr.no_output")
@@ -2797,9 +3354,14 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             answer = ""
         else:
             token = self._resume_for_completed(state, resume)
+        # #1439: every kill / auth card names its own next step, and some
+        # say resending won't help — no "send your message again" fallback.
         out.append(
             state.factory.completed_error(
-                error=text, answer=answer, resume=token, usage=usage
+                error=text,
+                answer=answer,
+                resume=token,
+                usage={**(usage or {}), ERROR_EXPLAINED_KEY: True},
             )
         )
         return out
@@ -2844,7 +3406,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         line: str,
         state: AntigravityStreamState,
     ) -> list[UntetherEvent]:
-        message = "invalid JSON from antigravity; ignoring line"
+        message = "Skipped a line from antigravity that Untether couldn't read"
         detail = {"line": raw[:_INVALID_LINE_CHARS]}
         return [self.note_event(message, state=state, detail=detail)]
 
@@ -2905,13 +3467,16 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     out.extend(self._adopt_session(state, su.conversation_id))
                     if state.conversation_missing:
                         return out
+                out.extend(self._warm_turn_start(su, state))
                 out.extend(self._translate_step(su, state))
                 out.extend(self._background_title_updates(state))
                 return out
             case agy_schema.AntigravityResult(result=res):
                 if res is None:
                     return []
-                return self._translate_result(res, state, resume)
+                return self._warm_turn_end(
+                    state, self._translate_result(res, state, resume)
+                )
             case _:
                 # command_result (slash probes, 04/05) and the decode-only
                 # ``error`` event carry nothing for a run.
@@ -2919,6 +3484,88 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     "antigravity.event.ignored", event_type=type(data).__name__
                 )
                 return []
+
+    # -- warm process (#977) ----------------------------------------------------
+
+    @staticmethod
+    def _warm_turn_start(
+        su: agy_schema.StepUpdatePayload, state: AntigravityStreamState
+    ) -> list[UntetherEvent]:
+        """A later turn of a warm agy opens with its ``user_input`` step after
+        the previous ``result`` (P2; agy prints no other ready signal and
+        keeps counting ``step_index``, P1). A ``user_input`` inside a turn is
+        a steer the gate injected, not a turn."""
+        if (
+            not state.warm
+            or state.warm_turn_open
+            or state.warm_turns == 0
+            or su.step_type != "user_input"
+            or su.state not in {"DONE", "ERROR"}
+        ):
+            return []
+        state.warm_turn_open = True
+        state.warm_turn_uuid = state.warm_uuids.popleft() if state.warm_uuids else None
+        state.warm_expired = max(0, state.warm_expired - 1)
+        # Per-turn state (§5.2): answer text, the run's own token sum, rows
+        # and verdicts (settled at the result), background bookkeeping.
+        state.text_by_step.clear()
+        state.run_tokens.clear()
+        state.bg_retitled.clear()
+        for key in [k for k, t in state.tasks.items() if t.status != "running"]:
+            del state.tasks[key]  # ended at the last result (``_end_tasks``)
+        state.approval_steps.clear()
+        state.approval_held.clear()
+        state.result_seen = False
+        state.checkpoint_seen = False
+        state.t_spawn = time.monotonic()  # the footer's duration is the turn's
+        state.t_init = None
+        if state.gate is not None:
+            state.gate.note_turn_start()
+        turn = state.warm_turns + 1
+        logger.info(
+            "antigravity.live_session.turn_started",
+            session_id=state.session_id,
+            turn=turn,
+            command_uuid=state.warm_turn_uuid,
+        )
+        return [
+            state.factory.turn_started(
+                turn=turn, reason="followup", command_uuid=state.warm_turn_uuid
+            )
+        ]
+
+    @staticmethod
+    def _warm_turn_end(
+        state: AntigravityStreamState, out: list[UntetherEvent]
+    ) -> list[UntetherEvent]:
+        """The first result stays the run's one ``CompletedEvent``; a later
+        turn's becomes its ``TurnEvent(completed)`` (3-event contract)."""
+        if not state.warm or not any(isinstance(e, CompletedEvent) for e in out):
+            return out
+        state.warm_turn_open = False
+        # Not idle until ``run_impl``'s re-scan has passed (977-3).
+        state.warm_checking = True
+        state.warm_turns += 1
+        if state.warm_turns == 1:
+            # Run-level, once: the plan header and the retired plan cards.
+            state.approved_plan = None
+            state.superseded_cards = []
+            return out
+        converted: list[UntetherEvent] = []
+        for evt in out:
+            if isinstance(evt, CompletedEvent):
+                evt = state.factory.turn_completed(
+                    turn=state.warm_turns,
+                    ok=evt.ok,
+                    answer=evt.answer,
+                    reason="followup",
+                    error=evt.error,
+                    usage=evt.usage,
+                    command_uuid=state.warm_turn_uuid,
+                )
+            converted.append(evt)
+        state.warm_turn_uuid = None
+        return converted
 
     def _adopt_session(
         self, state: AntigravityStreamState, cid: str
@@ -3040,7 +3687,11 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             with contextlib.suppress(OSError):
                 os.kill(state.agy_pid, signal.SIGTERM)
         keep = resume if resume is not None and not resume.is_continue else None
-        return [state.factory.completed_error(error=error, resume=keep)]
+        return [
+            state.factory.completed_error(
+                error=error, resume=keep, usage={ERROR_EXPLAINED_KEY: True}
+            )
+        ]
 
     def _warning_row(
         self,
@@ -3240,6 +3891,24 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if step_type == "checkpoint" and st == "DONE":
             # #1114: agy wrote a compaction checkpoint (agy 1.3.5).
             state.checkpoint_seen = True
+            # #1182: one compaction, `/compact` or automatic (probe 1182-0,
+            # agy 1.5.17). Telemetry: no row; the bridge counts it.
+            logger.info(
+                "antigravity.compaction",
+                session_id=state.session_id,
+                step_index=idx,
+                manual=state.compact is not None,
+            )
+            return [
+                *out,
+                state.factory.action_completed(
+                    action_id=f"antigravity.compaction.{idx}",
+                    kind="telemetry",
+                    title="compaction",
+                    ok=True,
+                    detail={"compaction": True},
+                ),
+            ]
         # user_input (incl. a hook-injected one: not a new run), system_message,
         # checkpoint, unknown, finish, anything newer.
         logger.debug("antigravity.step.ignored", step_type=step_type, state=st)
@@ -3308,22 +3977,12 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             session_id=state.session_id,
             command_uuid=item.command_uuid,
         )
-        snippet = " ".join(item.text.split())
-        if len(snippet) > _STEER_SNIPPET_CHARS:
-            snippet = snippet[: _STEER_SNIPPET_CHARS - 1] + "…"
-        title = f"\N{RIGHTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16} steer received: {snippet}"
         state.note_seq += 1
-        action_id = f"antigravity.steer.{state.note_seq}"
-        detail = {"absorbed_command_uuid": item.command_uuid, "steer": True}
-        factory = state.factory
-        return [
-            factory.action_started(
-                action_id=action_id, kind="note", title=title, detail=detail
-            ),
-            factory.action_completed(
-                action_id=action_id, kind="note", title=title, ok=True, detail=detail
-            ),
-        ]
+        return state.factory.steer_received(
+            action_id=f"antigravity.steer.{state.note_seq}",
+            text=item.text,
+            command_uuid=item.command_uuid,
+        )
 
     # -- context use (#979) ---------------------------------------------------
 
@@ -3441,15 +4100,17 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         failed = su.state == "ERROR" or (
             err is not None and bool(err.message or err.type)
         )
-        end_status = _task_end_status(failed, err)
+        output = info.output if info is not None else None
+        exit_match = (
+            _SHELL_EXIT_RE.match(output)
+            if tool_name == "run_command" and isinstance(output, str)
+            else None
+        )
+        exit_code = int(exit_match.group(1)) if exit_match else None
+        end_status = _task_end_status(failed or bool(exit_code), err)
         if idx is not None:
             state.bg_steps.pop(idx, None)
-            self._task_step_ended(
-                state,
-                idx,
-                status=end_status,
-                output=info.output if info is not None else None,
-            )
+            self._task_step_ended(state, idx, status=end_status, output=output)
             if su.state == "ERROR":
                 self._track_subagents(state, idx, [], failed=True)
         if tool_name == "run_command":
@@ -3479,7 +4140,6 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 id=action.id, kind=action.kind, title=action.title, detail=detail
             )
             return [self._complete(action, state, ok=False, message=message)]
-        output = info.output if info is not None else None
         if (output is None or output == "") and (
             tool_name in _DENIABLE_TOOLS or tool_name.startswith("browser_")
         ):
@@ -3489,10 +4149,12 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if output is not None and output != "":
             text = _strip_cr(output if isinstance(output, str) else str(output))
             detail["output_preview"] = text[:_OUTPUT_PREVIEW_CHARS]
+        if exit_code is not None:
+            detail["exit_code"] = exit_code
         action = Action(
             id=action.id, kind=action.kind, title=action.title, detail=detail
         )
-        return [self._complete(action, state, ok=True)]
+        return [self._complete(action, state, ok=not exit_code)]
 
     @staticmethod
     def _collect_descendants(state: AntigravityStreamState) -> None:
@@ -4015,7 +4677,27 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         resume: ResumeToken | None,
     ) -> list[UntetherEvent]:
         out: list[UntetherEvent] = []
-        if res.conversation_id and state.session_id is None:
+        status = res.status or ""
+        error = _error_text(res.error)
+        if (
+            status != "SUCCESS"
+            and state.kill_reason is None
+            and state.expected_resume
+            and _CONVERSATION_NOT_FOUND_RE.match((error or "").strip())
+        ):
+            # #1471: agy ≥ 1.5.20's answer to an unknown --conversation id.
+            state.kill_reason = "conversation_gone"
+            logger.warning(
+                "antigravity.conversation.missing",
+                expected=state.expected_resume,
+                detected_by="result",
+            )
+        if (
+            res.conversation_id
+            and state.session_id is None
+            # #1471: never adopt (and so save) the id agy couldn't find.
+            and state.kill_reason != "conversation_gone"
+        ):
             out.extend(self._adopt_session(state, res.conversation_id))
             if state.conversation_missing:
                 return out
@@ -4025,8 +4707,6 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             # injected but never seen) is reported by the bridge's run-end
             # sweep ("send it again").
             state.gate.note_result()
-        status = res.status or ""
-        error = _error_text(res.error)
         failure = self._failure_text(state, error) if status != "SUCCESS" else None
         if failure is None and state.kill_reason is not None:
             failure = self._failure_text(state, None)
@@ -4089,7 +4769,25 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if state.superseded_cards:
             usage = _with_retired_cards(usage, state.superseded_cards)
         factory = state.factory
-        if status == "SUCCESS":
+        run_options = get_run_options()
+        if (
+            status == "SUCCESS"
+            and PRINT_TIMEOUT_FLAG in state.stderr_flags
+            and run_options is not None
+            and run_options.max_elapsed_s is not None
+        ):
+            # #1125: agy hit the trigger's `--print-timeout` and reports
+            # SUCCESS with a partial answer (REVIEW m2): a time-limit stop.
+            # Read only if agy wrote the stderr line before its result.
+            out.append(
+                factory.completed_error(
+                    error=PRINT_TIMEOUT_TEXT,
+                    answer=answer,
+                    resume=resume_token,
+                    usage={**usage, "limit": "max_elapsed", ERROR_EXPLAINED_KEY: True},
+                )
+            )
+        elif status == "SUCCESS":
             out.append(
                 factory.completed_ok(answer=answer, resume=resume_token, usage=usage)
             )
@@ -4236,6 +4934,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             problem = antigravity_scan.TOO_MANY
         out: list[UntetherEvent] = []
         if problem is not None:
+            # #1032: an unfinished re-check can't rule a change out.
+            self._revoke_trust(pre, "recheck_failed")
             out.append(_recheck_warning(problem, factory))
         if after is None:
             return out
@@ -4252,13 +4952,22 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 set=set_name,
                 permission_mode=pre.effective_mode,
             )
+            revoked = set_name == "agy" and self._revoke_trust(
+                pre, "changed_during_run"
+            )
             out.append(
                 _warning_event(
                     factory,
                     f"antigravity.config.changed.{set_name}",
                     f"⚠️ Antigravity changed {_paths_text(paths)} — agy (or "
                     "another engine) will load it on the next run. Review it "
-                    "before sending another message.",
+                    "before sending another message."
+                    + (
+                        " Trust for Ask me was removed; the next Ask me "
+                        "message asks again."
+                        if revoked
+                        else ""
+                    ),
                     {"paths": paths, "set": set_name},
                 )
             )
@@ -4618,7 +5327,7 @@ def final_warning_block(titles: list[str]) -> str | None:
     return HARD_BREAK.join(_escape_keeping_commands(line) for line in lines)
 
 
-def _with_warning_block(evt: CompletedEvent, titles: list[str]) -> CompletedEvent:
+def _with_warning_block[E: (CompletedEvent, TurnEvent)](evt: E, titles: list[str]) -> E:
     """The progress message carrying the rows is replaced by the final, so
     the final repeats them after the answer, like the denial paragraph and
     the OAuth notice (#1045). A person's run records new config as seen, so
@@ -4626,7 +5335,7 @@ def _with_warning_block(evt: CompletedEvent, titles: list[str]) -> CompletedEven
     block = final_warning_block(titles)
     if block is None:
         return evt
-    return replace(evt, answer=_append_paragraph(evt.answer, block))
+    return replace(evt, answer=_append_paragraph(evt.answer or "", block))
 
 
 def build_runner(config: EngineConfig, config_path: Path) -> Runner:
@@ -4634,9 +5343,9 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
 
     Keys: ``model`` (str), ``cmd`` (str, ``~`` expanded),
     ``permission_mode`` (``workspace`` / ``ask`` / ``plan`` / ``full``,
-    validated here; ``full`` warns once) and ``approval_timeout_s`` (#980:
+    validated here; ``full`` warns once), ``approval_timeout_s`` (#980:
     Ask me's approval wait, 60-3000 s, capped by the gate plugin's own
-    wait). Unknown keys — including PR #766's
+    wait) and ``live_sessions`` (#977: bool, default off). Unknown keys — including PR #766's
     ``dangerously_skip_permissions`` / ``antigravity_cmd`` — are ignored.
     """
     model = config.get("model")
@@ -4662,8 +5371,9 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
             )
             raise ConfigError(
                 f"Invalid `antigravity.model` in {config_path}; expected a model "
-                "id made of letters, digits and . _ - : / with no spaces and no "
-                "leading dash (for example gemini-3.8-flash)."
+                "id made of letters, digits and "
+                f"{MODEL_ID_PUNCTUATION_TEXT} with no spaces and no "
+                "leading dash (for example gemini-4-hydrogen)."
             ) from None
     raw_cmd = config.get("cmd")
     if raw_cmd is not None and not isinstance(raw_cmd, str):
@@ -4710,13 +5420,28 @@ def build_runner(config: EngineConfig, config_path: Path) -> Runner:
                 f"expected whole seconds from {gate_plugin.MIN_WAIT_S} to "
                 f"{gate_plugin.MAX_WAIT_S}."
             )
-    return AntigravityRunner(
+    live = config.get("live_sessions", False)
+    if not isinstance(live, bool):
+        logger.warning(
+            "antigravity.config.invalid",
+            error="live_sessions must be true or false",
+            config_path=str(config_path),
+        )
+        raise ConfigError(
+            f"Invalid `antigravity.live_sessions` in {config_path}; expected "
+            "true or false."
+        )
+    runner = AntigravityRunner(
         antigravity_cmd=resolve_antigravity_cmd(config),
         model=model or None,
         default_permission_mode=mode,
         config_path=config_path,
         approval_timeout_s=timeout,
+        live_sessions=live,
     )
+    # #1479: a warm process spawned with other settings closes when idle.
+    agy_live.SPAWN_SETTINGS = agy_live.spawn_settings(runner)
+    return runner
 
 
 BACKEND = EngineBackend(
@@ -4725,4 +5450,6 @@ BACKEND = EngineBackend(
     cli_cmd="agy",
     install_cmd="curl -fsSL https://antigravity.google/cli/install.sh | bash",
     resolve_cli_cmd=resolve_antigravity_cmd,
+    # #558: result.usage is cumulative across --conversation resumes.
+    usage_scope={"tokens": "thread_cumulative"},
 )

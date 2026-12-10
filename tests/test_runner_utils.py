@@ -762,18 +762,19 @@ async def test_base_run_impl_passes_hook_when_overridden(
     assert seen == ["hello stderr"]
 
 
-def test_only_antigravity_overrides_the_stderr_hook() -> None:
-    """Codex, OpenCode, Pi (and the deprecated engines) keep the base no-op,
-    so their stderr drain is unchanged (#558 phase 03, REVIEW M2)."""
+def test_only_antigravity_codex_and_opencode_override_the_stderr_hook() -> None:
+    """Pi (and the deprecated engines) keep the base no-op, so their stderr drain
+    is unchanged (#558 phase 03, REVIEW M2). Codex reads its untrusted-project
+    warning there (#1240); OpenCode reads its auto-rejected permission (#1384)."""
     from untether.runners.antigravity import AntigravityRunner
     from untether.runners.codex import CodexRunner
     from untether.runners.opencode import OpenCodeRunner
     from untether.runners.pi import PiRunner
 
     base = JsonlSubprocessRunner.on_stderr_line
-    for cls in (CodexRunner, OpenCodeRunner, PiRunner):
-        assert cls.on_stderr_line is base, cls
-    assert AntigravityRunner.on_stderr_line is not base
+    assert PiRunner.on_stderr_line is base
+    for cls in (AntigravityRunner, CodexRunner, OpenCodeRunner):
+        assert cls.on_stderr_line is not base, cls
 
 
 @pytest.mark.anyio
@@ -850,10 +851,11 @@ class TestSignalErrorHints:
         assert hint is not None
 
     def test_no_hint_for_normal_exit(self) -> None:
-        from untether.error_hints import get_error_hint
+        from untether.error_hints import CLI_EXIT_HINT, get_error_hint
 
+        # #1439: no signal hint, just the generic CLI-exit one.
         hint = get_error_hint("dummy-jsonl failed (rc=1).")
-        assert hint is None
+        assert hint == CLI_EXIT_HINT
 
 
 # ===========================================================================
@@ -1171,3 +1173,35 @@ async def test_closing_run_closes_run_impl_in_the_same_task(
             tg.cancel_scope.cancel()
 
     assert runner.closed_in_task == consumer_task[0]
+
+
+@pytest.mark.anyio
+async def test_1120_trigger_run_env_carries_run_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1120: a cron/webhook run's child env has UNTETHER_TRIGGER and
+    UNTETHER_RUN_ID; an engine that inherits the service env (env() is
+    None) still gets them."""
+    from untether.context import RunContext
+    from untether.utils.paths import reset_run_context, set_run_context
+
+    seen: dict[str, Any] = {}
+
+    class _Stop(Exception):
+        pass
+
+    def fake_manage_subprocess(*args: Any, **kwargs: Any) -> Any:
+        seen["env"] = kwargs.get("env")
+        raise _Stop
+
+    monkeypatch.setattr(runner_module, "manage_subprocess", fake_manage_subprocess)
+    monkeypatch.delenv("UNTETHER_RUN_ID", raising=False)
+
+    token = set_run_context(RunContext(trigger_source="webhook:gh", run_id="rid-9"))
+    try:
+        with pytest.raises(_Stop):
+            _ = [evt async for evt in _RunJsonlRunner().run_impl("hi", None)]
+    finally:
+        reset_run_context(token)
+    assert seen["env"]["UNTETHER_TRIGGER"] == "webhook:gh"
+    assert seen["env"]["UNTETHER_RUN_ID"] == "rid-9"

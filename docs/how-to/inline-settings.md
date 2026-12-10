@@ -49,7 +49,7 @@ Effort: default  · high
 <!-- TODO: capture screenshot: config-menu-v035 — /config home page with 2-column toggle layout -->
 
 !!! note "Engine-specific controls"
-    The home page adapts to the current engine. **Claude Code** shows Permission mode, Ask mode, and Diff preview under "Agent controls". **Codex CLI** shows **Approval policy** (full auto / safe = read-only sandbox). **Antigravity CLI** shows **Permission mode** (workspace / plan first / ask me / full access) and **Effort**, plus **Ask mode**, **Diff preview** and **Follow-up** once Untether's agy plugin is installed on the host. **Gemini CLI** (deprecated) shows **Approval mode** (read-only / edit files / full access). Engines without interactive controls (OpenCode, Pi, Amp) skip the agent controls section entirely.
+    The home page adapts to the current engine. **Claude Code** shows Permission mode, Ask mode, and Diff preview under "Agent controls". **Codex CLI** shows **Approval policy** (full auto / safe = read-only sandbox; on the app-server transport also ask me / ask before writes / auto-review / plan first), **Web search** and, on app-server, **Questions (plan mode only)** and **Diff preview**. **Antigravity CLI** shows **Permission mode** (workspace / plan first / ask me / full access) and **Effort**, plus **Ask mode**, **Diff preview** and **Follow-up** once Untether's agy plugin is installed on the host. **Gemini CLI** (deprecated) shows **Approval mode** (read-only / edit files / full access). Engines without interactive controls (OpenCode, Pi, Amp) skip the agent controls section entirely.
 
 ## Navigate sub-pages
 
@@ -79,8 +79,10 @@ Some settings have more than two states and use a different layout:
 - **Permission mode** (Antigravity CLI) — `[Workspace] [Full access]` on the first row, `[Ask me] [Plan first]` on the second (Ask me reads `🔒 Ask me — set up` until Untether's agy plugin is installed), then `[🔐 Telegram approvals]` and `[Clear override] [← Back]`
 - **Approval mode** (Gemini, deprecated) — three options (read-only / edit files / full access)
 - **Effort** (Claude Code) — low / medium / high / xhigh / max
-- **Effort** (Antigravity CLI) — low / medium / high, narrowed to the levels the chat's model accepts (none for a fixed-effort model)
-- **Reasoning** (Codex) — low / medium / high / xhigh
+- **Effort** (Antigravity CLI) — low / medium / high / xhigh / max, narrowed to the levels the chat's model accepts (none for a fixed-effort model)
+- **Reasoning** (Codex) — the levels the chat's model lists (low / medium / high / xhigh, and max / ultra where the model has them)
+- **Thinking** (Pi) — off / minimal / low / medium / high / xhigh / max
+- **Reasoning** (OpenCode) — suggested variants (minimal / low / medium / high / xhigh / max); any other variant name works with `/reasoning set`
 
 The active option is marked with a ✓ prefix. Tap a different option to switch.
 
@@ -89,13 +91,14 @@ The active option is marked with a ✓ prefix. Tap a different option to switch.
 Settings are engine-specific and only appear when relevant:
 
 - **Permission mode** — Claude Code, and Antigravity CLI with its own page: **Workspace** (default), **Full access**, **Plan first** (a plan you approve with buttons) or **Ask me** (approval buttons before shell, web, MCP and files outside the project; shown as **🔒 Ask me — set up** until [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) is installed on the host, and that button opens its status page). See [Antigravity CLI — Permission mode](interactive-approval.md#antigravity-cli-permission-mode). The page carries a ⚠️ line, and the toasts say when to send `/new`: switching between Workspace / Plan first and Ask me / Full access only applies from a new conversation (see the warning below). Codex and Gemini have their own pre-run policies instead.
-- **Approval policy** — Codex CLI only. Toggle between "full auto" (default, Codex's own sandbox setting) and "safe" (read-only sandbox via `--sandbox read-only`; tests, builds and cache/`/tmp` writes fail too). This is a pre-run policy — not interactive mid-run approval.
+- **Approval policy** — Codex CLI only. On the default exec transport: "full auto" (default, Codex's own sandbox setting) or "safe" (read-only sandbox via `--sandbox read-only`; tests, builds and cache/`/tmp` writes fail too), both pre-run policies. With `transport = "app-server"` the page has six: Full auto, Safe, **Ask me** (edits in the project on its own, asks you before network access, files outside the project or commands its rules flag), **Ask before writes** (read-only, asks before every write), **Auto-review** (Codex's reviewer decides instead of you) and **Plan first** (Codex plans and you approve the plan on a card, [#965](https://github.com/littlebearapps/untether/issues/965)). The four app-server policies need app-server; an exec run set to one of them is refused before it starts ([#421](https://github.com/littlebearapps/untether/issues/421)). See [Codex CLI — Approval policy](interactive-approval.md#codex-cli-approval-policy). With the opt-in app-server transport (`transport = "app-server"` under `[codex]`), full auto keeps Codex's own sandbox only in projects listed as trusted in `~/.codex/config.toml`; elsewhere the run is read-only and the progress message says why, because a writable sandbox would make Codex trust the project for future chats too.
 - **Approval mode** — Gemini CLI only (deprecated). Toggle between "read-only", "edit files" (file reads/writes OK, shell commands blocked via `--approval-mode auto_edit`), and "full access" (all tools approved via `--approval-mode yolo`). This is a pre-run policy. Despite its label, "read-only" (also what an unset chat shows) runs Gemini with `--approval-mode yolo`, i.e. full access — see [Interactive approval](interactive-approval.md#gemini-cli-approval-mode).
-- **Ask mode** — Claude Code, and Antigravity CLI once [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) is installed on the host ([#980](https://github.com/littlebearapps/untether/issues/980)). Hidden for other engines.
-- **Diff preview** — Claude Code, and Antigravity CLI once [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) is installed on the host ([#1090](https://github.com/littlebearapps/untether/issues/1090)), where it only changes [Ask me](interactive-approval.md#antigravity-ask-me)'s approval cards. Hidden for other engines.
+- **Ask mode** — Claude Code, Antigravity CLI once [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) is installed on the host ([#980](https://github.com/littlebearapps/untether/issues/980)), and Codex CLI on the app-server transport, labelled **Questions (plan mode only)** because Codex asks only in Plan first ([#965](https://github.com/littlebearapps/untether/issues/965)). Hidden for other engines.
+- **Diff preview** — Claude Code, Codex CLI on the app-server transport (its approval cards show the diff; off shows file names only, [#963](https://github.com/littlebearapps/untether/issues/963)), and Antigravity CLI once [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) is installed on the host ([#1090](https://github.com/littlebearapps/untether/issues/1090)), where it only changes [Ask me](interactive-approval.md#antigravity-ask-me)'s approval cards. Hidden for other engines.
 - **🔐 Telegram approvals** — Antigravity CLI only, from the home page or Permission mode: whether Untether's agy plugin is installed and loaded for the chat's project, the host commands to install or remove it, and a **Re-check** button. Read-only: the plugin is installed on the host, never from Telegram.
 - **Follow-up** — Claude Code, and Antigravity CLI with Untether's agy plugin ([#775](https://github.com/littlebearapps/untether/issues/775), [#981](https://github.com/littlebearapps/untether/issues/981)). `queue` (default) or `steer` for messages sent while a run is working; see [steer follow-ups](steer-follow-ups.md). Hidden on the home page for other engines; if you reach the page anyway it says that other engines always queue.
-- **Reasoning** — Claude Code, Codex and Antigravity CLI (where the page is called **Effort** and shows only the levels the chat's model accepts). Hidden for OpenCode, Pi, Gemini, and Amp.
+- **Reasoning** — Claude Code, Codex (the levels the chat's model lists, with Codex's own descriptions, [#846](https://github.com/littlebearapps/untether/issues/846)) Antigravity CLI (where the page is called **Effort** and shows only the levels the chat's model accepts), Pi (called **Thinking**, passed as `--thinking`) and OpenCode (a model variant, passed as `--variant`). Hidden for Gemini and Amp.
+- **Web search** — Codex CLI only ([#423](https://github.com/littlebearapps/untether/issues/423)). **Codex default** leaves it to your Codex config (normally cached search from an OpenAI index, with no live browsing); **Live** lets Codex search the live web; **Off** turns off Codex's built-in web search (ChatGPT apps connected to your account can still reach the web). Works on both Codex transports. Hidden when Codex says its model provider can't search, and a managed Codex policy can rule out Live or Off. A resumed session may keep the search tool it already used.
 - **Engine & model** — always visible. Engine and model are merged into a single page. Shows the current engine and model override; to set a model, use `/model set <name>`.
 
 When you switch engines via the Engine & model page, the home page automatically shows or hides the relevant controls.
@@ -117,7 +120,8 @@ When you switch engines via the Engine & model page, the home page automatically
 | Verbose | off, on | No (in memory, cleared on restart) |
 | Diff preview | default (not set), on, off | Yes (chat prefs) |
 | Engine & model | any configured engine + model | Yes (chat prefs) |
-| Effort / Reasoning | Claude: low, medium, high, xhigh, max; Codex: low, medium, high, xhigh; Antigravity: low, medium, high (only those the model accepts) | Yes (chat prefs) |
+| Effort / Reasoning | Claude: low, medium, high, xhigh, max; Codex: what the model lists (low … xhigh, max, ultra); Antigravity: low … max (only those the model accepts); Pi: off … max; OpenCode: any variant name | Yes (chat prefs) |
+| Web search | Codex default, Live, Off (Codex) | Yes (chat prefs) |
 | Cost & usage | API cost, subscription usage, budget, stop at limit | Yes (chat prefs) |
 | Resume line | off, on | Yes (chat prefs) |
 | Listen | all, mentions | Yes (chat prefs) |
@@ -150,8 +154,8 @@ The Triggers page shows:
 
 * **State and counts** — `running` / `paused`, plus per-chat cron and webhook totals.
 * **Master pause/resume toggle** — tap **Pause** to suspend all cron firing and webhook dispatch globally without editing config; tap **Resume** to clear it. While paused, webhooks return `503 triggers paused` (with `Retry-After: 60`), the webhook server's HTTP `/health` endpoint reports `paused: true`, and `/ping` shows `⏸ triggers paused: … (suspended)`. Pause is in-memory only — restart auto-resumes (the safe default).
-* **Per-chat cron list** — each line shows the cron `id`, human-readable schedule via `describe_cron(schedule, timezone)`, project, engine, the cron's own `model=` / `effort=` when it sets one ([#743](https://github.com/littlebearapps/untether/issues/743)), and last-fired relative time.
-* **Per-chat webhook list** — each line shows the webhook `id`, path, auth scheme, project, engine, and last-fired.
+* **Per-chat cron list** — each line shows the cron `id`, human-readable schedule via `describe_cron(schedule, timezone)`, project, engine, the cron's own `model=` / `effort=` / `mode=` when it sets one ([#743](https://github.com/littlebearapps/untether/issues/743)), its run budgets `turns=` / `budget=$` / `limit=Ns` and `quiet` when set ([#1412](https://github.com/littlebearapps/untether/issues/1412)), and last-fired relative time.
+* **Per-chat webhook list** — each line shows the webhook `id`, path, auth scheme, project, engine, the webhook's own `model=` / `effort=` / `mode=` when it sets one ([#1122](https://github.com/littlebearapps/untether/issues/1122)), its run budgets and `quiet` the same way, and last-fired.
 
 Lists are scoped to the current chat (`crons_for_chat()` / `webhooks_for_chat()` with the bridge `default_chat_id` fallback), capped at 10 entries with a `…and N more (see untether.toml)` overflow marker. The pause/resume controls remain visible even when the chat has no triggers configured. `📡` is Listen only; Triggers always use `⏰`, matching `/ping` and the run footer.
 
@@ -177,7 +181,7 @@ Loop mode is **Claude-only** (`LOOP_SUPPORTED_ENGINES = frozenset({"claude"})`);
 The Cost & Usage sub-page merges cost display and budget controls into a unified page with toggle rows:
 
 - **API cost** — per-run cost in the message footer (requires engine cost reporting)
-- **Subscription usage** — 5h/weekly subscription usage in the footer (Claude Code), or the quota line built from your last `/usage` (Antigravity CLI)
+- **Subscription usage** — 5h/weekly subscription usage in the footer (Claude Code), or the quota line built from what Untether last read (Antigravity CLI from `/usage`; Codex from `/usage`, its own updates and a background read)
 - **Budget** — turn budget tracking on or off for this chat (overrides global `[cost_budget]` setting)
 - **Stop at limit** — per-chat override of `[cost_budget] auto_cancel`. Stops new runs once the daily budget is reached and ends a session after the reply that passes the per-run budget. It can't interrupt a reply in progress (see [Cost budgets](cost-budgets.md#stop-at-limit))
 

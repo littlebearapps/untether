@@ -67,8 +67,23 @@ Your Telegram bot token grants full control over the bot. Keep it safe:
 - **Restrict file permissions** on your config file:
 
 ```bash
-chmod 600 ~/.untether/untether.toml
+chmod 700 ~/.untether
+chmod 600 ~/.untether/untether.toml ~/.untether/untether.toml.bak*
 ```
+
+Untether writes `untether.toml` and its onboarding backup owner-only (`0600`, a new
+`~/.untether` is `0700`), and tightens a group- or world-readable file the next time
+it saves it. At startup, and on a reload that changes the finding, it logs WARNING
+`config.file_permissions` and posts one Telegram notice with the `chmod` commands when
+the config holds a secret (the bot token or a webhook `secret`) and other local users
+can read it or its directory, or when a `untether.toml.bak*` backup is readable
+([#1219](https://github.com/littlebearapps/untether/issues/1219)). Backups made by other tools can only be warned about.
+
+- **Or keep the token out of the file**: set `UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN`
+  in the service environment (for example a systemd `EnvironmentFile=` only you can
+  read) and leave `bot_token` out of `untether.toml`. Untether never passes
+  `UNTETHER__*` variables to an engine. See
+  [Environment variables](../reference/env-vars.md#bot-token-env).
 
 If you store your config in a non-standard location, set the `UNTETHER_CONFIG_PATH` environment variable:
 
@@ -84,7 +99,7 @@ export UNTETHER_CONFIG_PATH=/path/to/untether.toml
 
 ## Engine subprocess env allowlist
 
-Claude, Pi and Antigravity engine subprocesses do **not** inherit Untether's full environment. Only allowlisted variables (OS essentials, AI/cloud provider keys, Claude/MCP/Node/Python/UV/NPM namespaces, git/ssh auth) pass through — random third-party tokens that happen to live in your shell (`AWS_*`, `STRIPE_*`, `DATABASE_URL`, personal app tokens, etc.) are **not** available to the engine or its MCP servers. This reduces the blast radius of any tool call or MCP that exfiltrates process env.
+Claude, Pi, Antigravity and (since v0.36.2) Codex and OpenCode engine subprocesses do **not** inherit Untether's full environment. Only allowlisted variables (OS essentials, AI/cloud provider keys, Claude/MCP/Node/Python/UV/NPM namespaces, git/ssh auth) pass through — random third-party tokens that happen to live in your shell (`AWS_*`, `STRIPE_*`, `DATABASE_URL`, personal app tokens, etc.) are **not** available to the engine or its MCP servers (OpenCode's provider names are the exception, see below). This reduces the blast radius of any tool call or MCP that exfiltrates process env.
 
 If a new engine or MCP genuinely needs a variable that isn't allowlisted (symptom: hangs at init, silent `KeyError` in logs), you have two options:
 
@@ -102,7 +117,14 @@ If a new engine or MCP genuinely needs a variable that isn't allowlisted (sympto
 
 Antigravity gets the same allowlist plus four names only it needs (`DBUS_SESSION_BUS_ADDRESS` for a desktop keyring, `AGY_ADC_AUTH`, `GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_GEMINI_BASE_URL`), and honours `env_extra_allow`. Proxy variables such as `HTTPS_PROXY` aren't allowlisted: add them with `env_extra_allow` if agy needs a proxy.
 
-Codex and OpenCode (and the deprecated Gemini and AMP) still inherit Untether's full environment; per-runner filtering for them is tracked in [#375](https://github.com/littlebearapps/untether/issues/375). Codex itself starts its MCP servers with a minimal env, so a credential needs `env_vars` — see [Env for Codex and OpenCode](../reference/env-vars.md#env-codex-opencode).
+Since v0.36.2, Codex and OpenCode ([#1241](https://github.com/littlebearapps/untether/issues/1241)) and the deprecated Gemini CLI and AMP engines ([#1354](https://github.com/littlebearapps/untether/issues/1354)) get the same allowlist and your `[security]` extras, plus a few names of their own:
+
+- **Codex and OpenCode:** proxies (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, upper and lower case) and CA certificates (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `BUNDLE_SSL_CA_CERT`, `npm_config_cafile`). Claude, Pi and Antigravity still need these added with `env_extra_allow`.
+- **Codex:** any `CODEX_*` name, `RUST_LOG`, `DBUS_SESSION_BUS_ADDRESS` (for the keyring credential store) and the OpenAI workload-identity names. A ChatGPT login keeps working through `~/.codex`.
+- **Gemini CLI and AMP (deprecated, [#1354](https://github.com/littlebearapps/untether/issues/1354)):** the same proxies and CA certificates. Gemini also gets any `GEMINI_*` name, `GOOGLE_CLOUD_PROJECT_ID`, `GOOGLE_GEMINI_BASE_URL`, `GOOGLE_VERTEX_BASE_URL`, `CODE_ASSIST_ENDPOINT` and `GOOGLE_GENAI_API_VERSION` (its API-key, Vertex and project names are already in the default allowlist). AMP also gets any `AMP_*` name (including `AMP_API_KEY`) and `NODE_EXTRA_CA_CERTS`. A login saved under `~/.gemini` or `~/.config/amp` keeps working through `HOME`.
+- **OpenCode:** any `OPENCODE_*` name, **any name ending in `_API_KEY`**, and the other provider names OpenCode 1.19.6 knows (such as `AWS_*`, `HF_TOKEN`, `GOOGLE_VERTEX_*` and `DATABRICKS_TOKEN`). The `_API_KEY` rule means an unrelated key such as `STRIPE_API_KEY` still reaches OpenCode if it's in Untether's environment: keep such keys out of the service environment.
+
+A variable Codex or OpenCode reads under a name you chose (a Codex provider `env_key`, an MCP server's `env_vars` or `bearer_token_env_var`, an `opencode.json` `{env:…}` reference) needs `env_extra_allow`. On the first run of each engine Untether logs the names it removed (`env_policy.dropped`, names only, never values). Codex itself starts its MCP servers with a minimal env, so a credential also needs `env_vars` — see [Env for Codex and OpenCode](../reference/env-vars.md#env-codex-opencode). The deprecated Gemini and AMP engines are filtered the same way ([#1354](https://github.com/littlebearapps/untether/issues/1354)).
 
 ### Boundary enforcement on Claude exec ([#361](https://github.com/littlebearapps/untether/issues/361))
 
@@ -125,9 +147,9 @@ Operator mitigation: keep host-level secrets out of `~/.bashrc` / `~/.profile`. 
 | Engine | Refused in `extra_args` |
 |---|---|
 | Claude | Bypass: `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`. Managed: `-p`/`--print`, `--output-format`, `--input-format`, `-r`/`--resume`, `-c`/`--continue`, `--permission-mode`, `--permission-prompt-tool`, `--permission-prompts`, `--allowedTools`/`--allowed-tools` (use `[engines.claude] allowed_tools`, which is permission-mode aware). A bare `--` (it would turn Untether's own flags into prompt text) |
-| Codex | Bypass: `--dangerously-bypass-approvals-and-sandbox`/`--yolo`, `--approve-for-me`/`--not-so-yolo`, `--dangerously-bypass-hook-trust`, `-s`/`--sandbox danger-full-access`, and any `-c`/`--config` value mentioning `danger-full-access`, `:danger`, `bypass` or `dangerously` (sandbox modes, permission profiles, inline tables, `bypass_hook_trust`, the `dangerously_allow_*` keys). Workspace: `-C`/`--cd`, `--worktree` (Untether sets the working directory from the project). Managed: `-a`/`--ask-for-approval`, `--ignore-rules`, `--ignore-user-config`, `--json`, `--color`, `--skip-git-repo-check`, `--output-schema`, `-o`/`--output-last-message`. A bare `--` |
+| Codex | Bypass: `--dangerously-bypass-approvals-and-sandbox`/`--yolo`, `--approve-for-me`/`--not-so-yolo`, `--dangerously-bypass-hook-trust`, `-s`/`--sandbox danger-full-access`, and any `-c`/`--config` value mentioning `danger-full-access`, `:danger`, `bypass` or `dangerously` (sandbox modes, permission profiles, inline tables, `bypass_hook_trust`, the `dangerously_allow_*` keys). Workspace: `-C`/`--cd`, `--worktree` (Untether sets the working directory from the project), `--trust` (saves project trust, including MCP commands outside the sandbox, for every future Codex chat; set `[projects."<path>"] trust_level` in `~/.codex/config.toml` yourself if you want it, [#1040](https://github.com/littlebearapps/untether/issues/1040)), `--remote` / `--remote-auth-token-env` (from codex-cli 0.171.0 they run the turn on another app server, under that server's config, sandbox and credentials, where Untether's approval policy can't apply, [#1394](https://github.com/littlebearapps/untether/issues/1394)), `--cloud` / `--env` (from codex-cli 0.174.0 they open the session on Codex Cloud, outside Untether's permission modes, [#1514](https://github.com/littlebearapps/untether/issues/1514)). Managed: `-a`/`--ask-for-approval`, `--ignore-rules`, `--ignore-user-config`, `--json`, `--color`, `--skip-git-repo-check`, `--output-schema`, `-o`/`--output-last-message`. A bare `--` |
 
-Still allowed, and documented: Codex `-s read-only|workspace-write` (the way to pick a full-auto sandbox; the **safe** approval policy's exec-level `--sandbox read-only` outranks it), `-c sandbox_mode="workspace-write"`, `-c approval_policy=…` (`codex exec` forces `never` anyway), `-c shell_environment_policy.*`, `-c sandbox_workspace_write.*` (except `dangerously_*` keys), `--add-dir`, `--enable`/`--disable`, `--profile`, `--model`, `--oss`, `--cyber-access-program`; Claude `--add-dir`, `--mcp-config`, `--settings`, `--setting-sources`, `--plugin-dir`, `--chrome`, `--autocompact`, `--include-hook-events` and other upstream flags.
+Still allowed, and documented: Codex `-s read-only|workspace-write` (the way to pick a full-auto sandbox; the **safe** approval policy's exec-level `--sandbox read-only` outranks it), `-c sandbox_mode="workspace-write"`, `-c approval_policy=…` (`codex exec` forces `never` anyway), `-c shell_environment_policy.*`, `-c sandbox_workspace_write.*` (except `dangerously_*` keys), `--add-dir`, `--enable`/`--disable`, `--profile`, `--model`, `--oss`, `--cyber-access-program` (asks for a server-authorised access programme; it grants nothing by itself and changes no sandbox or approval setting, and Untether never sets it); Claude `--add-dir`, `--mcp-config`, `--settings`, `--setting-sources`, `--plugin-dir`, `--chrome`, `--autocompact`, `--include-hook-events` and other upstream flags.
 
 **What happens when a config carries a refused flag:**
 
@@ -171,21 +193,21 @@ Antigravity (`agy`) runs headless and can't ask for approval by itself, so its m
 - **What Untether writes on the host.** The agent is one file, `~/.gemini/config/agents/untether-workspace/agent.md`, in agy's user-level custom-agent folder ([#1037](https://github.com/littlebearapps/untether/issues/1037)). It is inert unless selected: your own interactive `agy` isn't affected unless you pick that agent. Untether rewrites it whenever it differs from the expected text, so edits are overwritten. If the file can't be written, or the path is a symlink, the run goes ahead without `--agent` (agy's default agent under `--mode=accept-edits`, where a shell command is blocked rather than absent) and logs WARNING `antigravity.workspace_agent.unavailable`. The agent only narrows Workspace, never widens it.
 - **The bypass flag has one source.** One function (`decide_antigravity_mode`) decides whether a run gets `--dangerously-skip-permissions`: only for Full access, or for Ask me with its gate ready. Every other path — a direct call, an unknown mode, a refused Ask me — runs without it.
 - **Full access is always explicit.** It passes agy's `--dangerously-skip-permissions`: every tool is approved, including shell, network and files outside the project. It comes only from `/config`, `[antigravity] permission_mode = "full"` (logged once as `antigravity.full_access_from_toml`), or a cron's own `permission_mode = "full"`. It never passes `--agent`. agy keeps a conversation on the agent it started with, so a conversation that began in Workspace keeps its no-shell tools after a switch to Full access until you send `/new`.
-- **Scheduled runs never inherit it.** A cron or webhook run whose Full access would come from the chat or `untether.toml` runs as Workspace instead; webhooks never get Full access.
+- **Scheduled runs never inherit it.** A cron or webhook run whose Full access would come from the chat or `untether.toml` runs as Workspace instead; a webhook gets Full access only from its own `permission_mode = "full"` with `allow_unsafe_permission_mode = true`.
 - **Workspace is not a sandbox.** It doesn't stop a run writing files that something else executes later, and it doesn't stop agy's own hooks, plugins, custom agents or project MCP servers, which agy runs in every mode. Untether shows a ⚠️ row the first time a project carries such config and whenever a run changes it, and holds cron and webhook runs after a change until someone sends a message in that chat, or, when it can't check, until a check succeeds. That message runs with the changed config and shows the ⚠️ row; there is no preview, so read the files first if the change is unexpected. An `/at` or `/loop` re-fire doesn't count as someone looking. It also flags changes a run makes to files other engines act on, such as `.claude/`, `.mcp.json`, `.envrc`, `.github/workflows/`, `.git/hooks/` and `.git/config`. Where it can't be sure it reads a config file the way agy would (an agent file with unusual YAML, a command built from a variable), it reports "couldn't check" and holds scheduled runs instead of calling the project clean. Treat this as a tripwire with [known limits](../reference/runners/antigravity/runner.md#agy-hooks-plugins-and-mcp-servers): it notices changes, it can't prevent them. Run Antigravity only in projects you trust, and use an OS-level sandbox or container if you need isolation.
 - **agy's own settings are checked.** If agy's settings would approve tools by themselves (`toolPermission` other than `request-review` or `strict`), Untether refuses to run Workspace. Allow rules and `allowNonWorkspaceAccess` are shown as ⚠️ rows.
 - **An unconfirmed setting stops the run.** Untether reads that setting twice: from `agy -p /config` before the run and from agy's first event. If one of the two is missing, a run someone started from the chat goes ahead with a ⚠️ row; if both are missing, the Workspace run is stopped. A cron or webhook run is held as soon as the check before the run gives no value, since nobody would see the row ([#1044](https://github.com/littlebearapps/untether/issues/1044)).
 - **No project, no run.** Antigravity is refused in a chat with no project, and never runs in the home directory, `/` or Untether's own directory. A project path Untether can't resolve is refused too.
 - **Model and conversation ids can't become flags.** They are checked against an allow-list and passed joined to their flag, and an invalid one is refused before agy starts.
 - **The prompt never appears on the command line**, and sign-in URLs, tokens and paths in agy's error output are redacted before they reach Telegram or the logs (INFO level and above).
-- **Google account sign-ins carry an account risk** under Google's terms; an API key or Enterprise sign-in avoids it. See [Switch engines](switch-engines.md#antigravity-cli).
+- **One Google sign-in, one person.** Google's revised terms permit running `agy` headless through Untether but forbid "sharing, pooling, or reselling individual entitlements across multiple users". Don't let several group members drive one person's Google sign-in; for a shared bot use a Gemini API key or an Enterprise sign-in. See [Switch engines](switch-engines.md#antigravity-cli).
 
 ### Antigravity: Ask me
 
 Ask me ([#980](https://github.com/littlebearapps/untether/issues/980), [how it works](interactive-approval.md#antigravity-ask-me)) is the one mode where Untether's plugin is the safety boundary: agy runs with `--dangerously-skip-permissions`, and a tool runs only when the plugin's `PreToolUse` hook prints `allow`. The rules that keep that honest:
 
 - **Bypass only behind a ready gate.** Before every Ask me run Untether checks that its plugin files are byte-identical to what it writes, that agy hasn't disabled the plugin, and that `agy -p /hooks` in the project lists exactly Untether's three hooks with a long enough timeout. Any failure refuses the run with a repair hint; it never falls back to another mode.
-- **No config that runs commands outside the gate.** Ask me is refused while agy loads any other hook group (of any event), or the project's `.agents/` holds hooks, plugins, agents or MCP servers, or your `~/.gemini/config/` holds other plugins, agents or MCP servers (asked of agy with `agy mcp list`; an empty file doesn't count). Those run commands without asking, so "asks before shell" would be false. There is no trust override yet.
+- **No config that runs commands outside the gate.** Ask me is refused while agy loads any other hook group (of any event), or the project's `.agents/` holds hooks, plugins, agents or MCP servers, or your `~/.gemini/config/` holds other plugins, agents or MCP servers (asked of agy with `agy mcp list`; an empty file doesn't count). Those run commands without asking, so "asks before shell" would be false. The one override is **Trust current config** [#1032](https://github.com/littlebearapps/untether/issues/1032): a chat admin (or the private chat's user) sees exactly which files and hook groups run outside the gate and accepts that, for this chat and project only, two taps, attended runs only. It is an exact fingerprint (the files, agy's hook listing and MCP listing, agy's version, the folder): any change asks again, and a change seen during a trusted run removes it. Never trustable: another `PreToolUse` hook (it could approve or rewrite a call after Untether's check) and custom agents with hooks (agy doesn't list them). While a trusted run is going, **every file edit in the project asks for approval** (no edit runs on the safe list), because a trusted hook could run whatever was edited: a script behind `npm run`, an imported module, a test. What you give up: those hooks and MCP servers run, see each tool call and can steer the model without asking; programs they call outside the project can change unnoticed, and a config swap between Untether's checks and agy loading the config by something already running in the project is not caught until the post-run re-check. Every agy tool call still goes through the gate. The record (`antigravity_trust.json` beside `untether.toml`) fails closed: a damaged or linked file trusts nothing.
 - **Untether's own code and config are off limits.** Ask me is refused in a project that contains Untether's package, its venv, the Python it runs on (`sys.base_prefix`: the hook imports its standard library), the plugin folder or the folder holding this instance's `untether.toml` (an in-project edit there could switch approvals off, and `watch_config` applies config edits), and an edit to those paths anywhere always asks.
 - **Every tool gets an explicit answer.** The safe list (exact tool names: reads and edits whose every path argument resolves inside the project, after symlinks, and isn't protected or hard-linked) gets `allow`; everything else gets a card and `allow` only on Approve. Deny, a timeout, an unattended run, a dropped connection, an `ask_question` Untether can't read, or any error is a `deny` (or a blocked tool). `ask` / `force_ask` are never printed: agy approves them under bypass.
 - **Protected files ask even inside the project, at any depth** (a nested folder or checkout loads its own copy): `.agents/`, `.git/`, `.gemini/`, Untether's outbox (the configured `files.outbox_dir`), and what other engines and tools load, run or read as instructions — `.claude/`, `.codex/`, `.opencode/`, `opencode.json(c)`, `.pi/`, `.cursor/`, `.mcp.json`, `.vscode/`, `.devcontainer/`, `.github/workflows/` and `.github/actions/`, git hook managers (`.husky/`, `.lefthook/`, `lefthook*.yml`, `.pre-commit-config.yaml`), shell environments loaded on `cd` (`.envrc`, `mise.toml`, `.mise.toml`, `mise.local.toml`), `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md` — plus Untether's default secret deny globs.
@@ -210,6 +232,13 @@ Untether's agy plugin ([#980](https://github.com/littlebearapps/untether/issues/
 - **It fails closed.** For a tool call, a hook that can't start Untether's interpreter, can't reach Untether, gets a malformed answer or times out prints a `deny`; it never prints `ask` / `force_ask` (which agy approves under bypass) or argument rewrites.
 - **Its files are checked.** Before each run Untether compares the plugin's files with its own templates and asks agy which hooks it has loaded (`agy -p /hooks`). The planted-config tripwire ignores the plugin's three files only while they are byte-identical to what Untether writes; a changed or extra file there is shown and holds scheduled runs like any other agy plugin, and attended runs then go without questions or steer.
 - **Known limit (same user).** agy's tool processes inherit its environment (agy 1.3.4 has no setting to keep variables from the commands it runs) and run as agy's children, so a shell command you already allowed (Full access, or an Approve in Ask me) could read the socket path and token and exec the hook's own command line to connect. It could only *ask* — post a spoofed question or approval card, take a queued steer, claim a step number first (agy's real call for that step is then denied) or use up the card budget — never approve anything for itself. The same is true of other engines' hook channels.
+
+## Codex approvals and "Always allow"
+
+On the Codex app-server transport, **Ask me** and **Ask before writes** send approval cards ([#963](https://github.com/littlebearapps/untether/issues/963)). Two things to know:
+
+- **📌 Always allow** is Codex's own "don't ask again" rule. Codex saves it to `~/.codex/rules/default.rules` on the host, so it applies to every later Codex session there, including ones you start in a terminal. The button says "saved on this host"; review or remove rules in that file.
+- **Untether never makes Codex trust a project.** In a project with no `[projects."<path>"]` entry in `~/.codex/config.toml`, Full auto, Ask me and Auto-review run read-only and say so, because a writable sandbox would make Codex save the project as trusted. A permissions card grants only what it shows; anything it can't show is listed as not granted.
 
 ## File transfer deny globs
 
@@ -283,7 +312,25 @@ Available authentication modes:
 !!! warning "Never use `auth = \"none\"` in production"
     Without authentication, anyone who can reach the webhook endpoint can trigger arbitrary agent runs on your server.
 
-Use a long random secret (for example `openssl rand -hex 32`). A `bearer` or HMAC secret shorter than 32 characters logs a `triggers.webhook.short_secret` warning; a future release will refuse it. Untether keeps the secret out of its logs and error messages, including when the webhook's entry fails validation. If a reload of `[triggers]` fails while you're rotating a leaked secret, the old secret keeps working, and the Telegram notice says which webhooks are affected ([#1117](https://github.com/littlebearapps/untether/issues/1117)).
+Use a long random secret (for example `openssl rand -hex 32`). A `bearer` or HMAC secret shorter than 32 characters logs a `triggers.webhook.short_secret` warning, and the webhook is skipped with `[triggers] webhook_defaults = "strict"`. Untether keeps the secret out of its logs and error messages, including when the webhook's entry fails validation. If a reload of `[triggers]` fails while you're rotating a leaked secret, the old secret keeps working, and the Telegram notice says which webhooks are affected ([#1117](https://github.com/littlebearapps/untether/issues/1117)).
+
+Set `[triggers] webhook_defaults = "strict"` ([#1118](https://github.com/littlebearapps/untether/issues/1118), the default from 0.37.0): an `agent_run` webhook then needs a `project`, runs in a mode that asks (Claude `default`, Codex `safe`, Antigravity Workspace) unless it sets its own `permission_mode`, and pre-approves no Claude tools unless it lists its own `allowed_tools`. A mode that skips approvals (Claude `bypassPermissions`, Antigravity `full`, Codex `auto`) needs `allow_unsafe_permission_mode = true` on the webhook. See [Webhook safe defaults](../reference/triggers/triggers.md#webhook-safe-defaults).
+
+### Securing webhooks
+
+- **Bind to loopback** (the default `127.0.0.1`) and put a reverse proxy or tunnel in
+  front if the sender is remote (see below).
+- **Prefer `hmac-sha256` over `bearer`**: the signature covers the body, so a
+  replayed or edited payload fails, and the secret itself never travels.
+- **Keep the secret out of `untether.toml`**: `secret_file = "~/.config/untether/gh.secret"`
+  (owner-only, `chmod 600`) or `secret_env = "GH_WEBHOOK_SECRET"`
+  ([#1219](https://github.com/littlebearapps/untether/issues/1219)). Before v0.36.2, Codex and OpenCode inherited
+  Untether's whole environment, secrets included; now a `secret_env` variable reaches them only if its name is allowlisted
+  (for OpenCode, avoid names ending in `_API_KEY`) ([#1241](https://github.com/littlebearapps/untether/issues/1241)).
+- **Send ids, not content**: let the payload carry ids (a commit SHA, an issue
+  number) and have the agent fetch the rest, so the prompt holds as little
+  attacker-controlled text as possible.
+- **Use strict defaults**: `[triggers] webhook_defaults = "strict"` (see above).
 
 ## Bind webhook server to localhost
 

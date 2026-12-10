@@ -1,10 +1,10 @@
-# Untether Specification v0.36.1 [unreleased]
+# Untether Specification v0.36.2
 
 This document is **normative**. The words **MUST**, **SHOULD**, and **MAY** express requirements.
 
 ## 1. Scope
 
-Untether v0.36.1 specifies:
+Untether v0.36.2 specifies:
 
 - A **Telegram** bot bridge that runs an agent **Runner** and posts:
   - a throttled, edited **progress message**
@@ -29,7 +29,7 @@ Out of scope:
 - **ResumeToken**: Untether-owned thread identifier `{ engine: EngineId, value: str }`.
 - **ResumeLine**: a runner-owned string embedded in chat that represents a ResumeToken.
 - **Run**: a single invocation of `Runner.run(prompt, resume)`.
-- **Live session**: a run whose engine process stays open after its first `completed` event so that later turns (follow-ups, background-task wake-ups) run in the same process (Claude Code only, [#776](https://github.com/littlebearapps/untether/issues/776)).
+- **Live session**: a run whose engine process stays open after its first `completed` event so that later turns (follow-ups, background-task wake-ups) run in the same process: Claude Code ([#776](https://github.com/littlebearapps/untether/issues/776)), Codex on the app-server transport ([#964](https://github.com/littlebearapps/untether/issues/964)) and, when `[antigravity] live_sessions` is on, Antigravity CLI ([#977](https://github.com/littlebearapps/untether/issues/977)).
 - **Turn**: one follow-up segment of a live session after the run's `completed` event, bracketed by `turn` events (§4.3.4).
 - **UntetherEvent**: a normalised event emitted by a runner and consumed by renderers/bridge.
 - **Progress message**: a Telegram message that is periodically edited during a run.
@@ -132,7 +132,7 @@ Required:
 Optional:
 
 * `title: str`
-* `meta: dict` — engine-specific metadata. All engines SHOULD populate `meta.model` with the model name when available. Claude Code also populates `meta.permissionMode` (plus `cwd`, `tools`, `mcp_servers` and similar `system/init` fields), and `meta.effort` when a reasoning level is set. Antigravity populates `meta.permissionMode` (`workspace`, `plan first`, `ask me` or `full access`) and `meta.effort`; Codex sets `meta.permissionMode` only in safe mode, and the deprecated Gemini runner sets its approval tier. The bridge MAY add `meta.trigger` (cron/webhook provenance) and `meta.complete` (the `✓ turn complete` marker). `model`, `effort`, `permissionMode`, `trigger` and `complete` feed the `🏷` footer line on final messages.
+* `meta: dict` — engine-specific metadata. All engines SHOULD populate `meta.model` with the model name when available. Claude Code also populates `meta.permissionMode` (plus `cwd`, `tools`, `mcp_servers` and similar `system/init` fields), and `meta.effort` when a reasoning level is set. Antigravity populates `meta.permissionMode` (`workspace`, `plan first`, `ask me` or `full access`) and `meta.effort`; Codex sets `meta.permissionMode` only for a tier other than Full auto (`safe` on exec; on the app-server transport also `ask me`, `ask before writes`, `auto-review`, `plan first` or `plan first (auto)`), Codex, Pi and OpenCode set `meta.effort` when a reasoning level is set, and the deprecated Gemini runner sets its approval tier. The bridge MAY add `meta.trigger` (cron/webhook provenance) and `meta.complete` (the `✓ turn complete` marker). `model`, `effort`, `permissionMode`, `trigger` and `complete` feed the `🏷` footer line on final messages.
 
 #### 4.3.2 `action`
 
@@ -339,7 +339,7 @@ Runs that start as new threads:
 Live sessions:
 
 * While a live-session run is in flight, the bridge MAY deliver queued jobs for the same ThreadKey into the live engine process as follow-up turns instead of waiting for the run to end ([#776](https://github.com/littlebearapps/untether/issues/776)). A job taken off the queue MUST be either delivered or put back at the head of the queue — never lost or run twice. The engine process serialises the turns, so the one-active-run invariant (§5.2) still holds.
-* Follow-up mode ([#775](https://github.com/littlebearapps/untether/issues/775)) decides what a message sent mid-run does: `queue` (default) waits for the running turn to end; `steer` writes it into the running session at once. Steering works on Claude Code, and on Antigravity CLI with Untether's agy plugin ([#981](https://github.com/littlebearapps/untether/issues/981)); other engines fall back to `queue`.
+* Follow-up mode ([#775](https://github.com/littlebearapps/untether/issues/775)) decides what a message sent mid-run does: `queue` (default) waits for the running turn to end; `steer` writes it into the running session at once. Steering works on Claude Code, on Codex with the app-server transport (Codex's own `turn/steer`, [#964](https://github.com/littlebearapps/untether/issues/964)), and on Antigravity CLI with Untether's agy plugin ([#981](https://github.com/littlebearapps/untether/issues/981)); other engines fall back to `queue`.
 
 ### 6.3 Progress message behaviour
 
@@ -361,7 +361,7 @@ Each live-session turn (§4.3.4) SHOULD get its own final message with a status 
 ### 6.5 Cancellation `/cancel` (MUST)
 
 * The bridge MUST allow users to cancel a run in progress by sending `/cancel` in reply to the progress message (or by an equivalent mapping defined by the bridge).
-* Cancellation MUST terminate the runner process via **SIGTERM**. Exception: a live session that is idle between turns (§2) SHOULD instead be closed gracefully by closing the engine's stdin — the CLI stops its background tasks and exits cleanly ([#776](https://github.com/littlebearapps/untether/issues/776)); an active turn is still terminated.
+* Cancellation MUST terminate the runner process via **SIGTERM**. Exception: a live session that is idle between turns (§2) SHOULD instead be closed gracefully by closing the engine's stdin — the CLI stops its background tasks and exits cleanly ([#776](https://github.com/littlebearapps/untether/issues/776)); an active turn is still terminated. A runner whose engine has its own cancel request SHOULD use it instead (Codex on the app-server transport sends `turn/interrupt`, [#962](https://github.com/littlebearapps/untether/issues/962)).
 * After cancellation, the bridge MUST stop further progress edits and publish a “cancelled” status message.
 * The bridge SHOULD include the ResumeLine if known.
 * Any additional text after `/cancel` is ignored.
@@ -553,7 +553,11 @@ The bridge SHOULD deliver only entries that entered or changed in the outbox dur
 
 ## 13. Changelog
 
-### v0.36.1 (unreleased)
+### v0.36.2
+
+- Live sessions (§2) also cover Codex on the app-server transport and, opt-in, Antigravity CLI; steering (§6.2) works on Codex app-server; Codex's `started` carries `meta.permissionMode` for every tier but Full auto, and Codex, Pi and OpenCode carry `meta.effort` (§4.3.1); an engine's own cancel request may replace SIGTERM (§6.5).
+
+### v0.36.1 (2026-11-16)
 
 - Add `antigravity` (Antigravity CLI) to the EngineIds (§2) with its `agy --conversation <id>` resume line (§3.1); steering works on Antigravity with Untether's agy plugin (§6.2); Antigravity's `started` carries `meta.permissionMode` and `meta.effort` (§4.3.1).
 - A job for a saved-session scope whose first run hasn't reported its token yet waits for that token instead of starting a parallel thread; cancelling the starting run drops the waiting jobs (§6.2, [#1157](https://github.com/littlebearapps/untether/issues/1157)).

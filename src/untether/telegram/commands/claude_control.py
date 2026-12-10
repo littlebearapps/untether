@@ -20,10 +20,15 @@ from ...interactive.registry import (
     release_control_claims,
     respond,
     respond_to_control_request,
+    responder_for,
     session_alive,
 )
 from ...logging import get_logger
-from ...runner_bridge import delete_outline_messages, register_ephemeral_message
+from ...runner_bridge import (
+    delete_outline_messages,
+    register_ephemeral_message,
+    retire_answered_keyboard,
+)
 
 # Claude's plan flow (Pause & Outline, post-outline approval) stays Claude's.
 from ...runners.claude import (
@@ -106,7 +111,10 @@ _EARLY_TOASTS: dict[str, str] = {
 # toasting success for a tap that writes nothing.
 _NO_LONGER_NEEDED_TOAST = "No longer needed"
 _EXPIRED_TOAST = "This request has expired"
-_NOT_FOUND_TEXT = "⚠️ Control request not found or session ended"
+_NOT_FOUND_TEXT = (
+    "⚠️ Control request not found or session ended \N{EM DASH} send a message"
+    " to carry on"
+)
 _CANCELLED_TEXT = "⏹️ Claude Code withdrew this request — nothing to answer."
 
 # #685: what the first resolution did, for the silent "already answered" line.
@@ -122,6 +130,9 @@ _PRIOR_LABELS: dict[str, str] = {
     # #980: Antigravity's gate has its own deadline.
     "gate_timeout": "timed out (denied)",
     "always": "approved (always for this command)",
+    # #963: Codex's acceptForSession / cancel.
+    "session": "allowed for the session",
+    "stop": "stopped",
     "superseded": "replaced by the outlined plan",
 }
 
@@ -150,7 +161,8 @@ def _toast_for(
         case _:  # IN_FLIGHT / ALREADY_HANDLED
             if _is_expired(lookup.prior):
                 return _EXPIRED_TOAST
-            return _ALREADY_ANSWERED_TOAST
+            # #945: the toast is the whole answer (no chat line follows).
+            return f"{_ALREADY_ANSWERED_TOAST} — {_prior_label(lookup.prior)}"
 
 
 def _already_handled_result(
@@ -158,12 +170,17 @@ def _already_handled_result(
     prior: HandledControl | None,
     request_id: str,
     action: str,
-) -> CommandResult:
-    """The silent line for a tap on a request that was already resolved (#685).
+) -> CommandResult | None:
+    """The answer to a tap on a request that was already resolved (#685).
 
     An expected user race (double tap, a tap that lost to the keyboard strip),
-    so INFO and ``notify=False`` — mirrors #698's ask-flow late tap. It never
-    logs ``claude_control.sent``: that line means a response was written.
+    so INFO — mirrors #698's ask-flow late tap. It never logs
+    ``claude_control.sent``: that line means a response was written.
+
+    #945: an already-answered tap gets no chat line — its early toast already
+    says ``Already answered — <what>``. In a group chat each such line was a
+    paced send queued ahead of the keyboard-swap edit, so stale taps on the
+    answered request's buttons kept those buttons on screen for 10-17 s.
     """
     logger.info(
         "claude_control.already_handled",
@@ -178,7 +195,7 @@ def _already_handled_result(
     elif _is_expired(prior):
         text = f"ℹ️ {_EXPIRED_TOAST} — {_prior_label(prior)}"
     else:
-        text = f"ℹ️ {_ALREADY_ANSWERED_TOAST} — {_prior_label(prior)}"
+        return None
     return CommandResult(text=text, notify=False)
 
 
@@ -211,7 +228,7 @@ def _unsent_result(
     action: str,
     *,
     channel_id: int | None = None,
-) -> CommandResult:
+) -> CommandResult | None:
     """Result for a tap whose response was not written (#685) — or was
     written after the CLI withdrew the request, so it was ignored (#684)."""
     if result.status is ControlRequestStatus.NOT_FOUND:
@@ -259,7 +276,7 @@ def _early_toast(
 
 def _claim_synthetic(
     ctx: CommandContext, request_id: str, action: str
-) -> CommandResult | None:
+) -> tuple[bool, CommandResult | None]:
     """Claim and resolve a synthetic ``da:<session>`` button (#685).
 
     These buttons answer nothing on the wire (the underlying ExitPlanMode was
@@ -267,8 +284,8 @@ def _claim_synthetic(
     pending?" must be checked here, before acting — otherwise a Deny → Approve
     double tap re-applied the verdict and turned the deny into an approval.
     Everything between the check and the resolution is synchronous, so a
-    concurrent tap can't slip in. Returns the result to send when the button
-    was already resolved, or ``None`` when this tap now owns it.
+    concurrent tap can't slip in. Returns ``(True, None)`` when this tap now
+    owns it, else ``(False, result)`` — the result to send, if any (#945).
     """
     channel_id = ctx.message.channel_id
     owner = ctx.callback_query_id or new_control_claim_owner()
@@ -276,18 +293,20 @@ def _claim_synthetic(
         request_id, action=action, owner=owner, channel_id=channel_id
     )
     if lookup.status is ControlRequestStatus.NOT_FOUND:
-        return _not_found_result(
+        return False, _not_found_result(
             request_id, action, lookup.reason, channel_id=channel_id
         )
     if lookup.status is not ControlRequestStatus.PENDING:
-        return _already_handled_result(lookup.status, lookup.prior, request_id, action)
+        return False, _already_handled_result(
+            lookup.status, lookup.prior, request_id, action
+        )
     # Resolve before the first await: pop the registration and record the
     # verdict. #683: marking it handled also lets the reconcile loop complete
     # the synthetic claude.discuss_approve.N action it belongs to.
     _REQUEST_TO_SESSION.pop(request_id, None)
     mark_request_handled(request_id, action=action, channel_id=channel_id)
     release_control_claims(owner)
-    return None
+    return True, None
 
 
 class ClaudeControlCommand:
@@ -379,6 +398,7 @@ class ClaudeControlCommand:
             )
             if not sent.sent or sent.status is ControlRequestStatus.CANCELLED:
                 return _unsent_result(sent, request_id, action, channel_id=channel_id)
+            retire_answered_keyboard(request_id)  # #1411
             session_id = sent.session_id
 
             # Arm the outline gate: ExitPlanMode is auto-denied until Claude
@@ -417,7 +437,8 @@ class ClaudeControlCommand:
             session_id = request_id.removeprefix("da:")
             # #685: classify + claim + resolve before acting, so a second tap
             # (e.g. Deny then Approve) can't re-apply — or flip — the verdict.
-            if (done := _claim_synthetic(ctx, request_id, action)) is not None:
+            owned, done = _claim_synthetic(ctx, request_id, action)
+            if not owned:
                 return done
 
             # Check if session is still alive — it may have ended
@@ -498,6 +519,8 @@ class ClaudeControlCommand:
             # #685: never log claude_control.sent (or say "Approved") for a
             # tap that wrote nothing.
             return _unsent_result(sent, request_id, action, channel_id=channel_id)
+        # #1411: the buttons go now, not with the CLI's next frame.
+        retire_answered_keyboard(request_id)
         session_id = sent.session_id
 
         # Clear outline-pending state on explicit approve/deny
@@ -567,7 +590,8 @@ class ClaudeControlCommand:
         if request_id.startswith("da:"):
             session_id = request_id.removeprefix("da:")
             # #685: same claim-before-acting guard as the da: approve/deny.
-            if (done := _claim_synthetic(ctx, request_id, "chat")) is not None:
+            owned, done = _claim_synthetic(ctx, request_id, "chat")
+            if not owned:
                 return done
 
             if not session_alive(session_id):
@@ -622,6 +646,7 @@ class ClaudeControlCommand:
             return _unsent_result(
                 sent, request_id, "chat", channel_id=ctx.message.channel_id
             )
+        retire_answered_keyboard(request_id)  # #1411
         session_id = sent.session_id
 
         if session_id:
@@ -658,19 +683,47 @@ class ClaudeControlCommand:
 BACKEND: CommandBackend = ClaudeControlCommand()
 
 
-_IA_TOASTS: dict[str, str] = {**_EARLY_TOASTS, "always": "Always allowed"}
+_IA_TOASTS: dict[str, str] = {
+    **_EARLY_TOASTS,
+    "always": "Always allowed",
+    # #963: Codex's acceptForSession / cancel.
+    "session": "Allowed for session",
+    "stop": "Stopped",
+}
 _ALWAYS_TEXT = (
     "✅ Approved — this exact command runs without asking for the rest of "
     "this conversation"
 )
+# ia actions answered here, not by Claude's approve/deny path:
+# action -> (approved, reply text by responder engine, with a default).
+_IA_EXTRA_ACTIONS: dict[str, tuple[bool, dict[str, str]]] = {
+    "always": (
+        True,
+        {
+            "": _ALWAYS_TEXT,
+            "codex": "✅ Approved — saved to Codex's rules on this host, so"
+            " matching requests run without asking",
+        },
+    ),
+    "session": (
+        True,
+        {"": "✅ Approved — Codex won't ask again for this during this run"},
+    ),
+    "stop": (
+        False,
+        {"": "🛑 Stopped — tell Codex what to do differently in your next message"},
+    ),
+}
 
 
 class IaControlCommand(ClaudeControlCommand):
     """``ia:<action>:<request_id>`` — the engine-neutral approval buttons of
     a request registered with its own responder (#960; Antigravity's gate,
-    #980). Same claim / toast / registry path as Claude's: the request's
-    responder delivers the decision. ``always`` (Antigravity's "Always allow
-    this command here") approves and tells the responder to remember it."""
+    #980; Codex app-server, #963). Same claim / toast / registry path as
+    Claude's: the request's responder delivers the decision. ``always``
+    approves and tells the responder to remember it (Antigravity: this
+    command here; Codex: its host rule). ``session`` / ``stop`` are Codex's
+    ``acceptForSession`` / ``cancel``."""
 
     id = "ia"
     description = "Handle engine-neutral approval buttons"
@@ -690,25 +743,31 @@ class IaControlCommand(ClaudeControlCommand):
 
     async def handle(self, ctx: CommandContext) -> CommandResult | None:
         action, _, request_id = ctx.args_text.partition(":")
-        if action.lower() != "always" or not request_id:
+        action = action.lower()
+        extra = _IA_EXTRA_ACTIONS.get(action)
+        if extra is None or not request_id:
             return await super().handle(ctx)
+        approved, texts = extra
+        responder = responder_for(request_id)
+        engine = responder.engine if responder is not None else ""
         channel_id = ctx.message.channel_id
         sent = await respond(
             request_id,
-            Decision(approved=True, action="always"),
+            Decision(approved=approved, action=action),
             channel_id=channel_id,
             claim_owner=ctx.callback_query_id,
         )
         if not sent.sent or sent.status is ControlRequestStatus.CANCELLED:
-            return _unsent_result(sent, request_id, "always", channel_id=channel_id)
+            return _unsent_result(sent, request_id, action, channel_id=channel_id)
+        retire_answered_keyboard(request_id)  # #1411
         logger.info(
             "claude_control.sent",
             request_id=request_id,
-            approved=True,
-            action="always",
+            approved=approved,
+            action=action,
             tool_name=sent.tool_name,
         )
-        return CommandResult(text=_ALWAYS_TEXT, notify=True)
+        return CommandResult(text=texts.get(engine, texts[""]), notify=True)
 
 
 IA_BACKEND: CommandBackend = IaControlCommand()

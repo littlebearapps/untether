@@ -22,7 +22,7 @@ Untether spawns Claude Code CLI as a subprocess and consumes its JSONL output. T
 
 | File | Purpose |
 |------|---------|
-| `src/untether/runners/claude.py` | `ClaudeRunner` — subprocess management, PTY, control channel, event translation |
+| `src/untether/runners/claude.py` | `ClaudeRunner` — subprocess management, stdin (PIPE / legacy PTY), control channel, event translation |
 | `src/untether/schemas/claude.py` | msgspec structs for Claude JSONL events |
 | `src/untether/runners/tool_actions.py` | `tool_kind_and_title()` — tool name to ActionKind mapping |
 | `src/untether/loop_scheduler.py` | Loop mode: Untether-run `/loop` schedules, wake-up timers, cancel and cron-suppression records (#925, #926) |
@@ -64,6 +64,7 @@ claude --output-format stream-json --input-format stream-json --verbose \
 - `--resume <session_id>` / `--continue` (`/continue`): resume a previous session
 - `--model <name>`: model override (sonnet, opus, haiku)
 - `--effort <level>`: reasoning override
+- `--fallback-model=<models>` when `[engines.claude] fallback_model` is set (then the same flag in `extra_args` is refused) (#1124)
 - `--allowedTools "<rules>"`: pre-approve tools at stage 5 — not sent in prompting modes unless set explicitly (#749)
 - `[engines.claude] extra_args` go after the I/O prelude; approval/sandbox-bypass flags are refused (#209)
 
@@ -182,7 +183,9 @@ When using `--permission-prompt-tool stdio`, Claude Code sends control requests 
 ```
 
 Other `request.subtype`s (`initialize`, `hook_callback`, `mcp_message`, `rewind_files`, `interrupt`) are
-housekeeping. Decoded by `StreamControlRequest` / `Control*Request` in `schemas/claude.py`. The CLI can withdraw a
+housekeeping. A `can_use_tool` request may carry `decision_reason` / `decision_reason_type` (the hook, rule or
+classifier that sent it to Untether); the card shows its first line as a `🪝 …` row (#929, #939). Decoded by
+`StreamControlRequest` / `Control*Request` in `schemas/claude.py`. The CLI can withdraw a
 pending request with `control_cancel_request` (#684).
 
 ### Control response (stdin)
@@ -200,12 +203,12 @@ Or with denial (the message is what Claude reads — also how a typed AskUserQue
 
 Exact shapes: `docs/reference/runners/claude/stream-json-cheatsheet.md`.
 
-## PTY for stdin
+## Stdin: PIPE (control channel) or PTY (legacy `-p`)
 
-ClaudeRunner uses `pty.openpty()` instead of `subprocess.PIPE` for stdin:
-- Prevents deadlock when keeping stdin open for control responses
-- Master FD held by the runner; slave FD passed to subprocess
-- `tty.setraw(master_fd)` for raw byte passthrough
+- Control-channel runs (a permission mode is set, per chat or `[claude] permission_mode`) spawn with
+  `subprocess.PIPE` stdin and keep it open for control responses and live-session turns (`_proc_stdin`)
+- Only the legacy `-p` path (no permission mode) opens a PTY: `pty.openpty()`, `tty.setraw(master_fd)`, slave FD as
+  the child's stdin, writes via `os.write(_pty_master_fd, …)`
 - Stdin refs captured locally at spawn time (not on `self`)
 
 ## Session registries (concurrent sessions)

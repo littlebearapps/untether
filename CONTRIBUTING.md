@@ -86,7 +86,7 @@ Key test patterns:
 
 - Use **stub subprocess runners** with fake CLI scripts for engine tests
 - Use **`FakeTransport`** protocol doubles instead of real Telegram clients
-- Verify the **3-event contract**: `StartedEvent` → `ActionEvent(s)` → `CompletedEvent` (Claude live sessions may follow it with `TurnEvent` segments, never a second `CompletedEvent`)
+- Verify the **3-event contract**: `StartedEvent` → `ActionEvent(s)` → `CompletedEvent` (live sessions on Claude, Codex app-server and Antigravity may follow it with `TurnEvent` segments, never a second `CompletedEvent`)
 - Use **pytest + anyio** for async tests
 
 ### Linting
@@ -124,7 +124,7 @@ See [Architecture](docs/explanation/architecture.md) for the full breakdown.
 ## Submitting changes
 
 1. Fork the repository
-2. Create a feature branch from `dev` (or from `master` if no `dev` branch exists yet)
+2. Create a feature branch from `dev`
 3. Make your changes with tests
 4. Verify: `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`
 5. Push and open a pull request against `dev` — `master` only receives release merges and always matches the latest PyPI release
@@ -133,7 +133,7 @@ See [Architecture](docs/explanation/architecture.md) for the full breakdown.
 
 - Keep PRs focused — one feature or fix per PR
 - Include tests for new functionality
-- Update docs if you change user-facing behaviour
+- Update docs if you change user-facing behaviour: add new features to `docs/reference/feature-catalog.md`, and new or changed test files to `docs/reference/test-catalog.md`
 - Reference any related issues in the PR description
 
 ### Issue tracking

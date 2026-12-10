@@ -133,7 +133,11 @@ SENDER_ID = 7001
 STEP_TIMEOUT_S = float(os.environ.get("UNTETHER_GOLDEN_STEP_TIMEOUT", "20"))
 POLL_S = 0.02  # the runner's live-session poll interval in a replay
 QUIET_S = 0.05
-REPLAY_TIMEOUT_S = 120.0  # one whole replay
+# #1508: a step's settle can legitimately take several step timeouts on a
+# starved runner (late wake-ups never count as quiet), and the whole replay
+# sums them, so both get headroom; each names what it was waiting for.
+SETTLE_TIMEOUT_S = STEP_TIMEOUT_S * 3
+REPLAY_TIMEOUT_S = 300.0  # one whole replay
 # How long the runner waits for the CLI to exit after closing its stdin
 # before it signals it. In a replay the CLI exits when the script says so
 # (``exit``), so this wall-clock timer must never be what ends a session:
@@ -144,45 +148,43 @@ CLOSE_GRACE_S = 2 * REPLAY_TIMEOUT_S
 # sha256 of every file in tests/fixtures/claude_golden/. Pinned so a snapshot
 # cannot be regenerated without a second, reviewable diff in this file.
 GOLDEN_SHA256: dict[str, str] = {
-    "approval_pending_across_result.json": "963be2dd5ddb041e8884ae0bd45fcc3f4323e7b4d1454eb562ccafe48c8678b9",
+    "approval_pending_across_result.json": "918f56cfe7e002fe4e5b7acf9d528b257bb58a8d9d271c3a5ed1400cb31c6373",
     "approval_pending_across_result.jsonl": "cb679ff7082bf4677a39a9ded3fb4c752fbbdf18f4c1acadc87f2a23cdfcf201",
-    "ask_question_flows.json": "005efd768d1c55fcc56c6375f4a8e119a07aa8174e0b822260679fca6e5e3e61",
-    "ask_question_flows.jsonl": "6d6e093854ecf8b0855f31564a73b35b2a4006716ff5a9356788f219da3e0738",
-    "auto_handled_requests.json": "cffa0fcca8d99efdde02040552371fddc14110eb025846522bfeb5362f73cebe",
+    "ask_question_flows.json": "cdd82ecea33c9f9c398d87b030a0120b7847795873f8a2356f6d0b7000a3f837",
+    "ask_question_flows.jsonl": "12c656ff8f8957afa9cb21ade36d36b7693401617cb7fd68abcefdd35b40cdfc",
+    "auto_handled_requests.json": "624bb67467481d736d3ec54a120e5d7b0f7f3f126fed08ab2e601ab832eccc71",
     "auto_handled_requests.jsonl": "33d316117774e476785d8b039c68b912cdb0467ab49ad5bdde7f600904ac6894",
-    "background_task_cancel.json": "3522f56b74ac98625cf0f79ab2f1bfa61c26dad5017e7566635a7d2fd3c8d3eb",
-    "background_task_cancel.jsonl": "26ed30a0304b75169f34cdf94d9a745060a957538ba30b8e95846084c3ce88b8",
-    "background_task_context_changed.json": "2700f38a8b5c3218f7d38983fcbacca7077fa5edb1645f0ebd312efc19a625db",
-    "background_task_context_changed.jsonl": "16554d2ff8979659f3fe4c2f3043af8dda4f8d4b27537f3fd65c60e15fd0289c",
-    "background_task_drain_notice.json": "98fe1a1ae596cfe6da17abad2a24ba671600f847d5efd53b3eb75b01b6ca3ba4",
-    "background_task_drain_notice.jsonl": "cef1c04c6f27e7206596703628ec00ac0e6a27b1713c5bc52f25b49b1fa5a97d",
-    "background_task_options_changed.json": "00220f2888cbfd01fb6e6515b85a644d3933570f8c801faac8ce14f33d1dfff8",
-    "background_task_options_changed.jsonl": "dda79cb9df8721ec285ecb43ad5ce683a300d6dec5f8d5359a8f9e14cdfcd4a3",
-    "cancel_with_pending_approval.json": "f114a62cf583c3a5097f92eb9b1b8636ee3c669eb53998e4259c80c000b12550",
+    "background_task_cancel.json": "f231f2a3d1271610c7fa4403f20c89b0b3f7d6d2202eff7461fa8ff5e0245504",
+    "background_task_cancel.jsonl": "1a980eb0bdd5aea0d735a7ea312c5da445f5794fc3d791a252938b0b15df3b29",
+    "background_task_context_changed.json": "37142eb9ec7bdfe53d9aba25be3b8d53465f0982d35fdc273c25e1dbd76dff12",
+    "background_task_context_changed.jsonl": "b93392756320ead42596b18404c7e042b2397c85e426da86d9d5407feff4d160",
+    "background_task_drain_notice.json": "c3b10ebc89494b36e7b87f27b0326b8cae21bd31a5fa62ce2534c4b8632aaa7d",
+    "background_task_drain_notice.jsonl": "cb835f86ca19dc7d4a004c5fae1ed74ceda5ff4b3f305356e35ca686d79a6530",
+    "background_task_options_changed.json": "ff48ebd3600d5fef6624455f353e5273c99d3939f76d58e59fad0b4f149f4518",
+    "background_task_options_changed.jsonl": "8c572adad4eca7a68cbb6efad966b1416de32b15d28f7a7e2033b25032ec8eb5",
+    "cancel_with_pending_approval.json": "8a38e47d7af27dae7d16bdfb5a3b6d0a197fa723c33dfcb38e5925b3d104d4ab",
     "cancel_with_pending_approval.jsonl": "f72dfa5b9cc8af2e0d4ff9ef6a41d22d856a2946c2c7a9092f5811438eb6a674",
-    "idle_agent_approval.json": "33c5c68c76d4de9885d7c65d4be1d814b6ee056237eb38fe4200ade65dfda81f",
+    "idle_agent_approval.json": "3130730797b1326584f4db15cfa347381fb4aa4c4ec84f9a4bf1889f91ff5587",
     "idle_agent_approval.jsonl": "06a22dd133572a3534b268d15cd75f444e2e37f3eaa45df3de8fc60f27a4efb8",
     "idle_close_no_tasks.json": "093fc408180dcd50262c58bf31de5705de727a184f8ea03a9a777caa0540dd3d",
     "idle_close_no_tasks.jsonl": "518075134a3dac8b7750956f3675d23e6610e2a41004812eae1e1ba759ffe6d6",
-    "live_followup_steer_resume.json": "1b6a795f36cbb9d6ae6f902287f1c536c002f2fd3947888938628be9e0288b2e",
-    "live_followup_steer_resume.jsonl": "71c65a6286c3f34e5bf5118bf503395f666782bdaec799806a7f4c25d6dd1975",
-    "originator_only.json": "46912d0e2d51a5eb358ac53778a193496fd634e44035bf055d774da1a7c01388",
-    "originator_only.jsonl": "3fbc1f3471305aa008e512c7fa3e46615f671acbef0f450ce2fdd97ab2d7c7d8",
-    "plan_approve_followup_cancel.json": "cd5969b9832ccfd547f57be3f144f2a9318be5b498e03d3267415d7254a45768",
+    "live_followup_steer_resume.json": "482c6e689fab18f08ba09c6104c3be295fb47c21386ca724d315d406ef513576",
+    "live_followup_steer_resume.jsonl": "594d499aa474e70da35d111fc66d16cbcf9f845664e383364f8bcaa0ebf8094c",
+    "originator_only.json": "343ae8a2cd895901d7841bcc5ac1a55aba10e78e6fe02c27d8136196afeec70f",
+    "originator_only.jsonl": "a1673d2a6fcdaf1602868a79739928a2055a2870ca832089b65199df0b374cae",
+    "plan_approve_followup_cancel.json": "eaed9699e8b0e1f5edeaed9bc8b94d53a090f35978ffce7fe2e74ffb54e3391b",
     "plan_approve_followup_cancel.jsonl": "28d44a364010b367ebaad282c016c087d1fbc1468aefe7f3fd83d79b61d50610",
-    "plan_outline_abandoned.json": "4ed0d044a20a1496a5837ffaad4ba29cf9ce4da51566aa5c73a539cdb2c2e00b",
+    "plan_outline_abandoned.json": "8a3512f00d594b3beb61b5723c342e6188a14f89b0d4ba96604308c7210bb39e",
     "plan_outline_abandoned.jsonl": "de15f0161a7628efc3517c608f84f64f2f62b4cce9f9448990fc14327118e424",
-    "plan_outline_guard.json": "ae7e7a0490234565ae05581e74066490847880b0cabd731706ea1bcb3ad68941",
+    "plan_outline_guard.json": "20082e191dd66f063329f249077feda4bc5feb9c4757c9a625287bb6a9310da5",
     "plan_outline_guard.jsonl": "0d7f070a1acb8ca69125f79dcc2692a25f5dce31d2f905351936a63a7aae2bf8",
-    "plan_outline_hold.json": "265d8e8dad8ab3d3f4d47a4b7645dda71397eb78a7fb6bb35b698f9e5a923489",
+    "plan_outline_hold.json": "623f82b8d7b460dd9d8a84139469f55d34fef9c22b227e56dfdf5153ab2a2dce",
     "plan_outline_hold.jsonl": "4920222856240ed72e4bff0a7696f99d145edb6138be3d78bd1dddc2e8cc8cee",
-    "plan_rearm_refused.json": "840bbdf718e0001808796ed9ca60e6466060fd3dac431d6ffcc4f561f515cae9",
+    "plan_rearm_refused.json": "f05030a35091c0d990a25f079674c184ad7b96ce05d766a0eb90e555ab2886fa",
     "plan_rearm_refused.jsonl": "070ed57af149ff77c66a13b3c4925af6a142c99b966ddce1dc1f8d2ba52f8a92",
-    "request_timeout_sweep.json": "0745837b50ae886f8a0e31f40584b2af59588c120b8baa25a1f0217be255c525",
-    "request_timeout_sweep.jsonl": "d8f2aadb4a0fd74677aeb66868acb097f3f5272074f2511cafca43fe8c0dc80e",
-    "resume_waits_for_background_owner.json": "84fe18e5595b062b98b891f8c83bb307a45c5a6cb9fd91a8f2f139e9bcb405ff",
-    "resume_waits_for_background_owner.jsonl": "2a52fd6cb208882b289c27d8a73411cf02b2874ed7daa6a0429a54339c4a9acf",
-    "tool_approve_deny.json": "dc2be9d459c94c570e1799f91d4b49b63fa6bd71757e3786b095f38abcdbbc4b",
+    "resume_waits_for_background_owner.json": "1528f89b52767c717d01871693e4680be24d73503b2a2b8ef9399f0226a1c738",
+    "resume_waits_for_background_owner.jsonl": "551e1e1ec3622fb8b8656f7a063725941ba580a5ea17f7527f5760a27534b08c",
+    "tool_approve_deny.json": "739e64384889d6d0607713529f1dc37414ff662bd85e8ada32e23a548910d84c",
     "tool_approve_deny.jsonl": "88e09163371958159ebae06eee84d937790786147989be76ec9a4756c12646ed",
     "unattended_denies.json": "2b26ff670e03fb8470dc6c1177defa6b9c24eae4996064888435f9e978931e86",
     "unattended_denies.jsonl": "3e9b8e31c3208dd0574fb3e9b140d9962f77212fb03c56cc7e8ae2782476ddac",
@@ -608,6 +610,8 @@ _PROCESS_STATE: tuple[tuple[Any, tuple[str, ...]], ...] = (
             "_EPHEMERAL_MSGS_TS",
             "_ASK_ACTION_MODEL",
             "_ASK_ACTION_MODEL_TS",
+            "_KEYBOARD_ACTIONS",
+            "_KEYBOARD_ACTIONS_TS",
             "_OUTLINE_REGISTRY",
             "_OUTLINE_REGISTRY_TS",
             "_SAFEGUARD_HINTED",
@@ -802,6 +806,8 @@ class _Replay:
             lambda *a, **k: (SimpleNamespace(watchdog=watchdog), Path("x")),
         )
         mp.setattr(claude_mod, "time", self.time)
+        # #845: the puppet never answers an ``interrupt``; replay-sized grace.
+        mp.setattr(claude_mod, "INTERRUPT_RESULT_GRACE_S", POLL_S * 4)
         # The background-status message finalises on its own 1 s poll; at
         # that pace the edit would land in whichever step happened to be
         # open. Same code, replay-sized interval.
@@ -851,6 +857,8 @@ class _Replay:
         # Python 3.14 under coverage) a 2 s grace expired between them, so
         # the runner SIGINTed the puppet and the next emit hit a broken pipe.
         runner._live_close_grace_s = CLOSE_GRACE_S
+        # #1186: never read the host's Codex plugin job state.
+        runner._codex_plugin_state_roots = ()
         self.runner = runner
 
     # -- waiting -------------------------------------------------------------
@@ -884,23 +892,31 @@ class _Replay:
         A period in which this task itself woke late does not count: on a
         starved host the polls are late too, so the step waits longer rather
         than being recorded short."""
+        try:
+            with anyio.fail_after(SETTLE_TIMEOUT_S):
+                await self._settle_until_quiet()
+        except TimeoutError:
+            raise AssertionError(
+                f"{self.name}: step {len(self.steps) + 1} never settled"
+            ) from None
+
+    async def _settle_until_quiet(self) -> None:
         quiet = 0
         last: tuple[Any, ...] | None = None
-        with anyio.fail_after(STEP_TIMEOUT_S):
-            while quiet < 2:
-                await anyio.wait_all_tasks_blocked()
-                if self._threads:
-                    quiet = 0
-                    await anyio.sleep(0.002)
-                    continue
-                before = self._activity()
-                slept_at = real_time.monotonic()
-                await anyio.sleep(QUIET_S)
-                on_time = real_time.monotonic() - slept_at < QUIET_S * 1.5
-                now = self._activity()
-                unchanged = now == before and (last is None or now == last)
-                quiet = quiet + 1 if unchanged and on_time else 0
-                last = now
+        while quiet < 2:
+            await anyio.wait_all_tasks_blocked()
+            if self._threads:
+                quiet = 0
+                await anyio.sleep(0.002)
+                continue
+            before = self._activity()
+            slept_at = real_time.monotonic()
+            await anyio.sleep(QUIET_S)
+            on_time = real_time.monotonic() - slept_at < QUIET_S * 1.5
+            now = self._activity()
+            unchanged = now == before and (last is None or now == last)
+            quiet = quiet + 1 if unchanged and on_time else 0
+            last = now
 
     # -- run contexts --------------------------------------------------------
 
@@ -1226,7 +1242,7 @@ class _Replay:
         async with listener, anyio.create_task_group() as tg:
             tg.start_soon(self._serve, listener, tg)
             try:
-                with anyio.fail_after(REPLAY_TIMEOUT_S):
+                with anyio.fail_after(REPLAY_TIMEOUT_S) as replay_scope:
                     self._start_message(
                         tg, self.config.get("prompt", "go"), USER_MSG_ID, None
                     )
@@ -1237,6 +1253,12 @@ class _Replay:
                         await self._until("the run to end", done.is_set)
                     await self._settle()
                     self._record("end", None, self._take_stdin(None))
+            except TimeoutError:
+                if not replay_scope.cancel_called:
+                    raise
+                raise AssertionError(
+                    f"{self.name}: the whole replay took over {REPLAY_TIMEOUT_S} s"
+                ) from None
             finally:
                 for puppet in self.puppets:
                     if not puppet.gone:

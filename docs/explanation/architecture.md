@@ -222,7 +222,7 @@ flowchart TD
 
     C --> D{Engine?}
     D -->|Claude| D1["claude --output-format stream-json<br/>--input-format stream-json --verbose<br/>[--resume id] --permission-mode …<br/>(prompt as JSON on stdin;<br/>-p when no permission mode is set)"]
-    D -->|Codex| D2["codex exec --json<br/>[resume &lt;token&gt;] -"]
+    D -->|Codex| D2["codex exec --json<br/>[resume &lt;token&gt;] -<br/>(or, with transport = app-server:<br/>codex app-server --listen stdio://,<br/>JSON-RPC on stdin/stdout)"]
     D -->|Pi| D3["pi --print --mode json<br/>--session &lt;id&gt; &lt;prompt&gt;"]
     D -->|OpenCode 1.x| D4["opencode run --format json<br/>[--session id] -- &lt;prompt&gt;<br/>(2.x refused before spawn)"]
     D -->|Antigravity| D7["agy --input-format stream-json<br/>--output-format stream-json<br/>[--conversation=id] --mode=… or<br/>--dangerously-skip-permissions<br/>(prompt on stdin)"]
@@ -279,7 +279,12 @@ sequenceDiagram
 - **Closing.** The session closes by closing stdin: about a minute after the last turn when nothing is running, after `[watchdog] post_result_bg_max_hold` (30 min) with no background activity, or at `live_session_max_s` (4 h). `/cancel`, `/new`, settings changes (including a `/ctx` change, so the next message resumes in the new directory, [#996](https://github.com/littlebearapps/untether/issues/996)) and restarts close it too, with a notice. A clean close is not quarantined, so the next message resumes the same session. A process killed from outside Untether while idle gets its own `⚠️ … ended unexpectedly` notice ([#1001](https://github.com/littlebearapps/untether/issues/1001)).
 - **Per-run state.** Runner instances are shared across chats, so each run publishes its own stream and PID through a per-run handle rather than shared runner attributes ([#510](https://github.com/littlebearapps/untether/issues/510)).
 
-`[watchdog] live_sessions = false` restores the stop-at-first-answer behaviour. Other engines are not affected. See the [Claude runner reference](../reference/runners/claude/runner.md#live-sessions-776) for the protocol details.
+`[watchdog] live_sessions = false` restores the stop-at-first-answer behaviour. See the [Claude runner reference](../reference/runners/claude/runner.md#live-sessions-776) for the protocol details.
+
+Since v0.36.2 two more engines keep a process open between turns, through the same engine-neutral seam (`live_sessions.py`):
+
+- **Codex on the app-server transport** keeps its `codex app-server` process after an answer; a follow-up starts a new turn in it, and `/steer` uses Codex's own `turn/steer`. It closes after `post_result_limbo_grace` idle, at `live_session_max_s` (at the next turn boundary), or on `/cancel`, `/new`, a restart or a change of model, mode, project or trust. `[watchdog] live_sessions = false` turns it off too. Cron and webhook runs never stay live. See the [Codex runner reference](../reference/runners/codex/runner.md#transports).
+- **Antigravity CLI**, opt-in with `[antigravity] live_sessions = true`, keeps a warm `agy` process for Workspace and Full access chat runs (`antigravity/live.py`) and writes a follow-up into it between turns. Ask me, Plan first, cron and webhook runs still start one `agy` per run.
 
 ---
 

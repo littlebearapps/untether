@@ -509,7 +509,7 @@ def test_denied_actions_nonempty_response_gets_notice_appended() -> None:
         ),
         (
             EngineRunOptions(unattended_trigger="webhook:y"),
-            "Webhook runs never get Full access",
+            "allow_unsafe_permission_mode = true` on this webhook",
             "/config",
         ),
         (
@@ -562,7 +562,7 @@ def test_workspace_config_ancestor_scan_stops_at_git_root(
     repo = outer / "repo"
     sub = repo / "pkg" / "sub"
     sub.mkdir(parents=True)
-    (repo / ".git").mkdir()
+    _write(repo / ".git" / "HEAD", "ref: refs/heads/main\n")
     _write(outer / ".agents" / "hooks.json")  # above the git root: ignored
     _write(repo / ".agents" / "hooks.json")
     _write(sub / ".agents" / "mcp_config.json")
@@ -1206,7 +1206,9 @@ async def test_oauth_notice_once_per_chat(
     with structlog.testing.capture_logs() as logs:
         first = _completed(await _run(runner)).answer
         second = _completed(await _run(runner)).answer
-    assert first.startswith("OK\n\n⚠️ This host signs Antigravity in with a Google")
+    assert first.startswith("OK\n\nℹ️ This host signs Antigravity in with a Google")
+    # #1499: worded to the revised terms (§6): allowed, but no shared sign-in.
+    assert "mustn't use" not in first and "group chat" in first
     assert "(Shown once in this chat.)" in first
     assert second == "OK\n"
     shown = [e for e in logs if e["event"] == "antigravity.tos_notice.shown"]
@@ -1458,7 +1460,7 @@ def test_relative_mcp_arg_resolved_against_run_cwd(
 ) -> None:
     repo = tmp_path / "repo"
     sub = repo / "sub"
-    (repo / ".git").mkdir(parents=True)
+    _write(repo / ".git" / "HEAD", "ref: refs/heads/main\n")
     _write(
         repo / ".agents" / "mcp_config.json",
         json.dumps({"mcpServers": {"s": {"command": "node", "args": ["./server.js"]}}}),

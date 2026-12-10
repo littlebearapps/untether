@@ -14,6 +14,7 @@ If you need exact options and defaults, use **[Reference](../reference/index.md)
 ## Daily use
 
 - [Switch engines](switch-engines.md) (`/codex`, `/claude`, `/opencode`, `/pi`, `/antigravity`)
+- [Use Codex](codex.md) (exec or the opt-in app-server transport, approval policies, trusted projects, plan mode, steer)
 - [Use Antigravity CLI](antigravity.md) (Google's `agy`: sign-in, permission modes, Ask me approvals and the agy plugin, effort, quota)
 - [Projects](projects.md) (register repos + run from anywhere)
 - [Worktrees](worktrees.md) (run work on `@branch` without switching your main checkout)
@@ -26,12 +27,12 @@ If you need exact options and defaults, use **[Reference](../reference/index.md)
 
 ## Interactive control
 
-- [Interactive approval](interactive-approval.md) (approve/deny tool calls from Telegram: Claude Code, and Antigravity in Ask me)
-- [Plan mode](plan-mode.md) (require a written plan before execution: Claude Code plan mode, Antigravity Plan first)
+- [Interactive approval](interactive-approval.md) (approve/deny tool calls from Telegram: Claude Code, Antigravity in Ask me, and Codex on the app-server transport)
+- [Plan mode](plan-mode.md) (require a written plan before execution: Claude Code plan mode, Antigravity and Codex Plan first)
 - [Model and reasoning overrides](model-reasoning.md) (customise model and reasoning level)
 - [Verbose progress](verbose-progress.md) (control progress message detail)
 - [Inline settings menu](inline-settings.md) (`/config` — toggle settings with buttons)
-- [Steer follow-ups](steer-follow-ups.md) (`/steer` — send a message into a running Claude Code or Antigravity run)
+- [Steer follow-ups](steer-follow-ups.md) (`/steer` — send a message into a running Claude Code, Codex app-server or Antigravity run)
 - [Agent preamble](preamble.md) (the context Untether adds to every prompt)
 
 ## Messaging extras

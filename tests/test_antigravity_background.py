@@ -20,6 +20,7 @@ from untether.background_status import live_shown, render_background_block
 from untether.background_tasks import EngineBackgroundTask
 from untether.markdown import HARD_BREAK, STOPPED_STATUS, format_action_line
 from untether.model import ActionEvent, CompletedEvent
+from untether.runners import antigravity as agy
 from untether.runners.antigravity import AntigravityRunner, AntigravityStreamState
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.schemas import antigravity as schema
@@ -585,9 +586,14 @@ def test_task_map_is_what_the_bridge_duck_types() -> None:
     tasks = getattr(state, "tasks", None)
     assert isinstance(tasks, dict)
     assert not any(getattr(t, "holds_session", False) for t in tasks.values())
-    # No Claude live-session attribute came along with it.
-    for name in ("live_mode", "completed_turns", "turn_open", "result_received_at"):
-        assert not hasattr(state, name), name
+    # A one-shot run reads as not live (#977: only a warm process answers
+    # the live probes); no Claude-only probe came along with it.
+    assert (state.live_mode, state.completed_turns, state.turn_open) == (
+        False,
+        0,
+        False,
+    )
+    assert not hasattr(state, "result_received_at")
 
 
 # ── #1062: a task agy killed itself ────────────────────────────────────────
@@ -709,6 +715,48 @@ def test_failed_step_with_a_non_cancel_error_is_failed() -> None:
     assert row.startswith("✗ ")
 
 
+# ── #1527: agy reports a shell exit code only in the output text ───────────
+
+
+def _shell_done(output: str, name: str = "run_command") -> ActionEvent:
+    runner, state = _state()
+    _feed(runner, state, [_tool(2, name, "ACTIVE", {"CommandLine": "x"})])
+    events = _feed(runner, state, [_tool(2, name, "DONE", {}, output=output)])
+    (closed,) = [e for e in events if isinstance(e, ActionEvent)]
+    return closed
+
+
+def test_non_zero_exit_reads_failed() -> None:
+    """agy 1.5.27 capture (``sh -c "echo out; exit 4"``): DONE, no
+    ``error``, the exit code only in the output. The row is ✗."""
+    closed = _shell_done("Command exited with code 4.\n\nCommand output:\nout")
+    assert closed.ok is False
+    assert closed.action.detail["exit_code"] == 4
+    assert "out" in closed.action.detail["output_preview"]
+    row = format_action_line(closed.action, "completed", False, command_width=None)
+    assert row.startswith("✗ ")
+
+
+def test_zero_exit_and_plain_output_read_ok() -> None:
+    for output in ("Command exited with code 0.\n\nCommand output:\nok", "ok"):
+        closed = _shell_done(output)
+        assert closed.ok is True
+    # Only the anchored prefix counts, and only on a shell step.
+    assert _shell_done("echo 'Command exited with code 4.'").ok is True
+    assert _shell_done("Command exited with code 4.", name="view_file").ok is True
+    # A code too long to be real never reaches int() (review of #1527).
+    assert _shell_done("Command exited with code " + "9" * 5000 + ".").ok is True
+
+
+def test_non_zero_exit_marks_its_task_failed() -> None:
+    runner, state = _state()
+    _feed(runner, state, [_tool(2, "run_command", "ACTIVE", {"CommandLine": "x"})])
+    state.tasks["cmd:2"].background_from = None
+    output = "Command exited with code 1.\n\nCommand output:\n"
+    _feed(runner, state, [_tool(2, "run_command", "DONE", {}, output=output)])
+    assert state.tasks["cmd:2"].status == "failed"
+
+
 # ── #1080: a step waiting on an Ask me approval card ───────────────────────
 
 
@@ -810,15 +858,32 @@ def test_hold_notes_follow_the_listed_tasks() -> None:
     assert block.split(HARD_BREAK)[-1] == (
         "agy sends its answer when this work finishes \\(up to 30 min\\)"
     )
+    # #1372: without the gate's Stop signal nothing says an answer existed.
     assert state.cancelled_hold_note() == (
-        "⏳ Cancelled while agy was holding its answer for background work, so"
-        " it wasn't shown. The conversation kept it: send a message such as"
-        ' "repeat your last answer" to see it.'
+        "⏳ Cancelled while background work was still running. If agy had"
+        " already written an answer, the conversation kept it: send a message"
+        ' such as "repeat your last answer" to see it.'
     )
     # A command still inside its foreground window isn't listed: no note.
     _feed(runner, state, [_tool(2, "schedule", "DONE", {}, output="ok")])
     _feed(runner, state, [_tool(3, "run_command", "ACTIVE", {"CommandLine": "x"})])
     assert state.cancelled_hold_note() is None
+
+
+def test_1372_cancel_note_says_answer_held_only_after_gate_stop() -> None:
+    """#1372 (rc2, Full access U6): the loop was only backgrounded after
+    5 s and no answer existed, yet the note said agy was holding one. The
+    gate's ``Stop`` hook (``fullyIdle: false``) is the only sign the model
+    had finished its turn."""
+    runner, state = _gated(required=False)
+    _feed(runner, state, [_tool(2, "schedule", "ACTIVE", {"DurationSeconds": 60})])
+    assert state.cancelled_hold_note() == agy.CANCELLED_BACKGROUND_NOTE
+    state.gate.stop_not_idle = True
+    assert state.cancelled_hold_note() == (
+        "⏳ Cancelled while agy was holding its answer for background work, so"
+        " it wasn't shown. The conversation kept it: send a message such as"
+        ' "repeat your last answer" to see it.'
+    )
 
 
 def test_background_block_without_a_note_is_unchanged() -> None:

@@ -87,7 +87,7 @@ Pre-release versions (`X.Y.ZrcN`) are used for staging on `@hetz_lba1_bot` befor
 ## Release guard
 
 Rules: `CLAUDE.md` §Release guard. Hooks: registered in `.claude/settings.json` ([#915](https://github.com/littlebearapps/untether/issues/915),
-[#917](https://github.com/littlebearapps/untether/issues/917)). Tests: `bash .claude/hooks/tests/test-release-guard.sh`.
+[#917](https://github.com/littlebearapps/untether/issues/917), sibling paths [#1242](https://github.com/littlebearapps/untether/issues/1242)). Tests: `bash .claude/hooks/tests/test-release-guard.sh`.
 
 ## Fleet rollout (rc and stable)
 
@@ -120,7 +120,7 @@ scripts/fleet-rollback.sh <known-good> --only mac     # revert one host to known
 Two automated systems file GitHub issues into this repo. Recognise them by label:
 
 - **`auto:error-report`** — the always-on `untether-issue-watcher` daemon (local on lba-1) creates these from production error log patterns
-- **`auto:monitor-audit`** — the user-invoked `/monitor` command files these from a fixed-window audit of staging logs + chat behaviour; covers bugs (severity-tagged) and enhancements
+- **`auto:monitor-audit`** — the user-invoked `/monitor` command (`~/.claude/commands/monitor.md`, outside the repo) files these from a fixed-window audit of staging logs + chat behaviour and, on an rc, from its engine verification sweep on `@untether_dev_bot` (results in gitignored `docs/plans/<milestone>/rcN-verify/`); covers bugs (severity-tagged) and enhancements
 
 Before tagging a release, scan both:
 
@@ -135,7 +135,7 @@ gh issue list --repo littlebearapps/untether \
   --label "severity:critical" --state open
 ```
 
-`severity:critical` and `severity:major` should be resolved before tag; `severity:minor` and `severity:trivial` can defer to the next patch if scope-pressured. Enhancements (`enhancement` label) are routed to `next_patch`/`next_minor`/`Future` milestones by the auditor and don't block release.
+`severity:critical` and `severity:major` should be resolved before tag; `severity:minor` and `severity:trivial` can defer to the next patch if scope-pressured. Enhancements (`enhancement` label) don't block release; on a stable host the auditor routes them to `next_patch`/`next_minor`/`Future`, but during an rc soak every filing (enhancements included) goes on the current milestone + the next-rc label.
 
 ## Dependabot alerts track `master`
 

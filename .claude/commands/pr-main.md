@@ -28,8 +28,11 @@ release). Key points:
   approval of a different version is NOT approval. `git push master`, `git tag
   v*`, `gh release create` and `--delete-branch` stay **forbidden** — the release
   pipeline tags and publishes. Never work around a block.
-- **The version-bump commit lands on `dev`** (pushing to `dev` is allowed;
-  `master` is not). The PR is `dev`→`master`.
+- **The release prep reaches `dev` through a PR, never a direct push.** Bump, lock,
+  CHANGELOG, announcement and FAQ go on a `chore/release-X.Y.Z` branch → PR → `dev`
+  (squash-merged once CI is green), the same way rc bumps land (e.g. #1511). `dev`
+  requires PRs; a direct push only works through an admin bypass and skips the CI
+  that validates the bump. The release PR is then `dev`→`master`.
 - **`fleet-rollout.sh X.Y.Z`** runs only after PyPI has the version, and only when
   Nathan asks (it's a separate step from the merge). The attestation marker gates it.
 - **Confirm-gated + idempotent.** Surface the PR title + body and wait for a tap;
@@ -57,13 +60,15 @@ release). Key points:
 - Confirm the intended stable `X.Y.Z` is decided and is a proper stable version
   (no `rc`/`a`/`b`/`dev` suffix — those are skipped by `auto-tag-on-master.yml`).
 - If an open `dev`→`master` PR already exists for this version → STOP (idempotent;
-  don't double-open).
+  don't double-open). If an open `chore/release-X.Y.Z`→`dev` PR exists, resume at M-5b.
 
-### M-2. Bump + lock (on `dev`)
+### M-2. Bump + lock (on a release-prep branch)
 
+- Branch from the fetched `dev`: `git checkout -b chore/release-X.Y.Z origin/dev`.
+  M-2 to M-4 all commit on this branch.
 - Edit `pyproject.toml` version to the stable `X.Y.Z` (drop any rc suffix).
 - `uv lock` to sync the lockfile.
-- Commit to `dev` with `chore: release X.Y.Z` (stage explicit paths).
+- Commit with `chore(release): X.Y.Z` (stage explicit paths).
 
 ### M-3. Finalise the CHANGELOG
 
@@ -127,9 +132,18 @@ Surface the marker (SHA + tiers + timestamp) in the PR body as advisory context.
 operator's gate, not `/pr-main`'s. If the marker is missing, say so and recommend
 `/qa` QA-4 before merge (don't block — but flag it loudly).
 
+### M-5b. Land the prep on `dev` (PR, not a push)
+
+Skip in `--dry-run`. `git push -u origin chore/release-X.Y.Z`, then `gh pr create
+--base dev` (title `chore(release): X.Y.Z`; body = the collapsed CHANGELOG section +
+`validate_release.py` result). Wait for `gh pr checks <n>` to go green, then merge
+with `gh pr merge <n> --squash` on its own line (the guard allows `dev` PRs and
+rejects anything chained). CI red → STOP and report; don't open the release PR.
+`git fetch` afterwards so `origin/dev` carries the bump.
+
 ### M-6. Open ONE `dev`→`master` PR, then STOP
 
-Push `dev`, draft the release PR body:
+Once the M-5b PR is merged, draft the release PR body:
 
 ```
 Release vX.Y.Z

@@ -50,6 +50,8 @@ Examples:
 
 If you send a file **without a caption**, Untether saves it to `incoming/<original_filename>`.
 
+A brief Telegram network error while fetching the file is retried up to three times. If it still fails, the reply says the file wasn't saved and your caption wasn't sent, so you can send both again.
+
 !!! note "iOS: captions on documents"
     Telegram on iOS doesn't always show a caption field when sending files via the "File" picker — the file sends immediately. To add a `/file put <path>` caption on iOS, send photos (which always show the caption field) or use **Telegram Desktop / macOS**, which shows a caption field for all file types. Alternatively, skip the caption and let files auto-save to `incoming/`.
 
@@ -75,7 +77,7 @@ Send:
 /file get <path>
 ```
 
-Directories are zipped automatically.
+Directories are zipped automatically. Zipping runs in the background, so a big folder doesn't hold up other chats, and the size cap is checked as each file streams in: a single huge file is refused once about the cap's worth has been read.
 
 !!! note "Path safety"
     The same double check applies to downloads: `/file get cfg.txt` is refused when `cfg.txt` is a symlink to `.env`, and a symlinked directory is zipped with every member checked against its real path. The file (or archive) keeps the name you asked for ([#390](https://github.com/littlebearapps/untether/issues/390)).

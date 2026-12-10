@@ -6,7 +6,7 @@ so Untether's ``PreToolUse`` gate is the only thing that lets a tool run.
 This module is the policy half of that gate — pure, no I/O beyond resolving
 paths:
 
-- :func:`classify` — reads (``view_file``, ``list_dir`` …) and edits inside
+- :func:`classify` — reads (``read_file``, ``view_file``, ``list_dir`` …) and edits inside
   the project (or the conversation's own artifact folder) pass on Untether's
   safe list; everything else asks: shell, web, MCP, browser, subagents,
   timers, files outside the project (a nested checkout or an ``@branch``
@@ -48,6 +48,7 @@ import stat
 import sys
 import unicodedata
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -59,7 +60,11 @@ from ..utils.paths import relativize_path
 # Read-only tools, matched by exact name. Every path they name must resolve
 # inside the project (or the conversation's artifact folder); a read
 # elsewhere asks.
-READ_TOOLS = frozenset({"view_file", "list_dir", "find_by_name", "grep_search"})
+# #1272: agy 1.5.x names its file tools ``read_file`` / ``write_file`` /
+# ``edit_file`` (path ``Path``); the 1.3.x names stay for older CLIs.
+READ_TOOLS = frozenset(
+    {"view_file", "list_dir", "find_by_name", "grep_search", "read_file"}
+)
 # Name no path and change nothing: status of a command agy already ran,
 # agy's own permission list, a pause, the end of the turn.
 NO_PATH_TOOLS = frozenset(
@@ -67,9 +72,15 @@ NO_PATH_TOOLS = frozenset(
 )
 # Path-checked: in the project (or the artifact folder) and not protected.
 EDIT_TOOLS = frozenset(
-    {"write_to_file", "replace_file_content", "multi_replace_file_content"}
+    {
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_file",
+        "edit_file",
+    }
 )
-_EDIT_PATH_KEYS = ("TargetFile", "AbsolutePath")
+_EDIT_PATH_KEYS = ("TargetFile", "AbsolutePath", "Path")
 # Argument keys that name a path (agy 1.3.x: ``TargetFile``, ``AbsolutePath``,
 # ``DirectoryPath``, ``SearchPath``, ``SearchDirectory``). Every one present
 # is checked, never only the first.
@@ -93,6 +104,14 @@ _RUN_COMMAND_KEYS = frozenset(
 _CHUNK_KEYS = frozenset(
     {"TargetContent", "ReplacementContent", "StartLine", "EndLine", "AllowMultiple"}
 )
+# agy 1.5.x ``edit_file``: one ``Target`` / ``Replacement`` pair, or a list
+# of them under ``Edits`` (field names from the 1.5.12 binary's schemas).
+_HUNK_KEYS = frozenset({"Target", "Replacement", "AllowMultiple"})
+# Argument lists of edit chunks, and the fields each chunk may carry.
+_CHUNK_LISTS: dict[str, frozenset[str]] = {
+    "ReplacementChunks": _CHUNK_KEYS,
+    "Edits": _HUNK_KEYS,
+}
 # Safe-listed tools may carry only these (anything else asks).
 _SAFE_KEYS: dict[str, frozenset[str]] = {
     "view_file": frozenset({"AbsolutePath", "StartLine", "EndLine"}),
@@ -158,6 +177,14 @@ _SAFE_KEYS: dict[str, frozenset[str]] = {
             "Complexity",
         }
     ),
+    # agy 1.5.x (#1272).
+    "read_file": frozenset({"Path", "StartLine", "EndLine", "ByteOffset"}),
+    "write_file": frozenset(
+        {"Path", "Content", "Overwrite", "ArtifactMetadata", "Description"}
+    ),
+    "edit_file": frozenset(
+        {"Path", *_HUNK_KEYS, "Edits", "ArtifactMetadata", "Description"}
+    ),
 }
 _KNOWN_KEYS: frozenset[str] = frozenset(
     {
@@ -191,7 +218,15 @@ _KNOWN_KEYS: frozenset[str] = frozenset(
         "enable_subagent_tools",
     }
 )
-_KNOWN_BY_FOLD = {key.casefold(): key for key in _KNOWN_KEYS}
+
+
+def _fold_map(keys: Iterable[str]) -> dict[str, str]:
+    # Sorted, so a fold shared by two spellings ("Query"/"query") resolves the
+    # same way in every process, whatever PYTHONHASHSEED is (#1526).
+    return {key.casefold(): key for key in sorted(keys)}
+
+
+_KNOWN_BY_FOLD = _fold_map(_KNOWN_KEYS)
 # Shown on a card only as agy's words, never as what runs.
 _DESCRIPTIVE_KEYS = frozenset(
     {*_META_KEYS, "Description", "Instruction", "explanation", "Complexity"}
@@ -226,6 +261,8 @@ _LABELS: dict[str, str] = {
     "write_to_file": "write a file",
     "replace_file_content": "edit a file",
     "multi_replace_file_content": "edit a file",
+    "write_file": "write a file",
+    "edit_file": "edit a file",
     "sed_file": "edit a file (sed)",
     "notebook_edit": "edit a notebook",
 }
@@ -415,16 +452,20 @@ def path_values(args: Any) -> list[Any] | None:
     return found
 
 
-def normalise_args(args: Any) -> tuple[dict[str, Any] | None, str | None]:
+def normalise_args(
+    args: Any, tool: str | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
     """Tool arguments as agy reads them, or ``(None, why)`` when that is
     ambiguous. Go's JSON decoder matches field names case-insensitively, so
     ``commandline`` *is* ``CommandLine`` to agy; two keys that fold to the
     same name (or any key that isn't plain ASCII, where folding rules
-    differ) could mean either value, and are refused."""
+    differ) could mean either value, and are refused. Names take *tool*'s
+    own spelling first (grep_search ``Query``, search_web ``query``)."""
     if args is None:
         return {}, None
     if not isinstance(args, dict):
         return None, "the arguments aren't a JSON object"
+    own = _TOOL_FOLDS.get(tool or "", {})
     out: dict[str, Any] = {}
     seen: dict[str, str] = {}
     for key, value in args.items():
@@ -434,9 +475,11 @@ def normalise_args(args: Any) -> tuple[dict[str, Any] | None, str | None]:
         if fold in seen:
             return None, f"{seen[fold]!r} and {key!r} name the same argument"
         seen[fold] = key
-        out[_KNOWN_BY_FOLD.get(fold, key)] = value
-    chunks = out.get("ReplacementChunks")
-    if isinstance(chunks, list):
+        out[own.get(fold) or _KNOWN_BY_FOLD.get(fold, key)] = value
+    for list_key in _CHUNK_LISTS:
+        chunks = out.get(list_key)
+        if not isinstance(chunks, list):
+            continue
         clean: list[Any] = []
         for chunk in chunks:
             if isinstance(chunk, dict):
@@ -446,7 +489,7 @@ def normalise_args(args: Any) -> tuple[dict[str, Any] | None, str | None]:
                 clean.append(fixed)
             else:
                 clean.append(chunk)
-        out["ReplacementChunks"] = clean
+        out[list_key] = clean
     return out, None
 
 
@@ -570,6 +613,11 @@ class _Scope:
     outside: tuple[str, ...]
     config_path: Path | str | None
     artifact_path: Any
+    # #1032: the run uses "Trust current config". A trusted foreign hook can
+    # run any project file (a script behind ``npm run``, an imported module,
+    # a test), so every in-project edit asks (Codex review, Nathan's
+    # decision 2026-11-26).
+    trusted_config: bool = False
 
 
 def _scope(
@@ -580,6 +628,7 @@ def _scope(
     outside: tuple[Path | str, ...],
     config_path: Path | str | None,
     artifact_path: Any,
+    trusted_config: bool = False,
 ) -> _Scope:
     return _Scope(
         root=root,
@@ -589,6 +638,7 @@ def _scope(
         outside=tuple(_real(p) for p in outside),
         config_path=config_path,
         artifact_path=artifact_path,
+        trusted_config=trusted_config,
     )
 
 
@@ -618,6 +668,7 @@ def classify_edit(
     outside: tuple[Path | str, ...] = (),
     config_path: Path | str | None = None,
     artifact_path: Any = None,
+    trusted_config: bool = False,
 ) -> Verdict:
     """An edit tool's targets: every path it names inside the project (or
     the conversation's artifact folder), not protected, not hard-linked →
@@ -635,6 +686,7 @@ def classify_edit(
         outside,
         config_path,
         artifact_path,
+        trusted_config,
     )
     return _classify_paths(paths, scope, write=True)
 
@@ -685,6 +737,8 @@ def _classify_paths(paths: list[Any], scope: _Scope, *, write: bool) -> Verdict:
         rel = PurePosixPath(*Path(os.path.relpath(real, base)).parts).as_posix()
         if rel == "." or _protected_rel(rel, scope.outbox_dir):
             return Verdict(False, "protected")
+        if scope.trusted_config:
+            return Verdict(False, "trusted")
     return ALLOW
 
 
@@ -700,14 +754,16 @@ def classify(
     outside: tuple[Path | str, ...] = (),
     config_path: Path | str | None = None,
     artifact_path: Any = None,
+    trusted_config: bool = False,
 ) -> Verdict:
     """Ask me's safe list: exact tool names, fully resolved paths. Anything
     it can't prove safe — including an error while checking — asks.
     ``diff_preview`` (the chat's Diff preview toggle switched on) asks before
     in-project edits too, with the diff (Claude's C5). ``outbox_dir`` is the
     instance's ``files.outbox_dir``, ``outside`` the ``@branch`` worktree
-    roots, ``config_path`` the instance's config file and ``artifact_path``
-    the payload's ``artifactDirectoryPath``."""
+    roots, ``config_path`` the instance's config file, ``artifact_path``
+    the payload's ``artifactDirectoryPath``; ``trusted_config`` (#1032): the
+    run uses a trust record, so every in-project edit asks."""
     try:
         scope = (
             _scope(
@@ -718,6 +774,7 @@ def classify(
                 outside,
                 config_path,
                 artifact_path,
+                trusted_config,
             )
             if root is not None
             else None
@@ -790,11 +847,13 @@ def _keys_ok(args: Any, allowed: frozenset[str]) -> bool:
         return args is None
     if not set(args) <= allowed | _META_KEYS:
         return False
-    chunks = args.get("ReplacementChunks")
-    if chunks is not None:
-        if not isinstance(chunks, list):
+    for list_key, chunk_keys in _CHUNK_LISTS.items():
+        chunks = args.get(list_key)
+        if chunks is not None and not (
+            isinstance(chunks, list)
+            and all(isinstance(c, dict) and set(c) <= chunk_keys for c in chunks)
+        ):
             return False
-        return all(isinstance(c, dict) and set(c) <= _CHUNK_KEYS for c in chunks)
     return True
 
 
@@ -860,6 +919,11 @@ _MULTILINE_KEYS = frozenset(
         "TargetContent",
         "ReplacementContent",
         "ReplacementChunks",
+        # agy 1.5.x ``write_file`` / ``edit_file`` (#1272, #1475).
+        "Content",
+        "Target",
+        "Replacement",
+        "Edits",
     }
 )
 
@@ -946,6 +1010,15 @@ _TOOL_KEYS: dict[str, tuple[str, ...]] = {
         "name",
         "Description",
     ),
+}
+# Each tool's own argument names, for :func:`normalise_args` (#1526).
+_TOOL_FOLDS: dict[str, dict[str, str]] = {
+    tool: _fold_map(keys)
+    for tool, keys in (
+        *_SAFE_KEYS.items(),
+        *_TOOL_KEYS.items(),
+        ("run_command", _RUN_COMMAND_KEYS),
+    )
 }
 # Tools whose schema isn't known (agy 1.3.4 doesn't offer them to its
 # default agent): the arguments that most likely say what runs come first.
@@ -1101,6 +1174,11 @@ _COMMAND_SHOWN = frozenset({"CommandLine", "Cwd", "WaitMsBeforeAsync", "IsDaemon
 _EDIT_SHOWN = frozenset(
     {
         "TargetFile",
+        "Path",
+        "Content",
+        "Target",
+        "Replacement",
+        "Edits",
         "CodeContent",
         "Overwrite",
         "TargetContent",
@@ -1201,20 +1279,27 @@ def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
                 "new_string": str(args.get("ReplacementContent") or ""),
             },
         )
-    if tool == "multi_replace_file_content":
-        chunks = args.get("ReplacementChunks")
+    if tool in ("multi_replace_file_content", "edit_file"):
+        old, new = (
+            ("TargetContent", "ReplacementContent")
+            if tool == "multi_replace_file_content"
+            else ("Target", "Replacement")
+        )
+        chunks = args.get("ReplacementChunks" if old == "TargetContent" else "Edits")
         chunks = (
             [c for c in chunks if isinstance(c, dict)]
             if isinstance(chunks, list)
             else []
         )
+        if tool == "edit_file" and (old in args or new in args):
+            chunks = [args, *chunks]
         blocks = [
             format_diff_preview(
                 "Edit",
                 {
                     "file_path": target if n == 0 else "",
-                    "old_string": str(chunk.get("TargetContent") or ""),
-                    "new_string": str(chunk.get("ReplacementContent") or ""),
+                    "old_string": str(chunk.get(old) or ""),
+                    "new_string": str(chunk.get(new) or ""),
                 },
             )
             for n, chunk in enumerate(chunks[:_MULTI_CHUNKS_SHOWN])
@@ -1223,10 +1308,10 @@ def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
         if more > 0:
             blocks.append(f"…{more} more chunk{'s' if more > 1 else ''}")
         return "\n".join(b for b in blocks if b)
-    if tool == "write_to_file":
+    if tool in ("write_to_file", "write_file"):
+        content = args.get("CodeContent" if tool == "write_to_file" else "Content")
         text = format_diff_preview(
-            "Write",
-            {"file_path": target, "content": str(args.get("CodeContent") or "")},
+            "Write", {"file_path": target, "content": str(content or "")}
         )
         if args.get("Overwrite") is True and target and os.path.exists(target):
             text += "\n(overwrites an existing file)"
@@ -1286,6 +1371,7 @@ def _subagents_preview(args: dict[str, Any]) -> str:
 _WHY_NOTE = {
     "outside": "outside this project",
     "protected": "a protected file in this project",
+    "trusted": "this run uses trusted agy config, so every edit asks",
     "self": "Untether's own files — approving lets agy change Telegram approvals",
     "mismatch": "agy's workspace isn't this chat's project",
     "unclear": "arguments Untether can't check",

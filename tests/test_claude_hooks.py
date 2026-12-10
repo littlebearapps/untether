@@ -920,3 +920,349 @@ def test_923_unknown_hook_id_long_exit_2_is_not_a_candidate() -> None:
     assert state.hook_idle_rewake_hint is None
     (blocked,) = _hook_logs(logs, "claude.hook.blocking_exit")
     assert blocked["known"] is False and blocked["rewake_candidate"] is False
+
+
+# --- #1375: a Stop hook that continues the turn keeps the answer -----------
+
+
+def _answer(events: list[Any]) -> str:
+    done = [
+        e
+        for e in events
+        if getattr(e, "type", None) == "completed"
+        or (isinstance(e, TurnEvent) and e.phase == "completed")
+    ]
+    assert len(done) == 1
+    return done[0].answer
+
+
+def _subagent_text(msg: str) -> dict[str, Any]:
+    return {**_text(msg), "parent_tool_use_id": "toolu_agent"}
+
+
+def _tool_use(tool_id: str) -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "message": {
+            "id": f"m-{tool_id}",
+            "role": "assistant",
+            "model": "claude-fake",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": tool_id,
+                    "name": "Bash",
+                    "input": {"command": "ls"},
+                }
+            ],
+        },
+    }
+
+
+def _stop_feedback() -> dict[str, Any]:
+    return {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": "Stop hook feedback:\nupdate it"}],
+        },
+    }
+
+
+def _stop_hook(hook_id: str = "h-stop") -> list[dict[str, Any]]:
+    return [_started(hook_id, "Stop"), _response(hook_id, "Stop")]
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_1375_additional_context_continuation_keeps_the_answer(live: bool) -> None:
+    state, factory = _state(live=live)
+    with capture_logs() as logs:
+        events = _feed(
+            state,
+            factory,
+            _init(),
+            _text("ANSWER: 391"),
+            *_stop_hook("h1"),
+            _text("BOARD UPDATED"),
+            *_stop_hook("h2"),
+            _result("BOARD UPDATED"),
+        )
+    assert _answer(events) == "ANSWER: 391\n\nBOARD UPDATED"
+    assert _hook_logs(logs, "claude.stop_hook.answer_kept")
+
+
+def test_1375_block_continuation_keeps_the_answer() -> None:
+    state, factory = _state()
+    events = _feed(
+        state,
+        factory,
+        _init(),
+        _text("ANSWER: 391"),
+        _started("h1", "Stop"),
+        _response("h1", "Stop", outcome="error", exit_code=2, stderr="update it"),
+        _stop_feedback(),
+        _text("BOARD UPDATED"),
+        _result("BOARD UPDATED"),
+    )
+    assert _answer(events) == "ANSWER: 391\n\nBOARD UPDATED"
+
+
+def test_1375_hook_free_stop_is_unchanged() -> None:
+    state, factory = _state()
+    events = _feed(
+        state, factory, _init(), _text("ANSWER"), *_stop_hook(), _result("ANSWER")
+    )
+    assert _answer(events) == "ANSWER"
+
+
+def test_1375_result_already_holding_the_answer_is_not_duplicated() -> None:
+    state, factory = _state()
+    events = _feed(
+        state,
+        factory,
+        _init(),
+        _text("ANSWER"),
+        *_stop_hook(),
+        _text("ANSWER, and the board"),
+        _result("ANSWER, and the board"),
+    )
+    assert _answer(events) == "ANSWER, and the board"
+
+
+def test_1375_subagent_text_is_neither_snapshot_nor_continuation() -> None:
+    state, factory = _state()
+    events = _feed(
+        state,
+        factory,
+        _init(),
+        _text("ANSWER"),
+        _subagent_text("sub before"),
+        *_stop_hook(),
+        _subagent_text("sub after"),
+        _result("ANSWER"),
+    )
+    assert state.pre_stop_text == "ANSWER"
+    assert not state.stop_continued
+    assert _answer(events) == "ANSWER"
+
+
+def test_1375_turn_ending_on_a_tool_use_takes_no_snapshot() -> None:
+    state, factory = _state()
+    events = _feed(
+        state,
+        factory,
+        _init(),
+        _text("Let me check"),
+        _tool_use("toolu_1"),
+        *_stop_hook(),
+        _text("BOARD UPDATED"),
+        _result("BOARD UPDATED"),
+    )
+    assert _answer(events) == "BOARD UPDATED"
+
+
+def test_1375_live_followup_turn_resets_and_behaves_the_same() -> None:
+    state, factory = _state()
+    events = _feed(
+        state,
+        factory,
+        _init(),
+        _text("A1"),
+        *_stop_hook("h1"),
+        _text("chore"),
+        _result("chore"),
+    )
+    assert _answer(events) == "A1\n\nchore"
+    # Turn 2 opens: nothing carries over from turn 1's snapshot.
+    events = _feed(state, factory, _init(), _text("A2"), _result("A2"))
+    assert _answer(events) == "A2"
+    assert state.pre_stop_text is None
+    events = _feed(
+        state,
+        factory,
+        _init(),
+        _text("A3"),
+        *_stop_hook("h3"),
+        _text("chore 3"),
+        _result("chore 3"),
+    )
+    assert _answer(events) == "A3\n\nchore 3"
+
+
+# --- #1393: a follow-up that restates part of the kept answer ---------------
+
+
+@pytest.mark.parametrize(
+    ("followup", "expected_tail"),
+    [
+        # Restates the answer's first line, then does the chore.
+        ("17 × 23 = 391\n\nBOARD UPDATED", "BOARD UPDATED"),
+        # Restates its last line.
+        ("BOARD UPDATED\n\n17×20 + 17×3", "BOARD UPDATED"),
+        # Nothing but restatement: the kept answer stands alone.
+        ("17 × 23 = 391", ""),
+        # A line that only resembles the answer is kept.
+        ("17 × 23 = 391, and BOARD UPDATED", "17 × 23 = 391, and BOARD UPDATED"),
+    ],
+)
+def test_1393_partial_restatement_is_not_repeated(
+    followup: str, expected_tail: str
+) -> None:
+    answer = "17 × 23 = 391\n\n17×20 + 17×3"
+    state, factory = _state()
+    events = _feed(
+        state,
+        factory,
+        _init(),
+        _text(answer),
+        *_stop_hook(),
+        _text(followup),
+        _result(followup),
+    )
+    assert _answer(events) == f"{answer}\n\n{expected_tail}".rstrip()
+
+
+def test_1393_followup_with_a_code_fence_is_left_whole() -> None:
+    followup = "```\n17 × 23 = 391\n```\n\nBOARD UPDATED"
+    state, factory = _state()
+    events = _feed(
+        state,
+        factory,
+        _init(),
+        _text("17 × 23 = 391\n\n17×20 + 17×3"),
+        *_stop_hook(),
+        _text(followup),
+        _result(followup),
+    )
+    assert _answer(events) == f"17 × 23 = 391\n\n17×20 + 17×3\n\n{followup}"
+
+
+# --- #1446: a follow-up that restates the whole answer, reworded ------------
+# Synthetic text shaped like the three nsd cases in the issue (lines,
+# length, verbatim lines and similarity), never real chat content.
+
+_TOPICS = [
+    "mail relay",
+    "status page",
+    "docs index",
+    "billing export",
+    "search widget",
+    "image cache",
+    "login form",
+    "backup job",
+    "release notes",
+    "contact page",
+]
+_VERBS = [
+    "checked",
+    "updated",
+    "fixed",
+    "moved",
+    "renamed",
+    "tested",
+    "removed",
+    "tidied",
+]
+
+
+def _summary(items: int, words: int) -> str:
+    out = ["## Summary"]
+    for i in range(items):
+        filler = " ".join(
+            f"{_TOPICS[(i + k) % 10].split()[0]}{k}" for k in range(words)
+        )
+        out.append(f"- Item {i}: {_VERBS[i % 8]} the {_TOPICS[i % 10]}, {filler}.")
+    return "\n".join(out)
+
+
+def _reword(text: str, verbatim: int, every: int) -> str:
+    """Keep the heading and the first ``verbatim`` items; reword the rest by
+    swapping every ``every``-th word, as a restated summary does."""
+    lines = text.splitlines()
+    for n in range(1 + verbatim, len(lines)):
+        words = lines[n].split()
+        lines[n] = " ".join(
+            "plus" if k % every == 0 else w for k, w in enumerate(words)
+        )
+    return "\n".join(lines)
+
+
+def _hooked_final(answer: str, followup: str) -> tuple[str, list[Any]]:
+    state, factory = _state()
+    with capture_logs() as logs:
+        events = _feed(
+            state,
+            factory,
+            _init(),
+            _text(answer),
+            *_stop_hook(),
+            _text(followup),
+            _result(followup),
+        )
+    return _answer(events), logs
+
+
+@pytest.mark.parametrize(
+    ("items", "words", "verbatim", "every"),
+    [
+        (30, 6, 14, 3),  # 30 lines, 14 verbatim, ~0.8 similar (case 1)
+        (9, 30, 1, 5),  # 9 long lines, 1 verbatim (case 2)
+        (27, 7, 26, 3),  # 27 lines, 26 verbatim (case 3)
+    ],
+)
+def test_1446_reworded_restatement_is_shown_once(
+    items: int, words: int, verbatim: int, every: int
+) -> None:
+    answer = _summary(items, words)
+    followup = _reword(answer, verbatim, every) + "\n\nLogged the session notes."
+    assert len(answer) + len(followup) > 4096  # the doubled final would split
+    final, logs = _hooked_final(answer, followup)
+    # The follow-up is the newer, complete version: shown alone, with its
+    # new closing line, and short enough for one Telegram message.
+    assert final == followup
+    assert len(final) < 4096
+    kept = _hook_logs(logs, "claude.stop_hook.answer_kept")
+    assert kept and kept[0]["restated"] is True
+
+
+def test_1446_short_new_followup_after_a_long_answer_survives() -> None:
+    answer = _summary(30, 6)
+    final, logs = _hooked_final(answer, "Also: I fixed the mail relay timeout.")
+    assert final == f"{answer}\n\nAlso: I fixed the mail relay timeout."
+    assert _hook_logs(logs, "claude.stop_hook.answer_kept")[0]["restated"] is False
+
+
+def test_1446_partial_restatement_keeps_its_new_lines() -> None:
+    answer = _summary(30, 6)
+    # Restates (reworded) only the first half, then adds genuinely new items.
+    half = "\n".join(_reword(answer, 0, 3).splitlines()[1:16])
+    new = "- New: rotated the deploy key.\n- New: closed the stale branch."
+    final, _ = _hooked_final(answer, f"{half}\n\n{new}")
+    assert final.startswith(answer)
+    assert final.endswith(new)
+
+
+def test_1446_reordered_reworded_restatement_is_shown_once() -> None:
+    # Claude also reorders when it restates (the live dev-bot case shared
+    # only ~62 % of words in order but ~74 % in any order).
+    answer = _summary(30, 6)
+    lines = _reword(answer, 0, 4).splitlines()
+    followup = "\n".join([lines[0], *reversed(lines[1:])]) + "\n\nLogged."
+    final, logs = _hooked_final(answer, followup)
+    assert final == followup
+    assert _hook_logs(logs, "claude.stop_hook.answer_kept")[0]["restated"] is True
+
+
+def test_1446_same_template_different_content_is_not_a_restatement() -> None:
+    answer = _summary(20, 6)
+    other = "\n".join(
+        ["## Summary"]
+        + [
+            f"- Item {i}: {_VERBS[(i + 3) % 8]} the queue worker, shard{i} "
+            f"retry{i} window{i} token{i} limit{i} region{i}."
+            for i in range(20)
+        ]
+    )
+    final, logs = _hooked_final(answer, other)
+    assert final.startswith(answer)
+    assert _hook_logs(logs, "claude.stop_hook.answer_kept")[0]["restated"] is False

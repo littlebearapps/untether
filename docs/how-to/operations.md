@@ -45,9 +45,9 @@ For Claude subscription diagnostics, use `/usage debug` ([#410](https://github.c
 
 ## RAM guard (#350)
 
-Untether refuses to spawn a new engine subprocess when free RAM is below `[watchdog] prespawn_ram_block_mb` (default 500 MB), and warns at `prespawn_ram_warn_mb` (default 2000 MB). On block the run completes early with `🛑 Insufficient RAM` instead of spawning a doomed subprocess that would leak memory under OOM. Set either threshold to `0` to disable that tier; `0 / 0` disables the guard entirely. See [config: `[watchdog]`](../reference/config.md#watchdog).
+Untether refuses to spawn a new engine subprocess when free RAM is below `[watchdog] prespawn_ram_block_mb` (default 500 MB), and warns at `prespawn_ram_warn_mb` (default 2000 MB). On block the prompt is held instead of spawning a doomed subprocess that would leak memory under OOM: the reply reads `⏳ Not enough free RAM to start this run yet, so it's on hold`, Untether checks again every 15 s and starts the run by itself once memory frees, for up to 5 minutes (`/cancel` drops it). After that the run is refused with `🛑 Insufficient RAM` and the reply quotes your prompt so a voice transcript isn't lost. Set either threshold to `0` to disable that tier; `0 / 0` disables the guard entirely. See [config: `[watchdog]`](../reference/config.md#watchdog).
 
-The same check holds two concurrency limits ([#589](https://github.com/littlebearapps/untether/issues/589)): `prespawn_ram_per_run_reserve_mb` raises the block bar by that much for each engine run already in flight, and `max_concurrent_engine_runs` (default `0`, unlimited) refuses a spawn outright with `🛑 Too many engine runs in flight (N/M)`. `0 / 0 / 0` turns the whole guard off.
+The same check holds two concurrency limits ([#589](https://github.com/littlebearapps/untether/issues/589)): `prespawn_ram_per_run_reserve_mb` raises the block bar by that much for each engine run already in flight, and `max_concurrent_engine_runs` (default `0`, unlimited) refuses a spawn outright with `🛑 Too many engine runs open on this host (N/M)`. Both counts cover every engine and every chat on the host, so the refusal names any idle live sessions kept open for background work and suggests waiting a minute, or `/cancel` in the chat that started a run ([#1195](https://github.com/littlebearapps/untether/issues/1195)). `0 / 0 / 0` turns the whole guard off.
 
 It applies to every engine, Claude Code included (before v0.36.0 Claude runs skipped it, [#838](https://github.com/littlebearapps/untether/issues/838)). Only new processes are checked: a follow-up written into a live Claude session isn't. A Claude session kept open after its reply for background work (or the idle grace) still holds its process and MCP children, so it counts as a run in flight; the block message names those idle sessions, and they close on their own. A block never clears the chat's saved session — the next message after the load drops resumes it (log `session.auto_clear_skipped reason=prespawn_blocked`).
 
@@ -82,7 +82,7 @@ This means `systemctl --user stop untether` (Linux) also drains gracefully, as s
 Untether persists the last Telegram `update_id` to `last_update_id.json` in the config directory. On startup, polling resumes from the saved offset — no messages are dropped or re-processed within Telegram's 24-hour retention window. Pending `/at` delays are cancelled during drain and not persisted (they are lost on restart).
 
 !!! note "Drain timeout"
-    The default drain timeout is 120 seconds. If active runs don't complete within this window, they are cancelled and each affected chat or topic gets `⚠️ Restart timed out — N run(s) interrupted.` with a hint that the session is saved and can be resumed by sending a new message or starting that chat's engine (for example `/codex`).
+    The default drain timeout is 120 seconds. If active runs don't complete within this window, they are cancelled and each affected chat or topic gets `⚠️ Restart timed out — N run(s) interrupted.` with a hint that the session is saved and can be resumed by sending a new message or starting that chat's engine (for example `/codex`). When every interrupted run in a chat was started by a cron or webhook, the hint says so instead: `Scheduled run <id> was stopped by a restart and won't be retried; a repeating schedule runs again at its next slot.` (a webhook: `Webhook run <id> was stopped by a restart and won't be retried.`) ([#1515](https://github.com/littlebearapps/untether/issues/1515)).
 
 ## Orphan progress cleanup
 
@@ -91,13 +91,13 @@ When Untether restarts (after a crash, upgrade, or manual restart), any progress
 Untether automatically handles this: active progress messages are tracked in `active_progress.json` in the config directory. On startup, any orphan messages from a prior instance are edited to show:
 
 !!! untether "Untether"
-    ⚠️ interrupted by restart
+    ⚠️ Interrupted by an Untether restart — send your message again to carry on.
 
-This replaces the stale progress text and removes any inline keyboards (approval buttons), so there's no confusion about which messages are from the current session. Since v0.36.0 only runs that were genuinely in flight get this label; a run that had already been cancelled or had failed keeps its final message ([#810](https://github.com/littlebearapps/untether/issues/810)). Since v0.36.1, if the message was waiting on an approval, its "Action required — approval needed" push is deleted too, so it doesn't point at a message with no buttons left ([#1084](https://github.com/littlebearapps/untether/issues/1084)).
+This replaces the stale progress text and removes any inline keyboards (approval buttons), so there's no confusion about which messages are from the current session. Since v0.36.0 only runs that were genuinely in flight get this label; a run that had already been cancelled or had failed keeps its final message ([#810](https://github.com/littlebearapps/untether/issues/810)). Since v0.36.1, if the message was waiting on an approval, its "Action required — approval needed" push is deleted too, so it doesn't point at a message with no buttons left ([#1084](https://github.com/littlebearapps/untether/issues/1084)). A cron or webhook run's message gets the same wording as the drain-timeout hint above instead, since nobody is there to send it again ([#1515](https://github.com/littlebearapps/untether/issues/1515)).
 
 The cleanup happens before the startup message is sent, so by the time you see "Untether started", all orphan messages are already resolved.
 
-<!-- TODO: capture screenshot: orphan-cleanup — progress message showing "interrupted by restart" -->
+<!-- TODO: capture screenshot: orphan-cleanup — progress message showing "Interrupted by an Untether restart" -->
 
 ## Systemd service (Linux)
 
