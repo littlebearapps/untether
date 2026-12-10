@@ -79,8 +79,10 @@ Some settings have more than two states and use a different layout:
 - **Permission mode** (Antigravity CLI) — `[Workspace] [Full access]` on the first row, `[Ask me] [Plan first]` on the second (Ask me reads `🔒 Ask me — set up` until Untether's agy plugin is installed), then `[🔐 Telegram approvals]` and `[Clear override] [← Back]`
 - **Approval mode** (Gemini, deprecated) — three options (read-only / edit files / full access)
 - **Effort** (Claude Code) — low / medium / high / xhigh / max
-- **Effort** (Antigravity CLI) — low / medium / high, narrowed to the levels the chat's model accepts (none for a fixed-effort model)
-- **Reasoning** (Codex) — low / medium / high / xhigh
+- **Effort** (Antigravity CLI) — low / medium / high / xhigh / max, narrowed to the levels the chat's model accepts (none for a fixed-effort model)
+- **Reasoning** (Codex) — the levels the chat's model lists (low / medium / high / xhigh, and max / ultra where the model has them)
+- **Thinking** (Pi) — off / minimal / low / medium / high / xhigh / max
+- **Reasoning** (OpenCode) — suggested variants (minimal / low / medium / high / xhigh / max); any other variant name works with `/reasoning set`
 
 The active option is marked with a ✓ prefix. Tap a different option to switch.
 
@@ -95,7 +97,7 @@ Settings are engine-specific and only appear when relevant:
 - **Diff preview** — Claude Code, Codex CLI on the app-server transport (its approval cards show the diff; off shows file names only, [#963](https://github.com/littlebearapps/untether/issues/963)), and Antigravity CLI once [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) is installed on the host ([#1090](https://github.com/littlebearapps/untether/issues/1090)), where it only changes [Ask me](interactive-approval.md#antigravity-ask-me)'s approval cards. Hidden for other engines.
 - **🔐 Telegram approvals** — Antigravity CLI only, from the home page or Permission mode: whether Untether's agy plugin is installed and loaded for the chat's project, the host commands to install or remove it, and a **Re-check** button. Read-only: the plugin is installed on the host, never from Telegram.
 - **Follow-up** — Claude Code, and Antigravity CLI with Untether's agy plugin ([#775](https://github.com/littlebearapps/untether/issues/775), [#981](https://github.com/littlebearapps/untether/issues/981)). `queue` (default) or `steer` for messages sent while a run is working; see [steer follow-ups](steer-follow-ups.md). Hidden on the home page for other engines; if you reach the page anyway it says that other engines always queue.
-- **Reasoning** — Claude Code, Codex (the levels the chat's model lists, with Codex's own descriptions, [#846](https://github.com/littlebearapps/untether/issues/846)) and Antigravity CLI (where the page is called **Effort** and shows only the levels the chat's model accepts). Hidden for OpenCode, Pi, Gemini, and Amp.
+- **Reasoning** — Claude Code, Codex (the levels the chat's model lists, with Codex's own descriptions, [#846](https://github.com/littlebearapps/untether/issues/846)) Antigravity CLI (where the page is called **Effort** and shows only the levels the chat's model accepts), Pi (called **Thinking**, passed as `--thinking`) and OpenCode (a model variant, passed as `--variant`). Hidden for Gemini and Amp.
 - **Web search** — Codex CLI only ([#423](https://github.com/littlebearapps/untether/issues/423)). **Codex default** leaves it to your Codex config (normally cached search from an OpenAI index, with no live browsing); **Live** lets Codex search the live web; **Off** turns off Codex's built-in web search (ChatGPT apps connected to your account can still reach the web). Works on both Codex transports. Hidden when Codex says its model provider can't search, and a managed Codex policy can rule out Live or Off. A resumed session may keep the search tool it already used.
 - **Engine & model** — always visible. Engine and model are merged into a single page. Shows the current engine and model override; to set a model, use `/model set <name>`.
 
@@ -118,7 +120,7 @@ When you switch engines via the Engine & model page, the home page automatically
 | Verbose | off, on | No (in memory, cleared on restart) |
 | Diff preview | default (not set), on, off | Yes (chat prefs) |
 | Engine & model | any configured engine + model | Yes (chat prefs) |
-| Effort / Reasoning | Claude: low, medium, high, xhigh, max; Codex: what the model lists (low … xhigh, max, ultra); Antigravity: low, medium, high (only those the model accepts) | Yes (chat prefs) |
+| Effort / Reasoning | Claude: low, medium, high, xhigh, max; Codex: what the model lists (low … xhigh, max, ultra); Antigravity: low … max (only those the model accepts); Pi: off … max; OpenCode: any variant name | Yes (chat prefs) |
 | Web search | Codex default, Live, Off (Codex) | Yes (chat prefs) |
 | Cost & usage | API cost, subscription usage, budget, stop at limit | Yes (chat prefs) |
 | Resume line | off, on | Yes (chat prefs) |

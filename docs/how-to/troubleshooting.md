@@ -349,13 +349,19 @@ Antigravity edits files where it runs, so it is refused in a chat with no projec
 3. Check `debug.log` — the engine may have errored silently
 4. Verify the engine works standalone: run `codex "hello"` (or equivalent) directly in a terminal
 
+## "⏳ Not enough free RAM to start this run yet, so it's on hold"
+
+Free memory is below `[watchdog] prespawn_ram_block_mb` (plus a reserve for each run already going). Since v0.36.2 the prompt is held rather than refused: Untether checks every 15 s and starts it by itself once memory frees up, for up to 5 minutes. `/cancel` drops it. If memory doesn't free in time, the run is refused and the reply quotes your prompt so you can send it again. Idle live sessions count towards the limit; close ones you don't need with `/new` or `/cancel` in their chat.
+
 ## Engine hangs in headless mode
 
 **Symptoms:** The engine starts but produces no output, eventually triggering stall warnings. This used to happen when an engine needed user input (approval or question) but had no terminal to display it. Current Codex and OpenCode headless modes decide on their own instead of waiting (see below), so if one hangs, check the stall diagnostics and your MCP servers.
 
 ### Codex: approval hang
 
-`codex exec` (the headless mode Untether runs) always runs with approval `never` and never waits for terminal approval, so an approval hang is not expected on any recent Codex CLI. Untether v0.36.0+ no longer passes `--ask-for-approval` at all; the Codex **safe** policy picks the read-only sandbox instead (`--sandbox read-only`). If Codex still stalls, check the stall diagnostics and your MCP servers.
+`codex exec` (Untether's default Codex transport) always runs with approval `never` and never waits for terminal approval, so an approval hang is not expected on any recent Codex CLI. Untether v0.36.0+ no longer passes `--ask-for-approval` at all; the Codex **safe** policy picks the read-only sandbox instead (`--sandbox read-only`). If Codex still stalls, check the stall diagnostics and your MCP servers.
+
+With `transport = "app-server"`, Ask me and Ask before writes do wait: Codex's requests show as approval cards in Telegram, and a card waiting for your tap is an expected wait, not a stall. See [Interactive approval](interactive-approval.md).
 
 ### Codex: `invalid value 'untrusted'` / `is no longer supported; remove this setting`
 
@@ -379,6 +385,24 @@ trust_level = "trusted"
 ```
 
 or by running `codex` in that folder once and accepting its "Trust this folder?" prompt. Codex keys trust on the project root (the nearest `.git`), not the subfolder. Untether never trusts a project for you: it doesn't pass `--trust`, and refuses it in `[engines.codex] extra_args` ([#1040](https://github.com/littlebearapps/untether/issues/1040)). See the official [project config](https://developers.openai.com/codex/config-advanced) and [`projects.<path>.trust_level`](https://developers.openai.com/codex/config-reference) docs.
+
+### Codex: "… mode needs the app-server transport"
+
+**Symptoms:** a Codex run is refused before it starts with `🛑 Codex's Ask me mode needs the app-server transport.` (or Ask before writes, Auto-review, Plan first).
+
+These approval policies only work over `codex app-server`, and the install still uses the default `codex exec` (see [Use Codex → Exec or app-server](codex.md#exec-or-app-server)). Either add `transport = "app-server"` under `[engines.codex]` (it hot-reloads), or pick **Full auto** or **Safe** in `/config` → Approval policy. The chat's session is kept either way. On exec, `/planmode on` and a bare `/steer` give the same pointer.
+
+### Codex runs read-only when I expected it to write
+
+Codex on app-server runs read-only, with a `⚠️` row saying why, in these cases:
+
+- **The project isn't trusted in `~/.codex/config.toml`.** Full auto, Ask me and Auto-review keep a writable sandbox only in projects Codex lists as trusted, because a writable run would make Codex trust the project, and Untether never trusts projects for you. Codex looks up an entry for the working folder, then for its git repo root, and no parent folders: a nested repo, a linked worktree, a submodule or a folder whose entry has no `trust_level` counts as untrusted. Add `[projects."<repo root>"] trust_level = "trusted"` (see [above](#codex-ignores-my-projects-mcp-servers-or-codexconfigtoml)).
+- **You switched from Safe or Ask before writes to Full auto on the same session.** On app-server the next run writes again. On exec a resumed run can't change its sandbox, so a `⚠️` row tells you to send `/new`.
+- **A cron or webhook run in a Safe or Ask before writes chat.** Nobody is there to approve writes, so the run stays read-only and its final says so once (`🔒 unattended … · read-only`). Set `permission_mode = "auto"` on the trigger if it should write.
+
+### "⚠️ The Codex session ended unexpectedly"
+
+On the app-server transport a Codex session stays open between messages. If its process dies while idle (killed, out of memory, a crash), you get this notice. Your next message resumes the same Codex thread in a new process, so nothing needs doing unless it keeps happening; then check the host's memory and `journalctl` for the cause.
 
 ### OpenCode: unsupported event warning
 
@@ -668,6 +692,8 @@ Since v0.36.0 `/browse` only works in a chat bound to a project (`chat_id` under
 
 A follow-up waits for the current Claude turn to finish; it isn't mixed into a turn that's still running. Since v0.36.0, if the session is still open (for example, background tasks are running after the reply), the message goes into **that same session** as soon as the turn ends, usually within seconds, even while the background tasks keep going ([#776](https://github.com/littlebearapps/untether/issues/776), [#647](https://github.com/littlebearapps/untether/issues/647)). If the session is sitting idle between turns, the message goes in straight away and its card shows no queued note ([#1154](https://github.com/littlebearapps/untether/issues/1154)); when it has to wait behind a turn that hasn't started yet, the notice reads `⏳ Queued — sent as soon as Claude's current turn ends (background tasks keep running).` ([#781](https://github.com/littlebearapps/untether/issues/781)). With `[watchdog] live_sessions = false` the follow-up really does wait for the background work, and the notice says `⏳ Queued behind the previous run's N background task(s) — starts when they finish …` instead. If you see `⚠️ The session ended before this message ran — please send it again`, the session closed before your message started; resend it. If a queue is genuinely stuck, `/cancel` and resend.
 
+Codex on the app-server transport and Antigravity with `[antigravity] live_sessions = true` keep their session open between messages too, so a follow-up sent while they're idle goes straight in. To mix a message into a turn that's still running, use `/steer` (see [Steer follow-ups](steer-follow-ups.md)).
+
 ## Messages arrive after the run finished (🔔 / 📡 / ⏰)
 
 **Symptoms:** After Claude's answer, more messages appear on their own: `🔔 Background task finished — …`, `📡 Monitor — …`, `⏰ Scheduled wake-up`, or `🪝 Hook feedback`.
@@ -720,6 +746,14 @@ Claude Code's auto mode needs a model that supports it. On one that doesn't (for
 
 Since v0.36.0 an unattended run never waits on an approval nobody can tap ([#835](https://github.com/littlebearapps/untether/issues/835)). Anything it would have asked about (a tool its mode asks about, a plan approval, a question) is denied straight away and logged as `permission.unattended_deny`. A cron with no `permission_mode` takes the chat's `/planmode` and then `[engines.claude] permission_mode`, so a cron that lands on `plan` stops at the plan. Set an explicit `permission_mode` (`plan-auto`, `auto` or `bypassPermissions`) on every Claude cron that should act on its own; a webhook follows its chat's `/planmode`, except that it never inherits `bypassPermissions`: it runs in `default` instead ([#1142](https://github.com/littlebearapps/untether/issues/1142)). The startup message lists the crons that will hit this (`unattended approvals (auto-denied): …`). To carry on by hand, reply to the run's message: the reply runs in an attended session with normal buttons. See [Webhooks and cron](webhooks-and-cron.md).
 
+Antigravity Ask me crons deny the same way. A Codex trigger never asks: in a Safe or Ask before writes chat it runs read-only and says so once (`🔒 unattended … · read-only`); set `permission_mode = "auto"` on the trigger if it should write.
+
+A `⚠️ Trigger safety` notice in your admin DM is different: it lists `agent_run` webhooks that rely on defaults that change when `webhook_defaults = "strict"` becomes the default in v0.37.0. See [Webhooks and cron → Webhook safe defaults](webhooks-and-cron.md).
+
+## "Scheduled run … was stopped by a restart and won't be retried"
+
+A cron or webhook run was still working when Untether restarted. Nobody sent it, so nobody is asked to send it again: a repeating cron runs at its next slot, and a webhook fires again only when its sender calls it. A chat with a person's run in it keeps the usual "send your message again" wording.
+
 ## "🛡️ safeguards stopped a response"
 
 **Symptoms:** A run shows a `🛡️ … safeguards stopped a response · retried once` row (or `switched to <model>` / `not retried`), and the final carries a matching footer line.
@@ -748,7 +782,13 @@ A tap that lands while a request is being withdrawn is answered with `⏹️ Cla
 
 **Symptoms:** The startup message lists an engine under `failed to load:`, chats using it reply that the engine is unavailable, or Untether won't start at all.
 
-Since v0.36.0 `[engines.claude]` / `[engines.codex]` `extra_args` may not carry flags that bypass approvals or the sandbox (`--dangerously-skip-permissions`, `--allowedTools`, `--yolo`, `--sandbox danger-full-access`, …) or flags Untether manages itself ([#209](https://github.com/littlebearapps/untether/issues/209)). The error names the flag. Remove it, or use the dedicated key (`allowed_tools`, `permission_mode`). See [Security → Engine CLI flags](security.md#engine-cli-flags-extra_args).
+Since v0.36.0 `[engines.claude]` / `[engines.codex]` `extra_args` may not carry flags that bypass approvals or the sandbox (`--dangerously-skip-permissions`, `--allowedTools`, `--yolo`, `--sandbox danger-full-access`, …) or flags Untether manages itself ([#209](https://github.com/littlebearapps/untether/issues/209)). v0.36.2 also refuses Codex's `--trust` (it would save project trust for every chat), `--remote` / `--remote-auth-token-env` (the turn would run on another app server) and `--cloud` / `--env` (the session would open on Codex Cloud), since Untether's permission modes can't apply there. The error names the flag. Remove it, or use the dedicated key (`allowed_tools`, `permission_mode`). See [Security → Engine CLI flags](security.md#engine-cli-flags-extra_args).
+
+An engine listed under `misconfigured:` has some other invalid setting in its table. Since v0.36.2 it is disabled until you fix it, instead of running on its defaults (which dropped restrictive settings such as `extra_args = ["-s", "read-only"]`). The log line `setup.warning` names the problem.
+
+## "⚠️ Saved settings were reset"
+
+Untether couldn't read one of its state files (damaged, or written by a newer version), so it moved the file aside and started that file fresh. Since v0.36.2 the admins get this DM with the backup path and a `mv` command to restore it. Until you restore it, the settings it held (for chat settings: each chat's permission mode, engine and `/ctx` binding) are back to their defaults. If a newer Untether wrote the file, upgrade before restoring.
 
 ## "🗑️ Dropped N messages sent just before /new"
 
@@ -924,6 +964,12 @@ Look for `handle.worker_failed`, `handle.runner_failed`, or `config.read.toml_er
 | `antigravity.gate.plugin_changed` | WARNING | The plugin folder `~/.gemini/config/plugins/untether-gate/` no longer matches what Untether installed; questions and steer are off and scheduled agy runs are held |
 | `antigravity.workspace_agent.unavailable` | WARNING | Untether couldn't use its no-shell Workspace agent (with a `reason`); see [above](#antigravity-workspace-agent-file-unavailable) |
 | `antigravity.unattended_full_downgraded` / `antigravity.unattended_ask_downgraded` | WARNING | A cron or webhook run would have inherited Full access or Ask me from its chat or `untether.toml`, so it ran as Workspace |
+| `config.file_permissions` | WARNING | `untether.toml`, its folder or a backup is readable by other users; the `fixes` field lists the `chmod` commands ([#1219](https://github.com/littlebearapps/untether/issues/1219)) |
+| `trigger.webhook.strict_defaults_change` | WARNING | A webhook relies on a default that `webhook_defaults = "strict"` would change (`changes`, `changes_in=0.37.0`) ([#1118](https://github.com/littlebearapps/untether/issues/1118)) |
+| `trigger.max_elapsed.reached` / `trigger.quiet_end` | WARNING / INFO | A trigger run hit its `max_elapsed_s` limit, or ended quietly on its sentinel ([#1125](https://github.com/littlebearapps/untether/issues/1125), [#1220](https://github.com/littlebearapps/untether/issues/1220)) |
+| `codex.permission_mode.needs_app_server` | WARNING | A Codex chat asked for Ask me, Ask before writes, Auto-review or Plan first on the exec transport; the run was refused ([#421](https://github.com/littlebearapps/untether/issues/421)) |
+| `env_policy.dropped` | INFO | Names (never values) removed from a Codex or OpenCode environment on its first run; add any it needs to `[security] env_extra_allow` ([#1241](https://github.com/littlebearapps/untether/issues/1241)) |
+| `approval.ingress` | — | Not a log line: one JSON line on stdout for each reply an allowed user sends in an allowed chat (update id, sender, chat, replied-to message, text, date). It comes only from Telegram polling, so a tool reading the journal can check that an approval reply really came through Telegram ([#1462](https://github.com/littlebearapps/untether/issues/1462)) |
 | `session.auto_clear_skipped` | INFO | A resumed Codex/OpenCode/Pi run failed for a reason other than the resume, so the saved session was kept (`reason=not_resume_failure`, [#952](https://github.com/littlebearapps/untether/issues/952)) |
 | `final.early_delivery_timeout` | WARNING | A live session's first answer took over 60 s to hand to Telegram ([#928](https://github.com/littlebearapps/untether/issues/928)) |
 | `final.post_delivery_timeout` | WARNING | The steps after a live session's early answer (outbox files, background status message, closing notices, Stop at limit) ran past their own 60 s limit ([#991](https://github.com/littlebearapps/untether/issues/991)) |

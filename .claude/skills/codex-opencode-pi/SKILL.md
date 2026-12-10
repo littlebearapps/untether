@@ -61,7 +61,7 @@ codex [extra_args…] [--profile P] [--model MODEL] [-c model_reasoning_effort=L
 - Prompt on stdin (trailing `-` means read stdin)
 - Resume: `resume <thread_id> -` (`resume --last -` for `/continue`)
 - Safe mode is genuinely read-only: `--sandbox read-only` (exec-level, so it outranks a root-level sandbox flag), only in `safe` permission mode and before `resume` (`codex exec resume` has no `--sandbox`); no `--ask-for-approval` — `codex exec` forces approval `never` itself (#830)
-- `extra_args` sit at the root (before `exec`) and are checked by `runners/extra_args_guard.py`: bypass/sandbox-escape flags (`--yolo`, `--sandbox danger-full-access`, `-c …danger…`, `-C/--cd`, …) disable the engine at load (#209); `--trust` (0.169.0) is refused too, since it saves project trust for future chats (#1040)
+- `extra_args` sit at the root (before `exec`) and are checked by `runners/extra_args_guard.py`: bypass/sandbox-escape flags (`--yolo`, `--sandbox danger-full-access`, `-c …danger…`, `-C/--cd`, …) disable the engine at load (#209); `--trust` (0.169.0) is refused too, since it saves project trust for future chats (#1040); `--cloud` / `--env` (0.174.0) are refused because they move the session to Codex Cloud, outside Untether's permission modes (#1514)
 - `--skip-git-repo-check --color=never` for clean output
 
 ### JSONL events
@@ -122,11 +122,14 @@ extra_args = []           # additional CLI flags (app-server accepts only -c/--e
 ### CLI invocation
 
 ```bash
-opencode run --format json [--session SESSION_ID] [--model MODEL] -- <prompt>
+opencode run --format json [--session=SESSION_ID | --continue] [--model=MODEL] [--variant=LEVEL] -- <prompt>
 ```
 
-- Prompt as positional arg after `--`
-- Resume: `--session ses_XXX`
+- Prompt as positional arg after `--`; flag values use the joined `--flag=value` form (#1034: yargs reads a
+  dash-leading separate token as another flag)
+- Resume: `--session=ses_XXX`
+- `/reasoning` → `--variant` (names depend on the provider; common ones are suggested, any other passes through;
+  not `--thinking`, which only shows thinking blocks) (#1519)
 - Session IDs: `ses_` prefix + alphanumerics; `/continue` passes `--continue`
 - **Supported CLI: OpenCode 1.x (npm `opencode-ai`) only** (#970). `run_impl` probes `opencode --version` off the
   event loop (cached per binary path + mtime; failed probes aren't cached) and refuses 2.x (`@opencode/cli`, which runs
@@ -134,7 +137,7 @@ opencode run --format json [--session SESSION_ID] [--model MODEL] -- <prompt>
   `PRESPAWN_BLOCKED_KEY`, so nothing spawns and the saved session is kept. An unparsable version fails open
   (`opencode.version.unknown`). Tests stub the probe via an autouse fixture in `tests/conftest.py`
 - `run` auto-**rejects** `ask` permissions (never auto-approves; only `--dangerously-skip-permissions`, which Untether
-  doesn't pass) and denies `question`/`plan_enter`/`plan_exit`. OpenCode does auto-compact, but `run --format json`
+  doesn't pass) and denies `question`/`plan_enter`/`plan_exit`. A run that ends on such a rejection ends as an error naming the permission, not "done" (#1384). OpenCode does auto-compact, but `run --format json`
   doesn't report it (#969)
 
 ### JSONL events
@@ -154,6 +157,7 @@ opencode run --format json [--session SESSION_ID] [--model MODEL] -- <prompt>
 |------|-----------|
 | `bash`, `shell` | `command` |
 | `edit`, `write`, `multiedit` | `file_change` |
+| `apply_patch` (GPT models) | `file_change`, files from OpenCode's own list (#1520) |
 | `read`, `glob`, `grep` | `tool` |
 | `websearch`, `web_search`, `webfetch`, `web_fetch` | `web_search` |
 | `todowrite`, `todoread` | `note` |
@@ -190,11 +194,13 @@ model = "anthropic/claude-sonnet-5-5"   # must be OpenCode's provider/model form
 ### CLI invocation
 
 ```bash
-pi --print --mode json [--session SESSION_PATH] \
-  [--provider PROVIDER] [--model MODEL] <prompt>
+pi [extra_args…] --print --mode json [--provider PROVIDER] [--model MODEL] \
+  [--thinking LEVEL] (--session TOKEN | --continue) <prompt>
 ```
 
 - Prompt as positional arg (prefixed with space if starts with `-`)
+- `/reasoning` → `--thinking` (Pi's own levels, `off` to `max`); an explicit `--thinking` beats a `--model id:<level>`
+  suffix (#1519)
 - Resume: `--session <token>` (full session id, an older short prefix, or a session-file path); `/continue` passes `--continue`
 - Minimum version: 0.45.1
 - Environment: `NO_COLOR=1`, `CI=1` (set by runner)
@@ -207,7 +213,7 @@ pi --print --mode json [--session SESSION_PATH] \
 | `tool_execution_start` | `ActionEvent(phase="started")` |
 | `tool_execution_end` | `ActionEvent(phase="completed", ok=!isError)` |
 | `message_end` (assistant) | Final answer + usage stored (the latest assistant message decides, so a retry's answer clears an earlier error) |
-| `auto_retry_start` / `auto_retry_end` | `retrying provider` action (#460) |
+| `auto_retry_start` / `auto_retry_end` | `retrying provider` action (#460); a failed attempt's row closes ✗ when Pi retries again (#1517), and URL query values in the error are masked (#1516) |
 | `compaction_start` / `compaction_end` (`auto_compaction_*` before Pi 0.66.1) | 🗜️ compaction action; `detail["compaction"]` feeds the session count (#1182) |
 | `agent_end` | Outcome recorded only: Pi may still retry, compact or run queued messages (#1255) |
 | `agent_settled` (Pi ≥ 0.80.5) or process exit (older Pi) | `CompletedEvent(ok=..., answer=last_text)` |

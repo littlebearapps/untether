@@ -35,7 +35,7 @@ Telegram <-> TelegramPresenter <-> RunnerBridge <-> Runner (claude/codex/opencod
                                   ProgressTracker
 ```
 
-- **Runners** (`src/untether/runners/`) — engine subprocess managers; `claude.py` holds Claude's control channel; the engine-neutral approval/question registry is `src/untether/interactive/` (#960)
+- **Runners** (`src/untether/runners/`) — engine subprocess managers; `claude.py` holds Claude's control channel; `codex_app_server.py` (+ `codex_rpc.py`, `codex_approvals.py`, `codex_reads.py`) is Codex's app-server transport; the engine-neutral approval/question registry is `src/untether/interactive/` (#960)
 - **RunnerBridge** (`src/untether/runner_bridge.py`) — runner ↔ presenter, preamble, auto-continue, empty-resume recovery
 - **TelegramPresenter** (`src/untether/telegram/bridge.py`) — progress, inline keyboards, answers
 - **Commands** (`src/untether/telegram/commands/`) — command/callback handlers
@@ -68,11 +68,12 @@ runner.** Security and doc-accuracy fixes still apply. Both are excluded from ev
   (#977, off by default: Workspace and Full access chat runs keep a warm process). Every value that reaches `agy`'s argv goes through
   `utils/antigravity_argv.py` (`--flag=value` only). Detail: the `antigravity-cli` skill.
 - **Codex app-server** (v0.36.2, #1112) is not a new engine: it stays the `codex` id, chosen per install by
-  `[engines.codex] transport = "exec" | "app-server"` (#962, from 0.36.2rc2: rows, cancel via
-  `turn/interrupt`, context %, read-only in projects Codex doesn't trust; exec is the default for all of v0.36.2). App-server counts as
-  native despite the CLI's Experimental label; use `experimentalApi` fields only for plan mode (#965). See the
-  exception in `.claude/rules/runner-development.md`.
-- Engine parity roadmap: v0.36.1 Antigravity (#558, shipped), v0.36.2 Codex app-server (#1112), v0.36.3 OpenCode ACP (#971–#974).
+  `[engines.codex] transport = "exec" | "app-server"` (#962). Exec is the default; app-server adds approval cards and
+  tiers, plan mode, questions, steer, live sessions, native `/compact`, context % and cancel via `turn/interrupt`, and
+  runs read-only in projects Codex doesn't trust. App-server counts as native despite the CLI's Experimental label;
+  use `experimentalApi` fields only for plan mode (#965). See the exception in `.claude/rules/runner-development.md`.
+- Engine parity roadmap: v0.36.1 Antigravity (#558) and v0.36.2 Codex app-server (#1112) shipped; next is v0.36.3,
+  OpenCode ACP (#971–#974) and Antigravity ACP (#1481).
 - OpenCode support means the 1.x CLI (npm `opencode-ai`); 2.x (`@opencode/cli`) is refused before spawning (#970).
 
 ## Commands

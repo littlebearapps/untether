@@ -20,7 +20,7 @@ Untether's config default is stateless (the onboarding wizard's assistant and wo
 - reply-to-continue (always available)
 - per-topic resume (Telegram forum topics)
 - per-chat sessions (auto-resume)
-- Claude Code live sessions, which keep the process open for background work, queued and steered follow-ups
+- live sessions, which keep the engine process open for background work, queued and steered follow-ups (Claude Code, Codex on the app-server transport, and Antigravity CLI when `[antigravity] live_sessions = true`)
 
 - [Routing & sessions](routing-and-sessions.md)
 

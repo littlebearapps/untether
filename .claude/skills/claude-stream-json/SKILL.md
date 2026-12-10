@@ -64,6 +64,7 @@ claude --output-format stream-json --input-format stream-json --verbose \
 - `--resume <session_id>` / `--continue` (`/continue`): resume a previous session
 - `--model <name>`: model override (sonnet, opus, haiku)
 - `--effort <level>`: reasoning override
+- `--fallback-model=<models>` when `[engines.claude] fallback_model` is set (then the same flag in `extra_args` is refused) (#1124)
 - `--allowedTools "<rules>"`: pre-approve tools at stage 5 — not sent in prompting modes unless set explicitly (#749)
 - `[engines.claude] extra_args` go after the I/O prelude; approval/sandbox-bypass flags are refused (#209)
 
@@ -182,7 +183,9 @@ When using `--permission-prompt-tool stdio`, Claude Code sends control requests 
 ```
 
 Other `request.subtype`s (`initialize`, `hook_callback`, `mcp_message`, `rewind_files`, `interrupt`) are
-housekeeping. Decoded by `StreamControlRequest` / `Control*Request` in `schemas/claude.py`. The CLI can withdraw a
+housekeeping. A `can_use_tool` request may carry `decision_reason` / `decision_reason_type` (the hook, rule or
+classifier that sent it to Untether); the card shows its first line as a `🪝 …` row (#929, #939). Decoded by
+`StreamControlRequest` / `Control*Request` in `schemas/claude.py`. The CLI can withdraw a
 pending request with `control_cancel_request` (#684).
 
 ### Control response (stdin)

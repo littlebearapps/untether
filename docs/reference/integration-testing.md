@@ -95,7 +95,7 @@ These tests were previously considered "manual" but can be automated via MCP and
 | Ask questions | Yes | Yes (app-server, plan mode) | - | - | Yes (agy plugin) | - | - |
 | Resume/continue | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Model override | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Reasoning levels | Yes | Yes | - | - | Yes (per model) | - | - |
+| Reasoning levels | Yes | Yes | Yes (`--variant`) | Yes (`--thinking`) | Yes (per model) | - | - |
 | API cost tracking | Yes | - | Yes | - | - (tokens only) | Yes | Yes |
 | Subscription usage | Yes | Plan quota (`/usage`, #966) | - | - | Quota groups (`/usage`) | - | - |
 | Diff preview | Yes | Yes (app-server) | - | - | Yes (Ask me, agy plugin) | - | - |

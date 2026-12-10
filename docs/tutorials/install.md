@@ -46,6 +46,8 @@ npm install -g @openai/codex
 
 Untether uses the official Codex CLI, so your existing ChatGPT subscription applies. Run `codex` and sign in with your ChatGPT account.
 
+By default Untether runs `codex exec` for each message. For Telegram approval cards, plan mode and `/steer` with Codex, add `transport = "app-server"` under `[engines.codex]` later; see [Use Codex](../how-to/codex.md).
+
 ### Claude Code
 
 ```sh
@@ -490,7 +492,9 @@ Your config file lives at `~/.untether/untether.toml`. The onboarding wizard pop
         scope = "auto"
         ```
 
-The wizard writes no `permission_mode`, so Claude Code starts without approval buttons until you pick a mode with `/planmode` — the [interactive control](interactive-control.md) tutorial covers that. Antigravity CLI starts in **Workspace** mode (it edits files in the project, with no shell, web or MCP tools) until you pick another mode in `/config` → Permission mode; see [Use Antigravity CLI](../how-to/antigravity.md#permission-modes).
+The wizard writes no `permission_mode`, so Claude Code starts without approval buttons until you pick a mode with `/planmode` — the [interactive control](interactive-control.md) tutorial covers that. Antigravity CLI starts in **Workspace** mode (it edits files in the project, with no shell, web or MCP tools) until you pick another mode in `/config` → Permission mode; see [Use Antigravity CLI](../how-to/antigravity.md#permission-modes). Codex starts in **Full auto** on its default `exec` transport.
+
+The file holds your bot token, so the wizard writes it owner-only (`0600`). If other users on the host can read it later, Untether sends you a `⚠️ Config file permissions` notice with the `chmod` fix.
 
 This config file controls all of Untether's behaviour. You can edit it directly or change most settings from Telegram using the `/config` inline menu — no file editing needed.
 

@@ -193,11 +193,14 @@ Claude.
 **Projects Codex doesn't trust yet.** Ask me and Auto-review need to write in the project. In a project with no
 `[projects."<path>"]` entry in `~/.codex/config.toml`, a writable sandbox would make Codex trust it for this and
 future chats, so Untether runs these read-only and says so. Add the entry yourself to allow writes; Untether never
-trusts a project for you.
+trusts a project for you. Codex looks for an entry for the working folder, then for its git repo root, and never a
+parent folder: a repo nested inside a trusted folder, a linked worktree or a submodule needs its own
+`[projects."<repo root>"] trust_level = "trusted"`. Full auto on app-server follows the same rule.
 
 **Cron and webhook runs never ask:** every policy runs with Codex's `never` approval policy, so actions that need
 approval fail inside the sandbox and the model is told. If a request still arrives, it is declined and the final
-message says so.
+message says so. A trigger in a Safe or Ask before writes chat therefore runs read-only, and its final says so once
+(`🔒 unattended … · read-only`); set `permission_mode = "auto"` on the trigger if it should write.
 
 <a id="codex-plan-first"></a>
 

@@ -41,6 +41,8 @@ Send a message like:
 
 If the main checkout is already on the branch you name, the run uses the project directory itself and no worktree is created.
 
+Creating a worktree doesn't hold up other chats: it runs in the background, and every git call has a time limit. A worktree that takes more than 120 seconds to create fails with a clear error and is removed rather than left half checked out.
+
 <!-- TODO: capture screenshot -->
 <!-- <img src="../assets/screenshots/worktree-run.jpg" alt="Worktree run with @branch directive and project context in footer" width="360" loading="lazy" /> -->
 

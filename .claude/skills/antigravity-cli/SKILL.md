@@ -125,6 +125,7 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
 | `invoke_subagent` / `subagent` | `ActionEvent` kind `subagent` + `sub:` background rows |
 | `agent_response` | Text collected as fallback answer; DONE `usage` feeds `~N% ctx` (only when `--model` was passed) |
 | `user_input`, `system_message`, `checkpoint`, `unknown` | No event (steer receipt row, background map, `/compact` confirmation) |
+| `checkpoint` DONE | Also one compaction, `/compact` or agy's own automatic one: a telemetry action with no row that the bridge counts for `% ctx (N)` (#1182) |
 | `result` `SUCCESS` | `CompletedEvent(ok=True)`; answer `result.response` or collected text |
 | `result` `ERROR` + `interrupted` / other / other status | `CompletedEvent(ok=False)` (resumable / redacted text / `ended with status …`) |
 | `command_result` | Ignored in runs (only the `-p` probes read it) |

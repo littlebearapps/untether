@@ -11,16 +11,16 @@ Different engines have different strengths:
 | Engine | Good at | Unique features |
 |-------|---------|----------------|
 | **Claude Code** | Complex refactors, architecture, long context | Interactive permissions, plan mode, ask mode, diff preview, live sessions with background tasks, steer follow-ups, context % in the status line |
-| **Codex** | Fast edits, shell commands, quick fixes | Reasoning levels, approval policy (safe = read-only sandbox), device re-auth (`/auth`) |
-| **OpenCode** | 75+ providers via Models.dev, local models | Broadest provider support |
-| **Pi** | Multi-provider auth, conversational | Context compaction |
-| **Antigravity CLI** | Google's Gemini models (plus Claude and GPT models on some plans) | Permission modes (Workspace, Plan first, Ask me, Full access), effort levels per model, quota groups and AI credits in `/usage`; approval and question buttons and steer with Untether's agy plugin |
+| **Codex** | Fast edits, shell commands, quick fixes | Reasoning levels per model, ChatGPT plan quota in `/usage`, device re-auth (`/auth codex`); on the opt-in app-server transport also approval cards, plan mode, steer, live sessions and context % ([Use Codex](../how-to/codex.md)) |
+| **OpenCode** (1.x) | 75+ providers via Models.dev, local models | Broadest provider support, cost tracking, reasoning variants (`--variant`) |
+| **Pi** | Multi-provider auth, conversational | Thinking levels (`--thinking`), context compaction shown |
+| **Antigravity CLI** | Google's Gemini models (plus Claude and GPT models on some plans) | Permission modes (Workspace, Plan first, Ask me, Full access), effort levels per model, quota groups and AI credits in `/usage`; approval and question buttons and steer with Untether's agy plugin; opt-in live sessions |
 | **Gemini CLI** ⚠️ | Deprecated — no longer supported | Approval mode (edit files or full access; its Read-only button still runs with full access), auto Pro/Flash routing, extensions |
 | **AMP** ⚠️ | Deprecated — no longer supported | Mode selection (deep/free/rush/smart), rich permissions |
 
 Gemini CLI and AMP are still included and still load and run, but are no longer supported (no bug fixes, no testing, and they may be removed in a future release) — don't start new work on them. Antigravity CLI, Gemini CLI's successor, is supported as its own `antigravity` engine from v0.36.1 — see [Use Antigravity CLI](../how-to/antigravity.md) and, for install and sign-in, [Switch engines](../how-to/switch-engines.md#antigravity-cli). See [Deprecated engines](https://github.com/littlebearapps/untether#deprecated-engines) in the README.
 
-See the [engine compatibility matrix](https://github.com/littlebearapps/untether/blob/master/docs/reference/runners/index.md#engine-compatibility) for a full feature-by-feature breakdown.
+See the [engine compatibility matrix](../reference/runners/index.md#engine-compatibility) for a full feature-by-feature breakdown.
 
 You might want Codex for quick tasks and Claude Code for deep work—without manually specifying every time.
 
