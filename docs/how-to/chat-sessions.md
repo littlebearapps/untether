@@ -88,6 +88,8 @@ If you use Telegram's topics in a private chat with the bot, each topic keeps it
 
 With Claude Code, a session usually stays open after its answer while background tasks run (see [Troubleshooting → Messages arrive after the run finished](troubleshooting.md#messages-arrive-after-the-run-finished)). A message you send then goes straight into that same session once the current turn ends, rather than waiting for the background work. To have a message read *during* the current turn instead, use [steer](steer-follow-ups.md). An open session is closed after 4 hours in total, however busy it is; if background tasks are still running then, the next message starts a fresh session. Raise `[watchdog] live_session_max_s` for longer runs (see [Troubleshooting → Session closed after 4 hours](troubleshooting.md#session-closed-after-4-hours-and-the-next-message-started-fresh)). `/new` or `/cancel` closes a session that is only idling after its answer; `/cancel` replies `nothing running in this chat — closed the idle session.` (or says what pending `/at` runs and loops it dropped) ([#902](https://github.com/littlebearapps/untether/issues/902)).
 
+Codex on the app-server transport, and Antigravity with `[antigravity] live_sessions = true`, also keep their session open for about a minute after an answer, so a quick follow-up goes into the same process; after that the next message resumes the same conversation in a new one.
+
 ## Sending several messages quickly
 
 Messages you send within about a second of each other (`forward_coalesce_s`, default 1 s) are merged, in order, into one prompt, so a thought split across a few quick messages runs once ([#794](https://github.com/littlebearapps/untether/issues/794)). Messages that can't share a run — a reply to a different message, a voice note next to text, a directive, or a context change — run separately.
@@ -111,6 +113,8 @@ The `/new` command cancels any running task and clears stored tokens for the cur
 ## Working directory changes
 
 When `session_mode = "chat"` is enabled, Untether clears stored chat sessions on startup if the current working directory differs from the one recorded in `telegram_chat_sessions_state.json`. This avoids resuming directory-bound sessions from a different project.
+
+For the same reason, a message that starts with a `/<project>` directive starts a fresh session in that project instead of resuming the chat's session from another directory.
 
 ## Related
 

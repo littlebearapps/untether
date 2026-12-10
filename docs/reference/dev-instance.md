@@ -140,7 +140,7 @@ This reinstalls the last stable PyPI version.
 
 ## Config files
 
-**Dev config** (`~/.untether-dev/untether.toml`): Minimal config with the dev bot token and test chat routes. Edit directly — not version-controlled.
+**Dev config** (`~/.untether-dev/untether.toml`): Minimal config with the dev bot token and test chat routes. Edit directly — not version-controlled. It sets `[engines.codex] transport = "app-server"`, so the dev Codex chat runs the app-server transport, not the shipped `exec` default; switch it to `"exec"` (it hot-reloads) for exec checks — see the CX tier in [integration-testing.md](integration-testing.md).
 
 **Dev systemd unit** (`~/.config/systemd/user/untether-dev.service`): Sets `UNTETHER_CONFIG_PATH` and points `ExecStart` at the local `.venv`. Run `systemctl --user daemon-reload` after editing.
 

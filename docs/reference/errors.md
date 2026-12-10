@@ -101,6 +101,7 @@ Every Antigravity model or effort rejection starts with `invalid model selection
 | `requires --effort` | That model needs an effort level — agy offers low, medium, high. Set one with `/reasoning set <level>` or in /config → Effort, then send your message again. The levels are the ones agy's refusal names, shown only when they are all levels Untether knows ([#1046](https://github.com/littlebearapps/untether/issues/1046)). | Antigravity |
 | `" effort (available:` / `invalid --effort` / `conflicts with --effort` | That effort level isn't available for this Antigravity model — pick another in /config → Effort, or use a model id without an effort suffix. | Antigravity |
 | `invalid model selection` | Antigravity doesn't recognise that model. Run `agy models` on the host for the list, or `/model clear`. | Antigravity |
+| `not found. use --list-models` | Pi doesn't recognise that model. Run `pi --list-models` on the host for the list, or `/model clear`. | Pi |
 | `not supported when using codex with a chatgpt account` | That model isn't available on a ChatGPT sign-in. Pick another with /model, or `/model clear`. | Codex |
 | `model_not_found` | Model not available. Check the model name in `/config`. | All |
 | `invalid_model` | Model not available. Check the model name in `/config`. | All |
@@ -202,6 +203,8 @@ These are checked before the generic `invalid_request_error` pattern, because th
 | `pi run error` / `pi run aborted` | Pi ended the run without its own message: send your message again (check Pi's provider settings if an error repeats). | Pi |
 | `but produced no events` / `without an agent_end event` | Pi exited before doing anything (often MCP servers still starting), or its output stopped early: send your message again. | Pi |
 | `failed (rc=` | Any other non-zero CLI exit (checked last, so a stderr line or a signal exit wins): send your message again; /new or /export and report it if it keeps failing. Dropped, like the fallback, when the card says the saved session was cleared. | All |
+| OpenCode `Unexpected server error` with a `/model` override set | OpenCode reports a model it doesn't know only this way. Before any output, the card adds that the model may be the cause: check the id with `opencode models` on the host, or `/model clear` for the default. | OpenCode |
+| `🛑 Codex's … mode needs the app-server transport` | Refused before spawn: Ask me, Ask before writes, Auto-review and Plan first work only with `transport = "app-server"` under `[engines.codex]`. Set it, or pick Full auto or Safe in /config → Approval policy. The chat's session is kept. | Codex (exec) |
 | `gemini result status:` | Gemini returned an unexpected result. Try a fresh session with `/new`. | Gemini (deprecated) |
 
 ## Antigravity messages
@@ -240,6 +243,7 @@ Antigravity CLI (`agy`) errors are Untether's own messages, written when the run
 | `agy reported a model/agent error` | agy exited with a turn-level failure | Retry; check `/usage` |
 | `antigravity ended with status <status>` | agy finished with a status other than success or error | Retry, or split the task |
 | `antigravity failed (<exit>)` | agy exited without a result | Read the excerpt underneath; URLs, tokens and paths in it are redacted |
+| `Compaction isn't available` | This agy version has no headless `/compact` (agy 1.5.25, for example), so nothing was started | Nothing to do: agy still compacts long conversations on its own |
 
 ## Account errors
 

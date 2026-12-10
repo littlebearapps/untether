@@ -20,6 +20,7 @@ Listed alphabetically by first name:
 - [Leo Liu](https://github.com/lsj5031)
 - [Lewis Freiberg](https://github.com/l3wi)
 - [Nathan Schram](https://github.com/nathanschram)
+- [quantum F](https://github.com/rahshaun44-byte)
 - [Richard](https://github.com/richardliang2015)
 - [Sebastian N. Fernandez](https://github.com/snf)
 - [z80](https://github.com/z80dev)

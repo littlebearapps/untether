@@ -19,7 +19,7 @@ flags and sessions, and a Gemini CLI setup doesn't carry over.
 | Permission modes | Workspace (default), Plan first, Ask me, Full access. Full access applies only when you choose it (in `/config`, `[antigravity] permission_mode` or a cron's own setting) |
 | Approval buttons (Ask me), question buttons, `/steer` | Yes, with [Untether's agy plugin](#telegram-questions-and-steer) installed on the host |
 | `/usage` | agy's quota groups and AI credits, at no token cost |
-| `/compact` | Yes: agy's own compaction of the chat's conversation (agy 1.3.5 or newer). No other agy slash command is passed through |
+| `/compact` | Yes, where agy offers it headless: agy's own compaction of the chat's conversation. No other agy slash command is passed through |
 | Cost | Tokens only, no dollar figure, so `[cost_budget]` never trips |
 | Live sessions | Opt-in (`live_sessions = true`, off by default): Workspace and Full access chats keep agy running between messages. See [Live sessions](#live-sessions) |
 
@@ -27,7 +27,7 @@ flags and sessions, and a Gemini CLI setup doesn't carry over.
 
 You need:
 
-- **agy 1.3.1 or newer** on the machine that runs Untether (tested on 1.4.10). An older agy is refused before
+- **agy 1.3.1 or newer** on the machine that runs Untether (tested on 1.5.18). An older agy is refused before
   anything starts. agy updates itself; `agy update` forces it.
 - **agy signed in** on that machine. Untether never signs in for you.
 - **A project** for the chat. Antigravity edits files where it runs, so Untether won't run it in a chat with no
@@ -189,7 +189,7 @@ To set a default for every Antigravity chat, use `permission_mode` under `[antig
 
 ### Ask me
 
-Ask me ([#980](https://github.com/littlebearapps/untether/issues/980)) is Antigravity's equivalent of Claude Code's
+Ask me is Antigravity's equivalent of Claude Code's
 approval buttons. agy runs with all its tools, and Untether's agy plugin holds each tool call until Untether answers:
 
 - **Runs on its own:** reading, listing and searching files inside the project; creating and editing files there
@@ -210,8 +210,7 @@ command, **✅ Always allow this command here** lets that exact command (in that
 rest of the conversation. A Deny, or no answer within 15 minutes, blocks the tool and agy is told not to retry it;
 the row reads `blocked: denied in Telegram`. A subagent's own tool calls ask too, labelled with the subagent's role.
 
-`/config` → **Diff preview** works here as it does for Claude Code
-([#1090](https://github.com/littlebearapps/untether/issues/1090)), and only matters in Ask me: **on** makes edits
+`/config` → **Diff preview** works here as it does for Claude Code, and only matters in Ask me: **on** makes edits
 inside the project ask too, with the diff; **off** leaves the diff off the cards (an edit card still names the file,
 and commands always show). Left unset, in-project edits run on their own and the cards that do appear show the diff.
 
@@ -233,7 +232,7 @@ reads **🔒 Ask me — set up** and opens the plugin's status page. Untether ch
 ### Trust your own agy hooks or MCP servers for Ask me
 
 When Ask me is refused only because of agy config Untether doesn't manage, the reply has a **🔓 Trust current
-config…** button [#1032](https://github.com/littlebearapps/untether/issues/1032). Tap it to see exactly what will be trusted (the files and hook groups, and a short digest)
+config…** button. Tap it to see exactly what will be trusted (the files and hook groups, and a short digest)
 and what that gives up, then tap **✅ Trust**. Send your message again: Ask me now runs in this chat's project, and the
 footer says `ask me · trusted agy config`.
 
@@ -359,8 +358,9 @@ without questions or steer, and scheduled agy runs are held.
   the level, and Untether passes no `--effort` with it. The same id without the suffix (`gemini-3.8-flash`) lets
   you pick the level in `/config` → **Effort**; with none picked, agy 1.3.4 and newer use the model's default
   level (agy 1.3.1 to 1.3.3 refuse to start, and the run stops with `That model needs an effort level`).
-- **Effort.** `/config` → **Effort** offers Low, Medium and High, narrowed to what the chat's model accepts. A
-  Gemini Pro id, for example, offers Low and High only, and a fixed-effort model shows no level buttons.
+- **Effort.** `/config` → **Effort** offers the levels agy lists for the chat's model, from Low up to Xhigh or Max
+  where the model takes them. A Gemini Pro id, for example, offers Low and High only, and a fixed-effort model
+  shows no level buttons.
 
 If a saved level isn't one the model accepts, the run drops it and shows
 `⚠️ Effort <level> isn't available for <model>, so agy used its default`. See
@@ -387,6 +387,9 @@ still reaches the model as text) and answers
 so there is no token figure: the `~N% ctx` on your next message shows the drop. `/compact <message>` compacts and
 then answers the message, under a `🗜️ Context compacted.` line.
 
+- Some agy releases (such as 1.5.25) don't offer `/compact` headless. Untether checks first, at no token cost, and
+  if it isn't offered replies `Compaction isn't available: …` and starts nothing. agy still compacts long
+  conversations on its own.
 - In a new chat, or after `/new`, there is nothing to compact: Untether replies
   `Nothing to compact: this chat has no Antigravity conversation yet.` and starts nothing.
 - Sent while a run is working, `/compact` waits its turn like any follow-up and runs when that run ends. It is

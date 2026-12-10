@@ -44,6 +44,7 @@ Telegram <-> TelegramPresenter <-> RunnerBridge <-> Runner (claude/codex/opencod
 ## Key files
 
 - runners/claude.py — Claude Code runner with interactive features
+- runners/codex.py, runners/codex_app_server.py — Codex runner; `codex exec` by default, opt-in `[engines.codex] transport = "app-server"` adds approvals, plan mode, steer and live sessions
 - runners/antigravity.py — Antigravity CLI (`agy`) runner; argv values only via utils/antigravity_argv.py (`--flag=value`), agy text only via utils/antigravity_redact.py
 - antigravity/ — Untether's agy plugin gate (Ask me approvals, questions, steer)
 - runners/gemini.py — Gemini CLI runner (deprecated, unsupported — xfail/skip on sweeps, don't fix)

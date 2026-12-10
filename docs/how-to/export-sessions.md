@@ -69,7 +69,9 @@ Each session records:
 - Start and completion events, plus a boundary for each later turn of a live session (JSON: `{"type": "turn", "phase": "started", "turn": N, "reason": …}`, and that turn's `completed` event carries `turn` and `reason`)
 - Every action (tool call) with its kind, title, and status
 - The final answer text
-- Usage and cost data (when reported by the engine)
+- Usage and cost data (when reported by the engine). Claude reports a running total across resumed turns, so its cost is labelled as the session total; turns and duration are the last run's
+
+A command `/cancel` stopped shows as ✗, the same as on the progress card. Errors and row titles have URL login details and query values masked, as on the final card.
 
 ## Long transcripts
 

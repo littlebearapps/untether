@@ -44,7 +44,7 @@ Selection precedence (highest to lowest): resume token → `/<engine-id>` direct
 ## Engine installation
 
 Untether shells out to engine CLIs. Install them and make sure they’re on your `PATH`
-(`codex`, `claude`, `opencode`, `pi`, `agy`). Authentication is handled by each CLI. For OpenCode, install the 1.x CLI (`npm install -g opencode-ai@1`): OpenCode 2.x (`@opencode/cli`) isn't supported yet, and Untether refuses a run on it before anything starts ([#970](https://github.com/littlebearapps/untether/issues/970)).
+(`codex`, `claude`, `opencode`, `pi`, `agy`). Authentication is handled by each CLI. For OpenCode, install the 1.x CLI (`npm install -g opencode-ai@1`): OpenCode 2.x (`@opencode/cli`) isn't supported yet, and Untether refuses a run on it before anything starts.
 
 !!! warning "Deprecated engines"
 
@@ -59,10 +59,18 @@ Untether shells out to engine CLIs. Install them and make sure they’re on your
     [deprecated engines](https://github.com/littlebearapps/untether#deprecated-engines)
     in the README.
 
+## Codex
+
+Install Codex with `npm i -g @openai/codex` and sign in with `codex login` on the host (or `/auth codex` from
+Telegram). By default Untether runs it non-interactively over `codex exec`, with **Full auto** or **Safe** picked in
+`/config` → **Approval policy**. Set `transport = "app-server"` under `[codex]` to add approval cards, plan mode,
+question buttons, `/steer`, live sessions, `/compact` and context %. It's the same `codex` engine either way, and a
+chat keeps its thread when you switch. See [Use Codex](codex.md).
+
 ## Antigravity CLI
 
 Antigravity CLI (`agy`) is Google's successor to Gemini CLI. Untether supports agy 1.3.1 or newer as the
-`antigravity` engine ([#558](https://github.com/littlebearapps/untether/issues/558)), separate from the deprecated
+`antigravity` engine, separate from the deprecated
 `gemini` engine: select it with `/antigravity` or `/agent set antigravity`, never `/gemini`. This section covers install and
 sign-in; for day-to-day use (permission modes, effort, quota, scheduled runs) see [Use Antigravity CLI](antigravity.md).
 
@@ -126,10 +134,11 @@ chats only; see [Use Antigravity CLI](antigravity.md#live-sessions)). If somethi
 
 ## Feature differences
 
-Not all features are available on every engine. See the [engine compatibility matrix](../reference/runners/index.md) for a full breakdown of which features (interactive permissions, plan mode, reasoning levels, etc.) each engine supports.
+Not all features are available on every engine. Claude Code has the fullest set of interactive features; Codex gets approval cards, plan mode, steer and live sessions on its app-server transport; Antigravity CLI has its permission modes and, with Untether's agy plugin, approval and question buttons and steer; OpenCode and Pi run non-interactively. See the [engine compatibility matrix](../reference/runners/index.md#engine-compatibility) for the full breakdown.
 
 ## Related
 
+- [Use Codex](codex.md)
 - [Use Antigravity CLI](antigravity.md)
 - [Commands & directives](../reference/commands-and-directives.md)
 - [Config reference](../reference/config.md)

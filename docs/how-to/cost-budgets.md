@@ -99,6 +99,8 @@ Set `auto_cancel = true` (or turn on **Stop at limit** in `/config` → **💰 C
 
 Your next message after a per-run stop starts a new run with a fresh per-run total. That includes a message you sent while the stopping reply was still being written: it is never added to the stopped session as another turn. A session stopped by the daily budget stays paused until midnight unless you tap **Run anyway**.
 
+A cron or webhook can also cap its own runs, separately from `[cost_budget]`: `max_budget_usd` and `max_turns` for Claude (enforced by Claude Code's own limits) and `max_elapsed_s` for any engine. Both kinds of limit apply, and the first one reached stops the run. See [Webhooks and cron → Limit a trigger's turns, cost and time](webhooks-and-cron.md#limit-a-triggers-turns-cost-and-time).
+
 ### Daily reset
 
 The daily cost counter resets at midnight in the host's local time zone (the server clock, not yours), and each new day starts from zero. Since v0.36.0 the day's total is saved to `daily_cost.json` next to `untether.toml` after every run, so restarts, upgrades and daily reboots no longer reset it; a file left over from an earlier day is ignored ([#898](https://github.com/littlebearapps/untether/issues/898)).

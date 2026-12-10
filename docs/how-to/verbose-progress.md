@@ -51,7 +51,7 @@ The first line of every progress message and final answer is the status line:
 done · claude · 1m 36s · step 10 · 62% ctx
 ```
 
-It shows the state (`working`, `done`, `error`, `cancelled`), the engine, the elapsed time, the number of steps so far and, for Claude, how full the context window is (`62% ctx`). The context value appears once Claude's context window is known: for current Claude models it shows from the first step, and for any other model it appears by the final of the first run on that model. Learned windows are saved in `context_windows.json` next to your config, so the value survives a restart. It disappears after a compaction until Claude's next response. It reads a little lower than `/context` in the terminal while Claude is working through tool calls. Turn it off with `[progress] show_context_usage = false`.
+It shows the state (`working`, `done`, `error`, `cancelled`), the engine, the elapsed time, the number of steps so far and, for Claude (and Codex on the app-server transport, which reports its own figure), how full the context window is (`62% ctx`). The context value appears once Claude's context window is known: for current Claude models it shows from the first step, and for any other model it appears by the final of the first run on that model. Learned windows are saved in `context_windows.json` next to your config, so the value survives a restart. It disappears after a compaction until Claude's next response. It reads a little lower than `/context` in the terminal while Claude is working through tool calls. Turn it off with `[progress] show_context_usage = false`.
 
 After the session's first compaction, a number in brackets follows the percentage: it counts the session's compactions, so `18% ctx (1)` after the first and `41% ctx (2)` after the second. Between a compaction and Claude's next response, when there is no percentage, it reads `🗜️ 1` instead. The count belongs to the session, so it carries over to follow-ups, resumed sessions and a restart, and starts again after `/new`. Only compactions Untether saw are counted: a session you started in a terminal starts at 0. `show_context_usage = false` hides the count too.
 
@@ -79,6 +79,14 @@ Other rows a Claude run can show, all new in v0.36.0:
 | `↪️ steer received: …` | A message you [steered](steer-follow-ups.md) into the run was read |
 | `🛡️ … safeguards stopped a response · …` | Anthropic's safeguards stopped a response; see [Troubleshooting](troubleshooting.md#safeguards-stopped-a-response) |
 | `↪️ Switched model … → …` | Claude Code switched to its fallback model for this turn |
+
+Other engines' runs show a few rows of their own (v0.36.2):
+
+- **Codex on the app-server transport:** a `🗜️` row when Codex compacts, `subagent: started explorer` / `subagent: finished explorer` rows for its sub-agents (✗ when one is interrupted), a `⏳ sleeping …` row while the model waits on a running command (not treated as a stall), `🛡️` rows when Auto-review decides a request, and a `📋` row for Codex's plan checklist in plan mode.
+- **OpenCode:** edits made with `apply_patch` (OpenCode's file tool for GPT models) show as 📝 file-change rows listing the files.
+- **Pi:** when a provider error is retried, the failed attempt's row closes with ✗ and Pi's retried answer is the one you get.
+- **Antigravity:** a shell command that exits non-zero shows ✗ with its exit code.
+- **Every engine:** a step that `/cancel` stopped shows ✗, not still running.
 
 ## Set global default in config
 

@@ -128,7 +128,7 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 | `chat_id` | int\|null | `null` | Telegram chat to post in. Falls back to the transport's default `chat_id` — even when `project` is set; a project's bound chat is not used ([Chat routing](#chat-routing)). |
 | `auth` | string | `"bearer"` | Auth mode: `"bearer"`, `"hmac-sha256"`, `"hmac-sha1"`, or `"none"`. |
 | `secret` | string\|null | `null` | Auth secret. Required when `auth` is not `"none"`. Make it long and random (for example `openssl rand -hex 32`): a `bearer` or HMAC secret under 32 characters logs WARNING `triggers.webhook.short_secret` and is skipped with `webhook_defaults = "strict"` ([#1117](https://github.com/littlebearapps/untether/issues/1117), [#1118](https://github.com/littlebearapps/untether/issues/1118)). Never logged or shown in errors. Use `secret_env` or `secret_file` to keep it out of the file. |
-| `secret_env` | string\|null | `null` | Name of an environment variable in Untether's environment that holds the secret, instead of `secret` (only one of `secret`, `secret_env`, `secret_file`). Unset or empty skips the webhook (`triggers.trigger_invalid`, Telegram notice), never a crash. Claude Code, Pi and Antigravity don't see the variable unless you allowlist it, but Codex and OpenCode inherit Untether's whole environment, so prefer `secret_file` on hosts that run them ([#1219](https://github.com/littlebearapps/untether/issues/1219)). |
+| `secret_env` | string\|null | `null` | Name of an environment variable in Untether's environment that holds the secret, instead of `secret` (only one of `secret`, `secret_env`, `secret_file`). Unset or empty skips the webhook (`triggers.trigger_invalid`, Telegram notice), never a crash. Engines get an allowlisted environment, so they don't see the variable unless you allowlist it ([#1219](https://github.com/littlebearapps/untether/issues/1219), [#1241](https://github.com/littlebearapps/untether/issues/1241)). |
 | `secret_file` | string\|null | `null` | Absolute path (`~` allowed) to a file holding the secret (surrounding whitespace stripped). It must be a regular file owned by the user Untether runs as, with no group or other permission bits; otherwise the webhook is skipped with the fix (`chmod 600 <path>`). Read when the config loads: after rotating it, save `untether.toml` again or restart ([#1219](https://github.com/littlebearapps/untether/issues/1219)). |
 | `prompt_template` | string\|null | (required for `agent_run`) | Prompt template with `{{field.path}}` substitutions. |
 | `event_filter` | string\|null | `null` | Only process requests matching this event type header. |
@@ -198,7 +198,7 @@ options (`permission_mode`, `model`, `reasoning`, `allowed_tools`, `env`,
 | `max_elapsed_s` | int\|null | `null` | Wall-clock limit in seconds (at least 30), every engine. See [Run budgets](#run-budgets). |
 | `quiet_unless_output` | bool\|null | `null` | Post nothing when the answer starts with `quiet_sentinel`. See [Quiet end](#quiet-end) ([#1220](https://github.com/littlebearapps/untether/issues/1220)). |
 | `quiet_sentinel` | string\|null | `"[quiet]"` when quiet is on | (needs `quiet_unless_output = true`) Up to 32 characters, one line. |
-| `reasoning` | string\|null | `null` | ([#743](https://github.com/littlebearapps/untether/issues/743)) Effort / reasoning level for this cron's run only. With `engine` set it must be one of that engine's levels (Claude `low`, `medium`, `high`, `xhigh`, `max`; Codex `low`…`xhigh`; Antigravity `low`, `medium`, `high`; an engine without reasoning support is an error); without `engine`, one of `low`…`max`, and a level the resolved engine doesn't allow is ignored with a note in the run. Normalised to lower case. |
+| `reasoning` | string\|null | `null` | ([#743](https://github.com/littlebearapps/untether/issues/743)) Effort / reasoning level for this cron's run only. With `engine` set it must be one of that engine's levels (Claude `low`, `medium`, `high`, `xhigh`, `max`; Codex `low`…`ultra`; Antigravity `low`…`max`; Pi `off`, `minimal`…`max`; OpenCode takes its provider's variant name; an engine without reasoning support is an error); without `engine`, one of `low`…`max`, and a level the resolved engine doesn't allow is ignored with a note in the run. Normalised to lower case. |
 
 Either `prompt` or `prompt_template` is required. Cron IDs must be unique across all configured crons.
 
@@ -324,9 +324,10 @@ plan and changes nothing ([#980](https://github.com/littlebearapps/untether/issu
 [#981](https://github.com/littlebearapps/untether/issues/981)).
 
 **Other engines.** The value is still handed to whichever engine runs the cron,
-but only Claude and Antigravity validate it. Codex honours `safe` (read-only sandbox) and treats
-`auto` as full auto (any other value logs `codex.permission_mode.unknown` and
-runs full auto, except on a webhook run, which runs `safe`, #1142); the deprecated Gemini runner passes it through as
+but only Claude, Codex and Antigravity validate it. With `engine = "codex"` an unknown value is
+rejected when the config loads (the trigger is skipped as invalid); a value that reaches Codex
+another way and isn't known logs `codex.permission_mode.unknown` and runs full auto, except on a
+webhook run, which runs `safe` (#1142). On exec, Codex honours `safe` (read-only sandbox) and `auto` (full auto); the deprecated Gemini runner passes it through as
 `--approval-mode`; OpenCode, Pi and AMP ignore it. Webhooks take the same
 `permission_mode`, with stricter rules (see [Webhook safe defaults](#webhook-safe-defaults)).
 

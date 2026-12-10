@@ -2,7 +2,8 @@
 
 Telegram bridge for AI coding agents. Control Claude Code, Codex, OpenCode, Pi, and Antigravity CLI (v0.36.1+, engine id `antigravity`, never `gemini`) from your phone (Gemini CLI and Amp are deprecated and unsupported — when a sweep breaks them, xfail/skip the test rather than fixing the runner) or any device — agents run on your machine in the background while you're away from the terminal. Features interactive permissions, voice input, cost tracking, and live progress streaming.
 
-Engine parity roadmap: v0.36.1 Antigravity (#558, shipped), v0.36.2 Codex app-server (#1112), v0.36.3 OpenCode ACP (#971–#974).
+Engine parity roadmap: v0.36.1 Antigravity (#558) and v0.36.2 Codex app-server (#1112) shipped; next is v0.36.3, OpenCode ACP (#971–#974) and Antigravity ACP (#1481).
+Codex app-server is not a new engine: it stays the `codex` id, opt-in per install with `[engines.codex] transport = "app-server"` (exec is the default).
 OpenCode support means the 1.x CLI (npm `opencode-ai`); 2.x (`@opencode/cli`) is refused before spawning (#970).
 Website: https://untether.cc · Help centre (user docs, synced flat from `docs/` on `master`): `https://littlebearapps.com/help/untether/<file-stem>/`
 
@@ -14,7 +15,7 @@ Telegram <-> TelegramPresenter <-> RunnerBridge <-> Runner (claude/codex/opencod
                                   ProgressTracker
 ```
 
-- **Runners** (`src/untether/runners/`) — engine-specific subprocess managers; Antigravity's approval/question/steer gate (agy plugin) is `src/untether/antigravity/`, its argv checks `src/untether/utils/antigravity_argv.py`
+- **Runners** (`src/untether/runners/`) — engine-specific subprocess managers; Antigravity's approval/question/steer gate (agy plugin) is `src/untether/antigravity/`, its argv checks `src/untether/utils/antigravity_argv.py`; Codex's app-server transport is `codex_app_server.py` (+ `codex_rpc.py`, `codex_approvals.py`, `codex_reads.py`); the engine-neutral approval/question registry is `src/untether/interactive/`
 - **RunnerBridge** (`src/untether/runner_bridge.py`) — connects runners to Telegram presenter
 - **TelegramPresenter** (`src/untether/telegram/bridge.py`) — renders progress, inline keyboards, answers
 - **Commands** (`src/untether/telegram/commands/`) — command/callback handlers
@@ -71,7 +72,7 @@ uv run pytest tests/test_*.py -x # specific file
 | `/agent` | Show or set engine for this chat |
 | `/model` | Override the model for an engine |
 | `/planmode` | Set Claude Code permission mode (on/plan-auto/auto/off); in an Antigravity chat `on` = Plan first, `off` = Workspace; Codex: `on`/`plan-auto`/`off` on the app-server transport only |
-| `/usage` | Claude subscription quota; Antigravity quota groups and AI credits; other engines: the last session's tokens |
+| `/usage` | Claude subscription quota; Codex ChatGPT plan quota; Antigravity quota groups and AI credits; other engines: the last session's tokens |
 | `/stats` | Per-engine session statistics (today/week/all-time) |
 | `/auth` | Codex device re-authentication |
 | `/export` | Export session transcript |

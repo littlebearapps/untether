@@ -15,6 +15,8 @@ The built-in preamble tells the agent:
 
 From v0.36.1 the built-in text depends on what the engine can do ([#1035](https://github.com/littlebearapps/untether/issues/1035)). Before that, every engine received Claude's `ExitPlanMode` and `AskUserQuestion` instructions, naming tools the other engines don't have. Claude's preamble is unchanged, and a custom `text` is still sent as written to every engine.
 
+Two Codex cases get no preamble at all (v0.36.2, app-server transport): a plan-mode turn, because Codex's own plan template decides what the plan looks like, and a bare `/compact`, which must reach Codex as the command itself. Antigravity's `/compact` is passed through the same way.
+
 This means agents naturally produce mobile-friendly summaries instead of expecting the user to read terminal output or file diffs.
 
 ## Disable the preamble
