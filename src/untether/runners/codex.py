@@ -276,6 +276,9 @@ _CODEX_WORKSPACE_HINT = (
 _CODEX_REMOTE_HINT = (
     "runs Codex on another app server; Untether can't apply its permission modes there"
 )
+_CODEX_CLOUD_HINT = (
+    "opens the session on Codex Cloud; Untether can't apply its permission modes there"
+)
 _CODEX_BLOCKED: dict[str, tuple[BlockedCategory, str]] = {
     # managed (existing #407 set, every spelling)
     "--skip-git-repo-check": ("managed", _CODEX_MANAGED_HINT),
@@ -318,6 +321,10 @@ _CODEX_BLOCKED: dict[str, tuple[BlockedCategory, str]] = {
     # server's config, sandbox, approvals and credentials, outside Untether.
     "--remote": ("workspace", _CODEX_REMOTE_HINT),
     "--remote-auth-token-env": ("workspace", _CODEX_REMOTE_HINT),
+    # 0.174.0 (#1514): root-level, and clap accepts them before `exec`; the
+    # session would open on Codex Cloud, outside Untether's permission modes.
+    "--cloud": ("workspace", _CODEX_CLOUD_HINT),
+    "--env": ("workspace", _CODEX_CLOUD_HINT),
     "--": (
         "separator",
         "is not accepted: a bare `--` would turn `exec …` into prompt text",

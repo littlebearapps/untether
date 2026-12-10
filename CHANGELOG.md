@@ -48,6 +48,7 @@
 
 ### fixes
 
+- Codex: `[engines.codex] extra_args` now refuses `--cloud` and `--env`, new in codex-cli 0.174.0. They open the session on Codex Cloud, where Untether's permission modes can't apply [#1514](https://github.com/littlebearapps/untether/issues/1514)
 - Triggers: a cron or webhook run stopped by a restart is no longer told to "send your message again" (nobody is there to send it). The restart notice and the relabelled progress message now say `Scheduled run <id> was stopped by a restart and won't be retried; a repeating schedule runs again at its next slot.` (or `Webhook run <id> was stopped by a restart and won't be retried.`). A chat with a person's run in it keeps the usual wording. Each `active_progress.json` entry for a cron or webhook run gains an optional `trigger` key; older files still load [#1515](https://github.com/littlebearapps/untether/issues/1515)
 - Triggers: `trigger.unattended_approval_risk` now logs `source=webhook`, not `source=cron`, for a webhook with its own `permission_mode` [#1513](https://github.com/littlebearapps/untether/issues/1513)
 - OpenCode: a model OpenCode doesn't know is reported only as "Unexpected server error". When the chat has a `/model` override, the card now adds that the model may be the cause, how to check the id (`opencode models`) and that `/model clear` goes back to the default, instead of "send your message again". Pi's `Model "…" not found` gets a model hint too (`pi --list-models`, `/model clear`) [#1518](https://github.com/littlebearapps/untether/issues/1518)
@@ -183,6 +184,7 @@
 
 ### tests
 
+- the Claude CLI drift probes work on the native Claude Code build again (2.1.339+, which has no readable JS): structural probes skip with a clear reason when the binary has no JS, and a new bare-word probe checks that every keyword Untether keys behaviour off is still in any installed CLI. The Codex flag snapshot is re-taken on codex-cli 0.174.0 [#1514](https://github.com/littlebearapps/untether/issues/1514)
 - the Claude golden replays allow more time on a slow CI runner and say which step timed out, so a starved Python 3.14 job no longer turns `dev` red [#1508](https://github.com/littlebearapps/untether/issues/1508)
 
 ### docs
