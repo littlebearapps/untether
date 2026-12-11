@@ -33,8 +33,8 @@ paths:
 - **Minor**: new features, new commands, new engines, config additions
 - **Major**: breaking changes to config, runner protocol, or public API
 - **Pre-1.0 (`0.x`)**: a line with new features, a new engine or any `### breaking` entry ships as the next **minor**;
-  a fixes-only line is a patch (Nathan, 2026-12-11). v0.36.1 and v0.36.2 shipped features as patches before this was
-  enforced. A breaking line is never a patch — anyone pinned
+  a fixes-only line is a patch (Nathan, 2026-12-11). The v0.36.x line keeps patch numbers for milestones already planned
+  (v0.36.3, v0.36.4); the rule applies from v0.37.0. A breaking line is never a patch — anyone pinned
   to `~=0.35` must not get breaking changes. That is why the 0.35.5rc1–rc20 line shipped as **v0.36.0** (rcs continued as
   `0.36.0rcN`; [#947](https://github.com/littlebearapps/untether/issues/947)).
 
