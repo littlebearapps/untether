@@ -139,7 +139,7 @@ versions to PyPI. Third-party actions are pinned to SHAs.
 
 Pre-1.0, a line with new features, a new engine or any `### breaking` entry ships as a **minor**; a fixes-only line is a
 patch (Nathan, 2026-12-11; precedent: the 0.35.5rc1–rc20 line shipped as **v0.36.0**, [#947](https://github.com/littlebearapps/untether/issues/947)).
-v0.36.1 (Antigravity) and v0.36.2 (Codex app-server) shipped as patches before this was enforced.
+The v0.36.x line keeps patch numbers for milestones already planned (v0.36.3, v0.36.4); the rule applies from v0.37.0.
 
 **NEVER skip integration testing or the attestation gate.** Every bug fix / significant change needs a GitHub issue
 (labels `bug`/`enhancement`/`documentation`, `severity:*`, `priority: *`), linked from CHANGELOG as

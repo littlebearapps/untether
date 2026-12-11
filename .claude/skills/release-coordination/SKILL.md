@@ -87,7 +87,8 @@ Analyse commits since the last tag and determine the version bump:
 | **Minor** (0.x.0) | New features, new commands, new engine support, config additions | `/browse` command, Pi runner, cost tracking |
 | **Major** (x.0.0) | Breaking changes to config format, runner protocol, or public API | Remove `untether.bridge`, change TOML schema |
 
-**Decision rule (pre-1.0, `0.x`)**: if ANY entry is `### breaking` or adds features → **minor**. Otherwise → patch. A
+**Decision rule (pre-1.0, `0.x`)**: if ANY entry is `### breaking` or adds features → **minor**. Otherwise → patch. Exception: the already-planned
+v0.36.x milestones (v0.36.3, v0.36.4) keep patch numbers (Nathan, 2026-12-11). A
 breaking line never ships as a patch — anyone pinned to `~=0.35` would get it. Example: the 0.35.5rc1–rc20 line carried
 six `### breaking` entries, so it shipped as **v0.36.0** and its rcs continued as `0.36.0rcN`
 ([#947](https://github.com/littlebearapps/untether/issues/947)). If the version changes mid-line, rename the
