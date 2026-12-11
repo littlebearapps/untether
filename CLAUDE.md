@@ -72,8 +72,8 @@ runner.** Security and doc-accuracy fixes still apply. Both are excluded from ev
   tiers, plan mode, questions, steer, live sessions, native `/compact`, context % and cancel via `turn/interrupt`, and
   runs read-only in projects Codex doesn't trust. App-server counts as native despite the CLI's Experimental label;
   use `experimentalApi` fields only for plan mode (#965). See the exception in `.claude/rules/runner-development.md`.
-- Engine parity roadmap: v0.36.1 Antigravity (#558) and v0.36.2 Codex app-server (#1112) shipped; next is v0.36.3,
-  OpenCode ACP (#971–#974) and Antigravity ACP (#1481).
+- Engine parity roadmap: v0.36.1 Antigravity (#558) and v0.36.2 Codex app-server (#1112) shipped; the current `dev`
+  line brings OpenCode ACP (#971–#974) and Antigravity ACP (#1481).
 - OpenCode support means the 1.x CLI (npm `opencode-ai`); 2.x (`@opencode/cli`) is refused before spawning (#970).
 
 ## Commands
@@ -137,8 +137,9 @@ versions to PyPI. Third-party actions are pinned to SHAs.
 3. **Stable** — `/pr-main X.Y.Z` (bump, CHANGELOG, PR `dev`→`master`); on Nathan's explicit go, `/pr-main X.Y.Z --merge`
    (or Nathan merges), then `scripts/fleet-rollout.sh X.Y.Z` once PyPI has it.
 
-Pre-1.0, a line with any `### breaking` entry ships as a **minor**, never a patch (precedent: the 0.35.5rc1–rc20 line
-shipped as **v0.36.0**; [#947](https://github.com/littlebearapps/untether/issues/947)).
+Pre-1.0, a line with new features, a new engine or any `### breaking` entry ships as a **minor**; a fixes-only line is a
+patch (Nathan, 2026-12-11; precedent: the 0.35.5rc1–rc20 line shipped as **v0.36.0**, [#947](https://github.com/littlebearapps/untether/issues/947)).
+v0.36.1 (Antigravity) and v0.36.2 (Codex app-server) shipped as patches before this was enforced.
 
 **NEVER skip integration testing or the attestation gate.** Every bug fix / significant change needs a GitHub issue
 (labels `bug`/`enhancement`/`documentation`, `severity:*`, `priority: *`), linked from CHANGELOG as
