@@ -219,7 +219,7 @@ journalctl --user -u untether-dev -f
 
 ### Automated testing via Telegram MCP
 
-All integration test tiers are fully automated by Claude Code via Telegram MCP tools and Bash. Claude Code sends test prompts to the 5 supported `ut-dev:` engine chats (the gemini/amp chats are opt-in spot checks only), reads back responses, verifies expected behaviour, checks logs, and creates GitHub issues for any bugs found.
+All integration test tiers are fully automated by Claude Code via Telegram MCP tools and Bash. Claude Code sends test prompts to the 5 supported `ut-dev:` engine chats (the deprecated gemini/amp chats are in no tier), reads back responses, verifies expected behaviour, checks logs, and creates GitHub issues for any bugs found.
 
 **MCP tools used:** `send_message`, `get_history`, `get_messages`, `list_inline_buttons`, `press_inline_button`, `reply_to_message`
 
