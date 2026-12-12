@@ -47,6 +47,10 @@ Include:
 - Bot token management — token security is the operator's responsibility
 - Issues requiring physical access to the host machine
 
+## Security improvements in v0.36.3
+
+- **`/cmd@other_bot` reaches only that bot** ([#1590](https://github.com/littlebearapps/untether/issues/1590)). In a group with several Untether bots, a permission-mode change, restart or cancel meant for one bot no longer lands on all of them.
+
 ## Security improvements in v0.36.2
 
 v0.36.2 tightens scheduled runs, secrets and engine environments, and adds Codex approvals on the app-server transport. Upgrade notes: [Upgrading to v0.36.2](docs/how-to/update.md#upgrading-to-v0362).

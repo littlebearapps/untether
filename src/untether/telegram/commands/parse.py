@@ -11,6 +11,18 @@ def is_cancel_command(text: str) -> bool:
     return command == "/cancel" or command.startswith("/cancel@")
 
 
+def addressed_to_other_bot(text: str, bot_username: str | None) -> bool:
+    """Whether *text* is a ``/cmd@other_bot`` meant for another bot in the
+    group (#1590). Unknown own username: never (can't tell)."""
+    if not bot_username:
+        return False
+    stripped = text.lstrip()
+    if not stripped.startswith("/"):
+        return False
+    _, at, suffix = stripped.split(maxsplit=1)[0].partition("@")
+    return bool(at) and suffix.lower() != bot_username.lower()
+
+
 def _parse_slash_command(text: str) -> tuple[str | None, str]:
     stripped = text.lstrip()
     if not stripped.startswith("/"):

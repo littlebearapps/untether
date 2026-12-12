@@ -6254,6 +6254,97 @@ async def test_run_main_loop_handles_command_plugins(monkeypatch) -> None:
     assert transport.send_calls[-1]["message"].text == "echo:hello"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("text", "handled"),
+    [
+        ("/echo_cmd@other_bot hello", False),
+        ("/echo_cmd@BOT hello", True),  # this bot (FakeBot's username), any case
+        ("/echo_cmd hello", True),
+    ],
+)
+async def test_1590_command_for_another_bot_is_ignored(
+    monkeypatch, text: str, handled: bool
+) -> None:
+    """#1590: `/cmd@other_bot` is addressed to another bot in the group."""
+
+    class _Command:
+        id = "echo_cmd"
+        description = "echo"
+
+        async def handle(self, ctx):
+            return commands.CommandResult(text=f"echo:{ctx.args_text}")
+
+    install_entrypoints(
+        monkeypatch,
+        [
+            FakeEntryPoint(
+                "echo_cmd",
+                "untether.commands.echo:BACKEND",
+                plugins.COMMAND_GROUP,
+                loader=_Command,
+            )
+        ],
+    )
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(transport, runner)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text=text,
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+        )
+
+    await run_main_loop(cfg, poller)
+
+    replies = [c["message"].text for c in transport.send_calls]
+    assert ("echo:hello" in replies) is handled
+    assert runner.calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("text", ["/cancel@other_bot", "/codex@other_bot do it"])
+async def test_1590_cancel_and_directive_for_another_bot_are_ignored(
+    text: str,
+) -> None:
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(transport, runner)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text=text,
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+        )
+
+    await run_main_loop(cfg, poller)
+
+    assert runner.calls == []
+    assert transport.send_calls == []
+
+
+def test_1590_addressed_to_other_bot() -> None:
+    from untether.telegram.commands.parse import addressed_to_other_bot
+
+    assert addressed_to_other_bot("/config@dev_bot pm:x", "this_bot")
+    assert addressed_to_other_bot("  /cancel@another_bot", "this_bot")
+    assert not addressed_to_other_bot("/config@This_Bot pm:x", "this_bot")
+    assert not addressed_to_other_bot("/config pm:x", "this_bot")
+    assert not addressed_to_other_bot("hello @other_bot", "this_bot")
+    assert not addressed_to_other_bot("/config@dev_bot", None)  # username unknown
+
+
 def _388_loop_cfg(runner: ScriptRunner, *, originator_only: bool):
     transport = FakeTransport()
     cfg = TelegramBridgeConfig(
