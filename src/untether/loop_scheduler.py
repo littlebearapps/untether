@@ -1245,27 +1245,38 @@ def _redundancy_check_interval() -> int:
 def _next_cron_fire(expression: str) -> float | None:
     """Compute the next monotonic-clock instant matching ``expression``.
 
-    Walks one minute at a time from ``now + 60s`` (to avoid double-firing
-    the current minute) up to a 366-day horizon.  Returns ``None`` if the
-    expression never matches in that window (almost certainly malformed).
+    Looks from ``now + 60s`` (to avoid double-firing the current minute) up
+    to a 366-day horizon.  Returns ``None`` if the expression never matches
+    in that window (almost certainly malformed).
     """
     # #1144: reject a malformed expression up front with the matcher's own
     # grammar, rather than walking a year of minutes that can never match.
     try:
-        parse_cron_expression(expression)
+        minutes, hours, *_ = parse_cron_expression(expression)
     except CronExpressionError:
         return None
     now_monotonic = time.monotonic()
-    now_wallclock_dt = datetime.datetime.now().replace(second=0, microsecond=0)
-    horizon_minutes = 366 * 24 * 60
-    for i in range(1, horizon_minutes + 1):
-        candidate = now_wallclock_dt + datetime.timedelta(minutes=i)
-        try:
-            if cron_matches(expression, candidate):
+    start = datetime.datetime.now().replace(
+        second=0, microsecond=0
+    ) + datetime.timedelta(minutes=1)
+    horizon = start + datetime.timedelta(days=366, minutes=-1)
+    # #1598: walk days, then the expression's own hours and minutes, instead
+    # of every minute: an agent-supplied date that never comes (31 February)
+    # cost a year of minute checks (~1 s) on the event loop per call.
+    first = datetime.time(min(hours), min(minutes))
+    for day_offset in range(367):
+        day = start.date() + datetime.timedelta(days=day_offset)
+        if not cron_matches(expression, datetime.datetime.combine(day, first)):
+            continue  # day of month, month or weekday doesn't match
+        for hour in sorted(hours):
+            for minute in sorted(minutes):
+                candidate = datetime.datetime.combine(day, datetime.time(hour, minute))
+                if candidate < start:
+                    continue
+                if candidate > horizon:
+                    return None
                 offset_seconds = (candidate - datetime.datetime.now()).total_seconds()
                 return now_monotonic + max(0.0, offset_seconds)
-        except Exception:  # noqa: BLE001
-            return None
     return None
 
 

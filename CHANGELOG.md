@@ -4,6 +4,7 @@
 
 ### fixes
 
+- **security(loop):** working out a loop cron's next run checks each day, then the expression's own hours and minutes, instead of every minute of the year, so an agent-supplied date that never comes (such as 31 February) is refused in microseconds instead of blocking every chat for about a second per call [#1598](https://github.com/littlebearapps/untether/issues/1598)
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
 
 ## v0.36.2 (2026-12-10)

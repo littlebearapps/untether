@@ -9,6 +9,7 @@ freeze.
 
 from __future__ import annotations
 
+import datetime
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -463,6 +464,32 @@ class TestNextCronFire:
     def test_every_5_minutes(self):
         result = loop_scheduler._next_cron_fire("*/5 * * * *")
         assert result is not None
+
+    def test_1598_impossible_date_is_rejected_quickly(self):
+        """31 February walked a year of minutes (~1 s) on the event loop."""
+        start = time.perf_counter()
+        assert loop_scheduler._next_cron_fire("0 0 31 2 *") is None
+        assert loop_scheduler._next_cron_fire("0 0 30 2 *") is None
+        assert time.perf_counter() - start < 0.05
+
+    @pytest.mark.parametrize(
+        "expression",
+        ["* * * * *", "*/5 * * * *", "30 14 * * *", "0 */6 * * *", "15 9 * * 1-5"],
+    )
+    def test_1598_matches_a_minute_by_minute_walk(self, expression):
+        from untether.triggers.cron import cron_matches
+
+        now_wall = datetime.datetime.now()
+        now_mono = time.monotonic()
+        result = loop_scheduler._next_cron_fire(expression)
+        assert result is not None
+        got = now_wall + datetime.timedelta(seconds=result - now_mono)
+        expected = now_wall.replace(second=0, microsecond=0)
+        for _ in range(8 * 24 * 60):
+            expected += datetime.timedelta(minutes=1)
+            if cron_matches(expression, expected):
+                break
+        assert abs((got - expected).total_seconds()) < 2
 
 
 # ── Fire path ───────────────────────────────────────────────────────────
