@@ -1,5 +1,11 @@
 # changelog
 
+## v0.36.3 (unreleased)
+
+### fixes
+
+- **security(triggers):** webhook `file_write` and multipart uploads refuse files that run code or configure an agent (every file the Antigravity gate protects, such as `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.envrc`, `.claude/`, `.agents/`, `.vscode/`, `.github/workflows/` and git hook manager config, plus `~/.untether*/`, `untether.toml`, `~/.claude.json`, `~/.gitconfig`, shell start-up files such as `.bashrc` and `.zshrc`, `.config/systemd/` and `.config/autostart/`), matched case-insensitively; a payload value with `/` can no longer pick a subpath under the configured path; uploads honour `on_conflict`; a JSON body can't report a save that never happened; and a target that is a directory is a `400`, not a `500`, with no temp file left behind; an upload refusal tells the caller the reason but not the server path. Webhooks that wrote these paths are now refused: there is no allow setting, so point them at another path [#1584](https://github.com/littlebearapps/untether/issues/1584)
+
 ## v0.36.2 (2026-12-10)
 
 ### changes

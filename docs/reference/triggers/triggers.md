@@ -718,6 +718,24 @@ notify_on_success = true
   ([#831](https://github.com/littlebearapps/untether/issues/831)). Triggers
   always use the default list; a `deny_globs` value you set under
   `[transports.telegram.files]` does not change it.
+- Writes (`file_write` and multipart uploads, not cron `file_read`) also refuse
+  files that run code or configure an agent, matched in any letter case
+  ([#1584](https://github.com/littlebearapps/untether/issues/1584)):
+  every file the Antigravity gate protects (agent instructions such as
+  `CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md` and `GEMINI.md`, `.mcp.json`,
+  `opencode.json(c)`, `.envrc`, `mise.toml`, git hook manager config such as
+  `.pre-commit-config.yaml` and `lefthook.yml`, and anything under `.claude/`,
+  `.agents/`, `.codex/`, `.gemini/`, `.opencode/`, `.pi/`, `.cursor/`, `.git/`,
+  `.husky/`, `.lefthook/`, `.vscode/`, `.devcontainer/`, `.github/workflows/`
+  or `.github/actions/`), plus `.untether*/`, `untether.toml`, `.claude.json`,
+  `.gitconfig`, `.config/git/`, `.config/amp/`, `.githooks/`,
+  `.config/fish/`, `.config/systemd/`, `.config/autostart/` and shell
+  start-up files (`.bashrc`, `.bash_profile`, `.bash_login`, `.bash_logout`,
+  `.profile`, `.zshrc`, `.zshenv`, `.zprofile`, `.zlogin`, `.zlogout`). There is no setting to allow them.
+- A `{{field}}` value that fills a path must be one path segment: a value
+  containing `/`, `\` or NUL rejects the write, so the payload can't choose a
+  subdirectory. Slashes you write in the template itself are fine.
+- A rendered path that is an existing directory is refused.
 - Paths deeper than 15 components and bodies over 50 MB are rejected.
 - `on_conflict = "append_timestamp"` inserts a nanosecond Unix timestamp before
   the extension (`batch_<ns>.json`, plus a `_N` suffix on a collision) to avoid
@@ -792,7 +810,7 @@ prompt_template = "Batch {{batch_id}} uploaded: {{file.saved_path}}. Validate."
   request's `Content-Type` is `multipart/*`; anything else is parsed as JSON.
 - Filenames are sanitised: `/` and `\` become `_`, and a name with any other
   character outside `a-zA-Z0-9._-` is replaced by `upload.bin`.
-- File writes use atomic writes with deny-glob and path traversal protection. The deny check runs on the resolved path and denies any `.git` component (case-insensitive) and anything under a `.ssh/` directory at any depth ([#831](https://github.com/littlebearapps/untether/issues/831)). A blocked destination returns `400`.
+- File writes use atomic writes with deny-glob and path traversal protection. The deny check runs on the resolved path and denies any `.git` component (case-insensitive) and anything under a `.ssh/` directory at any depth ([#831](https://github.com/littlebearapps/untether/issues/831)). The write-side deny list, the one-segment rule for `{{field}}` values and `on_conflict` above apply to uploads too ([#1584](https://github.com/littlebearapps/untether/issues/1584)). A blocked destination, an existing file with `on_conflict = "error"` or a destination that is a directory returns `400`; the response gives the reason, never the server path.
 - Form fields are available as `{{field_name}}` in templates (there is no
   `form.` prefix). `file_destination` can use `{{file.filename}}` and the form
   fields sent *before* the file part; prompt and message templates see every
