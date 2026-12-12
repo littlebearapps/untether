@@ -4,6 +4,7 @@
 
 ### fixes
 
+- **security(telegram):** two optional settings for shared bots, next to `allowed_user_ids`: `admin_user_ids` (host operators: only they can run `/restart`, `/auth codex` and **Pause triggers** / **Resume triggers**, in any chat, private chats included) and `approver_user_ids` (only they can answer approval buttons, plan cards and AskUserQuestion prompts, including on cron, webhook, `/at` and loop runs, which have no originator). Anyone else gets a short refusal and the request stays pending. Both are empty by default, which keeps today's behaviour, and both hot-reload [#1589](https://github.com/littlebearapps/untether/issues/1589), [#1133](https://github.com/littlebearapps/untether/issues/1133)
 - **security(telegram):** `/auth codex` now works only in a private chat with the bot (a group gets "run it in a private chat with the bot" and nothing starts), needs a group admin as a second check, and runs `codex login` with the same filtered environment as Codex runs instead of Untether's whole service environment. The sign-in is host-wide and whoever redeems the device code first owns it, so it must never be posted where others can read it [#1582](https://github.com/littlebearapps/untether/issues/1582)
 
 ## v0.36.2 (2026-12-10)

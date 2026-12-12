@@ -4383,6 +4383,21 @@ async def run_main_loop(
                     from .commands.ask_question import send_next_ask_question_message
 
                     async def _ask_answer_refused(ask_request_id: str) -> bool:
+                        # #1133: with approver_user_ids set, only approvers.
+                        if (
+                            cfg.approver_user_ids
+                            and msg.sender_id not in cfg.approver_user_ids
+                        ):
+                            from .approval_originator import NOT_APPROVER_TEXT
+
+                            logger.warning(
+                                "ask_user_question.not_approver",
+                                chat_id=msg.chat_id,
+                                request_id=ask_request_id,
+                                sender_id=msg.sender_id,
+                            )
+                            await reply(text=NOT_APPROVER_TEXT)
+                            return True
                         # #388: with approval_originator_only on, only the
                         # user who started the run may answer its question.
                         if not cfg.approval_originator_only:

@@ -1302,6 +1302,66 @@ async def test_388_originator_only_rejects_ask_option_tap(
         claude_mod._ASK_QUESTION_FLOWS.pop("req-ask", None)
 
 
+# ---------------------------------------------------------------------------
+# #1133 — opt-in approver list
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("approvers", "originator", "approved"),
+    [
+        ((2,), None, False),  # no originator (cron/webhook/at/loop)
+        ((2,), 1, False),  # even the run's own originator
+        ((1, 2), None, True),
+        ((), None, True),  # empty list: any allowed user, as before
+    ],
+    ids=["no-originator-refused", "originator-refused", "approver", "no-list"],
+)
+async def test_1133_approver_list_gates_approval_taps(
+    monkeypatch, control_registries, approvers, originator, approved
+) -> None:
+    from structlog.testing import capture_logs
+
+    from untether.telegram.approval_originator import NOT_APPROVER_TEXT
+
+    claude_mod = control_registries
+    cfg, transport, stdin = _originator_setup(
+        monkeypatch, claude_mod, enabled=False, originator=originator
+    )
+    cfg.approver_user_ids = approvers
+    bot: FakeBot = cfg.bot  # type: ignore[assignment]
+
+    with capture_logs() as logs:
+        await _dispatch_control(cfg, "claude_control:approve:req-orig", "cb-ap")
+
+    if approved:
+        assert [c["text"] for c in bot.callback_calls] == ["Approved"]
+        assert stdin.send.await_count == 1
+    else:
+        assert [c["text"] for c in bot.callback_calls] == [NOT_APPROVER_TEXT]
+        assert stdin.send.await_count == 0
+        assert "req-orig" in claude_mod._REQUEST_TO_SESSION  # still pending
+        assert claude_mod._INFLIGHT_CONTROL_RESPONSES == {}
+        assert transport.send_calls == []
+        warn = [r for r in logs if r.get("event") == "callback.not_approver"]
+        assert len(warn) == 1 and warn[0]["sender_id"] == 1
+
+
+@pytest.mark.anyio
+async def test_1133_approver_list_leaves_other_buttons_alone(monkeypatch) -> None:
+    """Only approval-style buttons are gated; e.g. a `/browse` tap isn't."""
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    cfg.approver_user_ids = (2,)
+    backend = _StubBackend(CommandResult(text="ok"))
+    monkeypatch.setattr(dispatch_mod, "get_command", lambda *a, **kw: backend)
+
+    await _dispatch_control(cfg, "browse:d:x", "cb-br")
+
+    assert backend._handle_called == 1
+
+
 @pytest.mark.anyio
 async def test_1373_unsaved_setting_logs_a_warning_not_a_traceback(
     monkeypatch,

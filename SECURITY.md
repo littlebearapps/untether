@@ -49,6 +49,7 @@ Include:
 
 ## Security improvements in v0.36.3
 
+- **Host operators and approvers for shared bots** ([#1589](https://github.com/littlebearapps/untether/issues/1589), [#1133](https://github.com/littlebearapps/untether/issues/1133)). Optional `admin_user_ids` limits `/restart`, `/auth codex` and pausing every trigger to the users you list, and `approver_user_ids` limits who can answer approvals and questions, scheduled runs included. Both are empty by default, which changes nothing.
 - **`/auth codex` only in a private chat** ([#1582](https://github.com/littlebearapps/untether/issues/1582)). The Codex sign-in code is never posted into a group, and the `codex login` process gets Codex's filtered environment.
 
 ## Security improvements in v0.36.2

@@ -44,6 +44,20 @@ Untether sends no telemetry or analytics, doesn't phone home or update itself, a
 
 Only listed user IDs can interact with the bot. Messages from everyone else are silently ignored. In group chats, `allowed_user_ids` also governs button press validation — only allowlisted users can tap Approve/Deny buttons. By default any allowlisted user can answer any request in the chat, including one raised by another user's run; set `approval_originator_only = true` under `[transports.telegram]` to accept approvals and AskUserQuestion answers only from the person whose message started the run (cron, webhook, `/at` and loop runs have no originator, so any allowlisted user can still answer them) ([#388](https://github.com/littlebearapps/untether/issues/388)). See [Group chat](group-chat.md#button-press-validation) for details.
 
+Two optional lists narrow this further, both under `[transports.telegram]`, both empty by default (empty means the behaviour above, so upgrading changes nothing) and both hot-reloaded:
+
+```toml
+[transports.telegram]
+allowed_user_ids = [12345, 67890, 24680]
+admin_user_ids = [12345]            # host operators
+approver_user_ids = [12345, 67890]  # who may answer approvals and questions
+```
+
+- **`admin_user_ids`** ([#1589](https://github.com/littlebearapps/untether/issues/1589)): only these users can run actions that affect every chat on the host, in any chat: `/restart`, `/auth codex` and pausing or resuming every trigger from `/config`. Without it, any allowed user can `/restart`, and the other two need a group admin in a group (anyone can use them in their own private chat).
+- **`approver_user_ids`** ([#1133](https://github.com/littlebearapps/untether/issues/1133)): only these users can tap Approve / Deny, a plan card or an AskUserQuestion option, or type a question answer, including on cron, webhook, `/at` and loop runs, which have no originator.
+
+Anyone else gets a short refusal (a button toast or a reply), never silence, and the request stays pending for someone who may answer it.
+
 To find your Telegram user ID:
 
 ```sh

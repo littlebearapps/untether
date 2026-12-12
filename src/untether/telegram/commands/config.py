@@ -26,7 +26,7 @@ from ._permission_mode_text import (
     cli_name_suffix,
     mode_display,
 )
-from .overrides import SETTINGS_ADMIN_GATE, AdminGate
+from .overrides import HOST_SETTINGS_ADMIN_GATE, SETTINGS_ADMIN_GATE, AdminGate
 
 logger = get_logger(__name__)
 
@@ -3704,6 +3704,9 @@ class ConfigCommand:
         admin-or-private check when it returns a gate.
         """
         if classify_config_action(args_text) == "mutating":
+            # #1589: pause / resume reaches every trigger on the host.
+            if parse_config_args(args_text)[0] == "tg":
+                return HOST_SETTINGS_ADMIN_GATE
             return CONFIG_ADMIN_GATE
         return None
 
