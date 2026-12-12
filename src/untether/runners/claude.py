@@ -99,7 +99,7 @@ from ..interactive.registry import (
 )
 from ..interactive.unattended import unattended_deny_message
 from ..logging import get_logger
-from ..markdown import _short_model_name, inline_code
+from ..markdown import _short_model_name, inline_code, visible_controls
 from ..model import (
     TURN_COMPLETE_MARKER,
     Action,
@@ -1811,7 +1811,7 @@ def _control_reason_text(request: Any) -> str | None:
 
 def _reason_line(reason: str) -> str:
     """#939: the ``🪝 …`` title line for a ``decision_reason`` (escaped)."""
-    return f"🪝 {escape_markdown(reason)}"
+    return f"🪝 {escape_markdown(visible_controls(reason))}"
 
 
 def _tool_input_details(tool_input: Any) -> str:
@@ -10105,7 +10105,7 @@ def _translate_claude_event_base(
             if isinstance(request, claude_schema.ControlCanUseToolRequest):
                 tool_name = getattr(request, "tool_name", "unknown")
                 tool_input = getattr(request, "input", {})
-                details = f"tool: {tool_name}"
+                details = f"tool: {escape_markdown(visible_controls(str(tool_name)))}"
                 # Include key input parameters if available
                 if key_params := _tool_input_details(tool_input):
                     details += f" {key_params}"

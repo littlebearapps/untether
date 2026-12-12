@@ -683,7 +683,7 @@
         "agent_id": null,
         "answerable_by_text": false,
         "decision_reason": null,
-        "input_details": "(file_path=`/work/project/notes.txt`)",
+        "input_details": "(file_path=`/work/project/notes.txt`)\n```json\n{\n \"file_path\": \"/work/project/notes.txt\",\n \"content\": \"first line\\nsecond line\\n\"\n}\n```",
         "kind": "tool",
         "request_id": "req-write-1",
         "session_id": "golden-session-1",

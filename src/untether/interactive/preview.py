@@ -11,6 +11,7 @@ import json
 from typing import Any
 
 from ..markdown import backtick_fence, inline_code, visible_controls
+from ..utils.error_display import redact_error_secrets
 
 _MAX_PREVIEW_LINES = 8
 _MAX_LINE_LEN = 60
@@ -35,7 +36,8 @@ def _fenced(lines: list[str], info: str = "diff") -> str:
 def format_command_preview(command: str, max_len: int = 1000) -> str:
     """The exact command an approval runs (#963): ``$ `cmd``` or a fenced
     block, cut only past *max_len* with the cut said out loud."""
-    command = command.strip("\n")
+    # Escape before the cut: a Cf character grows six-fold (#1586 review).
+    command = visible_controls(command.strip("\n"))
     if not command:
         return ""
     shown = command[:max_len]
@@ -119,16 +121,17 @@ def format_diff_preview(tool_name: str, tool_input: dict[str, Any]) -> str:
 
 
 _INPUT_PREVIEW_MAX = 600
-# Shown by the diff preview, or answered on a card of their own.
-_NO_INPUT_DUMP = frozenset({"Edit", "Write", "ExitPlanMode", "AskUserQuestion"})
+# Answered on a card of their own.
+_NO_INPUT_DUMP = frozenset({"ExitPlanMode", "AskUserQuestion"})
 
 
 def format_input_preview(tool_name: str, tool_input: Any) -> str:
     """What Approve allows, for a card with no diff preview (#1586).
 
     Bash: the command with any cut stated (#963) and a sandbox opt-out
-    called out. Any other tool: a bounded JSON dump of its input, since
-    Approve sends the whole input back unchanged.
+    called out. Any other tool (Edit/Write too: the caller adds this only
+    when no diff was rendered): a bounded, redacted JSON dump of its input,
+    since Approve sends the whole input back unchanged.
     """
     if not isinstance(tool_input, dict) or not tool_input:
         return ""
@@ -140,6 +143,9 @@ def format_input_preview(tool_name: str, tool_input: Any) -> str:
     if tool_name in _NO_INPUT_DUMP:
         return ""
     body = json.dumps(tool_input, ensure_ascii=False, indent=1, default=str)
+    # The whole chat sees it: mask credential-shaped values, then escape
+    # before the cut so the stated count holds (#1586 review).
+    body = visible_controls(redact_error_secrets(body))
     shown = body[:_INPUT_PREVIEW_MAX]
     cut = len(body) - len(shown)
     text = _fenced(shown.splitlines(), info="json")

