@@ -555,6 +555,13 @@ class TestCodexBuildRunnerDenylist:
             ["-c", "bypass_hook_trust=false"],
             ["-c", "sandbox_workspace_write.dangerously_allow_all_unix_sockets=true"],
             ["-c", "network.dangerously_allow_non_loopback_proxy=true"],
+            # #1602: Codex parses the value (and key) as TOML first.
+            ["-c", 'sandbox_mode="danger\\u002Dfull-access"'],
+            ["-c", 'sandbox_mode="\\u0064anger-full-access"'],
+            ["-c", 'profiles.x={sandbox_mode="\\u0064anger-full-access"}'],
+            ["-c", 'default_permissions=":\\u0064anger-no-sandbox"'],
+            ["-c", 'sandbox_workspace_write."\\u0064angerously_allow_x"=true'],
+            ["-c", '"bypass\\u005Fhook_trust"=true'],
         ],
     )
     def test_209_codex_config_substring_rule(self, extra: list[str]) -> None:
