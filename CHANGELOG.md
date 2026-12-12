@@ -4,7 +4,7 @@
 
 ### fixes
 
-- **security(triggers):** a webhook's `secret_env` variable never reaches an engine, even when its name matches the engine env allowlist (`UNTETHER_GH_SECRET` passed by the `UNTETHER_` prefix) or `[security] env_extra_allow`, so an agent can't read the secret and sign webhook calls itself; such a name logs `env_policy.secret_env_allowlisted` once [#1601](https://github.com/littlebearapps/untether/issues/1601)
+- **security(triggers):** a loaded webhook's `secret_env` variable never reaches an engine, even when its name matches the engine env allowlist (`UNTETHER_GH_SECRET` passed by the `UNTETHER_` prefix) or `[security] env_extra_allow`, so an agent can't read the secret and sign webhook calls itself; the withheld names are rebuilt each time trigger config is applied, and a name either allowlist would have passed logs `env_policy.secret_env_allowlisted` once [#1601](https://github.com/littlebearapps/untether/issues/1601)
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
 
 ## v0.36.2 (2026-12-10)

@@ -193,26 +193,44 @@ NETWORK_ENV_NAMES: tuple[str, ...] = (
 )
 
 
-#: #1601: names a webhook ``secret_env`` was read from. One such as
+#: #1601: names the loaded webhooks' ``secret_env`` read from. One such as
 #: ``UNTETHER_GH_SECRET`` passes the prefix allowlist, so it reached the
 #: engine and let an agent sign or authorise webhook calls itself. Never
 #: allowed, whatever the allowlist or ``[security] env_extra_allow`` says.
-_SECRET_ENV_NAMES: set[str] = set()
+#: Replaced whenever trigger config is applied (start, reload, triggers off).
+_SECRET_ENV_NAMES: frozenset[str] = frozenset()
+_secret_env_warned: set[str] = set()
 
 
-def withhold_secret_env(name: str) -> None:
-    """Keep the variable *name* (a webhook secret) out of every engine's
-    environment (#1601); warns once when the allowlist would have passed it."""
-    if name in _SECRET_ENV_NAMES:
-        return
-    if is_allowed(name):
+def _builtin_allowed(name: str) -> bool:
+    if name in _EXACT_ALLOW:
+        return True
+    return any(name.startswith(prefix) for prefix in _PREFIX_ALLOW)
+
+
+def set_withheld_secret_env(names: Iterable[str]) -> None:
+    """Withhold exactly *names* (the applied webhooks' secret variables) from
+    every engine's environment (#1601). Warns once per name when the
+    built-in allowlist or ``env_extra_allow`` would have passed it."""
+    global _SECRET_ENV_NAMES
+    new = frozenset(names)
+    extra_exact, extra_prefix = load_env_extras()
+    for name in sorted(new - _secret_env_warned):
+        if _builtin_allowed(name):
+            via = "built-in allowlist"
+        elif name in extra_exact or name.startswith(tuple(extra_prefix)):
+            via = "env_extra_allow"
+        else:
+            continue
+        _secret_env_warned.add(name)
         logger.warning(
             "env_policy.secret_env_allowlisted",
             name=name,
-            note="this webhook secret's name matches the engine env allowlist; "
-            "Untether withholds it from engines",
+            via=via,
+            note="this webhook secret's name would pass the engine env "
+            "allowlist; Untether withholds it from engines",
         )
-    _SECRET_ENV_NAMES.add(name)
+    _SECRET_ENV_NAMES = new
 
 
 def is_allowed(name: str) -> bool:
@@ -224,9 +242,7 @@ def is_allowed(name: str) -> bool:
     """
     if name in _SECRET_ENV_NAMES:
         return False
-    if name in _EXACT_ALLOW:
-        return True
-    return any(name.startswith(prefix) for prefix in _PREFIX_ALLOW)
+    return _builtin_allowed(name)
 
 
 def is_allowed_with_extras(
