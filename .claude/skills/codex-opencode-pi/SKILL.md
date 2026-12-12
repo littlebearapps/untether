@@ -61,7 +61,7 @@ codex [extra_args…] [--profile P] [--model MODEL] [-c model_reasoning_effort=L
 - Prompt on stdin (trailing `-` means read stdin)
 - Resume: `resume <thread_id> -` (`resume --last -` for `/continue`)
 - Safe mode is genuinely read-only: `--sandbox read-only` (exec-level, so it outranks a root-level sandbox flag), only in `safe` permission mode and before `resume` (`codex exec resume` has no `--sandbox`); no `--ask-for-approval` — `codex exec` forces approval `never` itself (#830)
-- `extra_args` sit at the root (before `exec`) and are checked by `runners/extra_args_guard.py`: bypass/sandbox-escape flags (`--yolo`, `--sandbox danger-full-access`, `-c …danger…`, `-C/--cd`, …) disable the engine at load (#209); `--trust` (0.169.0) is refused too, since it saves project trust for future chats (#1040); `--cloud` / `--env` (0.174.0) are refused because they move the session to Codex Cloud, outside Untether's permission modes (#1514)
+- `extra_args` sit at the root (before `exec`) and are checked by `runners/extra_args_guard.py`: bypass/sandbox-escape flags (`--yolo`, `--sandbox danger-full-access`, `-c …danger…`, `-C/--cd`, …) disable the engine at load (#209); the `-c` substring check runs over the raw `key=value` plus its TOML-decoded key and value, so `\uXXXX` escapes and quoted keys can't hide a word (#1602, `_config_override_text`); `--trust` (0.169.0) is refused too, since it saves project trust for future chats (#1040); `--cloud` / `--env` (0.174.0) are refused because they move the session to Codex Cloud, outside Untether's permission modes (#1514)
 - `--skip-git-repo-check --color=never` for clean output
 
 ### JSONL events

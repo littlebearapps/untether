@@ -46,6 +46,10 @@ Claude Code has a built-in `/loop <interval> <prompt>` command (and a no-interva
 5. A self-paced `ScheduleWakeup` longer than 5 minutes (`inline_threshold_seconds`) fires inside the open session. Untether fires it only if the session has closed by then.
 6. State persists to `active_loops.json` (sibling of `untether.toml`) — loops survive Untether restarts.
 
+A schedule that can never fire (such as `0 9 31 2 *`, 31 February) is refused straight away and nothing is scheduled ([#1598](https://github.com/littlebearapps/untether/issues/1598)).
+
+Only runs you start from the chat can schedule. A Claude run started by a cron or webhook can't, even with Loop mode on: its `CronCreate` is declined, Claude is told that unattended runs can't schedule, and no wake-up is registered as an Untether loop ([#1576](https://github.com/littlebearapps/untether/issues/1576)). Put a recurring job in a [cron trigger](#cron-triggers) instead.
+
 To switch this off, set `[loop] own_schedule = false`: Untether then only observes Claude's schedule (the behaviour before v0.36.0), and a Claude-side job can fire uncapped while the session is open.
 
 ### Runaway-safety caps
@@ -172,7 +176,7 @@ permission_mode = "auto"
 
     Questions (`AskUserQuestion`) are denied in every mode, with a note to proceed on reasonable defaults. `/at` runs are not affected: you scheduled them from the chat, so their buttons work as usual. A reply to an unattended run's message continues in an attended session with normal buttons.
 
-    Untether also logs `trigger.unattended_approval_risk` at startup for crons set to `default`, `manual`, `acceptEdits` or `plan`, and when a cron or webhook fires into a chat whose mode would ask (`outcome=denied`). The Telegram startup message lists such Claude crons on one line — `unattended approvals (auto-denied): cron:nightly (plan), cron:digest (inherits plan) +2 more` — including crons with no `permission_mode` when the engine default (`plan` out of the box) would ask ([#836](https://github.com/littlebearapps/untether/issues/836)). Set the mode on each listed cron to clear it. The line is built once at startup (a reload doesn't refresh it), skips spent `run_once` crons, and doesn't list webhooks, which take their chat's mode (but never its `bypassPermissions`, [#1142](https://github.com/littlebearapps/untether/issues/1142); see [Webhooks and cron](webhooks-and-cron.md#autonomous-crons-in-plan-mode-chats-claude)).
+    Untether also logs `trigger.unattended_approval_risk` at startup for crons set to `default`, `manual`, `acceptEdits` or `plan`, and when a cron or webhook fires into a chat whose mode would ask (`outcome=denied`). The Telegram startup message lists such Claude crons on one line — `unattended approvals (auto-denied): cron:nightly (plan), cron:digest (inherits plan) +2 more` — including crons with no `permission_mode` when the engine default (`plan` out of the box) would ask ([#836](https://github.com/littlebearapps/untether/issues/836)). Set the mode on each listed cron to clear it. The line is built once at startup (a reload doesn't refresh it), skips spent `run_once` crons, and doesn't list webhooks, which take their chat's mode (but never its `bypassPermissions`, [#1142](https://github.com/littlebearapps/untether/issues/1142)) unless `[triggers] webhook_defaults = "strict"` gives them a safe one (see [Webhooks and cron](webhooks-and-cron.md#autonomous-crons-in-plan-mode-chats-claude)).
 
 Precedence (Claude): cron `permission_mode` > per-chat `/planmode` > engine config default. A cron run whose `permission_mode` differs from the chat's own setting logs `trigger.cron.permission_mode_override`. Valid values: `default` (alias `manual`), `plan`, `plan-auto`, `auto`, `acceptEdits`, `dontAsk`, `bypassPermissions`. For a Codex cron, `"safe"` selects Codex's read-only sandbox for that run; an Antigravity cron takes `"workspace"`, `"plan"`, `"ask"` or `"full"` (checked at config load) and gets Full access or Ask me only from its own `permission_mode`, never from the chat or `untether.toml` (an unattended Ask me run denies everything that would need a tap, and a Plan first run only posts its plan; see [Use Antigravity CLI](antigravity.md#scheduled-runs)); the deprecated Gemini engine passes the value through as `--approval-mode`, and OpenCode, Pi and AMP ignore the field ([#332](https://github.com/littlebearapps/untether/issues/332) tracks full coverage).
 
@@ -218,11 +222,13 @@ Trigger-initiated runs are visibly distinct from manual ones — every run foote
 * `⚡ webhook:<id>` — fired by a webhook trigger
 * `⏰ at:<token>` — fired by `/at`
 
+Cron and webhook ids appear as code in the footer and in trigger messages, so Telegram doesn't turn an id such as `incident-example.com` into a link ([#1549](https://github.com/littlebearapps/untether/issues/1549), [#1638](https://github.com/littlebearapps/untether/issues/1638)).
+
 `/stats` reports a per-engine `(N triggered, M manual)` breakdown next to each engine line and on the totals row when at least one count is nonzero ([#271](https://github.com/littlebearapps/untether/issues/271) Tier 3).
 
 `/config → ⏰ Triggers` (`config:tg`) lists every cron and webhook configured for the current chat — for crons: `describe_cron(schedule, timezone)`, project, engine, last-fired relative time; for webhooks: path, auth scheme, project, engine, last-fired. Lists are scoped to the current chat, capped at 10 entries with a `…and N more (see untether.toml)` overflow marker. The page also hosts the master pause/resume toggle (see below). See [Inline settings](inline-settings.md#triggers-page) for the navigation walkthrough.
 
-Last-fired times are persisted to `triggers_history.json` (sibling of `untether.toml`) so the values survive a restart. Renaming a trigger ID in TOML leaves a stale entry that operators can manually delete (no auto-prune to avoid losing data on transient TOML errors).
+Last-fired times are persisted to `triggers_history.json` (sibling of `untether.toml`) so the values survive a restart. Entries for triggers no longer in the config (a renamed or removed id) are pruned at startup and on each reload; a cron skipped as invalid keeps its entry ([#1123](https://github.com/littlebearapps/untether/issues/1123)).
 
 ## Pausing all triggers
 

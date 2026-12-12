@@ -72,8 +72,8 @@ runner.** Security and doc-accuracy fixes still apply. Both are excluded from ev
   tiers, plan mode, questions, steer, live sessions, native `/compact`, context % and cancel via `turn/interrupt`, and
   runs read-only in projects Codex doesn't trust. App-server counts as native despite the CLI's Experimental label;
   use `experimentalApi` fields only for plan mode (#965). See the exception in `.claude/rules/runner-development.md`.
-- Engine parity roadmap: v0.36.1 Antigravity (#558) and v0.36.2 Codex app-server (#1112) shipped; the current `dev`
-  line brings OpenCode ACP (#971–#974) and Antigravity ACP (#1481).
+- Engine parity roadmap: v0.36.1 Antigravity (#558) and v0.36.2 Codex app-server (#1112) shipped; v0.36.3 is the
+  security release; OpenCode ACP (#971–#974) and Antigravity ACP (#1481) follow in v0.36.4.
 - OpenCode support means the 1.x CLI (npm `opencode-ai`); 2.x (`@opencode/cli`) is refused before spawning (#970).
 
 ## Commands

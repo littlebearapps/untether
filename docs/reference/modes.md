@@ -69,7 +69,7 @@ The `scope` setting controls which chats allow topics:
 ### Topic commands
 
 - `/topic <project> @<branch>` — create a new forum topic for a project/branch (workspace only)
-- `/ctx`, `/ctx set <project> @<branch>`, `/ctx clear` — inside a topic these show, bind and unbind the **topic's** context; in any other chat (all modes) they act on the chat's context instead
+- `/ctx`, `/ctx set <project> @<branch>`, `/ctx clear` — inside a topic these show, bind and unbind the **topic's** context; in any other chat (all modes) they act on the chat's context instead. In a group, `/topic`, `/ctx set` and `/ctx clear` need a group admin (`/ctx` on its own stays open), and a project directive from anyone else runs that message in the project without rebinding the topic ([#1588](https://github.com/littlebearapps/untether/issues/1588))
 
 ## Handoff
 

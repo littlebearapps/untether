@@ -345,9 +345,11 @@ steer, and scheduled runs are held, because its hooks run their own commands in 
 Run `untether agy-gate status`, then `untether agy-gate install --force` if you didn't change it.
 
 **After upgrading Untether, run `untether agy-gate install` again** whenever the new version changes the plugin's
-files. If you installed the plugin with a 0.36.1 pre-release (rc1 to rc3), this applies to you: the plugin changed
-in 0.36.1 (its hooks now block a tool themselves when Untether's Python can't start). Until you do,
-`untether agy-gate status` says `plugin version 1 from an earlier Untether`, Ask me is refused
+files. v0.36.3 does: it ships plugin version 3, whose hook command blocks the tool whenever Untether's hook
+crashes, times out or prints something that isn't a decision (agy 1.5.25 and later would otherwise run the tool),
+and the hook gives up at least 20 s before agy's own hook timeout
+([#1476](https://github.com/littlebearapps/untether/issues/1476)). Until you reinstall,
+`untether agy-gate status` says `plugin version 2 from an earlier Untether` (or `1`), Ask me is refused
 ("the plugin is from another Untether version — run `untether agy-gate install` on the host to update it"), attended runs show `⚠️ Untether's agy plugin (untether-gate) is from another Untether version …` and run
 without questions or steer, and scheduled agy runs are held.
 

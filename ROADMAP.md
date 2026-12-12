@@ -13,16 +13,14 @@ Most installs need no config change, but read [Upgrading to v0.36.2](https://lit
 - **Antigravity live sessions and trusted config** — an opt-in warm `agy` process between messages, and Ask me can run beside your own agy hooks or MCP servers once a chat admin trusts them
 - **Pi and OpenCode reasoning** — `/reasoning` now sets Pi's thinking level and OpenCode's variant
 
-## Next — v0.36.3
+## Next — v0.36.3 (security release)
 
-- **OpenCode through the Agent Client Protocol (ACP)** — approval buttons with diffs, cancel, context %, compaction and sub-agent rows, question buttons, the plan agent, and live sessions with steer. We'll also decide whether ACP lets Untether support OpenCode 2.x, and look at ACP for Antigravity CLI
-- **Smarter triggers** — overlap and de-duplication rules, project-level run defaults, posting to a forum topic, turning a single trigger on or off, webhook body filters, Grafana-compatible signatures with replay protection, and catching up on missed crons
-- **Nothing lost across a restart** — queued follow-ups, messages sent while Untether was down and scheduled runs fired during a restart are kept or clearly reported
-- **Who can approve** — an allowlist of people who can answer approval buttons, including for scheduled runs
+- **Security fixes and hardening** — for scheduled runs and webhooks, approvals, file handling and logs: optional host operators (`admin_user_ids`) and approvers (`approver_user_ids`) for shared bots, a per-run outbox folder, stricter webhook file writes, Codex read-only in projects it doesn't trust, and an Antigravity gate that fails closed. See [SECURITY.md](SECURITY.md#security-improvements-in-v0363)
 
 ## Near-term
 
-- **Reliability and polish (v0.36.4)** — smaller fixes across the engines, Telegram menus, scheduling and restarts
+- **OpenCode through the Agent Client Protocol (ACP) (v0.36.4)** — approval buttons with diffs, cancel, context %, compaction and sub-agent rows, question buttons, the plan agent, and live sessions with steer. We'll also decide whether ACP lets Untether support OpenCode 2.x, and look at ACP for Antigravity CLI. Trigger and question improvements land alongside
+- **Reliability and polish (v0.36.5)** — smaller fixes across the engines, Telegram menus, scheduling and restarts
 - **Security hardening and maintenance** — ongoing fixes shipped alongside each release
 
 ## Mid-term
@@ -30,7 +28,7 @@ Most installs need no config change, but read [Upgrading to v0.36.2](https://lit
 - **Additional transport backends** — Discord and Slack transports via the plugin system
 - **Improved onboarding diagnostics** — expand `untether doctor` with network, permission and engine health checks
 - **Web dashboard** — browser-based UI for monitoring active runs and session history
-- **Multi-user support** — per-user permissions and session isolation in group chats (v0.36.0 added the first piece: `approval_originator_only`, so only the person who started a run can answer its approvals)
+- **Multi-user support** — per-user permissions and session isolation in group chats (v0.36.0 added `approval_originator_only`, so only the person who started a run can answer its approvals; v0.36.3 adds `admin_user_ids` and `approver_user_ids`)
 - **Agent orchestration** — chain multiple engines in a single workflow (e.g., Claude for planning, Codex for execution)
 - **Cost tracking enhancements** — per-project budgets, weekly summaries (historical reporting shipped via `/stats` in v0.30.0; Stop at limit in v0.36.0)
 

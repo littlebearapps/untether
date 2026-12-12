@@ -31,7 +31,8 @@ Notes:
 
 - File transfer is **disabled by default**.
 - If `allowed_user_ids` is empty, private chats are allowed and group usage requires admin privileges.
-- Setting `deny_globs` **replaces** the built-in list. The defaults also cover `.env.*`, `*.key`, `*.p12`, SSH keys, `.netrc`, `.npmrc`, `.pypirc`, `.dev.vars`, `.aws/credentials`, `credentials.json` and other secret files, matched whatever their case; copy the full list from [Security → File transfer deny globs](security.md#file-transfer-deny-globs) and add to it rather than starting from the short example above.
+- A file name over 255 bytes is refused with `file name is too long.` before anything is downloaded ([#1578](https://github.com/littlebearapps/untether/issues/1578)).
+- Setting `deny_globs` **replaces** the built-in list. The defaults also cover `.env.*`, `*.key`, `*.p12`, SSH keys, `.netrc`, `.npmrc`, `.pypirc`, `.dev.vars`, `.aws/credentials`, `credentials.json` and other secret files, matched whatever their case ([#1592](https://github.com/littlebearapps/untether/issues/1592)); copy the full list from [Security → File transfer deny globs](security.md#file-transfer-deny-globs) and add to it rather than starting from the short example above.
 
 ## Upload a file (`/file put`)
 
@@ -161,6 +162,7 @@ Outbox delivery reuses the same security rules as `/file get`:
 - **Deny globs** — files matching `deny_globs` (by default `.git/**`, `.env` and `.env.*` files, `.envrc`, keys and certificates, `.ssh/**`, `.netrc`, `.npmrc`, `.pypirc`, cloud and database credentials) are surfaced to the user as a `📎 Outbox skipped` notice rather than silently dropped (#524)
 - **Size limit** — files larger than 50 MB are skipped (and surfaced via the same notice)
 - **Symlinks** — every symlink in the outbox is skipped (reported as `symlink`), wherever it points
+- **Read once** — each file is read once through a descriptor that refuses links, pipes and anything over the size cap, so a file swapped after the scan is skipped (`changed after the scan`) rather than read; bidi and control characters in a file name show as `�` in the caption, document name and notice ([#1593](https://github.com/littlebearapps/untether/issues/1593))
 - **Outbox location** — `outbox_dir` must be a relative path without `..`; an outbox that resolves outside the project (for example a symlinked `.untether-outbox`) is never scanned or archived (#924)
 - **Empty files** — zero-byte files are skipped too
 - **Older files** — files left in the outbox by earlier sessions (or by agents running outside Untether) are never attached to an unrelated answer; they're moved to the run folder's `.skipped/` with one notice (#924). Set `outbox_stale_policy = "send"` to restore the old send-everything behaviour

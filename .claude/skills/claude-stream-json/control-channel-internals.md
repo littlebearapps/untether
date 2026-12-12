@@ -121,7 +121,8 @@ When Claude calls `AskUserQuestion`:
 - Only for tools going through `ControlRequest` (not auto-approved)
 - Edit: `- old` / `+ new` lines (max 4 each, 60 char truncation)
 - Write: `+ content` (max 8 lines)
-- Bash: `$ command` (max 200 chars)
+- Bash: `$ command` via `format_command_preview()` (max 1,000 chars, then `…(N more characters not shown)`; ⚠️ line for `dangerouslyDisableSandbox`)
+- Any other tool (and Edit/Write when no diff is rendered; not `ExitPlanMode` / `AskUserQuestion`): `format_input_preview()`, a `json` block cut at 600 chars, shown even with diff preview off and on rescued cards. Never redacted (Approve sends that exact input); `Cf` characters escaped before the cut (#1586)
 
 ## Outline gate (Pause & Outline)
 
@@ -249,7 +250,9 @@ control channel, so no hooks.
 - `ut_loop_cron_create`: Loop mode is read when the callback arrives (per-chat override, else live `[loop] enabled`).
   Off → deny with `_LOOP_OFF_DENY_REASON` (Loop mode / `/at` guidance; must never match `_LOOP_CRON_ID_RE`). On →
   `_register_cron_from_input()` registers an Untether loop with the `[loop]` caps, then deny with the loop's
-  `ut_loop_…` token. Logged as `loop.cli_job_denied` (`loop_mode=on|off`).
+  `ut_loop_…` token. An unattended (cron / webhook) run reads Loop mode as off and gets
+  `_LOOP_UNATTENDED_DENY_REASON` instead: a loop fire has no trigger provenance and would run attended (#1576).
+  Logged as `loop.cli_job_denied` (`loop_mode=on|off|unattended`).
 - `ut_loop_cron_delete`: a `ut_loop_` id stops that loop **only if this session owns it** (foreign and unknown tokens
   get the same answer) and denies; any other id passes through so a real CLI job is deleted natively. CLI 2.1.289
   validates CronDelete ids **before** running hooks, so the `tool_use` observer (`_observe_loop_tool_use`) does the

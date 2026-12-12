@@ -24,12 +24,15 @@ Read those before changing any of these areas.
 - Control responses go through `write_control_response(...)` (via `ClaudeResponder`, the registry's default
   responder). Taps go through `respond_to_control_request()` (#685):
   **never write a response without a claim** (`claim_control_request()` before the dispatcher's first `await`).
+- A response goes only to its own session's `_SESSION_STDIN` pipe; with none it is dropped and logged. Never fall back
+  to the shared runner's last spawn: it can be another chat's process (#1306).
 - A CLI `control_cancel_request` (#684) retires the request everywhere (`registry.withdraw()`) and records
   `cancelled`; write nothing back. A cancel racing an in-flight tap defers via `_CANCELLED_DURING_WRITE`.
 - Every request registration goes through `registry.register()` — never assign `_REQUEST_TO_SESSION[...]` directly
   (structural test) — which binds via `bind_request_channel()`: `_REQUEST_TO_CHANNEL` **and** the
   run's originator (`_REQUEST_TO_ORIGINATOR`, from `get_run_sender_id()`, #388); clean both with the other registries.
-  No originator entry (cron, webhook, `/at`, loop fires) means any allowed user may answer — never invent one.
+  No originator entry (cron, webhook, `/at`, loop fires) means any allowed user may answer (only approvers when
+  `approver_user_ids` is set, #1133) — never invent one.
   `[transports.telegram] approval_originator_only` checks it in `_dispatch_callback` **before** the early answer
   reserves a claim, and on typed AskUserQuestion replies.
 
@@ -60,6 +63,8 @@ Read those before changing any of these areas.
 - Never write a follow-up mid-turn outside steer mode — use `inject_when_idle`. `LiveSession.lock` serialises injection
   against `close_live_session`.
 - `_SESSION_STDIN` means "a process owns this session"; ask `is_session_accepting()` before writing a follow-up.
+- Never write a follow-up or steer into a session another chat or topic owns (`session_owned_elsewhere`, #1591):
+  it queues and resumes as its own run once that process has exited.
 - Async hooks (#812): `has_pending_async_hooks()` is a sibling predicate — never part of `has_live_background_work()`.
   Hook release is all-or-nothing; **never bind a process to a hook**; never rely on `sh -c` to identify hook processes.
 - The idle close is held while a Codex plugin `--background` job owned by the session runs (#1186): the plugin's
@@ -77,7 +82,7 @@ Read those before changing any of these areas.
   `initialize` (none with `[loop] own_schedule = false`). Only ids in `_LOOP_HOOK_IDS` may read a hook payload; every
   other `hook_callback` stays payload-blind auto-approve.
 - Always answer them: CronCreate fails **closed** (deny), CronDelete fails open (passthrough). Read Loop mode when the
-  callback arrives, never at spawn. CronDelete only stops loops the calling session owns.
+  callback arrives, never at spawn; an unattended (cron/webhook) run never registers a loop (#1576). CronDelete only stops loops the calling session owns.
 - CLI 2.1.289 validates CronDelete ids before hooks, so the `tool_use` observer is what stops a `ut_loop_` id — never
   remove it in favour of the hook branch.
 

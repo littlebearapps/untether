@@ -29,7 +29,7 @@ Step-by-step release workflow for Untether. Covers the full lifecycle from issue
 | `.github/workflows/prerelease-deps.yml` | Weekly pre-release dependency testing (informational) |
 | `scripts/validate_release.py` | Automated changelog/version validation (runs in CI on version-bump PRs) |
 | `scripts/healthcheck.sh` | Post-deploy health check (systemd, version, logs, Bot API) |
-| `scripts/staging.sh` | Staging install helper (TestPyPI rc install, rollback, status) |
+| `scripts/staging.sh` | Staging install helper (TestPyPI rc install, rollback, status). Like `fleet-rollout.sh` and `fleet-rollback.sh`, it downloads only the rc wheel from TestPyPI and takes every dependency from PyPI (#1604) |
 | `cliff.toml` | git-cliff config for changelog drafting from conventional commits |
 | `.claude/rules/release-discipline.md` | Auto-loaded rule enforcing issue/changelog discipline |
 
@@ -375,7 +375,7 @@ The defenses that the legacy `pypi` environment reviewer was providing are alrea
 - `validate_release.py` runs in CI on version-bump PRs (changelog format, issue links, date)
 - `release-guard.sh` requires green CI before a `master` merge (`--admin` bypasses the ruleset's own CI requirement)
 - `release.yml` re-validates tag-vs-version match, refuses to build a commit that isn't on `master`, and `publish` runs only from a `v*` tag (a manual run on a branch builds but never publishes, [#1580](https://github.com/littlebearapps/untether/issues/1580))
-- Repo settings (#1580): the `pypi` environment's deployment policy allows only `v*` tags (no reviewer rule), and a tag ruleset on `refs/tags/v*` blocks updates, deletions and force pushes
+- Repo settings (#1580), required and effective once configured in GitHub (they are not applied yet; check before relying on them): a `pypi` environment deployment policy that allows only `v*` tags (no reviewer rule), and a tag ruleset on `refs/tags/v*` that blocks updates, deletions and force pushes
 - PyPI trusted publishing via OIDC (no static API token to leak)
 - Claude Code must never create tags or push master — `release-guard.sh` (registered in `.claude/settings.json`, #915) denies both
 

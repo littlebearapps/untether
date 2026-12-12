@@ -208,6 +208,10 @@ Explicit invocation includes any of:
 - Replying to a bot message.
 - Built-in or plugin slash commands (for example `/agent`, `/model`, `/reasoning`, `/file`, `/listen`).
 
+A command or directive addressed to another bot (`/cancel@other_bot`, `/claude@other_bot …`) is ignored in a group,
+in every listen mode ([#1590](https://github.com/littlebearapps/untether/issues/1590)); only Telegram's
+`/cmd@botname` form is read, and never in a private chat.
+
 Note: In forum topics, some Telegram clients include `reply_to_message` on every
 message, pointing at the topic’s root service message (`message_id ==
 message_thread_id`). Untether treats those as implicit topic references, not
@@ -635,6 +639,14 @@ Antigravity plan card records its plan run's originator in `utils/antigravity_pl
 and loop fires start from a bot notice, so they have no originator and any
 allowed user may answer. A typed AskUserQuestion answer is gated the same way
 (`ask_user_question.not_originator`, reply instead of answering).
+
+With `approver_user_ids` set (opt-in, hot-reloads, [#1133](https://github.com/littlebearapps/untether/issues/1133)),
+the same callback families (`APPROVER_COMMAND_IDS` in `telegram/approval_originator.py`) are refused, also before the
+early answer, from anyone not on that list, including on runs with no originator: toast `Only approvers can answer
+this.`, WARNING `callback.not_approver`; a typed AskUserQuestion answer logs `ask_user_question.not_approver`. Both
+checks apply when both settings are on. `admin_user_ids` ([#1589](https://github.com/littlebearapps/untether/issues/1589))
+gates the host-wide commands (`/restart`, `/auth codex`, pausing every trigger) in the command dispatch instead
+(`AdminGate.host_wide`, WARNING `command.admin_required reason=not_host_admin`).
 
 Backends that want a visible toast ("Approved" / "Denied" / …) set
 `answer_early = True` and provide `early_answer_toast(args_text) -> str | None`.

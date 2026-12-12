@@ -67,7 +67,7 @@ Webhooks accept HTTP POST requests and turn them into agent runs. Example: trigg
 | `hmac-sha1` | `X-Hub-Signature` | Legacy GitHub webhooks |
 | `none` | (none) | Local testing only — since v0.35.4 **refused on non-loopback hosts** unless `[triggers] allow_unauthenticated_webhooks = true` ([#382](https://github.com/littlebearapps/untether/issues/382)), and on any host when `[triggers.server] exposed = true` ([#1119](https://github.com/littlebearapps/untether/issues/1119)) |
 
-To keep the secret out of `untether.toml`, use `secret_env = "GITHUB_WEBHOOK_SECRET"` (a variable in Untether's environment) or `secret_file = "~/.untether/github-webhook.secret"` (a file only Untether's user can read, `chmod 600`) instead of `secret`. A missing variable or a file others can read skips that webhook with a notice. A `secret_file` is read when the config loads, so save `untether.toml` again (or restart) after rotating it. See [Security → Protect your bot token](security.md#protect-your-bot-token).
+To keep the secret out of `untether.toml`, use `secret_env = "GITHUB_WEBHOOK_SECRET"` (a variable in Untether's environment) or `secret_file = "~/.untether/github-webhook.secret"` (a file only Untether's user can read, `chmod 600`) instead of `secret`. A missing variable or a file others can read skips that webhook with a notice. A `secret_env` variable is never passed to an engine, even when its name would pass the engine environment allowlist (such as `UNTETHER_GH_SECRET`), and stays withheld until restart after you remove the webhook ([#1601](https://github.com/littlebearapps/untether/issues/1601)). A `secret_file` is read when the config loads, so save `untether.toml` again (or restart) after rotating it. See [Security → Protect your bot token](security.md#protect-your-bot-token).
 
 ### Prompt templating
 
@@ -119,7 +119,7 @@ Cron triggers fire on a schedule using standard 5-field cron syntax.
 
 This runs every weekday at 9:00 AM in the server's local time (usually UTC).
 
-The parser supports numbers, `*`, ranges (`1-5`), lists (`1,15`) and steps on `*` or a range (`*/15`, `9-17/2`). It doesn't accept month or day names (`MON`, `JAN`), and a step on a single number (`5/15`) is not expanded. If both day-of-month and day-of-week are restricted, a day must match **both** (standard cron matches either). Schedules aren't validated when the config loads, so check a new one with `/ping` or the `/config` → ⏰ Triggers page, which describe it in words.
+The parser supports numbers, `*`, ranges (`1-5`), lists (`1,15`) and steps on `*` or a range (`*/15`, `9-17/2`). It doesn't accept month or day names (`MON`, `JAN`), and a step on a single number (`5/15`) is not expanded. If both day-of-month and day-of-week are restricted, a day must match **both** (standard cron matches either). A malformed schedule is caught when the config loads (see [Cron syntax](#cron-syntax)); to check that a new one means what you intended, use `/ping` or the `/config` → ⏰ Triggers page, which describe it in words.
 
 ### Timezone
 
@@ -205,7 +205,7 @@ Crons can pull data from external sources before rendering the prompt:
 
 Header values are used literally — `{{…}}` placeholders in `url`, `headers` and `body` render as empty strings and there is no `{{env.NAME}}` lookup — so keep `untether.toml`'s permissions tight (`chmod 600`).
 
-The fetch step runs before prompt rendering. Fetched data is injected into `prompt_template` via the `store_as` variable name. If the fetch fails, the default behaviour (`on_failure = "abort"`) sends a failure notification to Telegram and skips the agent run.
+The fetch step runs before prompt rendering. Fetched data is injected into `prompt_template` via the `store_as` variable name. If the fetch fails, the default behaviour (`on_failure = "abort"`) sends a failure notification to Telegram and skips the agent run. An HTTP fetch fails once it has run for `timeout_seconds` (default 15, at most 60) in total, however slowly the server answers, or once its body passes `max_bytes` (default 10 MB) ([#1587](https://github.com/littlebearapps/untether/issues/1587)).
 
 Fetch types: `http_get`, `http_post`, `file_read`. See the
 [triggers reference](../reference/triggers/triggers.md#data-fetch-crons) for all options.
@@ -237,8 +237,16 @@ Webhooks can perform lightweight actions without spawning an agent:
     message_template = "📈 {{ticker}} hit {{price}}"
     ```
 
-Action types: `agent_run` (default), `file_write`, `http_forward`, `notify_only`. Template fields come only from the webhook payload; there are no built-in variables such as a date. A `file_write` path, like a cron `file_read` fetch, is checked at any depth against the default `[transports.telegram.files] deny_globs` list (`.git/**`, `.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, `**/id_rsa`, `**/.ssh/**`, `**/.netrc` and the rest), so a templated path can't land in `.git/hooks`, `~/.ssh` or `.env.local` ([#831](https://github.com/littlebearapps/untether/issues/831), [#906](https://github.com/littlebearapps/untether/issues/906)). Triggers always use the default list; a `deny_globs` value you set yourself does not change it. A `file_write` or upload also refuses files that run code or configure an agent (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.claude/`, `.github/workflows/`, shell start-up files such as `.bashrc`, `.config/systemd/`, Untether's own config and the like; the full list is in the triggers reference), in any letter case, and a payload value that fills a path must not contain `/` ([#1584](https://github.com/littlebearapps/untether/issues/1584)). See the
-[triggers reference](../reference/triggers/triggers.md#non-agent-actions) for details.
+Action types: `agent_run` (default), `file_write`, `http_forward`, `notify_only`. Template fields come only from the webhook payload; there are no built-in variables such as a date.
+
+What a `file_write` or a [multipart upload](../reference/triggers/triggers.md#multipart-file-uploads) may write:
+
+- Not a secret: the path, like a cron `file_read` fetch, is checked at any depth and in any letter case against the default `[transports.telegram.files] deny_globs` list (`.git/**`, `.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, `**/id_rsa`, `**/.ssh/**`, `**/.netrc` and the rest), so a templated path can't land in `.git/hooks`, `~/.ssh` or `.env.local` ([#831](https://github.com/littlebearapps/untether/issues/831), [#906](https://github.com/littlebearapps/untether/issues/906), [#1592](https://github.com/littlebearapps/untether/issues/1592)). Triggers always use the default list; a `deny_globs` value you set yourself does not change it.
+- Not a file that runs code or configures an agent (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.claude/`, `.github/workflows/`, shell start-up files such as `.bashrc`, `.config/systemd/`, Untether's own config and the like), in any letter case. There is no setting to allow these: a webhook that wrote one before v0.36.3 is refused, so point it at another path ([#1584](https://github.com/littlebearapps/untether/issues/1584)).
+- A payload value that fills a path must be one path segment (no `/`), so the sender can't pick a subdirectory.
+- `on_conflict` (`overwrite`, `append_timestamp`, `error`) applies to uploads as well as `file_write`, and a target that is a directory is refused. A refused upload gets a `400` that gives the reason but not the server path.
+
+The full deny list and limits are in the [triggers reference](../reference/triggers/triggers.md#file_write).
 
 ## Chat routing
 
@@ -276,7 +284,7 @@ A Cloudflare Tunnel, ngrok, nginx or Caddy in front of a `127.0.0.1` bind makes 
 
 - `exposed = true` refuses `auth = "none"` webhooks whatever the bind address (`allow_unauthenticated_webhooks` no longer opts back in).
 - `trusted_proxy_header` names the header your proxy sets to the real client address. Untether reads it only with `exposed = true` and only from a loopback connection, and uses it for the failed-auth budget and the `remote` field in its logs, so one client sending bad secrets is throttled without throttling the others. Only name a header your proxy overwrites on every request (Cloudflare always sets `CF-Connecting-IP`; with nginx add `proxy_set_header X-Real-IP $remote_addr;`).
-- Both settings hot-reload. Rate limiting per client still belongs at the edge (your proxy or Cloudflare): Untether's own `rate_limit` can't tell clients apart without the header.
+- `trusted_proxy_header` and turning `exposed` on hot-reload. Turning `exposed` off needs a restart: until then the running server keeps refusing `auth = "none"` webhooks, and the reload logs `config.reload.restart_required key=triggers.server` ([#1585](https://github.com/littlebearapps/untether/issues/1585)). Rate limiting per client still belongs at the edge (your proxy or Cloudflare): Untether's own `rate_limit` can't tell clients apart without the header.
 
 The server includes a health endpoint at `GET /health` for uptime monitoring. While the master pause toggle is active (see [Pause and resume all triggers](#pause-and-resume-all-triggers)) it returns `{"status": "paused", "paused": true}` so external monitors can distinguish "paused but up" from "down".
 
@@ -312,7 +320,7 @@ accessible immediately, and removed webhooks start returning 404.
 
 !!! note
     Server settings (`host`, `port`, `rate_limit`, `max_body_bytes`) still require a
-    restart (`exposed` and `trusted_proxy_header` hot-reload), and so does turning `enabled` from off to on. Turning `enabled` off applies
+    restart (`trusted_proxy_header` and turning `exposed` on hot-reload; turning `exposed` off needs a restart, [#1585](https://github.com/littlebearapps/untether/issues/1585)), and so does turning `enabled` from off to on. Turning `enabled` off applies
     straight away (crons stop and webhook paths return 404). See the [Triggers reference — Hot-reload](../reference/triggers/triggers.md#hot-reload)
     for the full list.
 
@@ -381,7 +389,7 @@ permission_mode = "auto"
     Before v0.36.0, `permission_mode = "auto"` meant plan mode with the plan gate auto-approved. It now selects Claude Code's own classifier-gated auto mode, which has no plan phase. Existing crons keep running but behave differently — set `"plan-auto"` to restore the previous behaviour. Untether logs one warning at startup, and again if a config reload changes the list, naming every engine setting and cron that uses `"auto"`.
 
 !!! warning "Unattended runs deny instead of waiting"
-    Cron and webhook runs never wait on an approval button nobody can tap ([#835](https://github.com/littlebearapps/untether/issues/835)). In `default` / `manual` / `acceptEdits` (what `/planmode off` sets) any tool the mode would ask about is denied; in `plan` the plan approval and the file-changing tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash`) are denied; in `auto`, `dontAsk` and `bypassPermissions` only the requests the CLI still asks about (an `ask` rule, a hook's `ask`, a tool that needs a person, auto mode falling back after repeated blocks) are denied; with diff preview on, an edit awaiting its diff approval is denied. Questions are always denied. Claude is told to carry on without the denied action or stop and report; the final lists the denials (`🔒 unattended (cron:<id>) · denied …`) and each logs `permission.unattended_deny`. A reply to the run's message continues in an attended session with normal buttons. `/at` runs keep their buttons. For hands-off crons set `permission_mode` to `plan-auto`, `auto` or `bypassPermissions` (or pre-approve the tools). The first denial for each trigger adds a 💡 hint that names where the run's mode came from: the chat's `/planmode`, `[claude] permission_mode` in `untether.toml` (when the chat has none set), the trigger's own `permission_mode`, or, for a webhook, the guard that never lets it inherit `bypassPermissions`. Startup logs `trigger.unattended_approval_risk` for crons set to an asking mode, and the startup message lists them.
+    Cron and webhook runs never wait on an approval button nobody can tap ([#835](https://github.com/littlebearapps/untether/issues/835)). In `default` / `manual` / `acceptEdits` (what `/planmode off` sets) any tool the mode would ask about is denied; in `plan` the plan approval and the file-changing tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash`) are denied; in `auto`, `dontAsk` and `bypassPermissions` only the requests the CLI still asks about (an `ask` rule, a hook's `ask`, a tool that needs a person, auto mode falling back after repeated blocks) are denied; with diff preview on, an edit awaiting its diff approval is denied. Questions are always denied. Claude is told to carry on without the denied action or stop and report; the final lists the denials (`🔒 unattended (cron:<id>) · denied …`) and each logs `permission.unattended_deny`. A reply to the run's message continues in an attended session with normal buttons. `/at` runs keep their buttons. An unattended run also can't schedule a loop, even with Loop mode on ([#1576](https://github.com/littlebearapps/untether/issues/1576)). For hands-off crons set `permission_mode` to `plan-auto`, `auto` or `bypassPermissions` (or pre-approve the tools). The first denial for each trigger adds a 💡 hint that names where the run's mode came from: the chat's `/planmode`, `[claude] permission_mode` in `untether.toml` (when the chat has none set), the trigger's own `permission_mode`, or, for a webhook, the guard that never lets it inherit `bypassPermissions`. Startup logs `trigger.unattended_approval_risk` for crons set to an asking mode, and the startup message lists them.
 
 !!! note "Webhooks without their own `permission_mode`"
     A webhook with no `permission_mode` of its own uses its chat's `/planmode`, then the engine default (or, with `webhook_defaults = "strict"`, the engine's asking mode) — so a webhook into a `plan` (or `/planmode off`) chat has its approvals denied the same way. Give the webhook its own `permission_mode` (with `engine`) if it should act on its own, or set the chat's mode with `/planmode plan-auto` or `/planmode auto`; see [Webhook run options](#webhook-run-options) ([#1122](https://github.com/littlebearapps/untether/issues/1122)). Webhooks aren't listed in the startup message.
@@ -393,7 +401,9 @@ permission_mode = "auto"
 
     - `trigger.cron.inherits_bypass` — a cron with no `permission_mode` of its own that inherits Claude's `bypassPermissions` (it keeps it) or Antigravity's Full access (it runs as Workspace). Set `permission_mode` on the cron to make the choice explicit
     - `trigger.webhook.no_project` — an `agent_run` webhook with no `project`, which runs in Untether's own working directory
-    - `trigger.webhook.preapproved_tools` — an `agent_run` webhook whose Claude mode never asks (`plan`, `plan-auto`, `auto`, `dontAsk`, or no mode at all) while `[engines.claude] allowed_tools` pre-approves `Bash`, `Edit` or `Write` (the default list does). Use a prompting mode for the webhook's chat or narrow `allowed_tools`. If you set `allowed_tools` yourself, it applies even in prompting modes, so this also fires for a webhook in a `default`, `manual` or `acceptEdits` chat, or one whose bypass mode was downgraded to `default`; remove `Bash`, `Edit` and `Write` from the list to stop those tools running without an approval
+    - `trigger.webhook.preapproved_tools` — an `agent_run` webhook whose Claude mode never asks (`plan`, `plan-auto`, `auto`, `dontAsk`, or no mode at all) while `[engines.claude] allowed_tools` pre-approves `Bash`, `Edit` or `Write` (the default list does, except in `auto`, where only its `Read` is sent, [#1577](https://github.com/littlebearapps/untether/issues/1577)). Use a prompting mode for the webhook's chat or narrow `allowed_tools`. If you set `allowed_tools` yourself, it applies even in prompting modes, so this also fires for a webhook in a `default`, `manual` or `acceptEdits` chat, or one whose bypass mode was downgraded to `default`; remove `Bash`, `Edit` and `Write` from the list to stop those tools running without an approval
+    - `trigger.webhook.no_approval_engine` — an `agent_run` webhook that runs on an engine other than Claude, Codex or Antigravity (Pi, OpenCode, …) without `allow_unsafe_permission_mode = true` ([#1597](https://github.com/littlebearapps/untether/issues/1597))
+    - `trigger.webhook.inherits_full_auto` — (`compat` only) a Codex webhook with no `permission_mode` of its own in a chat set to Full auto
 
     These are warnings only. For webhooks, `[triggers] webhook_defaults = "strict"` turns them into safe defaults, and becomes the default in v0.37.0; see [Webhook run options](#webhook-run-options).
 
@@ -446,7 +456,9 @@ needs `allow_unsafe_permission_mode = true`. With `webhook_defaults =
 `default`, Codex `safe`, Antigravity Workspace) and pre-approves no Claude
 tools; one without a `project` or with a secret under 32 characters is
 skipped, and so is a webhook on any engine other than Claude, Codex or Antigravity (Pi, OpenCode, the deprecated Gemini CLI and AMP, plugin engines)
-unless it sets `engine` and `allow_unsafe_permission_mode = true`
+unless it sets `engine` and `allow_unsafe_permission_mode = true`. A webhook
+with no `engine` whose project runs on one of those engines is refused each
+time it fires, with a ⏹ notice in the chat
 ([#1597](https://github.com/littlebearapps/untether/issues/1597)). Until you set it, Untether warns once about each webhook that strict
 would change ([#1118](https://github.com/littlebearapps/untether/issues/1118)).
 See [Webhook safe defaults](../reference/triggers/triggers.md#webhook-safe-defaults).
@@ -564,7 +576,7 @@ Each cron and webhook run is also recorded as one JSON line in `triggers_runs.js
 - Rate limiting prevents abuse (token-bucket, per-webhook and global).
 - Use a long random secret (for example `openssl rand -hex 32`). A `bearer` or HMAC secret shorter than 32 characters logs a `triggers.webhook.short_secret` warning at startup and on each reload; with `webhook_defaults = "strict"` the webhook is skipped ([#1117](https://github.com/littlebearapps/untether/issues/1117), [#1118](https://github.com/littlebearapps/untether/issues/1118)).
 - Untether never writes a webhook secret to its logs or error messages, including when the webhook's entry is invalid.
-- Failed auth attempts are budgeted per webhook and client address (`rate_limit` a minute). Failed attempts over the budget get `429` until it refills. Every request's credential is checked and the right secret is always accepted, so another sender on the same address (a shared SaaS egress address, a NAT) can't shut the webhook to you ([#1596](https://github.com/littlebearapps/untether/issues/1596)). That means the budget slows guessing but doesn't cap it: what stops it is a long random secret (Untether warns about a short one, and strict defaults refuse it). Signed senders (#1130) are the stronger follow-up.
+- Failed auth attempts are budgeted per webhook and client address (`rate_limit` a minute). Failed attempts over the budget get `429` until it refills. Every request's credential is checked and the right secret is always accepted, so another sender on the same address (a shared SaaS egress address, a NAT) can't shut the webhook to you ([#1596](https://github.com/littlebearapps/untether/issues/1596)). That means the budget doesn't limit guessing: what stops it is a long random secret (Untether warns about a short one, and strict defaults refuse it). Signed senders (#1130) are the stronger follow-up.
 - Behind a reverse proxy or tunnel on the same host (the usual setup), every request comes from a loopback address and shares one budget. Rate-limit at the proxy, or set `exposed = true` and `trusted_proxy_header` so Untether counts each client behind the proxy separately (see [Behind a tunnel or reverse proxy](#behind-a-tunnel-or-reverse-proxy)). Otherwise Untether ignores `X-Forwarded-For` and similar headers. A proxy that reaches Untether on a non-loopback address (for example a container network) is treated as one sender, so every client behind it shares one failed-attempt budget; keep the proxy on the same host. See [Triggers reference — Security](../reference/triggers/triggers.md#security).
 - Webhook prompts are prefixed with an untrusted-payload marker.
 
