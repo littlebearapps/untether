@@ -47,6 +47,7 @@ systemctl --user restart untether         # Restart (same wheel version)
 journalctl --user -u untether -f          # Tail staging logs
 
 # --- Staging: install rc from TestPyPI ---
+# (downloads only the rc wheel from TestPyPI; every dependency comes from PyPI, #1604)
 scripts/staging.sh install X.Y.ZrcN
 systemctl --user restart untether
 

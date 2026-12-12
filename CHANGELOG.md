@@ -39,6 +39,10 @@
 - **security(claude):** a tool's input (a whole file for Write or Edit) and name no longer stay in memory for the life of the process when a session ends with an approval card pending (`/cancel`, `/new`, a crash, the 4-hour cap) or when Claude Code withdraws a request Untether was about to approve on its own [#1305](https://github.com/littlebearapps/untether/issues/1305)
 - **security(outbox):** each run now has its own outbox folder, `.untether-outbox/run-<hash>/`, named in the preamble (a custom `[preamble] text` gets it wherever it names your `outbox_dir`), and only that folder is delivered, so two chats, topics or triggers running on one project at the same time can't receive each other's files. Recovery re-entries and live-session turns keep the run's folder; an emptied run folder is removed, then the outbox once no run folder is left. Files written straight into `.untether-outbox/` are not sent by such a run but are counted (never named) in its notice; a run whose preamble names no folder (preamble off, or a Codex plan turn) delivers the flat outbox as before, ignoring other runs' folders. Run folders not modified for 7 days are removed when a run ends (with `outbox_cleanup`) [#1594](https://github.com/littlebearapps/untether/issues/1594)
 
+### docs
+
+- security documentation brought in line with the v0.36.3 fixes: one "Security improvements in v0.36.3" section in `SECURITY.md` covering every fix, an "Upgrading to v0.36.3" section in the update guide (agy plugin reinstall, newly refused uploads and webhook writes, per-run outbox folder for custom preambles, state-permission notice, Codex read-only in untrusted projects, `auto` allowlist, group-chat command changes, Dependabot), `admin_user_ids` / `approver_user_ids` in the security, group-chat and transport docs, webhook auth, reload and file-write wording corrected across the trigger docs, the stale v0.36.3 ACP roadmap lines moved to v0.36.4, and the test catalogue folded to one entry per test file with current counts [#1661](https://github.com/littlebearapps/untether/issues/1661)
+
 ## v0.36.2 (2026-12-10)
 
 ### changes

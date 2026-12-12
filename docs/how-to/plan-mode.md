@@ -11,7 +11,7 @@ When you're away from the terminal, you need confidence that your agent won't go
 | **Auto** | `/planmode auto` | `--permission-mode auto` | Claude Code's own auto mode — a classifier approves routine work and blocks risky actions. No plan phase |
 | **Accept edits** | `/planmode off` | `--permission-mode acceptEdits` | No plan phase; reads, file edits and common filesystem commands run without asking; other tools show Approve / Deny |
 
-**Plan** puts one checkpoint before any change: Claude drafts a plan without editing files, and you approve it (or tap Pause & Outline Plan) before changes start. On recent Claude Code versions (2.1.285) plan mode no longer blocks a `Write` itself; Untether approves it like any other tool in this mode, so what keeps Claude from editing is its plan-mode instructions. Turn on **Diff preview** in `/config` if you want edits to wait for a tap.
+**Plan** puts one checkpoint before any change: Claude drafts a plan without editing files, and you approve it (or tap Pause & Outline Plan) before changes start. On recent Claude Code versions (2.1.285) plan mode no longer blocks a `Write` itself; since v0.36.2 such an edit shows Approve / Deny buttons in Plan, and is approved for you in Plan-auto ([#882](https://github.com/littlebearapps/untether/issues/882)).
 
 **Plan-auto** keeps the plan phase but approves the plan-to-execution transition for you, so you don't tap a button for every ExitPlanMode.
 
@@ -22,7 +22,7 @@ When you're away from the terminal, you need confidence that your agent won't go
 !!! note "Renamed in v0.36.0"
     **Plan-auto** was called **auto** before v0.36.0. Claude Code introduced its own `auto` mode, and the two names collided — Untether's version shadowed it, so the real one was unreachable. Per-chat settings you made through `/planmode` or `/config` are migrated for you the first time v0.36.0 starts. If you set `permission_mode = "auto"` in `untether.toml` and want the old behaviour, change it to `"plan-auto"`; Untether logs a warning at startup (and on a config reload that changes the list) naming every place it sees the ambiguous value.
 
-    Auto mode needs a recent model (Opus 4.6+, Sonnet 4.6+, or Fable 5) and an organisation that hasn't disabled it. On a model without it (such as Haiku), Claude Code quietly starts in its prompting `default` mode instead. Untether shows `⚠️ Asked for auto mode — Claude Code is running default` and sends each permission request to Telegram for approval rather than letting it through unchecked ([#751](https://github.com/littlebearapps/untether/issues/751)).
+    Auto mode needs a model (and gateway, if you use one) that supports it, and it must not be turned off in your Claude Code settings or by your organisation. When Claude Code can't honour auto, it quietly starts in its prompting `default` mode instead. Untether shows `⚠️ Asked for auto mode — Claude Code is running default (auto mode isn't available for this model); approvals will be requested` and sends each permission request to Telegram for approval rather than letting it through unchecked ([#751](https://github.com/littlebearapps/untether/issues/751)). Since v0.36.3 an auto chat pre-approves only `Read` from Untether's default allowlist, so Bash, Edit and Write ask in that case too; an `allowed_tools` you set yourself is still sent as written and pre-approves those tools ([#1577](https://github.com/littlebearapps/untether/issues/1577)).
 
 ## Setting the mode
 

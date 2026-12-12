@@ -48,14 +48,33 @@ This also applies to cancel buttons. Approval buttons also only work in the chat
 
 ### Only the person who started the run can approve (opt-in)
 
-By default any allowed user can answer any approval in the chat. To restrict that to the person whose message started the run, set:
+By default any allowed user can answer any approval in the chat (see also `approver_user_ids` below). To restrict that to the person whose message started the run, set:
 
 ```toml
 [transports.telegram]
 approval_originator_only = true
 ```
 
-Then Claude Code's Approve / Deny / Pause & Outline / Let's discuss buttons, the background-agent approval message, and AskUserQuestion answers (option buttons or a typed reply) only work for that person. Anyone else sees `Only the person who started this run can answer this.`, and Untether logs a WARNING (`callback.not_originator` or `ask_user_question.not_originator`) with both user ids. Runs with no human originator (cron, webhook, `/at` and loop fires) can still be answered by any allowed user. In a live Claude session, the originator is whoever started the session. The setting hot-reloads ([#388](https://github.com/littlebearapps/untether/issues/388)).
+Then Claude Code's Approve / Deny / Pause & Outline / Let's discuss buttons, the background-agent approval message, and AskUserQuestion answers (option buttons or a typed reply) only work for that person. Anyone else sees `Only the person who started this run can answer this.`, and Untether logs a WARNING (`callback.not_originator` or `ask_user_question.not_originator`) with both user ids. Runs with no human originator (cron, webhook, `/at` and loop fires) can still be answered by any allowed user, or only by approvers when `approver_user_ids` is set. In a live Claude session, the originator is whoever started the session. The setting hot-reloads ([#388](https://github.com/littlebearapps/untether/issues/388)).
+
+### Host operators and approvers (optional)
+
+Two more lists under `[transports.telegram]` suit a bot several people share. Both are empty by default, which keeps the behaviour above, and both hot-reload:
+
+```toml
+[transports.telegram]
+admin_user_ids = [12345]            # host operators
+approver_user_ids = [12345, 67890]  # who may answer approvals and questions
+```
+
+- `admin_user_ids` ([#1589](https://github.com/littlebearapps/untether/issues/1589)): only these users can run `/restart`, `/auth codex` and **Pause triggers** / **Resume triggers**, in any chat (a group admin who isn't listed is refused with `this affects every chat on the host, so only Untether's admins can do it.`).
+- `approver_user_ids` ([#1133](https://github.com/littlebearapps/untether/issues/1133)): only these users can tap Approve / Deny, a plan card or a question option, or type a question answer, including on cron, webhook, `/at` and loop runs. Anyone else sees `Only approvers can answer this.` and the request stays pending. With `approval_originator_only` on too, the person must be both an approver and the run's originator.
+
+Every id in either list must also be in `allowed_user_ids`. See [Security → Restrict access](security.md#restrict-access).
+
+## Replies and other bots
+
+Only a reply to one of the bot's own messages can pick the project, branch or session a prompt runs in. A `dir:` or resume line in a message from anyone else (another member, a forward, another bot) is passed to the agent only as reference, and the prompt runs in the chat's own context ([#1583](https://github.com/littlebearapps/untether/issues/1583)).
 
 ## Set listen mode for groups
 
@@ -113,7 +132,8 @@ When someone who isn't an admin taps a button that would change a setting, the t
 
 !!! note "Things to know"
     - `/config` settings apply to the whole chat. In a forum group they also apply to every topic that has no override of its own, which is why changing them is limited to admins.
-    - **Pause triggers** stops every cron and webhook on the host, not only the ones that post to this chat.
+    - **Pause triggers** stops every cron and webhook on the host, not only the ones that post to this chat. With `admin_user_ids` set, only those users can pause or resume them.
+    - `/auth codex` only runs in a private chat with the bot, because it posts a sign-in code that whoever redeems it first can use ([#1582](https://github.com/littlebearapps/untether/issues/1582)).
     - An admin who posts anonymously ("Remain anonymous") can't be identified from a typed command, so `/config vb:on` typed that way is refused. Tapping the menu buttons works, because Telegram reports the real account for a button tap.
     - Each change is logged with the chat id and the sender's user id (`config.*` lines), and each refusal as a WARNING `command.admin_required`.
 

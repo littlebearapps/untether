@@ -61,7 +61,7 @@ sequenceDiagram
 
 ### Workspace
 
-Each forum topic maintains its own independent session. Topics can be bound to specific projects and branches via `/ctx set`.
+Each forum topic maintains its own independent session. Topics can be bound to specific projects and branches via `/ctx set` (a group admin's command, [#1588](https://github.com/littlebearapps/untether/issues/1588)).
 
 ```mermaid
 sequenceDiagram

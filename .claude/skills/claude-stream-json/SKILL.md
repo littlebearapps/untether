@@ -65,8 +65,8 @@ claude --output-format stream-json --input-format stream-json --verbose \
 - `--model <name>`: model override (sonnet, opus, haiku)
 - `--effort <level>`: reasoning override
 - `--fallback-model=<models>` when `[engines.claude] fallback_model` is set (then the same flag in `extra_args` is refused) (#1124)
-- `--allowedTools "<rules>"`: pre-approve tools at stage 5 — not sent in prompting modes unless set explicitly (#749)
-- `[engines.claude] extra_args` go after the I/O prelude; approval/sandbox-bypass flags are refused (#209)
+- `--allowedTools "<rules>"`: pre-approve tools at stage 5 — not sent in prompting modes unless set explicitly (#749); in `auto` the implicit default is trimmed to `Read` (`claude_implicit_allowed_tools`, #1577) because a CLI that can't honour `auto` runs `default` with the allow rules loaded
+- `[engines.claude] extra_args` go after the I/O prelude; approval/sandbox-bypass flags are refused (#209), and so is `--allow-account-switch` (resume under another account; #1639)
 
 ## JSONL event types
 

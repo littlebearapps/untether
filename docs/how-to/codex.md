@@ -46,7 +46,10 @@ Codex signs in through its own CLI, and Untether never sees your password or tok
 - **From Telegram.** Send `/auth codex`. Untether runs `codex login --device-auth` and sends you the link and code;
   open the link on any device and enter the code. Use this when the host's sign-in has expired and you're away
   from a terminal. Only one sign-in can run at a time. Send it in a private chat with the bot: in a group Untether
-  refuses, because anyone who reads the code could redeem it and take over the host's Codex sign-in.
+  refuses (`🔒 /auth codex posts a sign-in code, so run it in a private chat with the bot.`), because anyone who reads
+  the code could redeem it and take over the host's Codex sign-in. When `admin_user_ids` is set, only those users can
+  run it. `codex login` gets the same filtered environment as Codex runs, not Untether's whole service environment
+  ([#1582](https://github.com/littlebearapps/untether/issues/1582)).
 - **API key.** Codex reads `CODEX_API_KEY` (and its other `CODEX_*` settings) from Untether's environment. Untether
   passes Codex only an allowlist of environment variables: if your own Codex config reads a key under another name
   (a provider `env_key`, an MCP `env_vars` entry), add that name to `[security] env_extra_allow`.
@@ -127,8 +130,10 @@ Full detail: [Interactive approval → Codex](interactive-approval.md#codex-cli-
 
 Untether never marks a project as trusted for you. Codex decides what may write, and a writable sandbox in a project
 Codex doesn't know would make Codex save it as trusted. So on app-server, **Full auto, Ask me and Auto-review run
-read-only in a project Codex doesn't list as trusted**, and a ⚠️ row says why. Codex also skips an untrusted
-project's `.codex/` settings and MCP servers (on both transports).
+read-only in a project Codex doesn't list as trusted**, and a ⚠️ row says why. That includes a project marked
+`trust_level = "untrusted"`, which got a writable sandbox before v0.36.3
+([#1581](https://github.com/littlebearapps/untether/issues/1581)). Codex also skips an untrusted project's `.codex/`
+settings and MCP servers (on both transports).
 
 To trust a project, add it to `~/.codex/config.toml` (or run `codex` in the folder once and accept its prompt):
 

@@ -140,7 +140,7 @@ An unanswered request waits for you: Claude Code has no deadline on it, and Unte
 
 ## Who can answer in a group
 
-In a chat with several allowed users, any of them can answer any request by default. Set `approval_originator_only = true` under `[transports.telegram]` to accept approvals and question answers only from the person whose message started the run; anyone else gets `Only the person who started this run can answer this.` Cron, webhook, `/at` and loop runs have no originator, so any allowed user can still answer them ([#388](https://github.com/littlebearapps/untether/issues/388)). See [Group chat](group-chat.md#only-the-person-who-started-the-run-can-approve-opt-in).
+In a chat with several allowed users, any of them can answer any request by default. Set `approval_originator_only = true` under `[transports.telegram]` to accept approvals and question answers only from the person whose message started the run; anyone else gets `Only the person who started this run can answer this.` Cron, webhook, `/at` and loop runs have no originator, so any allowed user can still answer them ([#388](https://github.com/littlebearapps/untether/issues/388)). To name who may answer at all, list them in `approver_user_ids` under `[transports.telegram]`: anyone else gets `Only approvers can answer this.` and the request stays pending, on every run including cron, webhook, `/at` and loop runs. Empty (the default) keeps the behaviour above ([#1133](https://github.com/littlebearapps/untether/issues/1133)). See [Group chat](group-chat.md#only-the-person-who-started-the-run-can-approve-opt-in).
 
 ## Push notifications
 
@@ -152,7 +152,7 @@ Approval-related messages (notifications, button messages) are automatically del
 
 ## Auto-approve configuration
 
-Which tools need approval depends on the permission mode. In plan mode only `ExitPlanMode` and `AskUserQuestion` reach you (in plan-auto and auto, only `AskUserQuestion`); every other request that reaches Untether is auto-approved by Untether, unless Diff preview is on. In Accept edits (and `default`/`manual` set in `untether.toml`), every tool Claude Code would prompt for becomes an Approve / Deny message. Allow rules in your Claude Code settings, or `[engines.claude] allowed_tools`, pre-approve tools in any mode.
+Which tools need approval depends on the permission mode. In plan mode only `ExitPlanMode` and `AskUserQuestion` reach you (in plan-auto and auto, only `AskUserQuestion`); every other request that reaches Untether is auto-approved by Untether, unless Diff preview is on. In Accept edits (and `default`/`manual` set in `untether.toml`), every tool Claude Code would prompt for becomes an Approve / Deny message. Allow rules in your Claude Code settings, or `[engines.claude] allowed_tools`, pre-approve tools in any mode. Untether's own default allowlist (`Bash`, `Read`, `Edit`, `Write`) is not sent in the prompting modes, and in auto only `Read` is sent, so Bash, Edit and Write still ask when Claude Code can't honour auto and runs `default` ([#1577](https://github.com/littlebearapps/untether/issues/1577)).
 
 To change this behaviour, adjust the permission mode. See [Plan mode](plan-mode.md) for details.
 
@@ -193,10 +193,11 @@ A command card shows the exact command that runs (and Codex's reading of it); a 
 "Withdrawn by Codex", and a late tap changes nothing. In group chats, `approval_originator_only` applies as for
 Claude.
 
-**Projects Codex doesn't trust yet.** Ask me and Auto-review need to write in the project. In a project with no
-`[projects."<path>"]` entry in `~/.codex/config.toml`, a writable sandbox would make Codex trust it for this and
-future chats, so Untether runs these read-only and says so. Add the entry yourself to allow writes; Untether never
-trusts a project for you. Codex looks for an entry for the working folder, then for its git repo root, and never a
+**Projects Codex doesn't trust.** Ask me and Auto-review need to write in the project. Unless the project has a
+`trust_level = "trusted"` entry in `~/.codex/config.toml`, Untether runs these read-only and says so: with no entry, a
+writable sandbox would make Codex trust it for this and future chats, and a project marked `trust_level = "untrusted"`
+is one you declined to trust (it used to get a writable sandbox; [#1581](https://github.com/littlebearapps/untether/issues/1581)).
+Add or change the entry yourself to allow writes; Untether never trusts a project for you. Codex looks for an entry for the working folder, then for its git repo root, and never a
 parent folder: a repo nested inside a trusted folder, a linked worktree or a submodule needs its own
 `[projects."<repo root>"] trust_level = "trusted"`. Full auto on app-server follows the same rule.
 

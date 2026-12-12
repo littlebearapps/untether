@@ -268,7 +268,7 @@ Cron and webhook runs only use Ask me when the cron itself sets `permission_mode
 
 **Symptoms:** a `⚠️ Untether's agy plugin (untether-gate) is from another Untether version …` row, questions are skipped, `/steer` queues instead, Ask me is refused and scheduled Antigravity runs are held.
 
-The new Untether version changed the plugin's files, so the copy on the host no longer matches. Run `untether agy-gate install` on the host (no restart needed), then `untether agy-gate status` to check. This happens once after upgrading from a 0.36.1 pre-release (rc1 to rc3).
+The new Untether version changed the plugin's files, so the copy on the host no longer matches. Run `untether agy-gate install` on the host (no restart needed), then `untether agy-gate status` to check. This happens once after upgrading from a 0.36.1 pre-release (rc1 to rc3), and once after upgrading to v0.36.3, which installs plugin version 3 ([#1476](https://github.com/littlebearapps/untether/issues/1476)).
 
 ### Antigravity Ask me: no card for a shell command
 
@@ -623,7 +623,8 @@ Run `untether doctor` to check the voice API key. It doesn't check the transcrip
 2. Check `deny_globs` — files matching these patterns are blocked. The defaults cover `.git/**`, `.env` and `.env.*` files, `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, SSH keys, `.ssh/**`, `.netrc`, `.npmrc`, `.pypirc`, `.dev.vars`, `.aws/credentials`, `credentials.json`, `.git-credentials` and `.pgpass` at any depth, including the project root, whatever their case (see [Security → File transfer deny globs](security.md#file-transfer-deny-globs)). The reply names the rule that matched, for example ``path denied by rule: `**/.env.*` ``. Since v0.36.0 a project-root `.env.example` matches too ([#831](https://github.com/littlebearapps/untether/issues/831)).
 3. A symlink is checked at the path it points to as well, so `cfg.txt → .env` is refused, and the reply adds `(resolves to …)` ([#390](https://github.com/littlebearapps/untether/issues/390))
 4. In group chats, file transfer requires admin or creator status (unless `files.allowed_user_ids` is set)
-5. Check the `uploads_dir` path exists relative to the project root
+5. A file whose name is over 255 bytes is refused with `file name is too long.` before anything is downloaded ([#1578](https://github.com/littlebearapps/untether/issues/1578)); rename it and send it again
+6. Check the `uploads_dir` path exists relative to the project root
 
 ## `/browse` says "No project directory for this chat"
 
@@ -658,6 +659,9 @@ Since v0.36.0 `/browse` only works in a chat bound to a project (`chat_id` under
 7. Look at `debug.log` for incoming request logs
 8. **A cron fired but no run started?** Each trigger first posts a `⏰ Scheduled: cron:<id>` (or `⚡ Trigger: webhook:<id>`) message. If Telegram can't be reached, Untether retries that send after 5 s and 30 s (`triggers.dispatch.send_retry`) and only then gives up (`triggers.dispatch.send_failed`) ([#758](https://github.com/littlebearapps/untether/issues/758)).
 9. **Ran on the wrong engine?** A cron or webhook with a `project` and no `engine` runs on that project's default engine since v0.36.0; before, it used the global default ([#862](https://github.com/littlebearapps/untether/issues/862)). Set `engine` on the trigger to pin it.
+10. **The sender gets `429`?** Past the failed-auth budget, a request with a wrong credential gets `429` (`triggers.webhook.auth_failed_over_limit`); a correct one is still accepted, so fix the sender's secret ([#1596](https://github.com/littlebearapps/untether/issues/1596)).
+11. **An `auth = "none"` webhook stays refused after you made the server private?** Removing `[triggers.server] exposed = true` needs a restart ([#1585](https://github.com/littlebearapps/untether/issues/1585)).
+12. **A `file_write` or upload webhook is refused?** Since v0.36.3 webhook writes refuse agent config, shell start-up files, Untether's config and secret files, and a payload value can't add a subpath; point the webhook at another path ([#1584](https://github.com/littlebearapps/untether/issues/1584)). See [Triggers reference](../reference/triggers/triggers.md).
 
 ## Config change didn't take effect
 
@@ -692,7 +696,7 @@ Since v0.36.0 `/browse` only works in a chat bound to a project (`chat_id` under
 
 A follow-up waits for the current Claude turn to finish; it isn't mixed into a turn that's still running. Since v0.36.0, if the session is still open (for example, background tasks are running after the reply), the message goes into **that same session** as soon as the turn ends, usually within seconds, even while the background tasks keep going ([#776](https://github.com/littlebearapps/untether/issues/776), [#647](https://github.com/littlebearapps/untether/issues/647)). If the session is sitting idle between turns, the message goes in straight away and its card shows no queued note ([#1154](https://github.com/littlebearapps/untether/issues/1154)); when it has to wait behind a turn that hasn't started yet, the notice reads `⏳ Queued — sent as soon as Claude's current turn ends (background tasks keep running).` ([#781](https://github.com/littlebearapps/untether/issues/781)). With `[watchdog] live_sessions = false` the follow-up really does wait for the background work, and the notice says `⏳ Queued behind the previous run's N background task(s) — starts when they finish …` instead. If you see `⚠️ The session ended before this message ran — please send it again`, the session closed before your message started; resend it. If a queue is genuinely stuck, `/cancel` and resend.
 
-Codex on the app-server transport and Antigravity with `[antigravity] live_sessions = true` keep their session open between messages too, so a follow-up sent while they're idle goes straight in. To mix a message into a turn that's still running, use `/steer` (see [Steer follow-ups](steer-follow-ups.md)).
+Codex on the app-server transport and Antigravity with `[antigravity] live_sessions = true` keep their session open between messages too, so a follow-up sent while they're idle goes straight in. To mix a message into a turn that's still running, use `/steer` (see [Steer follow-ups](steer-follow-ups.md)). A message that names a session id (a typed or quoted resume line) last run from another chat or topic always queues, with a notice, and runs as its own resume once that session's process has closed ([#1591](https://github.com/littlebearapps/untether/issues/1591)).
 
 ## Messages arrive after the run finished (🔔 / 📡 / ⏰)
 
@@ -846,6 +850,7 @@ Budgets are checked when a result arrives, so on their own they alert rather tha
 2. Check **bot privacy mode** in BotFather: send `/setprivacy` to @BotFather and select your bot. Set to "Disable" so the bot can see all messages (not just commands and @mentions).
 3. Check `allowed_user_ids` — group members not in the list are ignored. (As of v0.35.3 the list is required at startup unless `allow_any_user = true` is set — see [security.md](security.md#restrict-access).)
 4. If using topics, make sure the bot has "Manage Topics" permission.
+5. A command addressed to another bot (`/cancel@other_bot`) is ignored on purpose; use this bot's name or a bare command ([#1590](https://github.com/littlebearapps/untether/issues/1590)).
 
 ## macOS and Linux credential differences
 

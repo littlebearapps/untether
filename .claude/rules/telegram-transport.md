@@ -123,6 +123,9 @@ The replied-to message (or the user's selected quote, which wins) is appended to
 `append_reply_context()` (`telegram/reply_context.py`) **after** directive, engine and resume parsing, as escaped,
 bounded (`REPLY_CONTEXT_MAX_CHARS`) reference data inside `<telegram_reply_context>`. Resume-footer routing lines are
 removed first (`strip_reply_routing_lines`). Never let reply or quote text reach the routing parsers.
+Only a reply to this bot's own message (`reply_is_from_self`, matched by bot id, never username) may route a run's project,
+branch or resume session (#1583); any other author's text is reference data only. A `/cmd@other_bot` is dropped in
+groups before dispatch (#1590).
 
 ## Plan outline rendering
 

@@ -462,5 +462,5 @@ A minimal TOML config for Claude Code:
     ```
 
 Untether only maps these keys to Claude Code CLI flags; other options should be configured in Claude Code settings.
-If `allowed_tools` is omitted, Untether defaults to `["Bash", "Read", "Edit", "Write"]`.
+If `allowed_tools` is omitted, Untether defaults to `["Bash", "Read", "Edit", "Write"]`, except that prompting modes (`default`, `manual`, `acceptEdits`) send no allowlist and `auto` sends only `Read` ([#1577](https://github.com/littlebearapps/untether/issues/1577)). An `allowed_tools` you set is sent as written, in every mode, and pre-approves those tools.
 When `use_api_billing` is false (default), Untether strips `ANTHROPIC_API_KEY` from the Claude Code subprocess environment to prefer subscription billing.
