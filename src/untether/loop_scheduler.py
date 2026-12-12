@@ -365,7 +365,7 @@ def _register(
     if existing is not None:
         logger.debug(
             "loop.register_duplicate",
-            token=existing,
+            loop=existing,
             tool_use_id=tool_use_id,
             kind=kind,
         )
@@ -406,7 +406,7 @@ def _register(
     _TASK_GROUP.start_soon(_arm_timer, token, entry.generation)
     logger.info(
         "loop.scheduled",
-        token=token,
+        loop=token,
         kind=kind,
         chat_id=chat_id,
         session=session_id,
@@ -522,7 +522,7 @@ def cancel_by_token(token: str, *, reason: str = "user_cancel") -> bool:
     _persist()
     logger.info(
         "loop.cancelled",
-        token=token,
+        loop=token,
         chat_id=entry.chat_id,
         session=entry.resume_token,
         reason=reason,
@@ -546,7 +546,7 @@ def _log_foreign(
 ) -> None:
     logger.warning(
         "loop.cron_delete_foreign_token",
-        token=token,
+        loop=token,
         session=session_id,
         chat_id=chat_id,
         owner_chat_id=entry.chat_id,
@@ -869,7 +869,7 @@ async def _fire(token: str) -> None:
     if _IS_CHAT_BUSY is not None and _IS_CHAT_BUSY(entry.chat_id):
         logger.warning(
             "loop.iteration_skipped_previous_running",
-            token=token,
+            loop=token,
             chat_id=entry.chat_id,
             iteration=entry.iteration_count + 1,
         )
@@ -959,7 +959,7 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
         ):
             logger.info(
                 "loop.live_session_closed_for_fire",
-                token=token,
+                loop=token,
                 session=session_id,
                 iteration=entry.iteration_count + 1,
             )
@@ -969,7 +969,7 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
         if deadline is not None and time.monotonic() + interval >= deadline:
             logger.info(
                 "loop.iteration_skipped_session_busy",
-                token=token,
+                loop=token,
                 session=session_id,
                 iteration=entry.iteration_count + 1,
             )
@@ -979,7 +979,7 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
             deferred_logged = True
             logger.debug(
                 "loop.fire_deferred_session_busy",
-                token=token,
+                loop=token,
                 session=session_id,
                 kind=entry.kind,
                 retry_s=interval,
@@ -1012,14 +1012,14 @@ async def _spawn_loop_iteration(entry: _LoopEntry) -> bool:
     except Exception as exc:  # noqa: BLE001
         logger.error(
             "loop.notify_failed",
-            token=entry.token,
+            loop=entry.token,
             chat_id=entry.chat_id,
             error=str(exc),
             error_type=exc.__class__.__name__,
         )
         return False
     if notify_ref is None:
-        logger.error("loop.notify_failed", token=entry.token, chat_id=entry.chat_id)
+        logger.error("loop.notify_failed", loop=entry.token, chat_id=entry.chat_id)
         return False
     fire_prompt = entry.prompt
     if fire_prompt == "<<autonomous-loop-dynamic>>":
@@ -1030,7 +1030,7 @@ async def _spawn_loop_iteration(entry: _LoopEntry) -> bool:
     )
     logger.info(
         "loop.firing",
-        token=entry.token,
+        loop=entry.token,
         iteration=iteration,
         session=entry.resume_token,
         kind=entry.kind,
@@ -1052,7 +1052,7 @@ async def _spawn_loop_iteration(entry: _LoopEntry) -> bool:
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "loop.fired_failed",
-            token=entry.token,
+            loop=entry.token,
             iteration=iteration,
             error=str(exc),
             error_type=exc.__class__.__name__,
@@ -1061,7 +1061,7 @@ async def _spawn_loop_iteration(entry: _LoopEntry) -> bool:
     entry.iteration_count = iteration
     logger.info(
         "loop.fired_ok",
-        token=entry.token,
+        loop=entry.token,
         iteration=iteration,
         session=entry.resume_token,
     )
@@ -1108,7 +1108,7 @@ def _expire(entry: _LoopEntry, *, reason: str) -> None:
     _persist()
     logger.info(
         "loop.expired",
-        token=entry.token,
+        loop=entry.token,
         chat_id=entry.chat_id,
         session=entry.resume_token,
         reason=reason,
@@ -1178,7 +1178,7 @@ async def _send_expiry_notice(entry: _LoopEntry, reason: str) -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "loop.expiry_notice_failed",
-            token=entry.token,
+            loop=entry.token,
             chat_id=entry.chat_id,
             reason=reason,
             error=str(exc),

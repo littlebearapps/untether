@@ -30,7 +30,7 @@ from .model import (
     UntetherEvent,
 )
 from .utils.env_policy import apply_run_env
-from .utils.error_display import redact_url_secrets
+from .utils.error_display import redact_error_secrets
 from .utils.paths import get_run_base_dir, get_run_context
 from .utils.streams import drain_stderr, iter_bytes_lines
 from .utils.subprocess import (
@@ -596,7 +596,8 @@ def _stderr_excerpt(lines: list[str] | None, max_chars: int = 300) -> str | None
     text = "\n".join(lines)
     if len(text) > max_chars:
         text = text[:max_chars] + "…"
-    return _sanitise_stderr(text)
+    # #1599: stderr can echo ``--api-key <value>`` or an env dump.
+    return _sanitise_stderr(redact_error_secrets(text))
 
 
 def _session_label(
@@ -968,8 +969,9 @@ class JsonlSubprocessRunner(BaseRunner):
         note_id = self.next_note_id(state)
         # #1151: a warning / error row is engine text shown on the progress
         # card (Codex's ``error`` event is the API-error JSON) — mask URL
-        # userinfo and query values, as on the final error card.
-        message = redact_url_secrets(message)
+        # userinfo, query values and credential shapes, as on the final error
+        # card (#1599).
+        message = redact_error_secrets(message)
         action = Action(
             id=note_id,
             kind="warning",

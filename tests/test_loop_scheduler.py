@@ -1699,7 +1699,7 @@ class TestExpireWakeupsForSession:
                 assert tokens == {other, cron}
                 assert loop_scheduler.next_fire_for_session("sess-cap") is not None
                 expired = [e for e in logs if e["event"] == "loop.expired"]
-                assert [(e["token"], e["reason"]) for e in expired] == [
+                assert [(e["loop"], e["reason"]) for e in expired] == [
                     (mine, "wake_cap")
                 ]
                 # Persisted: the expired wake-up is gone from the state file.
@@ -1992,7 +1992,7 @@ class TestExpiryNotice:
                     await anyio.wait_all_tasks_blocked()
                 failed = [e for e in logs if e["event"] == "loop.expiry_notice_failed"]
                 assert len(failed) == 1
-                assert failed[0]["token"] == entry.token
+                assert failed[0]["loop"] == entry.token
                 assert failed[0]["reason"] == "max_iterations"
                 assert failed[0]["error_type"] == "RuntimeError"
                 assert entry.token not in loop_scheduler._PENDING_BY_TOKEN

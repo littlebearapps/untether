@@ -175,7 +175,7 @@ def schedule_delayed_run(
     logger.info(
         "at.scheduled",
         chat_id=chat_id,
-        token=token,
+        at=token,
         delay_s=delay_s,
         engine=engine_override,
         project=context.project if context is not None else None,
@@ -192,7 +192,7 @@ async def _run_delayed(token: str) -> None:
         try:
             await anyio.sleep(entry.delay_s)
         except anyio.get_cancelled_exc_class():
-            logger.info("at.cancelled", chat_id=entry.chat_id, token=token)
+            logger.info("at.cancelled", chat_id=entry.chat_id, at=token)
             _PENDING.pop(token, None)
             raise
         entry.fired = True
@@ -220,19 +220,19 @@ async def _run_delayed(token: str) -> None:
         logger.error(
             "at.notify_failed",
             chat_id=entry.chat_id,
-            token=token,
+            at=token,
             error=str(exc),
             error_type=exc.__class__.__name__,
         )
         return
     if notify_ref is None:
-        logger.error("at.notify_failed", chat_id=entry.chat_id, token=token)
+        logger.error("at.notify_failed", chat_id=entry.chat_id, at=token)
         return
 
     logger.info(
         "at.firing",
         chat_id=entry.chat_id,
-        token=token,
+        at=token,
         delay_s=entry.delay_s,
         engine=entry.engine_override,
         project=entry.context.project if entry.context is not None else None,
@@ -255,7 +255,7 @@ async def _run_delayed(token: str) -> None:
         logger.error(
             "at.run_failed",
             chat_id=entry.chat_id,
-            token=token,
+            at=token,
             error=str(exc),
             error_type=exc.__class__.__name__,
         )

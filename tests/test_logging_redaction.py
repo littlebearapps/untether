@@ -69,7 +69,8 @@ class TestRedactEventDict:
         }
         out = _redact_event_dict(None, "info", ed)
         assert "sk-proj-aaa" not in out["details"]["api_key"]
-        assert "[REDACTED_KEY]" in out["details"]["api_key"]
+        # #1599: masked whole by its key name
+        assert out["details"]["api_key"] == "[REDACTED]"
 
     def test_redacts_list_items(self) -> None:
         ed = {
@@ -400,3 +401,572 @@ def test_traceback_omits_locals_and_is_redacted(
     assert not any(
         line.startswith('{"event": "approval.ingress"') for line in out.splitlines()
     )
+
+
+# #1599: one pattern set for the log and the card / export redactors.
+# Fake values, built at runtime so no literal looks like a live credential.
+_F = "FAKE" * 6
+_SECRET_CORPUS = {
+    "anthropic api key": ("Invalid key sk-ant-api03-" + _F, _F),
+    "anthropic oauth json": ('{"ANTHROPIC_API_KEY":"sk-ant-oat01-' + _F + '"}', _F),
+    "openrouter": ("key sk-or-v1-" + _F.lower(), _F.lower()),
+    "openai project": ("sk-proj-" + _F + "_x", _F),
+    "cli flag": ("node mcp.js --api-key s3cr3t" + _F, _F),
+    "cli flag token": ("gh --auth-token " + _F + "9", _F),
+    "x-api-key json": ('{"headers":{"X-Api-Key":"abc' + _F + '"}}', _F),
+    "telegram": ("bot token 123456789:AAH" + _F + "xyzabcdf", _F),
+    "telegram url-encoded": ("https://h/x/bot123456789%3AAAH" + _F + "/getMe", _F),
+    "github pat": ("github_pat_11ABC" + _F + "_abc", _F),
+    "github classic": ("ghp_" + _F + "abcdefghijkl", _F),
+    "authorization basic": ("Authorization: Basic dXNl" + _F + "==", _F),
+    "bearer": ("sending Bearer abc" + _F + " upstream", _F),
+    "groq": ("gsk_" + _F + "abcdef", _F),
+    "gitlab": ("glpat-" + _F, _F),
+    "slack": ("xoxb-1234567890-" + _F, _F),
+    "npm": ("npm_" + _F + "abcdefgh", _F),
+    "aws access key id": ("AKIA" + "IOSFODNN7EXAMPLE" + " in use", "IOSFODNN7EXAMPLE"),
+    "aws secret by name": ("aws_secret_access_key=wJalr/" + _F, _F),
+    "env dump": ("GROQ_API_KEY=live" + _F + " CLOUDFLARE_API_TOKEN=cf" + _F, _F),
+    "oauth camelCase": ('{"accessToken":"a' + _F + '","refreshToken":"r1"}', _F),
+    "id token": ('{"idToken": "x' + _F + '"}', _F),
+    "jwt": ("got eyJhbGciOiJIUzI1NiJ9." + _F + " back", _F),
+    "numeric password": ("password=73519842", "73519842"),
+    "url userinfo": ("fetch https://alice:" + _F + "@h.example/v1", _F),
+    "url query": ("https://h.example/cb?code=" + _F + "&x=1", _F),
+}
+# Ordinary text both redactors must leave alone.
+_PLAIN_CORPUS = [
+    "session 0f8b6c1e-3a2d-4c5b-9e7f-1a2b3c4d5e6f resumed",
+    "commit 25739248c1a4e5f60718293a4b5c6d7e8f901234 on dev",
+    "/home/u/project/.worktrees/feature-x/file.py",
+    "usage.total_tokens=52000 max_token=4096 token_count=3",
+    "Invalid bearer token",
+    "use --token to authenticate",
+    "thread_abc123 finished in 12.5s",
+    "risk-assessment-framework-document",
+]
+
+
+@pytest.mark.parametrize("name", sorted(_SECRET_CORPUS))
+def test_both_redactors_mask_every_shape(name: str) -> None:
+    from untether.utils.error_display import redact_error_secrets, user_safe_error
+
+    text, secret = _SECRET_CORPUS[name]
+    for redactor in (_redact_text, redact_error_secrets):
+        assert secret not in redactor(text), (redactor.__name__, text)
+    assert secret not in user_safe_error(text, fallback="x", max_chars=500)
+
+
+@pytest.mark.parametrize("text", _PLAIN_CORPUS)
+def test_both_redactors_keep_ordinary_text(text: str) -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    assert _redact_text(text) == text
+    assert redact_error_secrets(text) == text
+
+
+def test_mode_specific_ordinary_text() -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    # A card keeps a ``file:line:`` reference (a bot id has 6+ digits); the
+    # log masks it, as it always did.
+    ref = "see src/untether/runner_bridge.py:8734:shown_error_line_value"
+    assert redact_error_secrets(ref) == ref
+    # The log reads ``token: expired`` as prose; a card masks every pair, as
+    # it always did.
+    assert _redact_text("token: expired") == "token: expired"
+    assert redact_error_secrets("token: expired") == "token: [secret]"
+
+
+def test_each_redactor_keeps_its_marker() -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    text = "key sk-ant-api03-" + _F
+    assert _redact_text(text) == "key [REDACTED_KEY]"
+    assert redact_error_secrets(text) == "key [secret]"
+    # idempotent: a second pass leaves the markers alone
+    assert redact_error_secrets(redact_error_secrets("token=" + _F)) == (
+        "token=[secret]"
+    )
+
+
+def test_log_masks_values_under_secret_keys_and_other_containers() -> None:
+    class _Obj:
+        def __str__(self) -> str:
+            return "cfg api_key=" + _F
+
+    out = _redact_event_dict(
+        None,
+        "info",
+        {
+            "event": "x",
+            "env": {"OPENAI_API_KEY": "plain" + _F, "PATH": "/usr/bin"},
+            "creds": {"accessToken": "a1", "max_tokens": "4096"},
+            "frozen": frozenset({"token=" + _F}),
+            "obj": _Obj(),
+            "count": 3,
+            "path": None,
+        },
+    )
+    assert out["env"] == {"OPENAI_API_KEY": "[REDACTED]", "PATH": "/usr/bin"}
+    assert out["creds"] == {"accessToken": "[REDACTED]", "max_tokens": "4096"}
+    assert out["frozen"] == frozenset({"token=[REDACTED]"})
+    assert out["obj"] == "cfg api_key=[REDACTED]"
+    assert out["count"] == 3 and out["path"] is None
+
+
+def test_agy_redactor_uses_the_shared_shapes() -> None:
+    from untether.utils.antigravity_redact import redact_agy_text
+
+    out = redact_agy_text("failed with sk-ant-api03-" + _F + " and ghp_" + _F)
+    assert _F not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sk-" + "a" * 200_000,
+        "--api-key " * 20_000,
+        "--a-" * 50_000 + "token",
+        "token" + "=" * 200_000,
+        "123456789:" * 20_000,
+        "Authorization: " * 13_000,
+        "Bearer " * 28_000,
+        "api_key" * 28_000 + "=",
+        "eyJ" + "a." * 100_000,
+        "xoxb-" + "1-" * 100_000,
+        "accessToken" * 18_000,
+        "token=" + "a[" * 100_000,
+        "token=" + "[REDACTED]" * 20_000,
+        "task-sk-" * 25_000,
+    ],
+)
+def test_shared_redaction_stays_linear(text: str) -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    for redactor in (_redact_text, redact_error_secrets):
+        start = time.perf_counter()
+        redactor(text)
+        assert time.perf_counter() - start < 0.5, redactor.__name__
+
+
+# #1599 review: the shared set never masks less than the redactor it replaced.
+# Frozen copies of the v0.36.3-dev token patterns (``origin/dev`` cfd1dd54)
+# are the reference; each new redactor must remove every value its old one did.
+import re as _re  # noqa: E402
+
+_OLD_CARD_RE = _re.compile(
+    r"(?i)\b(?:"
+    r"sk-[A-Za-z0-9_-]{16,}"
+    r"|bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|token|password)"
+    r"\s*[:=]\s*[^\s,'\"}\]]+"
+    r")"
+)
+_OLD_MARKER_VALUE_RE = _re.compile(r"[:=]\s*\[REDACTED")
+
+
+def _old_card(text: str) -> str:
+    from untether.utils.error_display import redact_url_secrets
+
+    return _OLD_CARD_RE.sub(
+        lambda m: m.group(0) if _OLD_MARKER_VALUE_RE.search(m.group(0)) else "[secret]",
+        redact_url_secrets(text),
+    )
+
+
+def _old_log(text: str) -> str:
+    def credential(v: str) -> bool:
+        return not v.startswith("[REDACTED") and not (v.isalpha() and len(v) < 16)
+
+    def auth(m: _re.Match[str]) -> str:
+        if m.group(3).startswith("[REDACTED") or (
+            m.group(2) is None and not credential(m.group(3))
+        ):
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2) or ''}[REDACTED]"
+
+    def pair(m: _re.Match[str]) -> str:
+        name, sep, sep_char, value = m.groups()
+        if (
+            value.startswith("[REDACTED")
+            or value.lower() in {"none", "null", "true", "false", "***"}
+            or value.isdigit()
+            or (sep_char == ":" and not credential(value))
+        ):
+            return m.group(0)
+        return f"{name}{sep}[REDACTED]"
+
+    for pattern, repl in (
+        (r"bot\d+:[A-Za-z0-9_-]+", "bot[REDACTED]"),
+        (r"\b\d+:[A-Za-z0-9_-]{10,}\b", "[REDACTED_TOKEN]"),
+        (r"\bsk-proj-[A-Za-z0-9_-]{20,}\b", "[REDACTED_KEY]"),
+        (r"\bsk-[A-Za-z0-9]{20,}\b", "[REDACTED_KEY]"),
+        (r"\b(ghp_|ghs_|gho_|github_pat_)[A-Za-z0-9_]{10,}\b", "[REDACTED_TOKEN]"),
+        (r"\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*){0,2}", "[REDACTED_JWT]"),
+    ):
+        text = _re.sub(pattern, repl, text)
+    text = _re.sub(
+        r"(?i)\b(authorization\s*[:=]\s*)(?:((?:bearer|basic|token|digest)\s*[:=]?\s*))?"
+        r"([^\s\"',;}\]]+)",
+        auth,
+        text,
+    )
+    text = _re.sub(
+        r"(?i)\b(bearer(?:\s+|\s*[:=]\s*))([A-Za-z0-9._~+/=-]+)",
+        lambda m: f"{m.group(1)}[REDACTED]" if credential(m.group(2)) else m.group(0),
+        text,
+    )
+    return _re.sub(
+        r"(?i)(?<![A-Za-z0-9])(api[-_]?key|token|secret|password|passwd)"
+        r"([\"']?\s*([=:])\s*[\"']?)([^\s\"',;&}\])]+)",
+        pair,
+        text,
+    )
+
+
+_REGRESSION_CORPUS = [
+    "password=abc;def&ghi)jkl",
+    "token=a1b2;c3d4",
+    "api_key=xyz(123)",
+    "secret: expired",
+    "token: hunter",
+    "password: hunter",
+    "Bearer abcdefgh",
+    "Bearer abcdefghij then",
+    "bearer token expired",
+    "auth_token=123456",
+    "access_token: 987654321",
+    "session_token=424242",
+    "token=123456",
+    "secret=None",
+    "token=true",
+    "SK-ANT-API03-ABCDEFGHIJKLMNOPQRS",
+    "12345:ABCDEFGHIJKLmnop",
+    "bot123:ABC_def-ghi",
+    "Authorization: Basic Zm9vOmJhcg== ; next",
+    "Authorization: abc123def",
+    "x token=[REDACTED] y",
+    "password=actual-secret[REDACTED]",
+    "https://h/x?token=abcdef123456&x=1",
+    "ghp_ABCDEFGHIJ1234567890abcdef",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig",
+    "ok text with no secrets, max_token=4096",
+]
+_WORD_RE = _re.compile(r"[A-Za-z0-9_\-.+/=~;&()]{3,}")
+
+
+# The old card replaced the key name too; a name is not a secret.
+_NAME_RE = _re.compile(
+    r"(?i)(?:api[_-]?key|(?:access|auth|session)[_-]?token|secret|token"
+    r"|password|passwd|bearer|authorization)[:=]?"
+)
+
+
+def _removed(raw: str, out: str) -> set[str]:
+    return {
+        w for w in _WORD_RE.findall(raw) if w not in out and not _NAME_RE.fullmatch(w)
+    }
+
+
+# #1599 review 2: no over-redaction of operator fields.
+_SK_ANT = "sk-ant-api03-" + _F
+
+
+def test_by_key_rule_keeps_operator_fields() -> None:
+    out = _redact_event_dict(
+        None,
+        "info",
+        {
+            "event": "runner.completed",
+            "token_delta_source": "engine_run",
+            "token_source": "ledger",
+            "token_engine": "codex",
+            "token_fingerprint": "abc123def456",
+            "resume_token": "0f8b6c1e-3a2d-4c5b-9e7f-1a2b3c4d5e6f",
+            "credentials_path": "/home/u/.aws/credentials",
+            "loop": "ut_loop_1a2b3c4d",
+            "input_tokens": 1234,
+            "cost_usd": 0.12,
+        },
+    )
+    assert out["token_delta_source"] == "engine_run"
+    assert out["token_source"] == "ledger"
+    assert out["token_engine"] == "codex"
+    assert out["token_fingerprint"] == "abc123def456"
+    assert out["resume_token"] == "0f8b6c1e-3a2d-4c5b-9e7f-1a2b3c4d5e6f"
+    assert out["credentials_path"] == "/home/u/.aws/credentials"
+    assert out["loop"] == "ut_loop_1a2b3c4d"
+    # a real secret shape under a descriptor key is still masked by pattern
+    masked = _redact_event_dict(None, "info", {"token_source": _SK_ANT})
+    assert _F not in masked["token_source"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "token",
+        "bot_token",
+        "access_token",
+        "accessToken",
+        "api_key",
+        "client_secret",
+        "password",
+        "Authorization",
+        "X-Api-Key",
+    ],
+)
+def test_credential_keys_still_masked_whole(key: str) -> None:
+    out = _redact_event_dict(None, "info", {"event": "x", key: "plainvalue"})
+    assert out[key] == "[REDACTED]"
+
+
+def test_token_counts_kept_in_both_modes() -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    line = (
+        "runner.completed engine=claude input_token=1234 output_token=56"
+        " cache_read_input_token=100 max_token=4096 num_turns=3"
+    )
+    assert _redact_text(line) == line
+    assert redact_error_secrets(line) == line
+    for text in ("password=73519842", "auth_token=123456", "client_secret=424242"):
+        assert _redact_text(text).endswith("=[REDACTED]"), text
+        assert redact_error_secrets(text).endswith("=[secret]"), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["job task-sk-0123456789abcdef0 done", "model sk-learn-model-version-123"],
+)
+def test_log_keeps_hyphenated_sk_ids(text: str) -> None:
+    assert _redact_text(text) == text
+
+
+def test_card_keeps_epoch_pairs_but_masks_a_bot_token() -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    epochs = "window 1735689600:1735689700:1735689800 elapsed"
+    assert redact_error_secrets(epochs) == epochs
+    token = "123456789:AAH" + "x" * 32
+    assert redact_error_secrets(f"bot {token} x") == "bot [secret] x"
+
+
+def test_stderr_excerpt_redacts_before_sanitising() -> None:
+    from untether.runner import _stderr_excerpt
+
+    out = _stderr_excerpt(["fatal: token=https://h.example/x?a=b failed"])
+    assert out is not None and "]]" not in out and "h.example" not in out
+
+
+# A frozen copy of this PR's first commit (672dc0c0) pattern set: both paths
+# ran it, the card with ``[secret]`` and no stricter card mode.
+def _first(text: str, marker: str | None = None) -> str:
+    m = marker or "[REDACTED]"
+
+    def credential(v: str) -> bool:
+        return not v.startswith(("[REDACTED", "[secret", "[redacted")) and not (
+            v.isalpha() and len(v) < 16
+        )
+
+    def auth(x: _re.Match[str]) -> str:
+        if x.group(3).startswith(("[REDACTED", "[secret")) or (
+            x.group(2) is None and not credential(x.group(3))
+        ):
+            return x.group(0)
+        return f"{x.group(1)}{x.group(2) or ''}{m}"
+
+    def flag(x: _re.Match[str]) -> str:
+        return f"{x.group(1)}{m}" if credential(x.group(2)) else x.group(0)
+
+    def pair(x: _re.Match[str]) -> str:
+        name, sep, sep_char, value = x.groups()
+        if (
+            value.startswith(("[REDACTED", "[secret", "[redacted"))
+            or value.lower() in {"none", "null", "true", "false", "***"}
+            or (value.isdigit() and name.lower().endswith("token"))
+            or (sep_char == ":" and not credential(value))
+        ):
+            return x.group(0)
+        return f"{name}{sep}{m}"
+
+    for pattern, repl in (
+        (r"bot\d+(?::|%3[Aa])[A-Za-z0-9_-]+", f"bot{m}" if marker is None else m),
+        (r"\b\d{6,}(?::|%3[Aa])[A-Za-z0-9_-]{10,}\b", marker or "[REDACTED_TOKEN]"),
+        (r"\bsk-[A-Za-z0-9_-]{16,}", marker or "[REDACTED_KEY]"),
+        (
+            r"\b(?:(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{10,}|gsk_[A-Za-z0-9]{20,}"
+            r"|glpat-[A-Za-z0-9_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}"
+            r"|npm_[A-Za-z0-9]{30,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b",
+            marker or "[REDACTED_TOKEN]",
+        ),
+        (
+            r"\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*){0,2}",
+            marker or "[REDACTED_JWT]",
+        ),
+    ):
+        text = _re.sub(pattern, repl, text)
+    text = _re.sub(
+        r"(?i)\b(authorization\s*[:=]\s*)(?:((?:bearer|basic|token|digest)\s*[:=]?\s*))?"
+        r"([^\s\"',;}\]]+)",
+        auth,
+        text,
+    )
+    text = _re.sub(r"(?i)\b(bearer(?:\s+|\s*[:=]\s*))([A-Za-z0-9._~+/=-]+)", flag, text)
+    text = _re.sub(
+        r"(?i)(?<![\w-])(--(?:[a-z0-9]+-){0,4}"
+        r"(?:api-?key|access-?key|token|secret|password|passwd)\s+)([^\s\"'-][^\s\"']*)",
+        flag,
+        text,
+    )
+    return _re.sub(
+        r"(?i)(?<![A-Za-z0-9])(api[-_]?key|access[-_]?key|private[-_]?key"
+        r"|(?:access|refresh|id|auth|session)?[-_]?token"
+        r"|secret(?:[-_]?(?:access[-_]?)?key)?|password|passwd)"
+        r"([\"']?\s*([=:])\s*[\"']?)([^\s\"',;&}\])]+)",
+        pair,
+        text,
+    )
+
+
+def _first_log(text: str) -> str:
+    return _first(text)
+
+
+def _first_card(text: str) -> str:
+    from untether.utils.error_display import redact_url_secrets
+
+    return _first(redact_url_secrets(text), "[secret]")
+
+
+_REGRESSION_CORPUS += [
+    "password=ab[cdefghijklmnop more",
+    "secret=x[y]z[0123456789abcdef",
+    "key %3Dsk-ant-api03-" + "Q" * 24,
+    "cfg =sk-ant-api03-" + "Q" * 24,
+    "line\nsk-ant-api03-" + "Q" * 24,
+    "new sk-newvendor-" + "Z" * 24,
+    "bare sk-" + "a1" * 10,
+    "classic sk-abcdefghij1234567890ABCDEF",
+    "short sk-abcdefghijklmnop12",
+]
+
+
+@pytest.mark.parametrize("text", _REGRESSION_CORPUS)
+def test_shared_set_masks_at_least_what_each_old_redactor_did(text: str) -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    for old, new in (
+        (_old_log, _redact_text),
+        (_old_card, redact_error_secrets),
+        (_first_log, _redact_text),
+        (_first_card, redact_error_secrets),
+    ):
+        new_out = new(text)
+        kept = {w for w in _removed(text, old(text)) if w in new_out}
+        assert not kept, (old.__name__, text, new_out)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "key %3Dsk-ant-api03-" + "Q" * 24,
+        "cfg =sk-ant-api03-" + "Q" * 24,
+        "line\nsk-ant-api03-" + "Q" * 24,
+        "new sk-newvendor-" + "Z" * 24,
+    ],
+)
+def test_sk_keys_masked_in_any_left_context(text: str) -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    for redactor in (_redact_text, redact_error_secrets):
+        out = redactor(text)
+        assert "Q" * 24 not in out and "Z" * 24 not in out, (redactor.__name__, out)
+
+
+def test_card_value_keeps_a_lone_bracket_inside() -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    out = redact_error_secrets("password=ab[cdefghijklmnop more")
+    assert out == "password=[secret] more"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "secret_key",
+        "token_value",
+        "api_key_hash",
+        "access_token_value",
+        "password_hash",
+        "credentials_json",
+        "bot_token",
+        "GITHUB_TOKEN",
+    ],
+)
+def test_by_key_masks_every_key_the_first_commit_did(key: str) -> None:
+    from untether.logging import SECRET_KEY_NAME_RE
+
+    assert SECRET_KEY_NAME_RE.search(key)  # the first commit's rule
+    out = _redact_event_dict(None, "info", {"event": "x", key: "plainvalue"})
+    assert out[key] == "[REDACTED]"
+
+
+# Every key some earlier commit of this branch masked by key: 672dc0c0 used
+# SECRET_KEY_NAME_RE, d601cba1 an end-anchored camelCase / any-separator rule
+# (``authorization`` as a suffix too). The rule must stay their union, minus
+# the descriptor allowlist, so a future narrowing fails here.
+_EARLIER_BY_KEY = [
+    "secret_key",
+    "token_value",
+    "api_key_hash",
+    "access_token_value",
+    "password_hash",
+    "credentials_json",
+    "bot_token",
+    "GITHUB_TOKEN",
+    "OPENAI_API_KEY",
+    "X-Api-Key",
+    "clientSecret",
+    "githubToken",
+    "dbPassword",
+    "accessToken",
+    "secretAccessKey",
+    "Authorization",
+    "proxy_authorization",
+    "Proxy-Authorization",
+    "x-authorization",
+    "proxyAuthorization",
+    "client_secret",
+    "password",
+    "token",
+]
+
+
+@pytest.mark.parametrize("key", _EARLIER_BY_KEY)
+def test_by_key_masks_at_least_what_each_earlier_commit_did(key: str) -> None:
+    out = _redact_event_dict(None, "info", {"event": "x", key: "plainvalue"})
+    assert out[key] == "[REDACTED]", key
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "token_source",
+        "token_delta_source",
+        "token_engine",
+        "token_fingerprint",
+        "token_len",
+        "token_count",
+        "credentials_path",
+        "credentials_file",
+        "private_key_path",
+        "resume_token",
+    ],
+)
+def test_by_key_allowlist_keeps_descriptor_values(key: str) -> None:
+    out = _redact_event_dict(None, "info", {"event": "x", key: "engine_run"})
+    assert out[key] == "engine_run"
+    # still pattern-redacted
+    masked = _redact_event_dict(None, "info", {key: _SK_ANT})
+    assert _F not in masked[key]

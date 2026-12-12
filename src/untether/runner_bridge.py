@@ -10345,7 +10345,7 @@ async def handle_message(
             # card gets the shared stderr sanitiser (#1033: URLs incl. their
             # query string, then absolute paths). The log keeps the raw text.
             # #1439: and credential-shaped tokens masked, as on the final card.
-            err_body = redact_error_secrets(_sanitise_stderr(raw_err))
+            err_body = _sanitise_stderr(redact_error_secrets(raw_err))
             if hint:
                 err_body = f"\N{ELECTRIC LIGHT BULB} {hint}\n\n```\n{err_body}\n```"
             else:

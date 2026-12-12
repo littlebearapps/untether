@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import re
 
+from ..logging import redact_secrets
+
 _MAX_CHARS = 16384
 
 # CSI, OSC (BEL- or ST-terminated), then any other escape / control char
@@ -190,4 +192,6 @@ def redact_agy_text(text: str) -> str:
     text = _GOOGLE_TOKEN_RE.sub("[redacted]", text)
     text = _QUERY_RUN_RE.sub("[redacted]", text)
     text = _redact_pairs(text)
+    # #1599: the vendor and generic shapes shared with the log / card redactors.
+    text = redact_secrets(text, marker="[redacted]")
     return _sanitise_stderr(text)
