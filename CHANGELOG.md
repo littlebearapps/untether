@@ -1,5 +1,11 @@
 # changelog
 
+## v0.36.3 (unreleased)
+
+### fixes
+
+- **security(telegram):** `/auth codex` now works only in a private chat with the bot (a group gets "run it in a private chat with the bot" and nothing starts), needs a group admin as a second check, and runs `codex login` with the same filtered environment as Codex runs instead of Untether's whole service environment. The sign-in is host-wide and whoever redeems the device code first owns it, so it must never be posted where others can read it [#1582](https://github.com/littlebearapps/untether/issues/1582)
+
 ## v0.36.2 (2026-12-10)
 
 ### changes

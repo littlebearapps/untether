@@ -11,6 +11,7 @@ from untether.telegram.commands.auth import (
     parse_device_code,
     strip_ansi,
 )
+from untether.transport import MessageRef
 
 # ── ANSI stripping ─────────────────────────────────────────────────────────
 
@@ -130,7 +131,7 @@ async def test_auth_cli_not_found() -> None:
         text: str = "/auth codex"
         args_text: str = "codex"
         args: tuple = ("codex",)
-        message = None
+        message = MessageRef(channel_id=7, message_id=1)
         reply_to = None
         reply_text = None
         config_path = None
@@ -156,7 +157,7 @@ async def test_auth_concurrent_guard() -> None:
         text: str = "/auth codex"
         args_text: str = "codex"
         args: tuple = ("codex",)
-        message = None
+        message = MessageRef(channel_id=7, message_id=1)
         reply_to = None
         reply_text = None
         config_path = None
@@ -176,3 +177,102 @@ async def test_auth_concurrent_guard() -> None:
         assert "already in progress" in result.text
     finally:
         auth_mod._auth_running = old_value
+
+
+# ── #1582: private chats only, admin gate, filtered env ──────────────────
+
+
+def _auth_ctx(chat_type: str, chat_id: int):
+    from untether.commands import CommandContext
+    from untether.transport import MessageRef
+
+    class _Executor:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def send(self, message, **_kwargs):
+            self.sent.append(message)
+
+    raw = {"chat": {"id": chat_id, "type": chat_type}}
+    return CommandContext(
+        command="auth",
+        text="/auth codex",
+        args_text="codex",
+        args=("codex",),
+        message=MessageRef(channel_id=chat_id, message_id=1, raw=raw, sender_id=7),
+        reply_to=None,
+        reply_text=None,
+        config_path=None,
+        plugin_config={},
+        runtime=None,  # type: ignore[arg-type]
+        executor=_Executor(),  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("chat_type", ["group", "supergroup"])
+async def test_auth_codex_refused_outside_private_chat(chat_type: str) -> None:
+    """#1582: the device code must never be posted into a group."""
+    ctx = _auth_ctx(chat_type, -100123)
+    with (
+        patch(
+            "untether.telegram.commands.auth.shutil.which",
+            return_value="/usr/bin/codex",
+        ),
+        patch(
+            "untether.telegram.commands.auth.asyncio.create_subprocess_exec"
+        ) as spawn,
+    ):
+        result = await AuthCommand().handle(ctx)
+    spawn.assert_not_called()
+    assert "private chat" in result.text
+    assert ctx.executor.sent == []
+
+
+@pytest.mark.anyio
+async def test_auth_codex_login_gets_filtered_env(monkeypatch) -> None:
+    """#1582: the login process gets the Codex allowlisted env, not ours."""
+    import asyncio
+
+    monkeypatch.setenv("FAKE_SERVICE_SECRET_1582", "fake-not-a-secret")
+    monkeypatch.setenv("UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN", "fake")
+    monkeypatch.setenv("CODEX_HOME", "/tmp/fake-codex-home")
+    captured: dict = {}
+
+    class _Proc:
+        stdout = asyncio.StreamReader()
+
+        async def wait(self) -> int:
+            return 0
+
+    _Proc.stdout.feed_eof()
+
+    async def fake_spawn(*args, **kwargs):
+        captured.update(kwargs)
+        return _Proc()
+
+    ctx = _auth_ctx("private", 7)
+    with (
+        patch(
+            "untether.telegram.commands.auth.shutil.which",
+            return_value="/usr/bin/codex",
+        ),
+        patch(
+            "untether.telegram.commands.auth.asyncio.create_subprocess_exec",
+            side_effect=fake_spawn,
+        ),
+    ):
+        result = await AuthCommand().handle(ctx)
+    assert "completed" in result.text
+    names = set(captured["env"])  # names only: never print env values
+    assert "CODEX_HOME" in names
+    assert "FAKE_SERVICE_SECRET_1582" not in names
+    assert "UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN" not in names
+
+
+def test_auth_admin_gate_only_for_codex() -> None:
+    """#1582: `/auth codex` needs a group admin; the help text doesn't."""
+    assert AuthCommand.admin_gate("codex") is not None
+    assert AuthCommand.admin_gate("CODEX") is not None
+    assert AuthCommand.admin_gate("") is None
+    assert AuthCommand.admin_gate("claude") is None

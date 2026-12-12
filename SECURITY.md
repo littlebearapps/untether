@@ -47,6 +47,10 @@ Include:
 - Bot token management — token security is the operator's responsibility
 - Issues requiring physical access to the host machine
 
+## Security improvements in v0.36.3
+
+- **`/auth codex` only in a private chat** ([#1582](https://github.com/littlebearapps/untether/issues/1582)). The Codex sign-in code is never posted into a group, and the `codex login` process gets Codex's filtered environment.
+
 ## Security improvements in v0.36.2
 
 v0.36.2 tightens scheduled runs, secrets and engine environments, and adds Codex approvals on the app-server transport. Upgrade notes: [Upgrading to v0.36.2](docs/how-to/update.md#upgrading-to-v0362).

@@ -74,6 +74,20 @@ _CODEX_ENV_EXTRAS: tuple[str, ...] = (
 )
 _CODEX_ENV_PREFIXES: tuple[str, ...] = ("CODEX_",)
 
+
+def codex_child_env() -> dict[str, str]:
+    """The env every ``codex`` child gets (#1241): runs, and ``/auth codex``'s
+    login (#1582)."""
+    user_exact, user_prefix = load_env_extras()
+    log_user_extensions_once(user_exact, user_prefix)
+    env = filtered_env(
+        extra_allow=(*user_exact, *_CODEX_ENV_EXTRAS),
+        extra_prefix=(*user_prefix, *_CODEX_ENV_PREFIXES),
+    )
+    log_dropped_once(ENGINE, os.environ, env)
+    return env
+
+
 __all__ = [
     "CODEX_SAFE_PERMISSION_MODE",
     "ENGINE",
@@ -1154,14 +1168,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     def env(self, *, state: Any) -> dict[str, str] | None:
         """#1241: the allowlisted env, not Untether's whole service env.
         Codex's own ``shell_environment_policy`` stays the user's second layer."""
-        user_exact, user_prefix = load_env_extras()
-        log_user_extensions_once(user_exact, user_prefix)
-        env = filtered_env(
-            extra_allow=(*user_exact, *_CODEX_ENV_EXTRAS),
-            extra_prefix=(*user_prefix, *_CODEX_ENV_PREFIXES),
-        )
-        log_dropped_once(ENGINE, os.environ, env)
-        return env
+        return codex_child_env()
 
     @staticmethod
     def _untrusted_usage(
