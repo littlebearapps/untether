@@ -18,9 +18,18 @@ case "${1:-}" in
     install)
         VERSION="${2:?Usage: staging.sh install VERSION (e.g. 0.35.0rc1)}"
         echo "Installing $PACKAGE==$VERSION from TestPyPI..."
+        # Only the rc wheel comes from TestPyPI (no dependencies); every
+        # dependency resolves from PyPI alone.
+        WHEEL_DIR=$(mktemp -d -t untether-rc-XXXXXX)
+        trap 'rm -rf "$WHEEL_DIR"' EXIT
+        python3 -m pip download --quiet --no-deps --only-binary=:all: \
+            --index-url https://test.pypi.org/simple/ \
+            -d "$WHEEL_DIR" "$PACKAGE==$VERSION"
+        WHEEL="$WHEEL_DIR/$PACKAGE-$VERSION-py3-none-any.whl"
+        [[ -f "$WHEEL" ]] || { echo "ERROR: expected $WHEEL after download" >&2; exit 1; }
         pipx install --force \
-            --pip-args="--index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/" \
-            "$PACKAGE==$VERSION"
+            --pip-args="--index-url https://pypi.org/simple/" \
+            "$WHEEL"
         echo ""
         echo "Installed. Next steps:"
         echo "  systemctl --user restart untether"

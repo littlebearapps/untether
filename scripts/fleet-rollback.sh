@@ -32,8 +32,8 @@ Usage: fleet-rollback.sh VERSION [--dry-run] [--only HOST]
 Revert Untether to VERSION on all 5 hosts in parallel (or one host with --only).
 
 The attestation gate is intentionally SKIPPED — rollbacks go to a known-good
-version, not a new one. If VERSION is itself a prerelease (rcN/aN/bN), use
-TestPyPI as the index; otherwise use PyPI.
+version, not a new one. If VERSION is itself a prerelease (rcN/aN/bN), only the
+rc wheel comes from TestPyPI; dependencies always come from PyPI.
 
 Options:
   --dry-run            Print install/restart commands per host without executing
@@ -57,21 +57,38 @@ done
 
 [[ -n "$VERSION" ]] || { echo "VERSION argument is required." >&2; usage 1; }
 
+# Dependencies always resolve from PyPI alone. For a prerelease, only the rc
+# wheel comes from TestPyPI: downloaded once here with no dependencies, copied
+# to each host and installed from that file (#1604). Same shape as
+# fleet-rollout.sh — kept in sync intentionally.
+PIP_ARGS='--index-url https://pypi.org/simple/'
+UV_INDEX_ARGS='--default-index https://pypi.org/simple/'
+INSTALL_SPEC="${PACKAGE}==${VERSION}"
 if [[ "$VERSION" =~ (rc|a|b|dev) ]]; then
     IS_PRERELEASE=1
-    PIP_ARGS='--index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/'
-    # --prerelease=if-necessary-or-explicit, NOT allow: `allow` lets every
-    # dependency resolve to a pre-release. On 2026-09-28 it put httpx
-    # 1.0.dev6 (no AsyncClient) on sl and crash-looped the rc11 roll (#745).
-    # The explicit untether==X.YrcN pin still admits the rc itself.
-    UV_INDEX_ARGS='--default-index https://test.pypi.org/simple/ --index https://pypi.org/simple/ --prerelease=if-necessary-or-explicit --index-strategy unsafe-best-match'
     INDEX_SOURCE="TestPyPI"
+    WHEEL_NAME="${PACKAGE}-${VERSION}-py3-none-any.whl"
+    WHEEL_DIR=$(mktemp -d -t untether-rc-XXXXXX)
+    INSTALL_SPEC="\$HOME/.cache/untether-rc/${WHEEL_NAME}"
 else
     IS_PRERELEASE=0
-    PIP_ARGS='--index-url https://pypi.org/simple/'
-    UV_INDEX_ARGS='--default-index https://pypi.org/simple/'
     INDEX_SOURCE="PyPI"
 fi
+
+stage_wheel_cmd() {
+    (( IS_PRERELEASE == 1 )) || return 0
+    printf "ssh %s 'mkdir -p .cache/untether-rc' && scp -q %s/%s %s:.cache/untether-rc/ && " \
+        "$1" "$WHEEL_DIR" "$WHEEL_NAME" "$1"
+}
+
+fetch_rc_wheel() {
+    (( IS_PRERELEASE == 1 )) || return 0
+    echo "Downloading ${WHEEL_NAME} from TestPyPI (no dependencies)..."
+    python3 -m pip download --quiet --no-deps --only-binary=:all: \
+        --index-url https://test.pypi.org/simple/ \
+        -d "$WHEEL_DIR" "${PACKAGE}==${VERSION}"
+    [[ -f "${WHEEL_DIR}/${WHEEL_NAME}" ]] || { echo "ERROR: expected ${WHEEL_DIR}/${WHEEL_NAME} after download" >&2; exit 1; }
+}
 
 echo "Rollback to version: $VERSION ($INDEX_SOURCE)"
 
@@ -99,10 +116,10 @@ build_install_cmd() {
     local host="$1" mgr="$2"
     case "$mgr" in
         uv)
-            INSTALL_CMD[$host]="ssh ${host} 'PATH=${REMOTE_PATH} uv tool install --force ${UV_INDEX_ARGS} ${PACKAGE}==${VERSION}'"
+            INSTALL_CMD[$host]="$(stage_wheel_cmd "$host")ssh ${host} 'PATH=${REMOTE_PATH} uv tool install --force ${UV_INDEX_ARGS} ${INSTALL_SPEC}'"
             ;;
         pipx)
-            INSTALL_CMD[$host]="ssh ${host} 'PATH=${REMOTE_PATH} pipx install --force --pip-args=\"${PIP_ARGS}\" ${PACKAGE}==${VERSION}'"
+            INSTALL_CMD[$host]="$(stage_wheel_cmd "$host")ssh ${host} 'PATH=${REMOTE_PATH} pipx install --force --pip-args=\"${PIP_ARGS}\" ${INSTALL_SPEC}'"
             ;;
         none)
             INSTALL_CMD[$host]="echo 'ERROR: ${host} has neither uv nor pipx installed' >&2; exit 1"
@@ -177,6 +194,8 @@ if (( DRY_RUN == 1 )); then
     done
     exit 0
 fi
+
+fetch_rc_wheel
 
 LOG_DIR=$(mktemp -d -t untether-fleet-rollback-XXXXXX)
 echo "Per-host logs: $LOG_DIR"
