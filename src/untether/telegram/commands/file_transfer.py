@@ -220,6 +220,7 @@ async def _prepare_file_put_plan(
     topic_key = _topic_key(msg, cfg) if topic_store is not None else None
     await _maybe_update_topic_context(
         cfg=cfg,
+        msg=msg,
         topic_store=topic_store,
         topic_key=topic_key,
         context=resolved.context,
@@ -655,6 +656,7 @@ async def _handle_file_get(
     topic_key = _topic_key(msg, cfg) if topic_store is not None else None
     await _maybe_update_topic_context(
         cfg=cfg,
+        msg=msg,
         topic_store=topic_store,
         topic_key=topic_key,
         context=resolved.context,

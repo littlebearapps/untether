@@ -88,6 +88,20 @@ SETTINGS_ADMIN_GATE = AdminGate(
 )
 
 
+async def require_settings_admin(
+    cfg: TelegramBridgeConfig, msg: TelegramIncomingMessage
+) -> bool:
+    """``require_admin_or_private`` with the settings wording (#1588)."""
+    gate = SETTINGS_ADMIN_GATE
+    return await require_admin_or_private(
+        cfg,
+        msg,
+        missing_sender=gate.missing_sender,
+        failed_member=gate.failed_member,
+        denied=gate.denied,
+    )
+
+
 async def check_admin_or_private(
     cfg: TelegramBridgeConfig,
     msg: TelegramIncomingMessage,

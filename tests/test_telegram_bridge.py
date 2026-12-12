@@ -3973,6 +3973,84 @@ async def test_run_main_loop_persists_topic_sessions_in_project_scope(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "binds"), [("member", False), ("administrator", True)]
+)
+async def test_1588_project_directive_binds_topic_only_for_admin(
+    tmp_path: Path, status: str, binds: bool
+) -> None:
+    """#1588: a non-admin's `/project` directive in a topic runs that one
+    message in the project but doesn't rebind the topic for everyone."""
+    project_chat_id = -100
+    transport = FakeTransport()
+    bot = FakeBot()
+
+    from untether.telegram.api_schemas import ChatMember
+
+    async def member(chat_id: int, user_id: int) -> ChatMember:
+        if user_id != 123:  # the bot itself (topics setup check)
+            return ChatMember(status="administrator", can_manage_topics=True)
+        return ChatMember(status=status)
+
+    bot.get_chat_member = member  # type: ignore[method-assign]
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    projects = ProjectsConfig(
+        projects={
+            "untether": ProjectConfig(
+                alias="untether", path=Path("."), worktrees_dir=Path(".worktrees")
+            ),
+            "other": ProjectConfig(
+                alias="other", path=tmp_path, worktrees_dir=Path(".worktrees")
+            ),
+        },
+        default_project=None,
+        chat_map={project_chat_id: "untether"},
+    )
+    projects.projects["untether"] = replace(
+        projects.projects["untether"], chat_id=project_chat_id
+    )
+    runtime = TransportRuntime(
+        router=_make_router(runner),
+        projects=projects,
+        config_path=tmp_path / "untether.toml",
+    )
+    cfg = TelegramBridgeConfig(
+        bot=bot,
+        runtime=runtime,
+        chat_id=123,
+        startup_msg="",
+        exec_cfg=ExecBridgeConfig(
+            transport=transport, presenter=MarkdownPresenter(), final_notify=True
+        ),
+        forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+        media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+        topics=TelegramTopicsSettings(enabled=True, scope="projects"),
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=project_chat_id,
+            message_id=1,
+            text="/other hello",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            thread_id=77,
+            chat_type="supergroup",
+        )
+
+    with anyio.fail_after(30):
+        await run_main_loop(cfg, poller)
+
+    assert len(runner.calls) == 1  # the message itself still runs
+    store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    snapshot = await store.get_thread(project_chat_id, 77)
+    bound = snapshot.context if snapshot is not None else None
+    assert (bound == RunContext(project="other", branch=None)) is binds
+
+
+@pytest.mark.anyio
 async def test_run_main_loop_auto_resumes_topic_default_engine(
     tmp_path: Path,
 ) -> None:

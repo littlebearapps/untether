@@ -67,6 +67,7 @@ Notes:
 
 - Outside topics, `/ctx` binds the chat context.
 - In topics, `/ctx` binds the topic context.
+- In a group, `/ctx set`, `/ctx clear` and `/topic` need a group admin, and a project directive from anyone else runs that message but doesn't rebind the topic ([#1588](https://github.com/littlebearapps/untether/issues/1588)).
 - `/new` cancels running tasks and clears sessions but does **not** clear a bound context. In a forum supergroup (and a private chat with topics) it only cancels the runs and loops of the topic it was sent in; `/new` in General leaves topic runs alone. Non-forum groups stay chat-wide ([#826](https://github.com/littlebearapps/untether/issues/826)).
 - A message that starts with a dot instead of a slash and names a command (`.new`, `.cancel`) isn't sent to the agent: Untether replies ``Did you mean `/new`? …`` so you can resend it ([#523](https://github.com/littlebearapps/untether/issues/523)).
 - `/continue` uses the engine's native "continue" flag: `--continue` (Claude, OpenCode, Pi), `resume --last` (Codex), or `--resume latest` (Gemini, deprecated). For Antigravity, Untether resumes the last conversation run from this exact project directory by id, because agy's `--continue` can also pick one from a parent or child directory ([#1039](https://github.com/littlebearapps/untether/issues/1039)).

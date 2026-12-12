@@ -47,6 +47,10 @@ Include:
 - Bot token management — token security is the operator's responsibility
 - Issues requiring physical access to the host machine
 
+## Security improvements in v0.36.3
+
+- **Changing a chat's or topic's project needs a group admin** ([#1588](https://github.com/littlebearapps/untether/issues/1588)). `/ctx set`, `/ctx clear` and `/topic` are admin-only in groups, and a project directive from anyone else no longer rebinds the topic.
+
 ## Security improvements in v0.36.2
 
 v0.36.2 tightens scheduled runs, secrets and engine environments, and adds Codex approvals on the app-server transport. Upgrade notes: [Upgrading to v0.36.2](docs/how-to/update.md#upgrading-to-v0362).

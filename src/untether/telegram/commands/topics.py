@@ -36,6 +36,7 @@ from ..topics import (
     thread_filter_for,
 )
 from ..types import TelegramIncomingMessage
+from .overrides import require_settings_admin
 from .reply import make_reply
 
 if TYPE_CHECKING:
@@ -199,6 +200,9 @@ async def _handle_ctx_command(
         )
         await reply(text=text)
         return
+    # #1588: the binding applies to everyone's prompts in the topic.
+    if action in {"set", "clear"} and not await require_settings_admin(cfg, msg):
+        return
     if action == "set":
         rest = " ".join(tokens[1:])
         context, error = _parse_project_branch_args(
@@ -327,6 +331,9 @@ async def _handle_chat_ctx_command(
             )
             lines.append(f"note: no bound context — bind with {ctx_usage}")
         await reply(text="\n".join(lines))
+        return
+    # #1588: the binding applies to everyone's prompts in the chat.
+    if action in {"set", "clear"} and not await require_settings_admin(cfg, msg):
         return
     if action == "set":
         rest = " ".join(tokens[1:])
@@ -488,6 +495,9 @@ async def _handle_topic_command(
     )
     if error is not None:
         await reply(text=error)
+        return
+    # #1588: creates a topic bound to a project (and maybe a new worktree).
+    if not await require_settings_admin(cfg, msg):
         return
     chat_project = _topics_chat_project(cfg, msg.chat_id)
     context, error = _parse_project_branch_args(

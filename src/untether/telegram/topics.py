@@ -215,6 +215,7 @@ async def _maybe_rename_topic(
 async def _maybe_update_topic_context(
     *,
     cfg: TelegramBridgeConfig,
+    msg: TelegramIncomingMessage,
     topic_store: TopicStateStore | None,
     topic_key: tuple[int, int] | None,
     context: RunContext | None,
@@ -226,6 +227,27 @@ async def _maybe_update_topic_context(
         or context is None
         or context_source != "directives"
     ):
+        return
+    # #1588: the message still runs in that project; only an admin (or a
+    # private chat) rebinds the topic for everyone's later prompts.
+    from .commands.overrides import SETTINGS_ADMIN_GATE, check_admin_or_private
+
+    gate = SETTINGS_ADMIN_GATE
+    decision = await check_admin_or_private(
+        cfg,
+        msg,
+        missing_sender=gate.missing_sender,
+        failed_member=gate.failed_member,
+        denied=gate.denied,
+    )
+    if not decision.allowed:
+        logger.info(
+            "topic.bind_skipped",
+            chat_id=topic_key[0],
+            thread_id=topic_key[1],
+            sender_id=msg.sender_id,
+            reason=decision.reason,
+        )
         return
     await topic_store.set_context(topic_key[0], topic_key[1], context)
     await _maybe_rename_topic(
