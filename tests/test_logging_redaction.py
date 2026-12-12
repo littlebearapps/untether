@@ -669,21 +669,11 @@ def _removed(raw: str, out: str) -> set[str]:
     }
 
 
-@pytest.mark.parametrize("text", _REGRESSION_CORPUS)
-def test_shared_set_masks_at_least_what_each_old_redactor_did(text: str) -> None:
-    from untether.utils.error_display import redact_error_secrets
-
-    for old, new in ((_old_log, _redact_text), (_old_card, redact_error_secrets)):
-        new_out = new(text)
-        kept = {w for w in _removed(text, old(text)) if w in new_out}
-        assert not kept, (new.__name__, text, new_out)
-
-
 # #1599 review 2: no over-redaction of operator fields.
 _SK_ANT = "sk-ant-api03-" + _F
 
 
-def test_by_key_rule_needs_the_credential_word_last() -> None:
+def test_by_key_rule_keeps_operator_fields() -> None:
     out = _redact_event_dict(
         None,
         "info",
@@ -767,3 +757,179 @@ def test_stderr_excerpt_redacts_before_sanitising() -> None:
 
     out = _stderr_excerpt(["fatal: token=https://h.example/x?a=b failed"])
     assert out is not None and "]]" not in out and "h.example" not in out
+
+
+# A frozen copy of this PR's first commit (672dc0c0) pattern set: both paths
+# ran it, the card with ``[secret]`` and no stricter card mode.
+def _first(text: str, marker: str | None = None) -> str:
+    m = marker or "[REDACTED]"
+
+    def credential(v: str) -> bool:
+        return not v.startswith(("[REDACTED", "[secret", "[redacted")) and not (
+            v.isalpha() and len(v) < 16
+        )
+
+    def auth(x: _re.Match[str]) -> str:
+        if x.group(3).startswith(("[REDACTED", "[secret")) or (
+            x.group(2) is None and not credential(x.group(3))
+        ):
+            return x.group(0)
+        return f"{x.group(1)}{x.group(2) or ''}{m}"
+
+    def flag(x: _re.Match[str]) -> str:
+        return f"{x.group(1)}{m}" if credential(x.group(2)) else x.group(0)
+
+    def pair(x: _re.Match[str]) -> str:
+        name, sep, sep_char, value = x.groups()
+        if (
+            value.startswith(("[REDACTED", "[secret", "[redacted"))
+            or value.lower() in {"none", "null", "true", "false", "***"}
+            or (value.isdigit() and name.lower().endswith("token"))
+            or (sep_char == ":" and not credential(value))
+        ):
+            return x.group(0)
+        return f"{name}{sep}{m}"
+
+    for pattern, repl in (
+        (r"bot\d+(?::|%3[Aa])[A-Za-z0-9_-]+", f"bot{m}" if marker is None else m),
+        (r"\b\d{6,}(?::|%3[Aa])[A-Za-z0-9_-]{10,}\b", marker or "[REDACTED_TOKEN]"),
+        (r"\bsk-[A-Za-z0-9_-]{16,}", marker or "[REDACTED_KEY]"),
+        (
+            r"\b(?:(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{10,}|gsk_[A-Za-z0-9]{20,}"
+            r"|glpat-[A-Za-z0-9_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}"
+            r"|npm_[A-Za-z0-9]{30,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b",
+            marker or "[REDACTED_TOKEN]",
+        ),
+        (
+            r"\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*){0,2}",
+            marker or "[REDACTED_JWT]",
+        ),
+    ):
+        text = _re.sub(pattern, repl, text)
+    text = _re.sub(
+        r"(?i)\b(authorization\s*[:=]\s*)(?:((?:bearer|basic|token|digest)\s*[:=]?\s*))?"
+        r"([^\s\"',;}\]]+)",
+        auth,
+        text,
+    )
+    text = _re.sub(r"(?i)\b(bearer(?:\s+|\s*[:=]\s*))([A-Za-z0-9._~+/=-]+)", flag, text)
+    text = _re.sub(
+        r"(?i)(?<![\w-])(--(?:[a-z0-9]+-){0,4}"
+        r"(?:api-?key|access-?key|token|secret|password|passwd)\s+)([^\s\"'-][^\s\"']*)",
+        flag,
+        text,
+    )
+    return _re.sub(
+        r"(?i)(?<![A-Za-z0-9])(api[-_]?key|access[-_]?key|private[-_]?key"
+        r"|(?:access|refresh|id|auth|session)?[-_]?token"
+        r"|secret(?:[-_]?(?:access[-_]?)?key)?|password|passwd)"
+        r"([\"']?\s*([=:])\s*[\"']?)([^\s\"',;&}\])]+)",
+        pair,
+        text,
+    )
+
+
+def _first_log(text: str) -> str:
+    return _first(text)
+
+
+def _first_card(text: str) -> str:
+    from untether.utils.error_display import redact_url_secrets
+
+    return _first(redact_url_secrets(text), "[secret]")
+
+
+_REGRESSION_CORPUS += [
+    "password=ab[cdefghijklmnop more",
+    "secret=x[y]z[0123456789abcdef",
+    "key %3Dsk-ant-api03-" + "Q" * 24,
+    "cfg =sk-ant-api03-" + "Q" * 24,
+    "line\nsk-ant-api03-" + "Q" * 24,
+    "new sk-newvendor-" + "Z" * 24,
+    "bare sk-" + "a1" * 10,
+    "classic sk-abcdefghij1234567890ABCDEF",
+    "short sk-abcdefghijklmnop12",
+]
+
+
+@pytest.mark.parametrize("text", _REGRESSION_CORPUS)
+def test_shared_set_masks_at_least_what_each_old_redactor_did(text: str) -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    for old, new in (
+        (_old_log, _redact_text),
+        (_old_card, redact_error_secrets),
+        (_first_log, _redact_text),
+        (_first_card, redact_error_secrets),
+    ):
+        new_out = new(text)
+        kept = {w for w in _removed(text, old(text)) if w in new_out}
+        assert not kept, (old.__name__, text, new_out)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "key %3Dsk-ant-api03-" + "Q" * 24,
+        "cfg =sk-ant-api03-" + "Q" * 24,
+        "line\nsk-ant-api03-" + "Q" * 24,
+        "new sk-newvendor-" + "Z" * 24,
+    ],
+)
+def test_sk_keys_masked_in_any_left_context(text: str) -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    for redactor in (_redact_text, redact_error_secrets):
+        out = redactor(text)
+        assert "Q" * 24 not in out and "Z" * 24 not in out, (redactor.__name__, out)
+
+
+def test_card_value_keeps_a_lone_bracket_inside() -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    out = redact_error_secrets("password=ab[cdefghijklmnop more")
+    assert out == "password=[secret] more"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "secret_key",
+        "token_value",
+        "api_key_hash",
+        "access_token_value",
+        "password_hash",
+        "credentials_json",
+        "bot_token",
+        "GITHUB_TOKEN",
+    ],
+)
+def test_by_key_masks_every_key_the_first_commit_did(key: str) -> None:
+    from untether.logging import SECRET_KEY_NAME_RE
+
+    assert SECRET_KEY_NAME_RE.search(key)  # the first commit's rule
+    out = _redact_event_dict(None, "info", {"event": "x", key: "plainvalue"})
+    assert out[key] == "[REDACTED]"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "token_source",
+        "token_delta_source",
+        "token_engine",
+        "token_fingerprint",
+        "token_len",
+        "token_count",
+        "credentials_path",
+        "credentials_file",
+        "private_key_path",
+        "resume_token",
+    ],
+)
+def test_by_key_allowlist_keeps_descriptor_values(key: str) -> None:
+    out = _redact_event_dict(None, "info", {"event": "x", key: "engine_run"})
+    assert out[key] == "engine_run"
+    # still pattern-redacted
+    masked = _redact_event_dict(None, "info", {key: _SK_ANT})
+    assert _F not in masked[key]

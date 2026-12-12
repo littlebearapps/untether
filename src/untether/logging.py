@@ -27,16 +27,17 @@ _TELEGRAM_BARE_CARD_RE = re.compile(
     r"\b\d{6,}(?::|%3[Aa])[A-Za-z0-9_-]{30,40}(?![A-Za-z0-9_-])"
 )
 # ``sk-…``: OpenAI classic and project keys (#213), Anthropic ``sk-ant-api03-``
-# / ``sk-ant-oat01-`` and OpenRouter ``sk-or-v1-`` (#1599: the hyphen after
-# ``sk-ant`` used to end the match). Never inside a hyphenated id
-# (``task-sk-…``), and in logs only the real key shapes: a vendor prefix, or
-# 20+ letters and digits (``sk-learn-model-version-123`` is kept).
+# / ``sk-ant-oat01-``, OpenRouter ``sk-or-v1-`` and any other ``sk-<vendor>-``
+# key (#1599: the hyphen after ``sk-ant`` used to end the match). Any left
+# context (``=``, ``%3D``, a newline) except a hyphenated id (``task-sk-…``).
+# A hyphenated tail must be 20+ characters, so ``sk-learn-model-version-123``
+# is kept.
 OPENAI_KEY_RE = re.compile(
-    r"(?<![\w-])sk-(?:(?:proj|ant|or|svcacct|admin)-[A-Za-z0-9_-]{20,}"
-    r"|[A-Za-z0-9]{20,}\b)"
+    r"(?<![A-Za-z0-9]-)sk-(?:[A-Za-z0-9_]+-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_]{16,}\b)"
 )
-# Cards keep their old, wider ``sk-`` match (any case, any 16+ run).
-_OPENAI_KEY_CARD_RE = re.compile(r"(?i)(?<![\w-])sk-[A-Za-z0-9_-]{16,}")
+# Cards keep their old, wider ``sk-`` match (any case, any 16+ run), and also
+# after a URL-encoded ``=``.
+_OPENAI_KEY_CARD_RE = re.compile(r"(?i)(?:\b|(?<=%3[Dd]))sk-[A-Za-z0-9_-]{16,}")
 # Vendor token prefixes: GitHub, Groq, GitLab, Slack, npm, AWS access key ids.
 GITHUB_TOKEN_RE = re.compile(
     r"\b(?:(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{10,}"
@@ -78,23 +79,29 @@ _KEY_NAME_SEP = (
     r"([\"']?\s*([=:])\s*[\"']?)"
 )
 KEY_VALUE_RE = re.compile(_KEY_NAME_SEP + r"([^\s\"',;&}\])]+)")
-# Cards keep their wider value (#1599): ``;``, ``&`` and ``)`` stay inside it,
-# and so does a short ``[...]`` marker an earlier pass wrote (a URL's
-# ``?a=[REDACTED]``), so no stray ``]`` is left behind.
+# Cards keep their wider value (#1599): ``;``, ``&``, ``)`` and a lone ``[``
+# stay inside it, and so does a whole short ``[...]`` marker an earlier pass
+# wrote (a URL's ``?a=[REDACTED]``), so no stray ``]`` is left behind.
 _KEY_VALUE_CARD_RE = re.compile(
-    _KEY_NAME_SEP + r"((?:[^\s\"',}\]\[]|\[[^\s\[\]]{0,40}\])+)"
+    _KEY_NAME_SEP + r"((?:\[[^\s\[\]]{0,40}\]|[^\s\"',}\]])+)"
 )
-# ``max_token=4096`` is a count, not a credential (only after these prefixes).
-# The by-key rule (logs): the credential word must END the key, so
-# ``token_source``, ``token_engine``, ``credentials_path`` keep their values
-# (still pattern-redacted); camelCase too (``accessToken``).
-_CREDENTIAL_KEY_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9]|(?<=[a-z0-9])(?=[A-Z]))"
-    r"(?i:token|secret|password|passwd|api[_-]?key|private[_-]?key"
-    r"|access[_-]?key|credentials?|authorization)$"
+# The log's by-key rule is ``SECRET_KEY_NAME_RE`` (and ``Authorization``),
+# minus these descriptor keys known to hold no credential: their values still
+# get the pattern pass (#1599 review).
+_BY_KEY_EXEMPT = frozenset(
+    {
+        "token_source",
+        "token_delta_source",
+        "token_engine",
+        "token_fingerprint",
+        "token_len",
+        "token_count",
+        "credentials_path",
+        "credentials_file",
+        "private_key_path",
+        "resume_token",
+    }
 )
-# A saved session id operators need to read (pattern redaction still applies).
-_BY_KEY_EXEMPT = frozenset({"resume_token"})
 # #841: credentials in a URL's userinfo (``scheme://user:pass@host``).
 # Anchored on ``://`` (no scheme backtracking) and greedy to the LAST ``@``
 # before ``/ ? #``, so an unescaped ``@`` inside a password can't leak its
@@ -115,9 +122,9 @@ URL_USERINFO_RE = re.compile(
 URL_RE = re.compile(r"[a-z][a-z0-9+.-]{1,20}://[^\s\"'<>\\]*", re.IGNORECASE)
 # #1268 / #1599: a key NAME that holds a credential (``bot_token``,
 # ``*_api_key``, ``accessToken``, ``secretAccessKey``, env names like
-# ``GITHUB_TOKEN``) — ``untether config`` masks values by it. The log's
-# by-key rule is the narrower ``_CREDENTIAL_KEY_RE`` below. ``max_tokens`` is
-# a count, not a match.
+# ``GITHUB_TOKEN``) — used to mask dict values by key, in logs (minus
+# ``_BY_KEY_EXEMPT``) and in ``untether config``. ``max_tokens`` is a count,
+# not a match.
 SECRET_KEY_NAME_RE = re.compile(
     r"(?i)(?:^|[_-])(?:access|refresh|id|auth|session)?"
     r"(?:token|secret|password|passwd|apikey|credentials?)(?:$|[_-])"
@@ -324,7 +331,7 @@ def _secret_by_key(key: Any, value: Any) -> bool:
     return bool(
         value
         and key.lower() not in _BY_KEY_EXEMPT
-        and _CREDENTIAL_KEY_RE.search(key)
+        and (SECRET_KEY_NAME_RE.search(key) or key.lower() == "authorization")
         and not value.startswith(_MARKERS)
         and value.lower() not in _NON_SECRET_VALUES
         and not value.isdigit()
