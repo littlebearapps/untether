@@ -10399,8 +10399,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
     # Phase 2: Control channel support
     supports_control_channel: bool = True
-    _pty_master_fd: int | None = None  # legacy PTY approach (non-permission mode)
-    _proc_stdin: Any | None = None  # PIPE stdin for control channel (permission mode)
     # #333 Tier 1 / Tier 3: subcountdown tuning constants. Class-level so
     # tests can override via monkeypatch without touching production code.
     _subcountdown_poll_interval_s: float = 5.0
@@ -10562,8 +10560,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         session_id = _REQUEST_TO_SESSION.get(request_id)
         session_stdin = _SESSION_STDIN.get(session_id) if session_id else None
 
-        # Prefer session-specific stdin, fall back to instance stdin, then PTY
-        stdin_to_use = session_stdin or self._proc_stdin
+        # #1306: only the owning session's stdin. The runner is shared by
+        # every chat, so an instance fallback could reach another chat's process.
+        stdin_to_use = session_stdin
         if stdin_to_use is not None:
             try:
                 await _locked_send(stdin_to_use, jsonl_line.encode())
@@ -10597,42 +10596,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     error=str(e),
                     error_type=e.__class__.__name__,
                     channel="pipe",
-                    **write_log,
-                )
-                return False
-        elif self._pty_master_fd is not None:
-            try:
-                os.write(self._pty_master_fd, jsonl_line.encode())
-                logger.info(
-                    "control_response.sent",
-                    request_id=request_id,
-                    approved=approved,
-                    session_id=session_id,
-                    channel="pty",
-                    **write_log,
-                )
-                return True
-            except OSError as e:
-                logger.warning(
-                    "control_response.pipe_closed",
-                    request_id=request_id,
-                    approved=approved,
-                    session_id=session_id,
-                    error=str(e),
-                    error_type=e.__class__.__name__,
-                    channel="pty",
-                    **write_log,
-                )
-                return False
-            except Exception as e:  # noqa: BLE001
-                logger.error(
-                    "control_response.write_failed",
-                    request_id=request_id,
-                    approved=approved,
-                    session_id=session_id,
-                    error=str(e),
-                    error_type=e.__class__.__name__,
-                    channel="pty",
                     **write_log,
                 )
                 return False
@@ -11168,7 +11131,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         ``hookSpecificOutput`` deny)."""
         if not state.hook_callback_queue:
             return
-        pipe = stdin or self._proc_stdin
+        pipe = stdin  # #1306: never the shared runner's last spawn
         queued = list(state.hook_callback_queue)
         state.hook_callback_queue.clear()
         for req_id, callback_id, output, decision in queued:
@@ -11184,8 +11147,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             try:
                 if pipe is not None:
                     await _locked_send(pipe, payload)
-                elif self._pty_master_fd is not None:
-                    os.write(self._pty_master_fd, payload)
                 else:
                     logger.warning(
                         "control_response.hook_callback_failed",
@@ -11214,8 +11175,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if not state.auto_approve_queue:
             return
 
-        # Use provided stdin (session-specific) or fall back to instance
-        pipe = stdin or self._proc_stdin
+        pipe = stdin  # #1306: never the shared runner's last spawn
         for req_id in state.auto_approve_queue:
             inner: dict[str, Any] = {"behavior": "allow"}
             if req_id in _REQUEST_TO_INPUT:
@@ -11237,13 +11197,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         request_id=req_id,
                         channel="pipe",
                     )
-                elif self._pty_master_fd is not None:
-                    os.write(self._pty_master_fd, payload)
-                    logger.info(
-                        "control_response.auto_approved",
-                        request_id=req_id,
-                        channel="pty",
-                    )
                 else:
                     logger.warning(
                         "control_response.auto_approve_failed", request_id=req_id
@@ -11263,7 +11216,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if not state.auto_deny_queue:
             return
 
-        pipe = stdin or self._proc_stdin
+        pipe = stdin  # #1306: never the shared runner's last spawn
         for req_id, message in state.auto_deny_queue:
             response = {
                 "type": "control_response",
@@ -11281,11 +11234,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         "control_response.auto_denied",
                         request_id=req_id,
                         channel="pipe",
-                    )
-                elif self._pty_master_fd is not None:
-                    os.write(self._pty_master_fd, payload)
-                    logger.info(
-                        "control_response.auto_denied", request_id=req_id, channel="pty"
                     )
                 else:
                     logger.warning(
@@ -11350,7 +11298,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         """
         if not state.pending_catalog_refresh_ids:
             return
-        pipe = stdin or self._proc_stdin
+        pipe = stdin  # #1306: never the shared runner's last spawn
         for req_id in state.pending_catalog_refresh_ids:
             request = {
                 "type": "control_request",
@@ -11365,13 +11313,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         "catalog.refresh_sent",
                         request_id=req_id,
                         channel="pipe",
-                    )
-                elif self._pty_master_fd is not None:
-                    os.write(self._pty_master_fd, payload)
-                    logger.info(
-                        "catalog.refresh_sent",
-                        request_id=req_id,
-                        channel="pty",
                     )
                 else:
                     logger.warning(
@@ -13267,7 +13208,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     run_logger.debug(
                         "pty.setraw_failed", fd=pty_master_fd, exc_info=True
                     )
-                self._pty_master_fd = pty_master_fd
                 stdin_arg = pty_slave_fd
             else:
                 stdin_arg = subprocess_module.PIPE
@@ -13316,14 +13256,11 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                             pid=proc.pid,
                             payload_len=len(payload),
                         )
-                    # Store stdin for writing control responses later.
-                    # Keep a local copy too - self._proc_stdin may be
-                    # overwritten by a concurrent session on the same runner.
-                    self._proc_stdin = proc.stdin
+                    # This run's own stdin: the runner is shared by every chat.
                     this_proc_stdin = proc.stdin
-                elif payload is not None and self._pty_master_fd is not None:
+                elif payload is not None and pty_master_fd is not None:
                     # Legacy PTY: write to master
-                    os.write(self._pty_master_fd, payload)
+                    os.write(pty_master_fd, payload)
                     run_logger.info(
                         "subprocess.pty.payload_sent",
                         pid=proc.pid,
@@ -13641,7 +13578,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     logger.debug(
                         "pty.master_close_failed", fd=pty_master_fd, exc_info=True
                     )
-            self._pty_master_fd = None
 
 
 _DSP_WARNED = False
