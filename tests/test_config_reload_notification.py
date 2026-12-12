@@ -539,9 +539,8 @@ def test_1549_domain_shaped_ids_are_code_not_links() -> None:
         ),
     ):
         rendered, entities = _render(text)
-        assert "incident-example.com" in rendered
         assert not [e for e in entities if e["type"] in ("url", "text_link")]
-        start = rendered.index("incident-example.com")
+        start = rendered.index("incident-example.com")  # raises if the id is missing
         assert any(
             e["type"] == "code" and int(e["offset"]) == start  # type: ignore[call-overload]
             for e in entities
