@@ -276,3 +276,33 @@ def test_auth_admin_gate_only_for_codex() -> None:
     assert AuthCommand.admin_gate("CODEX") is not None
     assert AuthCommand.admin_gate("") is None
     assert AuthCommand.admin_gate("claude") is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+async def test_1582_stats_auth_probes_get_filtered_env(monkeypatch, cli: str) -> None:
+    """Review follow-up: `/stats` auth probes (`claude auth status`, `codex
+    login status`) get the filtered env too, not Untether's whole env."""
+    from untether.telegram.commands import stats as stats_mod
+
+    monkeypatch.setenv("FAKE_SERVICE_SECRET_1582", "fake-not-a-secret")
+    monkeypatch.setenv("UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN", "fake")
+    monkeypatch.setenv("CODEX_HOME", "/tmp/fake-codex-home")
+    captured: dict = {}
+
+    class _Proc:
+        async def communicate(self):
+            return b"ok", None
+
+    async def fake_spawn(*args, **kwargs):
+        captured.update(kwargs)
+        return _Proc()
+
+    monkeypatch.setattr(stats_mod.shutil, "which", lambda _cli: f"/usr/bin/{_cli}")
+    monkeypatch.setattr(stats_mod.asyncio, "create_subprocess_exec", fake_spawn)
+
+    assert await stats_mod._check_engine_auth(cli, [cli, "status"]) == "ok"
+    names = set(captured["env"])  # names only: never print env values
+    assert "FAKE_SERVICE_SECRET_1582" not in names
+    assert "UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN" not in names
+    assert ("CODEX_HOME" in names) is (cli == "codex")

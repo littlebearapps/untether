@@ -93,6 +93,20 @@ def format_stats_message(
     return "\n".join(lines)
 
 
+def _probe_env(cli: str) -> dict[str, str]:
+    """#1582: the filtered env an engine run gets, never Untether's own."""
+    from ...utils.env_policy import apply_run_env, filtered_env, load_env_extras
+
+    if cli == "codex":
+        from ...runners.codex import codex_child_env
+
+        env = codex_child_env()
+    else:
+        user_exact, user_prefix = load_env_extras()
+        env = filtered_env(extra_allow=user_exact, extra_prefix=user_prefix)
+    return apply_run_env(env, None) or {}
+
+
 async def _check_engine_auth(cli: str, args: list[str]) -> str | None:
     """Run an engine's auth status command. Returns status text or None."""
     if shutil.which(cli) is None:
@@ -103,6 +117,7 @@ async def _check_engine_auth(cli: str, args: list[str]) -> str | None:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             stdin=asyncio.subprocess.DEVNULL,
+            env=_probe_env(cli),
         )
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
         return stdout.decode("utf-8", errors="replace").strip() if stdout else None
