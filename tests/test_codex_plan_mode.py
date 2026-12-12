@@ -270,10 +270,12 @@ async def test_full_auto_resume_names_the_default_sandbox(
     fake = Fake(tmp_path, config=config)
     await _run(_runner(fake), resume=_RESUME)
     assert fake.requests("thread/resume")[0]["sandbox"] == sent
-    # A fresh thread still leaves the sandbox to Codex.
+    # A fresh thread still leaves the sandbox to Codex in a trusted project;
+    # an untrusted one runs read-only (#1581).
     fake2 = _fake(tmp_path, "fresh", config=config)
     await _run(_runner(fake2))
-    assert "sandbox" not in fake2.requests("thread/start")[0]
+    fresh = fake2.requests("thread/start")[0].get("sandbox")
+    assert fresh == (None if trust == "trusted" else "read-only")
 
 
 @pytest.mark.anyio
