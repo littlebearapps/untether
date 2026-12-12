@@ -19,12 +19,13 @@ from structlog.types import Processor
 #
 # ``%3A`` is a URL-encoded ``:`` (a bot token quoted inside a URL).
 TELEGRAM_TOKEN_RE = re.compile(r"bot\d+(?::|%3[Aa])[A-Za-z0-9_-]+")
-# Six digits or more: a bot id, not a ``file.py:123:`` line number.
-TELEGRAM_BARE_TOKEN_RE = re.compile(r"\b\d{6,}(?::|%3[Aa])[A-Za-z0-9_-]{10,}\b")
+TELEGRAM_BARE_TOKEN_RE = re.compile(r"\b\d+(?::|%3[Aa])[A-Za-z0-9_-]{10,}\b")
+# On a card, six digits or more: a bot id, not a ``file.py:123:`` line number.
+_TELEGRAM_BARE_CARD_RE = re.compile(r"\b\d{6,}(?::|%3[Aa])[A-Za-z0-9_-]{10,}\b")
 # ``sk-…``: OpenAI classic and project keys (#213), Anthropic ``sk-ant-api03-``
 # / ``sk-ant-oat01-`` and OpenRouter ``sk-or-v1-`` (#1599: the hyphen after
 # ``sk-ant`` used to end the match).
-OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")
+OPENAI_KEY_RE = re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{16,}")
 # Vendor token prefixes: GitHub, Groq, GitLab, Slack, npm, AWS access key ids.
 GITHUB_TOKEN_RE = re.compile(
     r"\b(?:(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{10,}"
@@ -58,14 +59,18 @@ CLI_FLAG_RE = re.compile(
 # ``access_token=``) but not a word run into the name, and the name must be
 # followed directly by the separator — so ``total_tokens=52000`` and
 # ``token_count=3`` never match.
-KEY_VALUE_RE = re.compile(
+_KEY_NAME_SEP = (
     r"(?i)(?<![A-Za-z0-9])"
     r"(api[-_]?key|access[-_]?key|private[-_]?key"
     r"|(?:access|refresh|id|auth|session)?[-_]?token"
     r"|secret(?:[-_]?(?:access[-_]?)?key)?|password|passwd)"
     r"([\"']?\s*([=:])\s*[\"']?)"
-    r"([^\s\"',;&}\])]+)"
 )
+KEY_VALUE_RE = re.compile(_KEY_NAME_SEP + r"([^\s\"',;&}\])]+)")
+# Cards keep their wider value (#1599): ``;``, ``&`` and ``)`` stay inside it.
+_KEY_VALUE_CARD_RE = re.compile(_KEY_NAME_SEP + r"([^\s\"',}\]]+)")
+# ``max_token=4096`` is a count, not a credential (only after these prefixes).
+_COUNT_PREFIX_RE = re.compile(r"(?i)(?:max|min|num|total)[-_]$")
 # #841: credentials in a URL's userinfo (``scheme://user:pass@host``).
 # Anchored on ``://`` (no scheme backtracking) and greedy to the LAST ``@``
 # before ``/ ? #``, so an unescaped ``@`` inside a password can't leak its
@@ -181,18 +186,33 @@ def _redact_flag_or_bearer(match: re.Match[str], marker: str) -> str:
     return f"{match.group(1)}{marker}"
 
 
-def _redact_key_value(match: re.Match[str], marker: str) -> str:
-    name, sep, sep_char, value = match.groups()
-    lowered = value.lower()
-    if (
-        value.startswith(_MARKERS)
-        or lowered in _NON_SECRET_VALUES
-        # ``max_token=4096`` is a count; a numeric password is still masked.
-        or (value.isdigit() and name.lower().endswith("token"))
+def _redact_card_bearer(match: re.Match[str], marker: str) -> str:
+    # A card masks any 8+ character bearer value, as it always did.
+    value = match.group(2)
+    if value.startswith(_MARKERS) or (
+        len(value) < 8 and not _looks_like_credential(value)
     ):
         return match.group(0)
+    return f"{match.group(1)}{marker}"
+
+
+def _redact_key_value(match: re.Match[str], marker: str, *, card: bool) -> str:
+    name, sep, sep_char, value = match.groups()
+    if value.startswith(_MARKERS) or (
+        value.isdigit()
+        and name.lower() == "token"
+        and _COUNT_PREFIX_RE.search(
+            match.string, max(0, match.start() - 6), match.start()
+        )
+    ):
+        return match.group(0)
+    if card:
+        # Cards mask every match, as they always did (#1599).
+        return f"{name}{sep}{marker}"
     # ``name=value`` is an assignment; ``name: value`` may be prose.
-    if sep_char == ":" and not _looks_like_credential(value):
+    if value.lower() in _NON_SECRET_VALUES or (
+        sep_char == ":" and not _looks_like_credential(value)
+    ):
         return match.group(0)
     return f"{name}{sep}{marker}"
 
@@ -202,19 +222,26 @@ def redact_secrets(text: str, *, marker: str | None = None) -> str:
     pattern set shared by the log and card / export redactors. URLs are left
     to the caller (each has its own query policy). ``marker=None`` writes the
     log markers (``[REDACTED_KEY]``, ``bot[REDACTED]``…); any other value
-    replaces every secret with that one marker."""
+    replaces every secret with that one marker and is the stricter card mode:
+    every ``name: value`` / ``name=value`` match is masked (no prose
+    heuristic), its value runs to whitespace, a quote, ``,``, ``}`` or ``]``,
+    and any 8+ character bearer value is masked."""
+    card = marker is not None
     m = marker or _REDACTED
     text = TELEGRAM_TOKEN_RE.sub(f"bot{m}" if marker is None else m, text)
-    text = TELEGRAM_BARE_TOKEN_RE.sub(marker or "[REDACTED_TOKEN]", text)
+    bare = _TELEGRAM_BARE_CARD_RE if card else TELEGRAM_BARE_TOKEN_RE
+    text = bare.sub(marker or "[REDACTED_TOKEN]", text)
     text = OPENAI_KEY_RE.sub(marker or "[REDACTED_KEY]", text)
     text = GITHUB_TOKEN_RE.sub(marker or "[REDACTED_TOKEN]", text)
     # #800: generic shapes — MCP header tokens and JWTs in process cmdlines,
     # ``key=value`` credentials in URLs / stderr excerpts.
     text = JWT_RE.sub(marker or "[REDACTED_JWT]", text)
     text = AUTHORIZATION_RE.sub(lambda x: _redact_authorization(x, m), text)
-    text = BEARER_RE.sub(lambda x: _redact_flag_or_bearer(x, m), text)
+    bearer = _redact_card_bearer if card else _redact_flag_or_bearer
+    text = BEARER_RE.sub(lambda x: bearer(x, m), text)
     text = CLI_FLAG_RE.sub(lambda x: _redact_flag_or_bearer(x, m), text)
-    return KEY_VALUE_RE.sub(lambda x: _redact_key_value(x, m), text)
+    pairs = _KEY_VALUE_CARD_RE if card else KEY_VALUE_RE
+    return pairs.sub(lambda x: _redact_key_value(x, m, card=card), text)
 
 
 def _redact_query_value(value: str) -> str:

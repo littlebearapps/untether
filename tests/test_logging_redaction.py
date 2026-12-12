@@ -438,10 +438,8 @@ _SECRET_CORPUS = {
 _PLAIN_CORPUS = [
     "session 0f8b6c1e-3a2d-4c5b-9e7f-1a2b3c4d5e6f resumed",
     "commit 25739248c1a4e5f60718293a4b5c6d7e8f901234 on dev",
-    "see src/untether/runner_bridge.py:8734:shown_error_line_value",
     "/home/u/project/.worktrees/feature-x/file.py",
     "usage.total_tokens=52000 max_token=4096 token_count=3",
-    "token: expired",
     "Invalid bearer token",
     "use --token to authenticate",
     "thread_abc123 finished in 12.5s",
@@ -465,6 +463,19 @@ def test_both_redactors_keep_ordinary_text(text: str) -> None:
 
     assert _redact_text(text) == text
     assert redact_error_secrets(text) == text
+
+
+def test_mode_specific_ordinary_text() -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    # A card keeps a ``file:line:`` reference (a bot id has 6+ digits); the
+    # log masks it, as it always did.
+    ref = "see src/untether/runner_bridge.py:8734:shown_error_line_value"
+    assert redact_error_secrets(ref) == ref
+    # The log reads ``token: expired`` as prose; a card masks every pair, as
+    # it always did.
+    assert _redact_text("token: expired") == "token: expired"
+    assert redact_error_secrets("token: expired") == "token: [secret]"
 
 
 def test_each_redactor_keeps_its_marker() -> None:
@@ -534,3 +545,132 @@ def test_shared_redaction_stays_linear(text: str) -> None:
         start = time.perf_counter()
         redactor(text)
         assert time.perf_counter() - start < 0.5, redactor.__name__
+
+
+# #1599 review: the shared set never masks less than the redactor it replaced.
+# Frozen copies of the v0.36.3-dev token patterns (``origin/dev`` cfd1dd54)
+# are the reference; each new redactor must remove every value its old one did.
+import re as _re  # noqa: E402
+
+_OLD_CARD_RE = _re.compile(
+    r"(?i)\b(?:"
+    r"sk-[A-Za-z0-9_-]{16,}"
+    r"|bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|token|password)"
+    r"\s*[:=]\s*[^\s,'\"}\]]+"
+    r")"
+)
+_OLD_MARKER_VALUE_RE = _re.compile(r"[:=]\s*\[REDACTED")
+
+
+def _old_card(text: str) -> str:
+    from untether.utils.error_display import redact_url_secrets
+
+    return _OLD_CARD_RE.sub(
+        lambda m: m.group(0) if _OLD_MARKER_VALUE_RE.search(m.group(0)) else "[secret]",
+        redact_url_secrets(text),
+    )
+
+
+def _old_log(text: str) -> str:
+    def credential(v: str) -> bool:
+        return not v.startswith("[REDACTED") and not (v.isalpha() and len(v) < 16)
+
+    def auth(m: _re.Match[str]) -> str:
+        if m.group(3).startswith("[REDACTED") or (
+            m.group(2) is None and not credential(m.group(3))
+        ):
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2) or ''}[REDACTED]"
+
+    def pair(m: _re.Match[str]) -> str:
+        name, sep, sep_char, value = m.groups()
+        if (
+            value.startswith("[REDACTED")
+            or value.lower() in {"none", "null", "true", "false", "***"}
+            or value.isdigit()
+            or (sep_char == ":" and not credential(value))
+        ):
+            return m.group(0)
+        return f"{name}{sep}[REDACTED]"
+
+    for pattern, repl in (
+        (r"bot\d+:[A-Za-z0-9_-]+", "bot[REDACTED]"),
+        (r"\b\d+:[A-Za-z0-9_-]{10,}\b", "[REDACTED_TOKEN]"),
+        (r"\bsk-proj-[A-Za-z0-9_-]{20,}\b", "[REDACTED_KEY]"),
+        (r"\bsk-[A-Za-z0-9]{20,}\b", "[REDACTED_KEY]"),
+        (r"\b(ghp_|ghs_|gho_|github_pat_)[A-Za-z0-9_]{10,}\b", "[REDACTED_TOKEN]"),
+        (r"\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*){0,2}", "[REDACTED_JWT]"),
+    ):
+        text = _re.sub(pattern, repl, text)
+    text = _re.sub(
+        r"(?i)\b(authorization\s*[:=]\s*)(?:((?:bearer|basic|token|digest)\s*[:=]?\s*))?"
+        r"([^\s\"',;}\]]+)",
+        auth,
+        text,
+    )
+    text = _re.sub(
+        r"(?i)\b(bearer(?:\s+|\s*[:=]\s*))([A-Za-z0-9._~+/=-]+)",
+        lambda m: f"{m.group(1)}[REDACTED]" if credential(m.group(2)) else m.group(0),
+        text,
+    )
+    return _re.sub(
+        r"(?i)(?<![A-Za-z0-9])(api[-_]?key|token|secret|password|passwd)"
+        r"([\"']?\s*([=:])\s*[\"']?)([^\s\"',;&}\])]+)",
+        pair,
+        text,
+    )
+
+
+_REGRESSION_CORPUS = [
+    "password=abc;def&ghi)jkl",
+    "token=a1b2;c3d4",
+    "api_key=xyz(123)",
+    "secret: expired",
+    "token: hunter",
+    "password: hunter",
+    "Bearer abcdefgh",
+    "Bearer abcdefghij then",
+    "bearer token expired",
+    "auth_token=123456",
+    "access_token: 987654321",
+    "session_token=424242",
+    "token=123456",
+    "secret=None",
+    "token=true",
+    "SK-ANT-API03-ABCDEFGHIJKLMNOPQRS",
+    "12345:ABCDEFGHIJKLmnop",
+    "bot123:ABC_def-ghi",
+    "Authorization: Basic Zm9vOmJhcg== ; next",
+    "Authorization: abc123def",
+    "x token=[REDACTED] y",
+    "password=actual-secret[REDACTED]",
+    "https://h/x?token=abcdef123456&x=1",
+    "ghp_ABCDEFGHIJ1234567890abcdef",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig",
+    "ok text with no secrets, max_token=4096",
+]
+_WORD_RE = _re.compile(r"[A-Za-z0-9_\-.+/=~;&()]{3,}")
+
+
+# The old card replaced the key name too; a name is not a secret.
+_NAME_RE = _re.compile(
+    r"(?i)(?:api[_-]?key|(?:access|auth|session)[_-]?token|secret|token"
+    r"|password|passwd|bearer|authorization)[:=]?"
+)
+
+
+def _removed(raw: str, out: str) -> set[str]:
+    return {
+        w for w in _WORD_RE.findall(raw) if w not in out and not _NAME_RE.fullmatch(w)
+    }
+
+
+@pytest.mark.parametrize("text", _REGRESSION_CORPUS)
+def test_shared_set_masks_at_least_what_each_old_redactor_did(text: str) -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    for old, new in ((_old_log, _redact_text), (_old_card, redact_error_secrets)):
+        new_out = new(text)
+        kept = {w for w in _removed(text, old(text)) if w in new_out}
+        assert not kept, (new.__name__, text, new_out)
