@@ -912,6 +912,43 @@ def test_by_key_masks_every_key_the_first_commit_did(key: str) -> None:
     assert out[key] == "[REDACTED]"
 
 
+# Every key some earlier commit of this branch masked by key: 672dc0c0 used
+# SECRET_KEY_NAME_RE, d601cba1 an end-anchored camelCase / any-separator rule
+# (``authorization`` as a suffix too). The rule must stay their union, minus
+# the descriptor allowlist, so a future narrowing fails here.
+_EARLIER_BY_KEY = [
+    "secret_key",
+    "token_value",
+    "api_key_hash",
+    "access_token_value",
+    "password_hash",
+    "credentials_json",
+    "bot_token",
+    "GITHUB_TOKEN",
+    "OPENAI_API_KEY",
+    "X-Api-Key",
+    "clientSecret",
+    "githubToken",
+    "dbPassword",
+    "accessToken",
+    "secretAccessKey",
+    "Authorization",
+    "proxy_authorization",
+    "Proxy-Authorization",
+    "x-authorization",
+    "proxyAuthorization",
+    "client_secret",
+    "password",
+    "token",
+]
+
+
+@pytest.mark.parametrize("key", _EARLIER_BY_KEY)
+def test_by_key_masks_at_least_what_each_earlier_commit_did(key: str) -> None:
+    out = _redact_event_dict(None, "info", {"event": "x", key: "plainvalue"})
+    assert out[key] == "[REDACTED]", key
+
+
 @pytest.mark.parametrize(
     "key",
     [

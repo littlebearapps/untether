@@ -85,9 +85,15 @@ KEY_VALUE_RE = re.compile(_KEY_NAME_SEP + r"([^\s\"',;&}\])]+)")
 _KEY_VALUE_CARD_RE = re.compile(
     _KEY_NAME_SEP + r"((?:\[[^\s\[\]]{0,40}\]|[^\s\"',}\]])+)"
 )
-# The log's by-key rule is ``SECRET_KEY_NAME_RE`` (and ``Authorization``),
-# minus these descriptor keys known to hold no credential: their values still
-# get the pattern pass (#1599 review).
+# The log's by-key rule is the union of ``SECRET_KEY_NAME_RE`` and this
+# end-anchored rule for camelCase or any separator (``clientSecret``,
+# ``githubToken``, ``Proxy-Authorization``), minus the descriptor keys below,
+# known to hold no credential: their values still get the pattern pass.
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9]|(?<=[a-z0-9])(?=[A-Z]))"
+    r"(?i:token|secret|password|passwd|api[_-]?key|private[_-]?key"
+    r"|access[_-]?key|credentials?|authorization)$"
+)
 _BY_KEY_EXEMPT = frozenset(
     {
         "token_source",
@@ -331,7 +337,7 @@ def _secret_by_key(key: Any, value: Any) -> bool:
     return bool(
         value
         and key.lower() not in _BY_KEY_EXEMPT
-        and (SECRET_KEY_NAME_RE.search(key) or key.lower() == "authorization")
+        and (SECRET_KEY_NAME_RE.search(key) or _CREDENTIAL_KEY_RE.search(key))
         and not value.startswith(_MARKERS)
         and value.lower() not in _NON_SECRET_VALUES
         and not value.isdigit()
