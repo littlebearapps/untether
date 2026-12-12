@@ -473,11 +473,11 @@ Logs for a webhook's own options are `trigger.webhook.<field>_override`
 | `headers` | dict\|null | `null` | HTTP headers, sent as written (see the note below on `{{…}}`). |
 | `body` | string\|null | `null` | Request body for `http_post`. |
 | `file_path` | string\|null | `null` | File path for `file_read`. Required when type is `file_read`. |
-| `timeout_seconds` | int | `15` | Fetch timeout (1--60 seconds). |
+| `timeout_seconds` | int | `15` | Fetch timeout (1--60 seconds), for the whole request: a server that sends its answer slowly fails once it has run this long ([#1587](https://github.com/littlebearapps/untether/issues/1587)). |
 | `parse_as` | string | `"text"` | Parse mode: `"json"`, `"text"`, or `"lines"`. |
 | `store_as` | string | `"fetch_result"` | Template variable name for the fetched data. |
 | `on_failure` | string | `"abort"` | Failure handling: `"abort"` (notify + skip run) or `"run_with_error"` (inject error into prompt). |
-| `max_bytes` | int | `10485760` | Maximum response size (1 KB--100 MB). |
+| `max_bytes` | int | `10485760` | Maximum response size (1 KB--100 MB). The body is streamed and reading stops as soon as it passes this ([#1587](https://github.com/littlebearapps/untether/issues/1587)). |
 | `skip_if_empty` | bool | `false` | Skip the run when the fetch succeeds but returns nothing: blank text, `[]`, `{}`, or an empty body such as HTTP 204. Nothing is posted; the journal records `skipped_empty` and DEBUG `triggers.cron.fetch_empty_skip` is logged. A `run_once` cron counts as fired ([#1220](https://github.com/littlebearapps/untether/issues/1220)). |
 
 !!! note "No environment-variable substitution"
@@ -770,7 +770,9 @@ notify_on_failure = true
 - SSRF-protected -- private IP ranges, link-local, and cloud metadata
   endpoints are blocked (see [Security](#security)). Redirects are not followed.
 - The raw request body is sent with `Content-Type: application/json` unless a
-  forwarded header overrides it; each attempt times out after 15 s.
+  forwarded header overrides it; each attempt times out after 15 s in total,
+  however slowly the target answers, and the response body is never read,
+  only its status ([#1587](https://github.com/littlebearapps/untether/issues/1587)).
 - Up to 3 attempts in total, with 2 s and 4 s waits, on 5xx responses, connect
   errors and timeouts. A 4xx response fails immediately.
 - Header values containing CR, LF or NUL after rendering are rejected.
