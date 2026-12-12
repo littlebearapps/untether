@@ -1,3 +1,5 @@
+import errno
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -124,6 +126,60 @@ async def test_save_document_payload_rejects_large_file(tmp_path: Path) -> None:
     )
 
     assert result.error == "file is too large to upload."
+
+
+def _exists_raises_like_py312(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1578: ``Path.exists`` re-raises ENAMETOOLONG on Python 3.12/3.13
+    (3.14 returns False), so the tests fail the same way on every version."""
+    real = Path.exists
+
+    def _exists(self: Path, *args: object, **kwargs: object) -> bool:
+        if any(len(os.fsencode(part)) > 255 for part in self.parts):
+            raise OSError(errno.ENAMETOOLONG, "File name too long", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", _exists)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_save_document_payload_name_too_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    """#1578: a name over 255 bytes (or one the ``_1`` suffix pushes over)
+    gets an error result before any download, never an exception."""
+    _exists_raises_like_py312(monkeypatch)
+    downloads: list[str] = []
+
+    class _Bot(_FileBot):
+        async def download_file(self, file_path: str) -> bytes | None:
+            downloads.append(file_path)
+            return b"new"
+
+    cfg = replace(
+        make_cfg(FakeTransport()),
+        bot=_Bot(file_info=File(file_path="documents/file_1.pdf"), payload=None),
+    )
+    uploads = tmp_path / cfg.files.uploads_dir
+    uploads.mkdir()
+    if existing:
+        name = "a" * 250 + ".txt"  # 254 bytes; ``_1`` makes it 256
+        (uploads / name).write_bytes(b"old")
+    else:
+        name = "中" * 100 + ".pdf"  # 304 bytes
+
+    result = await transfer._save_document_payload(
+        cfg,
+        document=_document(file_name=name),
+        run_root=tmp_path,
+        rel_path=None,
+        base_dir=None,
+        force=False,
+    )
+
+    assert result.error == "file name is too long."
+    assert downloads == []
+    assert len(list(uploads.iterdir())) == (1 if existing else 0)
 
 
 @pytest.mark.anyio
@@ -716,6 +772,22 @@ async def test_handle_file_get_missing_file(tmp_path: Path) -> None:
     )
 
     assert transport.send_calls
+    assert "file does not exist" in transport.send_calls[-1]["message"].text
+
+
+@pytest.mark.anyio
+async def test_handle_file_get_name_too_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1578: ``/file get`` of a 300-character name replies, never raises."""
+    _exists_raises_like_py312(monkeypatch)
+    transport = FakeTransport()
+    cfg = replace(make_cfg(transport), runtime=_runtime(tmp_path))
+
+    await transfer._handle_file_get(
+        cfg, _msg("/file get"), "a" * 300, ambient_context=None, topic_store=None
+    )
+
     assert "file does not exist" in transport.send_calls[-1]["message"].text
 
 

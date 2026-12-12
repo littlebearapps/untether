@@ -20,8 +20,8 @@ name: Auto-tag on master
 #
 # REQUIRES (one-time setup): the `pypi` GitHub Environment must NOT require a
 # reviewer (the master PR review is the single gate; OIDC trusted publishing
-# still protects PyPI). Already configured — the environment carries no
-# protection rules.
+# still protects PyPI). Its only rule is a deployment policy that allows `v*`
+# tags (#1580), which the dispatch below satisfies (--ref "$TAG").
 #
 # Only fires when:
 #   1. The push is to master

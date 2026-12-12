@@ -5446,6 +5446,34 @@ class TestLoopObservation:
         assert pending[0].kind == "wakeup"
         assert pending[0].delay_seconds == 3600.0
 
+    @pytest.mark.usefixtures("_set_chat", "_installed_scheduler")
+    @pytest.mark.parametrize("trigger", ["webhook:gh", "cron:nightly"])
+    @pytest.mark.parametrize(
+        ("tool", "tool_input"),
+        [
+            ("CronCreate", {"cron": "*/5 * * * *", "prompt": "x", "recurring": True}),
+            ("ScheduleWakeup", {"delaySeconds": 3600, "prompt": "x"}),
+        ],
+    )
+    async def test_unattended_run_registers_nothing(self, trigger, tool, tool_input):
+        """#1576: a cron / webhook run with Loop mode on registers no loop:
+        the fires would drop the trigger's provenance and run attended."""
+        from untether import loop_scheduler
+        from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+        state = ClaudeStreamState()
+        _seed_state_for_loop_observation(state)
+        with apply_run_options(
+            EngineRunOptions(loop_enabled=True, unattended_trigger=trigger)
+        ):
+            translate_claude_event(
+                _decode_event(_make_tool_use_event(tool, "toolu_U1", tool_input)),
+                title="claude",
+                state=state,
+                factory=state.factory,
+            )
+        assert loop_scheduler.active_count() == 0
+
     @pytest.fixture
     def _set_thread(self):
         """Push a run thread (forum topic) into the run-context contextvar."""
@@ -9222,6 +9250,35 @@ class TestLoopHookOwnership:
         )
         assert loop_scheduler.active_count() == 0
         assert state.hook_callback_queue[0][3] == "deny"
+
+    @pytest.mark.usefixtures("_set_chat", "_scheduler")
+    @pytest.mark.parametrize("trigger", ["webhook:gh", "cron:nightly"])
+    async def test_hook_callback_cron_create_unattended_denied(self, trigger) -> None:
+        """#1576: a cron / webhook run never registers a loop, even with Loop
+        mode on (its fires would run attended, in the chat's mode)."""
+        from untether import loop_scheduler
+        from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+        state = _seed_loop_state()
+        with apply_run_options(
+            EngineRunOptions(loop_enabled=True, unattended_trigger=trigger)
+        ):
+            translate_claude_event(
+                _hook_callback_event(
+                    "ut_loop_cron_create",
+                    "CronCreate",
+                    {"cron": "*/5 * * * *", "prompt": "do it", "recurring": True},
+                ),
+                title="claude",
+                state=state,
+                factory=state.factory,
+            )
+        assert loop_scheduler.active_count() == 0
+        _, _, output, decision = state.hook_callback_queue[0]
+        assert decision == "deny"
+        reason = _deny_reason(output)
+        assert "unattended" in reason
+        assert claude_runner._LOOP_CRON_ID_RE.search(reason) is None
 
     @pytest.mark.usefixtures("_set_chat", "_scheduler")
     async def test_loop_off_decision_reads_global_hot_reload(self, monkeypatch) -> None:

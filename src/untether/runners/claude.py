@@ -6071,8 +6071,14 @@ def _loop_enabled_for_chat(chat_id: int | None) -> bool:
     which is already chat-scoped.  We accept it so the call site reads
     cleanly and so a future per-chat resolver can be wired in without
     changing observer signatures.
+
+    #1576: always ``False`` in an unattended (cron / webhook) run. A loop
+    fire carries no trigger provenance, so it would run attended in the
+    chat's own permission mode.
     """
     options = get_run_options()
+    if options is not None and options.unattended_trigger is not None:
+        return False
     if options is not None and options.loop_enabled is not None:
         return bool(options.loop_enabled)
     try:
@@ -6255,6 +6261,12 @@ _LOOP_OFF_DENY_REASON = (
     "Loop mode with /config → Loop mode (Untether then runs it with limits); "
     "for a one-off delay they can send /at <delay> <prompt>. Do not retry with "
     "CronCreate, ScheduleWakeup or a sleep loop."
+)
+# #1576: the model-facing text in a cron / webhook run (never schedules).
+_LOOP_UNATTENDED_DENY_REASON = (
+    "This is an unattended (cron or webhook) run, so it cannot schedule "
+    "anything and nothing was scheduled. Do not retry with CronCreate, "
+    "ScheduleWakeup or a sleep loop."
 )
 
 
@@ -6464,13 +6476,17 @@ def _loop_hook_decision(
         return {}, "passthrough"
     chat_id = get_run_channel_id()
     if not _loop_enabled_for_chat(chat_id):
+        options = get_run_options()
+        unattended = options.unattended_trigger if options is not None else None
         logger.info(
             "loop.cli_job_denied",
             session=session_id,
             chat_id=chat_id,
-            loop_mode="off",
+            loop_mode="off" if unattended is None else "unattended",
             recurring=bool(tool_input.get("recurring", True)),
         )
+        if unattended is not None:
+            return _hook_deny(_LOOP_UNATTENDED_DENY_REASON), "deny"
         return _hook_deny(_LOOP_OFF_DENY_REASON), "deny"
     tool_use_id = request.tool_use_id or str(hook_input.get("tool_use_id") or "")
     if not tool_use_id:
