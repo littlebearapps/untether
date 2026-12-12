@@ -4,6 +4,7 @@
 
 ### fixes
 
+- **security(triggers):** a webhook on any engine other than Claude, Codex or Antigravity (Pi, OpenCode, the deprecated Gemini CLI and AMP, plugin engines), which have no safe mode Untether can apply to a webhook run, needs the same opt-in as a webhook mode that skips approvals: with `webhook_defaults = "strict"` one that names such an engine is skipped unless it sets `allow_unsafe_permission_mode = true`, and a run whose project's default engine is one of them is refused with a notice. In either mode the trigger audit now warns `trigger.webhook.no_approval_engine` for such a webhook and, in compat, `trigger.webhook.inherits_full_auto` for a Codex webhook that inherits the chat's Full auto [#1597](https://github.com/littlebearapps/untether/issues/1597)
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
 
 ## v0.36.2 (2026-12-10)

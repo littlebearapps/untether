@@ -308,6 +308,20 @@ UNSAFE_WEBHOOK_PERMISSION_MODES: dict[str, frozenset[str]] = {
     "antigravity": frozenset({"full"}),
     "codex": frozenset({"auto"}),
 }
+# #1597: engines with a safe mode Untether applies to an unattended webhook
+# run (strict: Claude `default` with prompts denied, Codex `safe` read-only
+# sandbox on exec and app-server, Antigravity Workspace; the keys of
+# `telegram.loop.STRICT_WEBHOOK_DEFAULT_MODES`). Every other engine id (Pi,
+# OpenCode, deprecated Gemini / AMP, plugins, ones added later) runs a
+# payload-built prompt unchecked, so it needs the unsafe opt-in under strict
+# defaults, given with an explicit engine and no permission_mode.
+SAFE_MODE_WEBHOOK_ENGINES: frozenset[str] = frozenset(
+    {"claude", "codex", "antigravity"}
+)
+
+
+def _no_safe_mode(engine: str | None) -> bool:
+    return engine is not None and engine not in SAFE_MODE_WEBHOOK_ENGINES
 
 
 class WebhookConfig(TriggerRunOptions):
@@ -451,11 +465,13 @@ class WebhookConfig(TriggerRunOptions):
                 "from the request payload; set allow_unsafe_permission_mode = true "
                 "to allow it"
             )
-        if self.allow_unsafe_permission_mode and not unsafe:
+        no_approval = mode is None and _no_safe_mode(self.engine)
+        if self.allow_unsafe_permission_mode and not (unsafe or no_approval):
             raise ValueError(
                 "allow_unsafe_permission_mode needs an explicit engine and an "
                 "unsafe permission_mode (Claude bypassPermissions, Antigravity "
-                "full, Codex auto)"
+                "full, Codex auto), or an engine with no safe mode (such as pi "
+                "or opencode)"
             )
         return self
 
@@ -657,6 +673,16 @@ def strict_webhook_problem(webhook: WebhookConfig) -> str | None:
             "project is required for an agent_run webhook "
             '([triggers] webhook_defaults = "strict")'
         )
+    if (
+        webhook.action == "agent_run"
+        and _no_safe_mode(webhook.engine)
+        and not webhook.allow_unsafe_permission_mode
+    ):
+        return (
+            f"engine {webhook.engine!r} has no safe mode for webhooks, so a webhook on it "
+            "needs allow_unsafe_permission_mode = true "
+            '([triggers] webhook_defaults = "strict")'
+        )
     if _short_secret(webhook):
         return (
             f"secret must be at least {MIN_WEBHOOK_SECRET_LENGTH} characters "
@@ -690,6 +716,12 @@ def strict_webhook_changes(webhook: WebhookConfig) -> tuple[str, ...]:
             )
         if webhook.allowed_tools is None and webhook.engine in (None, "claude"):
             changes.append("no tools pre-approved for Claude")
+        if _no_safe_mode(webhook.engine) and not webhook.allow_unsafe_permission_mode:
+            # #1597
+            changes.append(
+                f"skipped: {webhook.engine} has no safe mode for webhooks "
+                "(set allow_unsafe_permission_mode = true)"
+            )
     if _short_secret(webhook):
         changes.append(f"skipped: secret under {MIN_WEBHOOK_SECRET_LENGTH} characters")
     return tuple(changes)
