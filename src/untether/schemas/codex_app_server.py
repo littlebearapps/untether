@@ -18,7 +18,7 @@ type MessageKind = Literal[
 ]
 
 # Last CLI the committed schema fixture was derived from.
-PROBED_APP_SERVER_VERSION = "0.172.0"
+PROBED_APP_SERVER_VERSION = "0.177.3"
 # Oldest CLI the app-server transport was tested with; named in the gate's
 # refusal only. The gate itself detects support from the schema, never by
 # comparing versions.

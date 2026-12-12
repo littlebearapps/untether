@@ -56,6 +56,41 @@ class TelegramTopicsSettings(BaseModel):
     scope: Literal["auto", "main", "projects", "all"] = "auto"
 
 
+# Secret/credential patterns never delivered from the outbox. Broadened
+# for #628 recursive directory (zip) delivery, which makes shipping a
+# nested secret far easier than the old flat scan. Matched by
+# ``deny_reason`` (``telegram/files.py:_glob_matches``): bare names like
+# ``.env`` still match right-anchored at any depth, and ``**`` is
+# recursive, so ``**/*.pem`` also denies a root-level ``key.pem`` (#831).
+# Matching is case-insensitive (#1592). The Antigravity gate's secret list
+# is derived from this tuple (#1663): add a pattern here, not there.
+DEFAULT_DENY_GLOBS: tuple[str, ...] = (
+    ".git/**",
+    ".env",
+    "**/.env",
+    "**/.env.*",
+    ".envrc",
+    "**/.envrc",
+    "**/*.pem",
+    "**/*.key",
+    "**/id_rsa",
+    "**/id_ed25519",
+    "**/id_ecdsa",
+    "**/id_dsa",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/.ssh/**",
+    "**/.netrc",
+    "**/.npmrc",
+    "**/.pypirc",
+    "**/.dev.vars",
+    "**/.aws/credentials",
+    "**/credentials.json",
+    "**/.git-credentials",
+    "**/.pgpass",
+)
+
+
 class TelegramFilesSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -67,39 +102,8 @@ class TelegramFilesSettings(BaseModel):
     auto_put_mode: Literal["upload", "prompt"] = "upload"
     uploads_dir: NonEmptyStr = "incoming"
     allowed_user_ids: list[StrictInt] = Field(default_factory=list)
-    # Secret/credential patterns never delivered from the outbox. Broadened
-    # for #628 recursive directory (zip) delivery, which makes shipping a
-    # nested secret far easier than the old flat scan. Matched by
-    # ``deny_reason`` (``telegram/files.py:_glob_matches``): bare names like
-    # ``.env`` still match right-anchored at any depth, and ``**`` is
-    # recursive, so ``**/*.pem`` also denies a root-level ``key.pem`` (#831).
-    # Matching is case-insensitive (#1592).
     deny_globs: list[NonEmptyStr] = Field(
-        default_factory=lambda: [
-            ".git/**",
-            ".env",
-            "**/.env",
-            "**/.env.*",
-            ".envrc",
-            "**/.envrc",
-            "**/*.pem",
-            "**/*.key",
-            "**/id_rsa",
-            "**/id_ed25519",
-            "**/id_ecdsa",
-            "**/id_dsa",
-            "**/*.p12",
-            "**/*.pfx",
-            "**/.ssh/**",
-            "**/.netrc",
-            "**/.npmrc",
-            "**/.pypirc",
-            "**/.dev.vars",
-            "**/.aws/credentials",
-            "**/credentials.json",
-            "**/.git-credentials",
-            "**/.pgpass",
-        ]
+        default_factory=lambda: list(DEFAULT_DENY_GLOBS)
     )
 
     # Outbox: agent-initiated file delivery

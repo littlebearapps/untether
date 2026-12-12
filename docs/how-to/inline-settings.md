@@ -80,7 +80,7 @@ Some settings have more than two states and use a different layout:
 - **Approval mode** (Gemini, deprecated) — three options (read-only / edit files / full access)
 - **Effort** (Claude Code) — low / medium / high / xhigh / max
 - **Effort** (Antigravity CLI) — low / medium / high / xhigh / max, narrowed to the levels the chat's model accepts (none for a fixed-effort model)
-- **Reasoning** (Codex) — the levels the chat's model lists (low / medium / high / xhigh, and max / ultra where the model has them)
+- **Reasoning** (Codex) — the levels the chat's model lists (low / medium / high / xhigh, and max / ultra / persistent where the model has them)
 - **Thinking** (Pi) — off / minimal / low / medium / high / xhigh / max
 - **Reasoning** (OpenCode) — suggested variants (minimal / low / medium / high / xhigh / max); any other variant name works with `/reasoning set`
 
@@ -120,7 +120,7 @@ When you switch engines via the Engine & model page, the home page automatically
 | Verbose | off, on | No (in memory, cleared on restart) |
 | Diff preview | default (not set), on, off | Yes (chat prefs) |
 | Engine & model | any configured engine + model | Yes (chat prefs) |
-| Effort / Reasoning | Claude: low, medium, high, xhigh, max; Codex: what the model lists (low … xhigh, max, ultra); Antigravity: low … max (only those the model accepts); Pi: off … max; OpenCode: any variant name | Yes (chat prefs) |
+| Effort / Reasoning | Claude: low, medium, high, xhigh, max; Codex: what the model lists (low … xhigh, max, ultra, persistent); Antigravity: low … max (only those the model accepts); Pi: off … max; OpenCode: any variant name | Yes (chat prefs) |
 | Web search | Codex default, Live, Off (Codex) | Yes (chat prefs) |
 | Cost & usage | API cost, subscription usage, budget, stop at limit | Yes (chat prefs) |
 | Resume line | off, on | Yes (chat prefs) |

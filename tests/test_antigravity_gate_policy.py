@@ -1544,3 +1544,31 @@ def test_trusted_run_keeps_stronger_reasons(root: Path) -> None:
     assert _trusted_edit(root / ".agents" / "x.json", root, True).why == "protected"
     outside = root.parent / "elsewhere.txt"
     assert _trusted_edit(outside, root, True).why == "outside"
+
+
+# #1663: the gate's secret list is Untether's default file deny globs.
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "id_ecdsa",
+        "keys/id_dsa",
+        "certs/client.p12",
+        "CERTS/CLIENT.PFX",
+        ".dev.vars",
+        "app/.aws/credentials",
+        "credentials.json",
+        ".git-credentials",
+        "sub/.PGPASS",
+    ],
+)
+def test_edit_default_deny_glob_secrets_ask(rel: str, root: Path) -> None:
+    verdict = classify_edit(_edit(root / rel), root=root, conversation_id=CID)
+    assert not verdict.allow and verdict.why == "protected"
+
+
+def test_secret_globs_follow_the_default_deny_globs() -> None:
+    from untether.settings import TelegramFilesSettings
+
+    defaults = set(TelegramFilesSettings().deny_globs)
+    # ``.git/**`` is protected by ``_PROTECTED_DIR_NAMES`` instead.
+    assert set(gate_policy._SECRET_GLOBS) == defaults - {".git/**"}
