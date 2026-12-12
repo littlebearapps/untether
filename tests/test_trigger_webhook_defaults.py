@@ -576,38 +576,107 @@ def test_1597_audit_flags_codex_webhook_inheriting_full_auto() -> None:
     assert _audit_with(own, engine="codex", pref="auto") == ()
 
 
-@pytest.mark.anyio
-async def test_1597_strict_refuses_project_engine_without_opt_in() -> None:
+def _gate_cfg(engine: str | Exception, send_error: Exception | None = None):
     from types import SimpleNamespace
-
-    from untether.telegram.loop import _refuse_strict_no_approval_webhook
 
     sent: list[str] = []
 
     class _Transport:
         async def send(self, *, channel_id, message, options=None):
+            if send_error is not None:
+                raise send_error
             sent.append(message.text)
 
-    cfg = SimpleNamespace(exec_cfg=SimpleNamespace(transport=_Transport()))
+    def resolve_engine(*, engine_override, context):
+        if isinstance(engine, Exception):
+            raise engine
+        return engine
+
+    cfg = SimpleNamespace(
+        exec_cfg=SimpleNamespace(transport=_Transport()),
+        runtime=SimpleNamespace(resolve_engine=resolve_engine),
+    )
+    return cfg, sent
+
+
+@pytest.mark.anyio
+async def test_1597_strict_refuses_project_engine_without_opt_in() -> None:
+    from untether.telegram.loop import _refuse_strict_no_approval_webhook
+
     strict = RunContext(trigger_source="webhook:gh", strict_webhook=True)
+    cfg, sent = _gate_cfg("pi")
     with capture_logs() as logs:
-        assert await _refuse_strict_no_approval_webhook(
-            cfg, 1, strict, "pi", explicit=False
-        )
+        assert await _refuse_strict_no_approval_webhook(cfg, 1, strict, None)
     assert len(sent) == 1 and "allow_unsafe_permission_mode = true" in sent[0]
     assert [e["event"] for e in logs] == ["trigger.webhook.no_approval_engine_refused"]
     # An explicit engine was already checked at config load.
-    assert not await _refuse_strict_no_approval_webhook(
-        cfg, 1, strict, "pi", explicit=True
-    )
-    assert not await _refuse_strict_no_approval_webhook(
-        cfg, 1, strict, "claude", explicit=False
-    )
+    assert not await _refuse_strict_no_approval_webhook(cfg, 1, strict, "pi")
+    claude_cfg, _ = _gate_cfg("claude")
+    assert not await _refuse_strict_no_approval_webhook(claude_cfg, 1, strict, None)
     compat = RunContext(trigger_source="webhook:gh")
-    assert not await _refuse_strict_no_approval_webhook(
-        cfg, 1, compat, "opencode", explicit=False
-    )
+    opencode_cfg, _ = _gate_cfg("opencode")
+    assert not await _refuse_strict_no_approval_webhook(opencode_cfg, 1, compat, None)
     assert len(sent) == 1
+
+
+@pytest.mark.anyio
+async def test_1597_refusal_holds_when_the_notice_send_fails() -> None:
+    """Fail closed: the dispatcher's budget gate allows a run on any
+    exception, so a failed notice must not turn the refusal into a run."""
+    from untether.telegram.loop import _refuse_strict_no_approval_webhook
+
+    strict = RunContext(trigger_source="webhook:gh", strict_webhook=True)
+    cfg, _ = _gate_cfg("pi", send_error=RuntimeError("telegram down"))
+    with capture_logs() as logs:
+        assert await _refuse_strict_no_approval_webhook(cfg, 1, strict, None)
+    events = [e["event"] for e in logs]
+    assert "trigger.webhook.no_approval_engine_refused" in events
+    assert "trigger.webhook.no_approval_engine_notice_failed" in events
+
+
+@pytest.mark.anyio
+async def test_1597_unresolvable_engine_refuses_a_strict_webhook() -> None:
+    from untether.telegram.loop import _refuse_strict_no_approval_webhook
+
+    strict = RunContext(trigger_source="webhook:gh", strict_webhook=True)
+    cfg, sent = _gate_cfg(RuntimeError("no such project"))
+    with capture_logs() as logs:
+        assert await _refuse_strict_no_approval_webhook(cfg, 1, strict, None)
+    assert "trigger.webhook.engine_unresolved" in [e["event"] for e in logs]
+    assert len(sent) == 1
+    # Not strict: nothing to decide here, the budget gate keeps its own rules.
+    compat = RunContext(trigger_source="webhook:gh")
+    assert not await _refuse_strict_no_approval_webhook(cfg, 1, compat, None)
+
+
+@pytest.mark.anyio
+async def test_1597_dispatcher_does_not_run_a_refused_webhook_when_send_fails() -> None:
+    """End to end through ``TriggerDispatcher``: its budget gate catches every
+    exception and allows the run, so the refusal must not raise."""
+    from untether.telegram.loop import _refuse_strict_no_approval_webhook
+    from untether.triggers.dispatcher import TriggerDispatcher
+
+    cfg, _ = _gate_cfg("opencode", send_error=RuntimeError("telegram down"))
+    calls: list[str] = []
+
+    async def budget_check(chat_id, context, engine_override):
+        return await _refuse_strict_no_approval_webhook(
+            cfg, chat_id, context, engine_override
+        )
+
+    class _Transport:
+        async def send(self, **_kw):
+            calls.append("announce")
+
+    dispatcher = TriggerDispatcher(
+        run_job=None,  # type: ignore[arg-type]
+        transport=_Transport(),  # type: ignore[arg-type]
+        default_chat_id=1,
+        task_group=None,  # type: ignore[arg-type]
+        budget_check=budget_check,
+    )
+    await dispatcher.dispatch_webhook(_webhook(project="app"), "x", strict=True)
+    assert calls == []  # never announced, never run
 
 
 def test_1597_safe_mode_engines_match_the_strict_modes() -> None:
