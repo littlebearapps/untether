@@ -1,5 +1,5 @@
 {
- "codex_version": "0.172.0",
+ "codex_version": "0.177.3",
  "subset": {
   "client_notification initialized": {
    "names": {},
@@ -117,6 +117,7 @@
     "params.sandbox": "S",
     "params.serviceTier": "S",
     "params.threadId": "S",
+    "params.useSearchMcp": "E",
     "result.activePermissionProfile": "E",
     "result.approvalPolicy": "S",
     "result.approvalsReviewer": "S",
@@ -168,6 +169,7 @@
     "params.serviceTier": "S",
     "params.sessionStartSource": "S",
     "params.threadSource": "S",
+    "params.useSearchMcp": "E",
     "result.activePermissionProfile": "E",
     "result.approvalPolicy": "S",
     "result.approvalsReviewer": "S",
@@ -790,6 +792,7 @@
   },
   "type Turn": {
    "names": {
+    "clientTurnId": "S",
     "completedAt": "S",
     "durationMs": "S",
     "error": "S",

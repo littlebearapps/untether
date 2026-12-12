@@ -72,7 +72,7 @@ with a ⚠️ row saying why. Cron and webhook runs never ask. Detail: [Codex ru
 ¹⁵ Pi gets `--thinking` with its own levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). OpenCode gets `run --variant`, whose names depend on the provider: common ones are suggested and any other name passes through.
 
 Reasoning levels: Claude `low`, `medium`, `high`, `xhigh`, `max` (`xhigh` needs Claude Code v2.1.114+); Codex the levels
-the chat's model lists (from `low`, `medium`, `high`, `xhigh`, `max`, `ultra`), with Codex's own descriptions;
+the chat's model lists (from `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`), with Codex's own descriptions;
 Antigravity `low` to `max`, narrowed to what the chat's model accepts.
 OpenCode support means the 1.x CLI (npm `opencode-ai`); 2.x (`@opencode/cli`) is refused before spawning ([#970](https://github.com/littlebearapps/untether/issues/970)).
 

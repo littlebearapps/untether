@@ -64,7 +64,8 @@ WARMUP_INTERVAL_S = 3600.0
 WARMUP_ENABLED = True
 
 # Codex's reasoning vocabulary Untether has buttons for, in order (#846).
-# `model_reasoning_effort` documents low … ultra (config reference, 0.171.0).
+# `model_reasoning_effort` documents low … ultra (config reference, 0.171.0);
+# 0.177.3's catalogue adds `persistent` after ultra on gpt-6.3-astra (#1664).
 CODEX_REASONING_VOCAB: tuple[str, ...] = (
     "low",
     "medium",
@@ -72,6 +73,7 @@ CODEX_REASONING_VOCAB: tuple[str, ...] = (
     "xhigh",
     "max",
     "ultra",
+    "persistent",
 )
 
 # Same allow-list as `find_non_app_server_args`: the only extra_args a read
