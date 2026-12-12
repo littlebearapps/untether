@@ -4,6 +4,7 @@
 
 ### fixes
 
+- **security(files):** sending a file whose name is over 255 bytes (about 86 CJK characters or 64 emoji) no longer crashes the bot on Python 3.12 and 3.13, which stopped every run in every chat. The upload now gets `file name is too long.` before anything is downloaded, `/file get` of such a name says the file doesn't exist, a failed save no longer leaves a hidden temp file behind, and any other error in an upload is logged instead of stopping the bot [#1578](https://github.com/littlebearapps/untether/issues/1578)
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
 
 ## v0.36.2 (2026-12-10)
