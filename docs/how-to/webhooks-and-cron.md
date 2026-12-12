@@ -237,7 +237,7 @@ Webhooks can perform lightweight actions without spawning an agent:
     message_template = "📈 {{ticker}} hit {{price}}"
     ```
 
-Action types: `agent_run` (default), `file_write`, `http_forward`, `notify_only`. Template fields come only from the webhook payload; there are no built-in variables such as a date. A `file_write` path, like a cron `file_read` fetch, is checked at any depth against the default `[transports.telegram.files] deny_globs` list (`.git/**`, `.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, `**/id_rsa`, `**/.ssh/**`, `**/.netrc` and the rest), so a templated path can't land in `.git/hooks`, `~/.ssh` or `.env.local` ([#831](https://github.com/littlebearapps/untether/issues/831), [#906](https://github.com/littlebearapps/untether/issues/906)). Triggers always use the default list; a `deny_globs` value you set yourself does not change it. See the
+Action types: `agent_run` (default), `file_write`, `http_forward`, `notify_only`. Template fields come only from the webhook payload; there are no built-in variables such as a date. A `file_write` path, like a cron `file_read` fetch, is checked at any depth against the default `[transports.telegram.files] deny_globs` list (`.git/**`, `.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, `**/id_rsa`, `**/.ssh/**`, `**/.netrc` and the rest), so a templated path can't land in `.git/hooks`, `~/.ssh` or `.env.local` ([#831](https://github.com/littlebearapps/untether/issues/831), [#906](https://github.com/littlebearapps/untether/issues/906)). Triggers always use the default list; a `deny_globs` value you set yourself does not change it. A `file_write` or upload also refuses files that run code or configure an agent (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.claude/`, `.github/workflows/`, shell start-up files such as `.bashrc`, `.config/systemd/`, Untether's own config and the like; the full list is in the triggers reference), in any letter case, and a payload value that fills a path must not contain `/` ([#1584](https://github.com/littlebearapps/untether/issues/1584)). See the
 [triggers reference](../reference/triggers/triggers.md#non-agent-actions) for details.
 
 ## Chat routing
@@ -445,7 +445,9 @@ needs `allow_unsafe_permission_mode = true`. With `webhook_defaults =
 "strict"`, a webhook without its own mode runs in one that asks (Claude
 `default`, Codex `safe`, Antigravity Workspace) and pre-approves no Claude
 tools; one without a `project` or with a secret under 32 characters is
-skipped. Until you set it, Untether warns once about each webhook that strict
+skipped, and so is a webhook on any engine other than Claude, Codex or Antigravity (Pi, OpenCode, the deprecated Gemini CLI and AMP, plugin engines)
+unless it sets `engine` and `allow_unsafe_permission_mode = true`
+([#1597](https://github.com/littlebearapps/untether/issues/1597)). Until you set it, Untether warns once about each webhook that strict
 would change ([#1118](https://github.com/littlebearapps/untether/issues/1118)).
 See [Webhook safe defaults](../reference/triggers/triggers.md#webhook-safe-defaults).
 

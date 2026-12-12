@@ -20,6 +20,18 @@ from untether.triggers.actions import (
 from untether.triggers.settings import WebhookConfig
 
 
+def _stream_returning(resp):
+    """#1587: the code reads responses with ``client.stream(...)``."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import MagicMock
+
+    @asynccontextmanager
+    async def _cm(*_args, **_kwargs):
+        yield resp
+
+    return MagicMock(side_effect=_cm)
+
+
 def _make_webhook(**overrides) -> WebhookConfig:
     """Build a WebhookConfig with sensible defaults for testing."""
     defaults = {
@@ -162,8 +174,9 @@ class TestExecuteFileWrite:
         saved = tmp_path / "uploads" / "hello.txt"
         saved.parent.mkdir()
         saved.write_text("real content")
-        payload = {"file": {"saved_path": str(saved), "filename": "hello.txt"}}
-        ok, msg = await execute_file_write(wh, payload, b"--MIME-BOUNDARY-junk--")
+        ok, msg = await execute_file_write(
+            wh, {}, b"--MIME-BOUNDARY-junk--", saved_path=str(saved)
+        )
         assert ok is True
         assert str(saved) in msg
         # Raw body must NOT have been written to webhook.file_path.
@@ -276,6 +289,154 @@ class TestExecuteFileWrite:
 
 
 # ---------------------------------------------------------------------------
+# #1584: write-side deny list, subpaths, spoofed save, directory target
+# ---------------------------------------------------------------------------
+
+
+class TestFileWrite1584:
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "name",
+        [
+            ".mcp.json",
+            "CLAUDE.md",
+            "claude.md",
+            "Claude.MD",
+            "AGENTS.md",
+            ".bashrc",
+            ".zshrc",
+            ".profile",
+            "untether.toml",
+        ],
+    )
+    async def test_code_and_agent_config_denied(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        wh = _make_webhook(file_path=str(tmp_path / "{{name}}"))
+        ok, msg = await execute_file_write(wh, {"name": name}, b"x")
+        assert ok is False
+        assert "deny glob" in msg
+        assert not (tmp_path / name).exists()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "rel",
+        [
+            ".claude/" + "settings.json",
+            ".CLAUDE/hooks/x.sh",
+            ".config/systemd/user/evil.service",
+            ".untether/untether.toml",
+            ".untether-dev/untether.toml",
+            ".codex/config.toml",
+        ],
+    )
+    async def test_config_directories_denied(self, tmp_path: Path, rel: str) -> None:
+        # Fixed path (no payload subpath), so only the deny list stops it.
+        wh = _make_webhook(file_path=str(tmp_path / rel))
+        ok, msg = await execute_file_write(wh, {}, b"x")
+        assert ok is False
+        assert "deny glob" in msg
+        assert not (tmp_path / rel).exists()
+
+    def test_write_list_covers_every_agy_gate_protected_name(self) -> None:
+        # Keeps the webhook write list in step with the agy gate's.
+        from untether.antigravity.gate_policy import (
+            _PROTECTED_DIR_NAMES,
+            _PROTECTED_DIR_PAIRS,
+            _PROTECTED_FILE_NAMES,
+        )
+        from untether.triggers.actions import _write_deny_reason
+
+        for name in _PROTECTED_FILE_NAMES:
+            assert _write_deny_reason(Path("/p/sub") / name.upper()), name
+        for name in _PROTECTED_DIR_NAMES:
+            assert _write_deny_reason(Path("/p") / name / "x"), name
+        for a, b in _PROTECTED_DIR_PAIRS:
+            assert _write_deny_reason(Path("/p") / a / b / "ci.yml"), (a, b)
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/home/x/.claude.json",
+            "/home/x/.gitconfig",
+            "/home/x/.config/git/config",
+            "/home/x/.config/amp/settings.json",
+            "/p/.github/workflows/ci.yml",
+            "/p/.agents/rules.md",
+            "/p/lefthook.yml",
+            "/home/x/.local/share/systemd/user/evil.service",
+            "/home/x/.config/environment.d/90-evil.conf",
+            "/home/x/.config/opencode/plugin/evil.ts",
+            "/home/x/.config/direnv/direnvrc",
+            "/home/x/.local/bin/git",
+        ],
+    )
+    def test_host_and_ci_config_denied(self, path: str) -> None:
+        from untether.triggers.actions import _write_deny_reason
+
+        assert _write_deny_reason(Path(path)) is not None
+
+    def test_read_side_deny_list_unchanged(self) -> None:
+        # The write list is wider; the read list (cron file_read) is not.
+        assert _deny_reason(Path("/proj/CLAUDE.md")) is None
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("value", ["sub/x.json", "a\\b", "x\x00y"])
+    async def test_payload_value_cannot_pick_a_subpath(
+        self, tmp_path: Path, value: str
+    ) -> None:
+        wh = _make_webhook(file_path=str(tmp_path / "{{name}}"))
+        ok, msg = await execute_file_write(wh, {"name": value}, b"x")
+        assert ok is False
+        assert "contains '/'" in msg
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.anyio
+    async def test_slash_in_configured_template_still_allowed(
+        self, tmp_path: Path
+    ) -> None:
+        wh = _make_webhook(file_path=str(tmp_path / "in" / "{{name}}.json"))
+        ok, _ = await execute_file_write(wh, {"name": "batch-1"}, b"x")
+        assert ok is True
+        assert (tmp_path / "in" / "batch-1.json").read_bytes() == b"x"
+
+    @pytest.mark.anyio
+    async def test_payload_saved_path_does_not_short_circuit(
+        self, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "out.json"
+        wh = _make_webhook(file_path=str(target))
+        payload = {"file": {"saved_path": "/etc/shadow"}}
+        ok, msg = await execute_file_write(wh, payload, b"body")
+        assert ok is True
+        assert "/etc/shadow" not in msg
+        assert target.read_bytes() == b"body"
+
+    @pytest.mark.anyio
+    async def test_directory_target_refused(self, tmp_path: Path) -> None:
+        (tmp_path / "d").mkdir()
+        wh = _make_webhook(file_path=str(tmp_path / "d"))
+        ok, msg = await execute_file_write(wh, {}, b"x")
+        assert ok is False
+        assert "directory" in msg
+        assert list((tmp_path / "d").iterdir()) == []
+
+    @pytest.mark.anyio
+    async def test_temp_file_removed_on_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def boom(self: Path, target: Path) -> Path:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(Path, "replace", boom)
+        wh = _make_webhook(file_path=str(tmp_path / "out.json"))
+        ok, msg = await execute_file_write(wh, {}, b"x")
+        assert ok is False
+        assert "disk full" in msg
+        assert list(tmp_path.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
 # execute_http_forward
 # ---------------------------------------------------------------------------
 
@@ -299,7 +460,7 @@ class TestExecuteHttpForward:
             patch("httpx.AsyncClient") as mock_client_cls,
         ):
             mock_client = AsyncMock()
-            mock_client.request = AsyncMock(return_value=mock_resp)
+            mock_client.stream = _stream_returning(mock_resp)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
@@ -346,7 +507,7 @@ class TestExecuteHttpForward:
             patch("httpx.AsyncClient") as mock_client_cls,
         ):
             mock_client = AsyncMock()
-            mock_client.request = AsyncMock(return_value=mock_resp)
+            mock_client.stream = _stream_returning(mock_resp)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
@@ -356,7 +517,7 @@ class TestExecuteHttpForward:
         assert ok is False
         assert "403" in msg
         # Should only be called once (no retry on 4xx).
-        mock_client.request.assert_called_once()
+        mock_client.stream.assert_called_once()
 
     @pytest.mark.anyio
     async def test_header_injection_rejected(self) -> None:
@@ -392,7 +553,7 @@ class TestExecuteHttpForward:
             patch("httpx.AsyncClient") as mock_client_cls,
         ):
             mock_client = AsyncMock()
-            mock_client.request = AsyncMock(return_value=mock_resp)
+            mock_client.stream = _stream_returning(mock_resp)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
@@ -463,5 +624,79 @@ async def test_file_write_templated_deep_git_path_denied(tmp_path: Path) -> None
         webhook, {"name": ".git/hooks/post-checkout"}, b"#!/bin/sh\n"
     )
     assert ok is False
-    assert "deny glob" in msg
+    # #1584: the '/' in the payload value is refused before the deny list.
+    assert "rejected" in msg
     assert not (tmp_path / ".git" / "hooks" / "post-checkout").exists()
+
+
+@pytest.mark.anyio
+async def test_1587_forward_to_dripping_server_has_a_deadline() -> None:
+    """The forward reads only the status line and headers, so the drip has
+    to be there: one byte every 0.2 s restarts httpx's read timer each time."""
+    import asyncio
+    import time
+
+    async def drip(reader, writer):
+        try:
+            for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n":
+                writer.write(bytes([byte]))
+                await writer.drain()
+                await asyncio.sleep(0.2)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(drip, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        wh = _make_webhook(
+            action="http_forward",
+            file_path=None,
+            forward_url=f"http://127.0.0.1:{port}/",
+        )
+        start = time.monotonic()
+        with (
+            patch(
+                "untether.triggers.actions.validate_url_with_dns",
+                new_callable=AsyncMock,
+            ),
+            patch("untether.triggers.actions._FORWARD_TIMEOUT", 1),
+            patch("untether.triggers.actions._FORWARD_MAX_RETRIES", 1),
+        ):
+            ok, msg = await execute_http_forward(wh, {}, b"{}")
+        elapsed = time.monotonic() - start
+    finally:
+        server.close()
+    assert ok is False
+    assert "no complete response within 1s" in msg
+    assert elapsed < 3
+
+
+@pytest.mark.anyio
+async def test_1587_forward_does_not_read_the_response_body() -> None:
+    """Only the status matters, so a huge (here endless) response body is
+    never read."""
+    import time
+
+    from tests.test_trigger_fetch import _endless_server
+
+    server = await _endless_server()
+    try:
+        wh = _make_webhook(
+            action="http_forward", file_path=None, forward_url=str(server.make_url("/"))
+        )
+        start = time.monotonic()
+        with (
+            patch(
+                "untether.triggers.actions.validate_url_with_dns",
+                new_callable=AsyncMock,
+            ),
+            patch("untether.triggers.actions._FORWARD_TIMEOUT", 10),
+        ):
+            ok, msg = await execute_http_forward(wh, {}, b"{}")
+        elapsed = time.monotonic() - start
+    finally:
+        await server.close()
+    assert ok is True and msg == "forwarded (200)"
+    assert elapsed < 3

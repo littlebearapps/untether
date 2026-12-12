@@ -55,3 +55,22 @@ def render_template_fields(template: str, payload: dict[str, Any]) -> str:
         return _resolve_path(payload, match.group(1))
 
     return _TEMPLATE_RE.sub(replacer, template)
+
+
+def render_path_template(template: str, payload: dict[str, Any]) -> str | None:
+    """Render a file-path template; ``None`` if a value isn't one path segment.
+
+    #1584: a payload value containing ``/`` (or ``\\``, or NUL) would let the
+    sender pick any subpath under the configured directory.
+    """
+    unsafe = False
+
+    def replacer(match: re.Match[str]) -> str:
+        nonlocal unsafe
+        value = _resolve_path(payload, match.group(1))
+        if any(c in value for c in ("/", "\\", "\x00")):
+            unsafe = True
+        return value
+
+    rendered = _TEMPLATE_RE.sub(replacer, template)
+    return None if unsafe else rendered

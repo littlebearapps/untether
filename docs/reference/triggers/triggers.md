@@ -128,7 +128,7 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 | `chat_id` | int\|null | `null` | Telegram chat to post in. Falls back to the transport's default `chat_id` — even when `project` is set; a project's bound chat is not used ([Chat routing](#chat-routing)). |
 | `auth` | string | `"bearer"` | Auth mode: `"bearer"`, `"hmac-sha256"`, `"hmac-sha1"`, or `"none"`. |
 | `secret` | string\|null | `null` | Auth secret. Required when `auth` is not `"none"`. Make it long and random (for example `openssl rand -hex 32`): a `bearer` or HMAC secret under 32 characters logs WARNING `triggers.webhook.short_secret` and is skipped with `webhook_defaults = "strict"` ([#1117](https://github.com/littlebearapps/untether/issues/1117), [#1118](https://github.com/littlebearapps/untether/issues/1118)). Never logged or shown in errors. Use `secret_env` or `secret_file` to keep it out of the file. |
-| `secret_env` | string\|null | `null` | Name of an environment variable in Untether's environment that holds the secret, instead of `secret` (only one of `secret`, `secret_env`, `secret_file`). Unset or empty skips the webhook (`triggers.trigger_invalid`, Telegram notice), never a crash. Engines get an allowlisted environment, so they don't see the variable unless you allowlist it ([#1219](https://github.com/littlebearapps/untether/issues/1219), [#1241](https://github.com/littlebearapps/untether/issues/1241)). |
+| `secret_env` | string\|null | `null` | Name of an environment variable in Untether's environment that holds the secret, instead of `secret` (only one of `secret`, `secret_env`, `secret_file`). Unset or empty skips the webhook (`triggers.trigger_invalid`, Telegram notice), never a crash. No engine ever gets the variable, even when its name matches the env allowlist (`UNTETHER_*`, `CLAUDE_*`, …) or `[security] env_extra_allow`; such a name logs `env_policy.secret_env_allowlisted` once (with `via`). Every `secret_env` named in `[triggers]` is withheld, a skipped entry or `enabled = false` included, and stays withheld until restart after its webhook is removed ([#1219](https://github.com/littlebearapps/untether/issues/1219), [#1241](https://github.com/littlebearapps/untether/issues/1241), [#1601](https://github.com/littlebearapps/untether/issues/1601)). |
 | `secret_file` | string\|null | `null` | Absolute path (`~` allowed) to a file holding the secret (surrounding whitespace stripped). It must be a regular file owned by the user Untether runs as, with no group or other permission bits; otherwise the webhook is skipped with the fix (`chmod 600 <path>`). Read when the config loads: after rotating it, save `untether.toml` again or restart ([#1219](https://github.com/littlebearapps/untether/issues/1219)). |
 | `prompt_template` | string\|null | (required for `agent_run`) | Prompt template with `{{field.path}}` substitutions. |
 | `event_filter` | string\|null | `null` | Only process requests matching this event type header. |
@@ -155,7 +155,7 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 | `max_elapsed_s` | int\|null | `null` | (`agent_run` only) Wall-clock limit in seconds (at least 30), every engine. See [Run budgets](#run-budgets). |
 | `quiet_unless_output` | bool\|null | `null` | (`agent_run` only) Post nothing when the answer starts with `quiet_sentinel`. See [Quiet end](#quiet-end) ([#1220](https://github.com/littlebearapps/untether/issues/1220)). |
 | `quiet_sentinel` | string\|null | `"[quiet]"` when quiet is on | (`agent_run` only, needs `quiet_unless_output = true`) Up to 32 characters, one line. |
-| `allow_unsafe_permission_mode` | bool | `false` | Lets this webhook's own `permission_mode` be one that skips approvals. Needs `engine` and such a mode; anything else is an error ([#1118](https://github.com/littlebearapps/untether/issues/1118)). |
+| `allow_unsafe_permission_mode` | bool | `false` | Lets this webhook's own `permission_mode` be one that skips approvals, or (with an `engine` other than `claude`, `codex` or `antigravity` and no `permission_mode`) confirms a run on an engine with no safe mode for webhooks. Needs `engine` and one of those; anything else is an error ([#1118](https://github.com/littlebearapps/untether/issues/1118), [#1597](https://github.com/littlebearapps/untether/issues/1597)). |
 
 Webhook IDs and paths must each be unique across all configured webhooks. Run
 options (`permission_mode`, `model`, `reasoning`, `allowed_tools`, `env`,
@@ -418,11 +418,19 @@ An `agent_run` webhook builds its prompt from the request payload, so with
 | a secret of 32+ characters (`bearer` / HMAC) | skips the webhook |
 | its own `permission_mode` | runs Claude in `default` (prompt on stdin with the control channel, never the `-p` path), Codex in `safe`, Antigravity in Workspace, instead of the chat's or `untether.toml`'s mode; nobody is there to approve, so prompts are denied ([#835](https://github.com/littlebearapps/untether/issues/835)) |
 | its own `allowed_tools` | pre-approves no Claude tools (`[engines.claude] allowed_tools` and the default `Bash,Read,Edit,Write` aren't sent) |
+| `allow_unsafe_permission_mode = true`, on any engine other than Claude, Codex or Antigravity (Pi, OpenCode, the deprecated Gemini CLI and AMP, plugin engines) | skips a webhook that names such an engine, and refuses each run of one whose project's default engine is one (WARNING `trigger.webhook.no_approval_engine_refused` and a ⏹ notice in the chat; an engine that can't be resolved or a notice that fails still refuses): none has a safe mode Untether can apply ([#1597](https://github.com/littlebearapps/untether/issues/1597)) |
 
 Skipped webhooks are reported like any invalid entry (ERROR
 `triggers.trigger_invalid` and a Telegram notice). A webhook can still opt
 into a mode that skips approvals with its own `permission_mode` plus
-`allow_unsafe_permission_mode = true`.
+`allow_unsafe_permission_mode = true`, and run on an engine without a safe
+mode with an explicit `engine` plus `allow_unsafe_permission_mode = true`.
+
+In either mode the trigger audit warns `trigger.webhook.no_approval_engine` for
+a webhook on an engine without a safe mode and without the opt-in, and
+(compat only)
+`trigger.webhook.inherits_full_auto` for a Codex webhook with no mode of its
+own in a chat set to Full auto ([#1597](https://github.com/littlebearapps/untether/issues/1597)).
 
 `"compat"` (the default in 0.36.x) changes nothing, but logs WARNING
 `trigger.webhook.strict_defaults_change` (`webhook_id`, `changes`,
@@ -473,11 +481,11 @@ Logs for a webhook's own options are `trigger.webhook.<field>_override`
 | `headers` | dict\|null | `null` | HTTP headers, sent as written (see the note below on `{{…}}`). |
 | `body` | string\|null | `null` | Request body for `http_post`. |
 | `file_path` | string\|null | `null` | File path for `file_read`. Required when type is `file_read`. |
-| `timeout_seconds` | int | `15` | Fetch timeout (1--60 seconds). |
+| `timeout_seconds` | int | `15` | Fetch timeout (1--60 seconds), for the whole request: a server that sends its answer slowly fails once it has run this long ([#1587](https://github.com/littlebearapps/untether/issues/1587)). |
 | `parse_as` | string | `"text"` | Parse mode: `"json"`, `"text"`, or `"lines"`. |
 | `store_as` | string | `"fetch_result"` | Template variable name for the fetched data. |
 | `on_failure` | string | `"abort"` | Failure handling: `"abort"` (notify + skip run) or `"run_with_error"` (inject error into prompt). |
-| `max_bytes` | int | `10485760` | Maximum response size (1 KB--100 MB). |
+| `max_bytes` | int | `10485760` | Maximum response size (1 KB--100 MB). The body is streamed and reading stops as soon as it passes this ([#1587](https://github.com/littlebearapps/untether/issues/1587)). |
 | `skip_if_empty` | bool | `false` | Skip the run when the fetch succeeds but returns nothing: blank text, `[]`, `{}`, or an empty body such as HTTP 204. Nothing is posted; the journal records `skipped_empty` and DEBUG `triggers.cron.fetch_empty_skip` is logged. A `run_once` cron counts as fired ([#1220](https://github.com/littlebearapps/untether/issues/1220)). |
 
 !!! note "No environment-variable substitution"
@@ -511,6 +519,12 @@ webhooks are then refused whatever the bind address (at startup the server
 doesn't start; on reload the routes are dropped), and
 `allow_unauthenticated_webhooks` no longer opts back in. The
 `triggers.server.refused_unauthenticated` error carries `exposed=true`.
+
+A reload is checked against the server as it is bound, not only the edited
+config ([#1585](https://github.com/littlebearapps/untether/issues/1585)): the
+listener keeps its startup host and `exposed` setting, so moving `host` back to
+loopback or removing `exposed = true` keeps refusing `auth = "none"` webhooks
+until Untether restarts.
 
 Either refusal is also posted in Telegram
 ([#1146](https://github.com/littlebearapps/untether/issues/1146)). At startup the
@@ -718,6 +732,26 @@ notify_on_success = true
   ([#831](https://github.com/littlebearapps/untether/issues/831)). Triggers
   always use the default list; a `deny_globs` value you set under
   `[transports.telegram.files]` does not change it.
+- Writes (`file_write` and multipart uploads, not cron `file_read`) also refuse
+  files that run code or configure an agent, matched in any letter case
+  ([#1584](https://github.com/littlebearapps/untether/issues/1584)):
+  every file the Antigravity gate protects (agent instructions such as
+  `CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md` and `GEMINI.md`, `.mcp.json`,
+  `opencode.json(c)`, `.envrc`, `mise.toml`, git hook manager config such as
+  `.pre-commit-config.yaml` and `lefthook.yml`, and anything under `.claude/`,
+  `.agents/`, `.codex/`, `.gemini/`, `.opencode/`, `.pi/`, `.cursor/`, `.git/`,
+  `.husky/`, `.lefthook/`, `.vscode/`, `.devcontainer/`, `.github/workflows/`
+  or `.github/actions/`), plus `.untether*/`, `untether.toml`, `.claude.json`,
+  `.gitconfig`, `.config/git/`, `.config/amp/`, `.githooks/`,
+  `.config/fish/`, `.config/systemd/`, `.config/autostart/`,
+  `.local/share/systemd/user/`, `.config/environment.d/`,
+  `.config/opencode/plugin/`, `.config/direnv/`, `.local/bin/` and shell
+  start-up files (`.bashrc`, `.bash_profile`, `.bash_login`, `.bash_logout`,
+  `.profile`, `.zshrc`, `.zshenv`, `.zprofile`, `.zlogin`, `.zlogout`). There is no setting to allow them.
+- A `{{field}}` value that fills a path must be one path segment: a value
+  containing `/`, `\` or NUL rejects the write, so the payload can't choose a
+  subdirectory. Slashes you write in the template itself are fine.
+- A rendered path that is an existing directory is refused.
 - Paths deeper than 15 components and bodies over 50 MB are rejected.
 - `on_conflict = "append_timestamp"` inserts a nanosecond Unix timestamp before
   the extension (`batch_<ns>.json`, plus a `_N` suffix on a collision) to avoid
@@ -744,7 +778,9 @@ notify_on_failure = true
 - SSRF-protected -- private IP ranges, link-local, and cloud metadata
   endpoints are blocked (see [Security](#security)). Redirects are not followed.
 - The raw request body is sent with `Content-Type: application/json` unless a
-  forwarded header overrides it; each attempt times out after 15 s.
+  forwarded header overrides it; each attempt times out after 15 s in total,
+  however slowly the target answers, and the response body is never read,
+  only its status ([#1587](https://github.com/littlebearapps/untether/issues/1587)).
 - Up to 3 attempts in total, with 2 s and 4 s waits, on 5xx responses, connect
   errors and timeouts. A 4xx response fails immediately.
 - Header values containing CR, LF or NUL after rendering are rejected.
@@ -792,7 +828,7 @@ prompt_template = "Batch {{batch_id}} uploaded: {{file.saved_path}}. Validate."
   request's `Content-Type` is `multipart/*`; anything else is parsed as JSON.
 - Filenames are sanitised: `/` and `\` become `_`, and a name with any other
   character outside `a-zA-Z0-9._-` is replaced by `upload.bin`.
-- File writes use atomic writes with deny-glob and path traversal protection. The deny check runs on the resolved path and denies any `.git` component (case-insensitive) and anything under a `.ssh/` directory at any depth ([#831](https://github.com/littlebearapps/untether/issues/831)). A blocked destination returns `400`.
+- File writes use atomic writes with deny-glob and path traversal protection. The deny check runs on the resolved path and denies any `.git` component (case-insensitive) and anything under a `.ssh/` directory at any depth ([#831](https://github.com/littlebearapps/untether/issues/831)). The write-side deny list, the one-segment rule for `{{field}}` values and `on_conflict` above apply to uploads too ([#1584](https://github.com/littlebearapps/untether/issues/1584)). A blocked destination, an existing file with `on_conflict = "error"` or a destination that is a directory returns `400`; the response gives the reason, never the server path.
 - Form fields are available as `{{field_name}}` in templates (there is no
   `form.` prefix). `file_destination` can use `{{file.filename}}` and the form
   fields sent *before* the file part; prompt and message templates see every
@@ -1292,7 +1328,7 @@ within seconds, and active runs are not interrupted.
 | Change `default_timezone` | Next minute tick |
 | Cron `permission_mode` | Next cron fire (the [audit warnings](#cron-permission-modes) are re-run on reload) |
 | `triggers.enabled` (on to off) | Immediately: all crons and webhooks are cleared (webhook paths return 404); the server stays bound until restart |
-| `triggers.server.exposed` | Immediately: turning it on drops any `auth = "none"` route ([#1119](https://github.com/littlebearapps/untether/issues/1119)) |
+| `triggers.server.exposed` | Immediately: turning it on drops any `auth = "none"` route ([#1119](https://github.com/littlebearapps/untether/issues/1119)). Turning it off only lets such a route back after a restart ([#1585](https://github.com/littlebearapps/untether/issues/1585)) |
 | `triggers.server.trusted_proxy_header` | Next HTTP request ([#1119](https://github.com/littlebearapps/untether/issues/1119)) |
 
 ### What requires a restart
@@ -1300,7 +1336,7 @@ within seconds, and active runs are not interrupted.
 | Change | Why |
 |--------|-----|
 | `triggers.enabled` (off to on, or on while a startup `triggers.init_failed` left nothing running) | Webhook server and cron scheduler must be started. The reload logs `config.reload.restart_required key=triggers.enabled` and the Telegram reload notice says **Restart required** ([#894](https://github.com/littlebearapps/untether/issues/894)) |
-| `triggers.server.host` or `port` | aiohttp binds once at startup |
+| `triggers.server.host` or `port` | aiohttp binds once at startup. Until the restart, `auth = "none"` webhooks are refused if either the address the server is bound to or the new one is public, and the reload logs `config.reload.restart_required key=triggers.server` ([#1585](https://github.com/littlebearapps/untether/issues/1585)) |
 | `triggers.server.rate_limit` | Rate limiter initialised at startup |
 | `triggers.server.max_body_bytes` | Body limit set when the server app is built |
 

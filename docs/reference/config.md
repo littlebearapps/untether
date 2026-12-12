@@ -833,7 +833,7 @@ Each `[[triggers.crons]]` / `[[triggers.webhooks]]` entry is validated on its ow
 | `accept_multipart` | bool | `false` | Accept `multipart/form-data` file uploads, saved to `file_destination`. |
 | `max_file_size_bytes` | int | `52428800` | Max uploaded file size (1024–104857600). |
 | `permission_mode`, `model`, `reasoning`, `allowed_tools`, `env`, `agent`, `max_turns`, `max_budget_usd`, `max_elapsed_s`, `quiet_unless_output`, `quiet_sentinel` | | `null` | (`agent_run` only) The same run options as a cron ([#1122](https://github.com/littlebearapps/untether/issues/1122)). A webhook's own `permission_mode` needs `engine`; one that skips every approval (Claude `bypassPermissions`, Codex `auto`, Antigravity `full`) also needs `allow_unsafe_permission_mode = true`. See [`[[triggers.webhooks]]`](triggers/triggers.md#triggerswebhooks). |
-| `allow_unsafe_permission_mode` | bool | `false` | Lets this webhook's own `permission_mode` skip approvals ([#1118](https://github.com/littlebearapps/untether/issues/1118)). |
+| `allow_unsafe_permission_mode` | bool | `false` | Lets this webhook's own `permission_mode` skip approvals ([#1118](https://github.com/littlebearapps/untether/issues/1118)), or confirms a webhook on an engine other than Claude, Codex or Antigravity (explicit `engine`, no mode), which strict defaults otherwise skip ([#1597](https://github.com/littlebearapps/untether/issues/1597)). |
 
 ### `[[triggers.crons]]`
 

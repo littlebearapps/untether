@@ -325,8 +325,10 @@ Set `[triggers] webhook_defaults = "strict"` ([#1118](https://github.com/littleb
 - **Keep the secret out of `untether.toml`**: `secret_file = "~/.config/untether/gh.secret"`
   (owner-only, `chmod 600`) or `secret_env = "GH_WEBHOOK_SECRET"`
   ([#1219](https://github.com/littlebearapps/untether/issues/1219)). Before v0.36.2, Codex and OpenCode inherited
-  Untether's whole environment, secrets included; now a `secret_env` variable reaches them only if its name is allowlisted
-  (for OpenCode, avoid names ending in `_API_KEY`) ([#1241](https://github.com/littlebearapps/untether/issues/1241)).
+  Untether's whole environment, secrets included ([#1241](https://github.com/littlebearapps/untether/issues/1241)). From
+  v0.36.3 no engine ever gets a `secret_env` variable, even one whose name the allowlist or `env_extra_allow` would pass
+  (such as `UNTETHER_GH_SECRET`); a name stays withheld until restart even after its webhook is removed. Untether logs `env_policy.secret_env_allowlisted` once for such a name
+  ([#1601](https://github.com/littlebearapps/untether/issues/1601)).
 - **Send ids, not content**: let the payload carry ids (a commit SHA, an issue
   number) and have the agent fetch the rest, so the prompt holds as little
   attacker-controlled text as possible.

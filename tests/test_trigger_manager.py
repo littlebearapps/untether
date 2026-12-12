@@ -708,3 +708,60 @@ class Test601CountAlignment:
         assert len(mgr.crons) == 2
         assert len(settings.crons) == 3
         assert mgr.fired_run_once_ids() == ["b"]
+
+
+# ── #1585: reload checks auth="none" against the server it is bound to ──
+
+
+class TestBoundServerReload1585:
+    @staticmethod
+    def _open(**server: Any) -> TriggersSettings:
+        return _settings(
+            server={"host": "127.0.0.1", **server},
+            webhooks=[
+                {
+                    "id": "open",
+                    "path": "/hooks/open",
+                    "auth": "none",
+                    "prompt_template": "Event: {{text}}",
+                }
+            ],
+        )
+
+    def test_public_bind_then_reload_to_loopback_still_refused(self):
+        mgr = TriggerManager(self._open(host="0.0.0.0"))
+        assert mgr.webhook_for_path("/hooks/open") is None
+        mgr.update(self._open())
+        assert mgr.webhook_for_path("/hooks/open") is None
+        assert mgr.refused_webhook_ids == ("open",)
+
+    def test_exposed_then_reload_unexposed_still_refused(self):
+        from structlog.testing import capture_logs
+
+        mgr = TriggerManager(self._open(exposed=True))
+        with capture_logs() as logs:
+            mgr.update(self._open())
+        assert mgr.webhook_for_path("/hooks/open") is None
+        assert mgr.exposed is True
+        refused = [
+            r for r in logs if r["event"] == "triggers.server.refused_unauthenticated"
+        ]
+        assert refused and refused[0]["exposed"] is True
+        restart = [r for r in logs if r["event"] == "config.reload.restart_required"]
+        assert restart and restart[0]["key"] == "triggers.server"
+
+    def test_loopback_bind_reload_to_public_refused(self):
+        mgr = TriggerManager(self._open())
+        assert mgr.webhook_for_path("/hooks/open") is not None
+        mgr.update(self._open(host="0.0.0.0"))
+        assert mgr.webhook_for_path("/hooks/open") is None
+
+    def test_unchanged_loopback_reload_keeps_route_and_logs_no_restart(self):
+        from structlog.testing import capture_logs
+
+        mgr = TriggerManager(self._open())
+        with capture_logs() as logs:
+            mgr.update(self._open())
+        assert mgr.webhook_for_path("/hooks/open") is not None
+        assert mgr.exposed is False
+        assert not [r for r in logs if r["event"] == "config.reload.restart_required"]

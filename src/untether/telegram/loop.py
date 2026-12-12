@@ -257,6 +257,66 @@ STRICT_WEBHOOK_DEFAULT_MODES: dict[str, str] = {
 }
 
 
+async def _refuse_strict_no_approval_webhook(
+    cfg: TelegramBridgeConfig,
+    chat_id: int,
+    context: RunContext,
+    engine_override: str | None,
+) -> bool:
+    """#1597: under strict webhook defaults, a webhook whose engine comes from
+    the project (no ``engine`` of its own) and resolves to one without a safe
+    mode (not in ``SAFE_MODE_WEBHOOK_ENGINES``) is refused before it is
+    announced. One that names such an engine is skipped at config load unless
+    it opts in.
+
+    Fails closed, and never raises: the dispatcher's budget gate that calls
+    this allows the run on any exception, so an engine that can't be resolved
+    refuses, and a failed notice still refuses."""
+    from ..triggers.settings import SAFE_MODE_WEBHOOK_ENGINES
+
+    if not context.strict_webhook or engine_override is not None:
+        return False
+    try:
+        engine = cfg.runtime.resolve_engine(engine_override=None, context=context)
+    except Exception:  # noqa: BLE001 — refuse rather than run unchecked
+        logger.warning(
+            "trigger.webhook.engine_unresolved",
+            trigger=context.trigger_source,
+            exc_info=True,
+        )
+        engine = None
+    if engine in SAFE_MODE_WEBHOOK_ENGINES:
+        return False
+    shown = engine or "an engine Untether couldn't resolve"
+    logger.warning(
+        "trigger.webhook.no_approval_engine_refused",
+        trigger=context.trigger_source,
+        engine=engine,
+    )
+    try:
+        await cfg.exec_cfg.transport.send(
+            channel_id=chat_id,
+            message=RenderedMessage(
+                text=(
+                    f"\N{BLACK SQUARE FOR STOP} {context.trigger_source} not run: "
+                    f"its project runs on {shown}, which has no safe mode for "
+                    'webhooks, and [triggers] webhook_defaults = "strict" needs an '
+                    "explicit opt-in. Set engine and "
+                    "allow_unsafe_permission_mode = true on this webhook in "
+                    "untether.toml to allow it."
+                )
+            ),
+            options=SendOptions(notify=True),
+        )
+    except Exception:  # noqa: BLE001 — the refusal stands without its notice
+        logger.warning(
+            "trigger.webhook.no_approval_engine_notice_failed",
+            trigger=context.trigger_source,
+            exc_info=True,
+        )
+    return True
+
+
 def _apply_trigger_overrides(
     run_options: EngineRunOptions | None,
     context: RunContext | None,
@@ -2638,6 +2698,11 @@ async def run_main_loop(
                     from ..config import read_config
 
                     raw_triggers = read_config(reload.config_path).get("triggers")
+                    # #1601: sticky, so a removed webhook's variable stays
+                    # withheld while it is still in the environment.
+                    from ..triggers.settings import withhold_trigger_secret_envs
+
+                    withhold_trigger_secret_envs(raw_triggers)
                 except (ConfigError, ValueError, TypeError, OSError) as exc:
                     triggers_read_error = exc
                 triggers_enabled_now = isinstance(raw_triggers, dict) and bool(
@@ -2752,7 +2817,12 @@ async def run_main_loop(
                                 state,
                                 parsed_triggers.invalid,
                                 trigger_manager=trigger_manager,
-                                exposed=new_settings.server.exposed,
+                                # #1585: the live server's setting counts too.
+                                exposed=(
+                                    trigger_manager.exposed
+                                    if trigger_manager is not None
+                                    else new_settings.server.exposed
+                                ),
                             )
                             warn_short_webhook_secrets(new_settings)
                             await _notify_strict_webhook_changes(
@@ -3130,6 +3200,12 @@ async def run_main_loop(
                 from ..budget_gate import daily_gate
                 from .budget_notice import skip_unattended_run
 
+                # #1597: before anything that may raise (the dispatcher allows
+                # the run on an exception); fails closed by itself.
+                if await _refuse_strict_no_approval_webhook(
+                    cfg, chat_id, context, engine_override
+                ):
+                    return True
                 engine = engine_override or cfg.runtime.resolve_engine(
                     engine_override=None, context=context
                 )
@@ -3270,6 +3346,10 @@ async def run_main_loop(
             )
 
             # --- Trigger system (webhooks + cron) ---
+            # #1601: before any engine runs, whatever [triggers] enabled says.
+            from ..triggers.settings import withhold_trigger_secret_envs
+
+            withhold_trigger_secret_envs(cfg.trigger_config)
             trigger_manager: TriggerManager | None = None
             if cfg.trigger_config and cfg.trigger_config.get("enabled"):
                 from ..config_reload_notification import (
