@@ -254,3 +254,51 @@ async def test_loop_warns_once_per_finding(tmp_path: Path) -> None:
     await _warn_config_permissions(cfg, state, path)
     assert len(transport.send_calls) == 3
     assert len(state.config_permission_fixes) == 1
+
+
+# ── #1601: a secret_env name the allowlist passes never reaches an engine ──
+
+
+@pytest.fixture
+def secret_names(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    from untether.utils import env_policy
+
+    names: set[str] = set()
+    monkeypatch.setattr(env_policy, "_SECRET_ENV_NAMES", names)
+    return names
+
+
+def test_1601_allowlisted_secret_env_is_withheld_from_engines(
+    monkeypatch: pytest.MonkeyPatch, secret_names: set[str]
+) -> None:
+    from untether.context import RunContext
+    from untether.utils.env_policy import apply_run_env, filtered_env, is_allowed
+
+    monkeypatch.setenv("UNTETHER_GH_SECRET", SECRET)
+    assert is_allowed("UNTETHER_GH_SECRET")  # the UNTETHER_ prefix passes
+    with capture_logs() as logs:
+        hook = WebhookConfig.model_validate(_hook(secret_env="UNTETHER_GH_SECRET"))
+    assert hook.secret is not None and hook.secret.get_secret_value() == SECRET
+    (warn,) = [e for e in logs if e["event"] == "env_policy.secret_env_allowlisted"]
+    assert warn["name"] == "UNTETHER_GH_SECRET" and SECRET not in str(warn)
+
+    assert not is_allowed("UNTETHER_GH_SECRET")
+    # Not even [security] env_extra_allow lets it through.
+    env = filtered_env(extra_allow=["UNTETHER_GH_SECRET"])
+    assert "UNTETHER_GH_SECRET" not in env
+    run = apply_run_env(
+        {"UNTETHER_GH_SECRET": SECRET, "PATH": "/bin"},
+        RunContext(trigger_source="webhook:gh", run_id="r"),
+    )
+    assert run is not None and "UNTETHER_GH_SECRET" not in run
+    assert SECRET not in run.values()
+
+
+def test_1601_unlisted_secret_env_logs_nothing(
+    monkeypatch: pytest.MonkeyPatch, secret_names: set[str]
+) -> None:
+    monkeypatch.setenv("GH_HOOK_SECRET", SECRET)
+    with capture_logs() as logs:
+        WebhookConfig.model_validate(_hook(secret_env="GH_HOOK_SECRET"))
+    assert not [e for e in logs if e["event"] == "env_policy.secret_env_allowlisted"]
+    assert "GH_HOOK_SECRET" in secret_names

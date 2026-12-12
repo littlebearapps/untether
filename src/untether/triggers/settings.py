@@ -368,6 +368,9 @@ class WebhookConfig(TriggerRunOptions):
                     f"secret_env: environment variable {name} is not set or empty "
                     "in Untether's environment"
                 )
+            from ..utils.env_policy import withhold_secret_env
+
+            withhold_secret_env(name)  # #1601
             return {**data, "secret": value}
         if sources == ["secret_file"]:
             return {**data, "secret": _read_secret_file(str(data["secret_file"]))}

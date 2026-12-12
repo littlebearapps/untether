@@ -193,6 +193,28 @@ NETWORK_ENV_NAMES: tuple[str, ...] = (
 )
 
 
+#: #1601: names a webhook ``secret_env`` was read from. One such as
+#: ``UNTETHER_GH_SECRET`` passes the prefix allowlist, so it reached the
+#: engine and let an agent sign or authorise webhook calls itself. Never
+#: allowed, whatever the allowlist or ``[security] env_extra_allow`` says.
+_SECRET_ENV_NAMES: set[str] = set()
+
+
+def withhold_secret_env(name: str) -> None:
+    """Keep the variable *name* (a webhook secret) out of every engine's
+    environment (#1601); warns once when the allowlist would have passed it."""
+    if name in _SECRET_ENV_NAMES:
+        return
+    if is_allowed(name):
+        logger.warning(
+            "env_policy.secret_env_allowlisted",
+            name=name,
+            note="this webhook secret's name matches the engine env allowlist; "
+            "Untether withholds it from engines",
+        )
+    _SECRET_ENV_NAMES.add(name)
+
+
 def is_allowed(name: str) -> bool:
     """Return True if ``name`` is in the engine-subprocess env allowlist.
 
@@ -200,6 +222,8 @@ def is_allowed(name: str) -> bool:
     :mod:`untether.utils.env_audit` so the allowlist remains a single
     source of truth. Promoted from the previous private ``_is_allowed``.
     """
+    if name in _SECRET_ENV_NAMES:
+        return False
     if name in _EXACT_ALLOW:
         return True
     return any(name.startswith(prefix) for prefix in _PREFIX_ALLOW)
@@ -218,6 +242,8 @@ def is_allowed_with_extras(
     ``untether.toml``. The audit module passes them through so live-
     process audits don't false-flag user-allowed names as leaks.
     """
+    if name in _SECRET_ENV_NAMES:
+        return False
     if is_allowed(name):
         return True
     if name in frozenset(extra_exact):
@@ -367,7 +393,11 @@ CONFIG_OVERRIDE_PREFIX = "UNTETHER__"
 
 
 def _dropped(name: str) -> bool:
-    return name in _RUN_ENV_NAMES or name.startswith(CONFIG_OVERRIDE_PREFIX)
+    return (
+        name in _RUN_ENV_NAMES
+        or name.startswith(CONFIG_OVERRIDE_PREFIX)
+        or name in _SECRET_ENV_NAMES  # #1601
+    )
 
 
 def apply_run_env(
