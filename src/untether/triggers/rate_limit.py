@@ -70,12 +70,6 @@ class TokenBucketLimiter:
         now = time.monotonic()
         return self._has_room((key,), now) and self._tokens(key, now) >= 1.0
 
-    def tracked(self, key: str) -> bool:
-        """Whether *key* has a bucket of its own, i.e. has spent a token that
-        hasn't been pruned. An untracked key that ``available`` refuses was
-        refused because the table is full, not for anything it did (#906)."""
-        return key in self._buckets
-
     def allow_all(self, *keys: str) -> bool:
         """Spend one token from every key, or from none of them (#906).
 

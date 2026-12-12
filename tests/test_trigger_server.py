@@ -1607,49 +1607,38 @@ async def test_1596_shared_egress_address_cannot_lock_out_the_real_sender(
 
 
 @pytest.mark.anyio
-async def test_1596_over_budget_guesses_are_capped_per_address(monkeypatch):
-    """Over its own budget an address still gets its credential checked, but
-    only ``_OVER_BUDGET_CHECKS_PER_MINUTE`` times a minute; past that its
-    requests get 429 without being evaluated. Another over-budget address
-    keeps its own allowance."""
+async def test_1596_correct_secret_always_accepted_from_an_over_budget_address(
+    monkeypatch,
+):
+    """Maintainer decision: the credential is always checked. However many bad
+    requests share the address, the real sender's correct one is accepted
+    every time; wrong ones over the budget get 429 and are logged."""
     from structlog.testing import capture_logs
-
-    import untether.triggers.server as server_mod
 
     _remote_from_test_header(monkeypatch)
     checks = _count_credential_checks(monkeypatch)
-    cap = server_mod._OVER_BUDGET_CHECKS_PER_MINUTE
     dispatcher, _, _ = _make_dispatcher()
     app = build_webhook_app(_two_hook_settings(3), dispatcher)
-    a = {"X-Test-Remote": "203.0.113.9"}
-    b = {"X-Test-Remote": "198.51.100.7"}
+    shared = {"X-Test-Remote": "203.0.113.9"}
+    sent = 0
     async with TestClient(TestServer(app)) as cl:
         with capture_logs() as logs:
-            codes = [
-                (await cl.post("/hooks/a", headers=_BAD | a, json={})).status
-                for _ in range(3 + cap + 20)
-            ]
-        assert codes == [401] * 3 + [429] * (cap + 20)
-        # 3 within budget + A's over-budget allowance; the other 20 unchecked.
-        assert checks[0] == 3 + cap
-        # Over-budget failures stay visible: one warning per check, capped at
-        # ``rate_limit`` (3 here) a minute.
-        over = [
-            r
-            for r in logs
-            if r["event"] == "triggers.webhook.auth_failed_over_limit"
-            and r["log_level"] == "warning"
-        ]
-        assert len(over) == 3
-
-        # B, also over its own budget, still has its allowance: A burning
-        # A's doesn't block B's valid request.
-        for _ in range(3):
-            await cl.post("/hooks/a", headers=_BAD | b, json={})
-        resp = await cl.post("/hooks/a", headers=_GOOD | b, json={})
-        assert resp.status == 202
-
-        # Residual: with A's allowance spent, A's own requests wait for a
-        # refill, a correct secret included (only HMAC senders, #1130, fix it).
-        resp = await cl.post("/hooks/a", headers=_GOOD | a, json={})
-        assert resp.status == 429
+            # 3 rounds: the accepted-request limit (``rate_limit``) is 3 too.
+            for _ in range(3):
+                bad = [
+                    (await cl.post("/hooks/a", headers=_BAD | shared, json={})).status
+                    for _ in range(20)
+                ]
+                sent += 20
+                assert set(bad) <= {401, 429}
+                resp = await cl.post("/hooks/a", headers=_GOOD | shared, json={})
+                sent += 1
+                assert resp.status == 202
+        # Every request's credential was verified: no early refusal, so the
+        # response path doesn't depend on correctness.
+        assert checks[0] == sent
+    statuses_over = [
+        r for r in logs if r["event"] == "triggers.webhook.auth_failed_over_limit"
+    ]
+    assert statuses_over and statuses_over[0]["log_level"] == "warning"
+    assert not [r for r in logs if r["event"] == "triggers.webhook.auth_locked_out"]

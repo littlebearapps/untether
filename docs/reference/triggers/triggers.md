@@ -909,28 +909,23 @@ the filesystem context.
   ([#906](https://github.com/littlebearapps/untether/issues/906)). A failed
   attempt gets `401` while the address's bucket has tokens and `429` once it is
   empty, until it refills (one attempt every `60 / rate_limit` seconds).
-    - **A sender connecting directly** (any non-loopback address) that has
-      emptied its bucket still has its credential checked, and a correct one
-      is accepted, up to 10 checks a minute of its own for the webhook
-      ([#1596](https://github.com/littlebearapps/untether/issues/1596)):
-      an address can be shared by many senders (a SaaS that delivers webhooks
-      for every customer from the same egress addresses, a NAT), so refusing
-      it outright let one sender's bad requests shut the webhook to the
-      others. Past those 10, that address's requests get `429` without being
-      checked, so guessing stays bounded per address. The trade-off: a sender
-      on the same shared address who keeps up more than `rate_limit` + 10 bad
-      requests a minute can still delay the real sender on that address until
-      the flood stops (only signed senders would solve that,
-      [#1130](https://github.com/littlebearapps/untether/issues/1130)). Other
-      addresses are never affected.
+    - **Every request's credential is checked, and a correct one is always
+      accepted**, from any address, however many bad requests came first
+      ([#1596](https://github.com/littlebearapps/untether/issues/1596)): an
+      address can be shared by many senders (a SaaS that delivers webhooks
+      for every customer from the same egress addresses, a NAT, a reverse
+      proxy), so refusing it outright let one sender's bad requests shut the
+      webhook to the others. The budget slows down what a guesser learns per
+      minute but **does not cap guessing**: guessing is bounded by the
+      secret's strength, which is why Untether warns about a short secret and
+      strict defaults refuse one. Signed senders with replay protection
+      ([#1130](https://github.com/littlebearapps/untether/issues/1130)) are
+      the stronger follow-up. Behind a proxy, a rate limit at the proxy (the
+      edge) also helps.
     - **A loopback connection** (`127.0.0.0/8`, `::1` — a reverse proxy or
       tunnel on the same host, which is the default setup, or a local
       process): every sender arrives from the same address and shares one
-      bucket, so Untether never refuses its correct credential: failed
-      attempts over the budget get `429`. **This does not cap guessing**;
-      behind a proxy, what protects a webhook is a long random secret and a
-      rate limit at the proxy (the edge), unless you set
-      `trusted_proxy_header` (below).
+      bucket, unless you set `trusted_proxy_header` (below).
     - The client address is the address the connection came from. By default
       Untether does not read `X-Forwarded-For`, `X-Real-IP`, `Forwarded` or
       `CF-Connecting-IP`: a caller can put anything in those.
@@ -965,9 +960,8 @@ the filesystem context.
       attempt, up to `rate_limit` warnings a minute per webhook, with the
       address in `remote` (`loopback` for a loopback peer) and
       `locked_out=true` on the failure that empties an address's bucket.
-      Past that, failures are debug-level, as is
-      `triggers.webhook.auth_locked_out` (a `429` without a check). A failed
-      check from an address over its budget logs
+      Past that, failures are debug-level. A failed check from an address
+      over its budget logs
       `triggers.webhook.auth_failed_over_limit`, as a warning up to
       `rate_limit` times a minute per webhook, so continued guessing stays
       visible.
@@ -978,8 +972,8 @@ the filesystem context.
       attacker gets does not matter.
     - **Known limitations.** Untether treats each non-loopback address as one
       sender, which is wrong whenever senders share an address: there they
-      share one failed-attempt budget (a correct secret still works within
-      the 10 checks a minute above). This
+      share one failed-attempt budget (a correct secret still always works).
+      This
       covers a reverse proxy or load balancer that reaches Untether on a
       non-loopback address (a container network such as `172.17.0.1`,
       another host on a private network; `trusted_proxy_header` only applies

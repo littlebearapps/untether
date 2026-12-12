@@ -36,12 +36,6 @@ _LOOPBACK_PEER = "loopback"
 _UNKNOWN_PEER = "unknown"
 _SHARED_PEERS = frozenset({_LOOPBACK_PEER, _UNKNOWN_PEER})
 
-# #1596: credential checks a minute, per webhook and address, for a direct
-# address that has used up its own failed-auth budget. A correct secret from
-# such an address (a shared SaaS egress IP) is accepted while this lasts; past
-# it the request gets 429 unchecked, so guessing stays bounded.
-_OVER_BUDGET_CHECKS_PER_MINUTE = 10
-
 # RFC 6052 well-known NAT64 prefix: the IPv4 sender is the low 32 bits.
 _NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 
@@ -380,13 +374,6 @@ def build_webhook_app(
         rate=settings.server.rate_limit,
         window=60.0,
     )
-    # #1596: keyed like the failed-auth limiter, so one address can't spend
-    # another's allowance; capped the same way.
-    over_budget_check_limiter = TokenBucketLimiter(
-        rate=_OVER_BUDGET_CHECKS_PER_MINUTE,
-        window=60.0,
-        max_keys=_AUTH_FAILED_MAX_KEYS,
-    )
     max_body = settings.server.max_body_bytes
 
     # Strong references to in-flight dispatch tasks (#281).  Without this,
@@ -457,21 +444,14 @@ def build_webhook_app(
         # client address. Once a caller's bucket is empty its failed attempts
         # get 429 instead of 401.
         #
-        # #1596: a direct address can be a SaaS egress IP shared by every
-        # tenant, so refusing it outright let anyone shut a webhook to its real
-        # sender with a few bad requests a minute. Over its budget such an
-        # address still has its credential checked, up to
-        # ``_OVER_BUDGET_CHECKS_PER_MINUTE`` checks a minute of its own for the
-        # webhook; a correct one is accepted, and past that cap requests get
-        # 429 unchecked, so guessing stays bounded per address. A guesser on
-        # the same shared address can still crowd it out; only signed senders
-        # (HMAC, #1130) solve that.
-        #
-        # A loopback peer (a reverse proxy carrying everyone's requests), an
-        # unknown peer, or an address the full key table can't track never
-        # hits that cap (#906): a flood there must not shut the webhook to
-        # every sender. Their failed attempts get 429; a long random secret is
-        # what makes guessing pointless.
+        # #1596: every request's credential is checked, from any address. An
+        # address can be a SaaS egress IP shared by every tenant (or a NAT, or
+        # a reverse proxy), so refusing it outright let anyone shut a webhook
+        # to its real sender with a few bad requests a minute. A correct one
+        # is accepted; a wrong one over the budget gets 429 and a rate-limited
+        # warning. Guessing is then bounded by the secret's strength (the
+        # short-secret warning, refused under strict defaults); signed senders
+        # with replay protection (#1130) are the stronger follow-up.
         client = _client_address(request)
         # #1119: behind a tunnel / reverse proxy on this host every peer is
         # loopback. On an ``exposed`` server the operator can name the header
@@ -503,20 +483,6 @@ def build_webhook_app(
         # is synchronous), so no other request can run in between and a
         # parallel burst can't get more 401s than the bucket holds.
         has_budget = not budgeted or auth_failed_limiter.available(auth_failed_key)
-        if (
-            not has_budget
-            and client not in _SHARED_PEERS
-            and auth_failed_limiter.tracked(auth_failed_key)
-            and not over_budget_check_limiter.allow(auth_failed_key)
-        ):
-            # Debug: a locked-out flood must not be able to fill the logs.
-            logger.debug(
-                "triggers.webhook.auth_locked_out",
-                webhook_id=webhook.id,
-                path=path,
-                remote=client,
-            )
-            return web.Response(status=429, text="rate limited")
         if not verify_auth(webhook, request.headers, raw_body):
             if not has_budget:
                 # Over the budget and still failing: keep brute force
