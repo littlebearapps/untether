@@ -55,6 +55,7 @@ from typing import Any
 
 from ..background_status import escape_markdown
 from ..interactive import format_diff_preview
+from ..settings import DEFAULT_DENY_GLOBS
 from ..utils.paths import relativize_path
 
 # Read-only tools, matched by exact name. Every path they name must resolve
@@ -325,22 +326,9 @@ _PROTECTED_FILE_NAMES = frozenset(
 )
 DEFAULT_OUTBOX_DIR = ".untether-outbox"
 # Untether's default file deny globs (``[transports.telegram.files]``):
-# secrets and credentials, at any depth.
-_SECRET_GLOBS = (
-    ".env",
-    "**/.env",
-    "**/.env.*",
-    ".envrc",
-    "**/.envrc",
-    "**/*.pem",
-    "**/*.key",
-    "**/id_rsa",
-    "**/id_ed25519",
-    "**/.ssh/**",
-    "**/.netrc",
-    "**/.npmrc",
-    "**/.pypirc",
-)
+# secrets and credentials, at any depth. One source (#1663); ``.git`` is
+# protected by ``_PROTECTED_DIR_NAMES``.
+_SECRET_GLOBS = tuple(g for g in DEFAULT_DENY_GLOBS if g != ".git/**")
 
 _PREVIEW_VALUE_CHARS = 80
 _SUMMARY_CHARS = 160

@@ -319,7 +319,7 @@ case-folded at any depth (`_PROTECTED_DIR_NAMES` / `_PROTECTED_DIR_PAIRS` / `_PR
 `opencode.jsonc`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`,
 `.pre-commit-config.yaml`, `lefthook.yml` / `.yaml` (and `.lefthook.*`, `lefthook-local.*`), `.envrc`, `mise.toml`,
 `.mise.toml`, `mise.local.toml`; the configured `files.outbox_dir` (from the project root); and Untether's default
-file deny globs (`.env*`, `*.pem`, `*.key`, SSH keys, `.netrc`, `.npmrc`, `.pypirc`). **Untether's own files**:
+file deny globs, derived from `settings.DEFAULT_DENY_GLOBS` so the two never drift ([#1663](https://github.com/littlebearapps/untether/issues/1663)): `.env*`, `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, SSH keys (`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `.ssh/`), `.netrc`, `.npmrc`, `.pypirc`, `.dev.vars`, `.aws/credentials`, `credentials.json`, `.git-credentials`, `.pgpass`. Your own `deny_globs` setting does not change this list. **Untether's own files**:
 its package, venv, `sys.base_prefix`, the plugin folder, and this instance's config file and its folder.
 
 **Diff preview** ([#1090](https://github.com/littlebearapps/untether/issues/1090)): `/config` → **Diff preview** is
