@@ -88,7 +88,7 @@ Untether replies with the file as a Telegram document (no caption).
 
 ## Agent-initiated delivery (outbox)
 
-Agents can send files to you automatically — plan docs, generated images, scripts, data exports — without you having to request them. The agent writes files to a special `.untether-outbox/` directory during its run, and Untether delivers them as Telegram documents when the run finishes.
+Agents can send files to you automatically — plan docs, generated images, scripts, data exports — without you having to request them. The agent writes files to its run's own folder inside `.untether-outbox/` (for example `.untether-outbox/run-3f9a2b1c4d5e/`) during its run, and Untether delivers them as Telegram documents when the run finishes.
 
 ```
 ┌─────────────┐    writes     ┌──────────────────┐    run ends    ┌───────────┐    sends     ┌──────────┐
@@ -98,7 +98,7 @@ Agents can send files to you automatically — plan docs, generated images, scri
                               └──────────────────┘                └───────────┘
 ```
 
-Every new run receives a preamble telling it about the outbox (follow-ups and steers sent into a live Claude session don't repeat it). The agent decides which files to share — you receive them as Telegram document messages with `📎 filename (size)` captions, arriving just after the final text response.
+Every new run receives a preamble telling it about the outbox and naming its own folder (follow-ups and steers sent into a live session don't repeat it, and keep the same folder). Each run gets its own folder so two chats, topics or triggers working on the same project at once never receive each other's files ([#1594](https://github.com/littlebearapps/untether/issues/1594)). The agent decides which files to share — you receive them as Telegram document messages with `📎 filename (size)` captions, arriving just after the final text response.
 
 ### Configuration
 
@@ -129,26 +129,28 @@ All `outbox_*` settings hot-reload with `watch_config = true` — they're read a
 
 ### How agents use it
 
-Agents receive instructions in their session preamble. They create the directory and write files using their standard tools:
+Agents receive instructions in their session preamble, which names the run's folder. They create it and write files using their standard tools:
 
 ```bash
-mkdir -p .untether-outbox
-cp docs/plan.md .untether-outbox/
-cp output/diagram.svg .untether-outbox/
+mkdir -p .untether-outbox/run-3f9a2b1c4d5e
+cp docs/plan.md .untether-outbox/run-3f9a2b1c4d5e/
+cp output/diagram.svg .untether-outbox/run-3f9a2b1c4d5e/
 ```
+
+Files written straight into `.untether-outbox/` (or another run's folder) are not sent with this run. If you set your own `[preamble] text`, every `.untether-outbox` in it is replaced with the run's folder.
 
 When the run finishes successfully, Untether:
 
-1. Scans `.untether-outbox/` for files (flat scan, no subdirectories)
-2. Keeps only the files written or copied into it **during this run** (#924) — judged by the later of the file's modification and status-change times, so `mv` and `cp -p` still count. Anything older is moved once to `.untether-outbox/.skipped/` and listed in a single `📎 N older files were already in .untether-outbox/ …` notice instead of being sent
+1. Scans the run's folder for files (flat scan, no subdirectories)
+2. Keeps only the files written or copied into it **during this run** (#924) — judged by the later of the file's modification and status-change times, so `mv` and `cp -p` still count. Anything older is moved once to the folder's `.skipped/` and listed in a single `📎 N older files were already in …` notice instead of being sent
 3. Validates each file against deny globs, size limits, and path traversal rules
 4. Sends valid files as Telegram documents with `📎 filename (size)` captions. Every file arrives as the original file, whatever its type: a `.webp` image is no longer turned into a sticker, so you can open it full-size and save it
-5. Cleans up — deletes sent files and removes the empty directory
+5. Cleans up — deletes sent files and removes the run's folder once it's empty (and `.untether-outbox/` once no run folder is left)
 
 Files are sent in alphabetical order, one at a time, immediately after the agent's text response. In a live Claude session, "this run" starts when the session started, so a background task's file that a later wake turn reports is still delivered.
 
 !!! tip "Getting older files back"
-    `/file get .untether-outbox/.skipped` sends everything Untether moved aside as one zip. To have an agent re-send an older file, ask it to copy the file into `.untether-outbox/` again.
+    Files Untether moves aside go to a `.skipped/` folder inside that run's folder; the notice names it, and `/file get <that path>` sends them as one zip. To have an agent re-send an older file, ask it to copy the file into the outbox again.
 
 ### Security
 
@@ -159,8 +161,9 @@ Outbox delivery reuses the same security rules as `/file get`:
 - **Symlinks** — every symlink in the outbox is skipped (reported as `symlink`), wherever it points
 - **Outbox location** — `outbox_dir` must be a relative path without `..`; an outbox that resolves outside the project (for example a symlinked `.untether-outbox`) is never scanned or archived (#924)
 - **Empty files** — zero-byte files are skipped too
-- **Older files** — files left in the outbox by earlier sessions (or by agents running outside Untether) are never attached to an unrelated answer; they're moved to `.untether-outbox/.skipped/` with one notice (#924). Set `outbox_stale_policy = "send"` to restore the old send-everything behaviour
-- **File count** — capped at `outbox_max_files` per delivery (default 10); extra files are listed in a notice and moved to `.untether-outbox/.skipped/` rather than being sent with a later run
+- **Older files** — files left in the outbox by earlier sessions (or by agents running outside Untether) are never attached to an unrelated answer; they're moved to the run folder's `.skipped/` with one notice (#924). Set `outbox_stale_policy = "send"` to restore the old send-everything behaviour
+- **File count** — capped at `outbox_max_files` per delivery (default 10); extra files are listed in a notice and moved to the run folder's `.skipped/` rather than being sent with a later run
+- **One folder per run** — concurrent runs on one project (another chat, a topic, a cron or webhook) each deliver only their own folder ([#1594](https://github.com/littlebearapps/untether/issues/1594)). A failed run's folder is left in place; `/file get` it if you need the files
 - **Auto-cleanup** — sent files are deleted after delivery by default, preventing sensitive data accumulation
 - **Failed/auto-continued runs** — actual file delivery is still gated on a successful run, but skipped items (directories, deny-globbed files, oversized files) are surfaced even when the run fails or auto-continues, so you always learn what the agent intended to send. Opt out via `outbox_notify_skipped = false`.
 
@@ -183,7 +186,7 @@ All engines support outbox delivery — any agent that can write files to disk c
 
 ### Limitations
 
-- **Sub-directories need opt-in** — by default only files directly in `.untether-outbox/` are sent; a subdirectory is archived to `.untether-outbox/.skipped/` and surfaced as `📎 Outbox skipped` (#524). Set `outbox_deliver_directories = "zip"` (#628) to bundle each one into a single `<name>.zip` document instead — recursive deny-globs, symlink pruning, and per-member/total/size caps apply.
+- **Sub-directories need opt-in** — by default only files directly in the run's folder are sent; a subdirectory is archived to that folder's `.skipped/` and surfaced as `📎 Outbox skipped` (#524). Set `outbox_deliver_directories = "zip"` (#628) to bundle each one into a single `<name>.zip` document instead — recursive deny-globs, symlink pruning, and per-member/total/size caps apply.
 - **Failed runs deliver no files** — the actual file send is still gated on a successful run, but the skipped-items notice fires either way so the user always learns what the agent intended to ship.
 - **No real-time delivery** — files are sent after the run completes, not during.
 

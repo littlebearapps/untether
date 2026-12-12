@@ -148,45 +148,45 @@ CLOSE_GRACE_S = 2 * REPLAY_TIMEOUT_S
 # sha256 of every file in tests/fixtures/claude_golden/. Pinned so a snapshot
 # cannot be regenerated without a second, reviewable diff in this file.
 GOLDEN_SHA256: dict[str, str] = {
-    "approval_pending_across_result.json": "918f56cfe7e002fe4e5b7acf9d528b257bb58a8d9d271c3a5ed1400cb31c6373",
+    "approval_pending_across_result.json": "f1e692124dd20bcaafa115e1b3bdefd2f1766ca70469069cd1684a009e46ee10",
     "approval_pending_across_result.jsonl": "cb679ff7082bf4677a39a9ded3fb4c752fbbdf18f4c1acadc87f2a23cdfcf201",
-    "ask_question_flows.json": "cdd82ecea33c9f9c398d87b030a0120b7847795873f8a2356f6d0b7000a3f837",
+    "ask_question_flows.json": "51524ecca52767e11bbdea9491d0df4c46d8280811f7f380321d1ef02dbd4c83",
     "ask_question_flows.jsonl": "12c656ff8f8957afa9cb21ade36d36b7693401617cb7fd68abcefdd35b40cdfc",
-    "auto_handled_requests.json": "624bb67467481d736d3ec54a120e5d7b0f7f3f126fed08ab2e601ab832eccc71",
+    "auto_handled_requests.json": "e5afff8ed691c5285becfe7803a9a489b34b92132c65ffcfee8d47d2539b5738",
     "auto_handled_requests.jsonl": "33d316117774e476785d8b039c68b912cdb0467ab49ad5bdde7f600904ac6894",
-    "background_task_cancel.json": "f231f2a3d1271610c7fa4403f20c89b0b3f7d6d2202eff7461fa8ff5e0245504",
+    "background_task_cancel.json": "b0c697b1f911bca79a4f785cf24ba49771bb9865ff2d63f6dd7352e3a47a74fd",
     "background_task_cancel.jsonl": "1a980eb0bdd5aea0d735a7ea312c5da445f5794fc3d791a252938b0b15df3b29",
-    "background_task_context_changed.json": "37142eb9ec7bdfe53d9aba25be3b8d53465f0982d35fdc273c25e1dbd76dff12",
+    "background_task_context_changed.json": "9f242d9f67a664ed25e46c5c0668f5ec4059a148183c85c8ddf1d680605aacd4",
     "background_task_context_changed.jsonl": "b93392756320ead42596b18404c7e042b2397c85e426da86d9d5407feff4d160",
-    "background_task_drain_notice.json": "c3b10ebc89494b36e7b87f27b0326b8cae21bd31a5fa62ce2534c4b8632aaa7d",
+    "background_task_drain_notice.json": "f30af087f5f59808fc360d509425aa6e84d056ddd626c44c4af15ac4b2810410",
     "background_task_drain_notice.jsonl": "cb835f86ca19dc7d4a004c5fae1ed74ceda5ff4b3f305356e35ca686d79a6530",
-    "background_task_options_changed.json": "ff48ebd3600d5fef6624455f353e5273c99d3939f76d58e59fad0b4f149f4518",
+    "background_task_options_changed.json": "0cf8e7400f3997070e9db30503ec9a035e19dd65a2999be3c17fcd4780e6ddba",
     "background_task_options_changed.jsonl": "8c572adad4eca7a68cbb6efad966b1416de32b15d28f7a7e2033b25032ec8eb5",
-    "cancel_with_pending_approval.json": "8a38e47d7af27dae7d16bdfb5a3b6d0a197fa723c33dfcb38e5925b3d104d4ab",
+    "cancel_with_pending_approval.json": "b4f6d149c71574975c0e0887d2036d8d8845b8c476e98176f980bcd39632cf0e",
     "cancel_with_pending_approval.jsonl": "f72dfa5b9cc8af2e0d4ff9ef6a41d22d856a2946c2c7a9092f5811438eb6a674",
-    "idle_agent_approval.json": "3130730797b1326584f4db15cfa347381fb4aa4c4ec84f9a4bf1889f91ff5587",
+    "idle_agent_approval.json": "c364142e1a27faa6929e3990bf47f7a0722b73f9836fdd82cd6fdef841475310",
     "idle_agent_approval.jsonl": "06a22dd133572a3534b268d15cd75f444e2e37f3eaa45df3de8fc60f27a4efb8",
-    "idle_close_no_tasks.json": "093fc408180dcd50262c58bf31de5705de727a184f8ea03a9a777caa0540dd3d",
+    "idle_close_no_tasks.json": "dfa2bd2133737de06694be36da36bc000ffb6fc27b24e39006549f7665a7b8dd",
     "idle_close_no_tasks.jsonl": "518075134a3dac8b7750956f3675d23e6610e2a41004812eae1e1ba759ffe6d6",
-    "live_followup_steer_resume.json": "482c6e689fab18f08ba09c6104c3be295fb47c21386ca724d315d406ef513576",
+    "live_followup_steer_resume.json": "c51d3e610d46984d4ea75f971b49e46e86fba994178b90d4d67f5d17cdc93eaa",
     "live_followup_steer_resume.jsonl": "594d499aa474e70da35d111fc66d16cbcf9f845664e383364f8bcaa0ebf8094c",
-    "originator_only.json": "343ae8a2cd895901d7841bcc5ac1a55aba10e78e6fe02c27d8136196afeec70f",
+    "originator_only.json": "4b88db58e6b84d8e6237f5376d14f8a91f061475310581cc2bae59d543a61a64",
     "originator_only.jsonl": "a1673d2a6fcdaf1602868a79739928a2055a2870ca832089b65199df0b374cae",
-    "plan_approve_followup_cancel.json": "eaed9699e8b0e1f5edeaed9bc8b94d53a090f35978ffce7fe2e74ffb54e3391b",
+    "plan_approve_followup_cancel.json": "cab017e84f9861726672f453d2dda928390584937b643380790a7fb497a02687",
     "plan_approve_followup_cancel.jsonl": "28d44a364010b367ebaad282c016c087d1fbc1468aefe7f3fd83d79b61d50610",
-    "plan_outline_abandoned.json": "8a3512f00d594b3beb61b5723c342e6188a14f89b0d4ba96604308c7210bb39e",
+    "plan_outline_abandoned.json": "d07a3e62d61cf20d4f9c5b1375e2b10ac724543f9ca2c16495a6b94b78b37a3b",
     "plan_outline_abandoned.jsonl": "de15f0161a7628efc3517c608f84f64f2f62b4cce9f9448990fc14327118e424",
-    "plan_outline_guard.json": "20082e191dd66f063329f249077feda4bc5feb9c4757c9a625287bb6a9310da5",
+    "plan_outline_guard.json": "74435710fa94c6fc89cd1e4bbe35281baa31b16d1af33332f5a18e34ae4419c1",
     "plan_outline_guard.jsonl": "0d7f070a1acb8ca69125f79dcc2692a25f5dce31d2f905351936a63a7aae2bf8",
-    "plan_outline_hold.json": "623f82b8d7b460dd9d8a84139469f55d34fef9c22b227e56dfdf5153ab2a2dce",
+    "plan_outline_hold.json": "4b0c6ceaf3af996dcf2617ee680679a1c9adb8cf76d07e332c94b1b17932c17a",
     "plan_outline_hold.jsonl": "4920222856240ed72e4bff0a7696f99d145edb6138be3d78bd1dddc2e8cc8cee",
-    "plan_rearm_refused.json": "f05030a35091c0d990a25f079674c184ad7b96ce05d766a0eb90e555ab2886fa",
+    "plan_rearm_refused.json": "266e78bafe964b4613655678029b22e3113c2ac308df3aba03243dd8c03964cc",
     "plan_rearm_refused.jsonl": "070ed57af149ff77c66a13b3c4925af6a142c99b966ddce1dc1f8d2ba52f8a92",
-    "resume_waits_for_background_owner.json": "1528f89b52767c717d01871693e4680be24d73503b2a2b8ef9399f0226a1c738",
+    "resume_waits_for_background_owner.json": "62af54be631085b7731077daf58af97f8ba46d75672e433a36f77be5463c2ba8",
     "resume_waits_for_background_owner.jsonl": "551e1e1ec3622fb8b8656f7a063725941ba580a5ea17f7527f5760a27534b08c",
-    "tool_approve_deny.json": "739e64384889d6d0607713529f1dc37414ff662bd85e8ada32e23a548910d84c",
+    "tool_approve_deny.json": "edb67ca54afd781bda50e5af1b861c853c73b28d1764f676653efbb1f54ea783",
     "tool_approve_deny.jsonl": "88e09163371958159ebae06eee84d937790786147989be76ec9a4756c12646ed",
-    "unattended_denies.json": "2b26ff670e03fb8470dc6c1177defa6b9c24eae4996064888435f9e978931e86",
+    "unattended_denies.json": "bc6347667b4df3591e847c67a49b133c0f07df8d2f8637de6ef0a4ad911a101a",
     "unattended_denies.jsonl": "3e9b8e31c3208dd0574fb3e9b140d9962f77212fb03c56cc7e8ae2782476ddac",
 }
 
@@ -205,13 +205,15 @@ _UUID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE
 )
 _INIT_ID_RE = re.compile(r"\binit_\d+\b")
+# #1594: the run's own outbox folder hashes the dispatch's start time.
+_RUN_OUTBOX_RE = re.compile(r"\brun-[0-9a-f]{12}\b")
 _ELAPSED_RE = re.compile(r"· \d+(?:h \d+m|m \d+s|[smh])\b")
 
 
 class _Normaliser:
     """Replace what legitimately differs between two runs of one replay:
     random uuids (numbered in order of first appearance), ``id()``-derived
-    request ids, and host paths."""
+    request ids, host paths, and the run's outbox folder."""
 
     def __init__(self, tmp_dirs: list[Path]) -> None:
         self._uuids: dict[str, str] = {}
@@ -234,6 +236,7 @@ class _Normaliser:
             return self._uuids[key]
 
         value = _UUID_RE.sub(_uuid, value)
+        value = _RUN_OUTBOX_RE.sub("run-<outbox>", value)
         return _INIT_ID_RE.sub("init_<id>", value)
 
     def value(self, obj: Any) -> Any:

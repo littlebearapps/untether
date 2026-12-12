@@ -418,3 +418,25 @@ def test_apply_preamble_call_site_passes_engine() -> None:
     assert ast.unparse(call.args[1]) == "runner.engine"
     params = inspect.signature(bridge._apply_preamble).parameters
     assert params["engine"].default is inspect.Parameter.empty
+
+
+@pytest.mark.parametrize(
+    "text",
+    [None, "Put files in `.untether-outbox/` please."],
+    ids=["default", "custom"],
+)
+def test_preamble_names_the_runs_own_outbox(text: str | None) -> None:
+    """#1594: every ``.untether-outbox`` in the preamble (default or a custom
+    ``text``) names this run's own folder; the prompt itself is untouched."""
+    run = ".untether-outbox/run-0123456789ab"
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(text=text),
+    ):
+        result = _apply_preamble("see .untether-outbox/", "claude", outbox_dir=run)
+    preamble, prompt = result.split("\n\n---\n\n", 1)
+    assert f"`{run}/`" in preamble
+    assert ".untether-outbox/`" not in preamble.replace(f"{run}/`", "")
+    assert prompt == "see .untether-outbox/"
+    if text is None:
+        assert f"mkdir -p {run} && cp docs/plan.md {run}/" in preamble

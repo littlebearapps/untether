@@ -990,6 +990,10 @@ _CLAUDE_PLAN_MODE_BLOCK = (
     'do not just write "Plan approved" either.\n\n'
 )
 
+# The outbox the preamble names; ``_apply_preamble`` swaps in the run's own
+# folder (#1594).
+DEFAULT_OUTBOX_DIR = ".untether-outbox"
+
 _PREAMBLE_TAIL = (
     "Every response that completes work MUST end with a structured summary "
     "(keep each section brief — headline bullets, not full content; aim "
@@ -1073,13 +1077,26 @@ def _load_preamble_settings():
         return PreambleSettings()
 
 
-def _apply_preamble(prompt: str, engine: str, *, transport: str | None = None) -> str:
+def _join_outbox(outbox_dir: str, subdir: str) -> str:
+    """#1594: ``<outbox_dir>/<run folder>`` (or the outbox itself)."""
+    return f"{outbox_dir.rstrip('/')}/{subdir}" if subdir else outbox_dir
+
+
+def _apply_preamble(
+    prompt: str,
+    engine: str,
+    *,
+    transport: str | None = None,
+    outbox_dir: str | None = None,
+) -> str:
     """Prepend the context preamble to the prompt if enabled.
 
     Capability-driven (#558, D23): only engines with question buttons are
     told to call ``AskUserQuestion`` and only engines with ``ExitPlanMode``
     get the plan-mode block. Claude's text is byte-identical to before; a
-    ``[preamble] text`` override is used verbatim for every engine.
+    ``[preamble] text`` override is used verbatim for every engine, except
+    that ``.untether-outbox`` names this run's own outbox folder
+    (``outbox_dir``, #1594) in both.
     """
     if engine == "antigravity" or (engine == "codex" and transport == "app-server"):
         from .utils.antigravity_argv import COMPACT_COMMAND, native_compact_prompt
@@ -1110,6 +1127,8 @@ def _apply_preamble(prompt: str, engine: str, *, transport: str | None = None) -
     if not text:
         logger.debug("preamble.disabled")
         return prompt
+    if outbox_dir:
+        text = text.replace(DEFAULT_OUTBOX_DIR, outbox_dir)
 
     from .runners.run_options import get_run_options
     from .telegram.engine_overrides import ask_questions_supported
@@ -5936,7 +5955,9 @@ _NATIVE_ELAPSED_ENGINES: frozenset[str] = frozenset({"antigravity"})
 _NATIVE_ELAPSED_BACKSTOP_S = 30.0
 
 
-def outbox_has_files(cfg: ExecBridgeConfig, since: float | None = None) -> bool:
+def outbox_has_files(
+    cfg: ExecBridgeConfig, since: float | None = None, outbox_subdir: str = ""
+) -> bool:
     """#1220: an outbox entry this run would deliver (or report as skipped)
     keeps a quiet run posting. Uses delivery's own scan, so Untether's
     ``.skipped`` graveyard and files older than *since* don't count."""
@@ -5957,7 +5978,7 @@ def outbox_has_files(cfg: ExecBridgeConfig, since: float | None = None) -> bool:
     try:
         scan = classify_outbox(
             run_root,
-            outbox_dir=oc.outbox_dir,
+            outbox_dir=_join_outbox(oc.outbox_dir, outbox_subdir),
             deny_globs=(),  # a denied file still gets a notice: count it
             max_download_bytes=1 << 62,
             max_files=1 << 30,
@@ -7787,6 +7808,17 @@ async def handle_message(
     # API users) didn't supply one.
     run_outbox_since = outbox_since if outbox_since is not None else time.time()
     outbox_seen: set[tuple[str, int, int]] = set()
+    from .telegram.outbox_delivery import run_outbox_subdir
+
+    # #1594: this dispatch's own outbox folder, so concurrent runs on one
+    # project (another chat, topic or a trigger) never send each other's files.
+    outbox_subdir = run_outbox_subdir(
+        incoming.channel_id, incoming.thread_id, run_outbox_since
+    )
+
+    def _run_outbox_dir(oc: Any) -> str:
+        return _join_outbox(oc.outbox_dir, outbox_subdir)
+
     logger.info(
         "handle.incoming",
         channel_id=incoming.channel_id,
@@ -8034,8 +8066,15 @@ async def handle_message(
     is_resume_line = runner.is_resume_line
     resume_strip = strip_resume_line or is_resume_line
     runner_text = _strip_resume_lines(incoming.text, is_resume_line=resume_strip)
+    _preamble_oc = _load_outbox_settings(cfg)
     runner_text = _apply_preamble(
-        runner_text, runner.engine, transport=getattr(runner, "transport", None)
+        runner_text,
+        runner.engine,
+        transport=getattr(runner, "transport", None),
+        outbox_dir=_join_outbox(
+            _preamble_oc.outbox_dir if _preamble_oc else DEFAULT_OUTBOX_DIR,
+            outbox_subdir,
+        ),
     )
 
     progress_tracker = ProgressTracker(engine=runner.engine, clock=clock)
@@ -8843,7 +8882,9 @@ async def handle_message(
             and (running_task is None or running_task.stop_reason is None)
             else None
         )
-        if quiet_line is not None and outbox_has_files(cfg, run_outbox_since):
+        if quiet_line is not None and outbox_has_files(
+            cfg, run_outbox_since, outbox_subdir
+        ):
             quiet_line = None
         acct = _account_completion(
             completed,
@@ -9248,7 +9289,7 @@ async def handle_message(
                 thread_id=incoming.thread_id,
                 reply_to_msg_id=reply_to_msg_id,
                 run_root=run_root,
-                outbox_dir=oc.outbox_dir,
+                outbox_dir=_run_outbox_dir(oc),
                 deny_globs=oc.deny_globs,
                 max_download_bytes=oc.max_download_bytes,
                 max_files=oc.outbox_max_files,
@@ -10491,7 +10532,7 @@ async def handle_message(
                             thread_id=incoming.thread_id,
                             reply_to_msg_id=user_ref.message_id,
                             run_root=_run_root,
-                            outbox_dir=_oc.outbox_dir,
+                            outbox_dir=_run_outbox_dir(_oc),
                             deny_globs=_oc.deny_globs,
                             max_download_bytes=_oc.max_download_bytes,
                             max_files=_oc.outbox_max_files,
@@ -10699,7 +10740,7 @@ async def handle_message(
                             thread_id=incoming.thread_id,
                             reply_to_msg_id=user_ref.message_id,
                             run_root=_run_root,
-                            outbox_dir=_oc.outbox_dir,
+                            outbox_dir=_run_outbox_dir(_oc),
                             deny_globs=_oc.deny_globs,
                             max_download_bytes=_oc.max_download_bytes,
                             max_files=_oc.outbox_max_files,
@@ -10723,7 +10764,7 @@ async def handle_message(
                     try:
                         _failed_skipped = classify_outbox(
                             _run_root,
-                            outbox_dir=_oc.outbox_dir,
+                            outbox_dir=_run_outbox_dir(_oc),
                             deny_globs=_oc.deny_globs,
                             max_download_bytes=_oc.max_download_bytes,
                             max_files=_oc.outbox_max_files,

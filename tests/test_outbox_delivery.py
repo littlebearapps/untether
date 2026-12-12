@@ -1206,3 +1206,36 @@ def test_924_nested_real_outbox_dir_still_works(tmp_path: Path) -> None:
         tmp_path, outbox_dir="out/box", send_after=cutoff, archive_before=cutoff
     )
     assert [n for n, _ in scan.stale] == ["old.md"]
+
+
+# -- #1594: one outbox folder per run --
+
+
+def test_run_outbox_subdir_is_per_chat_topic_and_start() -> None:
+    a = od.run_outbox_subdir(1, None, 1000.0)
+    assert a == od.run_outbox_subdir(1, None, 1000.0)  # re-entries share it
+    assert a.startswith("run-") and len(a) == 16
+    others = {
+        od.run_outbox_subdir(2, None, 1000.0),
+        od.run_outbox_subdir(1, 7, 1000.0),
+        od.run_outbox_subdir(1, None, 1000.5),
+    }
+    assert a not in others and len(others) == 3
+
+
+def test_cleanup_removes_run_folder_then_empty_outbox(tmp_path: Path) -> None:
+    run = tmp_path / ".untether-outbox" / "run-a"
+    other = tmp_path / ".untether-outbox" / "run-b"
+    run.mkdir(parents=True)
+    other.mkdir()
+    f = run / "x.md"
+    f.write_text("x")
+    sent = [
+        od.OutboxFile(rel_path=Path(".untether-outbox/run-a/x.md"), abs_path=f, size=1)
+    ]
+    assert cleanup_outbox(tmp_path, ".untether-outbox/run-a", sent) is True
+    assert not run.exists() and other.exists()  # another run's folder stays
+    other.rmdir()
+    run.mkdir()
+    assert cleanup_outbox(tmp_path, ".untether-outbox/run-a", []) is True
+    assert not (tmp_path / ".untether-outbox").exists()

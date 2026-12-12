@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import io
 import os
 import shutil
@@ -69,6 +70,19 @@ class OutboxResult:
 _OUTBOX_FRESH_GRACE_S = 5.0
 
 SeenKey = tuple[str, int, int]
+
+
+def run_outbox_subdir(channel_id: object, thread_id: object, since: float) -> str:
+    """#1594: the name of one run's own folder inside the outbox.
+
+    Two chats (or topics) running on one project used to share the flat
+    outbox, so a file one run wrote could be sent to the other chat. Each
+    dispatch now gets ``<outbox_dir>/run-<hash>/``, named in the preamble.
+    Derived from the dispatch's chat, topic and start, so recovery re-entries
+    and live-session turns (which keep ``outbox_since``) use the same folder.
+    """
+    digest = hashlib.sha256(f"{channel_id}:{thread_id}:{since!r}".encode())
+    return f"run-{digest.hexdigest()[:12]}"
 
 
 def entry_changed_at(st: os.stat_result) -> float:
@@ -341,6 +355,11 @@ def cleanup_outbox(
     try:
         if target.is_dir() and not any(target.iterdir()):
             target.rmdir()
+            # #1594: and the shared outbox once the last run folder is gone.
+            parent = target.parent
+            with contextlib.suppress(OSError):
+                if parent != run_root and not any(parent.iterdir()):
+                    parent.rmdir()
             return True
     except OSError:
         logger.debug("outbox.cleanup.rmdir_failed", exc_info=True)
