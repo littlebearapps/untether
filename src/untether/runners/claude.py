@@ -7917,6 +7917,9 @@ def _handle_control_cancel(
     )
     inflight = rid in _INFLIGHT_CONTROL_RESPONSES
     if not known:
+        # #1305: a queued auto-answer's stored input goes with it.
+        _REQUEST_TO_INPUT.pop(rid, None)
+        _REQUEST_TO_TOOL_NAME.pop(rid, None)
         logger.debug(
             "control_request.cancel_after_answer"
             if rid in _HANDLED_REQUESTS
