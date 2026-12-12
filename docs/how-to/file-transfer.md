@@ -139,7 +139,7 @@ cp output/diagram.svg .untether-outbox/run-3f9a2b1c4d5e/
 
 Files written straight into `.untether-outbox/` (or another run's folder) are not sent with this run, because they may belong to another chat. They aren't dropped silently either: the run's skipped notice says how many there were (`📎 N files were written outside this run's folder (…/run-…/) and were not sent.`), without naming them, and the log has `outbox.outside_run_folder`.
 
-If you set your own `[preamble] text`, each mention of your `outbox_dir` in it (`.untether-outbox` unless you changed it) is replaced with the run's folder. A run whose preamble doesn't name a folder — the preamble turned off, a custom text that doesn't mention the outbox, or a turn that skips the preamble such as a Codex plan turn — delivers the flat `.untether-outbox/` as before, without the isolation between runs.
+If you set your own `[preamble] text`, each mention of your `outbox_dir` in it (`.untether-outbox` unless you changed it) is replaced with the run's folder. A run whose preamble doesn't name a folder — the preamble turned off, a custom text that doesn't mention the outbox, or a turn that skips the preamble such as a Codex plan turn — delivers the flat `.untether-outbox/` as before, without the isolation between runs; it never sends, zips or archives another run's `run-*` folder.
 
 When the run finishes successfully, Untether:
 

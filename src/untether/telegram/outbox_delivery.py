@@ -7,6 +7,7 @@ import functools
 import hashlib
 import io
 import os
+import re
 import shutil
 import stat
 import time
@@ -30,6 +31,10 @@ logger = get_logger(__name__)
 # re-scanned, re-skipped, and re-logged on every run forever. One-time move
 # into this dot-dir stops the noise while preserving the content.
 _SKIPPED_GRAVEYARD = ".skipped"
+
+# #1594: a run's own outbox folder (``run_outbox_subdir``). A flat scan never
+# touches one, so a run without a folder can't send, zip or archive another's.
+_RUN_FOLDER_RE = re.compile(r"run-[0-9a-f]{12}")
 
 SendFileFunc = Callable[
     [int, int | None, str, bytes, int | None, str | None],
@@ -198,6 +203,8 @@ def classify_outbox(
         except OSError:
             scan.skipped.append((name, "stat failed"))
             continue
+        if stat.S_ISDIR(st.st_mode) and _RUN_FOLDER_RE.fullmatch(name):
+            continue  # #1594: another run's folder, before any classification
         key = _seen_key(name, st)
         if seen is not None and key in seen:
             continue

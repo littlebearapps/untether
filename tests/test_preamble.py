@@ -410,14 +410,17 @@ def test_apply_preamble_call_site_passes_engine() -> None:
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id == "_apply_preamble"
+        and node.func.id in {"_apply_preamble", "_apply_preamble_named"}
+        # #1594: the str-only wrapper forwards its own ``engine`` parameter.
+        and not (len(node.args) > 1 and ast.unparse(node.args[1]) == "engine")
     ]
     assert len(calls) == 1
     (call,) = calls
     assert len(call.args) == 2
     assert ast.unparse(call.args[1]) == "runner.engine"
-    params = inspect.signature(bridge._apply_preamble).parameters
-    assert params["engine"].default is inspect.Parameter.empty
+    for fn in (bridge._apply_preamble, bridge._apply_preamble_named):
+        params = inspect.signature(fn).parameters
+        assert params["engine"].default is inspect.Parameter.empty
 
 
 @pytest.mark.parametrize(

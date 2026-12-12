@@ -1280,3 +1280,24 @@ def test_count_outside_run_folder(tmp_path: Path) -> None:
     later = time.time() + 60
     assert count(tmp_path, ".untether-outbox", since=later, seen=set()) == 0
     assert count(tmp_path, ".missing", since=None, seen=set()) == 0
+
+
+def test_scan_ignores_run_folders(tmp_path: Path) -> None:
+    """#1594 review: run folders are never classified (sent, skipped, stale)
+    in a flat scan, like the ``.skipped`` graveyard."""
+    outbox = tmp_path / ".untether-outbox"
+    (outbox / "run-0123456789ab").mkdir(parents=True)
+    (outbox / "run-notahexname").mkdir()
+    (outbox / "a.md").write_text("x")
+    scan = od.classify_outbox(
+        tmp_path,
+        outbox_dir=".untether-outbox",
+        deny_globs=DENY_GLOBS,
+        max_download_bytes=MAX_BYTES,
+        max_files=10,
+        archive_before=time.time() + 3600,
+        send_after=time.time() + 3600,
+    )
+    stale = [name for name, _ in scan.stale]
+    assert "run-0123456789ab" not in stale
+    assert sorted(stale) == ["a.md", "run-notahexname"]

@@ -1097,14 +1097,14 @@ def _join_outbox(outbox_dir: str, subdir: str) -> str:
     return f"{outbox_dir.rstrip('/')}/{subdir}" if subdir else outbox_dir
 
 
-def _apply_preamble(
+def _apply_preamble_named(
     prompt: str,
     engine: str,
     *,
     transport: str | None = None,
     outbox_dir: str | None = None,
     outbox_base: str = DEFAULT_OUTBOX_DIR,
-) -> str:
+) -> tuple[str, bool]:
     """Prepend the context preamble to the prompt if enabled.
 
     Capability-driven (#558, D23): only engines with question buttons are
@@ -1113,7 +1113,9 @@ def _apply_preamble(
     ``[preamble] text`` override is used verbatim for every engine, except
     that the outbox it names becomes this run's own folder (``outbox_dir``,
     #1594): ``.untether-outbox`` in the default text, the configured
-    ``outbox_base`` in a custom one.
+    ``outbox_base`` in a custom one. Returns ``(prompt, named)``: ``named``
+    says whether the preamble itself named ``outbox_dir`` (never inferred
+    from the prompt, which holds user text).
     """
     if engine == "antigravity" or (engine == "codex" and transport == "app-server"):
         from .utils.antigravity_argv import COMPACT_COMMAND, native_compact_prompt
@@ -1126,7 +1128,7 @@ def _apply_preamble(
             # #1114: agy's own /compact must reach it as the command itself;
             # the preamble in front would make it text for the model.
             logger.info("preamble.skipped", reason="native_command")
-            return prompt
+            return prompt, False
     if engine == "codex" and transport == "app-server":
         from .runners.run_options import CODEX_PLAN_MODES, get_run_options
 
@@ -1135,20 +1137,22 @@ def _apply_preamble(
             # #965: Codex's own plan template governs a plan turn's output;
             # the preamble's summary format fights its <proposed_plan>.
             logger.info("preamble.skipped", reason="codex_plan_mode")
-            return prompt
+            return prompt, False
     cfg = _load_preamble_settings()
     if not cfg.enabled:
         logger.debug("preamble.disabled")
-        return prompt
+        return prompt, False
     text = cfg.text if cfg.text is not None else _default_preamble(engine)
     if not text:
         logger.debug("preamble.disabled")
-        return prompt
+        return prompt, False
+    named = False
     if outbox_dir:
         source = DEFAULT_OUTBOX_DIR if cfg.text is None else outbox_base
         # Whole path tokens only: ``out`` must not rewrite ``outline``.
         token = rf"(?<![\w.-]){re.escape(source.rstrip('/'))}(?![\w.-])"
-        text = re.sub(token, lambda _m: outbox_dir, text)
+        text, substitutions = re.subn(token, lambda _m: outbox_dir, text)
+        named = substitutions > 0
 
     from .runners.run_options import get_run_options
     from .telegram.engine_overrides import ask_questions_supported
@@ -1173,7 +1177,25 @@ def _apply_preamble(
     if cfg.text is not None and cfg.text != _DEFAULT_PREAMBLE:
         source = "override"
     logger.info("preamble.applied", preamble_len=len(text), source=source)
-    return f"{text}\n\n---\n\n{prompt}"
+    return f"{text}\n\n---\n\n{prompt}", named
+
+
+def _apply_preamble(
+    prompt: str,
+    engine: str,
+    *,
+    transport: str | None = None,
+    outbox_dir: str | None = None,
+    outbox_base: str = DEFAULT_OUTBOX_DIR,
+) -> str:
+    """:func:`_apply_preamble_named` without the flag."""
+    return _apply_preamble_named(
+        prompt,
+        engine,
+        transport=transport,
+        outbox_dir=outbox_dir,
+        outbox_base=outbox_base,
+    )[0]
 
 
 def _resolve_presenter(
@@ -8119,14 +8141,14 @@ async def handle_message(
     _preamble_oc = _load_outbox_settings(cfg)
     _outbox_base = _preamble_oc.outbox_dir if _preamble_oc else DEFAULT_OUTBOX_DIR
     _run_folder = _join_outbox(_outbox_base, outbox_subdir)
-    runner_text = _apply_preamble(
+    runner_text, _folder_named = _apply_preamble_named(
         runner_text,
         runner.engine,
         transport=getattr(runner, "transport", None),
         outbox_dir=_run_folder,
         outbox_base=_outbox_base,
     )
-    if _run_folder not in runner_text:
+    if not _folder_named:
         # #1594 (a): not told its folder (preamble off, or a turn that skips
         # it): the flat outbox as before, with no isolation between runs.
         outbox_subdir = ""

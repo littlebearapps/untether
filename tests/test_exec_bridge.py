@@ -16428,3 +16428,65 @@ async def test_1594_files_outside_run_folder_counted_not_sent(tmp_path) -> None:
     assert (flat / "secret-name.md").exists()
     assert not old_run.exists()
     assert recent_run.exists()
+
+
+@pytest.mark.anyio
+async def test_1594_untold_run_ignores_other_run_folders(tmp_path) -> None:
+    """#1594 review: a flat (untold) run never delivers, zips or archives
+    another run's ``run-*`` folder."""
+    from unittest.mock import AsyncMock, patch
+
+    from untether.settings import PreambleSettings
+
+    flat = tmp_path / ".untether-outbox"
+    other = flat / "run-0123456789ab"
+    other.mkdir(parents=True)
+    (other / "chat-a.md").write_text("private")
+    send_file = AsyncMock()
+    transport = FakeTransport()
+    now = time.time()
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(enabled=False),
+    ):
+        await _run_writing(
+            tmp_path,
+            _WritingRunner(flat, {"flat.md": now + 1}),
+            _outbox_cfg(transport, send_file, outbox_deliver_directories="zip"),
+            since=now,
+        )
+    assert [c.args[2] for c in send_file.call_args_list] == ["flat.md"]
+    assert (other / "chat-a.md").read_text() == "private"
+    assert not (flat / ".skipped").exists()
+    assert not any(
+        "run-0123456789ab" in c["message"].text for c in transport.send_calls
+    )
+
+
+def test_1594_user_text_naming_the_folder_is_not_told() -> None:
+    """#1594 review: "told" comes from the preamble's own substitution, not a
+    substring test on text that includes the user's message."""
+    from unittest.mock import patch
+
+    from untether.runner_bridge import _apply_preamble_named
+    from untether.settings import PreambleSettings
+
+    run = ".untether-outbox/run-0123456789ab"
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(enabled=False),
+    ):
+        text, told = _apply_preamble_named(f"write to {run}/", "claude", outbox_dir=run)
+    assert told is False and run in text
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(text="No outbox here."),
+    ):
+        _, told = _apply_preamble_named(f"see {run}", "claude", outbox_dir=run)
+    assert told is False
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(),
+    ):
+        _, told = _apply_preamble_named("go", "claude", outbox_dir=run)
+    assert told is True
