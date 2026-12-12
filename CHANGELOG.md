@@ -4,6 +4,7 @@
 
 ### fixes
 
+- CI: Dependabot auto-merge now checks the PR author instead of the run's actor and merges only updates Dependabot classes as patch or minor, in every ecosystem; GitHub Actions majors and non-semver updates wait for a manual review, and GitHub Actions updates get the same 7-day cooldown as Python ones. The release-validation job passes the base branch name through `env:` [#1603](https://github.com/littlebearapps/untether/issues/1603)
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
 - **security(codex):** the `[engines.codex] extra_args` check for `-c` overrides that turn off the sandbox or approvals now also reads the key and value the way Codex does (as TOML), so a `\u0064anger-full-access` escape or a quoted `"\u0064angerously_allow_…"` key is refused like the plain spelling [#1602](https://github.com/littlebearapps/untether/issues/1602)
 
