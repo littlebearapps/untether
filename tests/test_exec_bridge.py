@@ -37,10 +37,24 @@ from untether.runners.mock import (
     Wait,
 )
 from untether.settings import load_settings, require_telegram
+from untether.telegram.outbox_delivery import run_outbox_subdir
 from untether.telegram.render import prepare_telegram
 from untether.transport import MessageRef, RenderedMessage, SendOptions
 
 CODEX_ENGINE = "codex"
+
+
+# #1594: each run delivers its own outbox folder; pin its name so tests can
+# write into it (the real name hashes the dispatch's chat, topic and start).
+_RUN_OUTBOX = "run-test"
+_real_run_outbox_subdir = run_outbox_subdir
+
+
+@pytest.fixture(autouse=True)
+def _pin_run_outbox(monkeypatch):
+    from untether.telegram import outbox_delivery
+
+    monkeypatch.setattr(outbox_delivery, "run_outbox_subdir", lambda *_a: _RUN_OUTBOX)
 
 
 @pytest.fixture(autouse=True)
@@ -7312,8 +7326,8 @@ async def test_outbox_files_sent_after_completion(tmp_path) -> None:
     from untether.settings import TelegramFilesSettings
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
     (outbox / "result.txt").write_text("hello", encoding="utf-8")
 
     send_file = AsyncMock()
@@ -7344,8 +7358,8 @@ async def test_outbox_not_scanned_when_disabled(tmp_path) -> None:
     """Outbox is not scanned when send_file callback is None."""
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
     (outbox / "result.txt").write_text("hello", encoding="utf-8")
 
     transport = FakeTransport()
@@ -7375,8 +7389,8 @@ async def test_outbox_not_scanned_on_error(tmp_path) -> None:
     from untether.settings import TelegramFilesSettings
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
     (outbox / "result.txt").write_text("hello", encoding="utf-8")
 
     send_file = AsyncMock()
@@ -7411,8 +7425,8 @@ async def test_outbox_skipped_surfaced_on_failed_run(tmp_path) -> None:
     from untether.settings import TelegramFilesSettings
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
     # Directory entry — always "skipped" by scan_outbox
     (outbox / "guides").mkdir()
 
@@ -7462,8 +7476,8 @@ async def test_outbox_skipped_surfaced_when_notify_disabled_stays_silent(
     from untether.settings import TelegramFilesSettings
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
     (outbox / "guides").mkdir()
 
     send_file = AsyncMock()
@@ -7571,8 +7585,8 @@ async def test_924_stale_file_not_sent_and_notice_once(tmp_path) -> None:
 
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
     (outbox / "2026-08-25-handover.md").write_text("old", encoding="utf-8")
 
     send_file = AsyncMock()
@@ -7599,7 +7613,7 @@ async def test_924_stale_file_not_sent_and_notice_once(tmp_path) -> None:
     assert len(notices) == 1
     assert ".skipped" in notices[0]
     assert "2026-08-25-handover.md" in notices[0]
-    assert "/file get .untether-outbox/.skipped" in notices[0]
+    assert f"/file get .untether-outbox/{_RUN_OUTBOX}/.skipped" in notices[0]
     assert (outbox / ".skipped" / "2026-08-25-handover.md").is_file()
 
 
@@ -7611,8 +7625,8 @@ async def test_924_fresh_file_sent_stale_noticed(tmp_path, monkeypatch) -> None:
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
     _mtime_clock(monkeypatch)
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
     old = outbox / "old.md"
     old.write_text("old", encoding="utf-8")
     os.utime(old, (1_000_000, 1_000_000))
@@ -7654,8 +7668,8 @@ async def test_924_policy_send_delivers_old_files(tmp_path, monkeypatch) -> None
 
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
     (outbox / "old.md").write_text("old", encoding="utf-8")
     send_file = AsyncMock()
     transport = FakeTransport()
@@ -7683,8 +7697,8 @@ async def test_924_notify_disabled_silences_stale_notice(tmp_path) -> None:
 
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
     (outbox / "old.md").write_text("old", encoding="utf-8")
     send_file = AsyncMock()
     transport = FakeTransport()
@@ -7714,12 +7728,12 @@ async def test_924_overflow_surfaced_and_archived(tmp_path) -> None:
 
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
-    outbox = tmp_path / ".untether-outbox"
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
     send_file = AsyncMock()
     transport = FakeTransport()
     cfg = _outbox_cfg(transport, send_file, outbox_max_files=2)
     now = time.time()
-    outbox.mkdir()
+    outbox.mkdir(parents=True)
     runner = _WritingRunner(outbox, {f"n{i}.md": now + 1 for i in range(4)})
     token = set_run_base_dir(tmp_path)
     try:
@@ -7789,8 +7803,8 @@ async def test_924_live_turn_uses_run_since_not_turn_start(
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
     _mtime_clock(monkeypatch)
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
     token_ = ResumeToken(engine="claude", value="sess-924")
     now = time.time()
 
@@ -16297,3 +16311,210 @@ async def test_surface_outbox_skipped_neutralises_bidi_names() -> None:
     assert "\u202e" not in text
     assert "invoice\ufffdfdp.exe" in text
     assert "\n" in text
+
+
+class _PreambleOutboxRunner(ScriptRunner):
+    """Writes ``name`` into the outbox folder the preamble names (#1594)."""
+
+    def __init__(self, root, name: str) -> None:
+        super().__init__([Return(answer="done")], engine=CODEX_ENGINE)
+        self._root = root
+        self._name = name
+        self.outbox_rel: str | None = None
+
+    async def run(self, prompt, resume):
+        import re
+
+        match = re.search(r"\.untether-outbox/run-[0-9a-f]{12}", prompt)
+        assert match is not None, "preamble names no run outbox folder"
+        self.outbox_rel = match.group(0)
+        folder = self._root / self.outbox_rel
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / self._name).write_text(self._name, encoding="utf-8")
+        async for evt in super().run(prompt, resume):
+            yield evt
+
+
+@pytest.mark.anyio
+async def test_1594_concurrent_runs_deliver_only_their_own_outbox(
+    tmp_path, monkeypatch
+) -> None:
+    """#1594: two runs on one project from different chats each get their own
+    outbox folder (named in the preamble) and deliver only its files."""
+    from unittest.mock import AsyncMock
+
+    from untether.telegram import outbox_delivery
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    real = _real_run_outbox_subdir
+    monkeypatch.setattr(outbox_delivery, "run_outbox_subdir", real)
+    since = time.time()
+    # Chat A's run is still going: its fresh file sits in A's folder.
+    a_folder = tmp_path / ".untether-outbox" / real(100, None, since)
+    a_folder.mkdir(parents=True)
+    (a_folder / "for-chat-a.md").write_text("private", encoding="utf-8")
+
+    send_file = AsyncMock()
+    transport = FakeTransport()
+    runner = _PreambleOutboxRunner(tmp_path, "for-chat-b.md")
+    token = set_run_base_dir(tmp_path)
+    try:
+        await handle_message(
+            _outbox_cfg(transport, send_file),
+            runner=runner,
+            incoming=IncomingMessage(channel_id=200, message_id=1, text="go"),
+            resume_token=None,
+            outbox_since=since,
+        )
+    finally:
+        reset_run_base_dir(token)
+
+    sent = [c.args[2] for c in send_file.call_args_list]
+    assert sent == ["for-chat-b.md"]
+    assert runner.outbox_rel == f".untether-outbox/{real(200, None, since)}"
+    assert (a_folder / "for-chat-a.md").exists()  # left for chat A's run
+    # B's folder was cleaned up; A's (and so the outbox) remain.
+    assert not (tmp_path / runner.outbox_rel).exists()
+
+
+async def _run_writing(tmp_path, runner, cfg, *, since: float) -> None:
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    token = set_run_base_dir(tmp_path)
+    try:
+        await handle_message(
+            cfg,
+            runner=runner,
+            incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+            resume_token=None,
+            outbox_since=since,
+        )
+    finally:
+        reset_run_base_dir(token)
+
+
+@pytest.mark.anyio
+async def test_1594_untold_run_delivers_flat_outbox(tmp_path) -> None:
+    """#1594 (a): a run whose preamble didn't name a run folder (preamble
+    off, or a turn that skips it) delivers the flat outbox as before."""
+    from unittest.mock import AsyncMock, patch
+
+    from untether.settings import PreambleSettings
+
+    flat = tmp_path / ".untether-outbox"
+    flat.mkdir()
+    send_file = AsyncMock()
+    now = time.time()
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(enabled=False),
+    ):
+        await _run_writing(
+            tmp_path,
+            _WritingRunner(flat, {"flat.md": now + 1}),
+            _outbox_cfg(FakeTransport(), send_file),
+            since=now,
+        )
+    assert [c.args[2] for c in send_file.call_args_list] == ["flat.md"]
+
+
+@pytest.mark.anyio
+async def test_1594_files_outside_run_folder_counted_not_sent(tmp_path) -> None:
+    """#1594 (c, d): a told run never sends a fresh top-level outbox file (it
+    could be another chat's), counts it in the notice without its name, and
+    prunes run folders older than 7 days except its own."""
+    from unittest.mock import AsyncMock
+
+    flat = tmp_path / ".untether-outbox"
+    (flat / _RUN_OUTBOX).mkdir(parents=True)
+    old_run = flat / "run-0123456789ab"
+    old_run.mkdir()
+    (old_run / "left.md").write_text("x")
+    week_ago = time.time() - 8 * 24 * 3600
+    os.utime(old_run, (week_ago, week_ago))
+    recent_run = flat / "run-ba9876543210"
+    recent_run.mkdir()
+
+    send_file = AsyncMock()
+    transport = FakeTransport()
+    now = time.time()
+    await _run_writing(
+        tmp_path,
+        _WritingRunner(flat, {"secret-name.md": now + 1}),
+        _outbox_cfg(transport, send_file),
+        since=now,
+    )
+    assert send_file.call_args_list == []
+    notices = [c["message"].text for c in transport.send_calls]
+    outside = [t for t in notices if "outside this run's folder" in t]
+    assert len(outside) == 1
+    assert (
+        f"1 file was written outside this run's folder "
+        f"(.untether-outbox/{_RUN_OUTBOX}/) and was not sent" in outside[0]
+    )
+    assert "secret-name.md" not in outside[0]
+    assert (flat / "secret-name.md").exists()
+    assert not old_run.exists()
+    assert recent_run.exists()
+
+
+@pytest.mark.anyio
+async def test_1594_untold_run_ignores_other_run_folders(tmp_path) -> None:
+    """#1594 review: a flat (untold) run never delivers, zips or archives
+    another run's ``run-*`` folder."""
+    from unittest.mock import AsyncMock, patch
+
+    from untether.settings import PreambleSettings
+
+    flat = tmp_path / ".untether-outbox"
+    other = flat / "run-0123456789ab"
+    other.mkdir(parents=True)
+    (other / "chat-a.md").write_text("private")
+    send_file = AsyncMock()
+    transport = FakeTransport()
+    now = time.time()
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(enabled=False),
+    ):
+        await _run_writing(
+            tmp_path,
+            _WritingRunner(flat, {"flat.md": now + 1}),
+            _outbox_cfg(transport, send_file, outbox_deliver_directories="zip"),
+            since=now,
+        )
+    assert [c.args[2] for c in send_file.call_args_list] == ["flat.md"]
+    assert (other / "chat-a.md").read_text() == "private"
+    assert not (flat / ".skipped").exists()
+    assert not any(
+        "run-0123456789ab" in c["message"].text for c in transport.send_calls
+    )
+
+
+def test_1594_user_text_naming_the_folder_is_not_told() -> None:
+    """#1594 review: "told" comes from the preamble's own substitution, not a
+    substring test on text that includes the user's message."""
+    from unittest.mock import patch
+
+    from untether.runner_bridge import _apply_preamble_named
+    from untether.settings import PreambleSettings
+
+    run = ".untether-outbox/run-0123456789ab"
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(enabled=False),
+    ):
+        text, told = _apply_preamble_named(f"write to {run}/", "claude", outbox_dir=run)
+    assert told is False and run in text
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(text="No outbox here."),
+    ):
+        _, told = _apply_preamble_named(f"see {run}", "claude", outbox_dir=run)
+    assert told is False
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(),
+    ):
+        _, told = _apply_preamble_named("go", "claude", outbox_dir=run)
+    assert told is True

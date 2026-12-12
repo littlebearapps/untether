@@ -506,12 +506,13 @@ deny_globs = [
   previews and direct paths apply the deny globs and also hide dot-paths except
   `.github` and `.gitignore`. Button ids are scoped per chat. Denials log
   `browse.path_denied`; escapes log `browse.path_escape_attempted`.
-- **Outbox delivery** — after a run, files the agent left in `outbox_dir`
-  (default `.untether-outbox`, up to `outbox_max_files` = 10) are sent as
-  documents. Symlinks, deny-globbed and oversized files are skipped and, with
+- **Outbox delivery** — after a run, files the agent left in its run's own
+  folder inside `outbox_dir` (default `.untether-outbox/run-<hash>/`, named in
+  the preamble, [#1594](https://github.com/littlebearapps/untether/issues/1594);
+  up to `outbox_max_files` = 10) are sent as documents. Symlinks, deny-globbed and oversized files are skipped and, with
   `outbox_notify_skipped = true` (default), reported in the chat. Only entries
   written or copied in during the run are sent (#924); older leftovers and
-  files over the cap are moved to `.untether-outbox/.skipped/` with one notice
+  files over the cap are moved to the run folder's `.skipped/` with one notice
   (`outbox_stale_policy = "send"` restores the old behaviour).
   `outbox_deliver_directories = "zip"` bundles a directory's deliverable
   members into one `.zip`, never following symlinks and pruning deny-globbed

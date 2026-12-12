@@ -1354,3 +1354,98 @@ async def test_deliver_refuses_outbox_folder_swapped_after_scan(
     assert ("b.txt", "changed after the scan") in result.skipped
     # Cleanup never deletes through the swapped folder.
     assert (elsewhere / "a.txt").read_text() == "keep me"
+
+
+# -- #1594: one outbox folder per run --
+
+
+def test_run_outbox_subdir_is_per_chat_topic_and_start() -> None:
+    a = od.run_outbox_subdir(1, None, 1000.0)
+    assert a == od.run_outbox_subdir(1, None, 1000.0)  # re-entries share it
+    assert a.startswith("run-") and len(a) == 16
+    others = {
+        od.run_outbox_subdir(2, None, 1000.0),
+        od.run_outbox_subdir(1, 7, 1000.0),
+        od.run_outbox_subdir(1, None, 1000.5),
+    }
+    assert a not in others and len(others) == 3
+
+
+def test_cleanup_removes_run_folder_then_empty_outbox(tmp_path: Path) -> None:
+    run = tmp_path / ".untether-outbox" / "run-a"
+    other = tmp_path / ".untether-outbox" / "run-b"
+    run.mkdir(parents=True)
+    other.mkdir()
+    f = run / "x.md"
+    f.write_text("x")
+    sent = [
+        od.OutboxFile(rel_path=Path(".untether-outbox/run-a/x.md"), abs_path=f, size=1)
+    ]
+    assert cleanup_outbox(tmp_path, ".untether-outbox/run-a", sent) is True
+    assert not run.exists() and other.exists()  # another run's folder stays
+    other.rmdir()
+    run.mkdir()
+    assert cleanup_outbox(tmp_path, ".untether-outbox/run-a", []) is True
+    assert not (tmp_path / ".untether-outbox").exists()
+
+
+def test_prune_old_run_folders(tmp_path: Path) -> None:
+    """#1594 (d): run folders older than 7 days go, except the current one;
+    other entries and recent folders stay."""
+    outbox = tmp_path / ".untether-outbox"
+    now = 10_000_000.0
+    old = now - 8 * 24 * 3600
+    for name in ("run-aaaaaaaaaaaa", "run-cccccccccccc", "keepme", "run-bbbbbbbbbbbb"):
+        (outbox / name).mkdir(parents=True)
+        (outbox / name / "f").write_text("x")
+    for name in ("run-aaaaaaaaaaaa", "run-cccccccccccc", "keepme"):
+        os.utime(outbox / name, (old, old))
+    os.utime(outbox / "run-bbbbbbbbbbbb", (now, now))
+    removed = od.prune_old_run_folders(
+        tmp_path, ".untether-outbox", keep="run-cccccccccccc", now=now
+    )
+    assert removed == ["run-aaaaaaaaaaaa"]
+    assert sorted(p.name for p in outbox.iterdir()) == [
+        "keepme",
+        "run-bbbbbbbbbbbb",
+        "run-cccccccccccc",
+    ]
+
+
+def test_count_outside_run_folder(tmp_path: Path) -> None:
+    """#1594 (c): top-level entries (not run folders) changed since the cutoff,
+    each counted once per run."""
+    outbox = tmp_path / ".untether-outbox"
+    (outbox / "run-aaaaaaaaaaaa").mkdir(parents=True)
+    (outbox / ".skipped").mkdir()
+    (outbox / "a.md").write_text("x")
+    (outbox / "b.md").write_text("x")
+    seen: set = set()
+    since = time.time() - 60
+    count = od.count_outside_run_folder
+    assert count(tmp_path, ".untether-outbox", since=since, seen=seen) == 2
+    assert count(tmp_path, ".untether-outbox", since=since, seen=seen) == 0
+    later = time.time() + 60
+    assert count(tmp_path, ".untether-outbox", since=later, seen=set()) == 0
+    assert count(tmp_path, ".missing", since=None, seen=set()) == 0
+
+
+def test_scan_ignores_run_folders(tmp_path: Path) -> None:
+    """#1594 review: run folders are never classified (sent, skipped, stale)
+    in a flat scan, like the ``.skipped`` graveyard."""
+    outbox = tmp_path / ".untether-outbox"
+    (outbox / "run-0123456789ab").mkdir(parents=True)
+    (outbox / "run-notahexname").mkdir()
+    (outbox / "a.md").write_text("x")
+    scan = od.classify_outbox(
+        tmp_path,
+        outbox_dir=".untether-outbox",
+        deny_globs=DENY_GLOBS,
+        max_download_bytes=MAX_BYTES,
+        max_files=10,
+        archive_before=time.time() + 3600,
+        send_after=time.time() + 3600,
+    )
+    stale = [name for name, _ in scan.stale]
+    assert "run-0123456789ab" not in stale
+    assert sorted(stale) == ["a.md", "run-notahexname"]

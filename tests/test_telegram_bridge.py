@@ -5111,7 +5111,11 @@ async def test_run_main_loop_prompts_with_different_reply_targets_run_separately
 
     await run_main_loop(cfg, poller)
 
-    prompts = sorted(call[0] for call in runner.calls)
+    # #1594: each run's preamble names its own outbox folder, so sort on
+    # the user text after the preamble, not the whole prompt.
+    prompts = sorted(
+        (call[0] for call in runner.calls), key=lambda p: p.rsplit("---", 1)[-1]
+    )
     assert len(prompts) == 2
     assert prompts[0].endswith("about that one")
     assert prompts[1].endswith("about this one")

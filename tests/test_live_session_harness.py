@@ -1186,8 +1186,12 @@ async def test_991_delivery_timeout_keeps_notices_and_turn_files(
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
     _watchdog(monkeypatch, post_result_bg_max_hold=1.5)
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    from untether.telegram import outbox_delivery
+
+    # #1594: pin the run's outbox folder so the test can write into it.
+    monkeypatch.setattr(outbox_delivery, "run_outbox_subdir", lambda *_a: "run-t")
+    outbox = tmp_path / ".untether-outbox" / "run-t"
+    outbox.mkdir(parents=True)
     (outbox / "turn-file.md").write_text("turn file", encoding="utf-8")
     transport = _StallAfterAnswerTransport("waiting")
 
