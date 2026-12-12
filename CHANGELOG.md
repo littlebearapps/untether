@@ -1,5 +1,11 @@
 # changelog
 
+## v0.36.3 (unreleased)
+
+### fixes
+
+- **security(triggers):** a config reload checks `auth = "none"` webhooks against the address and `exposed` setting the webhook server is really bound to, as well as the edited ones, so moving `host` back to loopback or removing `exposed = true` no longer opens an unauthenticated webhook on a server that is still public; the change logs `config.reload.restart_required key=triggers.server`, and the reload notice says removing `exposed` needs a restart [#1585](https://github.com/littlebearapps/untether/issues/1585)
+
 ## v0.36.2 (2026-12-10)
 
 ### changes

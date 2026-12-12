@@ -158,7 +158,8 @@ def unauthenticated_refusal_hint(settings: TriggersSettings) -> str:
     return (
         'Webhooks with auth="none" on a non-loopback host are an '
         "unauthenticated remote-agent-run primitive. Add auth to these "
-        "webhooks, bind [triggers.server] host to 127.0.0.1, or set "
+        "webhooks, bind [triggers.server] host to 127.0.0.1 (then restart: "
+        "the server keeps the address it started on), or set "
         "[triggers] allow_unauthenticated_webhooks = true to opt in "
         "(local demos only)."
     )
