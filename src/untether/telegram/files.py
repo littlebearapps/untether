@@ -292,7 +292,7 @@ def check_path_access(
         return _deny("hidden", root_r)
     try:
         target = raw.resolve(strict=False)
-    except (RuntimeError, OSError):
+    except (RuntimeError, OSError, ValueError):  # ValueError: NUL in the name
         return _deny("unresolvable", root_r)
     if _has_symlink_component(root_r, target):
         return _deny("unresolvable", root_r)
@@ -347,14 +347,15 @@ def default_upload_path(
 
 def deduplicate_target(target: Path) -> Path:
     """Return *target* if it doesn't exist, otherwise append ``_1``, ``_2``, … before the extension."""
-    if not target.exists():
+    # ``os.path.exists``: ``Path.exists`` raises ENAMETOOLONG on 3.12/3.13 (#1578).
+    if not os.path.exists(target):
         return target
     stem = target.stem
     suffix = target.suffix
     parent = target.parent
     for i in range(1, 1000):
         candidate = parent / f"{stem}_{i}{suffix}"
-        if not candidate.exists():
+        if not os.path.exists(candidate):
             logger.info(
                 "file.deduplicate",
                 original=str(target),
@@ -453,7 +454,11 @@ def write_bytes_atomic(path: Path, payload: bytes) -> None:
     ) as handle:
         handle.write(payload)
         temp_name = handle.name
-    Path(temp_name).replace(path)
+    try:
+        Path(temp_name).replace(path)
+    except OSError:
+        Path(temp_name).unlink(missing_ok=True)  # #1578: no stray temp file
+        raise
 
 
 class ZipTooLargeError(Exception):

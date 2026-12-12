@@ -283,3 +283,49 @@ def test_1268_config_commands_honour_untether_config_path(
     )
     got = CliRunner().invoke(app, ["config", "get", "transports.telegram.chat_id"])
     assert got.exit_code == 0 and got.output.strip() == "123"
+
+
+def test_1600_config_list_and_get_mask_nested_and_url_credentials(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "untether.toml"
+    config_path.write_text(
+        'transport = "telegram"\n'
+        "\n"
+        "[transports.telegram]\n"
+        'bot_token = "123:dummy"\n'
+        "chat_id = 123\n"
+        'voice_transcription_base_url = "https://user:DUMMYPASS1@whisper.example/v1"\n'
+        "\n"
+        "[engines.claude]\n"
+        'extra_args = ["--mcp-config", "{\\"mcpServers\\":{\\"x\\":{\\"headers\\":'
+        '{\\"Authorization\\":\\"Bearer DUMMYBEARER2\\"}}}}"]\n'
+        "\n"
+        "[[triggers.webhooks]]\n"
+        'id = "w"\n'
+        'secret = "whsec-dummy"\n'
+        'forward_url = "https://hooks.example/x?sig=DUMMYQUERY3"\n'
+        'forward_headers = { Authorization = "Bearer DUMMYFWD4", X-Sig = "DUMMYSIG5" }\n',
+        encoding="utf-8",
+    )
+    app = cli.create_app()
+    secrets = ("DUMMYPASS1", "DUMMYBEARER2", "DUMMYQUERY3", "DUMMYFWD4", "DUMMYSIG5")
+    path = ["--config-path", str(config_path)]
+
+    listed = CliRunner().invoke(app, ["config", "list", *path])
+    assert listed.exit_code == 0, listed.output
+    assert not [s for s in secrets if s in listed.output]
+    assert "whisper.example/v1" in listed.output  # the URL stays readable
+    assert 'triggers.webhooks[0].id = "w"' in listed.output.splitlines()
+
+    for key in (
+        "triggers.webhooks",  # an array of tables, rendered whole
+        "engines.claude.extra_args",
+        "transports.telegram.voice_transcription_base_url",
+    ):
+        got = CliRunner().invoke(app, ["config", "get", key, *path])
+        assert not [s for s in secrets if s in got.output], key
+        assert "whsec-dummy" not in got.output, key
+
+    shown = CliRunner().invoke(app, ["config", "list", "--show-secrets", *path])
+    assert all(s in shown.output for s in secrets)
