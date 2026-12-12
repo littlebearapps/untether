@@ -7,6 +7,7 @@ import re
 import shlex
 import stat
 import tempfile
+import unicodedata
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -158,14 +159,20 @@ def _glob_matches(posix: PurePosixPath, pattern: str) -> bool:
     return False
 
 
+def _fold(text: str) -> str:
+    """NFC then casefold, as macOS APFS compares names (#1592)."""
+    return unicodedata.normalize("NFC", text).casefold()
+
+
 def deny_reason(rel_path: Path, deny_globs: Sequence[str]) -> str | None:
-    # Casefolded (path and every glob) so ``.GIT`` or ``.ENV`` on a
-    # case-insensitive filesystem (macOS APFS) is caught too (#390 D4, #1592).
+    # NFC-normalised and casefolded (path and every glob) so ``.GIT`` or
+    # ``.ENV`` on a case-insensitive filesystem (macOS APFS) is caught too
+    # (#390 D4, #1592).
     if any(part.casefold() == ".git" for part in rel_path.parts):
         return ".git/**"
-    posix = PurePosixPath(rel_path.as_posix().casefold())
+    posix = PurePosixPath(_fold(rel_path.as_posix()))
     for pattern in deny_globs:
-        if _glob_matches(posix, pattern.casefold()):
+        if _glob_matches(posix, _fold(pattern)):
             return pattern
     return None
 

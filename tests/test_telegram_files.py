@@ -428,6 +428,18 @@ def test_deny_reason_casefolds_every_glob(rel: str) -> None:
     assert tg_files.deny_reason(Path(rel), _DEFAULT_GLOBS) is not None
 
 
+def test_deny_reason_nfc_normalises_before_casefold() -> None:
+    # #1592: macOS stores names decomposed (NFD); compare in NFC both ways.
+    decomposed = "Cafe\u0301"  # "Café" as e + combining acute
+    composed = "Caf\u00e9"
+    assert tg_files.deny_reason(Path(f"{decomposed}/x"), [f"{composed}/**"]) == (
+        f"{composed}/**"
+    )
+    assert tg_files.deny_reason(Path(f"{composed}/x"), [f"{decomposed}/**"]) == (
+        f"{decomposed}/**"
+    )
+
+
 def test_deny_reason_casefolds_custom_globs() -> None:
     # #1592: an operator's own mixed-case glob still matches either way.
     assert tg_files.deny_reason(Path("Secrets/a.txt"), ["secrets/*"]) == "secrets/*"
