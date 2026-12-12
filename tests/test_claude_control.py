@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import anyio
 import pytest
+from structlog.testing import capture_logs
 
 from untether.events import EventFactory
 from untether.model import ActionEvent, ResumeToken
@@ -609,9 +610,8 @@ def test_cleanup_preserves_other_sessions() -> None:
 
 @pytest.mark.anyio
 async def test_drain_auto_approve_uses_provided_stdin() -> None:
-    """Drain writes to the provided stdin, not self._proc_stdin."""
+    """Drain writes to the provided stdin."""
     runner = ClaudeRunner(claude_cmd="claude")
-    runner._proc_stdin = AsyncMock(name="proc_stdin")  # should NOT be used
     provided = AsyncMock(name="provided_stdin")
 
     state = ClaudeStreamState()
@@ -620,23 +620,57 @@ async def test_drain_auto_approve_uses_provided_stdin() -> None:
     await runner._drain_auto_approve(state, stdin=provided)
 
     provided.send.assert_awaited_once()
-    runner._proc_stdin.send.assert_not_awaited()  # type: ignore[union-attr]
     assert state.auto_approve_queue == []
+
+
+def test_1306_runner_keeps_no_shared_stdin() -> None:
+    """#1306: the runner is shared by every chat, so it holds no process
+    stdin or PTY that a write could fall back to."""
+    runner = ClaudeRunner(claude_cmd="claude")
+    assert not hasattr(runner, "_proc_stdin")
+    assert not hasattr(runner, "_pty_master_fd")
 
 
 @pytest.mark.anyio
-async def test_drain_auto_approve_falls_back_to_proc_stdin() -> None:
-    """Without explicit stdin, falls back to self._proc_stdin."""
+async def test_1306_drains_without_stdin_write_nothing() -> None:
+    """#1306: with no stdin of its own (a chat with no permission mode), a
+    drain writes nowhere and drops the queue."""
     runner = ClaudeRunner(claude_cmd="claude")
-    runner._proc_stdin = AsyncMock(name="proc_stdin")
-
     state = ClaudeStreamState()
-    state.auto_approve_queue.extend(["req-fb-1", "req-fb-2"])
+    state.auto_approve_queue.append("req-a")
+    state.auto_deny_queue.append(("req-d", "no"))
+    state.hook_callback_queue.append(("req-h", "cb", {}, "passthrough"))
+    state.pending_catalog_refresh_ids.append("ut_catalog_refresh_s_1")
+    with capture_logs() as logs:
+        await runner._drain_hook_callbacks(state)
+        await runner._drain_auto_approve(state)
+        await runner._drain_auto_deny(state)
+        await runner._drain_catalog_refresh(state)
+    events = [e["event"] for e in logs]
+    assert "control_response.auto_approve_failed" in events
+    assert "control_response.auto_deny_failed" in events
+    assert "control_response.hook_callback_failed" in events
+    assert "catalog.refresh_failed" in events
+    assert not state.auto_approve_queue and not state.pending_catalog_refresh_ids
 
-    await runner._drain_auto_approve(state)
 
-    assert runner._proc_stdin.send.await_count == 2  # type: ignore[union-attr]
-    assert state.auto_approve_queue == []
+@pytest.mark.anyio
+async def test_1306_control_response_needs_the_owning_session_stdin() -> None:
+    """#1306: a response for a session with no registered stdin is not
+    written to any other session's process."""
+    runner = ClaudeRunner(claude_cmd="claude")
+    other = AsyncMock(name="other_chat_stdin")
+    _SESSION_STDIN["sess-other"] = other
+    _REQUEST_TO_SESSION["req-1306"] = "sess-gone"
+    try:
+        with capture_logs() as logs:
+            sent = await runner.write_control_response("req-1306", True)
+    finally:
+        _SESSION_STDIN.pop("sess-other", None)
+        _REQUEST_TO_SESSION.pop("req-1306", None)
+    assert sent is False
+    other.send.assert_not_awaited()
+    assert any(e["event"] == "control_response.no_channel" for e in logs)
 
 
 # ===========================================================================
