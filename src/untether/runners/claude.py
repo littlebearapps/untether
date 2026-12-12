@@ -228,6 +228,16 @@ _CLAUDE_BLOCKED: dict[str, tuple[BlockedCategory, str]] = {
     ),
     "--dangerously-skip-permissions": ("bypass", _BYPASS_HINT),
     "--allow-dangerously-skip-permissions": ("bypass", _BYPASS_HINT),
+    # #1639 (CLI 2.1.346): lets a resumed session continue under another
+    # account than the one that started it (`--print` only). Untether resumes
+    # session ids that can arrive from Telegram, and never needs it for its
+    # own sessions, so the CLI's account check stays on.
+    "--allow-account-switch": (
+        "managed",
+        "is not accepted: Untether resumes only sessions started with its own"
+        " Claude account, and this would let a session id from a chat continue"
+        " another account's session",
+    ),
     "--": (
         "separator",
         "is not accepted: a bare `--` turns Untether's own flags into prompt text",
