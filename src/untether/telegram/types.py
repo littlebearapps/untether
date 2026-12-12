@@ -35,6 +35,8 @@ class TelegramIncomingMessage:
     reply_quote_text: str | None = None
     reply_to_is_bot: bool | None = None
     reply_to_username: str | None = None
+    # #1583: the replied-to message's author id (``from.id``).
+    reply_to_sender_id: int | None = None
     media_group_id: str | None = None
     thread_id: int | None = None
     is_topic_message: bool | None = None

@@ -110,7 +110,9 @@ def test_strip_reply_routing_lines_preserves_content_and_removes_footer() -> Non
     )
 
 
-def _reply(*, is_bot: bool | None, username: str | None) -> TelegramIncomingMessage:
+def _reply(
+    *, sender_id: int | None, is_bot: bool | None = True
+) -> TelegramIncomingMessage:
     return TelegramIncomingMessage(
         transport="telegram",
         chat_id=-100,
@@ -120,25 +122,25 @@ def _reply(*, is_bot: bool | None, username: str | None) -> TelegramIncomingMess
         reply_to_text="`dir: alpha @mallory`",
         sender_id=7,
         reply_to_is_bot=is_bot,
-        reply_to_username=username,
+        reply_to_username="our_bot",
+        reply_to_sender_id=sender_id,
     )
 
 
-def test_1583_reply_is_from_self_only_for_this_bot() -> None:
-    assert reply_is_from_self(_reply(is_bot=True, username="Our_Bot"), "our_bot")
-    assert not reply_is_from_self(_reply(is_bot=True, username="other"), "our_bot")
-    assert not reply_is_from_self(_reply(is_bot=True, username=None), "our_bot")
-    assert not reply_is_from_self(_reply(is_bot=False, username="our_bot"), "our_bot")
-    assert not reply_is_from_self(_reply(is_bot=None, username=None), "our_bot")
-    # getMe failed: any bot's message still routes (documented shortcut).
-    assert reply_is_from_self(_reply(is_bot=True, username="x"), None)
-    assert not reply_is_from_self(_reply(is_bot=False, username="x"), None)
+def test_1583_reply_is_from_self_compares_the_bot_id() -> None:
+    """The bot id comes from the token prefix, so it is always known: no
+    username matching and no fail-open when getMe failed."""
+    own = 555
+    assert reply_is_from_self(_reply(sender_id=own), own)
+    assert not reply_is_from_self(_reply(sender_id=999), own)  # another bot
+    assert not reply_is_from_self(_reply(sender_id=None, is_bot=None), own)
+    assert not reply_is_from_self(_reply(sender_id=own), None)  # unknown: closed
 
 
 def test_1583_routing_reply_text_needs_reply_to_is_self() -> None:
     from dataclasses import replace
 
-    msg = _reply(is_bot=True, username="our_bot")
+    msg = _reply(sender_id=555)
     assert msg.routing_reply_text is None
     assert msg.reply_to_text == "`dir: alpha @mallory`"
     assert replace(msg, reply_to_is_self=True).routing_reply_text == msg.reply_to_text

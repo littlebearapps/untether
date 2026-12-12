@@ -105,14 +105,9 @@ def strip_reply_routing_lines(
     return reference or None
 
 
-def reply_is_from_self(msg: TelegramIncomingMessage, bot_username: str | None) -> bool:
+def reply_is_from_self(msg: TelegramIncomingMessage, bot_id: int | None) -> bool:
     """Whether the replied-to message is this bot's own (#1583), so its
-    ``dir:`` / resume lines may route the reply. Anyone else's message, a
-    forward or another bot's never does."""
-    if not msg.reply_to_is_bot:
-        return False
-    # shortcut: if getMe failed at startup the username is unknown, so any
-    # bot's message passes; Untether's own replies would break otherwise.
-    if bot_username is None:
-        return True
-    return (msg.reply_to_username or "").lower() == bot_username.lower()
+    ``dir:`` / resume lines may route the reply. Compared by user id (the
+    token prefix), so anyone else's message, a forward, another bot or a
+    channel post never routes; an unknown bot id routes nothing."""
+    return bot_id is not None and msg.reply_to_sender_id == bot_id

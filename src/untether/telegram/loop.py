@@ -2518,6 +2518,8 @@ async def run_main_loop(
                 error_type=exc.__class__.__name__,
             )
             me = None
+        if me is not None and cfg.bot_id is None:
+            cfg.bot_id = me.id  # #1583: configs built without a token
         if me is not None and me.username:
             state.bot_username = me.username.lower()
         else:
@@ -4639,7 +4641,7 @@ async def run_main_loop(
                     )
                     # #1583: only this bot's own message may route a reply.
                     if update.reply_to_text is not None and reply_is_from_self(
-                        update, state.bot_username
+                        update, cfg.bot_id
                     ):
                         update = replace(update, reply_to_is_self=True)
                 if isinstance(update, TelegramCallbackQuery):
