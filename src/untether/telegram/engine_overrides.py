@@ -24,7 +24,7 @@ FREE_FORM_REASONING_ENGINES = frozenset({"opencode"})
 
 _ENGINE_REASONING_LEVELS: dict[str, tuple[str, ...]] = {
     "claude": ("low", "medium", "high", "xhigh", "max"),
-    # #846: Codex's whole vocabulary (low … ultra, no retired `minimal`,
+    # #846: Codex's whole vocabulary (low … persistent, no retired `minimal`,
     # #416); each model's own levels come from `model/list` via
     # runners/codex_reads (``codex_reasoning_levels``). Pinned by
     # test_codex_cli_schema_drift.py (::test_bundled_catalogue_has_no_minimal,
