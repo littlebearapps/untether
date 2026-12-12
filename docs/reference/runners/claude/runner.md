@@ -957,7 +957,9 @@ The question text is HTML-escaped for Telegram (#713), and late or racing taps o
 When a tool requiring approval (Edit/Write/Bash) goes through the control request path, `format_diff_preview()` (`interactive/preview.py`, #960) generates a compact preview:
 - **Edit**: shows removed (`-`) and added (`+`) lines (up to 4 each, truncated to 60 chars), headed by `📝 <path>`
 - **Write**: shows first 8 lines of new content as `+` lines, headed by `📝 <path>`
-- **Bash**: shows the command prefixed with `$` (truncated to 200 chars)
+- **Bash**: `format_command_preview()` (as Codex cards, #963): the command prefixed with `$`, cut past 1,000 chars with `…(N more characters not shown)`, plus a ⚠️ line for `dangerouslyDisableSandbox`
+
+Every other tool except `ExitPlanMode` / `AskUserQuestion` gets `format_input_preview()`: a fenced `json` dump of the input, cut past 600 chars with the same line, shown even with the diff preview off (Approve sends the whole input back). A rescued card (`orphan_approvals`) gets the same text through the snapshot's `input_details`. `inline_code()` and the fenced blocks show Unicode `Cf` characters (bidi controls, zero-width spaces) as `\uXXXX` ([#1586](https://github.com/littlebearapps/untether/issues/1586)).
 
 Edit and Write previews are a fenced `diff` block whose fence is longer than any backtick run in the content, so `+` lines are no longer rendered as Markdown list items (shown as removed) and the block can't close early ([#855](https://github.com/littlebearapps/untether/issues/855)).
 

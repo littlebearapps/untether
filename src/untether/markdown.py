@@ -106,6 +106,17 @@ def backtick_fence(text: str, *, minimum: int = 1) -> str:
     return "`" * max(minimum, longest + 1)
 
 
+def visible_controls(text: str) -> str:
+    """Show invisible format characters (bidi overrides and isolates,
+    zero-width spaces and joiners: Unicode category ``Cf``) as ``\\uXXXX``,
+    so code on a card reads in the order it runs (#1586)."""
+    if text.isascii():
+        return text
+    return "".join(
+        f"\\u{ord(ch):04x}" if unicodedata.category(ch) == "Cf" else ch for ch in text
+    )
+
+
 def inline_code(text: str, width: int | None = None) -> str:
     """A CommonMark code span that backticks inside *text* can't close (#871).
 
@@ -116,7 +127,7 @@ def inline_code(text: str, width: int | None = None) -> str:
     which CommonMark strips again. Backtick-free text renders as before:
     ``inline_code("git status") == "`git status`"``.
     """
-    text = shorten(" ".join(text.splitlines()).strip(), width)
+    text = shorten(visible_controls(" ".join(text.splitlines()).strip()), width)
     if not text:
         return ""
     fence = backtick_fence(text)

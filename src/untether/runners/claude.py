@@ -35,7 +35,7 @@ from ..background_status import CONTINUED_SUFFIX, escape_markdown, format_tokens
 from ..config import ConfigError
 from ..context import WEBHOOK_TRIGGER_PREFIX
 from ..events import EventFactory
-from ..interactive.preview import format_diff_preview
+from ..interactive.preview import format_diff_preview, format_input_preview
 
 # #960: AskUserQuestion state lives in ``interactive.questions``.
 from ..interactive.questions import (
@@ -1834,6 +1834,14 @@ def _tool_input_details(tool_input: Any) -> str:
     return f"({', '.join(key_params)})" if key_params else ""
 
 
+def _rescue_input_details(tool_name: str, tool_input: Any) -> str:
+    """#1586: a rescued card says what Approve allows as fully as the in-turn
+    one: the key parameters, then the input preview."""
+    details = _tool_input_details(tool_input)
+    preview = format_input_preview(tool_name, tool_input)
+    return "\n".join(part for part in (details, preview) if part)
+
+
 # #374 (rc7): bounded keep for background-agent handles (Agent/Task
 # tool_use that runs in the background — #646: that is the *default*
 # upstream, i.e. every Agent/Task except an explicit run_in_background=False;
@@ -2731,7 +2739,9 @@ class ClaudeStreamState:
                     writer_ok=writer_ok,
                     input_details=""
                     if synthetic
-                    else _tool_input_details(_REQUEST_TO_INPUT.get(rid)),
+                    else _rescue_input_details(
+                        _REQUEST_TO_TOOL_NAME.get(rid, ""), _REQUEST_TO_INPUT.get(rid)
+                    ),
                     agent_id=origin[0],
                     decision_reason=origin[1],
                 )
@@ -10103,6 +10113,10 @@ def _translate_claude_event_base(
                 run_opts = get_run_options()
                 if run_opts is None or run_opts.diff_preview is not False:
                     diff_preview = format_diff_preview(tool_name, tool_input)
+                # #1586: what Approve allows is never behind the diff toggle.
+                diff_preview = diff_preview or format_input_preview(
+                    tool_name, tool_input
+                )
             elif isinstance(request, claude_schema.ControlSetPermissionModeRequest):
                 mode = getattr(request, "mode", "unknown")
                 details = f"mode: {mode}"

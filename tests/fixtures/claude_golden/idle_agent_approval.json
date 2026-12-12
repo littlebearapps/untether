@@ -267,7 +267,7 @@
       },
       "id": "claude.control.1",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: Agent"
+      "title": "Permission Request [CanUseTool] - tool: Agent\n```json\n{\n \"description\": \"sweep\",\n \"prompt\": \"check the tests\",\n \"run_in_background\": true\n}\n```"
      },
      "phase": "started",
      "type": "action"
@@ -316,7 +316,7 @@
         "agent_id": null,
         "answerable_by_text": false,
         "decision_reason": null,
-        "input_details": "",
+        "input_details": "```json\n{\n \"description\": \"sweep\",\n \"prompt\": \"check the tests\",\n \"run_in_background\": true\n}\n```",
         "kind": "tool",
         "request_id": "req-agent-1",
         "session_id": "golden-session-1",
@@ -337,7 +337,9 @@
    "telegram": [
     {
      "entities": [
-      "code@132+32"
+      "code@99+86",
+      "pre@99+86",
+      "code@219+32"
      ],
      "id": 1,
      "keyboard": [
@@ -350,7 +352,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ subagent: sweep\n▸ Permission Request [CanUseTool] - tool: Agent\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ subagent: sweep\n▸ Permission Request [CanUseTool] - tool: Agent\n\n{\n \"description\": \"sweep\",\n \"prompt\": \"check the tests\",\n \"run_in_background\": true\n}\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "chat": 123,
@@ -421,7 +423,9 @@
    "telegram": [
     {
      "entities": [
-      "code@132+32"
+      "code@99+86",
+      "pre@99+86",
+      "code@219+32"
      ],
      "id": 1,
      "keyboard": [
@@ -430,7 +434,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ subagent: sweep\n▸ Permission Request [CanUseTool] - tool: Agent\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ subagent: sweep\n▸ Permission Request [CanUseTool] - tool: Agent\n\n{\n \"description\": \"sweep\",\n \"prompt\": \"check the tests\",\n \"run_in_background\": true\n}\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 2,
@@ -705,7 +709,7 @@
         "agent_id": "a1",
         "answerable_by_text": false,
         "decision_reason": null,
-        "input_details": "(command=`pytest -q`)",
+        "input_details": "(command=`pytest -q`)\n$ `pytest -q`",
         "kind": "tool",
         "request_id": "req-agent-bash-1",
         "session_id": "golden-session-1",

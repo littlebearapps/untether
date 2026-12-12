@@ -5,6 +5,7 @@
 ### fixes
 
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
+- **security(claude):** approval cards show what Approve allows: a Bash command is shown up to 1,000 characters (was a silent cut at 200) and a longer one says how much is hidden, a command that asks to run outside the sandbox gets a ⚠️ line, and every other tool (WebFetch, MCP tools, NotebookEdit, Task…) shows its input as a short `json` block, even with the diff preview off. A card rescued after a restart shows the same. Bidi and zero-width characters in commands, paths and these blocks show as `\u202e` and the like instead of reordering the text [#1586](https://github.com/littlebearapps/untether/issues/1586)
 
 ## v0.36.2 (2026-12-10)
 

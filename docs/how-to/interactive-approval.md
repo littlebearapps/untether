@@ -65,13 +65,16 @@ For tools that modify files, the approval message includes a compact diff, shown
 
 - **Edit**: 📝 file path, removed lines (`- old`) and added lines (`+ new`), up to 4 lines each
 - **Write**: 📝 file path, then the first 8 lines of content to be written (as `+` lines)
-- **Bash**: `$ command` (up to 200 characters)
+- **Bash**: `$ command` (up to 1,000 characters; a longer command ends with `…(N more characters not shown)`), plus a ⚠️ line when it asks to run outside the sandbox
+- **Any other tool** (WebFetch, MCP tools, NotebookEdit, Task…): its input as a `json` block of up to 600 characters, with the same `…(N more characters not shown)` line, because Approve allows exactly that input ([#1586](https://github.com/littlebearapps/untether/issues/1586))
+
+Invisible characters that can reorder or hide text (bidi overrides and isolates, zero-width spaces) show as `\u202e` and the like inside these blocks.
 
 Long lines are cut at 60 characters, and a `…(N more added)` line says how much was left out. Before v0.36.0 the preview was rendered as Markdown, so an added `+ x` line could show up as a `- x` bullet; it is now a fenced block that keeps every line as written ([#855](https://github.com/littlebearapps/untether/issues/855)).
 
 This lets you make informed approve/deny decisions without leaving Telegram.
 
-You can toggle diff previews on or off via `/config` → **Diff preview**. With no setting, `/config` shows it as **default**: approval messages include the diff, but nothing waits for a tap just to show one. Switched off, they show the tool name and buttons only — no inline diffs. Switching it on also makes an Edit, Write or Bash that reaches Untether in an autonomous mode wait for a tap; [When buttons appear](#when-buttons-appear) lists which ones do in each mode. Off is useful on slow connections or when you trust the agent enough to skim by tool name alone. In Accept edits (`/planmode off`) and manual, On adds no wait: Claude Code asks you itself about the tools it doesn't run on its own, and in Accept edits, edits inside the project still run without a tap. `/config` says what On holds in the chat's permission mode ([#1147](https://github.com/littlebearapps/untether/issues/1147)).
+You can toggle diff previews on or off via `/config` → **Diff preview**. With no setting, `/config` shows it as **default**: approval messages include the diff, but nothing waits for a tap just to show one. Switched off, Edit and Write show the tool name, file and buttons only — no inline diffs; Bash commands and other tools' inputs are still shown, since they say what Approve allows. Switching it on also makes an Edit, Write or Bash that reaches Untether in an autonomous mode wait for a tap; [When buttons appear](#when-buttons-appear) lists which ones do in each mode. Off is useful on slow connections or when you trust the agent enough to skim by tool name alone. In Accept edits (`/planmode off`) and manual, On adds no wait: Claude Code asks you itself about the tools it doesn't run on its own, and in Accept edits, edits inside the project still run without a tap. `/config` says what On holds in the chat's permission mode ([#1147](https://github.com/littlebearapps/untether/issues/1147)).
 
 Antigravity CLI has the same toggle for [Ask me](#antigravity-ask-me) once Untether's agy plugin is installed ([#1090](https://github.com/littlebearapps/untether/issues/1090)). It only changes Ask me's cards: **on** makes edits inside the project ask too, with the diff; **off** leaves the diff off (an edit card still names the file, and a shell command always shows).
 
