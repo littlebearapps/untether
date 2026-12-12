@@ -5,6 +5,7 @@
 ### fixes
 
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
+- **security(outbox):** outbox files are read once through a descriptor that refuses symlinks, FIFOs and anything over the size cap, so a file swapped after the scan is skipped (`changed after the scan`) instead of read through a link or hanging the bot, and the read no longer blocks the event loop. Bidi and control characters in outbox file names are shown as `�` in the caption, the document name and the skipped notice, so `invoice<U+202E>fdp.exe` can't pass as a PDF [#1593](https://github.com/littlebearapps/untether/issues/1593)
 
 ## v0.36.2 (2026-12-10)
 
