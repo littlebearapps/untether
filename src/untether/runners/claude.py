@@ -98,6 +98,7 @@ from ..interactive.registry import (
     withdraw,
 )
 from ..interactive.unattended import unattended_deny_message
+from ..live_sessions import record_session_owner
 from ..logging import get_logger
 from ..markdown import _short_model_name, inline_code
 from ..model import (
@@ -131,7 +132,12 @@ from ..utils.codex_plugin_jobs import session_plugin_job_labels, session_plugin_
 from ..utils.env_audit import audit_proc_env
 from ..utils.env_policy import apply_run_env
 from ..utils.json_state import atomic_write_json
-from ..utils.paths import get_run_base_dir, get_run_context
+from ..utils.paths import (
+    get_run_base_dir,
+    get_run_channel_id,
+    get_run_context,
+    get_run_thread_id,
+)
 from ..utils.proc_diag import CliScan, hook_clock
 from ..utils.streams import drain_stderr
 from ..utils.subprocess import (
@@ -11091,6 +11097,14 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     # registries in _cleanup_session_registries.
                     _SESSION_BG_STATE[registered_session_id] = state
                     if state.live_mode and session_stdin is not None:
+                        # #1591: owned before it can be steered into.
+                        if (owner_chat := get_run_channel_id()) is not None:
+                            record_session_owner(
+                                ENGINE,
+                                registered_session_id,
+                                owner_chat,
+                                get_run_thread_id(),
+                            )
                         _LIVE_SESSIONS[registered_session_id] = LiveSession(
                             session_id=registered_session_id,
                             state=state,

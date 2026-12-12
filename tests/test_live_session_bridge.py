@@ -330,7 +330,7 @@ async def test_1591_run_records_the_owning_chat() -> None:
             on_thread_known=None,
             channel_id=777,
         )
-    assert live_sessions.session_owner("claude", "sess-1591") == 777
+    assert live_sessions._SESSION_OWNER[("claude", "sess-1591")] == (777, None)
 
 
 # ── FollowupTurnRouter (phase 04) ───────────────────────────────────────────

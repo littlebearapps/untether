@@ -1426,7 +1426,7 @@ async def test_1591_steer_from_another_chat_writes_nothing(owners: Any) -> None:
     """A session id from chat A, typed or quoted in chat B, never reaches A's
     process (which runs under A's permission mode)."""
     _live, pipe = _install()
-    owners.record_session_owner("claude", SID, CHAT + 1)
+    owners.record_session_owner("claude", SID, CHAT + 1, None)
     cfg = _cfg("steer")
     assert await _steer(cfg, override="steer") is False
     assert pipe.sent == []
@@ -1436,7 +1436,7 @@ async def test_1591_steer_from_another_chat_writes_nothing(owners: Any) -> None:
 
 async def test_1591_steer_from_the_owning_chat_still_writes(owners: Any) -> None:
     _live, pipe = _install()
-    owners.record_session_owner("claude", SID, CHAT)
+    owners.record_session_owner("claude", SID, CHAT, None)
     assert await _steer(_cfg("steer")) is True
     assert len(pipe.sent) == 1
 
@@ -1445,5 +1445,45 @@ def test_1591_owner_registry_is_bounded(owners: Any, monkeypatch: Any) -> None:
     monkeypatch.setattr(owners, "_SESSION_OWNER_CAP", 2)
     for n in range(3):
         owners.record_session_owner("claude", f"s{n}", n)
-    assert owners.session_owner("claude", "s0") is None
-    assert owners.session_owner("claude", "s2") == 2
+    assert not owners.session_owned_elsewhere("claude", "s0", 99, None)  # evicted
+    assert owners.session_owned_elsewhere("claude", "s2", 99, None)
+    assert not owners.session_owned_elsewhere("claude", "s2", 2, None)
+
+
+FORUM = -100777
+
+
+async def test_1591_steer_from_another_forum_topic_writes_nothing(
+    owners: Any,
+) -> None:
+    """Review: one forum topic can't steer another topic's session."""
+    _live, pipe = _install()
+    owners.note_thread_scoped_chat(FORUM)
+    owners.record_session_owner("claude", SID, FORUM, 11)
+    cfg = _cfg("steer")
+    ok = await maybe_steer(
+        cfg,
+        chat_id=FORUM,
+        user_msg_id=42,
+        thread_id=22,
+        topic_thread_id=22,
+        prompt_text="hi",
+        engine="claude",
+        resume_token=TOKEN,
+        override="steer",
+        running_tasks={},
+        chat_prefs=None,
+        topic_store=None,
+    )
+    assert ok is False and pipe.sent == []
+    # The owning topic still steers; General is topic 1.
+    assert not owners.session_owned_elsewhere("claude", SID, FORUM, 11)
+    owners.record_session_owner("claude", SID, FORUM, None)
+    assert not owners.session_owned_elsewhere("claude", SID, FORUM, 1)
+
+
+def test_1591_reply_threads_ignored_outside_forums(owners: Any) -> None:
+    """A non-forum group's thread id is a reply-chain root, not a topic: a
+    reply in the owning chat is still the owner."""
+    owners.record_session_owner("claude", SID, CHAT, None)
+    assert not owners.session_owned_elsewhere("claude", SID, CHAT, 4242)

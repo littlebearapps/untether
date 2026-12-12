@@ -6120,8 +6120,13 @@ async def run_runner_with_cancel(
                             if resume_token is None and outcome.resume is None:
                                 _note_new_session(runner.engine, evt.resume.value)
                             if channel_id:
+                                from .utils.paths import get_run_thread_id
+
                                 record_session_owner(  # #1591
-                                    runner.engine, evt.resume.value, int(channel_id)
+                                    runner.engine,
+                                    evt.resume.value,
+                                    int(channel_id),
+                                    get_run_thread_id(),
                                 )
                             outcome.resume = evt.resume
                             bind_run_context(

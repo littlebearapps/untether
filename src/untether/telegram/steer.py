@@ -26,7 +26,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..live_sessions import session_owner, steer_backend
+from ..live_sessions import session_owned_elsewhere, steer_backend
 from ..logging import get_logger
 from ..model import ResumeToken
 from ..transport import MessageRef, RenderedMessage, SendOptions
@@ -94,7 +94,7 @@ def fallback_notice(reason: FallbackReason, engine: str) -> str:
     if reason == "closing":
         return f"{arrow} The current run is ending — queued instead."
     if reason == "other_chat":
-        return f"{arrow} That session belongs to another chat, so it isn't steered — queued instead."
+        return f"{arrow} That session belongs to another chat or topic, so it isn't steered — queued instead."
     if reason == "queued":
         # #1164: an earlier follow-up is still waiting to run.
         return (
@@ -257,9 +257,7 @@ async def maybe_steer(
         reason = "engine"
     elif resume_token is None or resume_token.is_continue or not resume_token.value:
         reason = "no_live"
-    elif (owner := session_owner(target_engine, resume_token.value)) is not None and (
-        owner != chat_id
-    ):
+    elif session_owned_elsewhere(target_engine, resume_token.value, chat_id, thread_id):
         # #1591: a session id typed or quoted from another chat never reaches
         # that chat's process, which runs under that chat's permission mode.
         reason = "other_chat"

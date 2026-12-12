@@ -154,11 +154,13 @@ def _clear_request_channel_bindings() -> Iterator[None]:
 def _clear_session_owners() -> Iterator[None]:
     """#1591: the session → chat owner record is module state; tests reuse
     session ids across chats, and a steer checks it."""
-    from untether.live_sessions import _SESSION_OWNER
+    from untether.live_sessions import _SESSION_OWNER, _THREAD_SCOPED_CHATS
 
     _SESSION_OWNER.clear()
+    _THREAD_SCOPED_CHATS.clear()
     yield
     _SESSION_OWNER.clear()
+    _THREAD_SCOPED_CHATS.clear()
 
 
 @pytest.fixture(autouse=True)

@@ -33,8 +33,9 @@ __all__ = [
     "LiveSessionView",
     "idle_live_session_counts",
     "live_backend",
+    "note_thread_scoped_chat",
     "record_session_owner",
-    "session_owner",
+    "session_owned_elsewhere",
     "steer_backend",
     "supports_live_session",
 ]
@@ -507,26 +508,50 @@ _STEER_ONLY: dict[str, tuple[str, str]] = {
 }
 
 
-# #1591: the chat whose run last reported each session, so a steer that names
-# a session id from another chat is refused. shortcut: bounded, an evicted or
-# never-run session reads as unowned; a live session outlives 4096 newer ones
-# only in theory.
+# #1591: the chat and thread whose run last reported each session, so a
+# steer or queued follow-up that names a session id from another chat (or
+# another forum topic) never reaches its process. shortcut: bounded, an
+# evicted or never-run session reads as unowned; a live session outlives
+# 4096 newer ones only in theory.
 _SESSION_OWNER_CAP = 4096
-_SESSION_OWNER: OrderedDict[tuple[str, str], int] = OrderedDict()
+_SESSION_OWNER: OrderedDict[tuple[str, str], tuple[int, int | None]] = OrderedDict()
+# Chats whose thread id is a topic (forum supergroups, private chats), as
+# ``telegram.topics.thread_filter_for`` decides. Elsewhere it is a reply-chain
+# root and ownership is per chat.
+_THREAD_SCOPED_CHATS: set[int] = set()
 
 
-def record_session_owner(engine: str, session_id: str, channel_id: int) -> None:
-    """A run in ``channel_id`` reported ``session_id`` (its StartedEvent)."""
+def note_thread_scoped_chat(chat_id: int) -> None:
+    _THREAD_SCOPED_CHATS.add(chat_id)
+
+
+def record_session_owner(
+    engine: str, session_id: str, chat_id: int, thread_id: int | None = None
+) -> None:
+    """A run in ``chat_id`` / ``thread_id`` reported ``session_id``."""
     key = (engine, session_id)
-    _SESSION_OWNER[key] = channel_id
+    _SESSION_OWNER[key] = (chat_id, thread_id)
     _SESSION_OWNER.move_to_end(key)
     while len(_SESSION_OWNER) > _SESSION_OWNER_CAP:
         _SESSION_OWNER.popitem(last=False)
 
 
-def session_owner(engine: str, session_id: str) -> int | None:
-    """The chat that last ran ``session_id``, or None if unknown."""
-    return _SESSION_OWNER.get((engine, session_id))
+def _topic(thread_id: int | None) -> int:
+    return 1 if thread_id is None else thread_id  # General is topic 1
+
+
+def session_owned_elsewhere(
+    engine: str, session_id: str, chat_id: int, thread_id: int | None
+) -> bool:
+    """True when another chat (or forum topic) last ran ``session_id``.
+    Unknown owners read False (the session never ran through the bridge)."""
+    owner = _SESSION_OWNER.get((engine, session_id))
+    if owner is None:
+        return False
+    owner_chat, owner_thread = owner
+    if owner_chat != chat_id:
+        return True
+    return chat_id in _THREAD_SCOPED_CHATS and _topic(owner_thread) != _topic(thread_id)
 
 
 def steer_backend(engine: str | None) -> Any:

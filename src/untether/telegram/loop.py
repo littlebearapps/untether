@@ -24,7 +24,7 @@ from ..context import (
 )
 from ..directives import DirectiveError
 from ..ids import RESERVED_CHAT_COMMANDS, RESERVED_COMMAND_IDS
-from ..live_sessions import live_backend
+from ..live_sessions import live_backend, note_thread_scoped_chat
 from ..logging import get_logger
 from ..model import EngineId, ResumeToken
 from ..progress import ProgressTracker
@@ -4113,6 +4113,8 @@ async def run_main_loop(
                 )
 
             async def route_message(msg: TelegramIncomingMessage) -> None:
+                if thread_filter_for(msg) is not None:
+                    note_thread_scoped_chat(msg.chat_id)  # #1591
                 reply = make_reply(cfg, msg)
                 classification = _classify_message(msg, files_enabled=cfg.files.enabled)
                 text = classification.text
