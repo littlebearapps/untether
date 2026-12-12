@@ -780,27 +780,28 @@ class UsageCommand:
             if status == 429:
                 logger.warning("usage.rate_limited", status=status)
             else:
-                logger.exception("usage.api_error", status=status)
+                logger.warning("usage.api_error", status=status)
             return CommandResult(
                 text=f"Usage API error (HTTP {status}): {hint}",
                 notify=True,
             )
         except httpx.ConnectError:
-            logger.exception("usage.connect_failed")
+            # #1579: no tracebacks here, their frames hold the OAuth token.
+            logger.warning("usage.connect_failed")
             return CommandResult(
                 text="Could not reach the Anthropic usage API"
                 " \N{EM DASH} check your network connection and try again.",
                 notify=True,
             )
         except httpx.TimeoutException:
-            logger.exception("usage.timeout")
+            logger.warning("usage.timeout")
             return CommandResult(
                 text="Anthropic usage API timed out"
                 " \N{EM DASH} this is usually temporary. Try again shortly.",
                 notify=True,
             )
-        except Exception as exc:
-            logger.exception("usage.fetch_failed", error=str(exc))
+        except Exception as exc:  # noqa: BLE001 — any failure is a reply
+            logger.warning("usage.fetch_failed", error_type=type(exc).__name__)
             return CommandResult(
                 text="Couldn't fetch usage"
                 f" ({user_safe_error(exc, fallback='unexpected error')})"
