@@ -5,6 +5,7 @@
 ### fixes
 
 - **security(triggers):** a config reload checks `auth = "none"` webhooks against the address and `exposed` setting the webhook server is really bound to, as well as the edited ones, so moving `host` back to loopback or removing `exposed = true` no longer opens an unauthenticated webhook on a server that is still public; the change logs `config.reload.restart_required key=triggers.server`, and the reload notice says removing `exposed` needs a restart [#1585](https://github.com/littlebearapps/untether/issues/1585)
+- **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
 
 ## v0.36.2 (2026-12-10)
 
