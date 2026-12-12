@@ -44,6 +44,20 @@ Untether sends no telemetry or analytics, doesn't phone home or update itself, a
 
 Only listed user IDs can interact with the bot. Messages from everyone else are silently ignored. In group chats, `allowed_user_ids` also governs button press validation — only allowlisted users can tap Approve/Deny buttons. By default any allowlisted user can answer any request in the chat, including one raised by another user's run; set `approval_originator_only = true` under `[transports.telegram]` to accept approvals and AskUserQuestion answers only from the person whose message started the run (cron, webhook, `/at` and loop runs have no originator, so any allowlisted user can still answer them) ([#388](https://github.com/littlebearapps/untether/issues/388)). See [Group chat](group-chat.md#button-press-validation) for details.
 
+Two optional lists narrow this further, both under `[transports.telegram]`, both empty by default (empty means the behaviour above, so upgrading changes nothing) and both hot-reloaded:
+
+```toml
+[transports.telegram]
+allowed_user_ids = [12345, 67890, 24680]
+admin_user_ids = [12345]            # host operators
+approver_user_ids = [12345, 67890]  # who may answer approvals and questions
+```
+
+- **`admin_user_ids`** ([#1589](https://github.com/littlebearapps/untether/issues/1589)): only these users can run actions that affect every chat on the host, in any chat: `/restart`, `/auth codex` and pausing or resuming every trigger from `/config`. Without it, any allowed user can `/restart`, and the other two need a group admin in a group (anyone can use them in their own private chat).
+- **`approver_user_ids`** ([#1133](https://github.com/littlebearapps/untether/issues/1133)): only these users can tap Approve / Deny, a plan card or an AskUserQuestion option, or type a question answer, including on cron, webhook, `/at` and loop runs, which have no originator.
+
+Anyone else gets a short refusal (a button toast or a reply), never silence, and the request stays pending for someone who may answer it. Every id in either list must also be in `allowed_user_ids`; Untether warns at startup and on reload (log and admin DM) when one isn't, since that user's messages are dropped before any role check.
+
 To find your Telegram user ID:
 
 ```sh
@@ -152,7 +166,7 @@ Operator mitigation: keep host-level secrets out of `~/.bashrc` / `~/.profile`. 
 
 | Engine | Refused in `extra_args` |
 |---|---|
-| Claude | Bypass: `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`. Managed: `-p`/`--print`, `--output-format`, `--input-format`, `-r`/`--resume`, `-c`/`--continue`, `--permission-mode`, `--permission-prompt-tool`, `--permission-prompts`, `--allowedTools`/`--allowed-tools` (use `[engines.claude] allowed_tools`, which is permission-mode aware). A bare `--` (it would turn Untether's own flags into prompt text) |
+| Claude | Bypass: `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`. Managed: `-p`/`--print`, `--output-format`, `--input-format`, `-r`/`--resume`, `-c`/`--continue`, `--permission-mode`, `--permission-prompt-tool`, `--permission-prompts`, `--allowedTools`/`--allowed-tools` (use `[engines.claude] allowed_tools`, which is permission-mode aware), `--allow-account-switch` (it lets a resumed session continue under another Claude account; Untether resumes session ids that can come from a chat, [#1639](https://github.com/littlebearapps/untether/issues/1639)). A bare `--` (it would turn Untether's own flags into prompt text) |
 | Codex | Bypass: `--dangerously-bypass-approvals-and-sandbox`/`--yolo`, `--approve-for-me`/`--not-so-yolo`, `--dangerously-bypass-hook-trust`, `-s`/`--sandbox danger-full-access`, and any `-c`/`--config` value mentioning `danger-full-access`, `:danger`, `bypass` or `dangerously` (sandbox modes, permission profiles, inline tables, `bypass_hook_trust`, the `dangerously_allow_*` keys), checked as written and as Codex decodes it as TOML, so a `\u0064` escape or a quoted key doesn't slip past ([#1602](https://github.com/littlebearapps/untether/issues/1602)). Workspace: `-C`/`--cd`, `--worktree` (Untether sets the working directory from the project), `--trust` (saves project trust, including MCP commands outside the sandbox, for every future Codex chat; set `[projects."<path>"] trust_level` in `~/.codex/config.toml` yourself if you want it, [#1040](https://github.com/littlebearapps/untether/issues/1040)), `--remote` / `--remote-auth-token-env` (from codex-cli 0.171.0 they run the turn on another app server, under that server's config, sandbox and credentials, where Untether's approval policy can't apply, [#1394](https://github.com/littlebearapps/untether/issues/1394)), `--cloud` / `--env` (from codex-cli 0.174.0 they open the session on Codex Cloud, outside Untether's permission modes, [#1514](https://github.com/littlebearapps/untether/issues/1514)). Managed: `-a`/`--ask-for-approval`, `--ignore-rules`, `--ignore-user-config`, `--json`, `--color`, `--skip-git-repo-check`, `--output-schema`, `-o`/`--output-last-message`. A bare `--` |
 
 Still allowed, and documented: Codex `-s read-only|workspace-write` (the way to pick a full-auto sandbox; the **safe** approval policy's exec-level `--sandbox read-only` outranks it), `-c sandbox_mode="workspace-write"`, `-c approval_policy=…` (`codex exec` forces `never` anyway), `-c shell_environment_policy.*`, `-c sandbox_workspace_write.*` (except `dangerously_*` keys), `--add-dir`, `--enable`/`--disable`, `--profile`, `--model`, `--oss`, `--cyber-access-program` (asks for a server-authorised access programme; it grants nothing by itself and changes no sandbox or approval setting, and Untether never sets it); Claude `--add-dir`, `--mcp-config`, `--settings`, `--setting-sources`, `--plugin-dir`, `--chrome`, `--autocompact`, `--include-hook-events` and other upstream flags.

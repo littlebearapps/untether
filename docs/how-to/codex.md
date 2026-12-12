@@ -45,7 +45,8 @@ Codex signs in through its own CLI, and Untether never sees your password or tok
 - **ChatGPT plan (most people).** Run `codex login` once in a terminal on the host and finish the sign-in.
 - **From Telegram.** Send `/auth codex`. Untether runs `codex login --device-auth` and sends you the link and code;
   open the link on any device and enter the code. Use this when the host's sign-in has expired and you're away
-  from a terminal. Only one sign-in can run at a time.
+  from a terminal. Only one sign-in can run at a time. Send it in a private chat with the bot: in a group Untether
+  refuses, because anyone who reads the code could redeem it and take over the host's Codex sign-in.
 - **API key.** Codex reads `CODEX_API_KEY` (and its other `CODEX_*` settings) from Untether's environment. Untether
   passes Codex only an allowlist of environment variables: if your own Codex config reads a key under another name
   (a provider `env_key`, an MCP `env_vars` entry), add that name to `[security] env_extra_allow`.

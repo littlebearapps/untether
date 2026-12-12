@@ -667,7 +667,10 @@ def format_meta_line(meta: dict[str, Any]) -> str | None:
     # rc4 (#271): show trigger provenance when set by the dispatcher.
     trigger = meta.get("trigger")
     if isinstance(trigger, str) and trigger:
-        parts.append(trigger)
+        # #1638: "<icon> <cron|webhook>:<id>" with the id as code, so a
+        # domain-shaped id is never auto-linked.
+        icon, _, source = trigger.partition(" ")
+        parts.append(f"{icon} {inline_code(source)}" if source else trigger)
     # #333: show "✓ turn complete" hint on bidirectional Claude sessions
     # so the user knows the turn is done and the bot is waiting (rather
     # than processing). Set by translate_claude_event on result.

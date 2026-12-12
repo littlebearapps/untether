@@ -4,6 +4,17 @@ from __future__ import annotations
 
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...shutdown import is_shutting_down, request_shutdown
+from .overrides import AdminGate
+
+# #1589: drains every chat's runs. Only `admin_user_ids` restricts it; with
+# none set it stays open to any allowed user, as before.
+_RESTART_GATE = AdminGate(
+    missing_sender="cannot verify sender for /restart.",
+    failed_member="failed to verify permissions for /restart.",
+    denied="/restart is restricted to Untether's admins.",
+    host_wide=True,
+    group_admin=False,
+)
 
 
 class RestartCommand:
@@ -11,6 +22,10 @@ class RestartCommand:
 
     id = "restart"
     description = "Gracefully restart Untether"
+
+    @staticmethod
+    def admin_gate(args_text: str) -> AdminGate:
+        return _RESTART_GATE
 
     async def handle(self, ctx: CommandContext) -> CommandResult | None:
         if is_shutting_down():

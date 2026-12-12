@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Container
+
+# Telegram's own grammar for `/command@botname` (bot usernames: 5-32 chars).
+_ADDRESSED_COMMAND_RE = re.compile(r"/[A-Za-z0-9_]{1,32}@([A-Za-z0-9_]{5,32})")
 
 
 def is_cancel_command(text: str) -> bool:
@@ -9,6 +13,19 @@ def is_cancel_command(text: str) -> bool:
         return False
     command = stripped.split(maxsplit=1)[0]
     return command == "/cancel" or command.startswith("/cancel@")
+
+
+def addressed_to_other_bot(text: str, bot_username: str | None) -> bool:
+    """Whether *text* is a ``/cmd@other_bot`` meant for another bot in the
+    group (#1590). Unknown own username: never (can't tell)."""
+    if not bot_username:
+        return False
+    stripped = text.lstrip()
+    if not stripped:
+        return False
+    # Only a real `/cmd@botname` token: a path such as `/a/@b/c` is a prompt.
+    match = _ADDRESSED_COMMAND_RE.fullmatch(stripped.split(maxsplit=1)[0])
+    return match is not None and match.group(1).lower() != bot_username.lower()
 
 
 def _parse_slash_command(text: str) -> tuple[str | None, str]:

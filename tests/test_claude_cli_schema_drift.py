@@ -46,7 +46,9 @@ from untether.schemas.claude import (
 
 # Last CLI these constants were re-derived against. The structural (js_blob)
 # probes were last run green on 2.1.337, the last build with readable JS.
-PROBED_CLI_VERSION = "2.1.340"
+# 2.1.346: the file is green (JS probes skip on the native build); the flag
+# snapshot gained `--allow-account-switch` (#1639).
+PROBED_CLI_VERSION = "2.1.346"
 
 # A minified JS identifier character. Names can contain ``$`` (CLI 2.1.301
 # names the auto-refusal helper ``$lr``; 2.1.302 names the aborted predicate
@@ -626,6 +628,7 @@ _209_BLOCKED = (
     "--allowed-tools",
 )
 _209_MANAGED = (
+    "--allow-account-switch",  # #1639 (2.1.346): resume across accounts
     "--print",
     "--output-format",
     "--input-format",
@@ -638,7 +641,8 @@ _209_MANAGED = (
 # Every long flag `claude --help` lists on 2.1.301 (plus the hidden ones in
 # _209_HIDDEN, which the parser still accepts), classified for #209.
 # Re-snapshotted on 2.1.301 (#1156): no new flag since 2.1.285;
-# `--client-data-url` left --help but is still parsed.
+# `--client-data-url` left --help but is still parsed. 2.1.346 adds
+# `--allow-account-switch` (#1639), refused as managed.
 # blocked  — refused in extra_args (bypass / approval wiring)
 # managed  — Untether sets it; refused in extra_args
 # allowed  — passes through; documented in docs/how-to/security.md

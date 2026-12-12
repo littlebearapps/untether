@@ -459,19 +459,17 @@ def build_webhook_app(
         request: web.Request, webhook: WebhookConfig, path: str
     ) -> web.Response:
         # #906: failed auth spends a bucket of its own, keyed by webhook and
-        # client address. A caller that empties its bucket is locked out: that
-        # address gets 429 before any credential is checked — even a correct
-        # one — so one address can't keep guessing past the limit, and it
-        # locks out nobody else.
+        # client address. Once a caller's bucket is empty its failed attempts
+        # get 429 instead of 401.
         #
-        # That only holds while an address means one caller. A loopback peer
-        # is a reverse proxy (or a local process) carrying everyone's
-        # requests, so there the bucket is shared, and an empty one must not
-        # refuse a correct credential — anyone could then shut the webhook to
-        # its real senders with a few bad requests a minute. The same goes
-        # for an address the full key table has no room to track: it has done
-        # nothing itself. In both cases the credential is still checked;
-        # only a failed attempt is refused (429 instead of 401).
+        # #1596: every request's credential is checked, from any address. An
+        # address can be a SaaS egress IP shared by every tenant (or a NAT, or
+        # a reverse proxy), so refusing it outright let anyone shut a webhook
+        # to its real sender with a few bad requests a minute. A correct one
+        # is accepted; a wrong one over the budget gets 429 and a rate-limited
+        # warning. Guessing is then bounded by the secret's strength (the
+        # short-secret warning, refused under strict defaults); signed senders
+        # with replay protection (#1130) are the stronger follow-up.
         client = _client_address(request)
         # #1119: behind a tunnel / reverse proxy on this host every peer is
         # loopback. On an ``exposed`` server the operator can name the header
@@ -483,30 +481,6 @@ def build_webhook_app(
         auth_failed_key = f"{webhook.id}|{client}"
         # ``auth = "none"`` can't fail auth, so it has nothing to budget.
         budgeted = webhook.auth != "none"
-
-        def _has_budget() -> bool:
-            return not budgeted or auth_failed_limiter.available(auth_failed_key)
-
-        def _locked_out() -> web.Response | None:
-            """429 when this address has emptied a bucket that is its own."""
-            if (
-                client in _SHARED_PEERS
-                or not auth_failed_limiter.tracked(auth_failed_key)
-                or _has_budget()
-            ):
-                return None
-            # Debug: a locked-out flood must not be able to fill the logs.
-            logger.debug(
-                "triggers.webhook.auth_locked_out",
-                webhook_id=webhook.id,
-                path=path,
-                remote=client,
-            )
-            return web.Response(status=429, text="rate limited")
-
-        # Advisory: turn a locked-out address away before reading its body.
-        if (refused := _locked_out()) is not None:
-            return refused
 
         # Size check
         if request.content_length and request.content_length > max_body:
@@ -523,19 +497,20 @@ def build_webhook_app(
         if len(raw_body) > max_body:
             return web.Response(status=413, text="payload too large")
 
-        # Auth. The check above ran before an await, so any number of parallel
-        # requests may have passed it. These are authoritative: from here to
-        # the spend below nothing awaits (``verify_auth`` is synchronous), so
-        # no other request can run in between, a burst can't get more 401s
-        # than the bucket holds, and each request gets one credential check.
-        if (refused := _locked_out()) is not None:
-            return refused
-        has_budget = _has_budget()
+        # Auth. From here to the spend below nothing awaits (``verify_auth``
+        # is synchronous), so no other request can run in between and a
+        # parallel burst can't get more 401s than the bucket holds.
+        has_budget = not budgeted or auth_failed_limiter.available(auth_failed_key)
         if not verify_auth(webhook, request.headers, raw_body):
             if not has_budget:
-                # A shared or untracked peer over the budget. Debug, like the
-                # lockout: a flood must not be able to fill the logs.
-                logger.debug(
+                # Over the budget and still failing: keep brute force
+                # visible, with a warning cap of its own per webhook.
+                log = (
+                    logger.warning
+                    if auth_warn_limiter.allow(f"{webhook.id}|over_budget")
+                    else logger.debug
+                )
+                log(
                     "triggers.webhook.auth_failed_over_limit",
                     webhook_id=webhook.id,
                     path=path,

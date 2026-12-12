@@ -54,7 +54,7 @@ async def require_admin_or_private(
     return False
 
 
-PermissionRefusal = Literal["no_sender", "lookup_failed", "not_admin"]
+PermissionRefusal = Literal["no_sender", "lookup_failed", "not_admin", "not_host_admin"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +77,18 @@ class AdminGate:
     missing_sender: str
     failed_member: str
     denied: str
+    # #1589: a host-wide action. With `admin_user_ids` set, only a listed
+    # user passes, in any chat (a private chat too).
+    host_wide: bool = False
+    # With `admin_user_ids` empty: whether the group-admin check still runs
+    # (False: open to any allowed user, as `/restart` always was).
+    group_admin: bool = True
+
+
+# #1589: the refusal for a host-wide action from a user not in admin_user_ids.
+HOST_ADMIN_DENIED = (
+    "this affects every chat on the host, so only Untether's admins can do it."
+)
 
 
 # The one refusal wording for a chat-settings change: `/config` actions and
@@ -86,6 +98,29 @@ SETTINGS_ADMIN_GATE = AdminGate(
     failed_member="failed to verify settings permissions.",
     denied="changing settings is restricted to group admins.",
 )
+
+# #1589: a settings change that reaches every chat on the host (pausing every
+# trigger): `admin_user_ids` when set, else the settings check above.
+HOST_SETTINGS_ADMIN_GATE = AdminGate(
+    missing_sender=SETTINGS_ADMIN_GATE.missing_sender,
+    failed_member=SETTINGS_ADMIN_GATE.failed_member,
+    denied=SETTINGS_ADMIN_GATE.denied,
+    host_wide=True,
+)
+
+
+async def require_settings_admin(
+    cfg: TelegramBridgeConfig, msg: TelegramIncomingMessage
+) -> bool:
+    """``require_admin_or_private`` with the settings wording (#1588)."""
+    gate = SETTINGS_ADMIN_GATE
+    return await require_admin_or_private(
+        cfg,
+        msg,
+        missing_sender=gate.missing_sender,
+        failed_member=gate.failed_member,
+        denied=gate.denied,
+    )
 
 
 async def check_admin_or_private(
@@ -153,7 +188,7 @@ async def resolve_engine_selection(
     try:
         resolved = cfg.runtime.resolve_message(
             text="",
-            reply_text=msg.reply_to_text,
+            reply_text=msg.routing_reply_text,
             ambient_context=ambient_context,
             chat_id=msg.chat_id,
         )

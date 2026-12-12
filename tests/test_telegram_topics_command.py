@@ -1012,3 +1012,171 @@ def test_895_live_alias_refs_count_once() -> None:
     }
     result = _cancel_chat_tasks_counted(123, running)
     assert (result.cancelled, result.idle) == (1, 1)
+
+
+# --- #1588: /ctx set|clear and /topic need a group admin ---
+
+_GROUP = -1001234
+
+
+def _member_cfg(cfg, status: str):
+    from untether.telegram.api_schemas import ChatMember
+
+    lookups: list[tuple[int, int]] = []
+
+    async def member(chat_id: int, user_id: int) -> ChatMember:
+        lookups.append((chat_id, user_id))
+        return ChatMember(status=status)
+
+    cfg.bot.get_chat_member = member
+    return lookups
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("args_text", ["set alpha @attacker", "clear"])
+async def test_1588_chat_ctx_change_needs_admin(tmp_path: Path, args_text: str) -> None:
+    transport = FakeTransport()
+    runtime, state_path = _runtime(tmp_path)
+    cfg = replace(make_cfg(transport), runtime=runtime, session_mode="chat")
+    lookups = _member_cfg(cfg, "member")
+    store = ChatPrefsStore(resolve_prefs_path(state_path))
+    from untether.context import RunContext
+
+    await store.set_context(_GROUP, RunContext(project="alpha", branch=None))
+
+    msg = _msg(f"/ctx {args_text}", chat_id=_GROUP, chat_type="supergroup")
+    await _handle_chat_ctx_command(cfg, msg, args_text=args_text, chat_prefs=store)
+
+    assert lookups == [(_GROUP, 1)]
+    assert await store.get_context(_GROUP) == RunContext(project="alpha", branch=None)
+    assert "restricted to group admins" in transport.send_calls[-1]["message"].text
+
+
+@pytest.mark.anyio
+async def test_1588_chat_ctx_show_and_admin_set_still_work(tmp_path: Path) -> None:
+    transport = FakeTransport()
+    runtime, state_path = _runtime(tmp_path)
+    cfg = replace(make_cfg(transport), runtime=runtime, session_mode="chat")
+    lookups = _member_cfg(cfg, "member")
+    store = ChatPrefsStore(resolve_prefs_path(state_path))
+
+    show = _msg("/ctx", chat_id=_GROUP, chat_type="supergroup")
+    await _handle_chat_ctx_command(cfg, show, args_text="", chat_prefs=store)
+    assert lookups == []  # reading needs no admin
+    assert "bound ctx" in transport.send_calls[-1]["message"].text
+
+    _member_cfg(cfg, "administrator")
+    msg = _msg("/ctx set alpha @dev", chat_id=_GROUP, chat_type="supergroup")
+    await _handle_chat_ctx_command(
+        cfg, msg, args_text="set alpha @dev", chat_prefs=store
+    )
+    bound = await store.get_context(_GROUP)
+    assert bound is not None and bound.branch == "dev"
+
+
+def _topic_cfg(transport: FakeTransport):
+    return replace(
+        make_cfg(transport),
+        topics=TelegramTopicsSettings(enabled=True, scope="all"),
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("args_text", ["set alpha @attacker", "clear"])
+async def test_1588_topic_ctx_change_needs_admin(
+    tmp_path: Path, args_text: str
+) -> None:
+    from untether.context import RunContext
+
+    transport = FakeTransport()
+    runtime, _ = _runtime(tmp_path)
+    cfg = replace(_topic_cfg(transport), runtime=runtime)
+    _member_cfg(cfg, "member")
+    store = TopicStateStore(tmp_path / "topics.json")
+    await store.set_context(_GROUP, 5, RunContext(project="alpha", branch=None))
+    msg = _msg(
+        f"/ctx {args_text}",
+        chat_id=_GROUP,
+        thread_id=5,
+        chat_type="supergroup",
+        is_forum=True,
+        is_topic_message=True,
+    )
+
+    await _handle_ctx_command(
+        cfg,
+        msg,
+        args_text=args_text,
+        store=store,
+        resolved_scope="all",
+        scope_chat_ids=frozenset({_GROUP}),
+    )
+
+    snapshot = await store.get_thread(_GROUP, 5)
+    assert snapshot is not None
+    assert snapshot.context == RunContext(project="alpha", branch=None)
+    assert "restricted to group admins" in transport.send_calls[-1]["message"].text
+
+
+@pytest.mark.anyio
+async def test_1588_topic_command_needs_admin(tmp_path: Path) -> None:
+    transport = FakeTransport()
+    runtime, _ = _runtime(tmp_path)
+    cfg = replace(_topic_cfg(transport), runtime=runtime)
+    _member_cfg(cfg, "member")
+    store = TopicStateStore(tmp_path / "topics.json")
+    msg = _msg("/topic alpha @feat", chat_id=_GROUP, chat_type="supergroup")
+
+    await _handle_topic_command(
+        cfg,
+        msg,
+        args_text="alpha @feat",
+        store=store,
+        resolved_scope="all",
+        scope_chat_ids=frozenset({_GROUP}),
+    )
+
+    assert await store.get_thread(_GROUP, 1) is None  # FakeBot's new topic id
+    assert "restricted to group admins" in transport.send_calls[-1]["message"].text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("status", "binds"), [("member", False), ("creator", True)])
+async def test_1588_directive_topic_binding_helper_needs_admin(
+    tmp_path: Path, status: str, binds: bool
+) -> None:
+    """The shared helper `/file put|get` and prompts use (#1588)."""
+    from untether.context import RunContext
+    from untether.telegram.topics import _maybe_update_topic_context
+
+    transport = FakeTransport()
+    runtime, _ = _runtime(tmp_path)
+    cfg = replace(_topic_cfg(transport), runtime=runtime)
+    _member_cfg(cfg, status)
+    store = TopicStateStore(tmp_path / "topics.json")
+    msg = _msg("/alpha hi", chat_id=_GROUP, thread_id=5, chat_type="supergroup")
+
+    await _maybe_update_topic_context(
+        cfg=cfg,
+        msg=msg,
+        topic_store=store,
+        topic_key=(_GROUP, 5),
+        context=RunContext(project="alpha", branch="x"),
+        context_source="directives",
+    )
+
+    snapshot = await store.get_thread(_GROUP, 5)
+    assert (snapshot is not None and snapshot.context is not None) is binds
+    # Review follow-up: a skipped rebind says so, once; a rebind says nothing.
+    notes = [
+        c["message"].text
+        for c in transport.send_calls
+        if "project is unchanged" in c["message"].text
+    ]
+    if binds:
+        assert notes == []
+    else:
+        assert notes == [
+            "ran in Alpha @x; this topic's project is unchanged (admins only)."
+        ]
+        assert transport.send_calls[-1]["options"].reply_to.message_id == 1

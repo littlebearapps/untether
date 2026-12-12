@@ -2288,13 +2288,26 @@ def _utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def _insert_into_chunk(msg: RenderedMessage, insertion: str) -> RenderedMessage:
+def _code_entity(text: str, code: str | None, base: int = 0) -> list[dict[str, Any]]:
+    """#1638: a ``code`` entity over *code*'s first occurrence in *text*
+    (offset shifted by *base* UTF-16 units), or nothing."""
+    if not code or code not in text:
+        return []
+    at = base + _utf16_len(text[: text.index(code)])
+    return [{"type": "code", "offset": at, "length": _utf16_len(code)}]
+
+
+def _insert_into_chunk(
+    msg: RenderedMessage, insertion: str, *, code: str | None = None
+) -> RenderedMessage:
     """Insert text before the message's resume line (or at its end if it has
     none), keeping its entities aligned: those after the insertion point (the
-    resume line's ``code`` span) move by the inserted UTF-16 length."""
+    resume line's ``code`` span) move by the inserted UTF-16 length. *code*
+    (#1638) gets a ``code`` entity inside the inserted text."""
     text = msg.text
     idx = text.index(_RESUME_LINE_MARKER) if _RESUME_LINE_MARKER in text else len(text)
     extra = dict(msg.extra)
+    added = _code_entity(insertion, code, _utf16_len(text[:idx]))
     entities = extra.get("entities")
     if isinstance(entities, list) and entities:
         at = _utf16_len(text[:idx])
@@ -2311,6 +2324,11 @@ def _insert_into_chunk(msg: RenderedMessage, insertion: str) -> RenderedMessage:
                     entity["length"] = length + delta
             shifted.append(entity)
         extra["entities"] = shifted
+    if added:
+        extra["entities"] = sorted(
+            [*(extra.get("entities") or []), *added],
+            key=lambda e: e.get("offset", 0) if isinstance(e, dict) else 0,
+        )
     return RenderedMessage(text=text[:idx] + insertion + text[idx:], extra=extra)
 
 
@@ -2413,7 +2431,9 @@ async def _queue_auto_approved(
         logger.warning("codex.plan.auto_enqueue_unavailable", card_id=card_id)
 
 
-def _insert_footer_line(msg: RenderedMessage, insertion: str) -> RenderedMessage:
+def _insert_footer_line(
+    msg: RenderedMessage, insertion: str, *, code: str | None = None
+) -> RenderedMessage:
     """Add a footer line (cost, budget alert, #702 outlier, usage) to a final.
 
     #770: a split final keeps chunk 1 in ``msg.text`` and the rest — the
@@ -2437,7 +2457,10 @@ def _insert_footer_line(msg: RenderedMessage, insertion: str) -> RenderedMessage
         )
         extra_chunk = RenderedMessage(
             text=insertion.lstrip("\n"),
-            extra={"entities": [], "reply_markup": msg.extra.get("reply_markup")},
+            extra={
+                "entities": _code_entity(insertion.lstrip("\n"), code),
+                "reply_markup": msg.extra.get("reply_markup"),
+            },
         )
         return RenderedMessage(
             text=msg.text,
@@ -2446,7 +2469,7 @@ def _insert_footer_line(msg: RenderedMessage, insertion: str) -> RenderedMessage
                 "followups": [*(followups if has_followups else []), extra_chunk],
             },
         )
-    updated = _insert_into_chunk(last, insertion)
+    updated = _insert_into_chunk(last, insertion, code=code)
     if not has_followups:
         return updated
     return RenderedMessage(
@@ -9133,7 +9156,9 @@ async def handle_message(
 
         if unattended is not None:
             final_rendered = _insert_footer_line(
-                final_rendered, _unattended_footer(unattended)
+                final_rendered,
+                _unattended_footer(unattended),
+                code=str(unattended.get("trigger") or "") or None,  # #1638
             )
 
         if (completed.usage or {}).get("project_config_untrusted") is True:

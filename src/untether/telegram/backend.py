@@ -28,6 +28,7 @@ from .bridge import (
     TelegramBridgeConfig,
     TelegramPresenter,
     TelegramTransport,
+    bot_id_from_token,
     run_main_loop,
 )
 from .client import TelegramClient
@@ -406,6 +407,7 @@ class TelegramBackend(TransportBackend):
             bot=bot,
             runtime=runtime,
             chat_id=chat_id,
+            bot_id=bot_id_from_token(token),
             startup_msg=startup_msg,
             exec_cfg=exec_cfg,
             session_mode=settings.session_mode,
@@ -427,6 +429,8 @@ class TelegramBackend(TransportBackend):
             allowed_user_ids=tuple(settings.allowed_user_ids),
             allow_any_user=settings.allow_any_user,
             approval_originator_only=settings.approval_originator_only,
+            admin_user_ids=tuple(settings.admin_user_ids),
+            approver_user_ids=tuple(settings.approver_user_ids),
             topics=settings.topics,
             files=settings.files,
             trigger_config=trigger_config,
