@@ -29,7 +29,7 @@ A bare "retry" isn't a next step: say who retries and how. `tests/test_error_nex
 
 **Australian English** (cancelled, recognise, behaviour).
 
-**Never leak secrets.** An engine error shown on a card has URL userinfo and query values masked, and credential-shaped tokens (`sk-…`, `Bearer …`, `api_key=…`) replaced with `[secret]` (`utils/error_display.redact_error_secrets`). Command replies quote an error only through `user_safe_error` (paths, URLs and secrets removed, length capped) or, when the user must fix a path (a project or `@branch` error), `redact_error_secrets` (secrets masked, paths kept), and `agy` text only through `redact_agy_text`.
+**Never leak secrets.** An engine error shown on a card has URL userinfo and query values masked, and credential-shaped tokens (`sk-…`, `Bearer …`, `api_key=…`, bot tokens…) replaced with `[secret]` (`utils/error_display.redact_error_secrets`, which runs the pattern set it shares with the log redactor, `logging.redact_secrets`, #1599). Command replies quote an error only through `user_safe_error` (paths, URLs and secrets removed, length capped) or, when the user must fix a path (a project or `@branch` error), `redact_error_secrets` (secrets masked, paths kept), and `agy` text only through `redact_agy_text`.
 
 ## Engine end-of-life and CLI flag drift
 

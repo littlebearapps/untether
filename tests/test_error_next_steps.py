@@ -231,7 +231,9 @@ async def test_deliberate_stop_gets_no_fallback() -> None:
 
 
 def test_marker_exemption_needs_the_whole_value() -> None:
-    assert redact_error_secrets("password=actual-secret[REDACTED]") == "[secret]]"
+    assert (
+        redact_error_secrets("password=actual-secret[REDACTED]") == "password=[secret]]"
+    )
     assert redact_error_secrets("token=[REDACTED]") == "token=[REDACTED]"
 
 

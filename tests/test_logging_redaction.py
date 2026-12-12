@@ -69,7 +69,8 @@ class TestRedactEventDict:
         }
         out = _redact_event_dict(None, "info", ed)
         assert "sk-proj-aaa" not in out["details"]["api_key"]
-        assert "[REDACTED_KEY]" in out["details"]["api_key"]
+        # #1599: masked whole by its key name
+        assert out["details"]["api_key"] == "[REDACTED]"
 
     def test_redacts_list_items(self) -> None:
         ed = {
@@ -400,3 +401,136 @@ def test_traceback_omits_locals_and_is_redacted(
     assert not any(
         line.startswith('{"event": "approval.ingress"') for line in out.splitlines()
     )
+
+
+# #1599: one pattern set for the log and the card / export redactors.
+# Fake values, built at runtime so no literal looks like a live credential.
+_F = "FAKE" * 6
+_SECRET_CORPUS = {
+    "anthropic api key": ("Invalid key sk-ant-api03-" + _F, _F),
+    "anthropic oauth json": ('{"ANTHROPIC_API_KEY":"sk-ant-oat01-' + _F + '"}', _F),
+    "openrouter": ("key sk-or-v1-" + _F.lower(), _F.lower()),
+    "openai project": ("sk-proj-" + _F + "_x", _F),
+    "cli flag": ("node mcp.js --api-key s3cr3t" + _F, _F),
+    "cli flag token": ("gh --auth-token " + _F + "9", _F),
+    "x-api-key json": ('{"headers":{"X-Api-Key":"abc' + _F + '"}}', _F),
+    "telegram": ("bot token 123456789:AAH" + _F + "xyz", _F),
+    "telegram url-encoded": ("https://h/x/bot123456789%3AAAH" + _F + "/getMe", _F),
+    "github pat": ("github_pat_11ABC" + _F + "_abc", _F),
+    "github classic": ("ghp_" + _F + "abcdefghijkl", _F),
+    "authorization basic": ("Authorization: Basic dXNl" + _F + "==", _F),
+    "bearer": ("sending Bearer abc" + _F + " upstream", _F),
+    "groq": ("gsk_" + _F + "abcdef", _F),
+    "gitlab": ("glpat-" + _F, _F),
+    "slack": ("xoxb-1234567890-" + _F, _F),
+    "npm": ("npm_" + _F + "abcdefgh", _F),
+    "aws access key id": ("AKIA" + "IOSFODNN7EXAMPLE" + " in use", "IOSFODNN7EXAMPLE"),
+    "aws secret by name": ("aws_secret_access_key=wJalr/" + _F, _F),
+    "env dump": ("GROQ_API_KEY=live" + _F + " CLOUDFLARE_API_TOKEN=cf" + _F, _F),
+    "oauth camelCase": ('{"accessToken":"a' + _F + '","refreshToken":"r1"}', _F),
+    "id token": ('{"idToken": "x' + _F + '"}', _F),
+    "jwt": ("got eyJhbGciOiJIUzI1NiJ9." + _F + " back", _F),
+    "numeric password": ("password=73519842", "73519842"),
+    "url userinfo": ("fetch https://alice:" + _F + "@h.example/v1", _F),
+    "url query": ("https://h.example/cb?code=" + _F + "&x=1", _F),
+}
+# Ordinary text both redactors must leave alone.
+_PLAIN_CORPUS = [
+    "session 0f8b6c1e-3a2d-4c5b-9e7f-1a2b3c4d5e6f resumed",
+    "commit 25739248c1a4e5f60718293a4b5c6d7e8f901234 on dev",
+    "see src/untether/runner_bridge.py:8734:shown_error_line_value",
+    "/home/u/project/.worktrees/feature-x/file.py",
+    "usage.total_tokens=52000 max_token=4096 token_count=3",
+    "token: expired",
+    "Invalid bearer token",
+    "use --token to authenticate",
+    "thread_abc123 finished in 12.5s",
+    "risk-assessment-framework-document",
+]
+
+
+@pytest.mark.parametrize("name", sorted(_SECRET_CORPUS))
+def test_both_redactors_mask_every_shape(name: str) -> None:
+    from untether.utils.error_display import redact_error_secrets, user_safe_error
+
+    text, secret = _SECRET_CORPUS[name]
+    for redactor in (_redact_text, redact_error_secrets):
+        assert secret not in redactor(text), (redactor.__name__, text)
+    assert secret not in user_safe_error(text, fallback="x", max_chars=500)
+
+
+@pytest.mark.parametrize("text", _PLAIN_CORPUS)
+def test_both_redactors_keep_ordinary_text(text: str) -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    assert _redact_text(text) == text
+    assert redact_error_secrets(text) == text
+
+
+def test_each_redactor_keeps_its_marker() -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    text = "key sk-ant-api03-" + _F
+    assert _redact_text(text) == "key [REDACTED_KEY]"
+    assert redact_error_secrets(text) == "key [secret]"
+    # idempotent: a second pass leaves the markers alone
+    assert redact_error_secrets(redact_error_secrets("token=" + _F)) == (
+        "token=[secret]"
+    )
+
+
+def test_log_masks_values_under_secret_keys_and_other_containers() -> None:
+    class _Obj:
+        def __str__(self) -> str:
+            return "cfg api_key=" + _F
+
+    out = _redact_event_dict(
+        None,
+        "info",
+        {
+            "event": "x",
+            "env": {"OPENAI_API_KEY": "plain" + _F, "PATH": "/usr/bin"},
+            "creds": {"accessToken": "a1", "max_tokens": "4096"},
+            "frozen": frozenset({"token=" + _F}),
+            "obj": _Obj(),
+            "count": 3,
+            "path": None,
+        },
+    )
+    assert out["env"] == {"OPENAI_API_KEY": "[REDACTED]", "PATH": "/usr/bin"}
+    assert out["creds"] == {"accessToken": "[REDACTED]", "max_tokens": "4096"}
+    assert out["frozen"] == frozenset({"token=[REDACTED]"})
+    assert out["obj"] == "cfg api_key=[REDACTED]"
+    assert out["count"] == 3 and out["path"] is None
+
+
+def test_agy_redactor_uses_the_shared_shapes() -> None:
+    from untether.utils.antigravity_redact import redact_agy_text
+
+    out = redact_agy_text("failed with sk-ant-api03-" + _F + " and ghp_" + _F)
+    assert _F not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sk-" + "a" * 200_000,
+        "--api-key " * 20_000,
+        "--a-" * 50_000 + "token",
+        "token" + "=" * 200_000,
+        "123456789:" * 20_000,
+        "Authorization: " * 13_000,
+        "Bearer " * 28_000,
+        "api_key" * 28_000 + "=",
+        "eyJ" + "a." * 100_000,
+        "xoxb-" + "1-" * 100_000,
+        "accessToken" * 18_000,
+    ],
+)
+def test_shared_redaction_stays_linear(text: str) -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    for redactor in (_redact_text, redact_error_secrets):
+        start = time.perf_counter()
+        redactor(text)
+        assert time.perf_counter() - start < 0.5, redactor.__name__
