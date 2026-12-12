@@ -4,6 +4,7 @@
 
 ### fixes
 
+- **security(logging):** error tracebacks in the console log no longer print each frame's local variables, which put the Claude Code OAuth token (and sometimes the refresh token) in the log when `/usage` or the subscription footer failed. Tracebacks now go through the same redaction as the rest of the log in both formats, each traceback line is indented so an exception message can't pass for a log line of its own, and `/usage` failures log a one-line warning without a traceback [#1579](https://github.com/littlebearapps/untether/issues/1579)
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
 
 ## v0.36.2 (2026-12-10)
