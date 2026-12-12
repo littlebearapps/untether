@@ -1,11 +1,14 @@
 """The hook command of Untether's agy gate plugin (#980, #981).
 
-agy runs ``sh -c`` on the command line in the plugin's ``hooks.json``::
+agy runs ``sh -c`` on the command line in the plugin's ``hooks.json``
+(``gate_plugin.hook_command``)::
 
-    [ -n "$UNTETHER_AGY_GATE" ] || exit 0; exec "$UNTETHER_AGY_GATE_PY" -I -m untether.antigravity.gate_hook <Event>
+    [ -n "$UNTETHER_AGY_GATE" ] || exit 0; … "$UNTETHER_AGY_GATE_PY" -I -m untether.antigravity.gate_hook <Event>
 
-so the user's own agy sessions (no marker in the environment) never start
-Python, and an agy run Untether started reaches this module under the
+For ``PreToolUse`` the shell prints this module's output only when it
+exited 0, and a deny otherwise (agy 1.5.25 runs the tool after a failed
+hook, #1476). The user's own agy sessions (no marker in the environment)
+never start Python, and an agy run Untether started reaches this module under the
 interpreter of the Untether instance that started it. One invocation:
 
 1. read the hook payload from stdin (capped);

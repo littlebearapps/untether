@@ -71,37 +71,54 @@ DESCRIPTION = (
 
 # Security review 3 M3: when Untether's interpreter can't run (an upgrade
 # swapped the venv, the path is wrong), the shell guard answers PreToolUse
-# with a deny itself instead of leaving agy a failed hook. agy 1.3.4 already
-# blocks the tool when a hook exits non-zero, is killed or prints something
-# that isn't JSON (probed 2026-10-13, ``gate_canary``); this doesn't rely on
-# it. Plain ASCII, no quotes: it sits inside the shell's single quotes.
+# with a deny itself instead of leaving agy a failed hook (agy 1.5.25 runs
+# the tool after a failed PreToolUse hook, #1476). Plain ASCII, no quotes:
+# it sits inside the shell's single quotes.
 GUARD_DENY_REASON = (
     "The Untether gate interpreter (UNTETHER_AGY_GATE_PY) is missing or not "
     "executable, so the tool was blocked. Run untether agy-gate install on "
     "the host."
 )
+# #1476: agy 1.5.25 made user/workspace PreToolUse hooks fail OPEN (a
+# non-zero exit, a timeout, invalid JSON or an unknown decision lets the tool
+# run; only org-required hooks in /etc/antigravity/admin_settings.json still
+# fail closed, which needs an enterprise admin). So the shell runs the Python
+# hook, keeps its output, and prints it only when the hook exited 0;
+# anything else (an import error after an upgrade, a crash, a kill) prints
+# this deny instead. Plain ASCII, no quotes (single-quoted in the shell).
+CRASH_DENY_REASON = (
+    "The Untether gate hook failed before it could answer, so the tool was "
+    "blocked. Check the Untether logs, or run untether agy-gate install on "
+    "the host."
+)
 # Bumped whenever the hook commands change: an install of another version
 # reads as "not current" (byte compare) and must be redone.
-PLUGIN_VERSION = "2"
+PLUGIN_VERSION = "3"
+
+
+def _printed_deny(reason: str) -> str:
+    deny = json.dumps({"decision": "deny", "reason": reason})
+    return f"{{ printf '%s' '{deny}'; exit 0; }}"
 
 
 def hook_command(event: str, version: str = PLUGIN_VERSION) -> str:
     """The exact command line agy runs for *event* (``sh -c``); *version*
-    "1" is what 0.36.1rc1 to rc3 installed (no interpreter check)."""
+    "1" is what 0.36.1rc1 to rc3 installed (no interpreter check), "2" what
+    0.36.1rc4 to 0.36.2 installed (``exec``: a crash left agy no decision)."""
+    run = f'"${gate_hook.ENV_PY}" -I -m untether.antigravity.gate_hook {event}'
     if version == "1":
-        return (
-            f'[ -n "${gate_hook.ENV_MARKER}" ] || exit 0; '
-            f'exec "${gate_hook.ENV_PY}" -I -m untether.antigravity.gate_hook {event}'
-        )
-    if event == "PreToolUse":
-        deny = json.dumps({"decision": "deny", "reason": GUARD_DENY_REASON})
-        missing = f"{{ printf '%s' '{deny}'; exit 0; }}"
-    else:
-        missing = "exit 0"
+        return f'[ -n "${gate_hook.ENV_MARKER}" ] || exit 0; exec {run}'
+    guard = f'[ -n "${gate_hook.ENV_MARKER}" ] || exit 0; '
+    if event != "PreToolUse":
+        # No safety role: fail open, exactly as agy would.
+        return f'{guard}[ -x "${gate_hook.ENV_PY}" ] || exit 0; exec {run}'
+    missing = _printed_deny(GUARD_DENY_REASON)
+    if version == "2":
+        return f'{guard}[ -x "${gate_hook.ENV_PY}" ] || {missing}; exec {run}'
     return (
-        f'[ -n "${gate_hook.ENV_MARKER}" ] || exit 0; '
-        f'[ -x "${gate_hook.ENV_PY}" ] || {missing}; '
-        f'exec "${gate_hook.ENV_PY}" -I -m untether.antigravity.gate_hook {event}'
+        f'{guard}[ -x "${gate_hook.ENV_PY}" ] || {missing}; '
+        f"out=$({run}) || {_printed_deny(CRASH_DENY_REASON)}; "
+        f"printf '%s' \"$out\""
     )
 
 
@@ -163,7 +180,7 @@ def template_files(
 # Plugin versions an earlier Untether installed. Files byte-identical to one
 # of them are a genuine older install (re-run ``untether agy-gate install``);
 # anything else that isn't current was changed.
-PREVIOUS_VERSIONS = ("1",)
+PREVIOUS_VERSIONS = ("1", "2")
 
 
 def plugin_dir() -> Path:
