@@ -1506,6 +1506,8 @@ Also run U1 on Claude and Codex, T3 (`/file get CLAUDE.md`), `/file get .untethe
 |---|---|---|---|
 | R1594a | Two dev-bot chats bound to the same project (a private chat and a group). In chat A: `Run: sleep 25, then write a file a.md containing "A" to the outbox.` Within 5 s, in chat B: `Write a file b.md containing "B" to the outbox.` | Chat B gets only `b.md`; chat A gets only `a.md` when it finishes | `outbox.sent file=.untether-outbox/run-<x>/b.md` and `…/run-<y>/a.md` with different run folders |
 | R1594b | Any chat: `What folder did Untether tell you to put files in? Reply with the path only.` | A `.untether-outbox/run-<12 hex>/` path; a second message in a new session names a different one | — |
+| R1594c | Claude: `Write a file stray.md containing "x" directly into .untether-outbox/ (not a subfolder).` | Final; **no document**; notice `📎 1 file was written outside this run's folder (.untether-outbox/run-…/) and was not sent.` without the name | `outbox.outside_run_folder count=1` |
+| R1594d | `[preamble] enabled = false` (hot reload); `Run: mkdir -p .untether-outbox && echo x > .untether-outbox/flat.md`; revert | `flat.md` delivered (flat outbox, as before) | `outbox.sent file=.untether-outbox/flat.md` |
 
 **Required for rc20:** Tier 7 + Tier 1 (Claude, Codex, OpenCode) + Tier 2 C1–C6 + B-LIVE-1…7 + R20-* (every row above, plus the regressions each subsection names). R20-922c and R20-924g are gated; R20-926c is opportunistic; R20-920d/e and R20-929e are optional.
 

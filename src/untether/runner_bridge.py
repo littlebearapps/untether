@@ -741,6 +741,15 @@ def _format_outbox_overflow_notice(
     )
 
 
+def _format_outbox_outside_notice(count: int, run_folder: str) -> str:
+    """#1594: files the agent wrote beside, not into, its run folder."""
+    noun, verb = ("file", "was") if count == 1 else ("files", "were")
+    return (
+        f"\U0001f4ce {count} {noun} {verb} written outside this run's folder "
+        f"({run_folder}/) and {verb} not sent."
+    )
+
+
 async def _surface_outbox_skipped(
     cfg: ExecBridgeConfig,
     incoming: IncomingMessage,
@@ -749,6 +758,7 @@ async def _surface_outbox_skipped(
     outbox_config: Any,
     *,
     result: Any | None = None,
+    outside: tuple[int, str] | None = None,
 ) -> None:
     """#524 rc20 follow-up: send the 📎 Outbox skipped notice as a follow-up
     Telegram message. Extracted so the same surface fires from both the
@@ -763,6 +773,9 @@ async def _surface_outbox_skipped(
     #924: pass the delivery's ``OutboxResult`` as ``result`` to add the
     stale-files block and the overflow block. All three blocks go out as one
     message, all gated by ``outbox_notify_skipped``.
+
+    #1594: ``outside`` = (count, run folder) of files written straight into
+    the shared outbox instead of the run's folder; counted, never named.
     """
     if not getattr(outbox_config, "outbox_notify_skipped", True):
         return
@@ -790,6 +803,8 @@ async def _surface_outbox_skipped(
                     outbox_dir=outbox_dir,
                 )
             )
+    if outside is not None and outside[0] > 0:
+        blocks.append(_format_outbox_outside_notice(*outside))
     if not blocks:
         return
     text = "\n\n".join(blocks)
@@ -1088,6 +1103,7 @@ def _apply_preamble(
     *,
     transport: str | None = None,
     outbox_dir: str | None = None,
+    outbox_base: str = DEFAULT_OUTBOX_DIR,
 ) -> str:
     """Prepend the context preamble to the prompt if enabled.
 
@@ -1095,8 +1111,9 @@ def _apply_preamble(
     told to call ``AskUserQuestion`` and only engines with ``ExitPlanMode``
     get the plan-mode block. Claude's text is byte-identical to before; a
     ``[preamble] text`` override is used verbatim for every engine, except
-    that ``.untether-outbox`` names this run's own outbox folder
-    (``outbox_dir``, #1594) in both.
+    that the outbox it names becomes this run's own folder (``outbox_dir``,
+    #1594): ``.untether-outbox`` in the default text, the configured
+    ``outbox_base`` in a custom one.
     """
     if engine == "antigravity" or (engine == "codex" and transport == "app-server"):
         from .utils.antigravity_argv import COMPACT_COMMAND, native_compact_prompt
@@ -1128,7 +1145,10 @@ def _apply_preamble(
         logger.debug("preamble.disabled")
         return prompt
     if outbox_dir:
-        text = text.replace(DEFAULT_OUTBOX_DIR, outbox_dir)
+        source = DEFAULT_OUTBOX_DIR if cfg.text is None else outbox_base
+        # Whole path tokens only: ``out`` must not rewrite ``outline``.
+        token = rf"(?<![\w.-]){re.escape(source.rstrip('/'))}(?![\w.-])"
+        text = re.sub(token, lambda _m: outbox_dir, text)
 
     from .runners.run_options import get_run_options
     from .telegram.engine_overrides import ask_questions_supported
@@ -7819,6 +7839,36 @@ async def handle_message(
     def _run_outbox_dir(oc: Any) -> str:
         return _join_outbox(oc.outbox_dir, outbox_subdir)
 
+    outside_seen: set[tuple[str, int, int]] = set()
+
+    def _outside_and_prune(oc: Any, run_root: Path) -> tuple[int, str] | None:
+        """#1594 (c, d): count fresh files written beside this run's folder
+        (never sent: they may be another chat's) and, with clean-up on,
+        remove week-old run folders. ``None`` when the run had no folder."""
+        if not outbox_subdir:
+            return None
+        from .telegram.outbox_delivery import (
+            _OUTBOX_FRESH_GRACE_S,
+            count_outside_run_folder,
+            prune_old_run_folders,
+        )
+
+        count = count_outside_run_folder(
+            run_root,
+            oc.outbox_dir,
+            since=run_outbox_since - _OUTBOX_FRESH_GRACE_S,
+            seen=outside_seen,
+        )
+        if count:
+            logger.warning(
+                "outbox.outside_run_folder",
+                count=count,
+                run_folder=_run_outbox_dir(oc),
+            )
+        if getattr(oc, "outbox_cleanup", True):
+            prune_old_run_folders(run_root, oc.outbox_dir, keep=outbox_subdir)
+        return count, _run_outbox_dir(oc)
+
     logger.info(
         "handle.incoming",
         channel_id=incoming.channel_id,
@@ -8067,15 +8117,19 @@ async def handle_message(
     resume_strip = strip_resume_line or is_resume_line
     runner_text = _strip_resume_lines(incoming.text, is_resume_line=resume_strip)
     _preamble_oc = _load_outbox_settings(cfg)
+    _outbox_base = _preamble_oc.outbox_dir if _preamble_oc else DEFAULT_OUTBOX_DIR
+    _run_folder = _join_outbox(_outbox_base, outbox_subdir)
     runner_text = _apply_preamble(
         runner_text,
         runner.engine,
         transport=getattr(runner, "transport", None),
-        outbox_dir=_join_outbox(
-            _preamble_oc.outbox_dir if _preamble_oc else DEFAULT_OUTBOX_DIR,
-            outbox_subdir,
-        ),
+        outbox_dir=_run_folder,
+        outbox_base=_outbox_base,
     )
+    if _run_folder not in runner_text:
+        # #1594 (a): not told its folder (preamble off, or a turn that skips
+        # it): the flat outbox as before, with no isolation between runs.
+        outbox_subdir = ""
 
     progress_tracker = ProgressTracker(engine=runner.engine, clock=clock)
     # rc4 (#271): seed trigger source into meta so the footer renders it.
@@ -9303,7 +9357,13 @@ async def handle_message(
             logger.warning("outbox.delivery_failed", exc_info=True)
             return
         await _surface_outbox_skipped(
-            cfg, incoming, user_ref, result.skipped, oc, result=result
+            cfg,
+            incoming,
+            user_ref,
+            result.skipped,
+            oc,
+            result=result,
+            outside=_outside_and_prune(oc, run_root),
         )
 
     # #829: whether this run's closing notice named tasks — only then does
@@ -10777,14 +10837,16 @@ async def handle_message(
                         _failed_skipped = []
                     _outbox_result = OutboxResult(skipped=_failed_skipped)
 
-                if _outbox_result is not None:
+                _outside = _outside_and_prune(_oc, _run_root)
+                if _outbox_result is not None or _outside is not None:
                     await _surface_outbox_skipped(
                         cfg,
                         incoming,
                         user_ref,
-                        _outbox_result.skipped,
+                        _outbox_result.skipped if _outbox_result else [],
                         _oc,
                         result=_outbox_result,
+                        outside=_outside,
                     )
     except BaseException:
         release_reason = None

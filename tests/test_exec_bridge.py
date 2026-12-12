@@ -16347,3 +16347,84 @@ async def test_1594_concurrent_runs_deliver_only_their_own_outbox(
     assert (a_folder / "for-chat-a.md").exists()  # left for chat A's run
     # B's folder was cleaned up; A's (and so the outbox) remain.
     assert not (tmp_path / runner.outbox_rel).exists()
+
+
+async def _run_writing(tmp_path, runner, cfg, *, since: float) -> None:
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    token = set_run_base_dir(tmp_path)
+    try:
+        await handle_message(
+            cfg,
+            runner=runner,
+            incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+            resume_token=None,
+            outbox_since=since,
+        )
+    finally:
+        reset_run_base_dir(token)
+
+
+@pytest.mark.anyio
+async def test_1594_untold_run_delivers_flat_outbox(tmp_path) -> None:
+    """#1594 (a): a run whose preamble didn't name a run folder (preamble
+    off, or a turn that skips it) delivers the flat outbox as before."""
+    from unittest.mock import AsyncMock, patch
+
+    from untether.settings import PreambleSettings
+
+    flat = tmp_path / ".untether-outbox"
+    flat.mkdir()
+    send_file = AsyncMock()
+    now = time.time()
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(enabled=False),
+    ):
+        await _run_writing(
+            tmp_path,
+            _WritingRunner(flat, {"flat.md": now + 1}),
+            _outbox_cfg(FakeTransport(), send_file),
+            since=now,
+        )
+    assert [c.args[2] for c in send_file.call_args_list] == ["flat.md"]
+
+
+@pytest.mark.anyio
+async def test_1594_files_outside_run_folder_counted_not_sent(tmp_path) -> None:
+    """#1594 (c, d): a told run never sends a fresh top-level outbox file (it
+    could be another chat's), counts it in the notice without its name, and
+    prunes run folders older than 7 days except its own."""
+    from unittest.mock import AsyncMock
+
+    flat = tmp_path / ".untether-outbox"
+    (flat / _RUN_OUTBOX).mkdir(parents=True)
+    old_run = flat / "run-0123456789ab"
+    old_run.mkdir()
+    (old_run / "left.md").write_text("x")
+    week_ago = time.time() - 8 * 24 * 3600
+    os.utime(old_run, (week_ago, week_ago))
+    recent_run = flat / "run-ba9876543210"
+    recent_run.mkdir()
+
+    send_file = AsyncMock()
+    transport = FakeTransport()
+    now = time.time()
+    await _run_writing(
+        tmp_path,
+        _WritingRunner(flat, {"secret-name.md": now + 1}),
+        _outbox_cfg(transport, send_file),
+        since=now,
+    )
+    assert send_file.call_args_list == []
+    notices = [c["message"].text for c in transport.send_calls]
+    outside = [t for t in notices if "outside this run's folder" in t]
+    assert len(outside) == 1
+    assert (
+        f"1 file was written outside this run's folder "
+        f"(.untether-outbox/{_RUN_OUTBOX}/) and was not sent" in outside[0]
+    )
+    assert "secret-name.md" not in outside[0]
+    assert (flat / "secret-name.md").exists()
+    assert not old_run.exists()
+    assert recent_run.exists()

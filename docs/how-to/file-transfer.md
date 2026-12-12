@@ -98,7 +98,7 @@ Agents can send files to you automatically — plan docs, generated images, scri
                               └──────────────────┘                └───────────┘
 ```
 
-Every new run receives a preamble telling it about the outbox and naming its own folder (follow-ups and steers sent into a live session don't repeat it, and keep the same folder). Each run gets its own folder so two chats, topics or triggers working on the same project at once never receive each other's files ([#1594](https://github.com/littlebearapps/untether/issues/1594)). The agent decides which files to share — you receive them as Telegram document messages with `📎 filename (size)` captions, arriving just after the final text response.
+Every new run receives a preamble telling it about the outbox and naming its own folder (follow-ups and steers sent into a live session don't repeat it, and keep the same folder; a resumed session is a new run, so its preamble names a new folder). Each run gets its own folder so two chats, topics or triggers working on the same project at once never receive each other's files ([#1594](https://github.com/littlebearapps/untether/issues/1594)). The agent decides which files to share — you receive them as Telegram document messages with `📎 filename (size)` captions, arriving just after the final text response.
 
 ### Configuration
 
@@ -137,7 +137,9 @@ cp docs/plan.md .untether-outbox/run-3f9a2b1c4d5e/
 cp output/diagram.svg .untether-outbox/run-3f9a2b1c4d5e/
 ```
 
-Files written straight into `.untether-outbox/` (or another run's folder) are not sent with this run. If you set your own `[preamble] text`, every `.untether-outbox` in it is replaced with the run's folder.
+Files written straight into `.untether-outbox/` (or another run's folder) are not sent with this run, because they may belong to another chat. They aren't dropped silently either: the run's skipped notice says how many there were (`📎 N files were written outside this run's folder (…/run-…/) and were not sent.`), without naming them, and the log has `outbox.outside_run_folder`.
+
+If you set your own `[preamble] text`, each mention of your `outbox_dir` in it (`.untether-outbox` unless you changed it) is replaced with the run's folder. A run whose preamble doesn't name a folder — the preamble turned off, a custom text that doesn't mention the outbox, or a turn that skips the preamble such as a Codex plan turn — delivers the flat `.untether-outbox/` as before, without the isolation between runs.
 
 When the run finishes successfully, Untether:
 
@@ -163,7 +165,7 @@ Outbox delivery reuses the same security rules as `/file get`:
 - **Empty files** — zero-byte files are skipped too
 - **Older files** — files left in the outbox by earlier sessions (or by agents running outside Untether) are never attached to an unrelated answer; they're moved to the run folder's `.skipped/` with one notice (#924). Set `outbox_stale_policy = "send"` to restore the old send-everything behaviour
 - **File count** — capped at `outbox_max_files` per delivery (default 10); extra files are listed in a notice and moved to the run folder's `.skipped/` rather than being sent with a later run
-- **One folder per run** — concurrent runs on one project (another chat, a topic, a cron or webhook) each deliver only their own folder ([#1594](https://github.com/littlebearapps/untether/issues/1594)). A failed run's folder is left in place; `/file get` it if you need the files
+- **One folder per run** — concurrent runs on one project (another chat, a topic, a cron or webhook) each deliver only their own folder ([#1594](https://github.com/littlebearapps/untether/issues/1594)). A failed run's folder is left in place (`/file get` it if you need the files) until it's a week old: when a run ends, run folders not modified for 7 days are removed, `.skipped/` archives included (only with `outbox_cleanup = true`)
 - **Auto-cleanup** — sent files are deleted after delivery by default, preventing sensitive data accumulation
 - **Failed/auto-continued runs** — actual file delivery is still gated on a successful run, but skipped items (directories, deny-globbed files, oversized files) are surfaced even when the run fails or auto-continues, so you always learn what the agent intended to send. Opt out via `outbox_notify_skipped = false`.
 

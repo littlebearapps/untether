@@ -1239,3 +1239,44 @@ def test_cleanup_removes_run_folder_then_empty_outbox(tmp_path: Path) -> None:
     run.mkdir()
     assert cleanup_outbox(tmp_path, ".untether-outbox/run-a", []) is True
     assert not (tmp_path / ".untether-outbox").exists()
+
+
+def test_prune_old_run_folders(tmp_path: Path) -> None:
+    """#1594 (d): run folders older than 7 days go, except the current one;
+    other entries and recent folders stay."""
+    outbox = tmp_path / ".untether-outbox"
+    now = 10_000_000.0
+    old = now - 8 * 24 * 3600
+    for name in ("run-aaaaaaaaaaaa", "run-cccccccccccc", "keepme", "run-bbbbbbbbbbbb"):
+        (outbox / name).mkdir(parents=True)
+        (outbox / name / "f").write_text("x")
+    for name in ("run-aaaaaaaaaaaa", "run-cccccccccccc", "keepme"):
+        os.utime(outbox / name, (old, old))
+    os.utime(outbox / "run-bbbbbbbbbbbb", (now, now))
+    removed = od.prune_old_run_folders(
+        tmp_path, ".untether-outbox", keep="run-cccccccccccc", now=now
+    )
+    assert removed == ["run-aaaaaaaaaaaa"]
+    assert sorted(p.name for p in outbox.iterdir()) == [
+        "keepme",
+        "run-bbbbbbbbbbbb",
+        "run-cccccccccccc",
+    ]
+
+
+def test_count_outside_run_folder(tmp_path: Path) -> None:
+    """#1594 (c): top-level entries (not run folders) changed since the cutoff,
+    each counted once per run."""
+    outbox = tmp_path / ".untether-outbox"
+    (outbox / "run-aaaaaaaaaaaa").mkdir(parents=True)
+    (outbox / ".skipped").mkdir()
+    (outbox / "a.md").write_text("x")
+    (outbox / "b.md").write_text("x")
+    seen: set = set()
+    since = time.time() - 60
+    count = od.count_outside_run_folder
+    assert count(tmp_path, ".untether-outbox", since=since, seen=seen) == 2
+    assert count(tmp_path, ".untether-outbox", since=since, seen=seen) == 0
+    later = time.time() + 60
+    assert count(tmp_path, ".untether-outbox", since=later, seen=set()) == 0
+    assert count(tmp_path, ".missing", since=None, seen=set()) == 0

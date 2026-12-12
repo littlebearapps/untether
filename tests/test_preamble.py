@@ -440,3 +440,23 @@ def test_preamble_names_the_runs_own_outbox(text: str | None) -> None:
     assert prompt == "see .untether-outbox/"
     if text is None:
         assert f"mkdir -p {run} && cp docs/plan.md {run}/" in preamble
+
+
+def test_preamble_uses_the_configured_outbox_dir() -> None:
+    """#1594 (b): a custom ``outbox_dir`` with a custom ``text`` names the run
+    folder under that dir; words merely starting with it are left alone; the
+    default text (which says ``.untether-outbox``) follows the configured dir."""
+    run = "out/run-0123456789ab"
+    custom = "Put files in `out/`. Keep an outline of the output."
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(text=custom),
+    ):
+        result = _apply_preamble("go", "claude", outbox_dir=run, outbox_base="out")
+    assert result.startswith(f"Put files in `{run}/`. Keep an outline of the output.")
+    with patch(
+        "untether.runner_bridge._load_preamble_settings",
+        return_value=PreambleSettings(),
+    ):
+        result = _apply_preamble("go", "claude", outbox_dir=run, outbox_base="out")
+    assert f"`{run}/`" in result and ".untether-outbox" not in result

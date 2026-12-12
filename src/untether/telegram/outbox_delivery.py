@@ -9,6 +9,7 @@ import io
 import os
 import shutil
 import stat
+import time
 import zipfile
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -332,6 +333,71 @@ def oldest_active_since(run_root: Path | None, default: float) -> float:
     if not runs:
         return default
     return min(default, *runs)
+
+
+# #1594: a run folder untouched this long is a failed run's or old
+# ``.skipped/`` archive; removed when another run on the project ends.
+_RUN_FOLDER_MAX_AGE_S = 7 * 24 * 3600
+
+
+def count_outside_run_folder(
+    run_root: Path, outbox_dir: str, *, since: float | None, seen: set[SeenKey]
+) -> int:
+    """#1594: entries directly in the shared outbox (not in a folder) that
+    changed since ``since`` and aren't in ``seen`` yet. A run that was told
+    its own folder never sends these (they may be another chat's), but the
+    user hears how many there were. Adds the counted entries to ``seen``."""
+    if outbox_dir_unsafe_reason(run_root, outbox_dir) is not None:
+        return 0
+    try:
+        entries = list((run_root / outbox_dir).iterdir())
+    except OSError:
+        return 0
+    count = 0
+    for entry in entries:
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            continue
+        if since is not None and entry_changed_at(st) < since:
+            continue
+        key = _seen_key(entry.name, st)
+        if key not in seen:
+            seen.add(key)
+            count += 1
+    return count
+
+
+def prune_old_run_folders(
+    run_root: Path, outbox_dir: str, *, keep: str, now: float | None = None
+) -> list[str]:
+    """#1594: remove ``run-*`` folders in the outbox not modified for 7 days,
+    except ``keep`` (the current run's). Returns the removed names."""
+    if outbox_dir_unsafe_reason(run_root, outbox_dir) is not None:
+        return []
+    cutoff = (time.time() if now is None else now) - _RUN_FOLDER_MAX_AGE_S
+    removed: list[str] = []
+    try:
+        entries = sorted((run_root / outbox_dir).iterdir())
+    except OSError:
+        return removed
+    for entry in entries:
+        if not entry.name.startswith("run-") or entry.name == keep:
+            continue
+        try:
+            st = entry.lstat()
+            if not stat.S_ISDIR(st.st_mode) or st.st_mtime >= cutoff:
+                continue
+            shutil.rmtree(entry)  # never follows symlinks inside
+        except OSError:
+            logger.warning("outbox.run_folder_prune_failed", folder=entry.name)
+            continue
+        removed.append(entry.name)
+    if removed:
+        logger.info("outbox.run_folders_pruned", folders=removed)
+    return removed
 
 
 def cleanup_outbox(
