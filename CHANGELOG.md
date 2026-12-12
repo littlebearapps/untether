@@ -4,7 +4,7 @@
 
 ### fixes
 
-- **security(telegram):** in a group, `/ctx set`, `/ctx clear` and `/topic` now need a group admin, like the other settings commands (`/ctx` on its own stays open), and a project directive from anyone else in a topic still runs that message in the project but no longer rebinds the topic for everyone. The binding moved every later prompt to another project or a new branch worktree and brought that project's default engine with it, around the `/agent` admin gate [#1588](https://github.com/littlebearapps/untether/issues/1588)
+- **security(telegram):** in a group, `/ctx set`, `/ctx clear` and `/topic` now need a group admin, like the other settings commands (`/ctx` on its own stays open), and a project directive from anyone else in a topic still runs that message in the project but no longer rebinds the topic for everyone (Untether replies that the topic's project is unchanged). The binding moved every later prompt to another project or a new branch worktree and brought that project's default engine with it, around the `/agent` admin gate [#1588](https://github.com/littlebearapps/untether/issues/1588)
 
 ## v0.36.3 (unreleased)
 

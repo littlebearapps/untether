@@ -248,6 +248,21 @@ async def _maybe_update_topic_context(
             sender_id=msg.sender_id,
             reason=decision.reason,
         )
+        # Say so, or the next plain prompt quietly goes back to the old project.
+        from .commands.reply import make_reply
+        from .context import _format_context
+
+        why = (
+            "admins only"
+            if decision.reason == "not_admin"
+            else (decision.error_text or "").rstrip(".")
+        )
+        await make_reply(cfg, msg)(
+            text=(
+                f"ran in {_format_context(cfg.runtime, context)}; "
+                f"this topic's project is unchanged ({why})."
+            )
+        )
         return
     await topic_store.set_context(topic_key[0], topic_key[1], context)
     await _maybe_rename_topic(

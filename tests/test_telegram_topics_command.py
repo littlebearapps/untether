@@ -1149,7 +1149,9 @@ async def test_1588_directive_topic_binding_helper_needs_admin(
     from untether.context import RunContext
     from untether.telegram.topics import _maybe_update_topic_context
 
-    cfg = _topic_cfg(FakeTransport())
+    transport = FakeTransport()
+    runtime, _ = _runtime(tmp_path)
+    cfg = replace(_topic_cfg(transport), runtime=runtime)
     _member_cfg(cfg, status)
     store = TopicStateStore(tmp_path / "topics.json")
     msg = _msg("/alpha hi", chat_id=_GROUP, thread_id=5, chat_type="supergroup")
@@ -1165,3 +1167,16 @@ async def test_1588_directive_topic_binding_helper_needs_admin(
 
     snapshot = await store.get_thread(_GROUP, 5)
     assert (snapshot is not None and snapshot.context is not None) is binds
+    # Review follow-up: a skipped rebind says so, once; a rebind says nothing.
+    notes = [
+        c["message"].text
+        for c in transport.send_calls
+        if "project is unchanged" in c["message"].text
+    ]
+    if binds:
+        assert notes == []
+    else:
+        assert notes == [
+            "ran in Alpha @x; this topic's project is unchanged (admins only)."
+        ]
+        assert transport.send_calls[-1]["options"].reply_to.message_id == 1

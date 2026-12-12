@@ -99,7 +99,7 @@ In group chats, certain commands require admin or creator status:
 - `/config` — every button or typed action that **changes** a setting ([#1042](https://github.com/littlebearapps/untether/issues/1042))
 - `/planmode` — change the Claude Code permission mode (`/planmode show` is open to everyone)
 - `/verbose` — change verbose progress for the chat, in every form
-- `/ctx set` / `/ctx clear` and `/topic` — change which project or branch the chat or topic is bound to (`/ctx` on its own is open to everyone). A project directive such as `/myproject fix this` from someone who isn't an admin still runs that message in the project, but doesn't rebind the topic ([#1588](https://github.com/littlebearapps/untether/issues/1588))
+- `/ctx set` / `/ctx clear` and `/topic` — change which project or branch the chat or topic is bound to (`/ctx` on its own is open to everyone). A project directive such as `/myproject fix this` from someone who isn't an admin still runs that message in the project, but doesn't rebind the topic, and Untether replies `ran in <project>; this topic's project is unchanged (admins only).` ([#1588](https://github.com/littlebearapps/untether/issues/1588))
 
 In private chats, these commands are always available without restriction.
 
