@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 
 from ..logging import get_logger
@@ -228,17 +229,19 @@ async def execute_http_forward(
 
     for attempt in range(1, _FORWARD_MAX_RETRIES + 1):
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.request(
-                    method,
-                    rendered_url,
-                    content=raw_body,
-                    headers={
-                        "Content-Type": "application/json",
-                        **rendered_headers,
-                    },
-                    follow_redirects=False,
-                )
+            # #1587: a whole-attempt deadline; httpx's timeout is per phase.
+            with anyio.fail_after(timeout):
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    resp = await client.request(
+                        method,
+                        rendered_url,
+                        content=raw_body,
+                        headers={
+                            "Content-Type": "application/json",
+                            **rendered_headers,
+                        },
+                        follow_redirects=False,
+                    )
             if resp.status_code < 500:
                 if resp.status_code < 400:
                     logger.info(
@@ -268,12 +271,10 @@ async def execute_http_forward(
                 webhook_id=webhook.id,
             )
             if attempt < _FORWARD_MAX_RETRIES:
-                import anyio
-
                 await anyio.sleep(2**attempt)  # 2, 4 seconds
 
-        except (httpx.ConnectError, httpx.TimeoutException) as exc:
-            last_error = f"http_forward: {exc}"
+        except (httpx.ConnectError, httpx.TimeoutException, TimeoutError) as exc:
+            last_error = f"http_forward: {str(exc) or f'no complete response within {timeout:g}s'}"
             logger.warning(
                 "triggers.action.http_forward.retry",
                 url=rendered_url,
@@ -282,8 +283,6 @@ async def execute_http_forward(
                 webhook_id=webhook.id,
             )
             if attempt < _FORWARD_MAX_RETRIES:
-                import anyio
-
                 await anyio.sleep(2**attempt)
 
     logger.error(

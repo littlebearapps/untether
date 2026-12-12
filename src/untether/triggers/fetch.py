@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 
 from ..logging import get_logger
@@ -74,17 +75,21 @@ async def _fetch_http(
     method = "GET" if fetch.type == "http_get" else "POST"
 
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            kwargs: dict[str, Any] = {
-                "headers": rendered_headers,
-                "follow_redirects": False,
-            }
-            if method == "POST" and fetch.body:
-                kwargs["content"] = render_template_fields(
-                    fetch.body, env_payload
-                ).encode()
+        # #1587: httpx's timeout is per phase and its read timer restarts on
+        # every chunk, so a server dripping bytes held the cron (and every
+        # cron behind it) with no limit. This caps the whole request.
+        with anyio.fail_after(timeout):
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                kwargs: dict[str, Any] = {
+                    "headers": rendered_headers,
+                    "follow_redirects": False,
+                }
+                if method == "POST" and fetch.body:
+                    kwargs["content"] = render_template_fields(
+                        fetch.body, env_payload
+                    ).encode()
 
-            resp = await client.request(method, rendered_url, **kwargs)
+                resp = await client.request(method, rendered_url, **kwargs)
 
         if resp.status_code >= 400:
             msg = f"fetch failed: HTTP {resp.status_code}"
@@ -101,8 +106,8 @@ async def _fetch_http(
             logger.warning("triggers.fetch.too_large", size=len(body))
             return False, msg, None
 
-    except (httpx.ConnectError, httpx.TimeoutException) as exc:
-        msg = f"fetch failed: {exc}"
+    except (httpx.ConnectError, httpx.TimeoutException, TimeoutError) as exc:
+        msg = f"fetch failed: {str(exc) or f'no complete response within {timeout:g}s'}"
         logger.warning("triggers.fetch.error", url=rendered_url, error=str(exc))
         return False, msg, None
 

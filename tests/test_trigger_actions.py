@@ -465,3 +465,32 @@ async def test_file_write_templated_deep_git_path_denied(tmp_path: Path) -> None
     assert ok is False
     assert "deny glob" in msg
     assert not (tmp_path / ".git" / "hooks" / "post-checkout").exists()
+
+
+@pytest.mark.anyio
+async def test_1587_forward_to_dripping_server_has_a_deadline() -> None:
+    import time
+
+    from tests.test_trigger_fetch import _drip_server
+
+    server = await _drip_server()
+    try:
+        wh = _make_webhook(
+            action="http_forward", file_path=None, forward_url=str(server.make_url("/"))
+        )
+        start = time.monotonic()
+        with (
+            patch(
+                "untether.triggers.actions.validate_url_with_dns",
+                new_callable=AsyncMock,
+            ),
+            patch("untether.triggers.actions._FORWARD_TIMEOUT", 1),
+            patch("untether.triggers.actions._FORWARD_MAX_RETRIES", 1),
+        ):
+            ok, msg = await execute_http_forward(wh, {}, b"{}")
+        elapsed = time.monotonic() - start
+    finally:
+        await server.close()
+    assert ok is False
+    assert "no complete response within 1s" in msg
+    assert elapsed < 3

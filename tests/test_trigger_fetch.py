@@ -357,3 +357,51 @@ class TestCronFetchConfig:
     def test_default_store_as(self) -> None:
         f = CronFetchConfig(type="http_get", url="https://example.com")
         assert f.store_as == "fetch_result"
+
+
+# ---------------------------------------------------------------------------
+# #1587: a whole-request deadline, not httpx's per-phase timeout
+# ---------------------------------------------------------------------------
+
+
+async def _drip_server():
+    """Loopback server that sends one byte every 0.2 s for 6 s."""
+    import asyncio
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def drip(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        for _ in range(30):
+            await resp.write(b"x")
+            await asyncio.sleep(0.2)
+        return resp
+
+    app = web.Application()
+    app.router.add_route("*", "/", drip)
+    server = TestServer(app)
+    await server.start_server()
+    return server
+
+
+@pytest.mark.anyio
+async def test_1587_dripping_server_fails_within_the_timeout() -> None:
+    import time
+
+    server = await _drip_server()
+    try:
+        fetch = _make_fetch(url=str(server.make_url("/")), timeout_seconds=1)
+        start = time.monotonic()
+        with patch(
+            "untether.triggers.fetch.validate_url_with_dns", new_callable=AsyncMock
+        ):
+            ok, err, data = await execute_fetch(fetch)
+        elapsed = time.monotonic() - start
+    finally:
+        await server.close()
+    assert ok is False
+    assert data is None
+    assert "no complete response within 1s" in err
+    assert elapsed < 3
