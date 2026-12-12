@@ -2303,10 +2303,10 @@ class CodexAppServerRunner(CodexRunner):
         self, state: AppServerRunState, result: Any, *, resume: bool = False
     ) -> None:
         """Full auto omits ``sandbox`` (Codex's own setting), and Ask me /
-        Auto-review send ``workspace-write``, only where that can't make Codex
-        trust the project (DEC-7, P1, D1, #1408): a writable sandbox where
-        Codex's selected ``[projects]`` entry has no ``trust_level`` (or there
-        is none) saves the project as trusted."""
+        Auto-review send ``workspace-write``, only where Codex's selected
+        ``[projects]`` entry is ``trusted`` (DEC-7, P1, D1, #1408, #1581): a
+        writable sandbox where it has no ``trust_level`` (or there is none)
+        saves the project as trusted, and ``untrusted`` stays read-only."""
         config = result.get("config") if isinstance(result, dict) else None
         config = config if isinstance(config, dict) else {}
         # Resolved here, right before the sandbox goes out, to keep the
@@ -2315,18 +2315,15 @@ class CodexAppServerRunner(CodexRunner):
         entry = selected_project_entry(
             config.get("projects"), state.cwd, state.repo_root
         )
-        # Codex saves trust only where the selected entry has no trust_level.
-        if isinstance(entry, dict) and entry.get("trust_level"):
+        # Codex saves trust where the selected entry has no trust_level, and a
+        # project the user declined (`untrusted`) stays read-only too (#1581).
+        if isinstance(entry, dict) and entry.get("trust_level") == "trusted":
             if state.sandbox is None and resume:
                 # #965 / #1521: an omitted sandbox on resume keeps the thread's
                 # saved one (a plan, Safe or Ask before writes turn's
                 # read-only), so Full auto resumes name Codex's own default:
-                # the config's, else trust-based.
-                state.sandbox = config.get("sandbox_mode") or (
-                    "workspace-write"
-                    if entry.get("trust_level") == "trusted"
-                    else "read-only"
-                )
+                # the config's, else a trusted project's.
+                state.sandbox = config.get("sandbox_mode") or "workspace-write"
             return
         sandbox_mode = config.get("sandbox_mode")
         wanted = state.sandbox or sandbox_mode

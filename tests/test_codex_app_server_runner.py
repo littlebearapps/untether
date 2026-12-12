@@ -752,7 +752,7 @@ async def test_full_auto_omits_sandbox_in_a_project_codex_knows(
     _git("init", cwd=project.parent)
     config = {
         "sandbox_mode": "workspace-write",
-        "projects": {str(project.parent): {"trust_level": "untrusted"}},
+        "projects": {str(project.parent): {"trust_level": "trusted"}},
     }
     fake = Fake(tmp_path, config=config, default_sandbox={"type": "workspaceWrite"})
     events = await _run(_runner(fake), options=options)
@@ -901,15 +901,35 @@ async def test_cwd_entry_without_trust_level_shadows_trusted_root_runs_read_only
 
 
 @pytest.mark.anyio
-async def test_explicit_untrusted_cwd_keeps_writable_sandbox_without_trust_write(
-    tmp_path: Path, project: Path, gate_calls: list[str]
+@pytest.mark.parametrize("mode", [None, "ask", "review"])
+@pytest.mark.parametrize(
+    ("entry", "sandbox"),
+    [
+        pytest.param({"trust_level": "trusted"}, "writable", id="trusted"),
+        pytest.param({"trust_level": "untrusted"}, "read-only", id="untrusted"),
+        pytest.param({"trust_level": "bogus"}, "read-only", id="unknown"),
+        pytest.param({}, "read-only", id="none"),
+    ],
+)
+async def test_writable_tier_keeps_its_sandbox_only_in_a_trusted_project(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    mode: str | None,
+    entry: dict[str, str],
+    sandbox: str,
 ) -> None:
-    # Codex never writes over an explicit trust_level, trusted or not.
-    config = {"projects": {str(project): {"trust_level": "untrusted"}}}
+    # #1581: a project the user declined to trust runs read-only too.
+    config = {"sandbox_mode": "workspace-write", "projects": {str(project): entry}}
     fake = Fake(tmp_path, config=config)
-    events = await _run(_runner(fake), options=_ASK)
-    assert fake.requests("thread/start")[0]["sandbox"] == "workspace-write"
-    assert _trust_rows(events) == []
+    events = await _run(_runner(fake), options=EngineRunOptions(permission_mode=mode))
+    sent = fake.requests("thread/start")[0].get("sandbox")
+    if sandbox == "writable":
+        assert sent == (None if mode is None else "workspace-write")
+        assert _trust_rows(events) == []
+    else:
+        assert sent == "read-only"
+        assert _trust_rows(events) == ["codex.untrusted_read_only"]
 
 
 @pytest.mark.anyio
