@@ -158,7 +158,8 @@ def test_disabled_plugin_not_ready(fake_agy: Path) -> None:
 
 def test_other_version_templates_not_current(fake_agy: Path) -> None:
     folder = install_plugin()
-    stale = (folder / "plugin.json").read_bytes().replace(b'"2"', b'"0"')
+    current = f'"{gate_plugin.PLUGIN_VERSION}"'.encode()
+    stale = (folder / "plugin.json").read_bytes().replace(current, b'"0"')
     assert stale != (folder / "plugin.json").read_bytes()
     (folder / "plugin.json").write_bytes(stale)
     manifest = json.loads((folder / ".untether-managed").read_text())
@@ -180,13 +181,14 @@ def test_plugin_v1_install_reads_as_outdated(fake_agy: Path) -> None:
     install made by an earlier rc (version 1, no interpreter guard) is "not
     current", so Ask me refuses until ``untether agy-gate install`` runs."""
     folder = install_plugin()
-    hooks = (folder / "hooks.json").read_text()
+    v2 = gate_plugin.template_files(gate_plugin.DEFAULT_WAIT_S, "2")
+    hooks = v2["hooks.json"].decode()
     for event in ("PreToolUse", "PreInvocation", "Stop"):
         hooks = hooks.replace(
-            json.dumps(gate_plugin.hook_command(event))[1:-1],
+            json.dumps(gate_plugin.hook_command(event, "2"))[1:-1],
             json.dumps(_V1_COMMAND.format(event=event))[1:-1],
         )
-    plugin = (folder / "plugin.json").read_text().replace('"2"', '"1"')
+    plugin = v2["plugin.json"].decode().replace('"2"', '"1"')
     files = {"plugin.json": plugin.encode(), "hooks.json": hooks.encode()}
     for name, data in files.items():
         (folder / name).write_bytes(data)
@@ -215,6 +217,31 @@ def test_plugin_v1_install_reads_as_outdated(fake_agy: Path) -> None:
 
     text = gate_precheck.reason_text(gate_precheck.OUTDATED)
     assert "untether agy-gate install" in text and "update it" in text
+
+
+_V2_PRETOOLUSE_TAIL = (
+    '; exec "$UNTETHER_AGY_GATE_PY" -I -m untether.antigravity.gate_hook PreToolUse'
+)
+
+
+def test_plugin_v2_install_reads_as_outdated(fake_agy: Path) -> None:
+    """#1476 (plugin version 3): a version 2 install ``exec``s the Python
+    hook, so a crash leaves agy >= 1.5.25 no decision and the tool runs. It
+    is "not current", so Ask me refuses until the install is redone."""
+    folder = install_plugin()
+    files = gate_plugin.template_files(gate_plugin.DEFAULT_WAIT_S, "2")
+    assert gate_plugin.hook_command("PreToolUse", "2").endswith(_V2_PRETOOLUSE_TAIL)
+    for name, data in files.items():
+        (folder / name).write_bytes(data)
+    (folder / ".untether-managed").write_bytes(
+        gate_plugin._manifest_bytes(files, gate_plugin.DEFAULT_WAIT_S)
+    )
+    state = gate_plugin.inspect_install()
+    assert state.managed and not state.edited and not state.current
+    assert not state.ready and state.previous_version == "2"
+    assert "earlier Untether" in state.summary()
+    # Version 3's PreToolUse never ``exec``s: the shell outlives the hook.
+    assert "exec " not in gate_plugin.hook_command("PreToolUse")
 
 
 def test_agy_failure_reported(fake_agy: Path, monkeypatch: pytest.MonkeyPatch) -> None:

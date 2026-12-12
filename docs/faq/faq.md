@@ -267,6 +267,8 @@ Moving to **v0.36.1**? It adds the Antigravity CLI engine. In a group chat, chan
 
 Moving to **v0.36.2**? Most installs need no change. In `plan`, `plan-auto`, `auto` and `bypassPermissions` chats, Claude's own "ask first" requests now show Approve / Deny instead of being approved, and scheduled runs deny them. Codex and OpenCode now get a filtered environment, so a variable they read under your own name may need `[security] env_extra_allow`. More Codex `extra_args` flags are refused, an engine with an invalid setting is switched off rather than run on defaults, and webhooks should get ready for `webhook_defaults = "strict"`, the default from v0.37.0. New and opt-in: Codex over `codex app-server`. Details: [Upgrading to v0.36.2](https://littlebearapps.com/help/untether/update/#upgrading-to-v0362).
 
+Moving to **v0.36.3**? If you use Antigravity's **Ask me**, run `untether agy-gate install` again after upgrading. The agy plugin changed so that a hook that crashes still blocks the tool on agy 1.5.25 and later, and Ask me is refused until the plugin is updated.
+
 ## How do I uninstall Untether?
 
 ```sh

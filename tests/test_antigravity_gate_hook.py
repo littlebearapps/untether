@@ -326,3 +326,122 @@ def test_gate_hook_imports_stdlib_only() -> None:
         "untether.antigravity",
         "untether.antigravity.gate_hook",
     }, sorted(untether_modules)
+
+
+# -- #1476: agy >= 1.5.25 runs the tool when a PreToolUse hook fails ---------
+#
+# agy 1.5.25 made user/workspace PreToolUse hooks fail OPEN on a non-zero
+# exit, a timeout, invalid JSON or an unrecognised decision. Only "exit 0 +
+# {"decision": "deny"}" blocks now, so every failure the hook command can
+# see must turn into exactly that.
+
+
+def _fake_interpreter(tmp_path: Path, body: str) -> str:
+    """An executable standing in for ``$UNTETHER_AGY_GATE_PY``."""
+    path = tmp_path / "fake-python"
+    path.write_text("#!/bin/sh\n" + body + "\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+_CRASH_BODIES = {
+    # An import error after an in-place upgrade: Python exits 1 before main().
+    "import_error": f'exec "{sys.executable}" -I -c "import untether_no_such_module"',
+    "nonzero_exit": "echo 'Traceback (most recent call last):' >&2; exit 1",
+    "killed": "kill -9 $$",
+    # Partial / unparseable JSON on stdout, then a failure exit.
+    "malformed_then_crash": "printf '%s' '{\"decision\": \"al'; exit 3",
+    "garbage_then_crash": "printf '%s' 'not json at all'; exit 1",
+    "allow_then_crash": "printf '%s' '{\"decision\": \"allow\"}'; exit 1",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_CRASH_BODIES))
+def test_crashing_hook_still_denies(tmp_path: Path, case: str) -> None:
+    """The shell itself prints a deny (exit 0) when the Python hook dies,
+    and whatever the dead hook wrote never reaches agy."""
+    python = _fake_interpreter(tmp_path, _CRASH_BODIES[case])
+    env = {gate_hook.ENV_MARKER: "1", gate_hook.ENV_PY: python}
+    proc = _run("PreToolUse", env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {
+        "decision": "deny",
+        "reason": gate_plugin.CRASH_DENY_REASON,
+    }
+
+
+@pytest.mark.parametrize("event", ["PreInvocation", "Stop"])
+def test_crashing_hook_other_events_fail_open(tmp_path: Path, event: str) -> None:
+    """No safety role: a crash there prints no deny (agy goes on)."""
+    python = _fake_interpreter(tmp_path, _CRASH_BODIES["nonzero_exit"])
+    env = {gate_hook.ENV_MARKER: "1", gate_hook.ENV_PY: python}
+    proc = _run(event, env=env)
+    assert b"deny" not in proc.stdout
+
+
+def test_real_hook_with_unimportable_package_denies(tmp_path: Path) -> None:
+    """The real interpreter, but ``untether`` can't be imported (a venv
+    swapped mid-upgrade): ``-S`` hides site-packages, so ``-m untether…``
+    fails before ``main()`` can print anything."""
+    python = _fake_interpreter(tmp_path, f'exec "{sys.executable}" -S "$@"')
+    env = {gate_hook.ENV_MARKER: "1", gate_hook.ENV_PY: python}
+    proc = _run("PreToolUse", env=env)
+    assert proc.returncode == 0
+    assert b"untether" in proc.stderr  # the import really failed
+    assert json.loads(proc.stdout) == {
+        "decision": "deny",
+        "reason": gate_plugin.CRASH_DENY_REASON,
+    }
+
+
+def test_success_output_passes_through_unchanged() -> None:
+    """The capture doesn't alter a good answer (or an empty one, P-H1:
+    ``test_round_trip_sends_one_line_with_token_and_payload``)."""
+    server, sock = _serve({"v": 1, "out": {"decision": "allow"}})
+    try:
+        proc = _run("PreToolUse", env=_gate_env(sock))
+    finally:
+        server.close()
+    assert proc.returncode == 0 and proc.stdout == b'{"decision": "allow"}'
+
+
+def test_unanswered_request_denies_at_the_hook_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that accepts but never answers: the hook's own deadline
+    denies (agy must never be the one to time the hook out)."""
+    import io
+    import socket
+
+    sock_path = short_dir() / "g.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(sock_path))
+    listener.listen(1)  # connect succeeds from the backlog; nothing replies
+    try:
+        env = _gate_env(sock_path, **{gate_hook.ENV_DEADLINE: "1"})
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setattr(gate_hook, "DEADLINE_SLACK_S", 0.2)
+        stdin = io.TextIOWrapper(io.BytesIO(json.dumps(ASK_PAYLOAD).encode()))
+        monkeypatch.setattr(sys, "stdin", stdin)
+        assert gate_hook.run("PreToolUse") == {
+            "decision": "deny",
+            "reason": gate_hook.UNREACHABLE,
+        }
+    finally:
+        listener.close()
+
+
+@pytest.mark.parametrize(
+    "wait_s",
+    [gate_plugin.MIN_WAIT_S, gate_plugin.DEFAULT_WAIT_S, gate_plugin.MAX_WAIT_S],
+)
+def test_hook_gives_up_well_before_agys_hook_timeout(wait_s: int) -> None:
+    """agy kills a hook at hooks.json's ``timeout`` and (1.5.25) then runs
+    the tool. The hook's worst case (connect + send + the reply wait) must
+    end with a margin to spare, so the hook's own deny always wins."""
+    hooks = json.loads(gate_plugin.hooks_json_bytes(wait_s))
+    (group,) = hooks[gate_plugin.PLUGIN_NAME]["PreToolUse"]
+    agy_timeout = group["hooks"][0]["timeout"]
+    worst = 2 * gate_hook.CONNECT_TIMEOUT_S + wait_s + gate_hook.DEADLINE_SLACK_S
+    assert agy_timeout - worst >= 20
