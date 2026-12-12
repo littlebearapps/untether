@@ -82,7 +82,7 @@ from .reply_context import (
 from .steer import FOLLOWUP_COMMAND_IDS, maybe_steer, split_followup_command
 from .topic_state import TopicStateStore, resolve_state_path
 from .topics import (
-    _maybe_rename_topic,
+    _maybe_update_topic_context,
     _resolve_topics_scope,
     _topic_key,
     _topics_chat_allowed,
@@ -3548,6 +3548,7 @@ async def run_main_loop(
                     else None
                 )
                 _, ok = await ensure_topic_context(
+                    msg=msg,
                     resolved=resolved,
                     ambient_context=ambient_context,
                     topic_key=topic_key,
@@ -3577,6 +3578,7 @@ async def run_main_loop(
 
             async def ensure_topic_context(
                 *,
+                msg: TelegramIncomingMessage,
                 resolved: ResolvedMessage,
                 ambient_context: RunContext | None,
                 topic_key: tuple[int, int] | None,
@@ -3590,13 +3592,13 @@ async def run_main_loop(
                     and resolved.context is not None
                     and resolved.context_source == "directives"
                 ):
-                    await state.topic_store.set_context(*topic_key, resolved.context)
-                    await _maybe_rename_topic(
-                        cfg,
-                        state.topic_store,
-                        chat_id=topic_key[0],
-                        thread_id=topic_key[1],
+                    await _maybe_update_topic_context(
+                        cfg=cfg,
+                        msg=msg,
+                        topic_store=state.topic_store,
+                        topic_key=topic_key,
                         context=resolved.context,
+                        context_source=resolved.context_source,
                     )
                     effective_context = resolved.context
                 if (
@@ -4029,6 +4031,7 @@ async def run_main_loop(
                     )
 
                 _effective_context, ok = await ensure_topic_context(
+                    msg=msg,
                     resolved=resolved,
                     ambient_context=pending.ambient_context,
                     topic_key=pending.topic_key,
