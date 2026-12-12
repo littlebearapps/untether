@@ -1141,7 +1141,7 @@ class TestCronScheduleValidation1144:
 
         notice = format_invalid_triggers_notice(parsed.invalid, phase="reload")
         assert notice.startswith("⚠️ Trigger config: 1 trigger skipped (invalid)")
-        assert "• cron it7-bad-sched: schedule:" in notice
+        assert "• cron `it7-bad-sched`: schedule:" in notice
         # The notice is markdown with user text escaped (#1144): check what
         # Telegram shows.
         rendered, _entities = prepare_telegram(MarkdownParts(header=notice))
