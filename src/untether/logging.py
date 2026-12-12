@@ -270,6 +270,17 @@ def _file_sink(
     return event_dict
 
 
+def _indent_exception(
+    _logger: Any, _method_name: str, event_dict: dict[str, Any]
+) -> dict[str, Any]:
+    """#1579: indent console traceback lines, so an exception message can't
+    put a line of its own on stdout (such as a forged ``approval.ingress``)."""
+    exc = event_dict.get("exception")
+    if isinstance(exc, str):
+        event_dict["exception"] = exc.replace("\n", "\n    ")
+    return event_dict
+
+
 def _add_logger_name(
     logger: Any, method_name: str, event_dict: dict[str, Any]
 ) -> dict[str, Any]:
@@ -394,8 +405,11 @@ def setup_logging(
             _add_logger_name,
         ],
     )
-    if format_value == "json":
-        processors.append(structlog.processors.format_exc_info)
+    # #1579: format tracebacks in both modes, before redaction, so their text
+    # is redacted and the console renderer never prints frame locals.
+    processors.append(structlog.processors.format_exc_info)
+    if format_value != "json":
+        processors.append(_indent_exception)
     processors.extend(
         cast(
             list[Processor],

@@ -17,6 +17,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # the master ancestry check below needs history
+
+      - name: Check the release commit is on master (#1580)
+        # A `v*` tag pushed on any other commit must never reach PyPI.
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/master; then
+            echo "::error::$(git rev-parse HEAD) is not on master; refusing to build a release from it."
+            exit 1
+          fi
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -81,6 +91,9 @@ jobs:
   publish:
     name: Publish to PyPI (trusted publishing)
     needs: build
+    # #1580: publish only from a `v*` tag (auto-tag-on-master.yml dispatches this
+    # workflow with --ref vX.Y.Z). A manual run on a branch builds but never publishes.
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
       name: pypi

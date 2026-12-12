@@ -19,6 +19,7 @@ from ..config import (
 )
 from ..config_migrations import migrate_config
 from ..settings import UntetherSettings, validate_settings_data
+from ..utils.error_display import redact_error_secrets
 
 _KEY_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _MISSING = object()
@@ -67,12 +68,37 @@ def _resolve_config_path_override(value: Path | None) -> Path:
     return value.expanduser()
 
 
+# #1600: everything under a headers table or an Authorization key.
+_HEADER_KEY_RE = re.compile(r"(?i)headers|authorization")
+
+
+def _secret_key(key: str) -> bool:
+    segments = [s for s in re.split(r"[.\[\]]", key) if s]
+    return bool(segments) and (
+        bool(_SECRET_KEY_RE.search(segments[-1]))
+        or any(_HEADER_KEY_RE.search(s) for s in segments)
+    )
+
+
+def _masked(value: Any) -> Any:
+    """#1600: nested credential keys masked, and every string through the
+    card redactor (URL userinfo and query values, bearer and key=value)."""
+    if isinstance(value, dict):
+        return {k: "***" if _secret_key(k) else _masked(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_masked(item) for item in value]
+    if isinstance(value, str):
+        return redact_error_secrets(value)
+    return value
+
+
 def _shown_literal(key: str, value: Any, *, show_secrets: bool) -> str:
     """#1268: the TOML literal, or a mask for a credential's value."""
-    leaf = key.rsplit(".", 1)[-1].split("[", 1)[0]
-    if not show_secrets and _SECRET_KEY_RE.search(leaf):
+    if show_secrets:
+        return _toml_literal(value)
+    if _secret_key(key):
         return f'"***"  # redacted, {len(str(value))} chars; --show-secrets to show'
-    return _toml_literal(value)
+    return _toml_literal(_masked(value))
 
 
 def _resolve_home_config_path() -> Path:
