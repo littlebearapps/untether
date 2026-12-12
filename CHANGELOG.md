@@ -5,6 +5,7 @@
 ### fixes
 
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
+- **security(codex):** on app-server, a project you declined to trust in Codex (`trust_level = "untrusted"` in `~/.codex/config.toml`) no longer gets a writable sandbox. **Behaviour change:** Full auto, Ask me and Auto-review there now run read-only with the ⚠️ row, as the docs already said; only a `trust_level = "trusted"` entry keeps a writable sandbox [#1581](https://github.com/littlebearapps/untether/issues/1581)
 
 ## v0.36.2 (2026-12-10)
 
