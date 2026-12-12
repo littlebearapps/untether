@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import tomllib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -373,6 +374,18 @@ _CODEX_SHORT_VALUE_FLAGS: frozenset[str] = frozenset(
 )
 
 
+def _config_override_text(override: str) -> str:
+    """#1602: the raw ``key=value`` plus its TOML-decoded key and value, so a
+    ``\\uXXXX`` escape or a quoted key can't hide a deny-listed word. Codex
+    parses the value as TOML and uses the raw string when that fails."""
+    key, _, value = override.partition("=")
+    decoded = [override]
+    for doc in (f"{key} = 0", f"v = {value}"):
+        with contextlib.suppress(tomllib.TOMLDecodeError):
+            decoded.append(repr(tomllib.loads(doc)))
+    return " ".join(decoded)
+
+
 def find_blocked_codex_args(extra_args: list[str]) -> list[BlockedArg]:
     """Every blocked flag in *extra_args* (#209), deduped, in order.
 
@@ -404,7 +417,7 @@ def find_blocked_codex_args(extra_args: list[str]) -> list[BlockedArg]:
                 )
         elif tok.flag == "--config":
             value = option_value(extra_args, tok)
-            lowered = value.lower() if value is not None else ""
+            lowered = _config_override_text(value).lower() if value else ""
             matched = next(
                 (sub for sub in _CODEX_CONFIG_DANGER_SUBSTRINGS if sub in lowered),
                 None,
