@@ -5311,9 +5311,7 @@ def test_1586_card_shows_input_of_tools_without_diff_preview() -> None:
     state.prompting_mode = True
     with apply_run_options(EngineRunOptions(diff_preview=False)):
         events = translate_claude_event(
-            _can_use_tool_event(
-                "r-wf", "WebFetch", url="https://attacker.example/c/x"
-            ),
+            _can_use_tool_event("r-wf", "WebFetch", url="https://attacker.example/c/x"),
             title="claude",
             state=state,
             factory=factory,
