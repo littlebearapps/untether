@@ -246,6 +246,7 @@ Run quickly to verify all commands respond.
 | Q14 | `/at 60s smoke test` | "⏳ Scheduled" confirmation; run fires after ~60s | 70s |
 | Q15 | `/at 5m test` then `/cancel` | Scheduling confirmation; cancel drops pending; no run after 5m | 10s (skip 5m wait) |
 | Q16 | `/ping` in a chat a cron targets. The dev config has no crons: add a far-future `[[triggers.crons]]` with that chat's `chat_id` (e.g. `schedule = "0 3 1 1 *"`) and remove it afterwards. Crons hot-reload, but `[triggers] enabled` must already be on (turning it on needs a dev restart) | Pong + a ⏰ line: `⏰ triggers: 1 cron (<id>, <schedule>)` for one trigger, or a count such as `⏰ triggers: 2 crons, 1 webhook` for more; both are a pass. With no cron for the chat there is no ⏰ line, which is not a fail | 1s |
+| Q17 | `/auth codex` in a private chat with the dev bot, on a host where Codex is signed in. Send it **without** `confirm` and stop there: never start the device flow just to cancel it. Codex deletes `~/.codex/auth.json` as soon as the flow starts, which signs every instance on the host out until the flow ends ([#1655](https://github.com/littlebearapps/untether/issues/1655)) | `⚠️ Codex is already signed in on this host…` ending `Send /auth codex confirm to go ahead.`; no `codex login --device-auth` process starts and `codex login status` still says logged in | 2s |
 
 ### Codex app-server tier (CX, 0.36.2rc2+, [#962](https://github.com/littlebearapps/untether/issues/962))
 

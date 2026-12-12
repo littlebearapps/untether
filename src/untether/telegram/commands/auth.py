@@ -7,9 +7,12 @@ engines, run their login command directly in the terminal.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
+import os
 import re
 import shutil
+from pathlib import Path
 
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...logging import get_logger
@@ -83,6 +86,79 @@ def codex_cli_available() -> bool:
     return shutil.which(_CODEX_CLI) is not None
 
 
+# #1655: `codex login --device-auth` (0.174.0) deletes auth.json about a second
+# after it starts, before the new sign-in exists, and the CLI has no login mode
+# that keeps the old one. So /auth asks first, and keeps a private copy to put
+# back when the flow ends without a new login.
+_REPLACE_LOGIN_TEXT = (
+    "⚠️ Codex is already signed in on this host. A new sign-in"
+    " replaces it for every chat and instance that shares this Codex login,"
+    " and Codex signs the host out as soon as the flow starts. Untether keeps"
+    " a copy and puts it back if the new sign-in doesn't finish.\n\n"
+    "Send /auth codex confirm to go ahead."
+)
+
+
+async def _codex_logged_in(env: dict[str, str] | None) -> bool:
+    """`codex login status` exits 0 only when a login exists (0.174.0)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            _CODEX_CLI,
+            "login",
+            "status",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.DEVNULL,
+            env=env,
+        )
+    except OSError:
+        return True  # can't tell: ask before replacing anything
+    try:
+        return await asyncio.wait_for(proc.wait(), timeout=10) == 0
+    except TimeoutError:
+        proc.kill()
+        return True
+
+
+def _auth_paths(env: dict[str, str] | None) -> tuple[Path, Path]:
+    home = (env or os.environ).get("CODEX_HOME") or Path.home() / ".codex"
+    auth = Path(home).expanduser() / "auth.json"
+    return auth, auth.with_name("auth.json.untether-backup")
+
+
+def _backup_auth(auth: Path, backup: Path) -> bool:
+    """Copy *auth* to a new 0600 *backup*; never logs the contents."""
+    try:
+        data = auth.read_bytes()
+    except FileNotFoundError:
+        return False
+    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    logger.info("auth.codex_login_backed_up")
+    return True
+
+
+def _restore_auth(auth: Path, backup: Path) -> None:
+    try:
+        os.replace(backup, auth)
+    except FileNotFoundError:
+        return  # another instance sharing this CODEX_HOME already put it back
+    logger.warning("auth.codex_login_restored")
+
+
+def _recover_stale_backup(auth: Path, backup: Path) -> None:
+    """A backup left by a flow the bot never finished (restart, crash)."""
+    if not backup.exists():
+        return
+    if auth.exists():
+        backup.unlink()  # the abandoned flow signed in after all
+    else:
+        _restore_auth(auth, backup)
+
+
 class AuthCommand:
     """Command backend for headless Codex re-authentication."""
 
@@ -138,7 +214,17 @@ class AuthCommand:
         from ...runners.codex import codex_child_env
 
         _auth_running = True
+        env = apply_run_env(codex_child_env(), None)
+        auth_file, backup = _auth_paths(env)
+        backed_up = False
+        rc: int | None = None
         try:
+            _recover_stale_backup(auth_file, backup)
+            confirmed = len(args) > 1 and args[1].lower() == "confirm"
+            if not confirmed and await _codex_logged_in(env):
+                return CommandResult(text=_REPLACE_LOGIN_TEXT)
+
+            backed_up = _backup_auth(auth_file, backup)
             await ctx.executor.send("\U0001f510 Starting Codex device auth\u2026")
 
             proc = await asyncio.create_subprocess_exec(
@@ -146,7 +232,7 @@ class AuthCommand:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 stdin=asyncio.subprocess.DEVNULL,
-                env=apply_run_env(codex_child_env(), None),
+                env=env,
             )
 
             output_lines: list[str] = []
@@ -200,8 +286,9 @@ class AuthCommand:
 
                 rc = await proc.wait()
 
-            except Exception:
-                proc.kill()
+            except BaseException:  # cancellation too: no login left running
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
                 raise
 
             if rc == 0:
@@ -222,6 +309,11 @@ class AuthCommand:
                 )
 
         finally:
+            if backed_up:
+                if rc == 0:
+                    backup.unlink(missing_ok=True)
+                else:
+                    _restore_auth(auth_file, backup)
             _auth_running = False
 
 

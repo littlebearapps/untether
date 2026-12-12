@@ -182,7 +182,7 @@ async def test_auth_concurrent_guard() -> None:
 # ── #1582: private chats only, admin gate, filtered env ──────────────────
 
 
-def _auth_ctx(chat_type: str, chat_id: int):
+def _auth_ctx(chat_type: str, chat_id: int, args: tuple[str, ...] = ("codex",)):
     from untether.commands import CommandContext
     from untether.transport import MessageRef
 
@@ -196,9 +196,9 @@ def _auth_ctx(chat_type: str, chat_id: int):
     raw = {"chat": {"id": chat_id, "type": chat_type}}
     return CommandContext(
         command="auth",
-        text="/auth codex",
-        args_text="codex",
-        args=("codex",),
+        text="/auth " + " ".join(args),
+        args_text=" ".join(args),
+        args=args,
         message=MessageRef(channel_id=chat_id, message_id=1, raw=raw, sender_id=7),
         reply_to=None,
         reply_text=None,
@@ -230,13 +230,16 @@ async def test_auth_codex_refused_outside_private_chat(chat_type: str) -> None:
 
 
 @pytest.mark.anyio
-async def test_auth_codex_login_gets_filtered_env(monkeypatch) -> None:
+async def test_auth_codex_login_gets_filtered_env(monkeypatch, tmp_path) -> None:
     """#1582: the login process gets the Codex allowlisted env, not ours."""
     import asyncio
 
+    import untether.telegram.commands.auth as auth_mod
+
     monkeypatch.setenv("FAKE_SERVICE_SECRET_1582", "fake-not-a-secret")
     monkeypatch.setenv("UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN", "fake")
-    monkeypatch.setenv("CODEX_HOME", "/tmp/fake-codex-home")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(auth_mod, "_codex_logged_in", _async_value(False))
     captured: dict = {}
 
     class _Proc:
@@ -306,3 +309,181 @@ async def test_1582_stats_auth_probes_get_filtered_env(monkeypatch, cli: str) ->
     assert "FAKE_SERVICE_SECRET_1582" not in names
     assert "UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN" not in names
     assert ("CODEX_HOME" in names) is (cli == "codex")
+
+
+# ── #1655: device auth deletes auth.json, so ask first and keep a copy ────
+
+_OLD_AUTH = b'{"tokens": "fake-old-login-1655"}'
+
+
+def _async_value(value):
+    async def _fn(*_args, **_kwargs):
+        return value
+
+    return _fn
+
+
+class _LoginProc:
+    """Fake `codex login --device-auth`: deletes auth.json at start, like
+    0.174.0, then optionally writes a new one before exiting."""
+
+    def __init__(self, auth, rc: int, new_auth: bytes | None, mode: str) -> None:
+        import asyncio
+
+        self.stdout = asyncio.StreamReader()
+        if mode == "fail":
+            self.stdout.readline = self._boom  # type: ignore[method-assign]
+        elif mode == "ok":
+            self.stdout.feed_data(b"https://example.test/device\nABCD-12345\n")
+            self.stdout.feed_eof()
+        self._auth, self._rc, self._new = auth, rc, new_auth
+        self.killed = False
+        auth.unlink(missing_ok=True)
+
+    async def _boom(self):
+        raise RuntimeError("telegram send failed")
+
+    async def wait(self) -> int:
+        if self._new is not None:
+            self._auth.write_bytes(self._new)
+        return self._rc
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+async def _run_auth(
+    monkeypatch, tmp_path, *, args, logged_in, rc=1, new=None, mode="ok"
+):
+    import untether.telegram.commands.auth as auth_mod
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(auth_mod, "_codex_logged_in", _async_value(logged_in))
+    monkeypatch.setattr(auth_mod.shutil, "which", lambda _c: "/usr/bin/codex")
+    auth = tmp_path / "auth.json"
+    backup = tmp_path / "auth.json.untether-backup"
+    seen: dict = {}
+
+    async def fake_spawn(*argv, **_kwargs):
+        seen["argv"] = argv
+        if backup.exists():
+            seen["backup"] = backup.read_bytes()
+            seen["mode"] = backup.stat().st_mode & 0o777
+        seen["proc"] = _LoginProc(auth, rc, new, mode)
+        return seen["proc"]
+
+    monkeypatch.setattr(auth_mod.asyncio, "create_subprocess_exec", fake_spawn)
+    ctx = _auth_ctx("private", 7, args)
+    if mode == "fail":
+        with pytest.raises(RuntimeError):
+            await AuthCommand().handle(ctx)
+        return None, seen, auth, backup
+    return await AuthCommand().handle(ctx), seen, auth, backup
+
+
+@pytest.mark.anyio
+async def test_1655_existing_login_needs_confirmation(monkeypatch, tmp_path) -> None:
+    (tmp_path / "auth.json").write_bytes(_OLD_AUTH)
+    result, seen, auth, backup = await _run_auth(
+        monkeypatch, tmp_path, args=("codex",), logged_in=True
+    )
+    assert "/auth codex confirm" in result.text
+    assert seen == {}  # nothing spawned
+    assert auth.read_bytes() == _OLD_AUTH
+    assert not backup.exists()
+
+
+@pytest.mark.anyio
+async def test_1655_confirmed_backs_up_then_restores_on_failure(
+    monkeypatch, tmp_path
+) -> None:
+    (tmp_path / "auth.json").write_bytes(_OLD_AUTH)
+    result, seen, auth, backup = await _run_auth(
+        monkeypatch, tmp_path, args=("codex", "confirm"), logged_in=True, rc=1
+    )
+    assert seen["argv"][:3] == ("codex", "login", "--device-auth")
+    assert seen["backup"] == _OLD_AUTH
+    assert seen["mode"] == 0o600
+    assert "failed" in result.text
+    assert auth.read_bytes() == _OLD_AUTH  # byte-for-byte
+    assert not backup.exists()
+
+
+@pytest.mark.anyio
+async def test_1655_cancelled_flow_restores_and_kills(monkeypatch, tmp_path) -> None:
+    (tmp_path / "auth.json").write_bytes(_OLD_AUTH)
+    _, seen, auth, backup = await _run_auth(
+        monkeypatch, tmp_path, args=("codex", "CONFIRM"), logged_in=True, mode="fail"
+    )
+    assert seen["proc"].killed
+    assert auth.read_bytes() == _OLD_AUTH
+    assert not backup.exists()
+
+
+@pytest.mark.anyio
+async def test_1655_timeout_restores(monkeypatch, tmp_path) -> None:
+    import untether.telegram.commands.auth as auth_mod
+
+    monkeypatch.setattr(auth_mod, "_AUTH_TIMEOUT_SECONDS", 0)
+    (tmp_path / "auth.json").write_bytes(_OLD_AUTH)
+    result, seen, auth, backup = await _run_auth(
+        monkeypatch, tmp_path, args=("codex", "confirm"), logged_in=True, mode="hang"
+    )
+    assert "timed out" in result.text
+    assert seen["proc"].killed
+    assert auth.read_bytes() == _OLD_AUTH
+    assert not backup.exists()
+
+
+@pytest.mark.anyio
+async def test_1655_success_keeps_new_login(monkeypatch, tmp_path) -> None:
+    (tmp_path / "auth.json").write_bytes(_OLD_AUTH)
+    new = b'{"tokens": "fake-new-login-1655"}'
+    result, _, auth, backup = await _run_auth(
+        monkeypatch, tmp_path, args=("codex", "confirm"), logged_in=True, rc=0, new=new
+    )
+    assert "completed" in result.text
+    assert auth.read_bytes() == new
+    assert not backup.exists()
+
+
+@pytest.mark.anyio
+async def test_1655_no_login_starts_straight_away(monkeypatch, tmp_path) -> None:
+    result, seen, auth, backup = await _run_auth(
+        monkeypatch, tmp_path, args=("codex",), logged_in=False, rc=0
+    )
+    assert seen["argv"][:3] == ("codex", "login", "--device-auth")
+    assert "backup" not in seen
+    assert "completed" in result.text
+    assert not backup.exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("auth_present", [False, True])
+async def test_1655_stale_backup_recovered(monkeypatch, tmp_path, auth_present) -> None:
+    """A flow the bot never finished (restart) left its backup behind."""
+    backup = tmp_path / "auth.json.untether-backup"
+    backup.write_bytes(_OLD_AUTH)
+    if auth_present:
+        (tmp_path / "auth.json").write_bytes(b"fake-newer")
+    result, seen, auth, _ = await _run_auth(
+        monkeypatch, tmp_path, args=("codex",), logged_in=True
+    )
+    assert seen == {}
+    assert auth.read_bytes() == (b"fake-newer" if auth_present else _OLD_AUTH)
+    assert not backup.exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("rc", "expected"), [(0, True), (1, False)])
+async def test_1655_login_status_exit_code(monkeypatch, rc, expected) -> None:
+    import untether.telegram.commands.auth as auth_mod
+
+    class _Proc:
+        async def wait(self) -> int:
+            return rc
+
+    monkeypatch.setattr(
+        auth_mod.asyncio, "create_subprocess_exec", _async_value(_Proc())
+    )
+    assert await auth_mod._codex_logged_in({}) is expected
