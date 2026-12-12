@@ -31,7 +31,7 @@ Notes:
 
 - File transfer is **disabled by default**.
 - If `allowed_user_ids` is empty, private chats are allowed and group usage requires admin privileges.
-- Setting `deny_globs` **replaces** the built-in list. The defaults also cover `.env.*`, `*.key`, `id_rsa`, `id_ed25519`, `.netrc`, `.npmrc` and `.pypirc`; copy the full list from [Security → File transfer deny globs](security.md#file-transfer-deny-globs) and add to it rather than starting from the short example above.
+- Setting `deny_globs` **replaces** the built-in list. The defaults also cover `.env.*`, `*.key`, `*.p12`, SSH keys, `.netrc`, `.npmrc`, `.pypirc`, `.dev.vars`, `.aws/credentials`, `credentials.json` and other secret files, matched whatever their case; copy the full list from [Security → File transfer deny globs](security.md#file-transfer-deny-globs) and add to it rather than starting from the short example above.
 
 ## Upload a file (`/file put`)
 
@@ -154,7 +154,7 @@ Files are sent in alphabetical order, one at a time, immediately after the agent
 
 Outbox delivery reuses the same security rules as `/file get`:
 
-- **Deny globs** — files matching `deny_globs` (by default `.git/**`, `.env` and `.env.*` files, `.envrc`, keys and certificates, `.ssh/**`, `.netrc`, `.npmrc`, `.pypirc`) are surfaced to the user as a `📎 Outbox skipped` notice rather than silently dropped (#524)
+- **Deny globs** — files matching `deny_globs` (by default `.git/**`, `.env` and `.env.*` files, `.envrc`, keys and certificates, `.ssh/**`, `.netrc`, `.npmrc`, `.pypirc`, cloud and database credentials) are surfaced to the user as a `📎 Outbox skipped` notice rather than silently dropped (#524)
 - **Size limit** — files larger than 50 MB are skipped (and surfaced via the same notice)
 - **Symlinks** — every symlink in the outbox is skipped (reported as `symlink`), wherever it points
 - **Outbox location** — `outbox_dir` must be a relative path without `..`; an outbox that resolves outside the project (for example a symlinked `.untether-outbox`) is never scanned or archived (#924)

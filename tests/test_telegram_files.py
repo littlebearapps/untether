@@ -411,6 +411,63 @@ def test_deny_reason_git_casefold() -> None:
     assert tg_files.deny_reason(Path("a/.Git/config"), ()) == ".git/**"
 
 
+@pytest.mark.parametrize(
+    "rel",
+    [
+        ".ENV",
+        ".Env.local",
+        ".ENVRC",
+        "ID_RSA",
+        "keys/Server.PEM",
+        "a/.SSH/authorized_keys",
+        ".NETRC",
+    ],
+)
+def test_deny_reason_casefolds_every_glob(rel: str) -> None:
+    # #1592: macOS APFS opens .env for .ENV, so every glob is case-insensitive.
+    assert tg_files.deny_reason(Path(rel), _DEFAULT_GLOBS) is not None
+
+
+def test_deny_reason_nfc_normalises_before_casefold() -> None:
+    # #1592: macOS stores names decomposed (NFD); compare in NFC both ways.
+    decomposed = "Cafe\u0301"  # "Café" as e + combining acute
+    composed = "Caf\u00e9"
+    assert tg_files.deny_reason(Path(f"{decomposed}/x"), [f"{composed}/**"]) == (
+        f"{composed}/**"
+    )
+    assert tg_files.deny_reason(Path(f"{composed}/x"), [f"{decomposed}/**"]) == (
+        f"{decomposed}/**"
+    )
+
+
+def test_deny_reason_casefolds_custom_globs() -> None:
+    # #1592: an operator's own mixed-case glob still matches either way.
+    assert tg_files.deny_reason(Path("Secrets/a.txt"), ["secrets/*"]) == "secrets/*"
+    assert tg_files.deny_reason(Path("secrets/a.txt"), ["Secrets/*"]) == "Secrets/*"
+    assert tg_files.deny_reason(Path("src/main.py"), ["secrets/*"]) is None
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        ".dev.vars",
+        "worker/.dev.vars",
+        ".aws/credentials",
+        "credentials.json",
+        "a/credentials.json",
+        "id_ecdsa",
+        "id_dsa",
+        "cert.p12",
+        "a/cert.pfx",
+        ".git-credentials",
+        ".pgpass",
+    ],
+)
+def test_deny_reason_default_secret_files(rel: str) -> None:
+    # #1592: common secret files the default list missed.
+    assert tg_files.deny_reason(Path(rel), _DEFAULT_GLOBS) is not None
+
+
 def test_deny_reason_git_glob_depth() -> None:
     # H12: pins the stdlib quirk and the fix together.
     posix = PurePosixPath(".git/hooks/pre-commit")
