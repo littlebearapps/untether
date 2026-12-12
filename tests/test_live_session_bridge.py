@@ -308,6 +308,31 @@ async def test_811_run_runner_with_cancel_feeds_turn_boundaries() -> None:
     assert edits._turn_active is True  # turn 3 never closed
 
 
+async def test_1591_run_records_the_owning_chat() -> None:
+    """A run's StartedEvent records its chat as the session's owner, which
+    the steer path checks."""
+    from untether import live_sessions
+    from untether.runner_bridge import run_runner_with_cancel
+    from untether.runners.mock import Return as _Return
+    from untether.runners.mock import ScriptRunner as _ScriptRunner
+
+    edits = _make_edits(FakeTransport(), _KeyboardPresenter(), clock=_FakeClock())
+    runner = _ScriptRunner(
+        [_Return(answer="ok")], engine="claude", resume_value="sess-1591"
+    )
+    with anyio.fail_after(5):
+        await run_runner_with_cancel(
+            runner,
+            prompt="go",
+            resume_token=None,
+            edits=edits,
+            running_task=None,
+            on_thread_known=None,
+            channel_id=777,
+        )
+    assert live_sessions.session_owner("claude", "sess-1591") == 777
+
+
 # ── FollowupTurnRouter (phase 04) ───────────────────────────────────────────
 
 from untether import runner_bridge as rb  # noqa: E402

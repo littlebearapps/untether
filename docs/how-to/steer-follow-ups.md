@@ -71,6 +71,7 @@ The message is queued as normal and Untether tells you why:
 | `↪️ No running Antigravity turn to steer — queued instead.` | Antigravity: nothing is running, the run has already sent its answer, or its hooks aren't reaching Untether. |
 | `↪️ No running Codex turn to steer — queued instead.` | Codex: nothing is running yet (the turn hasn't started) or the run has already ended. |
 | `↪️ No live Claude run to steer — queued instead.` | Nothing is running, the session has no permission mode (legacy mode can't take input mid-run), live sessions are off (`[watchdog] live_sessions = false`), or there is no session to steer into (for example handoff mode with nothing stored). |
+| `↪️ That session belongs to another chat, so it isn't steered — queued instead.` | The message named a session (a typed or quoted `--resume` line) that a run in another chat last used. A steer only reaches a session run from the same chat ([#1591](https://github.com/littlebearapps/untether/issues/1591)). |
 | `↪️ The current run is ending — queued instead.` | The run was cancelled or is shutting down, or (Codex) the turn ended or Codex refused the steer, for example while it compacts. |
 | `↪️ Earlier messages are still waiting to run — queued behind them.` | A message you sent earlier is still queued for this session, so this one waits its turn behind it instead of jumping ahead into the current run (`/steer <text>` still steers) ([#1164](https://github.com/littlebearapps/untether/issues/1164)). |
 

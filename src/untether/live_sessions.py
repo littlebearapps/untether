@@ -22,6 +22,7 @@ through their own module logger.
 from __future__ import annotations
 
 import importlib
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
@@ -32,6 +33,8 @@ __all__ = [
     "LiveSessionView",
     "idle_live_session_counts",
     "live_backend",
+    "record_session_owner",
+    "session_owner",
     "steer_backend",
     "supports_live_session",
 ]
@@ -502,6 +505,28 @@ def live_backend(engine: str | None) -> LiveSessionBackend | None:
 _STEER_ONLY: dict[str, tuple[str, str]] = {
     "antigravity": ("untether.antigravity.gate_server", "STEER_BACKEND"),
 }
+
+
+# #1591: the chat whose run last reported each session, so a steer that names
+# a session id from another chat is refused. shortcut: bounded, an evicted or
+# never-run session reads as unowned; a live session outlives 4096 newer ones
+# only in theory.
+_SESSION_OWNER_CAP = 4096
+_SESSION_OWNER: OrderedDict[tuple[str, str], int] = OrderedDict()
+
+
+def record_session_owner(engine: str, session_id: str, channel_id: int) -> None:
+    """A run in ``channel_id`` reported ``session_id`` (its StartedEvent)."""
+    key = (engine, session_id)
+    _SESSION_OWNER[key] = channel_id
+    _SESSION_OWNER.move_to_end(key)
+    while len(_SESSION_OWNER) > _SESSION_OWNER_CAP:
+        _SESSION_OWNER.popitem(last=False)
+
+
+def session_owner(engine: str, session_id: str) -> int | None:
+    """The chat that last ran ``session_id``, or None if unknown."""
+    return _SESSION_OWNER.get((engine, session_id))
 
 
 def steer_backend(engine: str | None) -> Any:

@@ -26,7 +26,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..live_sessions import steer_backend
+from ..live_sessions import session_owner, steer_backend
 from ..logging import get_logger
 from ..model import ResumeToken
 from ..transport import MessageRef, RenderedMessage, SendOptions
@@ -44,7 +44,9 @@ FOLLOWUP_COMMAND_IDS: frozenset[str] = frozenset({"steer", "queue"})
 
 STEERED_ACK = "\N{RIGHTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16} Steered into the current run."
 
-FallbackReason = Literal["engine", "no_live", "closing", "starting", "queued"]
+FallbackReason = Literal[
+    "engine", "no_live", "closing", "starting", "queued", "other_chat"
+]
 
 # Default-mode fallback notices are sent once per (chat, thread, reason, run)
 # so a chat set to steer isn't nagged on every message (#775).
@@ -91,6 +93,8 @@ def fallback_notice(reason: FallbackReason, engine: str) -> str:
         return f"{arrow} Steer isn't supported on {engine} — queued instead."
     if reason == "closing":
         return f"{arrow} The current run is ending — queued instead."
+    if reason == "other_chat":
+        return f"{arrow} That session belongs to another chat, so it isn't steered — queued instead."
     if reason == "queued":
         # #1164: an earlier follow-up is still waiting to run.
         return (
@@ -253,6 +257,12 @@ async def maybe_steer(
         reason = "engine"
     elif resume_token is None or resume_token.is_continue or not resume_token.value:
         reason = "no_live"
+    elif (owner := session_owner(target_engine, resume_token.value)) is not None and (
+        owner != chat_id
+    ):
+        # #1591: a session id typed or quoted from another chat never reaches
+        # that chat's process, which runs under that chat's permission mode.
+        reason = "other_chat"
     else:
         session_id = resume_token.value
 

@@ -1410,3 +1410,40 @@ async def test_1164_queued_ahead_defers_a_default_steer_but_not_an_explicit_one(
 
     assert await _steer(cfg, override="steer", queued_ahead=queued_ahead) is True
     assert len(pipe.sent) == 1
+
+
+# ── #1591: a steer only reaches the chat that owns the session ─────────────
+
+
+@pytest.fixture
+def owners():
+    from untether import live_sessions
+
+    return live_sessions  # cleared per test by conftest
+
+
+async def test_1591_steer_from_another_chat_writes_nothing(owners: Any) -> None:
+    """A session id from chat A, typed or quoted in chat B, never reaches A's
+    process (which runs under A's permission mode)."""
+    _live, pipe = _install()
+    owners.record_session_owner("claude", SID, CHAT + 1)
+    cfg = _cfg("steer")
+    assert await _steer(cfg, override="steer") is False
+    assert pipe.sent == []
+    assert rb._FOLLOWUP_ANCHORS == {}
+    assert _texts(cfg) == [fallback_notice("other_chat", "claude")]
+
+
+async def test_1591_steer_from_the_owning_chat_still_writes(owners: Any) -> None:
+    _live, pipe = _install()
+    owners.record_session_owner("claude", SID, CHAT)
+    assert await _steer(_cfg("steer")) is True
+    assert len(pipe.sent) == 1
+
+
+def test_1591_owner_registry_is_bounded(owners: Any, monkeypatch: Any) -> None:
+    monkeypatch.setattr(owners, "_SESSION_OWNER_CAP", 2)
+    for n in range(3):
+        owners.record_session_owner("claude", f"s{n}", n)
+    assert owners.session_owner("claude", "s0") is None
+    assert owners.session_owner("claude", "s2") == 2

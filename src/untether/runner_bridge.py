@@ -39,7 +39,7 @@ from .error_hints import codex_error_info_hint as _codex_error_info_hint
 from .error_hints import get_error_hint as _get_error_hint
 from .events import EventFactory
 from .interactive.buttons import CONTROL_CALLBACK_PREFIXES
-from .live_sessions import live_backend
+from .live_sessions import live_backend, record_session_owner
 from .logging import bind_run_context, get_logger
 from .markdown import _short_model_name, format_meta_line, render_event_cli
 from .model import (
@@ -6119,6 +6119,10 @@ async def run_runner_with_cancel(
                         if isinstance(evt, StartedEvent):
                             if resume_token is None and outcome.resume is None:
                                 _note_new_session(runner.engine, evt.resume.value)
+                            if channel_id:
+                                record_session_owner(  # #1591
+                                    runner.engine, evt.resume.value, int(channel_id)
+                                )
                             outcome.resume = evt.resume
                             bind_run_context(
                                 resume=evt.resume.value,
