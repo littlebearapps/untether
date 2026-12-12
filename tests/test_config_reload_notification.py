@@ -345,7 +345,8 @@ def test_1146_invalid_notice_lists_refused_webhooks_on_reload() -> None:
     assert "(invalid)" not in text
     assert '• webhook open: refused, auth = "none" isn\'t allowed on an exposed' in text
     assert "The other triggers reloaded normally." in text
-    assert "remove exposed = true" in text
+    # #1585: removing exposed only applies to the live server after a restart.
+    assert "remove exposed = true from [triggers.server] and restart." in text
     assert "applies without a restart" in text
 
 

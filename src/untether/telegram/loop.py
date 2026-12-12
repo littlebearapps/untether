@@ -2752,7 +2752,12 @@ async def run_main_loop(
                                 state,
                                 parsed_triggers.invalid,
                                 trigger_manager=trigger_manager,
-                                exposed=new_settings.server.exposed,
+                                # #1585: the live server's setting counts too.
+                                exposed=(
+                                    trigger_manager.exposed
+                                    if trigger_manager is not None
+                                    else new_settings.server.exposed
+                                ),
                             )
                             warn_short_webhook_secrets(new_settings)
                             await _notify_strict_webhook_changes(

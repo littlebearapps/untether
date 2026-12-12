@@ -512,6 +512,12 @@ doesn't start; on reload the routes are dropped), and
 `allow_unauthenticated_webhooks` no longer opts back in. The
 `triggers.server.refused_unauthenticated` error carries `exposed=true`.
 
+A reload is checked against the server as it is bound, not only the edited
+config ([#1585](https://github.com/littlebearapps/untether/issues/1585)): the
+listener keeps its startup host and `exposed` setting, so moving `host` back to
+loopback or removing `exposed = true` keeps refusing `auth = "none"` webhooks
+until Untether restarts.
+
 Either refusal is also posted in Telegram
 ([#1146](https://github.com/littlebearapps/untether/issues/1146)). At startup the
 notice reads `⚠️ Webhook server not started: no webhooks are being served, not
@@ -1312,7 +1318,7 @@ within seconds, and active runs are not interrupted.
 | Change `default_timezone` | Next minute tick |
 | Cron `permission_mode` | Next cron fire (the [audit warnings](#cron-permission-modes) are re-run on reload) |
 | `triggers.enabled` (on to off) | Immediately: all crons and webhooks are cleared (webhook paths return 404); the server stays bound until restart |
-| `triggers.server.exposed` | Immediately: turning it on drops any `auth = "none"` route ([#1119](https://github.com/littlebearapps/untether/issues/1119)) |
+| `triggers.server.exposed` | Immediately: turning it on drops any `auth = "none"` route ([#1119](https://github.com/littlebearapps/untether/issues/1119)). Turning it off only lets such a route back after a restart ([#1585](https://github.com/littlebearapps/untether/issues/1585)) |
 | `triggers.server.trusted_proxy_header` | Next HTTP request ([#1119](https://github.com/littlebearapps/untether/issues/1119)) |
 
 ### What requires a restart
@@ -1320,7 +1326,7 @@ within seconds, and active runs are not interrupted.
 | Change | Why |
 |--------|-----|
 | `triggers.enabled` (off to on, or on while a startup `triggers.init_failed` left nothing running) | Webhook server and cron scheduler must be started. The reload logs `config.reload.restart_required key=triggers.enabled` and the Telegram reload notice says **Restart required** ([#894](https://github.com/littlebearapps/untether/issues/894)) |
-| `triggers.server.host` or `port` | aiohttp binds once at startup |
+| `triggers.server.host` or `port` | aiohttp binds once at startup. Until the restart, `auth = "none"` webhooks are refused if either the address the server is bound to or the new one is public, and the reload logs `config.reload.restart_required key=triggers.server` ([#1585](https://github.com/littlebearapps/untether/issues/1585)) |
 | `triggers.server.rate_limit` | Rate limiter initialised at startup |
 | `triggers.server.max_body_bytes` | Body limit set when the server app is built |
 

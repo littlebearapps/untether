@@ -295,7 +295,9 @@ def format_invalid_triggers_notice(
         fixes.append("Fix the entry in untether.toml.")
     if refused:
         fixes.append(
-            f"To serve a refused webhook, add auth to it or {_refusal_fix(exposed)}."
+            f"To serve a refused webhook, add auth to it or {_refusal_fix(exposed)}"
+            # #1585: the live server keeps ``exposed`` until a restart.
+            f"{' and restart' if exposed else ''}."
         )
     if running and webhook_server_running:
         fixes.append("With watch_config on, the saved fix applies without a restart.")
