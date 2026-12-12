@@ -7,6 +7,9 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
+    # #1603: same cooldown as uv; these actions also run in the publish jobs.
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "ci"
     labels:

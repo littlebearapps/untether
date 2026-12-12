@@ -4373,6 +4373,78 @@ async def test_run_main_loop_prompt_upload_uses_caption_directives(
 
 
 @pytest.mark.anyio
+async def test_run_main_loop_upload_crash_keeps_polling(tmp_path: Path) -> None:
+    """#1578: an upload task that raises is logged and dropped; it never
+    cancels the main task group, so later messages still run."""
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+
+    class _CrashBot(FakeBot):
+        async def get_file(self, file_id: str) -> File | None:
+            raise OSError(36, "File name too long")
+
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    projects = ProjectsConfig(
+        projects={
+            "proj": ProjectConfig(
+                alias="proj", path=proj_dir, worktrees_dir=Path(".worktrees")
+            )
+        },
+        default_project="proj",
+    )
+    cfg = TelegramBridgeConfig(
+        bot=_CrashBot(),
+        runtime=TransportRuntime(router=_make_router(runner), projects=projects),
+        chat_id=123,
+        startup_msg="",
+        exec_cfg=ExecBridgeConfig(
+            transport=FakeTransport(),
+            presenter=MarkdownPresenter(),
+            final_notify=True,
+        ),
+        forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+        media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+        files=TelegramFilesSettings(enabled=True, auto_put=True),
+    )
+
+    def _msg(message_id: int, text: str, document=None) -> TelegramIncomingMessage:
+        return TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=message_id,
+            text=text,
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+            document=document,
+        )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg(
+            1,
+            "",
+            TelegramDocument(
+                file_id="doc-1",
+                file_name="x.txt",
+                mime_type="text/plain",
+                file_size=1,
+                raw={"file_id": "doc-1"},
+            ),
+        )
+        await anyio.sleep(0.05)
+        yield _msg(2, "still here")
+        with anyio.move_on_after(5):
+            while not runner.calls:
+                await anyio.sleep(0.01)
+
+    await run_main_loop(cfg, poller)
+
+    assert runner.calls
+    assert "still here" in runner.calls[0][0]
+
+
+@pytest.mark.anyio
 async def test_run_main_loop_voice_transcript_preserves_directive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

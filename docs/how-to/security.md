@@ -238,7 +238,7 @@ Untether's agy plugin ([#980](https://github.com/littlebearapps/untether/issues/
 On the Codex app-server transport, **Ask me** and **Ask before writes** send approval cards ([#963](https://github.com/littlebearapps/untether/issues/963)). Two things to know:
 
 - **📌 Always allow** is Codex's own "don't ask again" rule. Codex saves it to `~/.codex/rules/default.rules` on the host, so it applies to every later Codex session there, including ones you start in a terminal. The button says "saved on this host"; review or remove rules in that file.
-- **Untether never makes Codex trust a project.** In a project with no `[projects."<path>"]` entry in `~/.codex/config.toml`, Full auto, Ask me and Auto-review run read-only and say so, because a writable sandbox would make Codex save the project as trusted. A permissions card grants only what it shows; anything it can't show is listed as not granted.
+- **Untether never makes Codex trust a project.** In a project with no `[projects."<path>"]` entry in `~/.codex/config.toml`, Full auto, Ask me and Auto-review run read-only and say so, because a writable sandbox would make Codex save the project as trusted. A project you declined to trust (`trust_level = "untrusted"`) runs read-only the same way ([#1581](https://github.com/littlebearapps/untether/issues/1581)). A permissions card grants only what it shows; anything it can't show is listed as not granted.
 
 ## File transfer deny globs
 
