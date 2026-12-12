@@ -13,6 +13,8 @@ import shutil
 
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...logging import get_logger
+from ...utils.env_policy import apply_run_env
+from .overrides import AdminGate
 
 logger = get_logger(__name__)
 
@@ -32,6 +34,18 @@ _CODEX_CLI = "codex"
 _CODEX_AUTH_ARGS = ["codex", "login", "--device-auth"]
 
 _auth_running = False
+
+# #1582: the login is host-wide (one ~/.codex for every chat), and whoever
+# redeems the device code first owns it.
+_AUTH_ADMIN_GATE = AdminGate(
+    missing_sender="cannot verify sender for /auth.",
+    failed_member="failed to verify permissions for /auth.",
+    denied="/auth codex is restricted to group admins.",
+)
+_PRIVATE_ONLY_TEXT = (
+    "\U0001f512 /auth codex posts a sign-in code, so run it in a private chat"
+    " with the bot."
+)
 
 
 def strip_ansi(text: str) -> str:
@@ -53,6 +67,17 @@ def parse_device_code(text: str) -> tuple[str | None, str | None]:
     )
 
 
+def _is_private_chat(ctx: CommandContext) -> bool:
+    """Telegram's chat type when the message carries it, else the id's sign
+    (only users have positive chat ids)."""
+    raw = ctx.message.raw if isinstance(ctx.message.raw, dict) else {}
+    chat = raw.get("chat")
+    chat_type = chat.get("type") if isinstance(chat, dict) else None
+    if isinstance(chat_type, str):
+        return chat_type == "private"
+    return int(ctx.message.channel_id) > 0
+
+
 def codex_cli_available() -> bool:
     """Check if the codex CLI is installed."""
     return shutil.which(_CODEX_CLI) is not None
@@ -63,6 +88,12 @@ class AuthCommand:
 
     id = "auth"
     description = "Re-authenticate Codex (device auth)"
+
+    @staticmethod
+    def admin_gate(args_text: str) -> AdminGate | None:
+        """#1582: run by the dispatch before ``handle``; the help text stays open."""
+        first = args_text.split(maxsplit=1)[0].lower() if args_text.strip() else ""
+        return _AUTH_ADMIN_GATE if first == "codex" else None
 
     async def handle(self, ctx: CommandContext) -> CommandResult:
         global _auth_running
@@ -81,6 +112,9 @@ class AuthCommand:
                 ),
                 parse_mode="HTML",
             )
+
+        if not _is_private_chat(ctx):
+            return CommandResult(text=_PRIVATE_ONLY_TEXT)
 
         # Check CLI availability
         if not codex_cli_available():
@@ -101,6 +135,8 @@ class AuthCommand:
                 )
             )
 
+        from ...runners.codex import codex_child_env
+
         _auth_running = True
         try:
             await ctx.executor.send("\U0001f510 Starting Codex device auth\u2026")
@@ -110,6 +146,7 @@ class AuthCommand:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 stdin=asyncio.subprocess.DEVNULL,
+                env=apply_run_env(codex_child_env(), None),
             )
 
             output_lines: list[str] = []
