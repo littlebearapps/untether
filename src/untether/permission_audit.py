@@ -318,6 +318,10 @@ RISKY_PREAPPROVED_TOOLS: tuple[str, ...] = ("Bash", "Edit", "Write")
 CRON_INHERITS_BYPASS = "trigger.cron.inherits_bypass"
 WEBHOOK_NO_PROJECT = "trigger.webhook.no_project"
 WEBHOOK_PREAPPROVED_TOOLS = "trigger.webhook.preapproved_tools"
+WEBHOOK_NO_APPROVAL_ENGINE = "trigger.webhook.no_approval_engine"  # #1597
+WEBHOOK_INHERITS_FULL_AUTO = "trigger.webhook.inherits_full_auto"  # #1597
+CODEX_ENGINE = "codex"
+CODEX_FULL_AUTO_MODE = "auto"
 
 _RISK_NOTES: dict[str, str] = {
     CRON_INHERITS_BYPASS: (
@@ -330,6 +334,19 @@ _RISK_NOTES: dict[str, str] = {
         "this agent_run webhook has no project, so it runs in Untether's own"
         " working directory; set project to the repo it should work in"
         ' (skipped with [triggers] webhook_defaults = "strict", #1118)'
+    ),
+    WEBHOOK_NO_APPROVAL_ENGINE: (
+        "this agent_run webhook runs on an engine with no safe mode for webhooks"
+        " (such as Pi, or OpenCode under your own OpenCode rules), so a prompt built from the"
+        " request payload runs with nothing checked; give the webhook an"
+        " explicit engine and allow_unsafe_permission_mode = true to confirm"
+        ' (skipped or refused with [triggers] webhook_defaults = "strict")'
+    ),
+    WEBHOOK_INHERITS_FULL_AUTO: (
+        "this agent_run Codex webhook inherits the chat's Full auto, which a"
+        " webhook can only set on itself with allow_unsafe_permission_mode ="
+        " true; set permission_mode on the webhook to make the choice explicit"
+        ' (it runs safe with [triggers] webhook_defaults = "strict")'
     ),
     WEBHOOK_PREAPPROVED_TOOLS: (
         "this agent_run webhook runs in a mode that never asks while these"
@@ -436,6 +453,8 @@ def audit_trigger_permission_risks(
     """Pure: no I/O, no logging. Nothing when triggers are disabled."""
     if triggers is None or not triggers.enabled:
         return ()
+    from .triggers.settings import SAFE_MODE_WEBHOOK_ENGINES
+
     spent = set(spent_cron_ids)
     risks: list[TriggerRisk] = []
     for kind, trigger in _agent_triggers(triggers):
@@ -454,6 +473,34 @@ def audit_trigger_permission_risks(
             risks.append(
                 TriggerRisk(event=WEBHOOK_NO_PROJECT, trigger=source, engine=engine)
             )
+        strict = triggers.webhook_defaults == "strict"
+        if engine not in SAFE_MODE_WEBHOOK_ENGINES and not (
+            trigger.allow_unsafe_permission_mode
+        ):
+            risks.append(
+                TriggerRisk(
+                    event=WEBHOOK_NO_APPROVAL_ENGINE,
+                    trigger=source,
+                    engine=engine,
+                    chat_id=chat_id,
+                )
+            )
+        if (
+            engine == CODEX_ENGINE
+            and not strict
+            and trigger.permission_mode is None
+            and pref == CODEX_FULL_AUTO_MODE
+        ):
+            risks.append(
+                TriggerRisk(
+                    event=WEBHOOK_INHERITS_FULL_AUTO,
+                    trigger=source,
+                    engine=engine,
+                    mode=pref,
+                    origin="chat",
+                    chat_id=chat_id,
+                )
+            )
         risk = _webhook_tools_risk(
             trigger,
             source,
@@ -461,7 +508,7 @@ def audit_trigger_permission_risks(
             chat_id,
             pref,
             defaults,
-            strict=triggers.webhook_defaults == "strict",
+            strict=strict,
         )
         if risk is not None:
             risks.append(risk)

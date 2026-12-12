@@ -155,7 +155,7 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 | `max_elapsed_s` | int\|null | `null` | (`agent_run` only) Wall-clock limit in seconds (at least 30), every engine. See [Run budgets](#run-budgets). |
 | `quiet_unless_output` | bool\|null | `null` | (`agent_run` only) Post nothing when the answer starts with `quiet_sentinel`. See [Quiet end](#quiet-end) ([#1220](https://github.com/littlebearapps/untether/issues/1220)). |
 | `quiet_sentinel` | string\|null | `"[quiet]"` when quiet is on | (`agent_run` only, needs `quiet_unless_output = true`) Up to 32 characters, one line. |
-| `allow_unsafe_permission_mode` | bool | `false` | Lets this webhook's own `permission_mode` be one that skips approvals. Needs `engine` and such a mode; anything else is an error ([#1118](https://github.com/littlebearapps/untether/issues/1118)). |
+| `allow_unsafe_permission_mode` | bool | `false` | Lets this webhook's own `permission_mode` be one that skips approvals, or (with an `engine` other than `claude`, `codex` or `antigravity` and no `permission_mode`) confirms a run on an engine with no safe mode for webhooks. Needs `engine` and one of those; anything else is an error ([#1118](https://github.com/littlebearapps/untether/issues/1118), [#1597](https://github.com/littlebearapps/untether/issues/1597)). |
 
 Webhook IDs and paths must each be unique across all configured webhooks. Run
 options (`permission_mode`, `model`, `reasoning`, `allowed_tools`, `env`,
@@ -418,11 +418,19 @@ An `agent_run` webhook builds its prompt from the request payload, so with
 | a secret of 32+ characters (`bearer` / HMAC) | skips the webhook |
 | its own `permission_mode` | runs Claude in `default` (prompt on stdin with the control channel, never the `-p` path), Codex in `safe`, Antigravity in Workspace, instead of the chat's or `untether.toml`'s mode; nobody is there to approve, so prompts are denied ([#835](https://github.com/littlebearapps/untether/issues/835)) |
 | its own `allowed_tools` | pre-approves no Claude tools (`[engines.claude] allowed_tools` and the default `Bash,Read,Edit,Write` aren't sent) |
+| `allow_unsafe_permission_mode = true`, on any engine other than Claude, Codex or Antigravity (Pi, OpenCode, the deprecated Gemini CLI and AMP, plugin engines) | skips a webhook that names such an engine, and refuses each run of one whose project's default engine is one (WARNING `trigger.webhook.no_approval_engine_refused` and a ⏹ notice in the chat; an engine that can't be resolved or a notice that fails still refuses): none has a safe mode Untether can apply ([#1597](https://github.com/littlebearapps/untether/issues/1597)) |
 
 Skipped webhooks are reported like any invalid entry (ERROR
 `triggers.trigger_invalid` and a Telegram notice). A webhook can still opt
 into a mode that skips approvals with its own `permission_mode` plus
-`allow_unsafe_permission_mode = true`.
+`allow_unsafe_permission_mode = true`, and run on an engine without a safe
+mode with an explicit `engine` plus `allow_unsafe_permission_mode = true`.
+
+In either mode the trigger audit warns `trigger.webhook.no_approval_engine` for
+a webhook on an engine without a safe mode and without the opt-in, and
+(compat only)
+`trigger.webhook.inherits_full_auto` for a Codex webhook with no mode of its
+own in a chat set to Full auto ([#1597](https://github.com/littlebearapps/untether/issues/1597)).
 
 `"compat"` (the default in 0.36.x) changes nothing, but logs WARNING
 `trigger.webhook.strict_defaults_change` (`webhook_id`, `changes`,

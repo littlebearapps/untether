@@ -445,7 +445,9 @@ needs `allow_unsafe_permission_mode = true`. With `webhook_defaults =
 "strict"`, a webhook without its own mode runs in one that asks (Claude
 `default`, Codex `safe`, Antigravity Workspace) and pre-approves no Claude
 tools; one without a `project` or with a secret under 32 characters is
-skipped. Until you set it, Untether warns once about each webhook that strict
+skipped, and so is a webhook on any engine other than Claude, Codex or Antigravity (Pi, OpenCode, the deprecated Gemini CLI and AMP, plugin engines)
+unless it sets `engine` and `allow_unsafe_permission_mode = true`
+([#1597](https://github.com/littlebearapps/untether/issues/1597)). Until you set it, Untether warns once about each webhook that strict
 would change ([#1118](https://github.com/littlebearapps/untether/issues/1118)).
 See [Webhook safe defaults](../reference/triggers/triggers.md#webhook-safe-defaults).
 
