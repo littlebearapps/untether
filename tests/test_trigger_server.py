@@ -1575,3 +1575,124 @@ async def test_1119_missing_or_bad_header_falls_back_to_shared_loopback():
             "/hooks/a", headers=_GOOD | {"CF-Connecting-IP": "garbage"}, json={}
         )
         assert resp.status == 202
+
+
+# ── #1584: multipart honours on_conflict, subpaths, directory targets ──
+
+
+def _mp_body(filename: str, data: str = "ATTACKER", fields: dict | None = None):
+    b = "B1584"
+    parts = [
+        f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+        for k, v in (fields or {}).items()
+    ]
+    parts.append(
+        f'--{b}\r\nContent-Disposition: form-data; name="f"; filename="{filename}"'
+        f"\r\nContent-Type: text/plain\r\n\r\n{data}\r\n--{b}--\r\n"
+    )
+    return "".join(parts).encode(), f"multipart/form-data; boundary={b}"
+
+
+def _mp_webhook(dest: str, **extra):
+    from untether.triggers.settings import WebhookConfig
+
+    return WebhookConfig(
+        id="m",
+        path="/m",
+        secret="x" * 40,
+        accept_multipart=True,
+        prompt_template="x",
+        file_destination=dest,
+        **extra,
+    )
+
+
+@pytest.mark.anyio
+async def test_1584_multipart_on_conflict_error_keeps_file(tmp_path):
+    from untether.triggers.server import _MultipartError, _parse_multipart
+
+    (tmp_path / "report.txt").write_text("ORIGINAL")
+    wh = _mp_webhook(str(tmp_path) + "/{{file.filename}}", on_conflict="error")
+    body, ct = _mp_body("report.txt")
+    with pytest.raises(_MultipartError) as exc:
+        await _parse_multipart(body, ct, wh)
+    assert exc.value.status == 400
+    # The caller learns the reason, never the server path.
+    assert exc.value.message == "file already exists"
+    assert (tmp_path / "report.txt").read_text() == "ORIGINAL"
+
+
+@pytest.mark.anyio
+async def test_1584_multipart_directory_target_is_400(tmp_path):
+    from untether.triggers.server import _MultipartError, _parse_multipart
+
+    wh = _mp_webhook(str(tmp_path) + "/{{file.filename}}")
+    body, ct = _mp_body(".")
+    with pytest.raises(_MultipartError) as exc:
+        await _parse_multipart(body, ct, wh)
+    assert exc.value.status == 400
+    assert str(tmp_path) not in exc.value.message
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_1584_multipart_form_field_cannot_pick_a_subpath(tmp_path):
+    from untether.triggers.server import _MultipartError, _parse_multipart
+
+    wh = _mp_webhook(str(tmp_path) + "/{{folder}}/{{file.filename}}")
+    body, ct = _mp_body("x.txt", fields={"folder": ".config/systemd/user"})
+    with pytest.raises(_MultipartError) as exc:
+        await _parse_multipart(body, ct, wh)
+    assert exc.value.status == 400
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_1584_multipart_agent_config_denied(tmp_path):
+    from untether.triggers.server import _MultipartError, _parse_multipart
+
+    wh = _mp_webhook(str(tmp_path) + "/{{file.filename}}")
+    body, ct = _mp_body("CLAUDE.md")
+    with pytest.raises(_MultipartError, match="deny glob"):
+        await _parse_multipart(body, ct, wh)
+    assert not (tmp_path / "CLAUDE.md").exists()
+
+
+@pytest.mark.anyio
+async def test_1584_json_saved_path_is_not_a_save(tmp_path):
+    """A JSON body claiming ``file.saved_path`` gets a real write, not a fake ok."""
+    target = tmp_path / "out.json"
+    settings = parse_trigger_config(
+        {
+            "enabled": True,
+            "webhooks": [
+                {
+                    "id": "fw",
+                    "path": "/hooks/fw",
+                    "auth": "bearer",
+                    "secret": "tok_123",
+                    "action": "file_write",
+                    "file_path": str(target),
+                    "notify_on_success": True,
+                }
+            ],
+        }
+    )
+    transport = FakeTransport()
+    dispatcher, _, _ = _make_dispatcher(transport=transport)
+    app = build_webhook_app(settings, dispatcher)
+    import asyncio
+
+    async with TestClient(TestServer(app)) as cl:
+        resp = await cl.post(
+            "/hooks/fw",
+            headers={"Authorization": "Bearer tok_123"},
+            json={"file": {"saved_path": "/etc/shadow"}},
+        )
+        assert resp.status == 202
+        for _ in range(50):
+            if target.exists():
+                break
+            await asyncio.sleep(0.02)
+    assert target.exists()
+    assert "/etc/shadow" not in str(transport.sent)

@@ -11,7 +11,12 @@ from aiohttp import streams, web
 from aiohttp.multipart import MultipartReader
 
 from ..logging import get_logger
-from .actions import _deny_reason, _resolve_file_path
+from .actions import (
+    _resolve_file_path,
+    _write_atomic,
+    _write_deny_reason,
+    _WriteRefused,
+)
 from .auth import verify_auth
 from .dispatcher import TriggerDispatcher
 from .manager import TriggerManager
@@ -232,7 +237,7 @@ async def _parse_multipart(
     import tempfile
     from pathlib import Path
 
-    from .templating import render_template_fields
+    from .templating import render_path_template
 
     form_fields: dict[str, str] = {}
     saved_path: str | None = None
@@ -266,7 +271,9 @@ async def _parse_multipart(
             if webhook.file_destination:
                 dest_template = webhook.file_destination
                 template_ctx = {**form_fields, "file": {"filename": safe_name}}
-                dest_str = render_template_fields(dest_template, template_ctx)
+                dest_str = render_path_template(dest_template, template_ctx)
+                if dest_str is None:
+                    raise _MultipartError(400, "invalid file destination path")
             else:
                 # No destination configured — use the platform temp dir rather
                 # than a hardcoded /tmp (portable across macOS/Linux; avoids
@@ -279,23 +286,33 @@ async def _parse_multipart(
             if target is None:
                 raise _MultipartError(400, "invalid file destination path")
 
-            reason = _deny_reason(target)
+            reason = _write_deny_reason(target)
             if reason is not None:
                 raise _MultipartError(
                     400, f"file destination blocked by deny glob: {reason}"
                 )
 
-            # Atomic write.
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                delete=False,
-                dir=target.parent,
-                prefix=".untether-upload-",
-            ) as handle:
-                handle.write(file_data)
-                temp_name = handle.name
-            Path(temp_name).replace(target)
+            # #1584: honours on_conflict; a directory target is a 400.
+            try:
+                target = _write_atomic(
+                    target, file_data, webhook.on_conflict, ".untether-upload-"
+                )
+            except _WriteRefused as exc:
+                # The caller gets the reason only, never the path.
+                logger.warning(
+                    "triggers.multipart.save_refused",
+                    webhook_id=webhook.id,
+                    detail=str(exc),
+                )
+                raise _MultipartError(400, exc.reason) from None
+            except OSError as exc:
+                logger.error(
+                    "triggers.multipart.save_failed",
+                    webhook_id=webhook.id,
+                    path=str(target),
+                    error=str(exc),
+                )
+                raise _MultipartError(500, "file save failed") from None
             saved_path = str(target)
 
             logger.info(
@@ -619,7 +636,9 @@ def build_webhook_app(
         # Non-agent actions.
         async def _run_action() -> None:
             try:
-                await dispatcher.dispatch_action(webhook, payload, raw_body)
+                await dispatcher.dispatch_action(
+                    webhook, payload, raw_body, saved_path=file_saved_path
+                )
             except Exception:
                 logger.exception(
                     "triggers.webhook.dispatch_failed",

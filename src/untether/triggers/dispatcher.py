@@ -321,8 +321,12 @@ class TriggerDispatcher:
         webhook: WebhookConfig,
         payload: dict[str, Any],
         raw_body: bytes,
+        saved_path: str | None = None,
     ) -> None:
-        """Execute a non-agent webhook action (file_write, http_forward, notify_only)."""
+        """Execute a non-agent webhook action (file_write, http_forward, notify_only).
+
+        *saved_path* is the server-set path of a multipart upload (#1584).
+        """
         from .actions import (
             execute_file_write,
             execute_http_forward,
@@ -339,7 +343,9 @@ class TriggerDispatcher:
         )
 
         if action == "file_write":
-            ok, msg = await execute_file_write(webhook, payload, raw_body)
+            ok, msg = await execute_file_write(
+                webhook, payload, raw_body, saved_path=saved_path
+            )
         elif action == "http_forward":
             ok, msg = await execute_http_forward(webhook, payload, raw_body)
         elif action == "notify_only":
