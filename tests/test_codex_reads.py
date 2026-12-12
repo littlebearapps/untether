@@ -152,7 +152,8 @@ async def test_one_spawn_answers_every_catalogue_read(
     assert "thread/start" not in methods and "turn/start" not in methods
     assert catalogue.default_model == "gpt-6.2-sol"
     assert catalogue.config == reads.ConfigInfo("gpt-6.1-sol", "low", None)
-    assert catalogue.models["gpt-6.1-sol"].levels == reads.CODEX_REASONING_VOCAB
+    # The 0.171.0 fixture predates `persistent` (#1664).
+    assert catalogue.models["gpt-6.1-sol"].levels == reads.CODEX_REASONING_VOCAB[:6]
     assert "ultra" not in catalogue.models["gpt-6-luna"].levels
     assert catalogue.models["gpt-6-luna"].default_level == "medium"
     assert catalogue.models["gpt-reserve"].hidden
@@ -466,9 +467,29 @@ async def test_peeks_after_a_catalogue_read(
     assert reads.peek_effective_model(cmd, "/proj") == "gpt-6.1-sol"
     assert reads.peek_effective_model(cmd, None) == "gpt-6.1-sol"
     assert reads.peek_effective_model(cmd, "/elsewhere") is None
-    assert reads.peek_levels(cmd, None) == reads.CODEX_REASONING_VOCAB
+    assert reads.peek_levels(cmd, None) == reads.CODEX_REASONING_VOCAB[:6]
     assert reads.peek_levels(cmd, "gpt-6-luna") == reads.CODEX_REASONING_VOCAB[:5]
     assert reads.peek_levels(cmd, "no-such-model") is None
+
+
+def test_persistent_level_is_kept_in_codex_order() -> None:
+    """#1664: codex-cli 0.177.3 lists `persistent` after ultra on
+    gpt-6.3-astra; it gets a button instead of being dropped as unknown."""
+    efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+    listed = {
+        "data": [
+            {
+                "id": "gpt-6.3-astra",
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": e, "description": f"{e} text"}
+                    for e in reversed(efforts)
+                ],
+            }
+        ]
+    }
+    info = reads.parse_catalogue({"model/list": listed}).models["gpt-6.3-astra"]
+    assert info.levels == tuple(efforts)
+    assert info.descriptions["persistent"] == "persistent text"
 
 
 def test_effective_model_falls_back_to_is_default() -> None:

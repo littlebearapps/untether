@@ -18,6 +18,7 @@ from ..config import (
     write_config,
 )
 from ..config_migrations import migrate_config
+from ..logging import SECRET_KEY_NAME_RE
 from ..settings import UntetherSettings, validate_settings_data
 from ..utils.error_display import redact_error_secrets
 
@@ -33,12 +34,6 @@ _SHOW_SECRETS_OPTION = typer.Option(
     False,
     "--show-secrets",
     help="Print secret values (tokens, keys, passwords) instead of masking them.",
-)
-# #1268: a leaf key that holds a credential (bot_token, *_api_key, webhook
-# `secret`, env names like GITHUB_TOKEN). `max_tokens` is a count, not a match.
-_SECRET_KEY_RE = re.compile(
-    r"(?i)(?:^|[_-])(?:token|secret|password|passwd|apikey|credentials?)(?:$|[_-])"
-    r"|(?:api|private|access)[_-]?key"
 )
 
 
@@ -73,9 +68,11 @@ _HEADER_KEY_RE = re.compile(r"(?i)headers|authorization")
 
 
 def _secret_key(key: str) -> bool:
+    """#1268: a leaf key holding a credential (``SECRET_KEY_NAME_RE``, shared
+    with the log redactor, #1599), or anything under a headers table."""
     segments = [s for s in re.split(r"[.\[\]]", key) if s]
     return bool(segments) and (
-        bool(_SECRET_KEY_RE.search(segments[-1]))
+        bool(SECRET_KEY_NAME_RE.search(segments[-1]))
         or any(_HEADER_KEY_RE.search(s) for s in segments)
     )
 

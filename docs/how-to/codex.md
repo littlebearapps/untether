@@ -50,6 +50,10 @@ Codex signs in through its own CLI, and Untether never sees your password or tok
   the code could redeem it and take over the host's Codex sign-in. When `admin_user_ids` is set, only those users can
   run it. `codex login` gets the same filtered environment as Codex runs, not Untether's whole service environment
   ([#1582](https://github.com/littlebearapps/untether/issues/1582)).
+  If Codex is already signed in, Untether asks first: Codex deletes the current sign-in as soon as the flow starts,
+  for every chat and instance on the host. Send `/auth codex confirm` to go ahead. Untether keeps a private copy of
+  `auth.json` and puts it back if the new sign-in doesn't finish (it fails, times out or is stopped); if the bot
+  restarts mid-flow, the next `/auth codex` puts it back ([#1655](https://github.com/littlebearapps/untether/issues/1655)).
 - **API key.** Codex reads `CODEX_API_KEY` (and its other `CODEX_*` settings) from Untether's environment. Untether
   passes Codex only an allowlist of environment variables: if your own Codex config reads a key under another name
   (a provider `env_key`, an MCP `env_vars` entry), add that name to `[security] env_extra_allow`.
@@ -198,7 +202,8 @@ Exec reports neither context use nor compactions, and `/compact` reaches the mod
 
 - **Model.** `/model set <id>` sets the chat's model; `/model clear` goes back to your Codex config's model.
 - **Reasoning.** `/config` → **Reasoning** lists the levels the chat's model supports, with Codex's own description
-  of each. Some models add `max` and `ultra` (Codex may start sub-agents). See
+  of each. Some models add `max` and `ultra` (Codex may start sub-agents), and GPT-6.3 Astra adds
+  `persistent` (Codex keeps working on long tasks, so a run can go on for hours). See
   [Model & reasoning → Codex](model-reasoning.md#codex-reasoning).
 - **Web search.** `/config` → **🌐 Web search** sets Codex default, Live or Off for the chat. Off stops only Codex's
   own search; a ChatGPT app connected to Codex may still reach the web.

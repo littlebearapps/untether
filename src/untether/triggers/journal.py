@@ -17,7 +17,7 @@ from typing import Any
 
 from ..context import RunContext
 from ..logging import get_logger
-from ..utils.error_display import redact_url_secrets
+from ..utils.error_display import redact_error_secrets
 
 logger = get_logger(__name__)
 
@@ -99,7 +99,7 @@ def record_run(
         "finished_at": round(finished, 3),
         "outcome": outcome,
         "ok": ok,
-        "error": redact_url_secrets(error)[:500] if error else None,
+        "error": redact_error_secrets(error)[:500] if error else None,
         "num_turns": usage.get("num_turns"),
         "cost_usd": usage.get("total_cost_usd"),
         "rate_limit_count": throttle.get("rate_limit_count", 0),
@@ -108,7 +108,7 @@ def record_run(
         "api_retry_total_s": throttle.get("api_retry_total_s", 0.0),
         "rejected": bool(throttle.get("rejected", False)),
         "quiet": quiet,
-        "quiet_line": redact_url_secrets(quiet_line)[:200] if quiet_line else None,
+        "quiet_line": redact_error_secrets(quiet_line)[:200] if quiet_line else None,
     }
     try:
         _append(_path, json.dumps(record, separators=(",", ":")) + "\n")

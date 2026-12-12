@@ -326,6 +326,7 @@ def test_codex_reasoning_levels_exclude_minimal() -> None:
         "xhigh",
         "max",
         "ultra",
+        "persistent",  # #1664: codex-cli 0.177.3, gpt-6.3-astra
     )
 
 

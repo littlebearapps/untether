@@ -2326,6 +2326,61 @@ class TestCodexReasoningCatalogue:
         assert "config:rs:max" in _buttons_data(msg)
 
     @pytest.mark.anyio
+    async def test_model_with_persistent_shows_it_and_the_tap_saves(
+        self, tmp_path, monkeypatch
+    ):
+        """#1664: codex-cli 0.177.3's gpt-6.3-astra lists `persistent` after
+        ultra; it gets a seventh button, Codex's description plus Untether's
+        note, and the tap is saved (refused on a model without it)."""
+        from tests.test_codex_reads import fixture_catalogue, seed_catalogue
+        from untether.runners import codex_reads
+        from untether.telegram.chat_prefs import shared_prefs_store
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        astra = codex_reads.ModelInfo(
+            levels=codex_reads.CODEX_REASONING_VOCAB,
+            descriptions={"persistent": "Keep working on long-running tasks"},
+            default_level="low",
+        )
+        prefs = shared_prefs_store(tmp_path / "prefs.json")
+        await prefs.set_engine_override(
+            123, "codex", EngineOverrides(model="gpt-6.3-astra")
+        )
+        ctx = _codex_page_ctx(tmp_path, monkeypatch)
+
+        async def get_catalogue(runner, cwd, *, max_age_s=None):
+            catalogue = fixture_catalogue()
+            catalogue.models["gpt-6.3-astra"] = astra
+            return catalogue
+
+        monkeypatch.setattr(codex_reads, "get_catalogue", get_catalogue)
+        await ConfigCommand().handle(ctx)
+        msg = _last_edit_msg(ctx)
+        assert (
+            "• <b>persistent</b> — Keep working on long-running tasks"
+            " (a run can go on for hours)" in msg.text
+        )
+        assert _buttons_data(msg)[6] == "config:rs:per"
+
+        seed_catalogue().models["gpt-6.3-astra"] = astra
+        tap = _make_ctx(
+            args_text="rs:per",
+            text="config:rs:per",
+            config_path=tmp_path / "prefs.json",
+            default_engine="codex",
+        )
+        await ConfigCommand().handle(tap)
+        override = await prefs.get_engine_override(123, "codex")
+        assert override is not None and override.reasoning == "persistent"
+        await prefs.set_engine_override(
+            123, "codex", EngineOverrides(model="gpt-6.1-sol")
+        )
+        await ConfigCommand().handle(tap)
+        override = await prefs.get_engine_override(123, "codex")
+        assert override is not None and override.reasoning is None
+        assert ConfigCommand.early_answer_toast("rs:per") == "Reasoning: persistent"
+
+    @pytest.mark.anyio
     async def test_read_failure_falls_back_to_the_usual_four(
         self, tmp_path, monkeypatch
     ):

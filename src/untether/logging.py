@@ -12,15 +12,41 @@ from typing import Any, TextIO, cast
 import structlog
 from structlog.types import Processor
 
-TELEGRAM_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
-TELEGRAM_BARE_TOKEN_RE = re.compile(r"\b\d+:[A-Za-z0-9_-]{10,}\b")
-# Common API key patterns (OpenAI, GitHub, generic bearer tokens).
-# #213: sk-proj-... is the project-key variant; underscore/hyphen permitted
-# (so the generic sk- pattern with [A-Za-z0-9] alone misses them). Match
-# project keys first so the generic OPENAI_KEY_RE doesn't partially redact.
-OPENAI_PROJECT_KEY_RE = re.compile(r"\bsk-proj-[A-Za-z0-9_-]{20,}\b")
-OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")
-GITHUB_TOKEN_RE = re.compile(r"\b(ghp_|ghs_|gho_|github_pat_)[A-Za-z0-9_]{10,}\b")
+# #1599: this module holds the ONE credential pattern set. ``redact_secrets``
+# runs it for the log redactor (``_redact_text``) and for the card / export
+# redactor (``utils.error_display.redact_error_secrets``); each keeps its own
+# URL pass and its own markers. Add a new shape here, never in one of them.
+#
+# ``%3A`` is a URL-encoded ``:`` (a bot token quoted inside a URL).
+TELEGRAM_TOKEN_RE = re.compile(r"bot\d+(?::|%3[Aa])[A-Za-z0-9_-]+")
+TELEGRAM_BARE_TOKEN_RE = re.compile(r"\b\d+(?::|%3[Aa])[A-Za-z0-9_-]{10,}\b")
+# On a card, six digits or more: a bot id, not a ``file.py:123:`` line number.
+# The secret part has a token's length (35 characters; Telegram's own docs
+# example has 34), so ``1735689600:1735689700:…`` (epoch-like numbers) is kept.
+_TELEGRAM_BARE_CARD_RE = re.compile(
+    r"\b\d{6,}(?::|%3[Aa])[A-Za-z0-9_-]{30,40}(?![A-Za-z0-9_-])"
+)
+# ``sk-…``: OpenAI classic and project keys (#213), Anthropic ``sk-ant-api03-``
+# / ``sk-ant-oat01-``, OpenRouter ``sk-or-v1-`` and any other ``sk-<vendor>-``
+# key (#1599: the hyphen after ``sk-ant`` used to end the match). Any left
+# context (``=``, ``%3D``, a newline) except a hyphenated id (``task-sk-…``).
+# A hyphenated tail must be 20+ characters, so ``sk-learn-model-version-123``
+# is kept.
+OPENAI_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9]-)sk-(?:[A-Za-z0-9_]+-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_]{16,}\b)"
+)
+# Cards keep their old, wider ``sk-`` match (any case, any 16+ run), and also
+# after a URL-encoded ``=``.
+_OPENAI_KEY_CARD_RE = re.compile(r"(?i)(?:\b|(?<=%3[Dd]))sk-[A-Za-z0-9_-]{16,}")
+# Vendor token prefixes: GitHub, Groq, GitLab, Slack, npm, AWS access key ids.
+GITHUB_TOKEN_RE = re.compile(
+    r"\b(?:(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{10,}"
+    r"|gsk_[A-Za-z0-9]{20,}"
+    r"|glpat-[A-Za-z0-9_-]{20,}"
+    r"|xox[abposr]-[A-Za-z0-9-]{10,}"
+    r"|npm_[A-Za-z0-9]{30,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16})\b"
+)
 # #800: generic credential shapes, run after the vendor-specific patterns
 # above so their more precise markers win. A JWT is a base64url JSON object
 # (``eyJ`` = ``{"``); 10+ chars after the prefix never occurs in prose, and
@@ -34,16 +60,53 @@ AUTHORIZATION_RE = re.compile(
 )
 # A bare ``Bearer <credential>`` (no Authorization prefix).
 BEARER_RE = re.compile(r"(?i)\b(bearer(?:\s+|\s*[:=]\s*))([A-Za-z0-9._~+/=-]+)")
+# #1599: ``--api-key <value>`` / ``--auth-token <value>`` on a command line.
+CLI_FLAG_RE = re.compile(
+    r"(?i)(?<![\w-])(--(?:[a-z0-9]+-){0,4}"
+    r"(?:api-?key|access-?key|token|secret|password|passwd)\s+)"
+    r"([^\s\"'-][^\s\"']*)"
+)
 # ``api_key=…`` / ``token: …`` / ``client_secret='…'`` / ``"password": "…"``.
 # The lookbehind allows an ``_``/``-`` joined prefix (``GROQ_API_KEY=``,
 # ``access_token=``) but not a word run into the name, and the name must be
 # followed directly by the separator — so ``total_tokens=52000`` and
 # ``token_count=3`` never match.
-KEY_VALUE_RE = re.compile(
+_KEY_NAME_SEP = (
     r"(?i)(?<![A-Za-z0-9])"
-    r"(api[-_]?key|token|secret|password|passwd)"
+    r"(api[-_]?key|access[-_]?key|private[-_]?key"
+    r"|(?:access|refresh|id|auth|session)?[-_]?token"
+    r"|secret(?:[-_]?(?:access[-_]?)?key)?|password|passwd)"
     r"([\"']?\s*([=:])\s*[\"']?)"
-    r"([^\s\"',;&}\])]+)"
+)
+KEY_VALUE_RE = re.compile(_KEY_NAME_SEP + r"([^\s\"',;&}\])]+)")
+# Cards keep their wider value (#1599): ``;``, ``&``, ``)`` and a lone ``[``
+# stay inside it, and so does a whole short ``[...]`` marker an earlier pass
+# wrote (a URL's ``?a=[REDACTED]``), so no stray ``]`` is left behind.
+_KEY_VALUE_CARD_RE = re.compile(
+    _KEY_NAME_SEP + r"((?:\[[^\s\[\]]{0,40}\]|[^\s\"',}\]])+)"
+)
+# The log's by-key rule is the union of ``SECRET_KEY_NAME_RE`` and this
+# end-anchored rule for camelCase or any separator (``clientSecret``,
+# ``githubToken``, ``Proxy-Authorization``), minus the descriptor keys below,
+# known to hold no credential: their values still get the pattern pass.
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9]|(?<=[a-z0-9])(?=[A-Z]))"
+    r"(?i:token|secret|password|passwd|api[_-]?key|private[_-]?key"
+    r"|access[_-]?key|credentials?|authorization)$"
+)
+_BY_KEY_EXEMPT = frozenset(
+    {
+        "token_source",
+        "token_delta_source",
+        "token_engine",
+        "token_fingerprint",
+        "token_len",
+        "token_count",
+        "credentials_path",
+        "credentials_file",
+        "private_key_path",
+        "resume_token",
+    }
 )
 # #841: credentials in a URL's userinfo (``scheme://user:pass@host``).
 # Anchored on ``://`` (no scheme backtracking) and greedy to the LAST ``@``
@@ -63,9 +126,21 @@ URL_USERINFO_RE = re.compile(
 # ``&code=`` were not). A whole URL is matched in one greedy run (bounded
 # scheme, the same shape as ``runner._URL_RE``), so the scan stays linear.
 URL_RE = re.compile(r"[a-z][a-z0-9+.-]{1,20}://[^\s\"'<>\\]*", re.IGNORECASE)
+# #1268 / #1599: a key NAME that holds a credential (``bot_token``,
+# ``*_api_key``, ``accessToken``, ``secretAccessKey``, env names like
+# ``GITHUB_TOKEN``) — used to mask dict values by key, in logs (minus
+# ``_BY_KEY_EXEMPT``) and in ``untether config``. ``max_tokens`` is a count,
+# not a match.
+SECRET_KEY_NAME_RE = re.compile(
+    r"(?i)(?:^|[_-])(?:access|refresh|id|auth|session)?"
+    r"(?:token|secret|password|passwd|apikey|credentials?)(?:$|[_-])"
+    r"|(?:api|private|access)[_-]?key"
+)
 _REDACTED = "[REDACTED]"
 # Values that are clearly not credentials (``secret=None``, ``token=true``).
 _NON_SECRET_VALUES = frozenset({"none", "null", "true", "false", "***"})
+# Markers a redactor already wrote: log, card and agy (``[redacted]``).
+_MARKERS = ("[REDACTED", "[secret", "[redacted")
 
 _LEVELS: dict[str, int] = {
     "debug": 10,
@@ -127,41 +202,89 @@ def _looks_like_credential(value: str) -> bool:
     A real credential has a digit or punctuation, or is long; a short
     all-letter word (``bearer token expired``, ``token: expired``) is prose.
     """
-    if value.startswith("[REDACTED"):
+    if value.startswith(_MARKERS):
         return False
     return not (value.isalpha() and len(value) < 16)
 
 
-def _redact_authorization(match: re.Match[str]) -> str:
+def _redact_authorization(match: re.Match[str], marker: str) -> str:
     prefix, scheme, value = match.group(1), match.group(2), match.group(3)
-    if value.startswith("[REDACTED"):
+    if value.startswith(_MARKERS):
         return match.group(0)
     # With an explicit scheme the value is a credential by construction;
     # without one (``Authorization: failed``) fall back to the heuristic.
     if scheme is None and not _looks_like_credential(value):
         return match.group(0)
-    return f"{prefix}{scheme or ''}{_REDACTED}"
+    return f"{prefix}{scheme or ''}{marker}"
 
 
-def _redact_bearer(match: re.Match[str]) -> str:
+def _redact_flag_or_bearer(match: re.Match[str], marker: str) -> str:
     if not _looks_like_credential(match.group(2)):
         return match.group(0)
-    return f"{match.group(1)}{_REDACTED}"
+    return f"{match.group(1)}{marker}"
 
 
-def _redact_key_value(match: re.Match[str]) -> str:
-    name, sep, sep_char, value = match.groups()
-    lowered = value.lower()
-    if (
-        value.startswith("[REDACTED")
-        or lowered in _NON_SECRET_VALUES
-        or value.isdigit()  # ``max_token=4096`` is a count, not a secret
+def _redact_card_bearer(match: re.Match[str], marker: str) -> str:
+    # A card masks any 8+ character bearer value, as it always did.
+    value = match.group(2)
+    if value.startswith(_MARKERS) or (
+        len(value) < 8 and not _looks_like_credential(value)
     ):
         return match.group(0)
-    # ``name=value`` is an assignment; ``name: value`` may be prose.
-    if sep_char == ":" and not _looks_like_credential(value):
+    return f"{match.group(1)}{marker}"
+
+
+def _redact_key_value(match: re.Match[str], marker: str, *, card: bool) -> str:
+    name, sep, sep_char, value = match.groups()
+    # A count (``input_token=1234``, ``max_token=4096``): digits under a bare
+    # ``token`` joined to a word before it. ``token=``, ``auth_token=`` and
+    # ``password=`` digits are still masked.
+    count = (
+        value.isdigit()
+        and name.lower() == "token"
+        and match.start() > 0
+        and match.string[match.start() - 1] in "_-"
+    )
+    if value.startswith(_MARKERS) or count:
         return match.group(0)
-    return f"{name}{sep}{_REDACTED}"
+    if card:
+        # Cards mask every match, as they always did (#1599).
+        return f"{name}{sep}{marker}"
+    # ``name=value`` is an assignment; ``name: value`` may be prose.
+    if value.lower() in _NON_SECRET_VALUES or (
+        sep_char == ":" and not _looks_like_credential(value)
+    ):
+        return match.group(0)
+    return f"{name}{sep}{marker}"
+
+
+def redact_secrets(text: str, *, marker: str | None = None) -> str:
+    """#1599: mask every credential shape in *text* \N{EM DASH} the one
+    pattern set shared by the log and card / export redactors. URLs are left
+    to the caller (each has its own query policy). ``marker=None`` writes the
+    log markers (``[REDACTED_KEY]``, ``bot[REDACTED]``…); any other value
+    replaces every secret with that one marker and is the stricter card mode:
+    every ``name: value`` / ``name=value`` match is masked (no prose
+    heuristic), its value runs to whitespace, a quote, ``,``, ``}`` or ``]``,
+    and any 8+ character bearer value is masked."""
+    card = marker is not None
+    m = marker or _REDACTED
+    text = TELEGRAM_TOKEN_RE.sub(f"bot{m}" if marker is None else m, text)
+    bare = _TELEGRAM_BARE_CARD_RE if card else TELEGRAM_BARE_TOKEN_RE
+    text = bare.sub(marker or "[REDACTED_TOKEN]", text)
+    text = (_OPENAI_KEY_CARD_RE if card else OPENAI_KEY_RE).sub(
+        marker or "[REDACTED_KEY]", text
+    )
+    text = GITHUB_TOKEN_RE.sub(marker or "[REDACTED_TOKEN]", text)
+    # #800: generic shapes — MCP header tokens and JWTs in process cmdlines,
+    # ``key=value`` credentials in URLs / stderr excerpts.
+    text = JWT_RE.sub(marker or "[REDACTED_JWT]", text)
+    text = AUTHORIZATION_RE.sub(lambda x: _redact_authorization(x, m), text)
+    bearer = _redact_card_bearer if card else _redact_flag_or_bearer
+    text = BEARER_RE.sub(lambda x: bearer(x, m), text)
+    text = CLI_FLAG_RE.sub(lambda x: _redact_flag_or_bearer(x, m), text)
+    pairs = _KEY_VALUE_CARD_RE if card else KEY_VALUE_RE
+    return pairs.sub(lambda x: _redact_key_value(x, m, card=card), text)
 
 
 def _redact_query_value(value: str) -> str:
@@ -201,17 +324,24 @@ def _redact_text(value: str) -> str:
         redacted = URL_USERINFO_RE.sub("://[REDACTED]@", redacted)
         if "?" in redacted:
             redacted = URL_RE.sub(_redact_url_query, redacted)
-    redacted = TELEGRAM_TOKEN_RE.sub("bot[REDACTED]", redacted)
-    redacted = TELEGRAM_BARE_TOKEN_RE.sub("[REDACTED_TOKEN]", redacted)
-    redacted = OPENAI_PROJECT_KEY_RE.sub("[REDACTED_KEY]", redacted)
-    redacted = OPENAI_KEY_RE.sub("[REDACTED_KEY]", redacted)
-    redacted = GITHUB_TOKEN_RE.sub("[REDACTED_TOKEN]", redacted)
-    # #800: generic shapes — MCP header tokens and JWTs in process cmdlines,
-    # ``key=value`` credentials in URLs / stderr excerpts.
-    redacted = JWT_RE.sub("[REDACTED_JWT]", redacted)
-    redacted = AUTHORIZATION_RE.sub(_redact_authorization, redacted)
-    redacted = BEARER_RE.sub(_redact_bearer, redacted)
-    return KEY_VALUE_RE.sub(_redact_key_value, redacted)
+    return redact_secrets(redacted)
+
+
+def _secret_by_key(key: Any, value: Any) -> bool:
+    """#1599: a string under a credential-named key (``{"api_key": "x"}``)
+    is masked whole, whatever its shape."""
+    if not isinstance(key, str) or not isinstance(value, (str, bytes, bytearray)):
+        return False
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8", errors="replace")
+    return bool(
+        value
+        and key.lower() not in _BY_KEY_EXEMPT
+        and (SECRET_KEY_NAME_RE.search(key) or _CREDENTIAL_KEY_RE.search(key))
+        and not value.startswith(_MARKERS)
+        and value.lower() not in _NON_SECRET_VALUES
+        and not value.isdigit()
+    )
 
 
 def _redact_value(value: Any, memo: dict[int, Any]) -> Any:
@@ -219,6 +349,8 @@ def _redact_value(value: Any, memo: dict[int, Any]) -> Any:
         return _redact_text(value)
     if isinstance(value, (bytes, bytearray)):
         return _redact_text(value.decode("utf-8", errors="replace"))
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
     obj_id = id(value)
     if obj_id in memo:
         return memo[obj_id]
@@ -226,7 +358,9 @@ def _redact_value(value: Any, memo: dict[int, Any]) -> Any:
         redacted: dict[Any, Any] = {}
         memo[obj_id] = redacted
         for key, val in value.items():
-            redacted[key] = _redact_value(val, memo)
+            redacted[key] = (
+                _REDACTED if _secret_by_key(key, val) else _redact_value(val, memo)
+            )
         return redacted
     if isinstance(value, list):
         redacted_list: list[Any] = []
@@ -238,12 +372,19 @@ def _redact_value(value: Any, memo: dict[int, Any]) -> Any:
         memo[obj_id] = redacted_tuple
         redacted_tuple.extend(_redact_value(item, memo) for item in value)
         return tuple(redacted_tuple)
-    if isinstance(value, set):
+    if isinstance(value, (set, frozenset)):
         redacted_set: set[Any] = set()
         memo[obj_id] = redacted_set
         redacted_set.update(_redact_value(item, memo) for item in value)
-        return redacted_set
-    return value
+        return redacted_set if isinstance(value, set) else frozenset(redacted_set)
+    # #1599: any other object is rendered as text later (``str()`` in both
+    # renderers) — redact that text, and keep the object when it is clean.
+    try:
+        text = str(value)
+    except Exception:  # noqa: BLE001
+        return value
+    redacted_text = _redact_text(text)
+    return value if redacted_text == text else redacted_text
 
 
 def _redact_event_dict(

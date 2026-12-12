@@ -9647,7 +9647,7 @@ class TestLoopHookOwnership:
             f"No active Untether loop {token} in this session."
         )
         foreign = [e for e in logs if e["event"] == "loop.cron_delete_foreign_token"]
-        assert foreign and foreign[0]["token"] == token
+        assert foreign and foreign[0]["loop"] == token
         assert not [e for e in logs if e["event"] == "loop.cancelled"]
 
     @pytest.mark.usefixtures("_loop_on", "_set_chat", "_scheduler")

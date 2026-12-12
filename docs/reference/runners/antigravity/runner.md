@@ -318,9 +318,8 @@ case-folded at any depth (`_PROTECTED_DIR_NAMES` / `_PROTECTED_DIR_PAIRS` / `_PR
 `.vscode/`, `.devcontainer/`, `.github/workflows/`, `.github/actions/`; files `.mcp.json`, `opencode.json`,
 `opencode.jsonc`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`,
 `.pre-commit-config.yaml`, `lefthook.yml` / `.yaml` (and `.lefthook.*`, `lefthook-local.*`), `.envrc`, `mise.toml`,
-`.mise.toml`, `mise.local.toml`; the configured `files.outbox_dir` (from the project root); and the secret globs
-in `gate_policy._SECRET_GLOBS` (`.env*`, `.envrc`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.ssh/`, `.netrc`, `.npmrc`,
-`.pypirc`: Untether's default file deny globs before v0.36.3; the defaults [#1592](https://github.com/littlebearapps/untether/issues/1592) added are not in this copy). **Untether's own files**:
+`.mise.toml`, `mise.local.toml`; the configured `files.outbox_dir` (from the project root); and Untether's default
+file deny globs, derived from `settings.DEFAULT_DENY_GLOBS` so the two never drift ([#1663](https://github.com/littlebearapps/untether/issues/1663)): `.env*`, `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, SSH keys (`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `.ssh/`), `.netrc`, `.npmrc`, `.pypirc`, `.dev.vars`, `.aws/credentials`, `credentials.json`, `.git-credentials`, `.pgpass`. Your own `deny_globs` setting does not change this list. Known limits ([#1668](https://github.com/littlebearapps/untether/issues/1668)): the list gates edits only, so an in-project read of a protected or secret file is allowed without a card, and globs an operator adds to `deny_globs` get no card. **Untether's own files**:
 its package, venv, `sys.base_prefix`, the plugin folder, and this instance's config file and its folder.
 
 **Diff preview** ([#1090](https://github.com/littlebearapps/untether/issues/1090)): `/config` → **Diff preview** is
