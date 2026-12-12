@@ -229,10 +229,12 @@ async def execute_http_forward(
 
     for attempt in range(1, _FORWARD_MAX_RETRIES + 1):
         try:
-            # #1587: a whole-attempt deadline; httpx's timeout is per phase.
+            # #1587: a whole-attempt deadline (httpx's timeout is per phase),
+            # and the response body is never read: only its status matters.
             with anyio.fail_after(timeout):
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    resp = await client.request(
+                async with (
+                    httpx.AsyncClient(timeout=timeout) as client,
+                    client.stream(
                         method,
                         rendered_url,
                         content=raw_body,
@@ -241,7 +243,9 @@ async def execute_http_forward(
                             **rendered_headers,
                         },
                         follow_redirects=False,
-                    )
+                    ) as resp,
+                ):
+                    pass  # closing the stream discards the body unread
             if resp.status_code < 500:
                 if resp.status_code < 400:
                     logger.info(

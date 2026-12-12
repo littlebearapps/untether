@@ -16,6 +16,18 @@ from untether.triggers.fetch import (
 from untether.triggers.settings import CronFetchConfig
 
 
+def _stream_returning(resp):
+    """#1587: the code reads responses with ``client.stream(...)``."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import MagicMock
+
+    @asynccontextmanager
+    async def _cm(*_args, **_kwargs):
+        yield resp
+
+    return MagicMock(side_effect=_cm)
+
+
 def _make_fetch(**overrides) -> CronFetchConfig:
     defaults = {"type": "http_get", "url": "https://api.example.com/data"}
     defaults.update(overrides)
@@ -107,7 +119,7 @@ class TestFetchHTTP:
             patch("httpx.AsyncClient") as mock_cls,
         ):
             mock_client = AsyncMock()
-            mock_client.request = AsyncMock(return_value=mock_resp)
+            mock_client.stream = _stream_returning(mock_resp)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_cls.return_value = mock_client
@@ -149,7 +161,7 @@ class TestFetchHTTP:
             patch("httpx.AsyncClient") as mock_cls,
         ):
             mock_client = AsyncMock()
-            mock_client.request = AsyncMock(return_value=mock_resp)
+            mock_client.stream = _stream_returning(mock_resp)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_cls.return_value = mock_client
@@ -175,7 +187,7 @@ class TestFetchHTTP:
             patch("httpx.AsyncClient") as mock_cls,
         ):
             mock_client = AsyncMock()
-            mock_client.request = AsyncMock(return_value=mock_resp)
+            mock_client.stream = _stream_returning(mock_resp)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_cls.return_value = mock_client
@@ -185,7 +197,7 @@ class TestFetchHTTP:
         assert ok is True
         assert data == "result"
         # Verify POST method was used.
-        call_args = mock_client.request.call_args
+        call_args = mock_client.stream.call_args
         assert call_args[0][0] == "POST"
 
 
@@ -404,4 +416,53 @@ async def test_1587_dripping_server_fails_within_the_timeout() -> None:
     assert ok is False
     assert data is None
     assert "no complete response within 1s" in err
+    assert elapsed < 3
+
+
+async def _endless_server():
+    """Loopback server that answers 200 and streams 64 KB chunks forever."""
+    import asyncio
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def flood(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        try:
+            while True:
+                await resp.write(b"x" * 65536)
+                await asyncio.sleep(0.01)
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass
+        return resp
+
+    app = web.Application()
+    app.router.add_route("*", "/", flood)
+    server = TestServer(app)
+    await server.start_server()
+    return server
+
+
+@pytest.mark.anyio
+async def test_1587_fetch_stops_reading_past_max_bytes() -> None:
+    """The body is streamed and the read stops at ``max_bytes``, instead of
+    buffering everything (here: until the deadline) and checking after."""
+    import time
+
+    server = await _endless_server()
+    try:
+        fetch = _make_fetch(
+            url=str(server.make_url("/")), timeout_seconds=10, max_bytes=1024
+        )
+        start = time.monotonic()
+        with patch(
+            "untether.triggers.fetch.validate_url_with_dns", new_callable=AsyncMock
+        ):
+            ok, err, data = await execute_fetch(fetch)
+        elapsed = time.monotonic() - start
+    finally:
+        await server.close()
+    assert ok is False and data is None
+    assert "too large" in err and "max 1024" in err
     assert elapsed < 3

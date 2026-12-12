@@ -20,6 +20,18 @@ from untether.triggers.actions import (
 from untether.triggers.settings import WebhookConfig
 
 
+def _stream_returning(resp):
+    """#1587: the code reads responses with ``client.stream(...)``."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import MagicMock
+
+    @asynccontextmanager
+    async def _cm(*_args, **_kwargs):
+        yield resp
+
+    return MagicMock(side_effect=_cm)
+
+
 def _make_webhook(**overrides) -> WebhookConfig:
     """Build a WebhookConfig with sensible defaults for testing."""
     defaults = {
@@ -299,7 +311,7 @@ class TestExecuteHttpForward:
             patch("httpx.AsyncClient") as mock_client_cls,
         ):
             mock_client = AsyncMock()
-            mock_client.request = AsyncMock(return_value=mock_resp)
+            mock_client.stream = _stream_returning(mock_resp)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
@@ -346,7 +358,7 @@ class TestExecuteHttpForward:
             patch("httpx.AsyncClient") as mock_client_cls,
         ):
             mock_client = AsyncMock()
-            mock_client.request = AsyncMock(return_value=mock_resp)
+            mock_client.stream = _stream_returning(mock_resp)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
@@ -356,7 +368,7 @@ class TestExecuteHttpForward:
         assert ok is False
         assert "403" in msg
         # Should only be called once (no retry on 4xx).
-        mock_client.request.assert_called_once()
+        mock_client.stream.assert_called_once()
 
     @pytest.mark.anyio
     async def test_header_injection_rejected(self) -> None:
@@ -392,7 +404,7 @@ class TestExecuteHttpForward:
             patch("httpx.AsyncClient") as mock_client_cls,
         ):
             mock_client = AsyncMock()
-            mock_client.request = AsyncMock(return_value=mock_resp)
+            mock_client.stream = _stream_returning(mock_resp)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
@@ -469,14 +481,29 @@ async def test_file_write_templated_deep_git_path_denied(tmp_path: Path) -> None
 
 @pytest.mark.anyio
 async def test_1587_forward_to_dripping_server_has_a_deadline() -> None:
+    """The forward reads only the status line and headers, so the drip has
+    to be there: one byte every 0.2 s restarts httpx's read timer each time."""
+    import asyncio
     import time
 
-    from tests.test_trigger_fetch import _drip_server
+    async def drip(reader, writer):
+        try:
+            for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n":
+                writer.write(bytes([byte]))
+                await writer.drain()
+                await asyncio.sleep(0.2)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
 
-    server = await _drip_server()
+    server = await asyncio.start_server(drip, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
     try:
         wh = _make_webhook(
-            action="http_forward", file_path=None, forward_url=str(server.make_url("/"))
+            action="http_forward",
+            file_path=None,
+            forward_url=f"http://127.0.0.1:{port}/",
         )
         start = time.monotonic()
         with (
@@ -490,7 +517,36 @@ async def test_1587_forward_to_dripping_server_has_a_deadline() -> None:
             ok, msg = await execute_http_forward(wh, {}, b"{}")
         elapsed = time.monotonic() - start
     finally:
-        await server.close()
+        server.close()
     assert ok is False
     assert "no complete response within 1s" in msg
+    assert elapsed < 3
+
+
+@pytest.mark.anyio
+async def test_1587_forward_does_not_read_the_response_body() -> None:
+    """Only the status matters, so a huge (here endless) response body is
+    never read."""
+    import time
+
+    from tests.test_trigger_fetch import _endless_server
+
+    server = await _endless_server()
+    try:
+        wh = _make_webhook(
+            action="http_forward", file_path=None, forward_url=str(server.make_url("/"))
+        )
+        start = time.monotonic()
+        with (
+            patch(
+                "untether.triggers.actions.validate_url_with_dns",
+                new_callable=AsyncMock,
+            ),
+            patch("untether.triggers.actions._FORWARD_TIMEOUT", 10),
+        ):
+            ok, msg = await execute_http_forward(wh, {}, b"{}")
+        elapsed = time.monotonic() - start
+    finally:
+        await server.close()
+    assert ok is True and msg == "forwarded (200)"
     assert elapsed < 3

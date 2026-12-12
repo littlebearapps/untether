@@ -4,7 +4,7 @@
 
 ### fixes
 
-- **security(triggers):** a cron fetch's `timeout_seconds` and an `http_forward` attempt's 15 s now cap the whole request, so a server that sends its answer a byte at a time can no longer hold the request open (and, for a fetch, hold every cron behind it) with no limit [#1587](https://github.com/littlebearapps/untether/issues/1587)
+- **security(triggers):** a cron fetch's `timeout_seconds` and an `http_forward` attempt's 15 s now cap the whole request, so a server that sends its answer a byte at a time can no longer hold the request open (and, for a fetch, hold every cron behind it) with no limit; a fetch body is streamed and the read stops at `max_bytes` instead of buffering the whole response first, and `http_forward` never reads the response body, only its status [#1587](https://github.com/littlebearapps/untether/issues/1587)
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
 
 ## v0.36.2 (2026-12-10)
