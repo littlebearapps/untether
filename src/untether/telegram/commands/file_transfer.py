@@ -32,6 +32,7 @@ from ..files import (
     write_bytes_atomic,
     zip_directory,
 )
+from ..reply_context import neutralise_controls
 from ..topic_state import TopicStateStore
 from ..topics import _maybe_update_topic_context, _topic_key
 from ..types import TelegramDocument, TelegramIncomingMessage
@@ -740,7 +741,7 @@ async def _handle_file_get(
         return
     sent = await cfg.bot.send_document(
         chat_id=msg.chat_id,
-        filename=filename,
+        filename=neutralise_controls(filename),  # #1593: no bidi disguise
         content=payload,
         reply_to_message_id=msg.message_id,
         message_thread_id=msg.thread_id,

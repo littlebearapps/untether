@@ -1295,8 +1295,62 @@ async def test_deliver_neutralises_bidi_in_file_name(tmp_path: Path) -> None:
 def test_read_outbox_file_bounds(tmp_path: Path) -> None:
     f = tmp_path / "f.bin"
     f.write_bytes(b"12345")
-    assert od._read_outbox_file(f, 5) == b"12345"
-    assert od._read_outbox_file(f, 4) is None  # grew past the cap
+    key = od._dir_key(tmp_path)
+    assert od._read_outbox_file(tmp_path, "f.bin", key, 5) == b"12345"
+    assert od._read_outbox_file(tmp_path, "f.bin", key, 4) is None  # over the cap
+    assert od._read_outbox_file(tmp_path, "f.bin", None, 5) is None  # no scan key
+    assert od._read_outbox_file(tmp_path, "f.bin", (0, 0), 5) is None  # other dir
     f.write_bytes(b"")
-    assert od._read_outbox_file(f, 5) is None
-    assert od._read_outbox_file(tmp_path / "missing", 5) is None
+    assert od._read_outbox_file(tmp_path, "f.bin", key, 5) is None
+    assert od._read_outbox_file(tmp_path, "missing", key, 5) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("as_symlink", [True, False], ids=["symlink", "new-dir"])
+async def test_deliver_refuses_outbox_folder_swapped_after_scan(
+    tmp_path: Path, as_symlink: bool
+) -> None:
+    """#1593 follow-up: O_NOFOLLOW guards only the last path component, so
+    the outbox folder itself swapped after the scan (for a symlink to, or a
+    fresh directory holding, another ``b.txt``) must not be read or cleaned."""
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "b.txt").write_text("HOST SECRET")
+    (elsewhere / "a.txt").write_text("keep me")
+
+    def swap(path: Path) -> None:
+        outbox = path.parent
+        outbox.rename(outbox.with_name("moved-away"))
+        if as_symlink:
+            outbox.symlink_to(elsewhere, target_is_directory=True)
+        else:
+            outbox.mkdir()
+            (outbox / "b.txt").write_text("HOST SECRET")
+
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "a.txt").write_text("first")
+    (outbox / "b.txt").write_text("innocent")
+    sent: list = []
+
+    async def send_file(chat, thread, name, data, reply, caption):
+        sent.append((name, data))
+        if name == "a.txt":
+            swap(outbox / "b.txt")
+
+    result = await deliver_outbox_files(
+        send_file=send_file,
+        channel_id=1,
+        thread_id=None,
+        reply_to_msg_id=None,
+        run_root=tmp_path,
+        outbox_dir=".untether-outbox",
+        deny_globs=DENY_GLOBS,
+        max_download_bytes=MAX_BYTES,
+        max_files=10,
+        cleanup=True,
+    )
+    assert [name for name, _ in sent] == ["a.txt"]
+    assert ("b.txt", "changed after the scan") in result.skipped
+    # Cleanup never deletes through the swapped folder.
+    assert (elsewhere / "a.txt").read_text() == "keep me"
