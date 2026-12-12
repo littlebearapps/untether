@@ -7,9 +7,10 @@ own tools onto those shapes before calling it.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from ..markdown import backtick_fence, inline_code
+from ..markdown import backtick_fence, inline_code, visible_controls
 
 _MAX_PREVIEW_LINES = 8
 _MAX_LINE_LEN = 60
@@ -26,7 +27,7 @@ def _fenced(lines: list[str], info: str = "diff") -> str:
     # ``- x`` list items (an added line shown as removed) and the lines ran
     # together. A fenced block keeps them verbatim; the fence outruns any
     # backtick run in the content so it can't close early.
-    body = "\n".join(lines)
+    body = visible_controls("\n".join(lines))
     fence = backtick_fence(body, minimum=3)
     return f"{fence}{info}\n{body}\n{fence}"
 
@@ -34,7 +35,8 @@ def _fenced(lines: list[str], info: str = "diff") -> str:
 def format_command_preview(command: str, max_len: int = 1000) -> str:
     """The exact command an approval runs (#963): ``$ `cmd``` or a fenced
     block, cut only past *max_len* with the cut said out loud."""
-    command = command.strip("\n")
+    # Escape before the cut: a Cf character grows six-fold (#1586 review).
+    command = visible_controls(command.strip("\n"))
     if not command:
         return ""
     shown = command[:max_len]
@@ -112,15 +114,38 @@ def format_diff_preview(tool_name: str, tool_input: dict[str, Any]) -> str:
         return _fenced(lines)
 
     if tool_name == "Bash":
-        command = tool_input.get("command", "")
-        if not command:
-            return ""
-        shown = _truncate(command.strip("\n"), 200)
-        # #871: the command the user approves must survive Markdown: a
-        # single line becomes a backtick-safe code span; a multi-line
-        # command (heredoc, script) keeps its lines in a fenced block.
-        if len(shown.splitlines()) > 1:
-            return f"$\n{_fenced(shown.splitlines(), info='sh')}"
-        return f"$ {inline_code(shown)}"
+        return format_input_preview(tool_name, tool_input)
 
     return ""
+
+
+_INPUT_PREVIEW_MAX = 600
+# Answered on a card of their own.
+_NO_INPUT_DUMP = frozenset({"ExitPlanMode", "AskUserQuestion"})
+
+
+def format_input_preview(tool_name: str, tool_input: Any) -> str:
+    """What Approve allows, for a card with no diff preview (#1586).
+
+    Bash: the command with any cut stated (#963) and a sandbox opt-out
+    called out. Any other tool (Edit/Write too: the caller adds this only
+    when no diff was rendered): a bounded JSON dump of its input,
+    since Approve sends the whole input back unchanged.
+    """
+    if not isinstance(tool_input, dict) or not tool_input:
+        return ""
+    if tool_name == "Bash":
+        text = format_command_preview(str(tool_input.get("command") or ""))
+        if tool_input.get("dangerouslyDisableSandbox"):
+            text += "\n⚠️ runs outside the sandbox (dangerouslyDisableSandbox)"
+        return text.strip("\n")
+    if tool_name in _NO_INPUT_DUMP:
+        return ""
+    body = json.dumps(tool_input, ensure_ascii=False, indent=1, default=str)
+    # Escape before the cut so the stated count holds (#1586 review). Not
+    # redacted on purpose: the approver must see exactly what Approve runs.
+    body = visible_controls(body)
+    shown = body[:_INPUT_PREVIEW_MAX]
+    cut = len(body) - len(shown)
+    text = _fenced(shown.splitlines(), info="json")
+    return text + (f"\n…({cut} more characters not shown)" if cut else "")

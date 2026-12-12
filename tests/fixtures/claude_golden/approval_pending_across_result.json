@@ -316,7 +316,7 @@
         "agent_id": null,
         "answerable_by_text": false,
         "decision_reason": null,
-        "input_details": "(command=`touch notes.txt`)",
+        "input_details": "(command=`touch notes.txt`)\n$ `touch notes.txt`",
         "kind": "tool",
         "request_id": "req-bash-1",
         "session_id": "golden-session-1",
