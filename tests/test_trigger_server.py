@@ -823,16 +823,16 @@ async def test_906_failed_auth_is_rate_limited(monkeypatch):
         assert statuses[:3] == [401, 401, 401]
         assert set(statuses[3:]) == {429}
 
-        # Fail closed: while locked out, even the right secret is refused,
-        # so guessing can't continue past the limit.
-        assert (await cl.post("/hooks/a", headers=good, json={})).status == 429
+        # #1596: the right secret is still accepted from that address
+        # (it may be a SaaS egress IP shared with the real sender).
+        assert (await cl.post("/hooks/a", headers=good, json={})).status == 202
 
-        # The lockout is per webhook — another webhook still works.
+        # The budget is per webhook — another webhook still works.
         assert (await cl.post("/hooks/b", headers=good, json={})).status == 202
         import asyncio
 
         await asyncio.sleep(0)
-    assert len(transport.sent) == 1
+    assert len(transport.sent) == 2
 
 
 @pytest.mark.anyio
@@ -993,12 +993,14 @@ async def test_906_bad_auth_flood_locks_out_only_the_offending_address(monkeypat
         resp = await cl.post("/hooks/a", headers=_GOOD | sender, json={})
         assert resp.status == 202
 
-        # The offending address stays locked out even with the right secret,
-        # so it can't keep guessing past the limit.
-        resp = await cl.post("/hooks/a", headers=_GOOD | attacker, json={})
+        # #1596: the offending address's failures stay throttled, but a
+        # correct secret from it is accepted.
+        resp = await cl.post("/hooks/a", headers=_BAD | attacker, json={})
         assert resp.status == 429
+        resp = await cl.post("/hooks/a", headers=_GOOD | attacker, json={})
+        assert resp.status == 202
         await asyncio.sleep(0)
-    assert len(transport.sent) == 1
+    assert len(transport.sent) == 2
 
 
 @pytest.mark.anyio
@@ -1031,7 +1033,9 @@ async def test_906_concurrent_bad_auth_cannot_exceed_the_cap(monkeypatch):
             _release_later(),
         )
     statuses = sorted(r.status for r in resps)
-    assert checks[0] == 3, f"{checks[0]} credential checks for a cap of 3"
+    # #1596: every request gets its credential checked (a correct one must
+    # pass), but the burst still gets no more 401s than the cap.
+    assert checks[0] == 10
     assert statuses == [401] * 3 + [429] * 7
 
 
@@ -1073,15 +1077,17 @@ async def test_906_failed_auth_buckets_stay_bounded(monkeypatch):
         assert resp.status == 202
         assert len(auth_limiter._buckets) == 5
 
-        # An address that emptied its own bucket is still locked out.
-        for _ in range(2):
-            await cl.post(
+        # An address that emptied its own bucket gets 429 for a failure, and
+        # (#1596) its correct secret is accepted.
+        for _ in range(3):
+            resp = await cl.post(
                 "/hooks/a", headers=_BAD | {"X-Test-Remote": "203.0.113.0"}, json={}
             )
+        assert resp.status == 429
         resp = await cl.post(
             "/hooks/a", headers=_GOOD | {"X-Test-Remote": "203.0.113.0"}, json={}
         )
-        assert resp.status == 429
+        assert resp.status == 202
 
         # Once the tracked buckets have refilled they are dropped, and the
         # newcomer gets a budget of its own again.
@@ -1489,10 +1495,10 @@ async def test_1119_trusted_header_locks_out_one_client_behind_the_proxy():
                 for _ in range(4)
             ]
         assert statuses == [401, 401, 429, 429]
-        # Locked out even with the right secret…
+        # #1596: its right secret is accepted…
         resp = await cl.post("/hooks/a", headers=_GOOD | attacker, json={})
-        assert resp.status == 429
-        # …while another client behind the same proxy is not.
+        assert resp.status == 202
+        # …and another client behind the same proxy is never throttled.
         resp = await cl.post("/hooks/a", headers=_GOOD | sender, json={})
         assert resp.status == 202
     failed = [r for r in logs if r["event"] == "triggers.webhook.auth_failed"]
@@ -1575,3 +1581,75 @@ async def test_1119_missing_or_bad_header_falls_back_to_shared_loopback():
             "/hooks/a", headers=_GOOD | {"CF-Connecting-IP": "garbage"}, json={}
         )
         assert resp.status == 202
+
+
+@pytest.mark.anyio
+async def test_1596_shared_egress_address_cannot_lock_out_the_real_sender(
+    monkeypatch,
+):
+    """PoC: a tenant of the same SaaS sends failing deliveries from the shared
+    egress address; the real sender's correct secret from it must still work."""
+    _remote_from_test_header(monkeypatch)
+    dispatcher, _, _ = _make_dispatcher()
+    app = build_webhook_app(_two_hook_settings(60), dispatcher)
+    saas = {"X-Test-Remote": "140.82.115.10"}
+    async with TestClient(TestServer(app)) as cl:
+        codes = [
+            (await cl.post("/hooks/a", headers=_BAD | saas, json={})).status
+            for _ in range(61)
+        ]
+        assert codes.count(401) == 60 and codes[-1] == 429
+        resp = await cl.post("/hooks/a", headers=_GOOD | saas, json={})
+        assert resp.status == 202
+        other = {"X-Test-Remote": "140.82.115.11"}
+        resp = await cl.post("/hooks/a", headers=_GOOD | other, json={})
+        assert resp.status == 202
+
+
+@pytest.mark.anyio
+async def test_1596_over_budget_guesses_are_capped_per_address(monkeypatch):
+    """Over its own budget an address still gets its credential checked, but
+    only ``_OVER_BUDGET_CHECKS_PER_MINUTE`` times a minute; past that its
+    requests get 429 without being evaluated. Another over-budget address
+    keeps its own allowance."""
+    from structlog.testing import capture_logs
+
+    import untether.triggers.server as server_mod
+
+    _remote_from_test_header(monkeypatch)
+    checks = _count_credential_checks(monkeypatch)
+    cap = server_mod._OVER_BUDGET_CHECKS_PER_MINUTE
+    dispatcher, _, _ = _make_dispatcher()
+    app = build_webhook_app(_two_hook_settings(3), dispatcher)
+    a = {"X-Test-Remote": "203.0.113.9"}
+    b = {"X-Test-Remote": "198.51.100.7"}
+    async with TestClient(TestServer(app)) as cl:
+        with capture_logs() as logs:
+            codes = [
+                (await cl.post("/hooks/a", headers=_BAD | a, json={})).status
+                for _ in range(3 + cap + 20)
+            ]
+        assert codes == [401] * 3 + [429] * (cap + 20)
+        # 3 within budget + A's over-budget allowance; the other 20 unchecked.
+        assert checks[0] == 3 + cap
+        # Over-budget failures stay visible: one warning per check, capped at
+        # ``rate_limit`` (3 here) a minute.
+        over = [
+            r
+            for r in logs
+            if r["event"] == "triggers.webhook.auth_failed_over_limit"
+            and r["log_level"] == "warning"
+        ]
+        assert len(over) == 3
+
+        # B, also over its own budget, still has its allowance: A burning
+        # A's doesn't block B's valid request.
+        for _ in range(3):
+            await cl.post("/hooks/a", headers=_BAD | b, json={})
+        resp = await cl.post("/hooks/a", headers=_GOOD | b, json={})
+        assert resp.status == 202
+
+        # Residual: with A's allowance spent, A's own requests wait for a
+        # refill, a correct secret included (only HMAC senders, #1130, fix it).
+        resp = await cl.post("/hooks/a", headers=_GOOD | a, json={})
+        assert resp.status == 429

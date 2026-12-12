@@ -95,7 +95,7 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 | `rate_limit` | int | `60` | Max requests per minute (≥ 1), applied per webhook and globally. Exceeding this returns HTTP 429. The same number is the failed-auth budget per webhook and client address per minute — see [Security](#security) ([#906](https://github.com/littlebearapps/untether/issues/906)). Dispatch runs fire-and-forget after the 202 response, so bursts are rate-limited at ingress rather than at the downstream outbox. |
 | `max_body_bytes` | int | `1048576` | Max request body size in bytes (1 KB--10 MB). |
 | `exposed` | bool | `false` | Set `true` when a tunnel or reverse proxy makes this server reachable from outside the host, even though it binds loopback. `auth = "none"` webhooks are then refused whatever the bind address, and `allow_unauthenticated_webhooks` no longer applies (see [Authentication](#authentication)). Hot-reloads ([#1119](https://github.com/littlebearapps/untether/issues/1119)). |
-| `trusted_proxy_header` | string\|null | `null` | Header your proxy sets to the real client address, e.g. `"CF-Connecting-IP"` (Cloudflare) or `"X-Real-IP"` (nginx). Used for the failed-auth lockout and the `remote` log field. Honoured only with `exposed = true` and only from a loopback peer; ignored (with a `triggers.server.trusted_proxy_header_ignored` warning) without `exposed`. Letters, digits and `-` only. Hot-reloads ([#1119](https://github.com/littlebearapps/untether/issues/1119)). |
+| `trusted_proxy_header` | string\|null | `null` | Header your proxy sets to the real client address, e.g. `"CF-Connecting-IP"` (Cloudflare) or `"X-Real-IP"` (nginx). Used for the failed-auth budget and the `remote` log field. Honoured only with `exposed = true` and only from a loopback peer; ignored (with a `triggers.server.trusted_proxy_header_ignored` warning) without `exposed`. Letters, digits and `-` only. Hot-reloads ([#1119](https://github.com/littlebearapps/untether/issues/1119)). |
 
 ### `[[triggers.webhooks]]`
 
@@ -906,22 +906,30 @@ the filesystem context.
   is counted against both buckets or neither.
 - **Failed-auth limit**: failed auth attempts spend a separate bucket
   (`rate_limit` per minute) kept for each webhook and client address
-  ([#906](https://github.com/littlebearapps/untether/issues/906)). What an empty bucket does depends on where the connection
-  came from:
-    - **A sender connecting directly** (any non-loopback address): once an
-      address has emptied its bucket for a webhook, that webhook answers `429`
-      to that address — a request with the right secret included — until the
-      bucket refills (one attempt every `60 / rate_limit` seconds). Other
-      addresses and other webhooks are unaffected.
+  ([#906](https://github.com/littlebearapps/untether/issues/906)). A failed
+  attempt gets `401` while the address's bucket has tokens and `429` once it is
+  empty, until it refills (one attempt every `60 / rate_limit` seconds).
+    - **A sender connecting directly** (any non-loopback address) that has
+      emptied its bucket still has its credential checked, and a correct one
+      is accepted, up to 10 checks a minute of its own for the webhook
+      ([#1596](https://github.com/littlebearapps/untether/issues/1596)):
+      an address can be shared by many senders (a SaaS that delivers webhooks
+      for every customer from the same egress addresses, a NAT), so refusing
+      it outright let one sender's bad requests shut the webhook to the
+      others. Past those 10, that address's requests get `429` without being
+      checked, so guessing stays bounded per address. The trade-off: a sender
+      on the same shared address who keeps up more than `rate_limit` + 10 bad
+      requests a minute can still delay the real sender on that address until
+      the flood stops (only signed senders would solve that,
+      [#1130](https://github.com/littlebearapps/untether/issues/1130)). Other
+      addresses are never affected.
     - **A loopback connection** (`127.0.0.0/8`, `::1` — a reverse proxy or
       tunnel on the same host, which is the default setup, or a local
-      process): every sender arrives from the same address, so Untether never
-      locks it out. The credential is always checked and a correct one is
-      always accepted. A failed attempt gets `401` while the bucket has
-      tokens and `429` once it is empty. **This does not cap guessing** — an
-      attacker still gets an answer to every guess, exactly as before this
-      limit existed. Behind a proxy, what protects a webhook is a long random
-      secret and a rate limit at the proxy (the edge), unless you set
+      process): every sender arrives from the same address and shares one
+      bucket, so Untether never refuses its correct credential: failed
+      attempts over the budget get `429`. **This does not cap guessing**;
+      behind a proxy, what protects a webhook is a long random secret and a
+      rate limit at the proxy (the edge), unless you set
       `trusted_proxy_header` (below).
     - The client address is the address the connection came from. By default
       Untether does not read `X-Forwarded-For`, `X-Real-IP`, `Forwarded` or
@@ -930,7 +938,7 @@ the filesystem context.
       with `[triggers.server] exposed = true` and
       `trusted_proxy_header = "CF-Connecting-IP"` (or the header your proxy
       sets), a request **from a loopback peer** is counted against the
-      address in that header, so one client behind the proxy is locked out
+      address in that header, so one client behind the proxy is throttled
       like a direct sender and the others are not. The header's last
       occurrence and its right-most comma-separated entry are used (for
       `X-Forwarded-For`, the address your proxy appended). A non-loopback peer's
@@ -956,26 +964,27 @@ the filesystem context.
     - `triggers.webhook.auth_failed` is logged as a warning for each failed
       attempt, up to `rate_limit` warnings a minute per webhook, with the
       address in `remote` (`loopback` for a loopback peer) and
-      `locked_out=true` on the failure that locks an address out. Past that,
-      failures are debug-level, as are `triggers.webhook.auth_locked_out` and
-      `triggers.webhook.auth_failed_over_limit` (the `429` answers).
+      `locked_out=true` on the failure that empties an address's bucket.
+      Past that, failures are debug-level, as is
+      `triggers.webhook.auth_locked_out` (a `429` without a check). A failed
+      check from an address over its budget logs
+      `triggers.webhook.auth_failed_over_limit`, as a warning up to
+      `rate_limit` times a minute per webhook, so continued guessing stays
+      visible.
     - **Use a long random secret.** Untether requires a secret and warns
       (`triggers.webhook.short_secret`) when a `bearer` or HMAC secret is
       under 32 characters. Generate at least 32 random bytes (for
       example `openssl rand -hex 32`); with that, the number of guesses an
       attacker gets does not matter.
     - **Known limitations.** Untether treats each non-loopback address as one
-      sender, which is wrong whenever senders share an address — and there
-      bad requests from one can get the others a `429` with the right secret,
-      at `rate_limit` bad requests a minute:
-        - a reverse proxy or load balancer that reaches Untether on a
-          non-loopback address (a container network such as `172.17.0.1`,
-          another host on a private network). `trusted_proxy_header` only
-          applies to a loopback peer, so run the proxy on the same host and
-          bind Untether to `127.0.0.1`, or rate-limit failed requests per
-          client at the proxy;
-        - senders behind one NAT, or a service that delivers webhooks for
-          many customers from the same addresses.
+      sender, which is wrong whenever senders share an address: there they
+      share one failed-attempt budget (a correct secret still works within
+      the 10 checks a minute above). This
+      covers a reverse proxy or load balancer that reaches Untether on a
+      non-loopback address (a container network such as `172.17.0.1`,
+      another host on a private network; `trusted_proxy_header` only applies
+      to a loopback peer), senders behind one NAT, and a service that
+      delivers webhooks for many customers from the same addresses.
 - **Body size limits**: `max_body_bytes` (default 1 MB) prevents memory
   exhaustion from oversized payloads. A body sent without a `Content-Length`
   (chunked) that runs past the limit is a `413` like any other.
