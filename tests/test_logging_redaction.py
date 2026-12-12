@@ -414,7 +414,7 @@ _SECRET_CORPUS = {
     "cli flag": ("node mcp.js --api-key s3cr3t" + _F, _F),
     "cli flag token": ("gh --auth-token " + _F + "9", _F),
     "x-api-key json": ('{"headers":{"X-Api-Key":"abc' + _F + '"}}', _F),
-    "telegram": ("bot token 123456789:AAH" + _F + "xyz", _F),
+    "telegram": ("bot token 123456789:AAH" + _F + "xyzabcdf", _F),
     "telegram url-encoded": ("https://h/x/bot123456789%3AAAH" + _F + "/getMe", _F),
     "github pat": ("github_pat_11ABC" + _F + "_abc", _F),
     "github classic": ("ghp_" + _F + "abcdefghijkl", _F),
@@ -536,6 +536,9 @@ def test_agy_redactor_uses_the_shared_shapes() -> None:
         "eyJ" + "a." * 100_000,
         "xoxb-" + "1-" * 100_000,
         "accessToken" * 18_000,
+        "token=" + "a[" * 100_000,
+        "token=" + "[REDACTED]" * 20_000,
+        "task-sk-" * 25_000,
     ],
 )
 def test_shared_redaction_stays_linear(text: str) -> None:
@@ -674,3 +677,93 @@ def test_shared_set_masks_at_least_what_each_old_redactor_did(text: str) -> None
         new_out = new(text)
         kept = {w for w in _removed(text, old(text)) if w in new_out}
         assert not kept, (new.__name__, text, new_out)
+
+
+# #1599 review 2: no over-redaction of operator fields.
+_SK_ANT = "sk-ant-api03-" + _F
+
+
+def test_by_key_rule_needs_the_credential_word_last() -> None:
+    out = _redact_event_dict(
+        None,
+        "info",
+        {
+            "event": "runner.completed",
+            "token_delta_source": "engine_run",
+            "token_source": "ledger",
+            "token_engine": "codex",
+            "token_fingerprint": "abc123def456",
+            "resume_token": "0f8b6c1e-3a2d-4c5b-9e7f-1a2b3c4d5e6f",
+            "credentials_path": "/home/u/.aws/credentials",
+            "loop": "ut_loop_1a2b3c4d",
+            "input_tokens": 1234,
+            "cost_usd": 0.12,
+        },
+    )
+    assert out["token_delta_source"] == "engine_run"
+    assert out["token_source"] == "ledger"
+    assert out["token_engine"] == "codex"
+    assert out["token_fingerprint"] == "abc123def456"
+    assert out["resume_token"] == "0f8b6c1e-3a2d-4c5b-9e7f-1a2b3c4d5e6f"
+    assert out["credentials_path"] == "/home/u/.aws/credentials"
+    assert out["loop"] == "ut_loop_1a2b3c4d"
+    # a real secret shape under a descriptor key is still masked by pattern
+    masked = _redact_event_dict(None, "info", {"token_source": _SK_ANT})
+    assert _F not in masked["token_source"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "token",
+        "bot_token",
+        "access_token",
+        "accessToken",
+        "api_key",
+        "client_secret",
+        "password",
+        "Authorization",
+        "X-Api-Key",
+    ],
+)
+def test_credential_keys_still_masked_whole(key: str) -> None:
+    out = _redact_event_dict(None, "info", {"event": "x", key: "plainvalue"})
+    assert out[key] == "[REDACTED]"
+
+
+def test_token_counts_kept_in_both_modes() -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    line = (
+        "runner.completed engine=claude input_token=1234 output_token=56"
+        " cache_read_input_token=100 max_token=4096 num_turns=3"
+    )
+    assert _redact_text(line) == line
+    assert redact_error_secrets(line) == line
+    for text in ("password=73519842", "auth_token=123456", "client_secret=424242"):
+        assert _redact_text(text).endswith("=[REDACTED]"), text
+        assert redact_error_secrets(text).endswith("=[secret]"), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["job task-sk-0123456789abcdef0 done", "model sk-learn-model-version-123"],
+)
+def test_log_keeps_hyphenated_sk_ids(text: str) -> None:
+    assert _redact_text(text) == text
+
+
+def test_card_keeps_epoch_pairs_but_masks_a_bot_token() -> None:
+    from untether.utils.error_display import redact_error_secrets
+
+    epochs = "window 1735689600:1735689700:1735689800 elapsed"
+    assert redact_error_secrets(epochs) == epochs
+    token = "123456789:AAH" + "x" * 32
+    assert redact_error_secrets(f"bot {token} x") == "bot [secret] x"
+
+
+def test_stderr_excerpt_redacts_before_sanitising() -> None:
+    from untether.runner import _stderr_excerpt
+
+    out = _stderr_excerpt(["fatal: token=https://h.example/x?a=b failed"])
+    assert out is not None and "]]" not in out and "h.example" not in out

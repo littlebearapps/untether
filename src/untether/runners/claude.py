@@ -6535,7 +6535,7 @@ def _loop_hook_decision(
         session=session_id,
         chat_id=chat_id,
         loop_mode="on",
-        token=token,
+        loop=token,
     )
     return _hook_deny(_loop_deny_reason(token)), "deny"
 

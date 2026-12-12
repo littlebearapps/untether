@@ -597,7 +597,7 @@ def _stderr_excerpt(lines: list[str] | None, max_chars: int = 300) -> str | None
     if len(text) > max_chars:
         text = text[:max_chars] + "…"
     # #1599: stderr can echo ``--api-key <value>`` or an env dump.
-    return redact_error_secrets(_sanitise_stderr(text))
+    return _sanitise_stderr(redact_error_secrets(text))
 
 
 def _session_label(
