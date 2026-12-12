@@ -138,6 +138,14 @@ surface. `/auth codex`'s `codex login` and `/stats auth`'s `codex login status` 
 Not covered: the `codex --version` and schema-probe calls still inherit the full env (they run no model or tools; see
 [#375](https://github.com/littlebearapps/untether/issues/375)).
 
+Native-first record (codex-cli 0.174.0, re-checked on 0.177.3, 2026-12-12, [#1655](https://github.com/littlebearapps/untether/issues/1655)):
+`codex login --device-auth` deletes `$CODEX_HOME/auth.json` within half a second of starting, before any code is
+redeemed (seen with a scratch `CODEX_HOME`), and `codex login --help` offers no mode that keeps the old sign-in until
+the new one succeeds (only `--with-api-key`, `--with-access-token`, `--device-auth` and `status`). **Gap**, so
+`/auth codex` adds its own guard: `codex login status` (exit 0 = signed in) decides whether to ask for
+`/auth codex confirm`, and a 0600 `auth.json.untether-backup` beside `auth.json` is put back unless the flow exits 0.
+A keyring credential store (`cli_auth_credentials_store`) isn't backed up.
+
 ## Approvals and tiers (#963, #421)
 
 App-server only. Checked against codex-cli 0.171.0 (schema, source, and the token probes P-A and P-B, 2026-11-23).

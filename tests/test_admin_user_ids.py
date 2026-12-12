@@ -100,6 +100,7 @@ async def _type(cfg, monkeypatch, backend, command, args, *, sender, private):
 HOST_ACTIONS = [
     ("restart", restart_mod.BACKEND, ""),
     ("auth", auth_mod.BACKEND, "codex"),
+    ("auth", auth_mod.BACKEND, "codex confirm"),  # #1655: same gates
     ("config", config_mod.BACKEND, "tg:pause"),
     ("config", config_mod.BACKEND, "tg:resume"),
 ]
