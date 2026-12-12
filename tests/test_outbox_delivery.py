@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from anyio import fail_after as anyio_fail_after
 
 from untether.telegram import outbox_delivery as od
 from untether.telegram.outbox_delivery import (
@@ -1206,3 +1207,150 @@ def test_924_nested_real_outbox_dir_still_works(tmp_path: Path) -> None:
         tmp_path, outbox_dir="out/box", send_after=cutoff, archive_before=cutoff
     )
     assert [n for n, _ in scan.stale] == ["old.md"]
+
+
+# -- #1593: read once through O_NOFOLLOW; no bidi tricks in names --
+
+
+async def _deliver_with_swap(tmp_path: Path, swap) -> tuple[list, od.OutboxResult]:
+    """Deliver ``a.txt`` then ``b.txt``; ``swap(b_path)`` runs after the scan,
+    while ``a.txt`` is being sent (a background process racing the delivery)."""
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "a.txt").write_text("first")
+    (outbox / "b.txt").write_text("innocent")
+    sent: list = []
+
+    async def send_file(chat, thread, name, data, reply, caption):
+        sent.append((name, data))
+        if name == "a.txt":
+            swap(outbox / "b.txt")
+
+    result = await deliver_outbox_files(
+        send_file=send_file,
+        channel_id=1,
+        thread_id=None,
+        reply_to_msg_id=None,
+        run_root=tmp_path,
+        outbox_dir=".untether-outbox",
+        deny_globs=DENY_GLOBS,
+        max_download_bytes=MAX_BYTES,
+        max_files=10,
+        cleanup=False,
+    )
+    return sent, result
+
+
+@pytest.mark.anyio
+async def test_deliver_refuses_symlink_swapped_in_after_scan(tmp_path: Path) -> None:
+    secret = tmp_path / "outside_secret.txt"
+    secret.write_text("HOST SECRET")
+
+    def swap(path: Path) -> None:
+        path.unlink()
+        path.symlink_to(secret)
+
+    sent, result = await _deliver_with_swap(tmp_path, swap)
+    assert [name for name, _ in sent] == ["a.txt"]
+    assert all(b"HOST SECRET" not in data for _, data in sent)
+    assert ("b.txt", "changed after the scan") in result.skipped
+
+
+@pytest.mark.anyio
+async def test_deliver_refuses_fifo_swapped_in_after_scan(tmp_path: Path) -> None:
+    def swap(path: Path) -> None:
+        path.unlink()
+        os.mkfifo(path)
+
+    with anyio_fail_after(10):  # a blocking read would hang here
+        sent, result = await _deliver_with_swap(tmp_path, swap)
+    assert [name for name, _ in sent] == ["a.txt"]
+    assert ("b.txt", "changed after the scan") in result.skipped
+
+
+@pytest.mark.anyio
+async def test_deliver_neutralises_bidi_in_file_name(tmp_path: Path) -> None:
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "invoice\u202efdp.exe").write_text("x")
+    send_file = AsyncMock()
+    await deliver_outbox_files(
+        send_file=send_file,
+        channel_id=1,
+        thread_id=None,
+        reply_to_msg_id=None,
+        run_root=tmp_path,
+        outbox_dir=".untether-outbox",
+        deny_globs=DENY_GLOBS,
+        max_download_bytes=MAX_BYTES,
+        max_files=10,
+        cleanup=False,
+    )
+    _, _, name, data, _, caption = send_file.call_args[0]
+    assert name == "invoice\ufffdfdp.exe"
+    assert "\u202e" not in caption
+    assert data == b"x"
+
+
+def test_read_outbox_file_bounds(tmp_path: Path) -> None:
+    f = tmp_path / "f.bin"
+    f.write_bytes(b"12345")
+    key = od._dir_key(tmp_path)
+    assert od._read_outbox_file(tmp_path, "f.bin", key, 5) == b"12345"
+    assert od._read_outbox_file(tmp_path, "f.bin", key, 4) is None  # over the cap
+    assert od._read_outbox_file(tmp_path, "f.bin", None, 5) is None  # no scan key
+    assert od._read_outbox_file(tmp_path, "f.bin", (0, 0), 5) is None  # other dir
+    f.write_bytes(b"")
+    assert od._read_outbox_file(tmp_path, "f.bin", key, 5) is None
+    assert od._read_outbox_file(tmp_path, "missing", key, 5) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("as_symlink", [True, False], ids=["symlink", "new-dir"])
+async def test_deliver_refuses_outbox_folder_swapped_after_scan(
+    tmp_path: Path, as_symlink: bool
+) -> None:
+    """#1593 follow-up: O_NOFOLLOW guards only the last path component, so
+    the outbox folder itself swapped after the scan (for a symlink to, or a
+    fresh directory holding, another ``b.txt``) must not be read or cleaned."""
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "b.txt").write_text("HOST SECRET")
+    (elsewhere / "a.txt").write_text("keep me")
+
+    def swap(path: Path) -> None:
+        outbox = path.parent
+        outbox.rename(outbox.with_name("moved-away"))
+        if as_symlink:
+            outbox.symlink_to(elsewhere, target_is_directory=True)
+        else:
+            outbox.mkdir()
+            (outbox / "b.txt").write_text("HOST SECRET")
+
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "a.txt").write_text("first")
+    (outbox / "b.txt").write_text("innocent")
+    sent: list = []
+
+    async def send_file(chat, thread, name, data, reply, caption):
+        sent.append((name, data))
+        if name == "a.txt":
+            swap(outbox / "b.txt")
+
+    result = await deliver_outbox_files(
+        send_file=send_file,
+        channel_id=1,
+        thread_id=None,
+        reply_to_msg_id=None,
+        run_root=tmp_path,
+        outbox_dir=".untether-outbox",
+        deny_globs=DENY_GLOBS,
+        max_download_bytes=MAX_BYTES,
+        max_files=10,
+        cleanup=True,
+    )
+    assert [name for name, _ in sent] == ["a.txt"]
+    assert ("b.txt", "changed after the scan") in result.skipped
+    # Cleanup never deletes through the swapped folder.
+    assert (elsewhere / "a.txt").read_text() == "keep me"

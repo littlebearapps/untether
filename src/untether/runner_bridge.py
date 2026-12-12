@@ -792,7 +792,10 @@ async def _surface_outbox_skipped(
             )
     if not blocks:
         return
-    text = "\n\n".join(blocks)
+    from .telegram.reply_context import neutralise_controls
+
+    # #1593: outbox names are agent-chosen; no bidi tricks in the notice.
+    text = neutralise_controls("\n\n".join(blocks), keep="\n")
     try:
         await cfg.transport.send(
             channel_id=incoming.channel_id,

@@ -20,6 +20,7 @@ import anyio
 
 from ..logging import get_logger
 from .files import deny_reason, format_bytes, resolve_path_within_root
+from .reply_context import neutralise_controls
 
 logger = get_logger(__name__)
 
@@ -119,6 +120,17 @@ class OutboxScan:
     stale: list[tuple[str, float]] = field(default_factory=list)
     overflow: list[str] = field(default_factory=list)
     keys: dict[str, SeenKey] = field(default_factory=dict)
+    # #1593: (st_dev, st_ino) of the outbox folder the scan read, so a later
+    # read or clean-up can tell when the folder itself was swapped.
+    dir_key: tuple[int, int] | None = None
+
+
+def _dir_key(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
 
 
 def classify_outbox(
@@ -162,6 +174,7 @@ def classify_outbox(
             reason=unsafe,
         )
         return scan
+    scan.dir_key = _dir_key(target)
 
     if (
         archive_before is not None
@@ -521,6 +534,56 @@ def _copy_member_into_zip(
         os.close(fd)
 
 
+def _read_outbox_file(
+    folder: Path, name: str, dir_key: tuple[int, int] | None, max_bytes: int
+) -> bytes | None:
+    """#1593: read a scanned outbox file without following any swapped link.
+
+    The scan ``lstat``-ed the entry, but sends, zips and archiving await in
+    between. ``O_NOFOLLOW`` guards only the last path component, so the
+    outbox folder is opened first (``O_DIRECTORY|O_NOFOLLOW``) and must be
+    the very folder the scan read (``dir_key``); the file is then opened
+    relative to it. A file swapped for a symlink or a FIFO, or a swapped
+    folder, is refused instead of read through the link (past the deny,
+    containment and size checks) or blocking the event loop. ``None`` = not
+    a non-empty regular file within ``max_bytes`` in the scanned folder.
+    Reads at most the ``fstat``-ed size.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        dfd = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+    except OSError:
+        return None
+    try:
+        dst = os.fstat(dfd)
+        if dir_key is None or (dst.st_dev, dst.st_ino) != dir_key:
+            return None
+        fd = os.open(
+            name, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | nofollow, dir_fd=dfd
+        )
+    except OSError:
+        return None
+    finally:
+        os.close(dfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= max_bytes:
+            return None
+        chunks: list[bytes] = []
+        remaining = st.st_size
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks) or None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def _zip_skipped_dir(
     dir_path: Path,
     *,
@@ -702,7 +765,7 @@ async def _deliver_skipped_dirs_as_zip(
             why = "no deliverable files" if result is None else "too large to zip"
             updated.append(_fallback_archive(run_root, outbox_dir, name, reason, why))
             continue
-        zip_name = f"{name}.zip"
+        zip_name = neutralise_controls(f"{name}.zip")
         caption = (
             f"\U0001f4ce {zip_name} "
             f"({len(result.included)} files, {format_bytes(len(result.data))})"
@@ -857,12 +920,23 @@ async def deliver_outbox_files(
 
     for f in files:
         try:
-            payload = f.abs_path.read_bytes()
-            caption = f"\U0001f4ce {f.abs_path.name} ({format_bytes(f.size)})"
+            payload = await anyio.to_thread.run_sync(
+                _read_outbox_file,
+                run_root / outbox_dir,
+                f.rel_path.name,
+                scan.dir_key,
+                max_download_bytes,
+            )
+            if payload is None:
+                result.skipped.append((f.rel_path.name, "changed after the scan"))
+                logger.warning("outbox.changed_after_scan", file=str(f.rel_path))
+                continue
+            name = neutralise_controls(f.abs_path.name)
+            caption = f"\U0001f4ce {name} ({format_bytes(len(payload))})"
             await send_file(
                 channel_id,
                 thread_id,
-                f.abs_path.name,
+                name,
                 payload,
                 reply_to_msg_id,
                 caption,
@@ -879,7 +953,11 @@ async def deliver_outbox_files(
             logger.warning("outbox.send_failed", file=str(f.rel_path), exc_info=True)
 
     if cleanup and result.sent:
-        result.cleaned = cleanup_outbox(run_root, outbox_dir, result.sent)
+        if _dir_key(run_root / outbox_dir) == scan.dir_key:
+            result.cleaned = cleanup_outbox(run_root, outbox_dir, result.sent)
+        else:
+            # #1593: never unlink "sent" names through a swapped folder.
+            logger.warning("outbox.cleanup_skipped", reason="outbox folder changed")
 
     if result.sent:
         logger.info(

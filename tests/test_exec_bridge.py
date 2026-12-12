@@ -16269,3 +16269,31 @@ async def test_1411_keyboard_transition_edit_uses_keyboard_kind() -> None:
         "keyboard",
         "progress",
     ]
+
+
+@pytest.mark.anyio
+async def test_surface_outbox_skipped_neutralises_bidi_names() -> None:
+    """#1593: an agent-chosen name can't reorder the notice text."""
+    from untether.runner_bridge import _surface_outbox_skipped
+    from untether.settings import TelegramFilesSettings
+    from untether.transport import MessageRef
+
+    files_cfg = TelegramFilesSettings(enabled=True)
+    transport = FakeTransport()
+    cfg = ExecBridgeConfig(
+        transport=transport,
+        presenter=MarkdownPresenter(),
+        final_notify=False,
+        outbox_config=files_cfg,
+    )
+    await _surface_outbox_skipped(
+        cfg,
+        IncomingMessage(channel_id=1, message_id=1, text="test"),
+        MessageRef(channel_id=1, message_id=1),
+        [("invoice\u202efdp.exe", "empty file")],
+        files_cfg,
+    )
+    text = transport.send_calls[0]["message"].text
+    assert "\u202e" not in text
+    assert "invoice\ufffdfdp.exe" in text
+    assert "\n" in text
