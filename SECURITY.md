@@ -47,6 +47,10 @@ Include:
 - Bot token management — token security is the operator's responsibility
 - Issues requiring physical access to the host machine
 
+## Security improvements in v0.36.3
+
+- **Replies route only from the bot's own messages** ([#1583](https://github.com/littlebearapps/untether/issues/1583)). A resume or `dir:` line in someone else's message can no longer send your reply to another project, branch or session.
+
 ## Security improvements in v0.36.2
 
 v0.36.2 tightens scheduled runs, secrets and engine environments, and adds Codex approvals on the app-server transport. Upgrade notes: [Upgrading to v0.36.2](docs/how-to/update.md#upgrading-to-v0362).

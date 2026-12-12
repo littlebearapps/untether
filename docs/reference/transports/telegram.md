@@ -374,7 +374,9 @@ Behaviour:
 
 - Stores one resume token per engine per chat (per sender in group chats).
 - Auto-resumes when no explicit resume token is present.
-- Reply resume lines always take precedence and update the stored session for that engine.
+- Reply resume lines always take precedence and update the stored session for that engine. Only a reply to this bot's
+  own message routes: a `dir:` or resume line in anyone else's message (a group member, a forward, another bot) is
+  reference text only ([#1583](https://github.com/littlebearapps/untether/issues/1583)).
 - The replied message's text (or caption), or a selected quote (which wins), is appended to the prompt as escaped,
   bounded reference data in a `<telegram_reply_context>` block — also when the reply resumes a session. Resume-footer
   lines are stripped first and the block is added after routing, so it can't change the engine, project or session

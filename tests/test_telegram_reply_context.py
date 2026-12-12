@@ -1,8 +1,10 @@
 from untether.telegram.reply_context import (
     REPLY_CONTEXT_MAX_CHARS,
     append_reply_context,
+    reply_is_from_self,
     strip_reply_routing_lines,
 )
+from untether.telegram.types import TelegramIncomingMessage
 
 
 def test_append_reply_context_leaves_prompt_without_reply_unchanged() -> None:
@@ -106,3 +108,37 @@ def test_strip_reply_routing_lines_preserves_content_and_removes_footer() -> Non
         )
         is None
     )
+
+
+def _reply(*, is_bot: bool | None, username: str | None) -> TelegramIncomingMessage:
+    return TelegramIncomingMessage(
+        transport="telegram",
+        chat_id=-100,
+        message_id=2,
+        text="hi",
+        reply_to_message_id=1,
+        reply_to_text="`dir: alpha @mallory`",
+        sender_id=7,
+        reply_to_is_bot=is_bot,
+        reply_to_username=username,
+    )
+
+
+def test_1583_reply_is_from_self_only_for_this_bot() -> None:
+    assert reply_is_from_self(_reply(is_bot=True, username="Our_Bot"), "our_bot")
+    assert not reply_is_from_self(_reply(is_bot=True, username="other"), "our_bot")
+    assert not reply_is_from_self(_reply(is_bot=True, username=None), "our_bot")
+    assert not reply_is_from_self(_reply(is_bot=False, username="our_bot"), "our_bot")
+    assert not reply_is_from_self(_reply(is_bot=None, username=None), "our_bot")
+    # getMe failed: any bot's message still routes (documented shortcut).
+    assert reply_is_from_self(_reply(is_bot=True, username="x"), None)
+    assert not reply_is_from_self(_reply(is_bot=False, username="x"), None)
+
+
+def test_1583_routing_reply_text_needs_reply_to_is_self() -> None:
+    from dataclasses import replace
+
+    msg = _reply(is_bot=True, username="our_bot")
+    assert msg.routing_reply_text is None
+    assert msg.reply_to_text == "`dir: alpha @mallory`"
+    assert replace(msg, reply_to_is_self=True).routing_reply_text == msg.reply_to_text

@@ -4,6 +4,12 @@
 
 ### fixes
 
+- **security(telegram):** only a reply to the bot's own message can pick the project, branch or session of a run. A `dir:` or resume line in anyone else's message (a group member who isn't allowlisted, a forward, another bot) used to route an allowlisted user's reply there; now the reply runs in the chat's own context and the text is only passed to the agent as reference [#1583](https://github.com/littlebearapps/untether/issues/1583)
+
+## v0.36.3 (unreleased)
+
+### fixes
+
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
 
 ## v0.36.2 (2026-12-10)

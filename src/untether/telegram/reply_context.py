@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from html import escape
+from typing import TYPE_CHECKING
 from unicodedata import category
+
+if TYPE_CHECKING:
+    from .types import TelegramIncomingMessage
 
 __all__ = [
     "REPLY_CONTEXT_MAX_CHARS",
     "append_reply_context",
+    "reply_is_from_self",
     "strip_reply_routing_lines",
 ]
 
@@ -98,3 +103,16 @@ def strip_reply_routing_lines(
         line for line in text.splitlines() if not is_resume_line(line)
     ).strip()
     return reference or None
+
+
+def reply_is_from_self(msg: TelegramIncomingMessage, bot_username: str | None) -> bool:
+    """Whether the replied-to message is this bot's own (#1583), so its
+    ``dir:`` / resume lines may route the reply. Anyone else's message, a
+    forward or another bot's never does."""
+    if not msg.reply_to_is_bot:
+        return False
+    # shortcut: if getMe failed at startup the username is unknown, so any
+    # bot's message passes; Untether's own replies would break otherwise.
+    if bot_username is None:
+        return True
+    return (msg.reply_to_username or "").lower() == bot_username.lower()

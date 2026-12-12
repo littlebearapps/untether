@@ -93,7 +93,7 @@ async def _handle_media_group(
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=caption_text,
-                        reply_text=command_msg.reply_to_text,
+                        reply_text=command_msg.routing_reply_text,
                         ambient_context=ambient_context,
                         chat_id=command_msg.chat_id,
                     )

@@ -153,7 +153,7 @@ async def resolve_engine_selection(
     try:
         resolved = cfg.runtime.resolve_message(
             text="",
-            reply_text=msg.reply_to_text,
+            reply_text=msg.routing_reply_text,
             ambient_context=ambient_context,
             chat_id=msg.chat_id,
         )

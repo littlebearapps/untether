@@ -210,7 +210,7 @@ async def _prepare_file_put_plan(
     try:
         resolved = cfg.runtime.resolve_message(
             text=args_text,
-            reply_text=msg.reply_to_text,
+            reply_text=msg.routing_reply_text,
             ambient_context=ambient_context,
             chat_id=msg.chat_id,
         )
@@ -645,7 +645,7 @@ async def _handle_file_get(
     try:
         resolved = cfg.runtime.resolve_message(
             text=args_text,
-            reply_text=msg.reply_to_text,
+            reply_text=msg.routing_reply_text,
             ambient_context=ambient_context,
             chat_id=msg.chat_id,
         )
