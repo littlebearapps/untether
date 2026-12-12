@@ -2,11 +2,17 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from html import escape
+from typing import TYPE_CHECKING
 from unicodedata import category
+
+if TYPE_CHECKING:
+    from .types import TelegramIncomingMessage
 
 __all__ = [
     "REPLY_CONTEXT_MAX_CHARS",
     "append_reply_context",
+    "neutralise_controls",
+    "reply_is_from_self",
     "strip_reply_routing_lines",
 ]
 
@@ -27,14 +33,20 @@ _BIDI_CONTROLS = frozenset(
 )
 
 
-def _normalise_reference(text: str) -> str:
-    normalised = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+def neutralise_controls(text: str, *, keep: str = "") -> str:
+    """Replace bidi and control characters (except *keep*) with U+FFFD, so
+    ``invoice<U+202E>fdp.exe`` can't display as ``invoiceexe.pdf`` (#904, #1593)."""
     return "".join(
         "�"
-        if char in _BIDI_CONTROLS or (char not in "\n\t" and category(char) == "Cc")
+        if char in _BIDI_CONTROLS or (char not in keep and category(char) == "Cc")
         else char
-        for char in normalised
+        for char in text
     )
+
+
+def _normalise_reference(text: str) -> str:
+    normalised = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return neutralise_controls(normalised, keep="\n\t")
 
 
 def _escape_bounded_reference(text: str, *, max_chars: int) -> str:
@@ -98,3 +110,11 @@ def strip_reply_routing_lines(
         line for line in text.splitlines() if not is_resume_line(line)
     ).strip()
     return reference or None
+
+
+def reply_is_from_self(msg: TelegramIncomingMessage, bot_id: int | None) -> bool:
+    """Whether the replied-to message is this bot's own (#1583), so its
+    ``dir:`` / resume lines may route the reply. Compared by user id (the
+    token prefix), so anyone else's message, a forward, another bot or a
+    channel post never routes; an unknown bot id routes nothing."""
+    return bot_id is not None and msg.reply_to_sender_id == bot_id

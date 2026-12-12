@@ -73,6 +73,7 @@ class TelegramFilesSettings(BaseModel):
     # ``deny_reason`` (``telegram/files.py:_glob_matches``): bare names like
     # ``.env`` still match right-anchored at any depth, and ``**`` is
     # recursive, so ``**/*.pem`` also denies a root-level ``key.pem`` (#831).
+    # Matching is case-insensitive (#1592).
     deny_globs: list[NonEmptyStr] = Field(
         default_factory=lambda: [
             ".git/**",
@@ -85,10 +86,19 @@ class TelegramFilesSettings(BaseModel):
             "**/*.key",
             "**/id_rsa",
             "**/id_ed25519",
+            "**/id_ecdsa",
+            "**/id_dsa",
+            "**/*.p12",
+            "**/*.pfx",
             "**/.ssh/**",
             "**/.netrc",
             "**/.npmrc",
             "**/.pypirc",
+            "**/.dev.vars",
+            "**/.aws/credentials",
+            "**/credentials.json",
+            "**/.git-credentials",
+            "**/.pgpass",
         ]
     )
 
@@ -175,6 +185,14 @@ class TelegramTransportSettings(BaseModel):
     # started the run. Runs with no human originator (cron, webhook, /at,
     # loop fires) stay answerable by any allowed user. Hot-reloads.
     approval_originator_only: bool = False
+    # #1589: host operators. When set, only they may run host-wide actions
+    # (`/restart`, `/auth codex`, pausing every trigger), in any chat. Empty =
+    # the per-chat behaviour from before. Hot-reloads.
+    admin_user_ids: list[StrictInt] = Field(default_factory=list)
+    # #1133: when set, only these users may answer approval buttons, plan
+    # cards and AskUserQuestion prompts, incl. runs with no originator. Empty
+    # = any allowed user, as before. Hot-reloads.
+    approver_user_ids: list[StrictInt] = Field(default_factory=list)
     message_overflow: Literal["trim", "split"] = "split"
     voice_transcription: bool = False
     voice_max_bytes: StrictInt = 10 * 1024 * 1024

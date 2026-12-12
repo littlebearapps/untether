@@ -823,16 +823,16 @@ async def test_906_failed_auth_is_rate_limited(monkeypatch):
         assert statuses[:3] == [401, 401, 401]
         assert set(statuses[3:]) == {429}
 
-        # Fail closed: while locked out, even the right secret is refused,
-        # so guessing can't continue past the limit.
-        assert (await cl.post("/hooks/a", headers=good, json={})).status == 429
+        # #1596: the right secret is still accepted from that address
+        # (it may be a SaaS egress IP shared with the real sender).
+        assert (await cl.post("/hooks/a", headers=good, json={})).status == 202
 
-        # The lockout is per webhook — another webhook still works.
+        # The budget is per webhook — another webhook still works.
         assert (await cl.post("/hooks/b", headers=good, json={})).status == 202
         import asyncio
 
         await asyncio.sleep(0)
-    assert len(transport.sent) == 1
+    assert len(transport.sent) == 2
 
 
 @pytest.mark.anyio
@@ -993,12 +993,14 @@ async def test_906_bad_auth_flood_locks_out_only_the_offending_address(monkeypat
         resp = await cl.post("/hooks/a", headers=_GOOD | sender, json={})
         assert resp.status == 202
 
-        # The offending address stays locked out even with the right secret,
-        # so it can't keep guessing past the limit.
-        resp = await cl.post("/hooks/a", headers=_GOOD | attacker, json={})
+        # #1596: the offending address's failures stay throttled, but a
+        # correct secret from it is accepted.
+        resp = await cl.post("/hooks/a", headers=_BAD | attacker, json={})
         assert resp.status == 429
+        resp = await cl.post("/hooks/a", headers=_GOOD | attacker, json={})
+        assert resp.status == 202
         await asyncio.sleep(0)
-    assert len(transport.sent) == 1
+    assert len(transport.sent) == 2
 
 
 @pytest.mark.anyio
@@ -1031,7 +1033,9 @@ async def test_906_concurrent_bad_auth_cannot_exceed_the_cap(monkeypatch):
             _release_later(),
         )
     statuses = sorted(r.status for r in resps)
-    assert checks[0] == 3, f"{checks[0]} credential checks for a cap of 3"
+    # #1596: every request gets its credential checked (a correct one must
+    # pass), but the burst still gets no more 401s than the cap.
+    assert checks[0] == 10
     assert statuses == [401] * 3 + [429] * 7
 
 
@@ -1073,15 +1077,17 @@ async def test_906_failed_auth_buckets_stay_bounded(monkeypatch):
         assert resp.status == 202
         assert len(auth_limiter._buckets) == 5
 
-        # An address that emptied its own bucket is still locked out.
-        for _ in range(2):
-            await cl.post(
+        # An address that emptied its own bucket gets 429 for a failure, and
+        # (#1596) its correct secret is accepted.
+        for _ in range(3):
+            resp = await cl.post(
                 "/hooks/a", headers=_BAD | {"X-Test-Remote": "203.0.113.0"}, json={}
             )
+        assert resp.status == 429
         resp = await cl.post(
             "/hooks/a", headers=_GOOD | {"X-Test-Remote": "203.0.113.0"}, json={}
         )
-        assert resp.status == 429
+        assert resp.status == 202
 
         # Once the tracked buckets have refilled they are dropped, and the
         # newcomer gets a budget of its own again.
@@ -1489,10 +1495,10 @@ async def test_1119_trusted_header_locks_out_one_client_behind_the_proxy():
                 for _ in range(4)
             ]
         assert statuses == [401, 401, 429, 429]
-        # Locked out even with the right secret…
+        # #1596: its right secret is accepted…
         resp = await cl.post("/hooks/a", headers=_GOOD | attacker, json={})
-        assert resp.status == 429
-        # …while another client behind the same proxy is not.
+        assert resp.status == 202
+        # …and another client behind the same proxy is never throttled.
         resp = await cl.post("/hooks/a", headers=_GOOD | sender, json={})
         assert resp.status == 202
     failed = [r for r in logs if r["event"] == "triggers.webhook.auth_failed"]
@@ -1575,3 +1581,185 @@ async def test_1119_missing_or_bad_header_falls_back_to_shared_loopback():
             "/hooks/a", headers=_GOOD | {"CF-Connecting-IP": "garbage"}, json={}
         )
         assert resp.status == 202
+
+
+# ── #1584: multipart honours on_conflict, subpaths, directory targets ──
+
+
+def _mp_body(filename: str, data: str = "ATTACKER", fields: dict | None = None):
+    b = "B1584"
+    parts = [
+        f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+        for k, v in (fields or {}).items()
+    ]
+    parts.append(
+        f'--{b}\r\nContent-Disposition: form-data; name="f"; filename="{filename}"'
+        f"\r\nContent-Type: text/plain\r\n\r\n{data}\r\n--{b}--\r\n"
+    )
+    return "".join(parts).encode(), f"multipart/form-data; boundary={b}"
+
+
+def _mp_webhook(dest: str, **extra):
+    from untether.triggers.settings import WebhookConfig
+
+    return WebhookConfig(
+        id="m",
+        path="/m",
+        secret="x" * 40,
+        accept_multipart=True,
+        prompt_template="x",
+        file_destination=dest,
+        **extra,
+    )
+
+
+@pytest.mark.anyio
+async def test_1584_multipart_on_conflict_error_keeps_file(tmp_path):
+    from untether.triggers.server import _MultipartError, _parse_multipart
+
+    (tmp_path / "report.txt").write_text("ORIGINAL")
+    wh = _mp_webhook(str(tmp_path) + "/{{file.filename}}", on_conflict="error")
+    body, ct = _mp_body("report.txt")
+    with pytest.raises(_MultipartError) as exc:
+        await _parse_multipart(body, ct, wh)
+    assert exc.value.status == 400
+    # The caller learns the reason, never the server path.
+    assert exc.value.message == "file already exists"
+    assert (tmp_path / "report.txt").read_text() == "ORIGINAL"
+
+
+@pytest.mark.anyio
+async def test_1584_multipart_directory_target_is_400(tmp_path):
+    from untether.triggers.server import _MultipartError, _parse_multipart
+
+    wh = _mp_webhook(str(tmp_path) + "/{{file.filename}}")
+    body, ct = _mp_body(".")
+    with pytest.raises(_MultipartError) as exc:
+        await _parse_multipart(body, ct, wh)
+    assert exc.value.status == 400
+    assert str(tmp_path) not in exc.value.message
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_1584_multipart_form_field_cannot_pick_a_subpath(tmp_path):
+    from untether.triggers.server import _MultipartError, _parse_multipart
+
+    wh = _mp_webhook(str(tmp_path) + "/{{folder}}/{{file.filename}}")
+    body, ct = _mp_body("x.txt", fields={"folder": ".config/systemd/user"})
+    with pytest.raises(_MultipartError) as exc:
+        await _parse_multipart(body, ct, wh)
+    assert exc.value.status == 400
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_1584_multipart_agent_config_denied(tmp_path):
+    from untether.triggers.server import _MultipartError, _parse_multipart
+
+    wh = _mp_webhook(str(tmp_path) + "/{{file.filename}}")
+    body, ct = _mp_body("CLAUDE.md")
+    with pytest.raises(_MultipartError, match="deny glob"):
+        await _parse_multipart(body, ct, wh)
+    assert not (tmp_path / "CLAUDE.md").exists()
+
+
+@pytest.mark.anyio
+async def test_1584_json_saved_path_is_not_a_save(tmp_path):
+    """A JSON body claiming ``file.saved_path`` gets a real write, not a fake ok."""
+    target = tmp_path / "out.json"
+    settings = parse_trigger_config(
+        {
+            "enabled": True,
+            "webhooks": [
+                {
+                    "id": "fw",
+                    "path": "/hooks/fw",
+                    "auth": "bearer",
+                    "secret": "tok_123",
+                    "action": "file_write",
+                    "file_path": str(target),
+                    "notify_on_success": True,
+                }
+            ],
+        }
+    )
+    transport = FakeTransport()
+    dispatcher, _, _ = _make_dispatcher(transport=transport)
+    app = build_webhook_app(settings, dispatcher)
+    import asyncio
+
+    async with TestClient(TestServer(app)) as cl:
+        resp = await cl.post(
+            "/hooks/fw",
+            headers={"Authorization": "Bearer tok_123"},
+            json={"file": {"saved_path": "/etc/shadow"}},
+        )
+        assert resp.status == 202
+        for _ in range(50):
+            if target.exists():
+                break
+            await asyncio.sleep(0.02)
+    assert target.exists()
+    assert "/etc/shadow" not in str(transport.sent)
+
+
+@pytest.mark.anyio
+async def test_1596_shared_egress_address_cannot_lock_out_the_real_sender(
+    monkeypatch,
+):
+    """PoC: a tenant of the same SaaS sends failing deliveries from the shared
+    egress address; the real sender's correct secret from it must still work."""
+    _remote_from_test_header(monkeypatch)
+    dispatcher, _, _ = _make_dispatcher()
+    app = build_webhook_app(_two_hook_settings(60), dispatcher)
+    saas = {"X-Test-Remote": "140.82.115.10"}
+    async with TestClient(TestServer(app)) as cl:
+        codes = [
+            (await cl.post("/hooks/a", headers=_BAD | saas, json={})).status
+            for _ in range(61)
+        ]
+        assert codes.count(401) == 60 and codes[-1] == 429
+        resp = await cl.post("/hooks/a", headers=_GOOD | saas, json={})
+        assert resp.status == 202
+        other = {"X-Test-Remote": "140.82.115.11"}
+        resp = await cl.post("/hooks/a", headers=_GOOD | other, json={})
+        assert resp.status == 202
+
+
+@pytest.mark.anyio
+async def test_1596_correct_secret_always_accepted_from_an_over_budget_address(
+    monkeypatch,
+):
+    """Maintainer decision: the credential is always checked. However many bad
+    requests share the address, the real sender's correct one is accepted
+    every time; wrong ones over the budget get 429 and are logged."""
+    from structlog.testing import capture_logs
+
+    _remote_from_test_header(monkeypatch)
+    checks = _count_credential_checks(monkeypatch)
+    dispatcher, _, _ = _make_dispatcher()
+    app = build_webhook_app(_two_hook_settings(3), dispatcher)
+    shared = {"X-Test-Remote": "203.0.113.9"}
+    sent = 0
+    async with TestClient(TestServer(app)) as cl:
+        with capture_logs() as logs:
+            # 3 rounds: the accepted-request limit (``rate_limit``) is 3 too.
+            for _ in range(3):
+                bad = [
+                    (await cl.post("/hooks/a", headers=_BAD | shared, json={})).status
+                    for _ in range(20)
+                ]
+                sent += 20
+                assert set(bad) <= {401, 429}
+                resp = await cl.post("/hooks/a", headers=_GOOD | shared, json={})
+                sent += 1
+                assert resp.status == 202
+        # Every request's credential was verified: no early refusal, so the
+        # response path doesn't depend on correctness.
+        assert checks[0] == sent
+    statuses_over = [
+        r for r in logs if r["event"] == "triggers.webhook.auth_failed_over_limit"
+    ]
+    assert statuses_over and statuses_over[0]["log_level"] == "warning"
+    assert not [r for r in logs if r["event"] == "triggers.webhook.auth_locked_out"]

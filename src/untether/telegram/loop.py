@@ -3,7 +3,7 @@ from __future__ import annotations
 import shlex
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -24,7 +24,7 @@ from ..context import (
 )
 from ..directives import DirectiveError
 from ..ids import RESERVED_CHAT_COMMANDS, RESERVED_COMMAND_IDS
-from ..live_sessions import live_backend
+from ..live_sessions import live_backend, note_thread_scoped_chat
 from ..logging import get_logger
 from ..model import EngineId, ResumeToken
 from ..progress import ProgressTracker
@@ -66,7 +66,7 @@ from .commands.handlers import (
     set_command_menu,
     should_show_resume_line,
 )
-from .commands.parse import is_cancel_command, parse_dot_typo
+from .commands.parse import addressed_to_other_bot, is_cancel_command, parse_dot_typo
 from .commands.reply import make_reply
 from .context import _merge_topic_context, _usage_ctx_set, _usage_topic
 from .engine_defaults import resolve_engine_for_message
@@ -74,11 +74,15 @@ from .engine_overrides import drop_unsupported_reasoning, merge_overrides
 from .first_start import dropped_notice
 from .listen_mode import resolve_listen_mode, should_trigger_run
 from .pending_finals import PendingFinals, resolve_pending_finals_path
-from .reply_context import append_reply_context, strip_reply_routing_lines
+from .reply_context import (
+    append_reply_context,
+    reply_is_from_self,
+    strip_reply_routing_lines,
+)
 from .steer import FOLLOWUP_COMMAND_IDS, maybe_steer, split_followup_command
 from .topic_state import TopicStateStore, resolve_state_path
 from .topics import (
-    _maybe_rename_topic,
+    _maybe_update_topic_context,
     _resolve_topics_scope,
     _topic_key,
     _topics_chat_allowed,
@@ -255,6 +259,66 @@ STRICT_WEBHOOK_DEFAULT_MODES: dict[str, str] = {
     "codex": "safe",
     "antigravity": "workspace",
 }
+
+
+async def _refuse_strict_no_approval_webhook(
+    cfg: TelegramBridgeConfig,
+    chat_id: int,
+    context: RunContext,
+    engine_override: str | None,
+) -> bool:
+    """#1597: under strict webhook defaults, a webhook whose engine comes from
+    the project (no ``engine`` of its own) and resolves to one without a safe
+    mode (not in ``SAFE_MODE_WEBHOOK_ENGINES``) is refused before it is
+    announced. One that names such an engine is skipped at config load unless
+    it opts in.
+
+    Fails closed, and never raises: the dispatcher's budget gate that calls
+    this allows the run on any exception, so an engine that can't be resolved
+    refuses, and a failed notice still refuses."""
+    from ..triggers.settings import SAFE_MODE_WEBHOOK_ENGINES
+
+    if not context.strict_webhook or engine_override is not None:
+        return False
+    try:
+        engine = cfg.runtime.resolve_engine(engine_override=None, context=context)
+    except Exception:  # noqa: BLE001 — refuse rather than run unchecked
+        logger.warning(
+            "trigger.webhook.engine_unresolved",
+            trigger=context.trigger_source,
+            exc_info=True,
+        )
+        engine = None
+    if engine in SAFE_MODE_WEBHOOK_ENGINES:
+        return False
+    shown = engine or "an engine Untether couldn't resolve"
+    logger.warning(
+        "trigger.webhook.no_approval_engine_refused",
+        trigger=context.trigger_source,
+        engine=engine,
+    )
+    try:
+        await cfg.exec_cfg.transport.send(
+            channel_id=chat_id,
+            message=RenderedMessage(
+                text=(
+                    f"\N{BLACK SQUARE FOR STOP} {context.trigger_source} not run: "
+                    f"its project runs on {shown}, which has no safe mode for "
+                    'webhooks, and [triggers] webhook_defaults = "strict" needs an '
+                    "explicit opt-in. Set engine and "
+                    "allow_unsafe_permission_mode = true on this webhook in "
+                    "untether.toml to allow it."
+                )
+            ),
+            options=SendOptions(notify=True),
+        )
+    except Exception:  # noqa: BLE001 — the refusal stands without its notice
+        logger.warning(
+            "trigger.webhook.no_approval_engine_notice_failed",
+            trigger=context.trigger_source,
+            exc_info=True,
+        )
+    return True
 
 
 def _apply_trigger_overrides(
@@ -658,8 +722,9 @@ async def _warn_config_permissions(
     config_path: Path | None,
 ) -> None:
     """#1219: warn (log + one Telegram notice) when the config holds an
-    inline secret and other local users can read it or its directory, or a
-    backup is readable. Only when a finding is new. Never raises."""
+    inline secret and other local users can read it or its directory, a
+    backup is readable, or (#1595) the state files or their directory are.
+    Only when a finding is new. Never raises."""
     if config_path is None:
         return
     from ..config import config_permission_fixes, read_config
@@ -681,14 +746,43 @@ async def _warn_config_permissions(
         path=str(config_path),
         fixes=list(fixes),
         hint=(
-            "The config holds a secret (bot token or webhook secret) other "
-            "local users can read; run the chmod commands, or move the secret "
-            "to the environment (see docs/reference/env-vars.md)."
+            "Other local users can read the config (bot token or webhook "
+            "secret), a backup or Untether's state files; run the chmod "
+            "commands, or move secrets to the environment (see "
+            "docs/reference/env-vars.md)."
         ),
     )
     from ..config_reload_notification import format_config_permissions_notice
 
     await _notify_trigger_config_problem(cfg, format_config_permissions_notice(fixes))
+
+
+_ROLE_ID_KEYS = ("admin_user_ids", "approver_user_ids")
+
+
+async def _warn_role_ids_outside_allowlist(cfg: TelegramBridgeConfig) -> None:
+    """#1589 / #1133: a listed id that isn't in ``allowed_user_ids`` is dropped
+    before any role check, so a typo silently locks everyone out of those
+    actions. Warn (log + admin-DM notice). Quiet for an open bot."""
+    allowed = set(cfg.allowed_user_ids)
+    if not allowed:
+        return
+    missing = {
+        key: sorted(set(getattr(cfg, key)) - allowed)
+        for key in _ROLE_ID_KEYS
+        if set(getattr(cfg, key)) - allowed
+    }
+    if not missing:
+        return
+    logger.warning("config.role_ids_not_allowed", **missing)
+    lines = "\n".join(
+        f"- `{key}`: {', '.join(str(i) for i in ids)}" for key, ids in missing.items()
+    )
+    await _notify_trigger_config_problem(
+        cfg,
+        "⚠️ These ids aren't in `allowed_user_ids`, so Untether ignores them "
+        f"before checking any role:\n{lines}\nAdd them there or fix the id.",
+    )
 
 
 async def _notify_strict_webhook_changes(
@@ -2514,6 +2608,8 @@ async def run_main_loop(
                 error_type=exc.__class__.__name__,
             )
             me = None
+        if me is not None and cfg.bot_id is None:
+            cfg.bot_id = me.id  # #1583: configs built without a token
         if me is not None and me.username:
             state.bot_username = me.username.lower()
         else:
@@ -2600,6 +2696,8 @@ async def run_main_loop(
                                 transport="telegram",
                                 keys=hot_keys,
                             )
+                            if {"allowed_user_ids", *_ROLE_ID_KEYS} & set(hot_keys):
+                                tg.start_soon(_warn_role_ids_outside_allowlist, cfg)
                             # #679: re-check the voice endpoint when a key
                             # that affects its SSRF verdict changed (log-only,
                             # background; the helper never raises and is a
@@ -2638,6 +2736,11 @@ async def run_main_loop(
                     from ..config import read_config
 
                     raw_triggers = read_config(reload.config_path).get("triggers")
+                    # #1601: sticky, so a removed webhook's variable stays
+                    # withheld while it is still in the environment.
+                    from ..triggers.settings import withhold_trigger_secret_envs
+
+                    withhold_trigger_secret_envs(raw_triggers)
                 except (ConfigError, ValueError, TypeError, OSError) as exc:
                     triggers_read_error = exc
                 triggers_enabled_now = isinstance(raw_triggers, dict) and bool(
@@ -2752,7 +2855,12 @@ async def run_main_loop(
                                 state,
                                 parsed_triggers.invalid,
                                 trigger_manager=trigger_manager,
-                                exposed=new_settings.server.exposed,
+                                # #1585: the live server's setting counts too.
+                                exposed=(
+                                    trigger_manager.exposed
+                                    if trigger_manager is not None
+                                    else new_settings.server.exposed
+                                ),
                             )
                             warn_short_webhook_secrets(new_settings)
                             await _notify_strict_webhook_changes(
@@ -3130,6 +3238,12 @@ async def run_main_loop(
                 from ..budget_gate import daily_gate
                 from .budget_notice import skip_unattended_run
 
+                # #1597: before anything that may raise (the dispatcher allows
+                # the run on an exception); fails closed by itself.
+                if await _refuse_strict_no_approval_webhook(
+                    cfg, chat_id, context, engine_override
+                ):
+                    return True
                 engine = engine_override or cfg.runtime.resolve_engine(
                     engine_override=None, context=context
                 )
@@ -3270,6 +3384,10 @@ async def run_main_loop(
             )
 
             # --- Trigger system (webhooks + cron) ---
+            # #1601: before any engine runs, whatever [triggers] enabled says.
+            from ..triggers.settings import withhold_trigger_secret_envs
+
+            withhold_trigger_secret_envs(cfg.trigger_config)
             trigger_manager: TriggerManager | None = None
             if cfg.trigger_config and cfg.trigger_config.get("enabled"):
                 from ..config_reload_notification import (
@@ -3446,7 +3564,7 @@ async def run_main_loop(
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=text,
-                        reply_text=msg.reply_to_text,
+                        reply_text=msg.routing_reply_text,
                         ambient_context=ambient_context,
                         chat_id=msg.chat_id,
                     )
@@ -3460,6 +3578,7 @@ async def run_main_loop(
                     else None
                 )
                 _, ok = await ensure_topic_context(
+                    msg=msg,
                     resolved=resolved,
                     ambient_context=ambient_context,
                     topic_key=topic_key,
@@ -3489,6 +3608,7 @@ async def run_main_loop(
 
             async def ensure_topic_context(
                 *,
+                msg: TelegramIncomingMessage,
                 resolved: ResolvedMessage,
                 ambient_context: RunContext | None,
                 topic_key: tuple[int, int] | None,
@@ -3502,13 +3622,13 @@ async def run_main_loop(
                     and resolved.context is not None
                     and resolved.context_source == "directives"
                 ):
-                    await state.topic_store.set_context(*topic_key, resolved.context)
-                    await _maybe_rename_topic(
-                        cfg,
-                        state.topic_store,
-                        chat_id=topic_key[0],
-                        thread_id=topic_key[1],
+                    await _maybe_update_topic_context(
+                        cfg=cfg,
+                        msg=msg,
+                        topic_store=state.topic_store,
+                        topic_key=topic_key,
                         context=resolved.context,
+                        context_source=resolved.context_source,
                     )
                     effective_context = resolved.context
                 if (
@@ -3910,7 +4030,7 @@ async def run_main_loop(
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=pending.text,
-                        reply_text=msg.reply_to_text,
+                        reply_text=msg.routing_reply_text,
                         ambient_context=pending.ambient_context,
                         chat_id=msg.chat_id,
                     )
@@ -3941,6 +4061,7 @@ async def run_main_loop(
                     )
 
                 _effective_context, ok = await ensure_topic_context(
+                    msg=msg,
                     resolved=resolved,
                     ambient_context=pending.ambient_context,
                     topic_key=pending.topic_key,
@@ -4121,6 +4242,8 @@ async def run_main_loop(
                 )
 
             async def route_message(msg: TelegramIncomingMessage) -> None:
+                if thread_filter_for(msg) is not None:
+                    note_thread_scoped_chat(msg.chat_id)  # #1591
                 reply = make_reply(cfg, msg)
                 classification = _classify_message(msg, files_enabled=cfg.files.enabled)
                 text = classification.text
@@ -4194,7 +4317,7 @@ async def run_main_loop(
                     prompt_text = args_text.strip() if args_text else ""
                     resolved = cfg.runtime.resolve_message(
                         text=prompt_text,
-                        reply_text=msg.reply_to_text,
+                        reply_text=msg.routing_reply_text,
                         ambient_context=ambient_context,
                         chat_id=chat_id,
                     )
@@ -4391,6 +4514,21 @@ async def run_main_loop(
                     from .commands.ask_question import send_next_ask_question_message
 
                     async def _ask_answer_refused(ask_request_id: str) -> bool:
+                        # #1133: with approver_user_ids set, only approvers.
+                        if (
+                            cfg.approver_user_ids
+                            and msg.sender_id not in cfg.approver_user_ids
+                        ):
+                            from .approval_originator import NOT_APPROVER_TEXT
+
+                            logger.warning(
+                                "ask_user_question.not_approver",
+                                chat_id=msg.chat_id,
+                                request_id=ask_request_id,
+                                sender_id=msg.sender_id,
+                            )
+                            await reply(text=NOT_APPROVER_TEXT)
+                            return True
                         # #388: with approval_originator_only on, only the
                         # user who started the run may answer its question.
                         if not cfg.approval_originator_only:
@@ -4541,6 +4679,7 @@ async def run_main_loop(
             # The only way to reach this hook with no allowlist is the explicit
             # `allow_any_user = true` opt-in — log it at INFO every boot so the
             # deviation stays visible in journalctl.
+            tg.start_soon(_warn_role_ids_outside_allowlist, cfg)
             if getattr(cfg, "allow_any_user", False) or not cfg.allowed_user_ids:
                 logger.info(
                     "security.allow_any_user",
@@ -4627,12 +4766,30 @@ async def run_main_loop(
                     if len(state.seen_messages_order) > _SEEN_MESSAGES_LIMIT:
                         oldest = state.seen_messages_order.popleft()
                         state.seen_message_keys.discard(oldest)
+                if (
+                    isinstance(update, TelegramIncomingMessage)
+                    and not update.is_private  # no other bot can get it there
+                    and addressed_to_other_bot(update.text, state.bot_username)
+                ):
+                    # #1590: `/cmd@other_bot` (commands, /cancel, directives).
+                    logger.debug(
+                        "update.ignored",
+                        reason="other_bot_command",
+                        chat_id=update.chat_id,
+                        sender_id=update.sender_id,
+                    )
+                    return
                 if isinstance(update, TelegramIncomingMessage):
                     # #388: remember who sent it, so a run it starts knows
                     # its originator (approval_originator_only).
                     note_message_sender(
                         update.chat_id, update.message_id, update.sender_id
                     )
+                    # #1583: only this bot's own message may route a reply.
+                    if update.reply_to_text is not None and reply_is_from_self(
+                        update, cfg.bot_id
+                    ):
+                        update = replace(update, reply_to_is_self=True)
                 if isinstance(update, TelegramCallbackQuery):
                     if update.data == CANCEL_CALLBACK_DATA:
                         tg.start_soon(

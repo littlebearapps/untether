@@ -193,6 +193,47 @@ NETWORK_ENV_NAMES: tuple[str, ...] = (
 )
 
 
+#: #1601: every ``secret_env`` name any ``[triggers]`` block has named since
+#: start-up. One such as ``UNTETHER_GH_SECRET`` passes the prefix allowlist,
+#: so it reached the engine and let an agent sign or authorise webhook calls
+#: itself. Never allowed, whatever the allowlist or ``[security]
+#: env_extra_allow`` says. Sticky: a name stays withheld until restart, since
+#: the variable stays in Untether's environment after its webhook goes.
+_SECRET_ENV_NAMES: frozenset[str] = frozenset()
+
+
+def _builtin_allowed(name: str) -> bool:
+    if name in _EXACT_ALLOW:
+        return True
+    return any(name.startswith(prefix) for prefix in _PREFIX_ALLOW)
+
+
+def withhold_secret_env(names: Iterable[str]) -> None:
+    """Add *names* (webhook secret variables) to the names no engine ever
+    gets (#1601). Warns once per name when the built-in allowlist or
+    ``env_extra_allow`` would have passed it."""
+    global _SECRET_ENV_NAMES
+    new = frozenset(names) - _SECRET_ENV_NAMES
+    if not new:
+        return
+    extra_exact, extra_prefix = load_env_extras()
+    for name in sorted(new):
+        if _builtin_allowed(name):
+            via = "built-in allowlist"
+        elif name in extra_exact or name.startswith(tuple(extra_prefix)):
+            via = "env_extra_allow"
+        else:
+            continue
+        logger.warning(
+            "env_policy.secret_env_allowlisted",
+            name=name,
+            via=via,
+            note="this webhook secret's name would pass the engine env "
+            "allowlist; Untether withholds it from engines",
+        )
+    _SECRET_ENV_NAMES = _SECRET_ENV_NAMES | new
+
+
 def is_allowed(name: str) -> bool:
     """Return True if ``name`` is in the engine-subprocess env allowlist.
 
@@ -200,9 +241,9 @@ def is_allowed(name: str) -> bool:
     :mod:`untether.utils.env_audit` so the allowlist remains a single
     source of truth. Promoted from the previous private ``_is_allowed``.
     """
-    if name in _EXACT_ALLOW:
-        return True
-    return any(name.startswith(prefix) for prefix in _PREFIX_ALLOW)
+    if name in _SECRET_ENV_NAMES:
+        return False
+    return _builtin_allowed(name)
 
 
 def is_allowed_with_extras(
@@ -218,6 +259,8 @@ def is_allowed_with_extras(
     ``untether.toml``. The audit module passes them through so live-
     process audits don't false-flag user-allowed names as leaks.
     """
+    if name in _SECRET_ENV_NAMES:
+        return False
     if is_allowed(name):
         return True
     if name in frozenset(extra_exact):
@@ -367,7 +410,11 @@ CONFIG_OVERRIDE_PREFIX = "UNTETHER__"
 
 
 def _dropped(name: str) -> bool:
-    return name in _RUN_ENV_NAMES or name.startswith(CONFIG_OVERRIDE_PREFIX)
+    return (
+        name in _RUN_ENV_NAMES
+        or name.startswith(CONFIG_OVERRIDE_PREFIX)
+        or name in _SECRET_ENV_NAMES  # #1601
+    )
 
 
 def apply_run_env(

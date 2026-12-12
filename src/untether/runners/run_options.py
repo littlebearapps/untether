@@ -260,6 +260,20 @@ def claude_sends_allowed_tools(mode: str | None, *, explicit: bool) -> bool:
     return explicit or not is_claude_prompting_mode(mode)
 
 
+def claude_implicit_allowed_tools(mode: str | None, tools: list[str]) -> list[str]:
+    """The part of the implicit default allowlist a run in *mode* sends (#1577).
+
+    In ``auto`` only ``Read`` is kept: when the CLI can't honour ``auto``
+    (``permissions.disableAutoMode``, an unsupported model or gateway) it runs
+    ``default`` with the allow rules still loaded, so ``Bash``/``Edit``/``Write``
+    would run with no card (live probe, CLI 2.1.346). On a supported model the
+    classifier decides those anyway (#751 probe P2), so nothing is lost.
+    """
+    if mode == "auto":
+        return [tool for tool in tools if tool == "Read"]
+    return tools
+
+
 # Modes in which an unattended run (cron / webhook) stops and waits for a
 # Telegram tap nobody is there to give (#751): the prompting modes wait for a
 # tool approval, and ``plan`` waits for the ``ExitPlanMode`` approval, which

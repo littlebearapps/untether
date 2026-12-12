@@ -2,7 +2,7 @@
 
 Untether reads configuration from `~/.untether/untether.toml` (or `--config-path`, then `UNTETHER_CONFIG_PATH`).
 
-The file holds your bot token, so Untether writes it and its backups owner-only (`0600`). When it finds the file, a backup or the folder readable by other users, it sends the admins one notice with the `chmod` commands to fix it ([#1219](https://github.com/littlebearapps/untether/issues/1219)).
+The file holds your bot token, so Untether writes it and its backups owner-only (`0600`). The state files Untether keeps beside it (`*.json`) are `0600` in a `0700` folder too ([#1595](https://github.com/littlebearapps/untether/issues/1595)). When it finds the file, a backup, a state file or the folder readable by other users, it sends the admins one notice with the `chmod` commands to fix it ([#1219](https://github.com/littlebearapps/untether/issues/1219)).
 
 If you expect to edit config while Untether is running, set:
 
@@ -80,7 +80,7 @@ restart.
 
 | Section | Restart-required fields | Hot-reload |
 |---|---|---|
-| `transports.telegram` | `bot_token`, `chat_id`, `session_mode`, `topics`, `message_overflow` | everything else (`voice_*`, `show_resume_line`, `followup_mode`, `forward_coalesce_s`, `media_group_debounce_s`, `allowed_user_ids`, `allow_any_user`, `approval_originator_only`, `files.*` — except that outbox delivery is only wired at startup: if `files.enabled` or `outbox_enabled` was off when Untether started, turning it on needs a restart) |
+| `transports.telegram` | `bot_token`, `chat_id`, `session_mode`, `topics`, `message_overflow` | everything else (`voice_*`, `show_resume_line`, `followup_mode`, `forward_coalesce_s`, `media_group_debounce_s`, `allowed_user_ids`, `allow_any_user`, `approval_originator_only`, `admin_user_ids`, `approver_user_ids`, `files.*` — except that outbox delivery is only wired at startup: if `files.enabled` or `outbox_enabled` was off when Untether started, turning it on needs a restart) |
 | `transports.telegram.topics` | whole section (treated as one unit) | — |
 | top-level `transport` | changing transport id | — |
 | `progress` | `group_chat_rps` (read once when the Telegram client starts) | everything else (re-read per run) |
@@ -119,6 +119,8 @@ launchctl kickstart -k gui/$(id -u)/<your-launchd-label>  # macOS (launchd)
 | `allowed_user_ids` | int[] | (required, non-empty) | Allowed sender user ids. **Required for security as of v0.35.3** ([#377](https://github.com/littlebearapps/untether/issues/377)) — set to a non-empty list of Telegram user IDs (your own user id is the typical minimum). An empty list now triggers a hard `ConfigError` at startup unless you opt in to `allow_any_user = true` (see below). |
 | `allow_any_user` | bool | `false` | **Dev/demo escape hatch** ([#377](https://github.com/littlebearapps/untether/issues/377)). Set to `true` to keep the prior insecure-default behaviour where any Telegram user who knows the bot username can send commands. Logged at INFO on every boot (`security.allow_any_user`) so the deviation is visible in `journalctl`. Use only for hackathons, demos, or local dev. |
 | `approval_originator_only` | bool | `false` | Multi-user chats ([#388](https://github.com/littlebearapps/untether/issues/388)): when `true`, a Claude Code approval button (Approve / Deny / Pause & Outline / Let's discuss, including the background-agent approval message) and an AskUserQuestion answer (option buttons or a typed reply) are accepted only from the person whose message started the run. Anyone else gets `Only the person who started this run can answer this.` and a WARNING `callback.not_originator` / `ask_user_question.not_originator` naming both user ids. Runs with no human originator — cron, webhook, `/at` and loop fires — stay answerable by any allowed user. In a live Claude session the originator is the user who started the session, so a follow-up from someone else doesn't change it. Hot-reloads. |
+| `admin_user_ids` | int[] | `[]` | Host operators ([#1589](https://github.com/littlebearapps/untether/issues/1589)). When set, only these users can run actions that reach every chat on the host: `/restart`, `/auth codex` and **Pause triggers** / **Resume triggers** in `/config`, in a group or a private chat alike (a group admin who isn't listed is refused too). Anyone else gets `this affects every chat on the host, so only Untether's admins can do it.` and a WARNING `command.admin_required` with `reason=not_host_admin`. Empty (the default) keeps the behaviour from before: `/restart` is open to any allowed user, and the others need a group admin in a group. List only ids that are also in `allowed_user_ids`: an id that isn't is logged at startup and on reload (WARNING `config.role_ids_not_allowed`) and reported to the admin DMs. Hot-reloads. |
+| `approver_user_ids` | int[] | `[]` | Approvers ([#1133](https://github.com/littlebearapps/untether/issues/1133)). When set, only these users can answer approval buttons (Claude Code, Codex and Antigravity approvals, plan cards) and AskUserQuestion prompts (option taps or a typed answer), including on runs with no originator (cron, webhook, `/at`, loop). Anyone else gets `Only approvers can answer this.` and a WARNING `callback.not_approver` / `ask_user_question.not_approver`; the request stays pending. With `approval_originator_only` on as well, the person answering must be both an approver and the run's originator. Empty (the default) lets any allowed user answer, as before. List only ids that are also in `allowed_user_ids`: an id that isn't is logged at startup and on reload (WARNING `config.role_ids_not_allowed`) and reported to the admin DMs. Hot-reloads. |
 | `message_overflow` | `"trim"`\|`"split"` | `"split"` | 🔄 How to handle long final responses. Restart-required. |
 | `forward_coalesce_s` | float (≥ 0) | `1.0` | Quiet window for combining a prompt with immediately-following forwarded messages, and for merging rapid back-to-back prompts into one run ([#794](https://github.com/littlebearapps/untether/issues/794)); set `0` to disable. |
 | `media_group_debounce_s` | float (≥ 0) | `1.0` | Quiet window for collecting the items of a Telegram media group (album) before handling them as one message. |
@@ -155,13 +157,13 @@ When `allowed_user_ids` is set, updates without a sender id (for example, some c
 | `auto_put_mode` | `"upload"`\|`"prompt"` | `"upload"` | Whether uploads also start a run. |
 | `uploads_dir` | string | `"incoming"` | Relative path inside the repo/worktree. |
 | `allowed_user_ids` | int[] | `[]` | Allowed senders for file transfer; empty allows private chats (group usage requires admin). |
-| `deny_globs` | string[] | see below | Glob denylist for `/file put` / `/file get`, `/browse` and the outbox. `**` matches any number of directories, including none, so `**/*.pem` also denies a root-level `key.pem`, and `**/.env.*` a root-level `.env.example` ([#831](https://github.com/littlebearapps/untether/issues/831)). A bare name such as `.env` matches at any depth. Setting the key **replaces** the whole default list. |
-| `outbox_enabled` | bool | `true` | Enable agent-initiated file delivery via `.untether-outbox/`. Requires `enabled = true`. |
+| `deny_globs` | string[] | see below | Glob denylist for `/file put` / `/file get`, `/browse` and the outbox. `**` matches any number of directories, including none, so `**/*.pem` also denies a root-level `key.pem`, and `**/.env.*` a root-level `.env.example` ([#831](https://github.com/littlebearapps/untether/issues/831)). A bare name such as `.env` matches at any depth. Matching ignores case ([#1592](https://github.com/littlebearapps/untether/issues/1592)). Setting the key **replaces** the whole default list; agent config files (`.claude/**`, `.mcp.json`, `CLAUDE.md`…) are a recommended addition, see [Security](../how-to/security.md#agent-configuration-files-recommended-addition). |
+| `outbox_enabled` | bool | `true` | Enable agent-initiated file delivery via `.untether-outbox/`. Each run writes to its own `run-<hash>/` folder inside it, named in the preamble; without the preamble the flat outbox is used, and folders untouched for 7 days are removed ([#1594](https://github.com/littlebearapps/untether/issues/1594)). Requires `enabled = true`. |
 | `outbox_dir` | string | `".untether-outbox"` | Relative outbox directory name (must not be absolute or contain `..`). An outbox that resolves outside the project, including through a symlinked path component, is never scanned or archived (`outbox.outside_root` warning, [#924](https://github.com/littlebearapps/untether/issues/924)). |
-| `outbox_max_files` | int (1–50) | `10` | Max files sent per delivery. Extra files are reported in a notice and moved to `.untether-outbox/.skipped/` (never sent with a later run) ([#924](https://github.com/littlebearapps/untether/issues/924)). |
-| `outbox_cleanup` | bool | `true` | Delete sent files and remove empty outbox directory after delivery. |
-| `outbox_notify_skipped` | bool | `true` | ([#524](https://github.com/littlebearapps/untether/issues/524)) Notify the user when a non-deliverable outbox entry (a subdirectory, or a deny-globbed / oversize file) is skipped and archived to `.untether-outbox/.skipped/`, rather than dropping it silently. |
-| `outbox_stale_policy` | `"archive"`\|`"send"` | `"archive"` | ([#924](https://github.com/littlebearapps/untether/issues/924)) Only entries written or copied into the outbox during the run (later of mtime/ctime, 5 s grace) are sent. `"archive"` moves older leftovers once to `.untether-outbox/.skipped/` with one notice; `"send"` is the old send-everything behaviour. Hot-reloads. |
+| `outbox_max_files` | int (1–50) | `10` | Max files sent per delivery. Extra files are reported in a notice and moved to the run folder's `.skipped/` (never sent with a later run) ([#924](https://github.com/littlebearapps/untether/issues/924)). |
+| `outbox_cleanup` | bool | `true` | Delete sent files and remove the run's empty outbox folder (and the empty outbox) after delivery. |
+| `outbox_notify_skipped` | bool | `true` | ([#524](https://github.com/littlebearapps/untether/issues/524)) Notify the user when a non-deliverable outbox entry (a subdirectory, or a deny-globbed / oversize file) is skipped and archived to the run folder's `.skipped/`, rather than dropping it silently. |
+| `outbox_stale_policy` | `"archive"`\|`"send"` | `"archive"` | ([#924](https://github.com/littlebearapps/untether/issues/924)) Only entries written or copied into the outbox during the run (later of mtime/ctime, 5 s grace) are sent. `"archive"` moves older leftovers once to the run folder's `.skipped/` with one notice; `"send"` is the old send-everything behaviour. Hot-reloads. |
 | `outbox_deliver_directories` | `"off"`\|`"zip"` | `"off"` | ([#628](https://github.com/littlebearapps/untether/issues/628)) When `"zip"`, a subdirectory an agent writes into the outbox (e.g. a `screenshots/` folder from a quality audit) is bundled into a single `<name>.zip` document and delivered, instead of only being archived. Recursive deny-globs, symlink pruning, and per-member / total-input / member-count / final-size caps all apply; anything that fails them falls back to the `.skipped/` archive. |
 
 Default `deny_globs`:
@@ -169,8 +171,10 @@ Default `deny_globs`:
 ```toml
 deny_globs = [
   ".git/**", ".env", "**/.env", "**/.env.*", ".envrc", "**/.envrc",
-  "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/.ssh/**",
-  "**/.netrc", "**/.npmrc", "**/.pypirc",
+  "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/id_ecdsa",
+  "**/id_dsa", "**/*.p12", "**/*.pfx", "**/.ssh/**",
+  "**/.netrc", "**/.npmrc", "**/.pypirc", "**/.dev.vars",
+  "**/.aws/credentials", "**/credentials.json", "**/.git-credentials", "**/.pgpass",
 ]
 ```
 
@@ -833,7 +837,7 @@ Each `[[triggers.crons]]` / `[[triggers.webhooks]]` entry is validated on its ow
 | `accept_multipart` | bool | `false` | Accept `multipart/form-data` file uploads, saved to `file_destination`. |
 | `max_file_size_bytes` | int | `52428800` | Max uploaded file size (1024–104857600). |
 | `permission_mode`, `model`, `reasoning`, `allowed_tools`, `env`, `agent`, `max_turns`, `max_budget_usd`, `max_elapsed_s`, `quiet_unless_output`, `quiet_sentinel` | | `null` | (`agent_run` only) The same run options as a cron ([#1122](https://github.com/littlebearapps/untether/issues/1122)). A webhook's own `permission_mode` needs `engine`; one that skips every approval (Claude `bypassPermissions`, Codex `auto`, Antigravity `full`) also needs `allow_unsafe_permission_mode = true`. See [`[[triggers.webhooks]]`](triggers/triggers.md#triggerswebhooks). |
-| `allow_unsafe_permission_mode` | bool | `false` | Lets this webhook's own `permission_mode` skip approvals ([#1118](https://github.com/littlebearapps/untether/issues/1118)). |
+| `allow_unsafe_permission_mode` | bool | `false` | Lets this webhook's own `permission_mode` skip approvals ([#1118](https://github.com/littlebearapps/untether/issues/1118)), or confirms a webhook on an engine other than Claude, Codex or Antigravity (explicit `engine`, no mode), which strict defaults otherwise skip ([#1597](https://github.com/littlebearapps/untether/issues/1597)). |
 
 ### `[[triggers.crons]]`
 

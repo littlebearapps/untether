@@ -84,6 +84,8 @@ By default, the bot responds to every message (`all` mode). In busy groups, swit
 
     All other messages are silently ignored.
 
+    A command addressed to another bot, such as `/cancel@other_bot`, is ignored in every listen mode, so with several Untether bots in one group only the one you name acts on it ([#1590](https://github.com/littlebearapps/untether/issues/1590)).
+
 !!! note "Per-topic overrides"
     In forum groups, you can set listen mode per topic. A topic override can only narrow the chat-level setting: setting `mentions` on a topic makes just that topic mentions-only, but a topic can't opt back into `all` while the chat-level mode is `mentions`. To keep coding topics answering every message, leave the chat on `all` and set `mentions` on the topics that should stay quiet. See [Topics](topics.md) for details.
 
@@ -99,6 +101,7 @@ In group chats, certain commands require admin or creator status:
 - `/config` — every button or typed action that **changes** a setting ([#1042](https://github.com/littlebearapps/untether/issues/1042))
 - `/planmode` — change the Claude Code permission mode (`/planmode show` is open to everyone)
 - `/verbose` — change verbose progress for the chat, in every form
+- `/ctx set` / `/ctx clear` and `/topic` — change which project or branch the chat or topic is bound to (`/ctx` on its own is open to everyone). A project directive such as `/myproject fix this` from someone who isn't an admin still runs that message in the project, but doesn't rebind the topic, and Untether replies `ran in <project>; this topic's project is unchanged (admins only).` ([#1588](https://github.com/littlebearapps/untether/issues/1588))
 
 In private chats, these commands are always available without restriction.
 

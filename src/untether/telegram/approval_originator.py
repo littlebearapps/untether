@@ -26,6 +26,8 @@ from ..logging import get_logger
 logger = get_logger(__name__)
 
 __all__ = [
+    "APPROVER_COMMAND_IDS",
+    "NOT_APPROVER_TEXT",
     "NOT_ORIGINATOR_TEXT",
     "callback_originator_mismatch",
     "message_sender",
@@ -34,6 +36,12 @@ __all__ = [
 ]
 
 NOT_ORIGINATOR_TEXT = "Only the person who started this run can answer this."
+
+# #1133: with `approver_user_ids` set, only those users may tap these
+# (approvals, AskUserQuestion answers, Antigravity plan cards) or type an
+# AskUserQuestion answer, whoever started the run, cron/webhook/`/at` too.
+NOT_APPROVER_TEXT = "Only approvers can answer this."
+APPROVER_COMMAND_IDS: frozenset[str] = APPROVAL_COMMAND_IDS | {"aq", "agy_plan"}
 
 _SENDERS: OrderedDict[tuple[int, int], int] = OrderedDict()
 _SENDERS_MAX = 4096

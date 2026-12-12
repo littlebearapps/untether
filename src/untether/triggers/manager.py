@@ -39,8 +39,10 @@ class TriggerManager:
     """
 
     __slots__ = (
+        "_bound_server",
         "_crons",
         "_default_timezone",
+        "_exposed",
         "_fired_run_once",
         "_paused",
         "_pending_run_once",
@@ -60,6 +62,10 @@ class TriggerManager:
         keep_fired: Collection[str] = (),
     ) -> None:
         self._crons: list[CronConfig] = []
+        # #1585: the webhook listener binds once, from the first settings;
+        # a reload can't move it, so the refusal check must keep seeing them.
+        self._bound_server: TriggersSettings | None = None
+        self._exposed: bool = False
         self._webhooks_by_path: dict[str, WebhookConfig] = {}
         # #1146: auth="none" webhooks the last update() refused, so a reload
         # can announce them in Telegram (not just the log).
@@ -152,7 +158,15 @@ class TriggerManager:
             unauthenticated_refusal_hint,
         )
 
-        refused_unauth = set(_unauthenticated_on_public_bind(settings))
+        if self._bound_server is None:
+            self._bound_server = settings
+        # #1585: refuse when either the live listener or the new setting is
+        # public (host or ``exposed`` edits only apply after a restart).
+        bound = settings.model_copy(update={"server": self._bound_server.server})
+        refused_unauth = set(_unauthenticated_on_public_bind(settings)) | set(
+            _unauthenticated_on_public_bind(bound)
+        )
+        self._exposed = settings.server.exposed or bound.server.exposed
         self._refused_webhook_ids = tuple(sorted(refused_unauth))
         self._trusted_proxy_header = trusted_proxy_header_in_effect(settings)
 
@@ -184,12 +198,34 @@ class TriggerManager:
 
         # #382: loudly refuse unauthenticated webhooks dropped on a public bind.
         if refused_unauth:
+            if self._exposed:
+                hint_settings = bound if bound.server.exposed else settings
+            else:
+                public_now = _unauthenticated_on_public_bind(settings)
+                hint_settings = settings if public_now else bound
             logger.error(
                 "triggers.server.refused_unauthenticated",
                 host=settings.server.host,
-                exposed=settings.server.exposed,
+                exposed=self._exposed,
                 webhook_ids=sorted(refused_unauth),
-                hint=unauthenticated_refusal_hint(settings),
+                hint=unauthenticated_refusal_hint(hint_settings),
+            )
+        if settings.enabled and (
+            settings.server.host,
+            settings.server.port,
+            settings.server.exposed,
+        ) != (
+            self._bound_server.server.host,
+            self._bound_server.server.port,
+            self._bound_server.server.exposed,
+        ):
+            logger.warning(
+                "config.reload.restart_required",
+                key="triggers.server",
+                hint=(
+                    "The webhook server keeps its startup host, port and exposed "
+                    "setting until Untether restarts."
+                ),
             )
 
         # #1119: the header is only trusted on an exposed server; say so
@@ -232,6 +268,11 @@ class TriggerManager:
     @property
     def default_timezone(self) -> str | None:
         return self._default_timezone
+
+    @property
+    def exposed(self) -> bool:
+        """#1585: ``exposed`` holds on the live server or in the config."""
+        return self._exposed
 
     @property
     def strict_webhooks(self) -> bool:

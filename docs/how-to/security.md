@@ -44,6 +44,20 @@ Untether sends no telemetry or analytics, doesn't phone home or update itself, a
 
 Only listed user IDs can interact with the bot. Messages from everyone else are silently ignored. In group chats, `allowed_user_ids` also governs button press validation — only allowlisted users can tap Approve/Deny buttons. By default any allowlisted user can answer any request in the chat, including one raised by another user's run; set `approval_originator_only = true` under `[transports.telegram]` to accept approvals and AskUserQuestion answers only from the person whose message started the run (cron, webhook, `/at` and loop runs have no originator, so any allowlisted user can still answer them) ([#388](https://github.com/littlebearapps/untether/issues/388)). See [Group chat](group-chat.md#button-press-validation) for details.
 
+Two optional lists narrow this further, both under `[transports.telegram]`, both empty by default (empty means the behaviour above, so upgrading changes nothing) and both hot-reloaded:
+
+```toml
+[transports.telegram]
+allowed_user_ids = [12345, 67890, 24680]
+admin_user_ids = [12345]            # host operators
+approver_user_ids = [12345, 67890]  # who may answer approvals and questions
+```
+
+- **`admin_user_ids`** ([#1589](https://github.com/littlebearapps/untether/issues/1589)): only these users can run actions that affect every chat on the host, in any chat: `/restart`, `/auth codex` and pausing or resuming every trigger from `/config`. Without it, any allowed user can `/restart`, and the other two need a group admin in a group (anyone can use them in their own private chat).
+- **`approver_user_ids`** ([#1133](https://github.com/littlebearapps/untether/issues/1133)): only these users can tap Approve / Deny, a plan card or an AskUserQuestion option, or type a question answer, including on cron, webhook, `/at` and loop runs, which have no originator.
+
+Anyone else gets a short refusal (a button toast or a reply), never silence, and the request stays pending for someone who may answer it. Every id in either list must also be in `allowed_user_ids`; Untether warns at startup and on reload (log and admin DM) when one isn't, since that user's messages are dropped before any role check.
+
 To find your Telegram user ID:
 
 ```sh
@@ -68,7 +82,7 @@ Your Telegram bot token grants full control over the bot. Keep it safe:
 
 ```bash
 chmod 700 ~/.untether
-chmod 600 ~/.untether/untether.toml ~/.untether/untether.toml.bak*
+chmod 600 ~/.untether/untether.toml ~/.untether/untether.toml.bak* ~/.untether/*.json
 ```
 
 Untether writes `untether.toml` and its onboarding backup owner-only (`0600`, a new
@@ -78,6 +92,12 @@ it saves it. At startup, and on a reload that changes the finding, it logs WARNI
 the config holds a secret (the bot token or a webhook `secret`) and other local users
 can read it or its directory, or when a `untether.toml.bak*` backup is readable
 ([#1219](https://github.com/littlebearapps/untether/issues/1219)). Backups made by other tools can only be warned about.
+
+The state files beside the config (`*.json`: undelivered final answers, `/loop` prompts,
+session ids, costs) are owner-only too: each is written `0600` in a `0700` folder whatever
+the service umask, and an older readable file is tightened the next time Untether saves it.
+The same notice names the folder and `chmod 600 ~/.untether/*.json` when other users can
+read them, even with no secret in the config ([#1595](https://github.com/littlebearapps/untether/issues/1595)).
 
 - **Or keep the token out of the file**: set `UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN`
   in the service environment (for example a systemd `EnvironmentFile=` only you can
@@ -146,7 +166,7 @@ Operator mitigation: keep host-level secrets out of `~/.bashrc` / `~/.profile`. 
 
 | Engine | Refused in `extra_args` |
 |---|---|
-| Claude | Bypass: `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`. Managed: `-p`/`--print`, `--output-format`, `--input-format`, `-r`/`--resume`, `-c`/`--continue`, `--permission-mode`, `--permission-prompt-tool`, `--permission-prompts`, `--allowedTools`/`--allowed-tools` (use `[engines.claude] allowed_tools`, which is permission-mode aware). A bare `--` (it would turn Untether's own flags into prompt text) |
+| Claude | Bypass: `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`. Managed: `-p`/`--print`, `--output-format`, `--input-format`, `-r`/`--resume`, `-c`/`--continue`, `--permission-mode`, `--permission-prompt-tool`, `--permission-prompts`, `--allowedTools`/`--allowed-tools` (use `[engines.claude] allowed_tools`, which is permission-mode aware), `--allow-account-switch` (it lets a resumed session continue under another Claude account; Untether resumes session ids that can come from a chat, [#1639](https://github.com/littlebearapps/untether/issues/1639)). A bare `--` (it would turn Untether's own flags into prompt text) |
 | Codex | Bypass: `--dangerously-bypass-approvals-and-sandbox`/`--yolo`, `--approve-for-me`/`--not-so-yolo`, `--dangerously-bypass-hook-trust`, `-s`/`--sandbox danger-full-access`, and any `-c`/`--config` value mentioning `danger-full-access`, `:danger`, `bypass` or `dangerously` (sandbox modes, permission profiles, inline tables, `bypass_hook_trust`, the `dangerously_allow_*` keys), checked as written and as Codex decodes it as TOML, so a `\u0064` escape or a quoted key doesn't slip past ([#1602](https://github.com/littlebearapps/untether/issues/1602)). Workspace: `-C`/`--cd`, `--worktree` (Untether sets the working directory from the project), `--trust` (saves project trust, including MCP commands outside the sandbox, for every future Codex chat; set `[projects."<path>"] trust_level` in `~/.codex/config.toml` yourself if you want it, [#1040](https://github.com/littlebearapps/untether/issues/1040)), `--remote` / `--remote-auth-token-env` (from codex-cli 0.171.0 they run the turn on another app server, under that server's config, sandbox and credentials, where Untether's approval policy can't apply, [#1394](https://github.com/littlebearapps/untether/issues/1394)), `--cloud` / `--env` (from codex-cli 0.174.0 they open the session on Codex Cloud, outside Untether's permission modes, [#1514](https://github.com/littlebearapps/untether/issues/1514)). Managed: `-a`/`--ask-for-approval`, `--ignore-rules`, `--ignore-user-config`, `--json`, `--color`, `--skip-git-repo-check`, `--output-schema`, `-o`/`--output-last-message`. A bare `--` |
 
 Still allowed, and documented: Codex `-s read-only|workspace-write` (the way to pick a full-auto sandbox; the **safe** approval policy's exec-level `--sandbox read-only` outranks it), `-c sandbox_mode="workspace-write"`, `-c approval_policy=…` (`codex exec` forces `never` anyway), `-c shell_environment_policy.*`, `-c sandbox_workspace_write.*` (except `dangerously_*` keys), `--add-dir`, `--enable`/`--disable`, `--profile`, `--model`, `--oss`, `--cyber-access-program` (asks for a server-authorised access programme; it grants nothing by itself and changes no sandbox or approval setting, and Untether never sets it); Claude `--add-dir`, `--mcp-config`, `--settings`, `--setting-sources`, `--plugin-dir`, `--chrome`, `--autocompact`, `--include-hook-events` and other upstream flags.
@@ -248,8 +268,10 @@ File transfer includes a deny list that blocks access to sensitive paths. The de
 [transports.telegram.files]
 deny_globs = [
     ".git/**", ".env", "**/.env", "**/.env.*", ".envrc", "**/.envrc",
-    "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/.ssh/**",
-    "**/.netrc", "**/.npmrc", "**/.pypirc",
+    "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/id_ecdsa",
+    "**/id_dsa", "**/*.p12", "**/*.pfx", "**/.ssh/**",
+    "**/.netrc", "**/.npmrc", "**/.pypirc", "**/.dev.vars",
+    "**/.aws/credentials", "**/credentials.json", "**/.git-credentials", "**/.pgpass",
 ]
 ```
 
@@ -257,8 +279,17 @@ How patterns match ([#831](https://github.com/littlebearapps/untether/issues/831
 
 - `**` matches any number of directories, including none, so `**/*.pem` also covers a `key.pem` at the project root and `**/.ssh/**` covers `.ssh/config` as well as `a/b/.ssh/x/y`.
 - A pattern without a leading `**/` still matches at the end of a path, so `.env` denies `.env` and `app/.env` alike, and `secrets/**` denies everything under any `secrets/` directory.
-- Any `.git` path component is always denied, whatever its case (`.GIT` on macOS counts).
+- Matching ignores case, so `.ENV`, `ID_RSA` or `a/.SSH/config` are denied too: on macOS's default file system they open the same files ([#1592](https://github.com/littlebearapps/untether/issues/1592)). Any `.git` path component is always denied.
 - A project-root `.env.example` matches `**/.env.*`. Replace that pattern with narrower ones if you need to fetch it.
+
+### Agent configuration files (recommended addition)
+
+The defaults don't cover agent and tool configuration, because many people upload these on purpose. A file such as `.claude/settings.json`, `.mcp.json` or `.husky/pre-commit` can run commands on the next agent turn, whatever permission mode the chat is in, so anyone who can use `/file put` can change what the agent runs. If your file-transfer users shouldn't do that, copy the defaults and add:
+
+```toml title="~/.untether/untether.toml"
+    "**/.claude/**", "**/CLAUDE.md", "**/AGENTS.md", "**/.mcp.json",
+    "**/.codex/**", "**/.gemini/**", "**/.husky/**", "**/.vscode/tasks.json",
+```
 
 Add more patterns as needed:
 
@@ -325,8 +356,10 @@ Set `[triggers] webhook_defaults = "strict"` ([#1118](https://github.com/littleb
 - **Keep the secret out of `untether.toml`**: `secret_file = "~/.config/untether/gh.secret"`
   (owner-only, `chmod 600`) or `secret_env = "GH_WEBHOOK_SECRET"`
   ([#1219](https://github.com/littlebearapps/untether/issues/1219)). Before v0.36.2, Codex and OpenCode inherited
-  Untether's whole environment, secrets included; now a `secret_env` variable reaches them only if its name is allowlisted
-  (for OpenCode, avoid names ending in `_API_KEY`) ([#1241](https://github.com/littlebearapps/untether/issues/1241)).
+  Untether's whole environment, secrets included ([#1241](https://github.com/littlebearapps/untether/issues/1241)). From
+  v0.36.3 no engine ever gets a `secret_env` variable, even one whose name the allowlist or `env_extra_allow` would pass
+  (such as `UNTETHER_GH_SECRET`); a name stays withheld until restart even after its webhook is removed. Untether logs `env_policy.secret_env_allowlisted` once for such a name
+  ([#1601](https://github.com/littlebearapps/untether/issues/1601)).
 - **Send ids, not content**: let the payload carry ids (a commit SHA, an issue
   number) and have the agent fetch the rest, so the prompt holds as little
   attacker-controlled text as possible.

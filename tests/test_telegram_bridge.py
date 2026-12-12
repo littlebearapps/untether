@@ -1750,11 +1750,17 @@ async def test_handle_file_put_writes_file(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("name", "sent_name"),
+    [("hello.txt", "hello.txt"), ("in\u202efdp.exe", "in\ufffdfdp.exe")],
+    ids=["plain", "bidi"],
+)
 async def test_handle_file_get_sends_document_for_allowed_user(
-    tmp_path: Path,
+    tmp_path: Path, name: str, sent_name: str
 ) -> None:
+    # #1593 follow-up: a bidi control in the name can't disguise the document.
     payload = b"fetch"
-    target = tmp_path / "hello.txt"
+    target = tmp_path / name
     target.write_bytes(payload)
 
     transport = FakeTransport()
@@ -1800,10 +1806,10 @@ async def test_handle_file_get_sends_document_for_allowed_user(
         chat_type="supergroup",
     )
 
-    await _handle_file_get(cfg, msg, "/proj hello.txt", None, None)
+    await _handle_file_get(cfg, msg, f"/proj {name}", None, None)
 
     assert bot.document_calls
-    assert bot.document_calls[0]["filename"] == "hello.txt"
+    assert bot.document_calls[0]["filename"] == sent_name
     assert bot.document_calls[0]["content"] == payload
 
 
@@ -2242,6 +2248,8 @@ async def test_run_main_loop_selected_quote_survives_bot_resume() -> None:
             reply_to_text="full bot response\n\n`codex resume session-1`",
             reply_quote_text="selected bot sentence",
             reply_to_is_bot=True,
+            reply_to_username="bot",
+            reply_to_sender_id=1,  # FakeBot.get_me().id
             sender_id=123,
         )
 
@@ -2276,6 +2284,8 @@ async def test_run_main_loop_plain_bot_resume_keeps_reference_without_footer() -
             reply_to_message_id=20,
             reply_to_text="full bot response\n\n`codex resume session-1`",
             reply_to_is_bot=True,
+            reply_to_username="bot",
+            reply_to_sender_id=1,  # FakeBot.get_me().id
             sender_id=123,
         )
 
@@ -2300,9 +2310,10 @@ async def test_run_main_loop_plain_bot_resume_keeps_reference_without_footer() -
 
 
 @pytest.mark.anyio
-async def test_run_main_loop_resume_footer_without_sender_metadata_is_routing_only() -> (
+async def test_run_main_loop_resume_footer_without_sender_metadata_never_routes() -> (
     None
 ):
+    """#1583: a replied-to message whose author is unknown can't resume."""
     runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
     cfg = make_cfg(FakeTransport(), runner)
 
@@ -2324,9 +2335,87 @@ async def test_run_main_loop_resume_footer_without_sender_metadata_is_routing_on
     prompt, resume = runner.calls[0]
     assert prompt.endswith("continue with image")
     assert "<telegram_reply_context>" not in prompt
-    assert resume is not None
-    assert resume.engine == CODEX_ENGINE
-    assert resume.value == "session-1"
+    assert resume is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("sender", "routes"), [(4242, False), (555, True)])
+async def test_1583_bot_id_from_token_when_getme_fails(
+    sender: int, routes: bool
+) -> None:
+    """getMe failed at startup: the token's bot id still decides, so another
+    bot's message (a bot added to the group, a channel post) never routes."""
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(FakeTransport(), runner)
+    cfg.bot_id = 555  # what the backend derives from "555:<secret>"
+
+    async def no_me():
+        return None
+
+    cfg.bot.get_me = no_me  # type: ignore[method-assign]
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text="go on",
+            reply_to_message_id=20,
+            reply_to_text="done\n`codex resume session-1`",
+            reply_to_is_bot=True,
+            reply_to_username="some_bot",
+            reply_to_sender_id=sender,
+            sender_id=123,
+        )
+
+    await run_main_loop(cfg, poller)
+
+    assert len(runner.calls) == 1
+    resume = runner.calls[0][1]
+    assert (resume is not None and resume.value == "session-1") is routes
+
+
+def test_1583_bot_id_from_token() -> None:
+    from untether.telegram.bridge import bot_id_from_token
+
+    assert bot_id_from_token("123456:fake-not-a-secret") == 123456
+    assert bot_id_from_token("not-a-token") is None
+    assert bot_id_from_token("") is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("is_bot", "username"),
+    [(False, "mallory"), (True, "other_bot")],
+    ids=["user", "other_bot"],
+)
+async def test_1583_reply_to_another_author_never_resumes(
+    is_bot: bool, username: str
+) -> None:
+    """#1583: a resume line in someone else's message (a group member or
+    another bot) is reference text only; the reply starts a fresh session."""
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(FakeTransport(), runner)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text="what do you mean?",
+            reply_to_message_id=20,
+            reply_to_text="look at this\n`codex resume session-evil`",
+            reply_to_is_bot=is_bot,
+            reply_to_username=username,
+            sender_id=123,
+        )
+
+    await run_main_loop(cfg, poller)
+
+    assert len(runner.calls) == 1
+    prompt, resume = runner.calls[0]
+    assert resume is None
+    assert "look at this" in prompt  # still there as reply context (#736)
 
 
 @pytest.mark.anyio
@@ -3778,6 +3867,9 @@ async def test_run_main_loop_ignores_duplicate_message_id_for_replies() -> None:
             text="turn on logging in my lemon config for me",
             reply_to_message_id=900,
             reply_to_text="done\n`codex resume c-123`",
+            reply_to_is_bot=True,
+            reply_to_username="bot",
+            reply_to_sender_id=1,  # FakeBot.get_me().id
             sender_id=123,
             chat_type="private",
         )
@@ -3970,6 +4062,84 @@ async def test_run_main_loop_persists_topic_sessions_in_project_scope(
     store = TopicStateStore(state_path)
     stored = await store.get_session_resume(project_chat_id, 77, CODEX_ENGINE)
     assert stored == ResumeToken(engine=CODEX_ENGINE, value=resume_value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "binds"), [("member", False), ("administrator", True)]
+)
+async def test_1588_project_directive_binds_topic_only_for_admin(
+    tmp_path: Path, status: str, binds: bool
+) -> None:
+    """#1588: a non-admin's `/project` directive in a topic runs that one
+    message in the project but doesn't rebind the topic for everyone."""
+    project_chat_id = -100
+    transport = FakeTransport()
+    bot = FakeBot()
+
+    from untether.telegram.api_schemas import ChatMember
+
+    async def member(chat_id: int, user_id: int) -> ChatMember:
+        if user_id != 123:  # the bot itself (topics setup check)
+            return ChatMember(status="administrator", can_manage_topics=True)
+        return ChatMember(status=status)
+
+    bot.get_chat_member = member  # type: ignore[method-assign]
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    projects = ProjectsConfig(
+        projects={
+            "untether": ProjectConfig(
+                alias="untether", path=Path("."), worktrees_dir=Path(".worktrees")
+            ),
+            "other": ProjectConfig(
+                alias="other", path=tmp_path, worktrees_dir=Path(".worktrees")
+            ),
+        },
+        default_project=None,
+        chat_map={project_chat_id: "untether"},
+    )
+    projects.projects["untether"] = replace(
+        projects.projects["untether"], chat_id=project_chat_id
+    )
+    runtime = TransportRuntime(
+        router=_make_router(runner),
+        projects=projects,
+        config_path=tmp_path / "untether.toml",
+    )
+    cfg = TelegramBridgeConfig(
+        bot=bot,
+        runtime=runtime,
+        chat_id=123,
+        startup_msg="",
+        exec_cfg=ExecBridgeConfig(
+            transport=transport, presenter=MarkdownPresenter(), final_notify=True
+        ),
+        forward_coalesce_s=FAST_FORWARD_COALESCE_S,
+        media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
+        topics=TelegramTopicsSettings(enabled=True, scope="projects"),
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=project_chat_id,
+            message_id=1,
+            text="/other hello",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            thread_id=77,
+            chat_type="supergroup",
+        )
+
+    with anyio.fail_after(30):
+        await run_main_loop(cfg, poller)
+
+    assert len(runner.calls) == 1  # the message itself still runs
+    store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    snapshot = await store.get_thread(project_chat_id, 77)
+    bound = snapshot.context if snapshot is not None else None
+    assert (bound == RunContext(project="other", branch=None)) is binds
 
 
 @pytest.mark.anyio
@@ -5105,7 +5275,11 @@ async def test_run_main_loop_prompts_with_different_reply_targets_run_separately
 
     await run_main_loop(cfg, poller)
 
-    prompts = sorted(call[0] for call in runner.calls)
+    # #1594: each run's preamble names its own outbox folder, so sort on
+    # the user text after the preamble, not the whole prompt.
+    prompts = sorted(
+        (call[0] for call in runner.calls), key=lambda p: p.rsplit("---", 1)[-1]
+    )
     assert len(prompts) == 2
     assert prompts[0].endswith("about that one")
     assert prompts[1].endswith("about this one")
@@ -6326,6 +6500,160 @@ async def test_run_main_loop_handles_command_plugins(monkeypatch) -> None:
     assert transport.send_calls[-1]["message"].text == "echo:hello"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("text", "handled"),
+    [
+        ("/echo_cmd@other_bot hello", False),
+        ("/echo_cmd@BOT hello", True),  # this bot (FakeBot's username), any case
+        ("/echo_cmd hello", True),
+    ],
+)
+async def test_1590_command_for_another_bot_is_ignored(
+    monkeypatch, text: str, handled: bool
+) -> None:
+    """#1590: `/cmd@other_bot` is addressed to another bot in the group."""
+
+    class _Command:
+        id = "echo_cmd"
+        description = "echo"
+
+        async def handle(self, ctx):
+            return commands.CommandResult(text=f"echo:{ctx.args_text}")
+
+    install_entrypoints(
+        monkeypatch,
+        [
+            FakeEntryPoint(
+                "echo_cmd",
+                "untether.commands.echo:BACKEND",
+                plugins.COMMAND_GROUP,
+                loader=_Command,
+            )
+        ],
+    )
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(transport, runner)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text=text,
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="supergroup",
+        )
+
+    await run_main_loop(cfg, poller)
+
+    replies = [c["message"].text for c in transport.send_calls]
+    assert ("echo:hello" in replies) is handled
+    assert runner.calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("text", ["/cancel@other_bot", "/codex@other_bot do it"])
+async def test_1590_cancel_and_directive_for_another_bot_are_ignored(
+    text: str,
+) -> None:
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(transport, runner)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text=text,
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="supergroup",
+        )
+
+    await run_main_loop(cfg, poller)
+
+    assert runner.calls == []
+    assert transport.send_calls == []
+
+
+def test_1590_addressed_to_other_bot() -> None:
+    from untether.telegram.commands.parse import addressed_to_other_bot
+
+    assert addressed_to_other_bot("/config@dev_bot pm:x", "this_bot")
+    assert addressed_to_other_bot("  /cancel@another_bot", "this_bot")
+    assert not addressed_to_other_bot("/config@This_Bot pm:x", "this_bot")
+    assert not addressed_to_other_bot("/config pm:x", "this_bot")
+    assert not addressed_to_other_bot("hello @other_bot", "this_bot")
+    assert not addressed_to_other_bot("/config@dev_bot", None)  # username unknown
+    # Review follow-up: only Telegram's command grammar, never a path prompt.
+    assert not addressed_to_other_bot(
+        "/node_modules/@types/node/index.d.ts fails to resolve", "this_bot"
+    )
+    assert not addressed_to_other_bot("/home/me/.npm/_cacache@2/x is huge", "this_bot")
+    assert not addressed_to_other_bot("/cmd@bot", "this_bot")  # name under 5 chars
+    assert addressed_to_other_bot("/cmd@other_bot\nmore lines", "this_bot")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/node_modules/@types/node/index.d.ts fails to resolve",
+        "/home/me/.npm/_cacache@2/x is huge",
+    ],
+)
+async def test_1590_path_prompts_still_reach_the_engine(text: str) -> None:
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(FakeTransport(), runner)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text=text,
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="supergroup",
+        )
+
+    await run_main_loop(cfg, poller)
+
+    assert len(runner.calls) == 1
+    assert text in runner.calls[0][0]
+
+
+@pytest.mark.anyio
+async def test_1590_private_chat_is_never_filtered() -> None:
+    """No other bot can receive a private chat's message, so `/codex@x` there
+    is still handled (as before)."""
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(FakeTransport(), runner)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text="/codex@other_bot do it",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+        )
+
+    await run_main_loop(cfg, poller)
+
+    assert len(runner.calls) == 1
+
+
 def _388_loop_cfg(runner: ScriptRunner, *, originator_only: bool):
     transport = FakeTransport()
     cfg = TelegramBridgeConfig(
@@ -6373,6 +6701,52 @@ async def test_388_prompt_run_carries_sender_as_originator() -> None:
     await run_main_loop(cfg, poller)
 
     assert runner.seen_senders == [77]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("approvers", "sender", "answered"),
+    [((2,), 1, False), ((2,), 2, True), ((), 1, True)],
+    ids=["non-approver-refused", "approver-answers", "no-list"],
+)
+async def test_1133_typed_ask_answer_approvers(
+    monkeypatch, approvers, sender, answered
+) -> None:
+    """#1133: with approver_user_ids set, a typed AskUserQuestion answer from
+    anyone else is refused with a reply, even on a run with no originator."""
+    from untether.runners import claude as claude_mod
+    from untether.telegram.approval_originator import NOT_APPROVER_TEXT
+
+    calls: list[tuple[str, str]] = []
+
+    async def _answer(request_id: str, text: str) -> bool:
+        calls.append((request_id, text))
+        return True
+
+    monkeypatch.setattr("untether.interactive.questions.answer_ask_question", _answer)
+    claude_mod._PENDING_ASK_REQUESTS["req-1133"] = (123, "Which one?")
+    claude_mod._REQUEST_TO_SESSION["req-1133"] = "sess-1133"
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg, transport = _388_loop_cfg(runner, originator_only=False)
+    cfg.approver_user_ids = approvers
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _388_msg("option B", sender)
+
+    try:
+        await run_main_loop(cfg, poller)
+    finally:
+        claude_mod._PENDING_ASK_REQUESTS.pop("req-1133", None)
+        claude_mod._REQUEST_TO_SESSION.pop("req-1133", None)
+
+    assert runner.calls == []
+    texts = [c["message"].text for c in transport.send_calls]
+    if answered:
+        assert calls == [("req-1133", "option B")]
+        assert NOT_APPROVER_TEXT not in texts
+    else:
+        assert calls == []
+        assert texts == [NOT_APPROVER_TEXT]
 
 
 @pytest.mark.anyio

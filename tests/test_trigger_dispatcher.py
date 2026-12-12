@@ -31,7 +31,12 @@ class FakeTransport:
         ref = MessageRef(channel_id=channel_id, message_id=self._next_id)
         self._next_id += 1
         self.sent.append(
-            {"channel_id": channel_id, "text": message.text, "options": options}
+            {
+                "channel_id": channel_id,
+                "text": message.text,
+                "options": options,
+                "entities": message.extra.get("entities"),
+            }
         )
         return ref
 
@@ -854,3 +859,94 @@ async def test_1123_failed_webhook_announce_is_not_recorded(monkeypatch, tmp_pat
         assert history.get_last_fired("webhook", "gone") is None
     finally:
         history.reset_history()
+
+
+# ── #1549: domain-shaped trigger ids go out as code, never as links ──
+
+_DOMAIN_ID = "incident-example.com"
+
+
+def _code_covers(sent: dict[str, Any], token: str) -> bool:
+    text = sent["text"]
+    at = len(text[: text.index(token)].encode("utf-16-le")) // 2
+    length = len(token.encode("utf-16-le")) // 2
+    return {"type": "code", "offset": at, "length": length} in (sent["entities"] or [])
+
+
+@pytest.mark.anyio
+async def test_1549_webhook_announce_sends_the_id_as_code():
+    transport = FakeTransport()
+    async with anyio.create_task_group() as tg:
+        dispatcher = TriggerDispatcher(
+            run_job=RunJobCapture(),
+            transport=transport,
+            default_chat_id=100,
+            task_group=tg,
+        )
+        await dispatcher.dispatch_webhook(_make_webhook(id=_DOMAIN_ID), "x")
+        await dispatcher.dispatch_cron(_make_cron(id=_DOMAIN_ID))
+        await anyio.sleep(0.01)
+        tg.cancel_scope.cancel()
+    webhook_label, cron_label = transport.sent[0], transport.sent[1]
+    assert "`" not in webhook_label["text"]  # plain text, no literal backticks
+    assert _code_covers(webhook_label, f"webhook:{_DOMAIN_ID}")
+    assert _code_covers(cron_label, f"cron:{_DOMAIN_ID}")
+
+
+@pytest.mark.anyio
+async def test_1549_action_notice_sends_the_id_as_code():
+    transport = FakeTransport()
+    async with anyio.create_task_group() as tg:
+        dispatcher = TriggerDispatcher(
+            run_job=RunJobCapture(),
+            transport=transport,
+            default_chat_id=100,
+            task_group=tg,
+        )
+        hook = _make_webhook(
+            id=_DOMAIN_ID,
+            action="http_forward",
+            prompt_template=None,
+            forward_url="https://example.invalid/x",
+            notify_on_failure=True,
+        )
+        from unittest.mock import AsyncMock, patch
+
+        with patch(
+            "untether.triggers.actions.execute_http_forward",
+            new=AsyncMock(return_value=(False, "http_forward failed: 500")),
+        ):
+            await dispatcher.dispatch_action(hook, {}, b"{}")
+        tg.cancel_scope.cancel()
+    (notice,) = transport.sent
+    assert "`" not in notice["text"]
+    assert _code_covers(notice, f"webhook:{_DOMAIN_ID}")
+
+
+@pytest.mark.anyio
+async def test_1549_cron_fetch_failure_notice_sends_the_id_as_code():
+    from unittest.mock import AsyncMock, patch
+
+    transport = FakeTransport()
+    async with anyio.create_task_group() as tg:
+        dispatcher = TriggerDispatcher(
+            run_job=RunJobCapture(),
+            transport=transport,
+            default_chat_id=100,
+            task_group=tg,
+        )
+        cron = _make_cron(
+            id=_DOMAIN_ID,
+            prompt=None,
+            prompt_template="{{data}}",
+            fetch={"type": "http_get", "url": "https://example.invalid/x"},
+        )
+        with patch(
+            "untether.triggers.fetch.execute_fetch",
+            new=AsyncMock(return_value=(False, "fetch failed: HTTP 500", None)),
+        ):
+            await dispatcher.dispatch_cron(cron)
+        tg.cancel_scope.cancel()
+    notice = transport.sent[0]
+    assert "fetch failed" in notice["text"]
+    assert _code_covers(notice, f"cron:{_DOMAIN_ID}")

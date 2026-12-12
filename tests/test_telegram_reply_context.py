@@ -1,8 +1,10 @@
 from untether.telegram.reply_context import (
     REPLY_CONTEXT_MAX_CHARS,
     append_reply_context,
+    reply_is_from_self,
     strip_reply_routing_lines,
 )
+from untether.telegram.types import TelegramIncomingMessage
 
 
 def test_append_reply_context_leaves_prompt_without_reply_unchanged() -> None:
@@ -106,3 +108,39 @@ def test_strip_reply_routing_lines_preserves_content_and_removes_footer() -> Non
         )
         is None
     )
+
+
+def _reply(
+    *, sender_id: int | None, is_bot: bool | None = True
+) -> TelegramIncomingMessage:
+    return TelegramIncomingMessage(
+        transport="telegram",
+        chat_id=-100,
+        message_id=2,
+        text="hi",
+        reply_to_message_id=1,
+        reply_to_text="`dir: alpha @mallory`",
+        sender_id=7,
+        reply_to_is_bot=is_bot,
+        reply_to_username="our_bot",
+        reply_to_sender_id=sender_id,
+    )
+
+
+def test_1583_reply_is_from_self_compares_the_bot_id() -> None:
+    """The bot id comes from the token prefix, so it is always known: no
+    username matching and no fail-open when getMe failed."""
+    own = 555
+    assert reply_is_from_self(_reply(sender_id=own), own)
+    assert not reply_is_from_self(_reply(sender_id=999), own)  # another bot
+    assert not reply_is_from_self(_reply(sender_id=None, is_bot=None), own)
+    assert not reply_is_from_self(_reply(sender_id=own), None)  # unknown: closed
+
+
+def test_1583_routing_reply_text_needs_reply_to_is_self() -> None:
+    from dataclasses import replace
+
+    msg = _reply(sender_id=555)
+    assert msg.routing_reply_text is None
+    assert msg.reply_to_text == "`dir: alpha @mallory`"
+    assert replace(msg, reply_to_is_self=True).routing_reply_text == msg.reply_to_text

@@ -374,7 +374,9 @@ Behaviour:
 
 - Stores one resume token per engine per chat (per sender in group chats).
 - Auto-resumes when no explicit resume token is present.
-- Reply resume lines always take precedence and update the stored session for that engine.
+- Reply resume lines always take precedence and update the stored session for that engine. Only a reply to this bot's
+  own message routes: a `dir:` or resume line in anyone else's message (a group member, a forward, another bot) is
+  reference text only ([#1583](https://github.com/littlebearapps/untether/issues/1583)).
 - The replied message's text (or caption), or a selected quote (which wins), is appended to the prompt as escaped,
   bounded reference data in a `<telegram_reply_context>` block — also when the reply resumes a session. Resume-footer
   lines are stripped first and the block is added after routing, so it can't change the engine, project or session
@@ -478,8 +480,10 @@ a few Telegram-specific rewrites:
 ```toml
 deny_globs = [
   ".git/**", ".env", "**/.env", "**/.env.*", ".envrc", "**/.envrc",
-  "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/.ssh/**",
-  "**/.netrc", "**/.npmrc", "**/.pypirc",
+  "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/id_ecdsa",
+  "**/id_dsa", "**/*.p12", "**/*.pfx", "**/.ssh/**",
+  "**/.netrc", "**/.npmrc", "**/.pypirc", "**/.dev.vars",
+  "**/.aws/credentials", "**/credentials.json", "**/.git-credentials", "**/.pgpass",
 ]
 ```
 
@@ -487,8 +491,8 @@ deny_globs = [
   `**` is recursive and also matches zero directories, so `**/*.pem` denies a
   project-root `key.pem`, and a trailing `/**` covers every depth below a
   matching directory. A bare pattern such as `.env` still matches that name at
-  any depth. Any `.git` path component is denied case-insensitively (`.GIT/hooks`
-  on macOS too). Since v0.36.0 a project-root `.env.example` matches `**/.env.*`;
+  any depth. Paths and globs are compared casefolded, so `.ENV` or `.GIT/hooks`
+  on macOS are denied too ([#1592](https://github.com/littlebearapps/untether/issues/1592)). Since v0.36.0 a project-root `.env.example` matches `**/.env.*`;
   narrow the list if you need such files.
 - **Symlinks** ([#390](https://github.com/littlebearapps/untether/issues/390)):
   the path is checked as requested and again after resolving symlinks, so an
@@ -504,12 +508,13 @@ deny_globs = [
   previews and direct paths apply the deny globs and also hide dot-paths except
   `.github` and `.gitignore`. Button ids are scoped per chat. Denials log
   `browse.path_denied`; escapes log `browse.path_escape_attempted`.
-- **Outbox delivery** — after a run, files the agent left in `outbox_dir`
-  (default `.untether-outbox`, up to `outbox_max_files` = 10) are sent as
-  documents. Symlinks, deny-globbed and oversized files are skipped and, with
+- **Outbox delivery** — after a run, files the agent left in its run's own
+  folder inside `outbox_dir` (default `.untether-outbox/run-<hash>/`, named in
+  the preamble, [#1594](https://github.com/littlebearapps/untether/issues/1594);
+  up to `outbox_max_files` = 10) are sent as documents. Symlinks, deny-globbed and oversized files are skipped and, with
   `outbox_notify_skipped = true` (default), reported in the chat. Only entries
   written or copied in during the run are sent (#924); older leftovers and
-  files over the cap are moved to `.untether-outbox/.skipped/` with one notice
+  files over the cap are moved to the run folder's `.skipped/` with one notice
   (`outbox_stale_policy = "send"` restores the old behaviour).
   `outbox_deliver_directories = "zip"` bundles a directory's deliverable
   members into one `.zip`, never following symlinks and pruning deny-globbed

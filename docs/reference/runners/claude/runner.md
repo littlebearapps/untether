@@ -116,7 +116,7 @@ Notes:
 * If `allowed_tools` is omitted, Untether defaults to `["Bash", "Read", "Edit", "Write"]`.
 * Untether reads `model`, `fallback_model`, `permission_mode`, `allowed_tools`, `extra_args`, `dangerously_skip_permissions`, and `use_api_billing` from `[claude]`.
 * `permission_mode` is validated at config load against the same allowlist crons use ([#742](https://github.com/littlebearapps/untether/issues/742)); an unknown value raises a `ConfigError` instead of failing at subprocess spawn. See "Permission modes" below.
-* `extra_args` lets you pass additional upstream `claude` CLI flags that Untether doesn't expose directly — for example `["--chrome"]` opts into the Claude-in-Chrome extension (otherwise gated off by Claude Code 2.1.x), or `["--strict-mcp-config"]` / `["--mcp-config", "path"]` for MCP tweaks. Flags Untether manages internally (`-p`, `--print`, `--output-format`, `--input-format`, `--resume`/`-r`, `--continue`/`-c`, `--permission-mode`, `--permission-prompt-tool`, `--permission-prompts`, `--allowedTools`/`--allowed-tools`, and `--fallback-model` while `fallback_model` is set) and the approval bypasses (`--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, a bare `--`) are rejected at config-load with a `ConfigError` naming the flag (never its value), in every spelling — `--flag=value` and short clusters such as `-pc` included ([#209](https://github.com/littlebearapps/untether/issues/209); see [Security → Engine CLI flags](../../../how-to/security.md#engine-cli-flags-extra_args)). A default engine with a refused flag won't start; any other engine is disabled (`failed to load`). Mirrors `codex.extra_args`. `--include-hook-events` is **not** reserved: Untether adds it itself in control-channel mode (see "Async hooks" under Live sessions) and skips its own copy when `extra_args` already carries it, so configs that already pass it keep working ([#812](https://github.com/littlebearapps/untether/issues/812)).
+* `extra_args` lets you pass additional upstream `claude` CLI flags that Untether doesn't expose directly — for example `["--chrome"]` opts into the Claude-in-Chrome extension (otherwise gated off by Claude Code 2.1.x), or `["--strict-mcp-config"]` / `["--mcp-config", "path"]` for MCP tweaks. Flags Untether manages internally (`-p`, `--print`, `--output-format`, `--input-format`, `--resume`/`-r`, `--continue`/`-c`, `--permission-mode`, `--permission-prompt-tool`, `--permission-prompts`, `--allowedTools`/`--allowed-tools`, `--allow-account-switch` ([#1639](https://github.com/littlebearapps/untether/issues/1639): resume across accounts), and `--fallback-model` while `fallback_model` is set) and the approval bypasses (`--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, a bare `--`) are rejected at config-load with a `ConfigError` naming the flag (never its value), in every spelling — `--flag=value` and short clusters such as `-pc` included ([#209](https://github.com/littlebearapps/untether/issues/209); see [Security → Engine CLI flags](../../../how-to/security.md#engine-cli-flags-extra_args)). A default engine with a refused flag won't start; any other engine is disabled (`failed to load`). Mirrors `codex.extra_args`. `--include-hook-events` is **not** reserved: Untether adds it itself in control-channel mode (see "Async hooks" under Live sessions) and skips its own copy when `extra_args` already carries it, so configs that already pass it keep working ([#812](https://github.com/littlebearapps/untether/issues/812)).
 * `dangerously_skip_permissions = true` adds `--dangerously-skip-permissions`, which outranks `permission_mode` and every `/planmode` choice (the CLI reports `bypassPermissions`), so no Telegram approvals are shown. Since 0.36.0 Untether logs one `claude.config.dangerously_skip_permissions` WARN per process when it is set ([#209](https://github.com/littlebearapps/untether/issues/209)). It is the only accepted way to request a bypass; the same flag in `extra_args` is refused.
 * By default Untether strips `ANTHROPIC_API_KEY` from the subprocess environment so Claude Code uses subscription billing. Set `use_api_billing = true` to keep the key.
 * `fallback_model` adds `--fallback-model=<value>` on both the control-channel and legacy `-p` paths ([#1124](https://github.com/littlebearapps/untether/issues/1124)). It is validated like `model` (no leading `-`, no spaces) and may be a comma-separated list. The CLI does not mark the flag print-only; probe 8 (CLI 2.1.328) ran a control-channel spawn with it. When the CLI switches models it emits `system/model_fallback`, which the existing model-safeguard row already renders ([#814](https://github.com/littlebearapps/untether/issues/814)).
@@ -208,13 +208,17 @@ mode, not the stored one (probe P1). If the effective mode is a prompting mode
 requested`): every later stage-6 `can_use_tool` routes to Telegram instead of
 being blanket-approved. `system/init` precedes every control request, so no
 request slips through first. A gate is never disarmed on a CLI report (e.g.
-`default` asked, `bypassPermissions` reported). **Residual (kept by decision; [#835](https://github.com/littlebearapps/untether/issues/835) part 2, closed by reference):** the
-default `--allowedTools Bash,Read,Edit,Write` still goes out for `auto`, so on
-a downgraded run those four tools stay pre-approved at stage 5. Probe P2
-(zero-token, CLI 2.1.285) showed the allowlist does *not* bypass auto mode's
-classifier on a supported model — an allowlisted `rm -rf` outside the project
-was sent to the classifier exactly as without the flag — so dropping it for
-`auto` would buy nothing there, and the flag is kept.
+`default` asked, `bypassPermissions` reported). **Implicit allowlist in `auto` ([#1577](https://github.com/littlebearapps/untether/issues/1577)):**
+`auto` sends only `Read` from the default `--allowedTools Bash,Read,Edit,Write`
+(`claude_implicit_allowed_tools()`, shared with the #1145 webhook audit). A
+downgraded run keeps its allow rules at stage 5, so the full list let Bash,
+Edit and Write run with no card (live probe, CLI 2.1.346, 2026-12-12: `haiku` +
+`--permission-mode auto` + `permissions.disableAutoMode` reports `default` and
+runs an allowlisted Bash redirect, which is refused without the allowlist).
+Probe P2 (CLI 2.1.285) showed the allowlist does not bypass auto's classifier on
+a supported model, so dropping it costs nothing there. Haiku 5.5 supports
+`auto` on 2.1.346; the downgrade is now reached through settings or a gateway.
+An explicit `allowed_tools` is still sent verbatim.
 
 **Interaction with `--permission-prompt-tool stdio`.** Untether passes the
 prompt tool alongside *every* mode, and the two compose rather than conflict:
@@ -705,7 +709,7 @@ Prompt passing:
 
 Other flags:
 
-* `extra_args` are inserted right after the stream-json I/O flags, before resume / model / effort / allowlist / permission flags, so they can never displace the prompt. Flags Untether manages, and the approval bypasses, are refused at config load ([#209](https://github.com/littlebearapps/untether/issues/209)). `tests/test_claude_cli_schema_drift.py` classifies every long flag in the installed CLI's `--help` (`CLAUDE_FLAGS_CLASSIFIED_2_1_301`, re-snapshotted on CLI 2.1.301, [#1156](https://github.com/littlebearapps/untether/issues/1156)), so a new flag fails the suite until it is classified. Flags that left `--help` but are still parsed (`--permission-prompt-tool`, and `--client-data-url` since 2.1.301) stay classified and are pinned in `_209_HIDDEN`, whose test fails once the parser drops one.
+* `extra_args` are inserted right after the stream-json I/O flags, before resume / model / effort / allowlist / permission flags, so they can never displace the prompt. Flags Untether manages, and the approval bypasses, are refused at config load ([#209](https://github.com/littlebearapps/untether/issues/209)). `tests/test_claude_cli_schema_drift.py` classifies every long flag in the installed CLI's `--help` (`CLAUDE_FLAGS_CLASSIFIED_2_1_301`, re-snapshotted on CLI 2.1.301, [#1156](https://github.com/littlebearapps/untether/issues/1156); 2.1.346 added `--allow-account-switch`, refused, [#1639](https://github.com/littlebearapps/untether/issues/1639)), so a new flag fails the suite until it is classified. Flags that left `--help` but are still parsed (`--permission-prompt-tool`, and `--client-data-url` since 2.1.301) stay classified and are pinned in `_209_HIDDEN`, whose test fails once the parser drops one.
 
 #### Stream parsing
 
@@ -957,7 +961,9 @@ The question text is HTML-escaped for Telegram (#713), and late or racing taps o
 When a tool requiring approval (Edit/Write/Bash) goes through the control request path, `format_diff_preview()` (`interactive/preview.py`, #960) generates a compact preview:
 - **Edit**: shows removed (`-`) and added (`+`) lines (up to 4 each, truncated to 60 chars), headed by `📝 <path>`
 - **Write**: shows first 8 lines of new content as `+` lines, headed by `📝 <path>`
-- **Bash**: shows the command prefixed with `$` (truncated to 200 chars)
+- **Bash**: `format_command_preview()` (as Codex cards, #963): the command prefixed with `$`, cut past 1,000 chars with `…(N more characters not shown)`, plus a ⚠️ line for `dangerouslyDisableSandbox`
+
+Every other tool except `ExitPlanMode` / `AskUserQuestion` gets `format_input_preview()`: a fenced `json` dump of the input (deliberately unredacted: the approver sees what Approve runs), cut past 600 chars with the same line, shown even with the diff preview off (Approve sends the whole input back); Edit/Write get it whenever no diff was rendered. Characters are escaped before the cut, so the stated count holds and a zero-width flood can't push the card past `trim_body`. A rescued card (`orphan_approvals`) gets the same text through the snapshot's `input_details`. `inline_code()`, the fenced blocks, the `tool:` line and the reason line show Unicode `Cf` characters (bidi controls, zero-width spaces) as `\uXXXX` ([#1586](https://github.com/littlebearapps/untether/issues/1586)).
 
 Edit and Write previews are a fenced `diff` block whose fence is longer than any backtick run in the content, so `+` lines are no longer rendered as Markdown list items (shown as removed) and the block can't close early ([#855](https://github.com/littlebearapps/untether/issues/855)).
 

@@ -1928,3 +1928,33 @@ async def test_1467_live_process_records_its_settings_and_reload_resumes(
     assert closes
     assert rb._FOLLOWUP_ANCHORS == {}
     os.environ.pop("FAKE_CLAUDE_SCENARIO", None)
+
+
+async def test_1591_inject_refused_for_a_session_another_chat_owns(
+    cleanup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review: a refused steer queues; the queue path must not write chat
+    B's text into A's idle live process, nor close A's session."""
+    from untether import live_sessions
+
+    live, pipe = _install("sid-inj", idle=True)
+    live_sessions.record_session_owner("claude", "sid-inj", 999, None)
+    closes: list[Any] = []
+
+    async def close(*a: Any, **k: Any) -> bool:
+        closes.append(a)
+        return True
+
+    monkeypatch.setattr(claude_mod, "close_live_session", close)
+
+    async def other_options(_job: ThreadJob) -> object:
+        return "different"
+
+    job = _job("sid-inj")  # chat 123
+    with capture_logs() as logs:
+        ok = await inject_live_followup(job, options_for=other_options)
+    assert ok is False
+    assert pipe.sent == [] and closes == []
+    assert any(
+        e["event"] == "claude.live_session.inject_refused_other_chat" for e in logs
+    )

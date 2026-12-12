@@ -151,6 +151,19 @@ def _clear_request_channel_bindings() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _clear_session_owners() -> Iterator[None]:
+    """#1591: the session → chat owner record is module state; tests reuse
+    session ids across chats, and a steer checks it."""
+    from untether.live_sessions import _SESSION_OWNER, _THREAD_SCOPED_CHATS
+
+    _SESSION_OWNER.clear()
+    _THREAD_SCOPED_CHATS.clear()
+    yield
+    _SESSION_OWNER.clear()
+    _THREAD_SCOPED_CHATS.clear()
+
+
+@pytest.fixture(autouse=True)
 def _clear_budget_skip_notices() -> Iterator[None]:
     """#896: the once-a-day skip notice per (chat, trigger) is module state;
     tests reuse chat ids and trigger names across files."""

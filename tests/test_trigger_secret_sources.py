@@ -254,3 +254,123 @@ async def test_loop_warns_once_per_finding(tmp_path: Path) -> None:
     await _warn_config_permissions(cfg, state, path)
     assert len(transport.send_calls) == 3
     assert len(state.config_permission_fixes) == 1
+
+
+# ── #1601: a secret_env name the allowlist passes never reaches an engine ──
+
+
+@pytest.fixture
+def withheld(monkeypatch: pytest.MonkeyPatch):
+    from untether.utils import env_policy
+
+    monkeypatch.setattr(env_policy, "_SECRET_ENV_NAMES", frozenset())
+    monkeypatch.setattr(env_policy, "load_env_extras", lambda: ((), ()))
+    return env_policy
+
+
+def _raw(*hooks: dict[str, Any], enabled: bool = True) -> dict[str, Any]:
+    return {"enabled": enabled, "webhooks": list(hooks)}
+
+
+def test_1601_secret_env_is_withheld_from_engines(
+    monkeypatch: pytest.MonkeyPatch, withheld
+) -> None:
+    from untether.context import RunContext
+    from untether.triggers.settings import withhold_trigger_secret_envs
+    from untether.utils.env_policy import apply_run_env, filtered_env, is_allowed
+
+    monkeypatch.setenv("UNTETHER_GH_SECRET", SECRET)
+    assert is_allowed("UNTETHER_GH_SECRET")  # the UNTETHER_ prefix passes
+    with capture_logs() as logs:
+        withhold_trigger_secret_envs(_raw(_hook(secret_env="UNTETHER_GH_SECRET")))
+    (warn,) = [e for e in logs if e["event"] == "env_policy.secret_env_allowlisted"]
+    assert warn["name"] == "UNTETHER_GH_SECRET" and SECRET not in str(warn)
+    assert warn["via"] == "built-in allowlist"
+
+    assert not is_allowed("UNTETHER_GH_SECRET")
+    # Not even [security] env_extra_allow lets it through.
+    env = filtered_env(extra_allow=["UNTETHER_GH_SECRET"])
+    assert "UNTETHER_GH_SECRET" not in env
+    run = apply_run_env(
+        {"UNTETHER_GH_SECRET": SECRET, "PATH": "/bin"},
+        RunContext(trigger_source="webhook:gh", run_id="r"),
+    )
+    assert run is not None and "UNTETHER_GH_SECRET" not in run
+    assert SECRET not in run.values()
+
+
+def test_1601_withheld_names_are_sticky(withheld) -> None:
+    """A reload that removes the webhook keeps its variable withheld (it is
+    still in Untether's environment) until the process restarts."""
+    from untether.triggers.settings import withhold_trigger_secret_envs
+    from untether.utils.env_policy import is_allowed
+
+    withhold_trigger_secret_envs(_raw(_hook(secret_env="UNTETHER_A")))
+    withhold_trigger_secret_envs(_raw(_hook(secret_env="UNTETHER_B")))  # reload
+    withhold_trigger_secret_envs(None)  # [triggers] removed
+    assert not is_allowed("UNTETHER_A") and not is_allowed("UNTETHER_B")
+
+
+def test_1601_skipped_entries_and_disabled_triggers_are_withheld(withheld) -> None:
+    from untether.triggers.settings import withhold_trigger_secret_envs
+    from untether.utils.env_policy import is_allowed
+
+    # An invalid entry (bad auth value, unset variable) is skipped at parse,
+    # but its variable may still be set: withhold it anyway.
+    withhold_trigger_secret_envs(
+        _raw(_hook(id="bad", auth="nope", secret_env="UNTETHER_BAD"))
+    )
+    withhold_trigger_secret_envs(_raw(_hook(secret_env="UNTETHER_OFF"), enabled=False))
+    assert not is_allowed("UNTETHER_BAD") and not is_allowed("UNTETHER_OFF")
+    # Validation alone withholds nothing.
+    assert is_allowed("UNTETHER_ELSEWHERE")
+
+
+def test_1601_warns_when_env_extra_allow_names_the_secret(
+    monkeypatch: pytest.MonkeyPatch, withheld
+) -> None:
+    from untether.triggers.settings import withhold_trigger_secret_envs
+
+    monkeypatch.setattr(withheld, "load_env_extras", lambda: (("GH_HOOK_SECRET",), ()))
+    raw = _raw(_hook(secret_env="GH_HOOK_SECRET"))
+    with capture_logs() as logs:
+        withhold_trigger_secret_envs(raw)
+        withhold_trigger_secret_envs(raw)  # once per name
+    (warn,) = [e for e in logs if e["event"] == "env_policy.secret_env_allowlisted"]
+    assert warn["via"] == "env_extra_allow"
+
+
+def test_1601_unlisted_secret_env_logs_nothing(withheld) -> None:
+    from untether.triggers.settings import withhold_trigger_secret_envs
+
+    with capture_logs() as logs:
+        withhold_trigger_secret_envs(_raw(_hook(secret_env="GH_HOOK_SECRET")))
+    assert not [e for e in logs if e["event"] == "env_policy.secret_env_allowlisted"]
+    assert "GH_HOOK_SECRET" in withheld._SECRET_ENV_NAMES
+
+
+def test_1601_loop_withholds_at_startup_and_on_every_reload() -> None:
+    """Both places the raw [triggers] block is read call the withholder,
+    whatever ``enabled`` says."""
+    import inspect
+
+    from untether.telegram import loop
+
+    source = inspect.getsource(loop)
+    assert source.count("withhold_trigger_secret_envs(") == 2
+
+
+def test_state_dir_flagged_without_inline_secret(tmp_path: Path) -> None:
+    # #1595: state JSON (final answers, loop prompts, session ids) sits beside
+    # the config, so the directory counts even with no secret in the TOML.
+    path = _config(tmp_path, 0o644, 0o755)
+    state = path.parent / "pending_finals.json"
+    state.write_text("{}", encoding="utf-8")
+    state.chmod(0o644)
+    assert config_permission_fixes(path, {}) == (
+        f"chmod 700 {path.parent}",
+        f"chmod 600 {path.parent}/*.json",
+    )
+    state.chmod(0o600)
+    path.parent.chmod(0o700)
+    assert config_permission_fixes(path, {}) == ()

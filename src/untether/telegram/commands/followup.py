@@ -123,7 +123,7 @@ async def handle_followup_default_command(
         # (topics off) names its project's engine, not the global default.
         resolved = cfg.runtime.resolve_message(
             text="",
-            reply_text=msg.reply_to_text,
+            reply_text=msg.routing_reply_text,
             ambient_context=ambient_context,
             chat_id=msg.chat_id,
         )

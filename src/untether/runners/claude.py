@@ -35,7 +35,7 @@ from ..background_status import CONTINUED_SUFFIX, escape_markdown, format_tokens
 from ..config import ConfigError
 from ..context import WEBHOOK_TRIGGER_PREFIX
 from ..events import EventFactory
-from ..interactive.preview import format_diff_preview
+from ..interactive.preview import format_diff_preview, format_input_preview
 
 # #960: AskUserQuestion state lives in ``interactive.questions``.
 from ..interactive.questions import (
@@ -98,8 +98,9 @@ from ..interactive.registry import (
     withdraw,
 )
 from ..interactive.unattended import unattended_deny_message
+from ..live_sessions import record_session_owner
 from ..logging import get_logger
-from ..markdown import _short_model_name, inline_code
+from ..markdown import _short_model_name, inline_code, visible_controls
 from ..model import (
     TURN_COMPLETE_MARKER,
     Action,
@@ -131,7 +132,12 @@ from ..utils.codex_plugin_jobs import session_plugin_job_labels, session_plugin_
 from ..utils.env_audit import audit_proc_env
 from ..utils.env_policy import apply_run_env
 from ..utils.json_state import atomic_write_json
-from ..utils.paths import get_run_base_dir, get_run_context
+from ..utils.paths import (
+    get_run_base_dir,
+    get_run_channel_id,
+    get_run_context,
+    get_run_thread_id,
+)
 from ..utils.proc_diag import CliScan, hook_clock
 from ..utils.streams import drain_stderr
 from ..utils.subprocess import (
@@ -154,6 +160,7 @@ from .run_options import (
     VALID_PERMISSION_MODES_BY_ENGINE,
     EngineRunOptions,
     claude_cli_permission_mode,
+    claude_implicit_allowed_tools,
     claude_sends_allowed_tools,
     get_run_options,
     is_claude_plan_auto,
@@ -221,6 +228,16 @@ _CLAUDE_BLOCKED: dict[str, tuple[BlockedCategory, str]] = {
     ),
     "--dangerously-skip-permissions": ("bypass", _BYPASS_HINT),
     "--allow-dangerously-skip-permissions": ("bypass", _BYPASS_HINT),
+    # #1639 (CLI 2.1.346): lets a resumed session continue under another
+    # account than the one that started it (`--print` only). Untether resumes
+    # session ids that can arrive from Telegram, and never needs it for its
+    # own sessions, so the CLI's account check stays on.
+    "--allow-account-switch": (
+        "managed",
+        "is not accepted: Untether resumes only sessions started with its own"
+        " Claude account, and this would let a session id from a chat continue"
+        " another account's session",
+    ),
     "--": (
         "separator",
         "is not accepted: a bare `--` turns Untether's own flags into prompt text",
@@ -1811,7 +1828,7 @@ def _control_reason_text(request: Any) -> str | None:
 
 def _reason_line(reason: str) -> str:
     """#939: the ``🪝 …`` title line for a ``decision_reason`` (escaped)."""
-    return f"🪝 {escape_markdown(reason)}"
+    return f"🪝 {escape_markdown(visible_controls(reason))}"
 
 
 def _tool_input_details(tool_input: Any) -> str:
@@ -1832,6 +1849,14 @@ def _tool_input_details(tool_input: Any) -> str:
             if value:
                 key_params.append(f"{key}={value}")
     return f"({', '.join(key_params)})" if key_params else ""
+
+
+def _rescue_input_details(tool_name: str, tool_input: Any) -> str:
+    """#1586: a rescued card says what Approve allows as fully as the in-turn
+    one: the key parameters, then the input preview."""
+    details = _tool_input_details(tool_input)
+    preview = format_input_preview(tool_name, tool_input)
+    return "\n".join(part for part in (details, preview) if part)
 
 
 # #374 (rc7): bounded keep for background-agent handles (Agent/Task
@@ -2731,7 +2756,9 @@ class ClaudeStreamState:
                     writer_ok=writer_ok,
                     input_details=""
                     if synthetic
-                    else _tool_input_details(_REQUEST_TO_INPUT.get(rid)),
+                    else _rescue_input_details(
+                        _REQUEST_TO_TOOL_NAME.get(rid, ""), _REQUEST_TO_INPUT.get(rid)
+                    ),
                     agent_id=origin[0],
                     decision_reason=origin[1],
                 )
@@ -7900,6 +7927,9 @@ def _handle_control_cancel(
     )
     inflight = rid in _INFLIGHT_CONTROL_RESPONSES
     if not known:
+        # #1305: a queued auto-answer's stored input goes with it.
+        _REQUEST_TO_INPUT.pop(rid, None)
+        _REQUEST_TO_TOOL_NAME.pop(rid, None)
         logger.debug(
             "control_request.cancel_after_answer"
             if rid in _HANDLED_REQUESTS
@@ -10111,7 +10141,7 @@ def _translate_claude_event_base(
             if isinstance(request, claude_schema.ControlCanUseToolRequest):
                 tool_name = getattr(request, "tool_name", "unknown")
                 tool_input = getattr(request, "input", {})
-                details = f"tool: {tool_name}"
+                details = f"tool: {escape_markdown(visible_controls(str(tool_name)))}"
                 # Include key input parameters if available
                 if key_params := _tool_input_details(tool_input):
                     details += f" {key_params}"
@@ -10119,6 +10149,10 @@ def _translate_claude_event_base(
                 run_opts = get_run_options()
                 if run_opts is None or run_opts.diff_preview is not False:
                     diff_preview = format_diff_preview(tool_name, tool_input)
+                # #1586: what Approve allows is never behind the diff toggle.
+                diff_preview = diff_preview or format_input_preview(
+                    tool_name, tool_input
+                )
             elif isinstance(request, claude_schema.ControlSetPermissionModeRequest):
                 mode = getattr(request, "mode", "unknown")
                 details = f"mode: {mode}"
@@ -10415,8 +10449,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
     # Phase 2: Control channel support
     supports_control_channel: bool = True
-    _pty_master_fd: int | None = None  # legacy PTY approach (non-permission mode)
-    _proc_stdin: Any | None = None  # PIPE stdin for control channel (permission mode)
     # #333 Tier 1 / Tier 3: subcountdown tuning constants. Class-level so
     # tests can override via monkeypatch without touching production code.
     _subcountdown_poll_interval_s: float = 5.0
@@ -10578,8 +10610,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         session_id = _REQUEST_TO_SESSION.get(request_id)
         session_stdin = _SESSION_STDIN.get(session_id) if session_id else None
 
-        # Prefer session-specific stdin, fall back to instance stdin, then PTY
-        stdin_to_use = session_stdin or self._proc_stdin
+        # #1306: only the owning session's stdin. The runner is shared by
+        # every chat, so an instance fallback could reach another chat's process.
+        stdin_to_use = session_stdin
         if stdin_to_use is not None:
             try:
                 await _locked_send(stdin_to_use, jsonl_line.encode())
@@ -10613,42 +10646,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     error=str(e),
                     error_type=e.__class__.__name__,
                     channel="pipe",
-                    **write_log,
-                )
-                return False
-        elif self._pty_master_fd is not None:
-            try:
-                os.write(self._pty_master_fd, jsonl_line.encode())
-                logger.info(
-                    "control_response.sent",
-                    request_id=request_id,
-                    approved=approved,
-                    session_id=session_id,
-                    channel="pty",
-                    **write_log,
-                )
-                return True
-            except OSError as e:
-                logger.warning(
-                    "control_response.pipe_closed",
-                    request_id=request_id,
-                    approved=approved,
-                    session_id=session_id,
-                    error=str(e),
-                    error_type=e.__class__.__name__,
-                    channel="pty",
-                    **write_log,
-                )
-                return False
-            except Exception as e:  # noqa: BLE001
-                logger.error(
-                    "control_response.write_failed",
-                    request_id=request_id,
-                    approved=approved,
-                    session_id=session_id,
-                    error=str(e),
-                    error_type=e.__class__.__name__,
-                    channel="pty",
                     **write_log,
                 )
                 return False
@@ -10778,6 +10775,10 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     )
             else:
                 allowed_tools = None
+        if allowed_tools is not None and not explicit:
+            allowed_tools = _coerce_comma_list(
+                claude_implicit_allowed_tools(effective_mode, allowed_tools.split(","))
+            )
         if allowed_tools is not None:
             args.extend(["--allowedTools", allowed_tools])
         if self._skips_permissions():
@@ -11107,6 +11108,14 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     # registries in _cleanup_session_registries.
                     _SESSION_BG_STATE[registered_session_id] = state
                     if state.live_mode and session_stdin is not None:
+                        # #1591: owned before it can be steered into.
+                        if (owner_chat := get_run_channel_id()) is not None:
+                            record_session_owner(
+                                ENGINE,
+                                registered_session_id,
+                                owner_chat,
+                                get_run_thread_id(),
+                            )
                         _LIVE_SESSIONS[registered_session_id] = LiveSession(
                             session_id=registered_session_id,
                             state=state,
@@ -11184,7 +11193,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         ``hookSpecificOutput`` deny)."""
         if not state.hook_callback_queue:
             return
-        pipe = stdin or self._proc_stdin
+        pipe = stdin  # #1306: never the shared runner's last spawn
         queued = list(state.hook_callback_queue)
         state.hook_callback_queue.clear()
         for req_id, callback_id, output, decision in queued:
@@ -11200,8 +11209,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             try:
                 if pipe is not None:
                     await _locked_send(pipe, payload)
-                elif self._pty_master_fd is not None:
-                    os.write(self._pty_master_fd, payload)
                 else:
                     logger.warning(
                         "control_response.hook_callback_failed",
@@ -11230,8 +11237,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if not state.auto_approve_queue:
             return
 
-        # Use provided stdin (session-specific) or fall back to instance
-        pipe = stdin or self._proc_stdin
+        pipe = stdin  # #1306: never the shared runner's last spawn
         for req_id in state.auto_approve_queue:
             inner: dict[str, Any] = {"behavior": "allow"}
             if req_id in _REQUEST_TO_INPUT:
@@ -11253,13 +11259,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         request_id=req_id,
                         channel="pipe",
                     )
-                elif self._pty_master_fd is not None:
-                    os.write(self._pty_master_fd, payload)
-                    logger.info(
-                        "control_response.auto_approved",
-                        request_id=req_id,
-                        channel="pty",
-                    )
                 else:
                     logger.warning(
                         "control_response.auto_approve_failed", request_id=req_id
@@ -11279,7 +11278,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if not state.auto_deny_queue:
             return
 
-        pipe = stdin or self._proc_stdin
+        pipe = stdin  # #1306: never the shared runner's last spawn
         for req_id, message in state.auto_deny_queue:
             response = {
                 "type": "control_response",
@@ -11297,11 +11296,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         "control_response.auto_denied",
                         request_id=req_id,
                         channel="pipe",
-                    )
-                elif self._pty_master_fd is not None:
-                    os.write(self._pty_master_fd, payload)
-                    logger.info(
-                        "control_response.auto_denied", request_id=req_id, channel="pty"
                     )
                 else:
                     logger.warning(
@@ -11366,7 +11360,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         """
         if not state.pending_catalog_refresh_ids:
             return
-        pipe = stdin or self._proc_stdin
+        pipe = stdin  # #1306: never the shared runner's last spawn
         for req_id in state.pending_catalog_refresh_ids:
             request = {
                 "type": "control_request",
@@ -11381,13 +11375,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         "catalog.refresh_sent",
                         request_id=req_id,
                         channel="pipe",
-                    )
-                elif self._pty_master_fd is not None:
-                    os.write(self._pty_master_fd, payload)
-                    logger.info(
-                        "catalog.refresh_sent",
-                        request_id=req_id,
-                        channel="pty",
                     )
                 else:
                     logger.warning(
@@ -13283,7 +13270,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     run_logger.debug(
                         "pty.setraw_failed", fd=pty_master_fd, exc_info=True
                     )
-                self._pty_master_fd = pty_master_fd
                 stdin_arg = pty_slave_fd
             else:
                 stdin_arg = subprocess_module.PIPE
@@ -13332,14 +13318,11 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                             pid=proc.pid,
                             payload_len=len(payload),
                         )
-                    # Store stdin for writing control responses later.
-                    # Keep a local copy too - self._proc_stdin may be
-                    # overwritten by a concurrent session on the same runner.
-                    self._proc_stdin = proc.stdin
+                    # This run's own stdin: the runner is shared by every chat.
                     this_proc_stdin = proc.stdin
-                elif payload is not None and self._pty_master_fd is not None:
+                elif payload is not None and pty_master_fd is not None:
                     # Legacy PTY: write to master
-                    os.write(self._pty_master_fd, payload)
+                    os.write(pty_master_fd, payload)
                     run_logger.info(
                         "subprocess.pty.payload_sent",
                         pid=proc.pid,
@@ -13657,7 +13640,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     logger.debug(
                         "pty.master_close_failed", fd=pty_master_fd, exc_info=True
                     )
-            self._pty_master_fd = None
 
 
 _DSP_WARNED = False

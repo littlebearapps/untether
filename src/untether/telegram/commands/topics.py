@@ -36,6 +36,7 @@ from ..topics import (
     thread_filter_for,
 )
 from ..types import TelegramIncomingMessage
+from .overrides import require_settings_admin
 from .reply import make_reply
 
 if TYPE_CHECKING:
@@ -184,7 +185,7 @@ async def _handle_ctx_command(
         ambient = _merge_topic_context(chat_project=chat_project, bound=bound)
         resolved = cfg.runtime.resolve_message(
             text="",
-            reply_text=msg.reply_to_text,
+            reply_text=msg.routing_reply_text,
             chat_id=msg.chat_id,
             ambient_context=ambient,
         )
@@ -198,6 +199,9 @@ async def _handle_ctx_command(
             chat_project=chat_project,
         )
         await reply(text=text)
+        return
+    # #1588: the binding applies to everyone's prompts in the topic.
+    if action in {"set", "clear"} and not await require_settings_admin(cfg, msg):
         return
     if action == "set":
         rest = " ".join(tokens[1:])
@@ -310,7 +314,7 @@ async def _handle_chat_ctx_command(
         bound = await chat_prefs.get_context(msg.chat_id)
         resolved = cfg.runtime.resolve_message(
             text="",
-            reply_text=msg.reply_to_text,
+            reply_text=msg.routing_reply_text,
             chat_id=msg.chat_id,
             ambient_context=bound,
         )
@@ -327,6 +331,9 @@ async def _handle_chat_ctx_command(
             )
             lines.append(f"note: no bound context — bind with {ctx_usage}")
         await reply(text="\n".join(lines))
+        return
+    # #1588: the binding applies to everyone's prompts in the chat.
+    if action in {"set", "clear"} and not await require_settings_admin(cfg, msg):
         return
     if action == "set":
         rest = " ".join(tokens[1:])
@@ -488,6 +495,9 @@ async def _handle_topic_command(
     )
     if error is not None:
         await reply(text=error)
+        return
+    # #1588: creates a topic bound to a project (and maybe a new worktree).
+    if not await require_settings_admin(cfg, msg):
         return
     chat_project = _topics_chat_project(cfg, msg.chat_id)
     context, error = _parse_project_branch_args(

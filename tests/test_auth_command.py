@@ -211,9 +211,11 @@ def _auth_ctx(chat_type: str, chat_id: int, args: tuple[str, ...] = ("codex",)):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("chat_type", ["group", "supergroup"])
-async def test_auth_codex_refused_outside_private_chat(chat_type: str) -> None:
-    """#1582: the device code must never be posted into a group."""
-    ctx = _auth_ctx(chat_type, -100123)
+@pytest.mark.parametrize("args", [("codex",), ("codex", "confirm")])
+async def test_auth_codex_refused_outside_private_chat(chat_type: str, args) -> None:
+    """#1582: the device code must never be posted into a group (#1655: nor
+    with `confirm`)."""
+    ctx = _auth_ctx(chat_type, -100123, args)
     with (
         patch(
             "untether.telegram.commands.auth.shutil.which",
@@ -277,6 +279,7 @@ def test_auth_admin_gate_only_for_codex() -> None:
     """#1582: `/auth codex` needs a group admin; the help text doesn't."""
     assert AuthCommand.admin_gate("codex") is not None
     assert AuthCommand.admin_gate("CODEX") is not None
+    assert AuthCommand.admin_gate("codex confirm") is not None  # #1655
     assert AuthCommand.admin_gate("") is None
     assert AuthCommand.admin_gate("claude") is None
 

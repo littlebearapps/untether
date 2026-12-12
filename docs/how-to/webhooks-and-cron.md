@@ -237,7 +237,7 @@ Webhooks can perform lightweight actions without spawning an agent:
     message_template = "📈 {{ticker}} hit {{price}}"
     ```
 
-Action types: `agent_run` (default), `file_write`, `http_forward`, `notify_only`. Template fields come only from the webhook payload; there are no built-in variables such as a date. A `file_write` path, like a cron `file_read` fetch, is checked at any depth against the default `[transports.telegram.files] deny_globs` list (`.git/**`, `.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, `**/id_rsa`, `**/.ssh/**`, `**/.netrc` and the rest), so a templated path can't land in `.git/hooks`, `~/.ssh` or `.env.local` ([#831](https://github.com/littlebearapps/untether/issues/831), [#906](https://github.com/littlebearapps/untether/issues/906)). Triggers always use the default list; a `deny_globs` value you set yourself does not change it. See the
+Action types: `agent_run` (default), `file_write`, `http_forward`, `notify_only`. Template fields come only from the webhook payload; there are no built-in variables such as a date. A `file_write` path, like a cron `file_read` fetch, is checked at any depth against the default `[transports.telegram.files] deny_globs` list (`.git/**`, `.env`, `**/.env.*`, `**/*.pem`, `**/*.key`, `**/id_rsa`, `**/.ssh/**`, `**/.netrc` and the rest), so a templated path can't land in `.git/hooks`, `~/.ssh` or `.env.local` ([#831](https://github.com/littlebearapps/untether/issues/831), [#906](https://github.com/littlebearapps/untether/issues/906)). Triggers always use the default list; a `deny_globs` value you set yourself does not change it. A `file_write` or upload also refuses files that run code or configure an agent (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.claude/`, `.github/workflows/`, shell start-up files such as `.bashrc`, `.config/systemd/`, Untether's own config and the like; the full list is in the triggers reference), in any letter case, and a payload value that fills a path must not contain `/` ([#1584](https://github.com/littlebearapps/untether/issues/1584)). See the
 [triggers reference](../reference/triggers/triggers.md#non-agent-actions) for details.
 
 ## Chat routing
@@ -275,7 +275,7 @@ A Cloudflare Tunnel, ngrok, nginx or Caddy in front of a `127.0.0.1` bind makes 
     ```
 
 - `exposed = true` refuses `auth = "none"` webhooks whatever the bind address (`allow_unauthenticated_webhooks` no longer opts back in).
-- `trusted_proxy_header` names the header your proxy sets to the real client address. Untether reads it only with `exposed = true` and only from a loopback connection, and uses it for the failed-auth lockout and the `remote` field in its logs, so one client sending bad secrets is locked out without locking out the others. Only name a header your proxy overwrites on every request (Cloudflare always sets `CF-Connecting-IP`; with nginx add `proxy_set_header X-Real-IP $remote_addr;`).
+- `trusted_proxy_header` names the header your proxy sets to the real client address. Untether reads it only with `exposed = true` and only from a loopback connection, and uses it for the failed-auth budget and the `remote` field in its logs, so one client sending bad secrets is throttled without throttling the others. Only name a header your proxy overwrites on every request (Cloudflare always sets `CF-Connecting-IP`; with nginx add `proxy_set_header X-Real-IP $remote_addr;`).
 - Both settings hot-reload. Rate limiting per client still belongs at the edge (your proxy or Cloudflare): Untether's own `rate_limit` can't tell clients apart without the header.
 
 The server includes a health endpoint at `GET /health` for uptime monitoring. While the master pause toggle is active (see [Pause and resume all triggers](#pause-and-resume-all-triggers)) it returns `{"status": "paused", "paused": true}` so external monitors can distinguish "paused but up" from "down".
@@ -445,7 +445,9 @@ needs `allow_unsafe_permission_mode = true`. With `webhook_defaults =
 "strict"`, a webhook without its own mode runs in one that asks (Claude
 `default`, Codex `safe`, Antigravity Workspace) and pre-approves no Claude
 tools; one without a `project` or with a secret under 32 characters is
-skipped. Until you set it, Untether warns once about each webhook that strict
+skipped, and so is a webhook on any engine other than Claude, Codex or Antigravity (Pi, OpenCode, the deprecated Gemini CLI and AMP, plugin engines)
+unless it sets `engine` and `allow_unsafe_permission_mode = true`
+([#1597](https://github.com/littlebearapps/untether/issues/1597)). Until you set it, Untether warns once about each webhook that strict
 would change ([#1118](https://github.com/littlebearapps/untether/issues/1118)).
 See [Webhook safe defaults](../reference/triggers/triggers.md#webhook-safe-defaults).
 
@@ -562,8 +564,8 @@ Each cron and webhook run is also recorded as one JSON line in `triggers_runs.js
 - Rate limiting prevents abuse (token-bucket, per-webhook and global).
 - Use a long random secret (for example `openssl rand -hex 32`). A `bearer` or HMAC secret shorter than 32 characters logs a `triggers.webhook.short_secret` warning at startup and on each reload; with `webhook_defaults = "strict"` the webhook is skipped ([#1117](https://github.com/littlebearapps/untether/issues/1117), [#1118](https://github.com/littlebearapps/untether/issues/1118)).
 - Untether never writes a webhook secret to its logs or error messages, including when the webhook's entry is invalid.
-- Failed auth attempts are budgeted per webhook and client address (`rate_limit` a minute). A sender that connects directly and goes over gets `429` from that webhook — even with the right secret — until the limit refills; other senders are unaffected.
-- Behind a reverse proxy or tunnel on the same host (the usual setup), every request comes from a loopback address, so Untether never refuses the right secret there: only failed attempts over the budget get `429`. That does not cap guessing — rate-limit at the proxy, or set `exposed = true` and `trusted_proxy_header` so Untether counts each client behind the proxy separately (see [Behind a tunnel or reverse proxy](#behind-a-tunnel-or-reverse-proxy)). Otherwise Untether ignores `X-Forwarded-For` and similar headers. A proxy that reaches Untether on a non-loopback address (for example a container network) is treated as one sender, so bad requests through it can lock out legitimate ones; keep the proxy on the same host. See [Triggers reference — Security](../reference/triggers/triggers.md#security).
+- Failed auth attempts are budgeted per webhook and client address (`rate_limit` a minute). Failed attempts over the budget get `429` until it refills. Every request's credential is checked and the right secret is always accepted, so another sender on the same address (a shared SaaS egress address, a NAT) can't shut the webhook to you ([#1596](https://github.com/littlebearapps/untether/issues/1596)). That means the budget slows guessing but doesn't cap it: what stops it is a long random secret (Untether warns about a short one, and strict defaults refuse it). Signed senders (#1130) are the stronger follow-up.
+- Behind a reverse proxy or tunnel on the same host (the usual setup), every request comes from a loopback address and shares one budget. Rate-limit at the proxy, or set `exposed = true` and `trusted_proxy_header` so Untether counts each client behind the proxy separately (see [Behind a tunnel or reverse proxy](#behind-a-tunnel-or-reverse-proxy)). Otherwise Untether ignores `X-Forwarded-For` and similar headers. A proxy that reaches Untether on a non-loopback address (for example a container network) is treated as one sender, so every client behind it shares one failed-attempt budget; keep the proxy on the same host. See [Triggers reference — Security](../reference/triggers/triggers.md#security).
 - Webhook prompts are prefixed with an untrusted-payload marker.
 
 ## Related

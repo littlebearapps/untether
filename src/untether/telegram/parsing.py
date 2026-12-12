@@ -118,6 +118,9 @@ def _parse_incoming_message(
     reply_to_username = (
         reply.from_.username if reply is not None and reply.from_ is not None else None
     )
+    reply_to_sender_id = (
+        reply.from_.id if reply is not None and reply.from_ is not None else None
+    )
     sender_id = msg.from_.id if msg.from_ is not None else None
     media_group_id = msg.media_group_id
     thread_id = msg.message_thread_id
@@ -129,6 +132,7 @@ def _parse_incoming_message(
         reply_quote_text = None
         reply_to_is_bot = None
         reply_to_username = None
+        reply_to_sender_id = None
     return TelegramIncomingMessage(
         transport="telegram",
         chat_id=msg_chat_id,
@@ -140,6 +144,7 @@ def _parse_incoming_message(
         reply_quote_text=reply_quote_text,
         reply_to_is_bot=reply_to_is_bot,
         reply_to_username=reply_to_username,
+        reply_to_sender_id=reply_to_sender_id,
         sender_id=sender_id,
         media_group_id=media_group_id,
         thread_id=thread_id,

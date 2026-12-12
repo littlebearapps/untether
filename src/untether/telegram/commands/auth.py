@@ -44,6 +44,7 @@ _AUTH_ADMIN_GATE = AdminGate(
     missing_sender="cannot verify sender for /auth.",
     failed_member="failed to verify permissions for /auth.",
     denied="/auth codex is restricted to group admins.",
+    host_wide=True,  # #1589: admin_user_ids, when set, decides in every chat
 )
 _PRIVATE_ONLY_TEXT = (
     "\U0001f512 /auth codex posts a sign-in code, so run it in a private chat"
@@ -86,7 +87,7 @@ def codex_cli_available() -> bool:
     return shutil.which(_CODEX_CLI) is not None
 
 
-# #1655: `codex login --device-auth` (0.174.0) deletes auth.json about a second
+# #1655: `codex login --device-auth` (0.174.0, 0.177.3) deletes auth.json about a second
 # after it starts, before the new sign-in exists, and the CLI has no login mode
 # that keeps the old one. So /auth asks first, and keeps a private copy to put
 # back when the flow ends without a new login.
@@ -100,7 +101,7 @@ _REPLACE_LOGIN_TEXT = (
 
 
 async def _codex_logged_in(env: dict[str, str] | None) -> bool:
-    """`codex login status` exits 0 only when a login exists (0.174.0)."""
+    """`codex login status` exits 0 only when a login exists (0.174.0, 0.177.3)."""
     try:
         proc = await asyncio.create_subprocess_exec(
             _CODEX_CLI,

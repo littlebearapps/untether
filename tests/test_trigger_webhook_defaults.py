@@ -237,9 +237,17 @@ def test_strict_webhook_changes_lists_each_change() -> None:
     assert strict_webhook_changes(configured) == ()
     codex = _webhook(project="app", engine="codex", permission_mode="safe")
     assert strict_webhook_changes(codex) == ()
-    # Pi and OpenCode have no mode for strict to change.
+    # Pi and OpenCode have no mode for strict to change, but (#1597) strict
+    # skips them without the opt-in.
     for engine in ("pi", "opencode"):
-        assert strict_webhook_changes(_webhook(project="app", engine=engine)) == ()
+        assert strict_webhook_changes(_webhook(project="app", engine=engine)) == (
+            f"skipped: {engine} has no safe mode for webhooks "
+            "(set allow_unsafe_permission_mode = true)",
+        )
+        opted = _webhook(
+            project="app", engine=engine, allow_unsafe_permission_mode=True
+        )
+        assert strict_webhook_changes(opted) == ()
 
 
 def test_warn_strict_webhook_changes_once_and_never_in_strict() -> None:
@@ -263,7 +271,7 @@ def test_strict_changes_notice_text() -> None:
     assert text.startswith(
         "⚠️ Trigger safety: 1 webhook relies on defaults that change in 0.37.0"
     )
-    assert "gh\\_push" in text  # escaped for the markdown renderer
+    assert "`gh_push`" in text  # #1549: ids are inline code
     assert 'webhook_defaults = "strict"' in text
 
 
@@ -496,3 +504,195 @@ async def test_loop_notice_sent_only_for_new_changes() -> None:
     (call,) = transport.send_calls
     assert call["message"].text.startswith("⚠️ Trigger safety: 1 webhook")
     assert call["options"].notify is True
+
+
+# --- #1597: Pi / OpenCode webhooks need the unsafe opt-in -------------------
+
+
+@pytest.mark.parametrize("engine", ["pi", "opencode"])
+def test_1597_opt_in_is_valid_for_no_approval_engines(engine: str) -> None:
+    hook = _hook(project="app", engine=engine, allow_unsafe_permission_mode=True)
+    assert not _parse([hook]).invalid
+
+
+@pytest.mark.parametrize("engine", ["pi", "opencode"])
+def test_1597_strict_skips_no_approval_engine_without_opt_in(engine: str) -> None:
+    hooks = [
+        _hook(project="app", engine=engine),
+        _hook(
+            id="ok",
+            path="/hooks/ok",
+            project="app",
+            engine=engine,
+            allow_unsafe_permission_mode=True,
+        ),
+    ]
+    strict = _parse(hooks, webhook_defaults="strict")
+    assert [w.id for w in strict.settings.webhooks] == ["ok"]
+    (bad,) = strict.invalid
+    assert bad.trigger_id == "gh" and "has no safe mode for webhooks" in bad.error
+    assert not _parse(hooks).invalid  # compat: both load
+
+
+def _audit_with(settings: Any, *, engine: str, pref: str | None = None):
+    return audit_trigger_permission_risks(
+        settings,
+        default_chat_id=1,
+        resolve_engine=lambda override, _project: override or engine,
+        defaults=TriggerEngineDefaults(),
+        chat_mode=lambda _chat, _engine: pref,
+    )
+
+
+@pytest.mark.parametrize("engine", ["pi", "opencode"])
+def test_1597_audit_flags_no_approval_engine(engine: str) -> None:
+    explicit = _parse([_hook(project="app", engine=engine)]).settings
+    (risk,) = _audit_with(explicit, engine="claude")
+    assert risk.event == "trigger.webhook.no_approval_engine"
+    assert risk.engine == engine
+    # The engine can come from the project default too.
+    inherited = _parse([_hook(project="app")]).settings
+    (risk,) = _audit_with(inherited, engine=engine)
+    assert risk.event == "trigger.webhook.no_approval_engine"
+    opted = _parse(
+        [_hook(project="app", engine=engine, allow_unsafe_permission_mode=True)]
+    ).settings
+    assert _audit_with(opted, engine="claude") == ()
+
+
+def test_1597_audit_flags_codex_webhook_inheriting_full_auto() -> None:
+    compat = _parse([_hook(project="app", engine="codex")]).settings
+    (risk,) = _audit_with(compat, engine="codex", pref="auto")
+    assert risk.event == "trigger.webhook.inherits_full_auto"
+    assert risk.mode == "auto" and risk.origin == "chat"
+    assert _audit_with(compat, engine="codex", pref="safe") == ()
+    strict = _parse(
+        [_hook(project="app", engine="codex")], webhook_defaults="strict"
+    ).settings
+    assert _audit_with(strict, engine="codex", pref="auto") == ()
+    own = _parse(
+        [_hook(project="app", engine="codex", permission_mode="safe")]
+    ).settings
+    assert _audit_with(own, engine="codex", pref="auto") == ()
+
+
+def _gate_cfg(engine: str | Exception, send_error: Exception | None = None):
+    from types import SimpleNamespace
+
+    sent: list[str] = []
+
+    class _Transport:
+        async def send(self, *, channel_id, message, options=None):
+            if send_error is not None:
+                raise send_error
+            sent.append(message.text)
+
+    def resolve_engine(*, engine_override, context):
+        if isinstance(engine, Exception):
+            raise engine
+        return engine
+
+    cfg = SimpleNamespace(
+        exec_cfg=SimpleNamespace(transport=_Transport()),
+        runtime=SimpleNamespace(resolve_engine=resolve_engine),
+    )
+    return cfg, sent
+
+
+@pytest.mark.anyio
+async def test_1597_strict_refuses_project_engine_without_opt_in() -> None:
+    from untether.telegram.loop import _refuse_strict_no_approval_webhook
+
+    strict = RunContext(trigger_source="webhook:gh", strict_webhook=True)
+    cfg, sent = _gate_cfg("pi")
+    with capture_logs() as logs:
+        assert await _refuse_strict_no_approval_webhook(cfg, 1, strict, None)
+    assert len(sent) == 1 and "allow_unsafe_permission_mode = true" in sent[0]
+    assert [e["event"] for e in logs] == ["trigger.webhook.no_approval_engine_refused"]
+    # An explicit engine was already checked at config load.
+    assert not await _refuse_strict_no_approval_webhook(cfg, 1, strict, "pi")
+    claude_cfg, _ = _gate_cfg("claude")
+    assert not await _refuse_strict_no_approval_webhook(claude_cfg, 1, strict, None)
+    compat = RunContext(trigger_source="webhook:gh")
+    opencode_cfg, _ = _gate_cfg("opencode")
+    assert not await _refuse_strict_no_approval_webhook(opencode_cfg, 1, compat, None)
+    assert len(sent) == 1
+
+
+@pytest.mark.anyio
+async def test_1597_refusal_holds_when_the_notice_send_fails() -> None:
+    """Fail closed: the dispatcher's budget gate allows a run on any
+    exception, so a failed notice must not turn the refusal into a run."""
+    from untether.telegram.loop import _refuse_strict_no_approval_webhook
+
+    strict = RunContext(trigger_source="webhook:gh", strict_webhook=True)
+    cfg, _ = _gate_cfg("pi", send_error=RuntimeError("telegram down"))
+    with capture_logs() as logs:
+        assert await _refuse_strict_no_approval_webhook(cfg, 1, strict, None)
+    events = [e["event"] for e in logs]
+    assert "trigger.webhook.no_approval_engine_refused" in events
+    assert "trigger.webhook.no_approval_engine_notice_failed" in events
+
+
+@pytest.mark.anyio
+async def test_1597_unresolvable_engine_refuses_a_strict_webhook() -> None:
+    from untether.telegram.loop import _refuse_strict_no_approval_webhook
+
+    strict = RunContext(trigger_source="webhook:gh", strict_webhook=True)
+    cfg, sent = _gate_cfg(RuntimeError("no such project"))
+    with capture_logs() as logs:
+        assert await _refuse_strict_no_approval_webhook(cfg, 1, strict, None)
+    assert "trigger.webhook.engine_unresolved" in [e["event"] for e in logs]
+    assert len(sent) == 1
+    # Not strict: nothing to decide here, the budget gate keeps its own rules.
+    compat = RunContext(trigger_source="webhook:gh")
+    assert not await _refuse_strict_no_approval_webhook(cfg, 1, compat, None)
+
+
+@pytest.mark.anyio
+async def test_1597_dispatcher_does_not_run_a_refused_webhook_when_send_fails() -> None:
+    """End to end through ``TriggerDispatcher``: its budget gate catches every
+    exception and allows the run, so the refusal must not raise."""
+    from untether.telegram.loop import _refuse_strict_no_approval_webhook
+    from untether.triggers.dispatcher import TriggerDispatcher
+
+    cfg, _ = _gate_cfg("opencode", send_error=RuntimeError("telegram down"))
+    calls: list[str] = []
+
+    async def budget_check(chat_id, context, engine_override):
+        return await _refuse_strict_no_approval_webhook(
+            cfg, chat_id, context, engine_override
+        )
+
+    class _Transport:
+        async def send(self, **_kw):
+            calls.append("announce")
+
+    dispatcher = TriggerDispatcher(
+        run_job=None,  # type: ignore[arg-type]
+        transport=_Transport(),  # type: ignore[arg-type]
+        default_chat_id=1,
+        task_group=None,  # type: ignore[arg-type]
+        budget_check=budget_check,
+    )
+    await dispatcher.dispatch_webhook(_webhook(project="app"), "x", strict=True)
+    assert calls == []  # never announced, never run
+
+
+def test_1597_safe_mode_engines_match_the_strict_modes() -> None:
+    from untether.triggers.settings import SAFE_MODE_WEBHOOK_ENGINES
+
+    assert set(STRICT_WEBHOOK_DEFAULT_MODES) == SAFE_MODE_WEBHOOK_ENGINES
+
+
+@pytest.mark.parametrize("engine", ["gemini", "amp", "some-plugin-engine"])
+def test_1597_any_other_engine_needs_the_opt_in(engine: str) -> None:
+    hook = _hook(project="app", engine=engine)
+    strict = _parse([hook], webhook_defaults="strict")
+    assert not strict.settings.webhooks
+    (bad,) = strict.invalid
+    assert "has no safe mode for webhooks" in bad.error
+    opted = _hook(project="app", engine=engine, allow_unsafe_permission_mode=True)
+    assert not _parse([opted], webhook_defaults="strict").invalid
+    (risk,) = _audit_with(_parse([hook]).settings, engine="claude")
+    assert risk.event == "trigger.webhook.no_approval_engine"

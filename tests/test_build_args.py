@@ -1248,14 +1248,24 @@ class TestClaudeAllowedToolsByMode:
     def test_749_allowed_tools_present_for_plan_auto(self) -> None:
         assert "--allowedTools" in self._args(CLAUDE_PLAN_AUTO_MODE)
 
-    def test_749_allowed_tools_present_for_auto(self) -> None:
-        """#751 probe P2 (CLI 2.1.285, zero-token): `--allowedTools Bash` does
-        not skip auto mode's classifier — an allowlisted `rm -rf` outside the
-        project was still sent to the classifier and denied, exactly as
-        without the flag — so the allowlist stays. Residual (#835): a run the
-        CLI downgrades to `default` (auto on Haiku) keeps it at stage 5; the
-        #751 re-arm gates stage 6 only."""
-        assert "--allowedTools" in self._args("auto")
+    def test_1577_auto_sends_only_read_from_implicit_allowlist(self) -> None:
+        """#1577: when the CLI can't honour `auto` it runs `default` with the
+        allow rules loaded, so an implicit `Bash,Edit,Write` would run with no
+        card (live probe, CLI 2.1.346, `permissions.disableAutoMode`). On a
+        supported model the classifier decides them anyway (#751 probe P2)."""
+        args = self._args("auto")
+        assert args[args.index("--allowedTools") + 1] == "Read"
+
+    def test_1577_auto_honours_explicit_allowlist(self) -> None:
+        args = self._args(
+            "auto", allowed_tools=["Bash", "Read"], allowed_tools_explicit=True
+        )
+        assert args[args.index("--allowedTools") + 1] == "Bash,Read"
+
+    def test_1577_implicit_allowlist_without_read_sends_nothing_in_auto(
+        self,
+    ) -> None:
+        assert "--allowedTools" not in self._args("auto", allowed_tools=["Bash"])
 
     def test_749_allowed_tools_present_for_dont_ask(self) -> None:
         """D-6 / probe F: `dontAsk` auto-denies anything not pre-approved, so

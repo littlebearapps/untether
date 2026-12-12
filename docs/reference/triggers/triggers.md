@@ -95,7 +95,7 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 | `rate_limit` | int | `60` | Max requests per minute (≥ 1), applied per webhook and globally. Exceeding this returns HTTP 429. The same number is the failed-auth budget per webhook and client address per minute — see [Security](#security) ([#906](https://github.com/littlebearapps/untether/issues/906)). Dispatch runs fire-and-forget after the 202 response, so bursts are rate-limited at ingress rather than at the downstream outbox. |
 | `max_body_bytes` | int | `1048576` | Max request body size in bytes (1 KB--10 MB). |
 | `exposed` | bool | `false` | Set `true` when a tunnel or reverse proxy makes this server reachable from outside the host, even though it binds loopback. `auth = "none"` webhooks are then refused whatever the bind address, and `allow_unauthenticated_webhooks` no longer applies (see [Authentication](#authentication)). Hot-reloads ([#1119](https://github.com/littlebearapps/untether/issues/1119)). |
-| `trusted_proxy_header` | string\|null | `null` | Header your proxy sets to the real client address, e.g. `"CF-Connecting-IP"` (Cloudflare) or `"X-Real-IP"` (nginx). Used for the failed-auth lockout and the `remote` log field. Honoured only with `exposed = true` and only from a loopback peer; ignored (with a `triggers.server.trusted_proxy_header_ignored` warning) without `exposed`. Letters, digits and `-` only. Hot-reloads ([#1119](https://github.com/littlebearapps/untether/issues/1119)). |
+| `trusted_proxy_header` | string\|null | `null` | Header your proxy sets to the real client address, e.g. `"CF-Connecting-IP"` (Cloudflare) or `"X-Real-IP"` (nginx). Used for the failed-auth budget and the `remote` log field. Honoured only with `exposed = true` and only from a loopback peer; ignored (with a `triggers.server.trusted_proxy_header_ignored` warning) without `exposed`. Letters, digits and `-` only. Hot-reloads ([#1119](https://github.com/littlebearapps/untether/issues/1119)). |
 
 ### `[[triggers.webhooks]]`
 
@@ -128,7 +128,7 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 | `chat_id` | int\|null | `null` | Telegram chat to post in. Falls back to the transport's default `chat_id` — even when `project` is set; a project's bound chat is not used ([Chat routing](#chat-routing)). |
 | `auth` | string | `"bearer"` | Auth mode: `"bearer"`, `"hmac-sha256"`, `"hmac-sha1"`, or `"none"`. |
 | `secret` | string\|null | `null` | Auth secret. Required when `auth` is not `"none"`. Make it long and random (for example `openssl rand -hex 32`): a `bearer` or HMAC secret under 32 characters logs WARNING `triggers.webhook.short_secret` and is skipped with `webhook_defaults = "strict"` ([#1117](https://github.com/littlebearapps/untether/issues/1117), [#1118](https://github.com/littlebearapps/untether/issues/1118)). Never logged or shown in errors. Use `secret_env` or `secret_file` to keep it out of the file. |
-| `secret_env` | string\|null | `null` | Name of an environment variable in Untether's environment that holds the secret, instead of `secret` (only one of `secret`, `secret_env`, `secret_file`). Unset or empty skips the webhook (`triggers.trigger_invalid`, Telegram notice), never a crash. Engines get an allowlisted environment, so they don't see the variable unless you allowlist it ([#1219](https://github.com/littlebearapps/untether/issues/1219), [#1241](https://github.com/littlebearapps/untether/issues/1241)). |
+| `secret_env` | string\|null | `null` | Name of an environment variable in Untether's environment that holds the secret, instead of `secret` (only one of `secret`, `secret_env`, `secret_file`). Unset or empty skips the webhook (`triggers.trigger_invalid`, Telegram notice), never a crash. No engine ever gets the variable, even when its name matches the env allowlist (`UNTETHER_*`, `CLAUDE_*`, …) or `[security] env_extra_allow`; such a name logs `env_policy.secret_env_allowlisted` once (with `via`). Every `secret_env` named in `[triggers]` is withheld, a skipped entry or `enabled = false` included, and stays withheld until restart after its webhook is removed ([#1219](https://github.com/littlebearapps/untether/issues/1219), [#1241](https://github.com/littlebearapps/untether/issues/1241), [#1601](https://github.com/littlebearapps/untether/issues/1601)). |
 | `secret_file` | string\|null | `null` | Absolute path (`~` allowed) to a file holding the secret (surrounding whitespace stripped). It must be a regular file owned by the user Untether runs as, with no group or other permission bits; otherwise the webhook is skipped with the fix (`chmod 600 <path>`). Read when the config loads: after rotating it, save `untether.toml` again or restart ([#1219](https://github.com/littlebearapps/untether/issues/1219)). |
 | `prompt_template` | string\|null | (required for `agent_run`) | Prompt template with `{{field.path}}` substitutions. |
 | `event_filter` | string\|null | `null` | Only process requests matching this event type header. |
@@ -155,7 +155,7 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 | `max_elapsed_s` | int\|null | `null` | (`agent_run` only) Wall-clock limit in seconds (at least 30), every engine. See [Run budgets](#run-budgets). |
 | `quiet_unless_output` | bool\|null | `null` | (`agent_run` only) Post nothing when the answer starts with `quiet_sentinel`. See [Quiet end](#quiet-end) ([#1220](https://github.com/littlebearapps/untether/issues/1220)). |
 | `quiet_sentinel` | string\|null | `"[quiet]"` when quiet is on | (`agent_run` only, needs `quiet_unless_output = true`) Up to 32 characters, one line. |
-| `allow_unsafe_permission_mode` | bool | `false` | Lets this webhook's own `permission_mode` be one that skips approvals. Needs `engine` and such a mode; anything else is an error ([#1118](https://github.com/littlebearapps/untether/issues/1118)). |
+| `allow_unsafe_permission_mode` | bool | `false` | Lets this webhook's own `permission_mode` be one that skips approvals, or (with an `engine` other than `claude`, `codex` or `antigravity` and no `permission_mode`) confirms a run on an engine with no safe mode for webhooks. Needs `engine` and one of those; anything else is an error ([#1118](https://github.com/littlebearapps/untether/issues/1118), [#1597](https://github.com/littlebearapps/untether/issues/1597)). |
 
 Webhook IDs and paths must each be unique across all configured webhooks. Run
 options (`permission_mode`, `model`, `reasoning`, `allowed_tools`, `env`,
@@ -418,11 +418,19 @@ An `agent_run` webhook builds its prompt from the request payload, so with
 | a secret of 32+ characters (`bearer` / HMAC) | skips the webhook |
 | its own `permission_mode` | runs Claude in `default` (prompt on stdin with the control channel, never the `-p` path), Codex in `safe`, Antigravity in Workspace, instead of the chat's or `untether.toml`'s mode; nobody is there to approve, so prompts are denied ([#835](https://github.com/littlebearapps/untether/issues/835)) |
 | its own `allowed_tools` | pre-approves no Claude tools (`[engines.claude] allowed_tools` and the default `Bash,Read,Edit,Write` aren't sent) |
+| `allow_unsafe_permission_mode = true`, on any engine other than Claude, Codex or Antigravity (Pi, OpenCode, the deprecated Gemini CLI and AMP, plugin engines) | skips a webhook that names such an engine, and refuses each run of one whose project's default engine is one (WARNING `trigger.webhook.no_approval_engine_refused` and a ⏹ notice in the chat; an engine that can't be resolved or a notice that fails still refuses): none has a safe mode Untether can apply ([#1597](https://github.com/littlebearapps/untether/issues/1597)) |
 
 Skipped webhooks are reported like any invalid entry (ERROR
 `triggers.trigger_invalid` and a Telegram notice). A webhook can still opt
 into a mode that skips approvals with its own `permission_mode` plus
-`allow_unsafe_permission_mode = true`.
+`allow_unsafe_permission_mode = true`, and run on an engine without a safe
+mode with an explicit `engine` plus `allow_unsafe_permission_mode = true`.
+
+In either mode the trigger audit warns `trigger.webhook.no_approval_engine` for
+a webhook on an engine without a safe mode and without the opt-in, and
+(compat only)
+`trigger.webhook.inherits_full_auto` for a Codex webhook with no mode of its
+own in a chat set to Full auto ([#1597](https://github.com/littlebearapps/untether/issues/1597)).
 
 `"compat"` (the default in 0.36.x) changes nothing, but logs WARNING
 `trigger.webhook.strict_defaults_change` (`webhook_id`, `changes`,
@@ -473,11 +481,11 @@ Logs for a webhook's own options are `trigger.webhook.<field>_override`
 | `headers` | dict\|null | `null` | HTTP headers, sent as written (see the note below on `{{…}}`). |
 | `body` | string\|null | `null` | Request body for `http_post`. |
 | `file_path` | string\|null | `null` | File path for `file_read`. Required when type is `file_read`. |
-| `timeout_seconds` | int | `15` | Fetch timeout (1--60 seconds). |
+| `timeout_seconds` | int | `15` | Fetch timeout (1--60 seconds), for the whole request: a server that sends its answer slowly fails once it has run this long ([#1587](https://github.com/littlebearapps/untether/issues/1587)). |
 | `parse_as` | string | `"text"` | Parse mode: `"json"`, `"text"`, or `"lines"`. |
 | `store_as` | string | `"fetch_result"` | Template variable name for the fetched data. |
 | `on_failure` | string | `"abort"` | Failure handling: `"abort"` (notify + skip run) or `"run_with_error"` (inject error into prompt). |
-| `max_bytes` | int | `10485760` | Maximum response size (1 KB--100 MB). |
+| `max_bytes` | int | `10485760` | Maximum response size (1 KB--100 MB). The body is streamed and reading stops as soon as it passes this ([#1587](https://github.com/littlebearapps/untether/issues/1587)). |
 | `skip_if_empty` | bool | `false` | Skip the run when the fetch succeeds but returns nothing: blank text, `[]`, `{}`, or an empty body such as HTTP 204. Nothing is posted; the journal records `skipped_empty` and DEBUG `triggers.cron.fetch_empty_skip` is logged. A `run_once` cron counts as fired ([#1220](https://github.com/littlebearapps/untether/issues/1220)). |
 
 !!! note "No environment-variable substitution"
@@ -511,6 +519,12 @@ webhooks are then refused whatever the bind address (at startup the server
 doesn't start; on reload the routes are dropped), and
 `allow_unauthenticated_webhooks` no longer opts back in. The
 `triggers.server.refused_unauthenticated` error carries `exposed=true`.
+
+A reload is checked against the server as it is bound, not only the edited
+config ([#1585](https://github.com/littlebearapps/untether/issues/1585)): the
+listener keeps its startup host and `exposed` setting, so moving `host` back to
+loopback or removing `exposed = true` keeps refusing `auth = "none"` webhooks
+until Untether restarts.
 
 Either refusal is also posted in Telegram
 ([#1146](https://github.com/littlebearapps/untether/issues/1146)). At startup the
@@ -718,6 +732,26 @@ notify_on_success = true
   ([#831](https://github.com/littlebearapps/untether/issues/831)). Triggers
   always use the default list; a `deny_globs` value you set under
   `[transports.telegram.files]` does not change it.
+- Writes (`file_write` and multipart uploads, not cron `file_read`) also refuse
+  files that run code or configure an agent, matched in any letter case
+  ([#1584](https://github.com/littlebearapps/untether/issues/1584)):
+  every file the Antigravity gate protects (agent instructions such as
+  `CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md` and `GEMINI.md`, `.mcp.json`,
+  `opencode.json(c)`, `.envrc`, `mise.toml`, git hook manager config such as
+  `.pre-commit-config.yaml` and `lefthook.yml`, and anything under `.claude/`,
+  `.agents/`, `.codex/`, `.gemini/`, `.opencode/`, `.pi/`, `.cursor/`, `.git/`,
+  `.husky/`, `.lefthook/`, `.vscode/`, `.devcontainer/`, `.github/workflows/`
+  or `.github/actions/`), plus `.untether*/`, `untether.toml`, `.claude.json`,
+  `.gitconfig`, `.config/git/`, `.config/amp/`, `.githooks/`,
+  `.config/fish/`, `.config/systemd/`, `.config/autostart/`,
+  `.local/share/systemd/user/`, `.config/environment.d/`,
+  `.config/opencode/plugin/`, `.config/direnv/`, `.local/bin/` and shell
+  start-up files (`.bashrc`, `.bash_profile`, `.bash_login`, `.bash_logout`,
+  `.profile`, `.zshrc`, `.zshenv`, `.zprofile`, `.zlogin`, `.zlogout`). There is no setting to allow them.
+- A `{{field}}` value that fills a path must be one path segment: a value
+  containing `/`, `\` or NUL rejects the write, so the payload can't choose a
+  subdirectory. Slashes you write in the template itself are fine.
+- A rendered path that is an existing directory is refused.
 - Paths deeper than 15 components and bodies over 50 MB are rejected.
 - `on_conflict = "append_timestamp"` inserts a nanosecond Unix timestamp before
   the extension (`batch_<ns>.json`, plus a `_N` suffix on a collision) to avoid
@@ -744,7 +778,9 @@ notify_on_failure = true
 - SSRF-protected -- private IP ranges, link-local, and cloud metadata
   endpoints are blocked (see [Security](#security)). Redirects are not followed.
 - The raw request body is sent with `Content-Type: application/json` unless a
-  forwarded header overrides it; each attempt times out after 15 s.
+  forwarded header overrides it; each attempt times out after 15 s in total,
+  however slowly the target answers, and the response body is never read,
+  only its status ([#1587](https://github.com/littlebearapps/untether/issues/1587)).
 - Up to 3 attempts in total, with 2 s and 4 s waits, on 5xx responses, connect
   errors and timeouts. A 4xx response fails immediately.
 - Header values containing CR, LF or NUL after rendering are rejected.
@@ -792,7 +828,7 @@ prompt_template = "Batch {{batch_id}} uploaded: {{file.saved_path}}. Validate."
   request's `Content-Type` is `multipart/*`; anything else is parsed as JSON.
 - Filenames are sanitised: `/` and `\` become `_`, and a name with any other
   character outside `a-zA-Z0-9._-` is replaced by `upload.bin`.
-- File writes use atomic writes with deny-glob and path traversal protection. The deny check runs on the resolved path and denies any `.git` component (case-insensitive) and anything under a `.ssh/` directory at any depth ([#831](https://github.com/littlebearapps/untether/issues/831)). A blocked destination returns `400`.
+- File writes use atomic writes with deny-glob and path traversal protection. The deny check runs on the resolved path and denies any `.git` component (case-insensitive) and anything under a `.ssh/` directory at any depth ([#831](https://github.com/littlebearapps/untether/issues/831)). The write-side deny list, the one-segment rule for `{{field}}` values and `on_conflict` above apply to uploads too ([#1584](https://github.com/littlebearapps/untether/issues/1584)). A blocked destination, an existing file with `on_conflict = "error"` or a destination that is a directory returns `400`; the response gives the reason, never the server path.
 - Form fields are available as `{{field_name}}` in templates (there is no
   `form.` prefix). `file_destination` can use `{{file.filename}}` and the form
   fields sent *before* the file part; prompt and message templates see every
@@ -906,23 +942,26 @@ the filesystem context.
   is counted against both buckets or neither.
 - **Failed-auth limit**: failed auth attempts spend a separate bucket
   (`rate_limit` per minute) kept for each webhook and client address
-  ([#906](https://github.com/littlebearapps/untether/issues/906)). What an empty bucket does depends on where the connection
-  came from:
-    - **A sender connecting directly** (any non-loopback address): once an
-      address has emptied its bucket for a webhook, that webhook answers `429`
-      to that address — a request with the right secret included — until the
-      bucket refills (one attempt every `60 / rate_limit` seconds). Other
-      addresses and other webhooks are unaffected.
+  ([#906](https://github.com/littlebearapps/untether/issues/906)). A failed
+  attempt gets `401` while the address's bucket has tokens and `429` once it is
+  empty, until it refills (one attempt every `60 / rate_limit` seconds).
+    - **Every request's credential is checked, and a correct one is always
+      accepted**, from any address, however many bad requests came first
+      ([#1596](https://github.com/littlebearapps/untether/issues/1596)): an
+      address can be shared by many senders (a SaaS that delivers webhooks
+      for every customer from the same egress addresses, a NAT, a reverse
+      proxy), so refusing it outright let one sender's bad requests shut the
+      webhook to the others. The budget slows down what a guesser learns per
+      minute but **does not cap guessing**: guessing is bounded by the
+      secret's strength, which is why Untether warns about a short secret and
+      strict defaults refuse one. Signed senders with replay protection
+      ([#1130](https://github.com/littlebearapps/untether/issues/1130)) are
+      the stronger follow-up. Behind a proxy, a rate limit at the proxy (the
+      edge) also helps.
     - **A loopback connection** (`127.0.0.0/8`, `::1` — a reverse proxy or
       tunnel on the same host, which is the default setup, or a local
-      process): every sender arrives from the same address, so Untether never
-      locks it out. The credential is always checked and a correct one is
-      always accepted. A failed attempt gets `401` while the bucket has
-      tokens and `429` once it is empty. **This does not cap guessing** — an
-      attacker still gets an answer to every guess, exactly as before this
-      limit existed. Behind a proxy, what protects a webhook is a long random
-      secret and a rate limit at the proxy (the edge), unless you set
-      `trusted_proxy_header` (below).
+      process): every sender arrives from the same address and shares one
+      bucket, unless you set `trusted_proxy_header` (below).
     - The client address is the address the connection came from. By default
       Untether does not read `X-Forwarded-For`, `X-Real-IP`, `Forwarded` or
       `CF-Connecting-IP`: a caller can put anything in those.
@@ -930,7 +969,7 @@ the filesystem context.
       with `[triggers.server] exposed = true` and
       `trusted_proxy_header = "CF-Connecting-IP"` (or the header your proxy
       sets), a request **from a loopback peer** is counted against the
-      address in that header, so one client behind the proxy is locked out
+      address in that header, so one client behind the proxy is throttled
       like a direct sender and the others are not. The header's last
       occurrence and its right-most comma-separated entry are used (for
       `X-Forwarded-For`, the address your proxy appended). A non-loopback peer's
@@ -956,26 +995,26 @@ the filesystem context.
     - `triggers.webhook.auth_failed` is logged as a warning for each failed
       attempt, up to `rate_limit` warnings a minute per webhook, with the
       address in `remote` (`loopback` for a loopback peer) and
-      `locked_out=true` on the failure that locks an address out. Past that,
-      failures are debug-level, as are `triggers.webhook.auth_locked_out` and
-      `triggers.webhook.auth_failed_over_limit` (the `429` answers).
+      `locked_out=true` on the failure that empties an address's bucket.
+      Past that, failures are debug-level. A failed check from an address
+      over its budget logs
+      `triggers.webhook.auth_failed_over_limit`, as a warning up to
+      `rate_limit` times a minute per webhook, so continued guessing stays
+      visible.
     - **Use a long random secret.** Untether requires a secret and warns
       (`triggers.webhook.short_secret`) when a `bearer` or HMAC secret is
       under 32 characters. Generate at least 32 random bytes (for
       example `openssl rand -hex 32`); with that, the number of guesses an
       attacker gets does not matter.
     - **Known limitations.** Untether treats each non-loopback address as one
-      sender, which is wrong whenever senders share an address — and there
-      bad requests from one can get the others a `429` with the right secret,
-      at `rate_limit` bad requests a minute:
-        - a reverse proxy or load balancer that reaches Untether on a
-          non-loopback address (a container network such as `172.17.0.1`,
-          another host on a private network). `trusted_proxy_header` only
-          applies to a loopback peer, so run the proxy on the same host and
-          bind Untether to `127.0.0.1`, or rate-limit failed requests per
-          client at the proxy;
-        - senders behind one NAT, or a service that delivers webhooks for
-          many customers from the same addresses.
+      sender, which is wrong whenever senders share an address: there they
+      share one failed-attempt budget (a correct secret still always works).
+      This
+      covers a reverse proxy or load balancer that reaches Untether on a
+      non-loopback address (a container network such as `172.17.0.1`,
+      another host on a private network; `trusted_proxy_header` only applies
+      to a loopback peer), senders behind one NAT, and a service that
+      delivers webhooks for many customers from the same addresses.
 - **Body size limits**: `max_body_bytes` (default 1 MB) prevents memory
   exhaustion from oversized payloads. A body sent without a `Content-Length`
   (chunked) that runs past the limit is a `413` like any other.
@@ -1292,7 +1331,7 @@ within seconds, and active runs are not interrupted.
 | Change `default_timezone` | Next minute tick |
 | Cron `permission_mode` | Next cron fire (the [audit warnings](#cron-permission-modes) are re-run on reload) |
 | `triggers.enabled` (on to off) | Immediately: all crons and webhooks are cleared (webhook paths return 404); the server stays bound until restart |
-| `triggers.server.exposed` | Immediately: turning it on drops any `auth = "none"` route ([#1119](https://github.com/littlebearapps/untether/issues/1119)) |
+| `triggers.server.exposed` | Immediately: turning it on drops any `auth = "none"` route ([#1119](https://github.com/littlebearapps/untether/issues/1119)). Turning it off only lets such a route back after a restart ([#1585](https://github.com/littlebearapps/untether/issues/1585)) |
 | `triggers.server.trusted_proxy_header` | Next HTTP request ([#1119](https://github.com/littlebearapps/untether/issues/1119)) |
 
 ### What requires a restart
@@ -1300,7 +1339,7 @@ within seconds, and active runs are not interrupted.
 | Change | Why |
 |--------|-----|
 | `triggers.enabled` (off to on, or on while a startup `triggers.init_failed` left nothing running) | Webhook server and cron scheduler must be started. The reload logs `config.reload.restart_required key=triggers.enabled` and the Telegram reload notice says **Restart required** ([#894](https://github.com/littlebearapps/untether/issues/894)) |
-| `triggers.server.host` or `port` | aiohttp binds once at startup |
+| `triggers.server.host` or `port` | aiohttp binds once at startup. Until the restart, `auth = "none"` webhooks are refused if either the address the server is bound to or the new one is public, and the reload logs `config.reload.restart_required key=triggers.server` ([#1585](https://github.com/littlebearapps/untether/issues/1585)) |
 | `triggers.server.rate_limit` | Rate limiter initialised at startup |
 | `triggers.server.max_body_bytes` | Body limit set when the server app is built |
 

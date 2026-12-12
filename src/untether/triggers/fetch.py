@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 
 from ..logging import get_logger
@@ -74,35 +75,47 @@ async def _fetch_http(
     method = "GET" if fetch.type == "http_get" else "POST"
 
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            kwargs: dict[str, Any] = {
-                "headers": rendered_headers,
-                "follow_redirects": False,
-            }
-            if method == "POST" and fetch.body:
-                kwargs["content"] = render_template_fields(
-                    fetch.body, env_payload
-                ).encode()
+        # #1587: httpx's timeout is per phase and its read timer restarts on
+        # every chunk, so a server dripping bytes held the cron (and every
+        # cron behind it) with no limit. This caps the whole request, and the
+        # body is streamed so the read stops at ``max_bytes`` instead of
+        # buffering everything first.
+        with anyio.fail_after(timeout):
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                kwargs: dict[str, Any] = {
+                    "headers": rendered_headers,
+                    "follow_redirects": False,
+                }
+                if method == "POST" and fetch.body:
+                    kwargs["content"] = render_template_fields(
+                        fetch.body, env_payload
+                    ).encode()
 
-            resp = await client.request(method, rendered_url, **kwargs)
+                async with client.stream(method, rendered_url, **kwargs) as resp:
+                    if resp.status_code >= 400:
+                        msg = f"fetch failed: HTTP {resp.status_code}"
+                        logger.warning(
+                            "triggers.fetch.http_error",
+                            url=rendered_url,
+                            status=resp.status_code,
+                        )
+                        return False, msg, None
+                    chunks: list[bytes] = []
+                    size = 0
+                    async for chunk in resp.aiter_bytes():
+                        size += len(chunk)
+                        if size > max_bytes:
+                            msg = (
+                                f"fetch response too large (over {max_bytes} "
+                                f"bytes, max {max_bytes})"
+                            )
+                            logger.warning("triggers.fetch.too_large", size=size)
+                            return False, msg, None
+                        chunks.append(chunk)
+                    body = b"".join(chunks)
 
-        if resp.status_code >= 400:
-            msg = f"fetch failed: HTTP {resp.status_code}"
-            logger.warning(
-                "triggers.fetch.http_error",
-                url=rendered_url,
-                status=resp.status_code,
-            )
-            return False, msg, None
-
-        body = resp.content
-        if len(body) > max_bytes:
-            msg = f"fetch response too large ({len(body)} bytes, max {max_bytes})"
-            logger.warning("triggers.fetch.too_large", size=len(body))
-            return False, msg, None
-
-    except (httpx.ConnectError, httpx.TimeoutException) as exc:
-        msg = f"fetch failed: {exc}"
+    except (httpx.ConnectError, httpx.TimeoutException, TimeoutError) as exc:
+        msg = f"fetch failed: {str(exc) or f'no complete response within {timeout:g}s'}"
         logger.warning("triggers.fetch.error", url=rendered_url, error=str(exc))
         return False, msg, None
 

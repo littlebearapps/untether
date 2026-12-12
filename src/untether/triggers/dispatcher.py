@@ -42,6 +42,22 @@ SEND_RETRY_DELAYS: tuple[float, ...] = (5.0, 30.0)
 _SKIPPED_EMPTY: Final = object()
 
 
+def _label_message(text: str, token: str | None) -> RenderedMessage:
+    """#1549: a plain-text trigger message with its ``webhook:<id>`` /
+    ``cron:<id>`` token as a code entity. Telegram auto-links domain-shaped
+    text in a plain message, so an id like ``incident-example.com`` became a
+    link to a domain nobody owns; a code span never is."""
+    if not token or token not in text:
+        return RenderedMessage(text=text)
+    at = text.index(token)
+    entity = {
+        "type": "code",
+        "offset": len(text[:at].encode("utf-16-le")) // 2,
+        "length": len(token.encode("utf-16-le")) // 2,
+    }
+    return RenderedMessage(text=text, extra={"entities": [entity]})
+
+
 def fetch_is_empty(data: Any) -> bool:
     """#1220: blank text, ``[]``, ``{}`` or nothing (an HTTP 204 body)."""
     if data is None:
@@ -225,7 +241,7 @@ class TriggerDispatcher:
                 )
                 sent = await self.transport.send(
                     channel_id=chat_id,
-                    message=RenderedMessage(text=fail_label),
+                    message=_label_message(fail_label, f"cron:{cron.id}"),
                     options=SendOptions(notify=True),
                 )
                 if sent is None:
@@ -269,7 +285,7 @@ class TriggerDispatcher:
         delays = SEND_RETRY_DELAYS if retry_delays is None else retry_delays
         notify_ref = await self.transport.send(
             channel_id=chat_id,
-            message=RenderedMessage(text=label),
+            message=_label_message(label, context.trigger_source if context else None),
             options=SendOptions(notify=False),
         )
         for delay in delays:
@@ -279,7 +295,9 @@ class TriggerDispatcher:
             await anyio.sleep(delay)
             notify_ref = await self.transport.send(
                 channel_id=chat_id,
-                message=RenderedMessage(text=label),
+                message=_label_message(
+                    label, context.trigger_source if context else None
+                ),
                 options=SendOptions(notify=False),
             )
         if notify_ref is None:
@@ -321,8 +339,12 @@ class TriggerDispatcher:
         webhook: WebhookConfig,
         payload: dict[str, Any],
         raw_body: bytes,
+        saved_path: str | None = None,
     ) -> None:
-        """Execute a non-agent webhook action (file_write, http_forward, notify_only)."""
+        """Execute a non-agent webhook action (file_write, http_forward, notify_only).
+
+        *saved_path* is the server-set path of a multipart upload (#1584).
+        """
         from .actions import (
             execute_file_write,
             execute_http_forward,
@@ -339,7 +361,9 @@ class TriggerDispatcher:
         )
 
         if action == "file_write":
-            ok, msg = await execute_file_write(webhook, payload, raw_body)
+            ok, msg = await execute_file_write(
+                webhook, payload, raw_body, saved_path=saved_path
+            )
         elif action == "http_forward":
             ok, msg = await execute_http_forward(webhook, payload, raw_body)
         elif action == "notify_only":
@@ -371,7 +395,7 @@ class TriggerDispatcher:
                 label += "\nCheck this webhook's action settings in untether.toml."
             await self.transport.send(
                 channel_id=chat_id,
-                message=RenderedMessage(text=label),
+                message=_label_message(label, f"webhook:{webhook.id}"),
                 options=SendOptions(notify=not ok),
             )
 

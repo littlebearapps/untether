@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 from collections.abc import Callable
@@ -112,6 +113,8 @@ class JsonStateStore[T: _VersionedState]:
             self._loaded = False
             self._log_load_failed(exc)
             return
+        with contextlib.suppress(OSError):
+            os.chmod(backup, 0o600)  # #1595: it still holds chat state
         self._logger.warning(
             f"{self._log_prefix}.quarantined", path=str(self._path), backup=str(backup)
         )

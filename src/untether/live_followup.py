@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from .live_sessions import live_backend
+from .live_sessions import live_backend, session_owned_elsewhere
 from .logging import get_logger
 from .scheduler import ThreadJob
 from .transport import MessageRef
@@ -68,6 +68,18 @@ async def inject_live_followup(
             logger.info(f"{ns}.continue_closed", chat_id=job.chat_id, closed=closed)
         return False
     session_id = token.value
+    if session_owned_elsewhere(
+        token.engine, session_id, int(job.chat_id), job.thread_id
+    ):
+        # #1591: another chat's (or topic's) live process: neither written
+        # into nor closed. The job resumes the session as its own run once
+        # that process has exited (the documented hand-off).
+        logger.info(
+            f"{ns}.inject_refused_other_chat",
+            session_id=session_id,
+            chat_id=job.chat_id,
+        )
+        return False
     if not backend.is_accepting(session_id):
         live = backend.get(session_id)
         logger.debug(

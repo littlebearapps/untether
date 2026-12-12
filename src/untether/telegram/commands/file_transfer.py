@@ -33,6 +33,7 @@ from ..files import (
     write_bytes_atomic,
     zip_directory,
 )
+from ..reply_context import neutralise_controls
 from ..topic_state import TopicStateStore
 from ..topics import _maybe_update_topic_context, _topic_key
 from ..types import TelegramDocument, TelegramIncomingMessage
@@ -211,7 +212,7 @@ async def _prepare_file_put_plan(
     try:
         resolved = cfg.runtime.resolve_message(
             text=args_text,
-            reply_text=msg.reply_to_text,
+            reply_text=msg.routing_reply_text,
             ambient_context=ambient_context,
             chat_id=msg.chat_id,
         )
@@ -221,6 +222,7 @@ async def _prepare_file_put_plan(
     topic_key = _topic_key(msg, cfg) if topic_store is not None else None
     await _maybe_update_topic_context(
         cfg=cfg,
+        msg=msg,
         topic_store=topic_store,
         topic_key=topic_key,
         context=resolved.context,
@@ -654,7 +656,7 @@ async def _handle_file_get(
     try:
         resolved = cfg.runtime.resolve_message(
             text=args_text,
-            reply_text=msg.reply_to_text,
+            reply_text=msg.routing_reply_text,
             ambient_context=ambient_context,
             chat_id=msg.chat_id,
         )
@@ -664,6 +666,7 @@ async def _handle_file_get(
     topic_key = _topic_key(msg, cfg) if topic_store is not None else None
     await _maybe_update_topic_context(
         cfg=cfg,
+        msg=msg,
         topic_store=topic_store,
         topic_key=topic_key,
         context=resolved.context,
@@ -749,7 +752,7 @@ async def _handle_file_get(
         return
     sent = await cfg.bot.send_document(
         chat_id=msg.chat_id,
-        filename=filename,
+        filename=neutralise_controls(filename),  # #1593: no bidi disguise
         content=payload,
         reply_to_message_id=msg.message_id,
         message_thread_id=msg.thread_id,

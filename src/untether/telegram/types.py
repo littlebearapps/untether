@@ -35,6 +35,8 @@ class TelegramIncomingMessage:
     reply_quote_text: str | None = None
     reply_to_is_bot: bool | None = None
     reply_to_username: str | None = None
+    # #1583: the replied-to message's author id (``from.id``).
+    reply_to_sender_id: int | None = None
     media_group_id: str | None = None
     thread_id: int | None = None
     is_topic_message: bool | None = None
@@ -44,6 +46,16 @@ class TelegramIncomingMessage:
     document: TelegramDocument | None = None
     raw: dict[str, Any] | None = None
     update_id: int | None = None
+    # #1583: set by the poll loop only when the replied-to message is this
+    # bot's own (see ``routing_reply_text``).
+    reply_to_is_self: bool = False
+
+    @property
+    def routing_reply_text(self) -> str | None:
+        """The replied-to text the routing parsers (``dir:``, resume lines)
+        may read: only this bot's own message, never another author's (#1583).
+        Reply context for the prompt (#736) still uses ``reply_to_text``."""
+        return self.reply_to_text if self.reply_to_is_self else None
 
     @property
     def is_private(self) -> bool:

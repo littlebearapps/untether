@@ -206,10 +206,11 @@ Exact shapes: `docs/reference/runners/claude/stream-json-cheatsheet.md`.
 ## Stdin: PIPE (control channel) or PTY (legacy `-p`)
 
 - Control-channel runs (a permission mode is set, per chat or `[claude] permission_mode`) spawn with
-  `subprocess.PIPE` stdin and keep it open for control responses and live-session turns (`_proc_stdin`)
+  `subprocess.PIPE` stdin and keep it open for control responses and live-session turns (`this_proc_stdin`, published as `_SESSION_STDIN[session_id]`)
 - Only the legacy `-p` path (no permission mode) opens a PTY: `pty.openpty()`, `tty.setraw(master_fd)`, slave FD as
-  the child's stdin, writes via `os.write(_pty_master_fd, …)`
-- Stdin refs captured locally at spawn time (not on `self`)
+  the child's stdin, writes via `os.write(pty_master_fd, …)`
+- Stdin refs captured locally at spawn time, never on `self`: the runner is shared by every chat, so a control
+  response resolves its pipe only through `_SESSION_STDIN` and is dropped without one ([#1306](https://github.com/littlebearapps/untether/issues/1306))
 
 ## Session registries (concurrent sessions)
 

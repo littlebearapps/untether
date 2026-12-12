@@ -132,3 +132,16 @@ def test_fallback_model_managed_only_when_key_set() -> None:
         assert find_blocked_claude_args(args) == []
         hits = find_blocked_claude_args(args, fallback_model_set=True)
         assert [(h.flag, h.category) for h in hits] == [("--fallback-model", "managed")]
+
+
+def test_1639_allow_account_switch_is_refused() -> None:
+    """#1639: Claude CLI 2.1.346 `--allow-account-switch` lets a resumed
+    session continue under another account than the one that started it.
+    Untether resumes session ids that arrive from Telegram (resume lines,
+    replies), so it stays refused in extra_args, in every spelling."""
+    for args in (["--allow-account-switch"], ["--allow-account-switch=true"]):
+        hits = find_blocked_claude_args(args)
+        assert [(h.flag, h.category) for h in hits] == [
+            ("--allow-account-switch", "managed")
+        ]
+        assert "account" in hits[0].hint
