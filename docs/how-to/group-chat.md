@@ -84,6 +84,8 @@ By default, the bot responds to every message (`all` mode). In busy groups, swit
 
     All other messages are silently ignored.
 
+    A command addressed to another bot, such as `/cancel@other_bot`, is ignored in every listen mode, so with several Untether bots in one group only the one you name acts on it ([#1590](https://github.com/littlebearapps/untether/issues/1590)).
+
 !!! note "Per-topic overrides"
     In forum groups, you can set listen mode per topic. A topic override can only narrow the chat-level setting: setting `mentions` on a topic makes just that topic mentions-only, but a topic can't opt back into `all` while the chat-level mode is `mentions`. To keep coding topics answering every message, leave the chat on `all` and set `mentions` on the topics that should stay quiet. See [Topics](topics.md) for details.
 

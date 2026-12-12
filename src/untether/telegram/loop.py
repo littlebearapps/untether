@@ -66,7 +66,7 @@ from .commands.handlers import (
     set_command_menu,
     should_show_resume_line,
 )
-from .commands.parse import is_cancel_command, parse_dot_typo
+from .commands.parse import addressed_to_other_bot, is_cancel_command, parse_dot_typo
 from .commands.reply import make_reply
 from .context import _merge_topic_context, _usage_ctx_set, _usage_topic
 from .engine_defaults import resolve_engine_for_message
@@ -4720,6 +4720,19 @@ async def run_main_loop(
                     if len(state.seen_messages_order) > _SEEN_MESSAGES_LIMIT:
                         oldest = state.seen_messages_order.popleft()
                         state.seen_message_keys.discard(oldest)
+                if (
+                    isinstance(update, TelegramIncomingMessage)
+                    and not update.is_private  # no other bot can get it there
+                    and addressed_to_other_bot(update.text, state.bot_username)
+                ):
+                    # #1590: `/cmd@other_bot` (commands, /cancel, directives).
+                    logger.debug(
+                        "update.ignored",
+                        reason="other_bot_command",
+                        chat_id=update.chat_id,
+                        sender_id=update.sender_id,
+                    )
+                    return
                 if isinstance(update, TelegramIncomingMessage):
                     # #388: remember who sent it, so a run it starts knows
                     # its originator (approval_originator_only).
