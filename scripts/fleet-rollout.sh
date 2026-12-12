@@ -133,11 +133,9 @@ fi
 
 if [[ "$VERSION" =~ (rc|a|b|dev) ]]; then
     IS_PRERELEASE=1
-    INDEX_ARG="--pip-args=--index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/"
     INDEX_SOURCE="TestPyPI"
 else
     IS_PRERELEASE=0
-    INDEX_ARG="--pip-args=--index-url https://pypi.org/simple/"
     INDEX_SOURCE="PyPI"
 fi
 
@@ -242,7 +240,7 @@ fi
 # remote command to ssh as one string. ssh then forwards it to the remote
 # shell, which re-parses the inner double-quoted --pip-args/--index argument.
 # Without this layering, the local shell eats the inner quotes and
-# `--extra-index-url` ends up as a top-level pipx flag, which fails.
+# `--index-url` ends up as a top-level pipx flag, which fails.
 #
 # Restart cmds:
 #   Linux: `systemctl --user restart untether`
@@ -254,23 +252,36 @@ declare -A POSTCHECK_CMD
 declare -A MANAGER
 
 # Index arg strings — used inside the remote-shell single-quoted command.
+# Dependencies always resolve from PyPI alone. For a prerelease, only the rc
+# wheel comes from TestPyPI: it is downloaded once here with no dependencies,
+# copied to each host and installed from that file (#1604). Dependencies keep
+# uv/pip's default pre-release policy, so a pre-release httpx can't sneak in
+# (#745).
+PIP_ARGS='--index-url https://pypi.org/simple/'
+UV_INDEX_ARGS='--default-index https://pypi.org/simple/'
+INSTALL_SPEC="${PACKAGE}==${VERSION}"
 if (( IS_PRERELEASE == 1 )); then
-    PIP_ARGS='--index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/'
-    # --index-strategy unsafe-best-match is required: by default uv only
-    # considers versions from the FIRST index that has the package, to
-    # avoid dependency-confusion attacks. Since Untether's rc lives on
-    # TestPyPI but its dependencies live on PyPI, we have to tell uv to
-    # look across both. Without this, the install fails with
-    # "No solution found when resolving dependencies".
-    # --prerelease=if-necessary-or-explicit, NOT allow: `allow` lets every
-    # dependency resolve to a pre-release. On 2026-09-28 it put httpx
-    # 1.0.dev6 (no AsyncClient) on sl and crash-looped the rc11 roll (#745).
-    # The explicit untether==X.YrcN pin still admits the rc itself.
-    UV_INDEX_ARGS='--default-index https://test.pypi.org/simple/ --index https://pypi.org/simple/ --prerelease=if-necessary-or-explicit --index-strategy unsafe-best-match'
-else
-    PIP_ARGS='--index-url https://pypi.org/simple/'
-    UV_INDEX_ARGS='--default-index https://pypi.org/simple/'
+    WHEEL_NAME="${PACKAGE}-${VERSION}-py3-none-any.whl"
+    WHEEL_DIR=$(mktemp -d -t untether-rc-XXXXXX)
+    INSTALL_SPEC="\$HOME/.cache/untether-rc/${WHEEL_NAME}"
 fi
+
+# stage_wheel_cmd <host> → command prefix that copies the rc wheel to <host>.
+stage_wheel_cmd() {
+    (( IS_PRERELEASE == 1 )) || return 0
+    printf "ssh %s 'mkdir -p .cache/untether-rc' && scp -q %s/%s %s:.cache/untether-rc/ && " \
+        "$1" "$WHEEL_DIR" "$WHEEL_NAME" "$1"
+}
+
+# fetch_rc_wheel → downloads only the rc wheel (no dependencies) from TestPyPI.
+fetch_rc_wheel() {
+    (( IS_PRERELEASE == 1 )) || return 0
+    echo "Downloading ${WHEEL_NAME} from TestPyPI (no dependencies)..."
+    python3 -m pip download --quiet --no-deps --only-binary=:all: \
+        --index-url https://test.pypi.org/simple/ \
+        -d "$WHEEL_DIR" "${PACKAGE}==${VERSION}"
+    [[ -f "${WHEEL_DIR}/${WHEEL_NAME}" ]] || { echo "ERROR: expected ${WHEEL_DIR}/${WHEEL_NAME} after download" >&2; exit 1; }
+}
 
 # Standard remote PATH so non-interactive ssh sees brew (Apple Silicon),
 # user-installed binaries, and system tools.
@@ -296,10 +307,10 @@ build_install_cmd() {
     local host="$1" mgr="$2"
     case "$mgr" in
         uv)
-            INSTALL_CMD[$host]="ssh ${host} 'PATH=${REMOTE_PATH} uv tool install --force --refresh ${UV_INDEX_ARGS} ${PACKAGE}==${VERSION}'"
+            INSTALL_CMD[$host]="$(stage_wheel_cmd "$host")ssh ${host} 'PATH=${REMOTE_PATH} uv tool install --force --refresh ${UV_INDEX_ARGS} ${INSTALL_SPEC}'"
             ;;
         pipx)
-            INSTALL_CMD[$host]="ssh ${host} 'PATH=${REMOTE_PATH} pipx install --force --pip-args=\"${PIP_ARGS}\" ${PACKAGE}==${VERSION}'"
+            INSTALL_CMD[$host]="$(stage_wheel_cmd "$host")ssh ${host} 'PATH=${REMOTE_PATH} pipx install --force --pip-args=\"${PIP_ARGS}\" ${INSTALL_SPEC}'"
             ;;
         none)
             INSTALL_CMD[$host]="echo 'ERROR: ${host} has neither uv nor pipx installed; cannot install untether' >&2; exit 1"
@@ -403,6 +414,8 @@ fi
 # ────────────────────────────────────────────────────────────────────────────
 
 mkdir -p "$ATTESTATION_DIR"
+
+fetch_rc_wheel
 
 # Note start in state file (best-effort, never blocks the rollout).
 python3 - <<EOF || true
