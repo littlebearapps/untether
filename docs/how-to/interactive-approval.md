@@ -66,7 +66,7 @@ For tools that modify files, the approval message includes a compact diff, shown
 - **Edit**: 📝 file path, removed lines (`- old`) and added lines (`+ new`), up to 4 lines each
 - **Write**: 📝 file path, then the first 8 lines of content to be written (as `+` lines)
 - **Bash**: `$ command` (up to 1,000 characters; a longer command ends with `…(N more characters not shown)`), plus a ⚠️ line when it asks to run outside the sandbox
-- **Any other tool** (WebFetch, MCP tools, NotebookEdit, Task…): its input as a `json` block of up to 600 characters, with the same `…(N more characters not shown)` line, because Approve allows exactly that input. Edit and Write get the same block when their diff isn't shown (diff preview off, or a card rescued after a restart). Credential-shaped values (`sk-…` keys, `Bearer` tokens, `token=…`, URL query values) are masked as `[secret]` / `[REDACTED]` ([#1586](https://github.com/littlebearapps/untether/issues/1586))
+- **Any other tool** (WebFetch, MCP tools, NotebookEdit, Task…): its input as a `json` block of up to 600 characters, with the same `…(N more characters not shown)` line, because Approve allows exactly that input. Edit and Write get the same block when their diff isn't shown (diff preview off, or a card rescued after a restart). The input is shown unredacted, so a token in a tool's arguments is visible to everyone in the chat ([#1586](https://github.com/littlebearapps/untether/issues/1586))
 
 Invisible characters that can reorder or hide text (bidi overrides and isolates, zero-width spaces) show as `\u202e` and the like inside these blocks, in the tool name and in the reason line, and count towards the cut.
 

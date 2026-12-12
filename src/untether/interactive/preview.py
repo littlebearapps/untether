@@ -11,7 +11,6 @@ import json
 from typing import Any
 
 from ..markdown import backtick_fence, inline_code, visible_controls
-from ..utils.error_display import redact_error_secrets
 
 _MAX_PREVIEW_LINES = 8
 _MAX_LINE_LEN = 60
@@ -130,7 +129,7 @@ def format_input_preview(tool_name: str, tool_input: Any) -> str:
 
     Bash: the command with any cut stated (#963) and a sandbox opt-out
     called out. Any other tool (Edit/Write too: the caller adds this only
-    when no diff was rendered): a bounded, redacted JSON dump of its input,
+    when no diff was rendered): a bounded JSON dump of its input,
     since Approve sends the whole input back unchanged.
     """
     if not isinstance(tool_input, dict) or not tool_input:
@@ -143,9 +142,9 @@ def format_input_preview(tool_name: str, tool_input: Any) -> str:
     if tool_name in _NO_INPUT_DUMP:
         return ""
     body = json.dumps(tool_input, ensure_ascii=False, indent=1, default=str)
-    # The whole chat sees it: mask credential-shaped values, then escape
-    # before the cut so the stated count holds (#1586 review).
-    body = visible_controls(redact_error_secrets(body))
+    # Escape before the cut so the stated count holds (#1586 review). Not
+    # redacted on purpose: the approver must see exactly what Approve runs.
+    body = visible_controls(body)
     shown = body[:_INPUT_PREVIEW_MAX]
     cut = len(body) - len(shown)
     text = _fenced(shown.splitlines(), info="json")
