@@ -352,6 +352,11 @@ class TestFileWrite1584:
             "/p/.github/workflows/ci.yml",
             "/p/.agents/rules.md",
             "/p/lefthook.yml",
+            "/home/x/.local/share/systemd/user/evil.service",
+            "/home/x/.config/environment.d/90-evil.conf",
+            "/home/x/.config/opencode/plugin/evil.ts",
+            "/home/x/.config/direnv/direnvrc",
+            "/home/x/.local/bin/git",
         ],
     )
     def test_host_and_ci_config_denied(self, path: str) -> None:

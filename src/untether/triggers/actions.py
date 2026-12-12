@@ -69,6 +69,11 @@ _WRITE_DENY_GLOBS: tuple[str, ...] = tuple(
         "**/.config/fish/**",
         "**/.config/systemd/**",
         "**/.config/autostart/**",
+        "**/.local/share/systemd/user/**",
+        "**/.config/environment.d/**",
+        "**/.config/opencode/plugin/**",
+        "**/.config/direnv/**",
+        "**/.local/bin/**",
     )
 )
 

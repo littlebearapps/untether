@@ -729,7 +729,9 @@ notify_on_success = true
   `.husky/`, `.lefthook/`, `.vscode/`, `.devcontainer/`, `.github/workflows/`
   or `.github/actions/`), plus `.untether*/`, `untether.toml`, `.claude.json`,
   `.gitconfig`, `.config/git/`, `.config/amp/`, `.githooks/`,
-  `.config/fish/`, `.config/systemd/`, `.config/autostart/` and shell
+  `.config/fish/`, `.config/systemd/`, `.config/autostart/`,
+  `.local/share/systemd/user/`, `.config/environment.d/`,
+  `.config/opencode/plugin/`, `.config/direnv/`, `.local/bin/` and shell
   start-up files (`.bashrc`, `.bash_profile`, `.bash_login`, `.bash_logout`,
   `.profile`, `.zshrc`, `.zshenv`, `.zprofile`, `.zlogin`, `.zlogout`). There is no setting to allow them.
 - A `{{field}}` value that fills a path must be one path segment: a value
