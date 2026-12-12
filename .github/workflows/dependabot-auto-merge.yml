@@ -8,11 +8,13 @@ jobs:
   auto-merge:
     # #1235: only PRs into dev. A PR retargeted to master (e.g. when dev was
     # deleted on a release merge) must never auto-merge past the release.
-    if: github.actor == 'dependabot[bot]' && github.event.pull_request.base.ref == 'dev'
+    # #1603: gate on the PR author, not github.actor (the actor is whoever
+    # triggered this run, e.g. someone re-running it or pushing to the branch).
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.base.ref == 'dev'
     runs-on: ubuntu-latest
     permissions:
       contents: write  # merge dependabot PRs
-      pull-requests: write  # enable auto-merge + comment on major bumps
+      pull-requests: write  # enable auto-merge + comment on other updates
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
@@ -20,32 +22,24 @@ jobs:
         with:
           github-token: "${{ secrets.GITHUB_TOKEN }}"
 
-      # GitHub Actions deps (CI-only, never shipped to users) — auto-merge all,
-      # including major bumps. If CI passes, the update is safe by definition.
-      - name: Auto-merge GitHub Actions updates
+      # #1603: auto-merge only an update Dependabot explicitly classes as patch
+      # or minor, in every ecosystem. GitHub Actions run with id-token: write in
+      # the publish jobs, so their majors get a person too. An empty or unknown
+      # update-type (non-semver versions) never auto-merges.
+      - name: Auto-merge patch and minor updates
         if: >-
-          steps.metadata.outputs.package-ecosystem == 'github_actions'
+          steps.metadata.outputs.update-type == 'version-update:semver-patch'
+          || steps.metadata.outputs.update-type == 'version-update:semver-minor'
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # Python deps (pip/uv; shipped in wheel) — auto-merge patch and minor only.
-      # Major version bumps may have breaking API changes and need manual review.
-      - name: Auto-merge Python deps (pip/uv) patch and minor updates
+      - name: Flag every other update for manual review
         if: >-
-          (steps.metadata.outputs.package-ecosystem == 'pip' || steps.metadata.outputs.package-ecosystem == 'uv')
-          && steps.metadata.outputs.update-type != 'version-update:semver-major'
-        run: gh pr merge --auto --squash "$PR_URL"
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Flag Python deps (pip/uv) major updates for manual review
-        if: >-
-          (steps.metadata.outputs.package-ecosystem == 'pip' || steps.metadata.outputs.package-ecosystem == 'uv')
-          && steps.metadata.outputs.update-type == 'version-update:semver-major'
-        run: gh pr comment "$PR_URL" --body "This is a **major Python dependency update** — requires manual review before merging. CI-only deps (GitHub Actions) are auto-merged regardless of version bump."
+          steps.metadata.outputs.update-type != 'version-update:semver-patch'
+          && steps.metadata.outputs.update-type != 'version-update:semver-minor'
+        run: gh pr comment "$PR_URL" --body "This is a major or non-semver dependency update, so it isn't auto-merged. It needs a manual review before merging."
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
