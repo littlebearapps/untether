@@ -44,6 +44,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import anyio
 import anyio.lowlevel
@@ -144,6 +145,7 @@ _TRANSPORT: Transport | None = None
 _DEFAULT_CHAT_ID: int | None = None
 _STATE_PATH: Path | None = None
 _IS_CHAT_BUSY: IsChatBusyFn | None = None
+_DEFAULT_TIMEZONE: Callable[[], str | None] | None = None
 
 _PENDING_BY_TOKEN: dict[str, _LoopEntry] = {}
 _PENDING_BY_CHAT: dict[int, set[str]] = defaultdict(set)
@@ -179,6 +181,7 @@ def install(
     *,
     state_path: Path | None = None,
     is_chat_busy: IsChatBusyFn | None = None,
+    default_timezone: Callable[[], str | None] | None = None,
 ) -> None:
     """Register the task group, ``run_job`` closure, and persistence path.
 
@@ -193,13 +196,14 @@ def install(
     running for the same chat.  Mirrors upstream's "no catch-up" semantic.
     """
     global _TASK_GROUP, _RUN_JOB, _TRANSPORT, _DEFAULT_CHAT_ID
-    global _STATE_PATH, _IS_CHAT_BUSY
+    global _STATE_PATH, _IS_CHAT_BUSY, _DEFAULT_TIMEZONE
     _TASK_GROUP = task_group
     _RUN_JOB = run_job
     _TRANSPORT = transport
     _DEFAULT_CHAT_ID = int(default_chat_id)
     _STATE_PATH = state_path
     _IS_CHAT_BUSY = is_chat_busy
+    _DEFAULT_TIMEZONE = default_timezone
     if state_path is not None:
         _restore_from_disk(state_path)
     logger.info(
@@ -213,13 +217,14 @@ def install(
 def uninstall() -> None:
     """Clear installed references — tests and graceful shutdown use this."""
     global _TASK_GROUP, _RUN_JOB, _TRANSPORT, _DEFAULT_CHAT_ID
-    global _STATE_PATH, _IS_CHAT_BUSY
+    global _STATE_PATH, _IS_CHAT_BUSY, _DEFAULT_TIMEZONE
     _TASK_GROUP = None
     _RUN_JOB = None
     _TRANSPORT = None
     _DEFAULT_CHAT_ID = None
     _STATE_PATH = None
     _IS_CHAT_BUSY = None
+    _DEFAULT_TIMEZONE = None
     _PENDING_BY_TOKEN.clear()
     _PENDING_BY_CHAT.clear()
     _PENDING_BY_TOOL_USE_ID.clear()
@@ -813,23 +818,29 @@ def _prune_sentinels(now: float | None = None) -> None:
 
 
 async def _arm_timer(token: str, generation: int) -> None:
-    """Sleep until ``entry.fire_at_monotonic`` then call :func:`_fire`.
+    """Wait for the cron wall time or relative wake-up deadline, then call :func:`_fire`.
 
     ``generation`` lets a stale arm_timer (left over from a previous round
     after a re-arm) detect it is no longer the live timer and bail out
     without double-firing.  The sleep is interrupted promptly via
     ``entry.cancel_event``.
     """
-    entry = _PENDING_BY_TOKEN.get(token)
-    if entry is None or entry.cancelled or entry.generation != generation:
-        return
-    delay = max(0.0, entry.fire_at_monotonic - time.monotonic())
-    if delay > 0:
+    while True:
+        entry = _PENDING_BY_TOKEN.get(token)
+        if entry is None or entry.cancelled or entry.generation != generation:
+            return
+        if entry.kind == "cron":
+            # Monotonic clocks can stop during suspend. Recheck the wall
+            # deadline at least once a minute, including after resume.
+            remaining = entry.fire_at_wallclock - time.time()
+            delay = min(60.0, remaining)
+        else:
+            delay = entry.fire_at_monotonic - time.monotonic()
+        if delay <= 0:
+            break
         with anyio.move_on_after(delay):
             await entry.cancel_event.wait()
-    entry = _PENDING_BY_TOKEN.get(token)
-    if entry is None or entry.cancelled or entry.generation != generation:
-        return
+            return
     await _fire(token)
 
 
@@ -1256,9 +1267,13 @@ def _next_cron_fire(expression: str) -> float | None:
     except CronExpressionError:
         return None
     now_monotonic = time.monotonic()
-    start = datetime.datetime.now().replace(
-        second=0, microsecond=0
-    ) + datetime.timedelta(minutes=1)
+    zone = _DEFAULT_TIMEZONE() if _DEFAULT_TIMEZONE else None
+    tz = ZoneInfo(zone) if zone else None
+    now = time.time()
+    local = datetime.datetime.fromtimestamp(now, tz)
+    start = local.replace(tzinfo=None, second=0, microsecond=0) + datetime.timedelta(
+        minutes=1
+    )
     horizon = start + datetime.timedelta(days=366, minutes=-1)
     # #1598: walk days, then the expression's own hours and minutes, instead
     # of every minute: an agent-supplied date that never comes (31 February)
@@ -1275,8 +1290,14 @@ def _next_cron_fire(expression: str) -> float | None:
                     continue
                 if candidate > horizon:
                     return None
-                offset_seconds = (candidate - datetime.datetime.now()).total_seconds()
-                return now_monotonic + max(0.0, offset_seconds)
+                # Compare instants, not local clock readings across a DST change.
+                instant = candidate.replace(tzinfo=tz, fold=local.fold).timestamp()
+                if (
+                    datetime.datetime.fromtimestamp(instant, tz).replace(tzinfo=None)
+                    != candidate
+                ):
+                    continue  # Nonexistent minute during a spring-forward gap.
+                return now_monotonic + (instant - now)
     return None
 
 
