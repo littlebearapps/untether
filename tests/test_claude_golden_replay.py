@@ -186,7 +186,7 @@ GOLDEN_SHA256: dict[str, str] = {
     "resume_waits_for_background_owner.jsonl": "551e1e1ec3622fb8b8656f7a063725941ba580a5ea17f7527f5760a27534b08c",
     "tool_approve_deny.json": "739e64384889d6d0607713529f1dc37414ff662bd85e8ada32e23a548910d84c",
     "tool_approve_deny.jsonl": "88e09163371958159ebae06eee84d937790786147989be76ec9a4756c12646ed",
-    "unattended_denies.json": "2b26ff670e03fb8470dc6c1177defa6b9c24eae4996064888435f9e978931e86",
+    "unattended_denies.json": "69bf0318e4af70b7a90e1d1798292617de39a55e7bf47d23bf5f32a9238486a2",
     "unattended_denies.jsonl": "3e9b8e31c3208dd0574fb3e9b140d9962f77212fb03c56cc7e8ae2782476ddac",
 }
 
