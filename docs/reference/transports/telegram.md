@@ -478,8 +478,10 @@ a few Telegram-specific rewrites:
 ```toml
 deny_globs = [
   ".git/**", ".env", "**/.env", "**/.env.*", ".envrc", "**/.envrc",
-  "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/.ssh/**",
-  "**/.netrc", "**/.npmrc", "**/.pypirc",
+  "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/id_ecdsa",
+  "**/id_dsa", "**/*.p12", "**/*.pfx", "**/.ssh/**",
+  "**/.netrc", "**/.npmrc", "**/.pypirc", "**/.dev.vars",
+  "**/.aws/credentials", "**/credentials.json", "**/.git-credentials", "**/.pgpass",
 ]
 ```
 
@@ -487,8 +489,8 @@ deny_globs = [
   `**` is recursive and also matches zero directories, so `**/*.pem` denies a
   project-root `key.pem`, and a trailing `/**` covers every depth below a
   matching directory. A bare pattern such as `.env` still matches that name at
-  any depth. Any `.git` path component is denied case-insensitively (`.GIT/hooks`
-  on macOS too). Since v0.36.0 a project-root `.env.example` matches `**/.env.*`;
+  any depth. Paths and globs are compared casefolded, so `.ENV` or `.GIT/hooks`
+  on macOS are denied too ([#1592](https://github.com/littlebearapps/untether/issues/1592)). Since v0.36.0 a project-root `.env.example` matches `**/.env.*`;
   narrow the list if you need such files.
 - **Symlinks** ([#390](https://github.com/littlebearapps/untether/issues/390)):
   the path is checked as requested and again after resolving symlinks, so an

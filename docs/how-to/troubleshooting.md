@@ -620,7 +620,7 @@ Run `untether doctor` to check the voice API key. It doesn't check the transcrip
     enabled = true
     ```
 
-2. Check `deny_globs` — files matching these patterns are blocked. The defaults cover `.git/**`, `.env` and `.env.*` files, `.envrc`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.ssh/**`, `.netrc`, `.npmrc` and `.pypirc` at any depth, including the project root (see [Security → File transfer deny globs](security.md#file-transfer-deny-globs)). The reply names the rule that matched, for example ``path denied by rule: `**/.env.*` ``. Since v0.36.0 a project-root `.env.example` matches too ([#831](https://github.com/littlebearapps/untether/issues/831)).
+2. Check `deny_globs` — files matching these patterns are blocked. The defaults cover `.git/**`, `.env` and `.env.*` files, `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, SSH keys, `.ssh/**`, `.netrc`, `.npmrc`, `.pypirc`, `.dev.vars`, `.aws/credentials`, `credentials.json`, `.git-credentials` and `.pgpass` at any depth, including the project root, whatever their case (see [Security → File transfer deny globs](security.md#file-transfer-deny-globs)). The reply names the rule that matched, for example ``path denied by rule: `**/.env.*` ``. Since v0.36.0 a project-root `.env.example` matches too ([#831](https://github.com/littlebearapps/untether/issues/831)).
 3. A symlink is checked at the path it points to as well, so `cfg.txt → .env` is refused, and the reply adds `(resolves to …)` ([#390](https://github.com/littlebearapps/untether/issues/390))
 4. In group chats, file transfer requires admin or creator status (unless `files.allowed_user_ids` is set)
 5. Check the `uploads_dir` path exists relative to the project root

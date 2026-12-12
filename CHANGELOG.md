@@ -5,6 +5,7 @@
 ### fixes
 
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
+- **security(files):** file deny globs now ignore case, so `.ENV`, `ID_RSA` or `a/.SSH/config` (which open the real files on macOS) are refused like their lower-case names, for `/file get`, `/file put`, `/browse`, outbox delivery and trigger file paths. The default `deny_globs` also refuse `.dev.vars`, `.aws/credentials`, `credentials.json`, `.git-credentials`, `.pgpass`, `id_ecdsa`, `id_dsa`, `*.p12` and `*.pfx`; agent config files (`.claude/**`, `.mcp.json`, `CLAUDE.md`…) are a documented opt-in addition [#1592](https://github.com/littlebearapps/untether/issues/1592)
 
 ## v0.36.2 (2026-12-10)
 

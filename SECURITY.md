@@ -47,6 +47,10 @@ Include:
 - Bot token management — token security is the operator's responsibility
 - Issues requiring physical access to the host machine
 
+## Security improvements in v0.36.3
+
+- **File deny globs ignore case and cover more secret files** ([#1592](https://github.com/littlebearapps/untether/issues/1592)). `.ENV`, `ID_RSA` or `a/.SSH/config` are now refused like their lower-case names (on macOS they open the same files), and the defaults add `.dev.vars`, `.aws/credentials`, `credentials.json`, `.git-credentials`, `.pgpass`, `id_ecdsa`, `id_dsa`, `*.p12` and `*.pfx`. Agent config files (`.claude/**`, `.mcp.json`, `CLAUDE.md`…) are a recommended addition you opt in to: see [Security → Agent configuration files](docs/how-to/security.md#agent-configuration-files-recommended-addition).
+
 ## Security improvements in v0.36.2
 
 v0.36.2 tightens scheduled runs, secrets and engine environments, and adds Codex approvals on the app-server transport. Upgrade notes: [Upgrading to v0.36.2](docs/how-to/update.md#upgrading-to-v0362).

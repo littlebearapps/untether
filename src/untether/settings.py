@@ -73,6 +73,7 @@ class TelegramFilesSettings(BaseModel):
     # ``deny_reason`` (``telegram/files.py:_glob_matches``): bare names like
     # ``.env`` still match right-anchored at any depth, and ``**`` is
     # recursive, so ``**/*.pem`` also denies a root-level ``key.pem`` (#831).
+    # Matching is case-insensitive (#1592).
     deny_globs: list[NonEmptyStr] = Field(
         default_factory=lambda: [
             ".git/**",
@@ -85,10 +86,19 @@ class TelegramFilesSettings(BaseModel):
             "**/*.key",
             "**/id_rsa",
             "**/id_ed25519",
+            "**/id_ecdsa",
+            "**/id_dsa",
+            "**/*.p12",
+            "**/*.pfx",
             "**/.ssh/**",
             "**/.netrc",
             "**/.npmrc",
             "**/.pypirc",
+            "**/.dev.vars",
+            "**/.aws/credentials",
+            "**/credentials.json",
+            "**/.git-credentials",
+            "**/.pgpass",
         ]
     )
 

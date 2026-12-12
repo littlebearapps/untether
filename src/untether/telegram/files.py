@@ -159,13 +159,13 @@ def _glob_matches(posix: PurePosixPath, pattern: str) -> bool:
 
 
 def deny_reason(rel_path: Path, deny_globs: Sequence[str]) -> str | None:
-    # Casefolded so ``.GIT`` on a case-insensitive filesystem (macOS APFS)
-    # is caught too (#390 D4).
+    # Casefolded (path and every glob) so ``.GIT`` or ``.ENV`` on a
+    # case-insensitive filesystem (macOS APFS) is caught too (#390 D4, #1592).
     if any(part.casefold() == ".git" for part in rel_path.parts):
         return ".git/**"
-    posix = PurePosixPath(rel_path.as_posix())
+    posix = PurePosixPath(rel_path.as_posix().casefold())
     for pattern in deny_globs:
-        if _glob_matches(posix, pattern):
+        if _glob_matches(posix, pattern.casefold()):
             return pattern
     return None
 
