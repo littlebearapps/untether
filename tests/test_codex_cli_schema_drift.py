@@ -31,7 +31,7 @@ from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.schemas.codex import CODEX_USAGE_FIELDS
 
 # Last CLI these probes were re-derived against.
-PROBED_CLI_VERSION = "0.174.0"
+PROBED_CLI_VERSION = "0.177.3"
 
 pytestmark = pytest.mark.skipif(
     shutil.which("codex") is None, reason="codex CLI not installed"
@@ -227,7 +227,8 @@ CODEX_FLAGS_CLASSIFIED_0_169_0: dict[str, str] = {
     # 0.171.0: exec accepts them too (another app server runs the turn, #1394)
     "--remote": "blocked",
     "--remote-auth-token-env": "blocked",
-    # 0.174.0: root-level; the session opens on Codex Cloud (#1514)
+    # 0.174.0: root-level; the session opens on Codex Cloud (#1514). 0.175.0:
+    # exec takes them too (`codex exec --cloud`, #1664); still blocked.
     "--cloud": "blocked",
     "--env": "blocked",
     "--no-alt-screen": "root-only",
@@ -366,8 +367,9 @@ def test_listed_models_support_untether_codex_levels(tmp_path: Path) -> None:
 
 
 def test_bundled_levels_are_in_untether_vocabulary(tmp_path: Path) -> None:
-    """#846: Codex's levels Untether has buttons for (low … ultra). A new
-    level would be silently ignored on the Reasoning page: add a button."""
+    """#846: Codex's levels Untether has buttons for (low … persistent,
+    #1664). A new level would be silently ignored on the Reasoning page:
+    add a button."""
     from untether.runners.codex_reads import CODEX_REASONING_VOCAB
 
     unknown = {

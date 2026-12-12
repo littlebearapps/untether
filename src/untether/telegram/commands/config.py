@@ -1796,6 +1796,7 @@ _RS_ACTIONS: dict[str, str] = {
     "max": "max",
     # #846 (DEC-26): Codex only, where the model's catalogue lists it.
     "ult": "ultra",
+    "per": "persistent",  # #1664
     # #1519: Pi and OpenCode. `mini`, not `min`, so a stale Codex
     # `config:rs:min` still persists nothing (#416).
     "off": "off",
@@ -2061,8 +2062,11 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
         for lv in levels:
             note = codex_descriptions.get(lv) or ""
             if lv == "ultra":
-                # Untether's one addition: ultra delegates, so it spends fastest.
+                # Untether's additions: ultra delegates, so it spends fastest.
                 note += " (Codex may start sub-agents)"
+            elif lv == "persistent":
+                # #1664: Codex's persistent mode may work for hours on one run.
+                note += " (a run can go on for hours)"
             text = f" — {html.escape(note.strip())}" if note.strip() else ""
             level_descriptions.append(f"• <b>{lv}</b>{text}")
     else:
@@ -2123,6 +2127,7 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
         "xhigh": ("Xhigh", "xhi"),
         "max": ("Max", "max"),
         "ultra": ("Ultra", "ult"),
+        "persistent": ("Persistent", "per"),
     }
     level_buttons: list[dict[str, str]] = []
     for level in levels:
@@ -3554,6 +3559,7 @@ _TOAST_LABELS: dict[str, dict[str, str]] = {
         "xhi": "Reasoning: xhigh",
         "max": "Reasoning: max",
         "ult": "Reasoning: ultra",
+        "per": "Reasoning: persistent",
         "off": "Reasoning: off",
         "mini": "Reasoning: minimal",
         "clr": "Reasoning: cleared",

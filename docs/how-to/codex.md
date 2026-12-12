@@ -197,7 +197,8 @@ Exec reports neither context use nor compactions, and `/compact` reaches the mod
 
 - **Model.** `/model set <id>` sets the chat's model; `/model clear` goes back to your Codex config's model.
 - **Reasoning.** `/config` → **Reasoning** lists the levels the chat's model supports, with Codex's own description
-  of each. Some models add `max` and `ultra` (Codex may start sub-agents). See
+  of each. Some models add `max` and `ultra` (Codex may start sub-agents), and GPT-6.3 Astra adds
+  `persistent` (Codex keeps working on long tasks, so a run can go on for hours). See
   [Model & reasoning → Codex](model-reasoning.md#codex-reasoning).
 - **Web search.** `/config` → **🌐 Web search** sets Codex default, Live or Off for the chat. Off stops only Codex's
   own search; a ChatGPT app connected to Codex may still reach the web.

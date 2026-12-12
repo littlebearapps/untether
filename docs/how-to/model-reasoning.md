@@ -74,7 +74,7 @@ Some engines support reasoning levels that control how much thinking the model d
 Valid levels depend on the engine:
 
 - **Claude Code**: `low`, `medium`, `high`, `xhigh`, `max` (passed as `--effort`)
-- **Codex CLI**: the levels the chat's model lists — `low`, `medium`, `high`, `xhigh`, and on most models `max` and `ultra` — see [Codex reasoning](#codex-reasoning)
+- **Codex CLI**: the levels the chat's model lists — `low`, `medium`, `high`, `xhigh`, on most models `max` and `ultra`, and `persistent` on GPT-6.3 Astra — see [Codex reasoning](#codex-reasoning)
 - **Antigravity CLI**: `low`, `medium`, `high`, `xhigh`, `max` (passed as `--effort`), narrowed to what the chat's model accepts — see [Antigravity effort](#antigravity-effort)
 - **Pi**: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (passed as `--thinking`). If your model id also ends in a thinking suffix (`sonnet:high`), the level you set here wins: Pi gives `--thinking` precedence ([#1519](https://github.com/littlebearapps/untether/issues/1519)).
 - **OpenCode**: a model variant (passed as `opencode run --variant`). Variant names depend on the provider and model, so Untether suggests the common ones (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and passes any other name through unchecked. A name can't contain spaces or start with a dash. OpenCode decides what an unknown variant does for your model ([#1519](https://github.com/littlebearapps/untether/issues/1519)).
@@ -87,7 +87,7 @@ The deprecated Gemini CLI and Amp ignore this setting.
 
 Codex models don't all offer the same levels. When you open `/config` → **Reasoning** in a Codex chat, Untether asks Codex which levels the chat's model lists (this uses no tokens and is reused for an hour) and shows those buttons with Codex's own description of each, plus where the model comes from: this chat, your Codex config, or Codex's default ([#846](https://github.com/littlebearapps/untether/issues/846)). If Codex can't be asked, the page shows the usual four (`low` to `xhigh`) with a note.
 
-- **max** is the deepest single-agent reasoning. **ultra** is "maximum reasoning with automatic task delegation": Codex may start sub-agents for the task, so it is the slowest level and uses your plan fastest. Both appear only on models that list them.
+- **max** is the deepest single-agent reasoning. **ultra** is "maximum reasoning with automatic task delegation": Codex may start sub-agents for the task, so it is the slowest level and uses your plan fastest. **persistent** is Codex's "keep working on long-running tasks" mode (GPT-6.3 Astra, codex-cli 0.177.3+): Codex keeps going after the first good result, so a single run can last hours and use a lot of your plan. These appear only on models that list them.
 - **Default** is your Codex config's `model_reasoning_effort` when the model supports it, otherwise the model's own default.
 - If a saved level isn't one the model lists (for example `ultra` after switching to a model without it), the run drops it with a one-line note and uses the default.
 - `/reasoning` with no arguments lists the levels from the last read; a level you set with `/reasoning set` is still checked against the model when the run starts.
