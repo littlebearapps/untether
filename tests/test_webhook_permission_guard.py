@@ -498,10 +498,10 @@ def test_audit_webhook_chat_mode_wins_over_engine_config() -> None:
         defaults=TriggerEngineDefaults(
             claude_mode="default", claude_allowed_tools=("Bash(*)", "Read")
         ),
-        chat_modes={(DEFAULT_CHAT, "claude"): "auto"},
+        chat_modes={(DEFAULT_CHAT, "claude"): "dontAsk"},
     )
     (risk,) = _events(risks, "trigger.webhook.preapproved_tools")
-    assert risk.mode == "auto"
+    assert risk.mode == "dontAsk"
     assert risk.origin == "chat"
     assert risk.tools == ("Bash(*)",)
 
@@ -688,8 +688,18 @@ def test_audit_webhook_explicit_allowlist_flagged_in_prompting_modes(
         ("acceptEdits", None, False),
         ("default", None, False),
         ("manual", None, False),
+        # #1577: `auto` keeps only `Read` from the implicit allowlist
+        ("auto", None, False),
     ],
-    ids=["bypass-chat", "bypass-toml", "skip", "acceptEdits", "default", "manual"],
+    ids=[
+        "bypass-chat",
+        "bypass-toml",
+        "skip",
+        "acceptEdits",
+        "default",
+        "manual",
+        "auto-1577",
+    ],
 )
 def test_audit_webhook_implicit_allowlist_quiet_in_prompting_modes(
     chat_mode: str | None, claude_mode: str | None, skip: bool
@@ -804,7 +814,8 @@ def test_audit_matches_runner_allowlist(
         chat_modes={(DEFAULT_CHAT, "claude"): chat_mode},
     )
     flagged = bool(_events(risks, "trigger.webhook.preapproved_tools"))
-    assert flagged == ("--allowedTools" in args)
+    sent = args[args.index("--allowedTools") + 1] if "--allowedTools" in args else ""
+    assert flagged == ("Bash" in sent.split(","))
 
 
 @pytest.mark.parametrize(

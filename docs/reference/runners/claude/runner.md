@@ -208,13 +208,17 @@ mode, not the stored one (probe P1). If the effective mode is a prompting mode
 requested`): every later stage-6 `can_use_tool` routes to Telegram instead of
 being blanket-approved. `system/init` precedes every control request, so no
 request slips through first. A gate is never disarmed on a CLI report (e.g.
-`default` asked, `bypassPermissions` reported). **Residual (kept by decision; [#835](https://github.com/littlebearapps/untether/issues/835) part 2, closed by reference):** the
-default `--allowedTools Bash,Read,Edit,Write` still goes out for `auto`, so on
-a downgraded run those four tools stay pre-approved at stage 5. Probe P2
-(zero-token, CLI 2.1.285) showed the allowlist does *not* bypass auto mode's
-classifier on a supported model — an allowlisted `rm -rf` outside the project
-was sent to the classifier exactly as without the flag — so dropping it for
-`auto` would buy nothing there, and the flag is kept.
+`default` asked, `bypassPermissions` reported). **Implicit allowlist in `auto` ([#1577](https://github.com/littlebearapps/untether/issues/1577)):**
+`auto` sends only `Read` from the default `--allowedTools Bash,Read,Edit,Write`
+(`claude_implicit_allowed_tools()`, shared with the #1145 webhook audit). A
+downgraded run keeps its allow rules at stage 5, so the full list let Bash,
+Edit and Write run with no card (live probe, CLI 2.1.346, 2026-12-12: `haiku` +
+`--permission-mode auto` + `permissions.disableAutoMode` reports `default` and
+runs an allowlisted Bash redirect, which is refused without the allowlist).
+Probe P2 (CLI 2.1.285) showed the allowlist does not bypass auto's classifier on
+a supported model, so dropping it costs nothing there. Haiku 5.5 supports
+`auto` on 2.1.346; the downgrade is now reached through settings or a gateway.
+An explicit `allowed_tools` is still sent verbatim.
 
 **Interaction with `--permission-prompt-tool stdio`.** Untether passes the
 prompt tool alongside *every* mode, and the two compose rather than conflict:
