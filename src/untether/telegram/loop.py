@@ -3,7 +3,7 @@ from __future__ import annotations
 import shlex
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -74,7 +74,11 @@ from .engine_overrides import drop_unsupported_reasoning, merge_overrides
 from .first_start import dropped_notice
 from .listen_mode import resolve_listen_mode, should_trigger_run
 from .pending_finals import PendingFinals, resolve_pending_finals_path
-from .reply_context import append_reply_context, strip_reply_routing_lines
+from .reply_context import (
+    append_reply_context,
+    reply_is_from_self,
+    strip_reply_routing_lines,
+)
 from .steer import FOLLOWUP_COMMAND_IDS, maybe_steer, split_followup_command
 from .topic_state import TopicStateStore, resolve_state_path
 from .topics import (
@@ -2576,6 +2580,8 @@ async def run_main_loop(
                 error_type=exc.__class__.__name__,
             )
             me = None
+        if me is not None and cfg.bot_id is None:
+            cfg.bot_id = me.id  # #1583: configs built without a token
         if me is not None and me.username:
             state.bot_username = me.username.lower()
         else:
@@ -3528,7 +3534,7 @@ async def run_main_loop(
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=text,
-                        reply_text=msg.reply_to_text,
+                        reply_text=msg.routing_reply_text,
                         ambient_context=ambient_context,
                         chat_id=msg.chat_id,
                     )
@@ -3992,7 +3998,7 @@ async def run_main_loop(
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=pending.text,
-                        reply_text=msg.reply_to_text,
+                        reply_text=msg.routing_reply_text,
                         ambient_context=pending.ambient_context,
                         chat_id=msg.chat_id,
                     )
@@ -4278,7 +4284,7 @@ async def run_main_loop(
                     prompt_text = args_text.strip() if args_text else ""
                     resolved = cfg.runtime.resolve_message(
                         text=prompt_text,
-                        reply_text=msg.reply_to_text,
+                        reply_text=msg.routing_reply_text,
                         ambient_context=ambient_context,
                         chat_id=chat_id,
                     )
@@ -4717,6 +4723,11 @@ async def run_main_loop(
                     note_message_sender(
                         update.chat_id, update.message_id, update.sender_id
                     )
+                    # #1583: only this bot's own message may route a reply.
+                    if update.reply_to_text is not None and reply_is_from_self(
+                        update, cfg.bot_id
+                    ):
+                        update = replace(update, reply_to_is_self=True)
                 if isinstance(update, TelegramCallbackQuery):
                     if update.data == CANCEL_CALLBACK_DATA:
                         tg.start_soon(

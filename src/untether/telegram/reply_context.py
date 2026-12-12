@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from html import escape
+from typing import TYPE_CHECKING
 from unicodedata import category
+
+if TYPE_CHECKING:
+    from .types import TelegramIncomingMessage
 
 __all__ = [
     "REPLY_CONTEXT_MAX_CHARS",
     "append_reply_context",
     "neutralise_controls",
+    "reply_is_from_self",
     "strip_reply_routing_lines",
 ]
 
@@ -105,3 +110,11 @@ def strip_reply_routing_lines(
         line for line in text.splitlines() if not is_resume_line(line)
     ).strip()
     return reference or None
+
+
+def reply_is_from_self(msg: TelegramIncomingMessage, bot_id: int | None) -> bool:
+    """Whether the replied-to message is this bot's own (#1583), so its
+    ``dir:`` / resume lines may route the reply. Compared by user id (the
+    token prefix), so anyone else's message, a forward, another bot or a
+    channel post never routes; an unknown bot id routes nothing."""
+    return bot_id is not None and msg.reply_to_sender_id == bot_id

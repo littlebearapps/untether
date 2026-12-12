@@ -184,7 +184,7 @@ async def _handle_ctx_command(
         ambient = _merge_topic_context(chat_project=chat_project, bound=bound)
         resolved = cfg.runtime.resolve_message(
             text="",
-            reply_text=msg.reply_to_text,
+            reply_text=msg.routing_reply_text,
             chat_id=msg.chat_id,
             ambient_context=ambient,
         )
@@ -310,7 +310,7 @@ async def _handle_chat_ctx_command(
         bound = await chat_prefs.get_context(msg.chat_id)
         resolved = cfg.runtime.resolve_message(
             text="",
-            reply_text=msg.reply_to_text,
+            reply_text=msg.routing_reply_text,
             chat_id=msg.chat_id,
             ambient_context=bound,
         )

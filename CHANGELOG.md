@@ -5,6 +5,12 @@
 ### fixes
 
 - **security(telegram):** `/auth codex` now works only in a private chat with the bot (a group gets "run it in a private chat with the bot" and nothing starts), needs a group admin as a second check, and runs `codex login` with the same filtered environment as Codex runs instead of Untether's whole service environment; so do the `claude auth status` and `codex login status` checks behind `/stats auth`. The sign-in is host-wide and whoever redeems the device code first owns it, so it must never be posted where others can read it [#1582](https://github.com/littlebearapps/untether/issues/1582)
+- **security(telegram):** only a reply to the bot's own message can pick the project, branch or session of a run. A `dir:` or resume line in anyone else's message (a group member who isn't allowlisted, a forward, another bot) used to route an allowlisted user's reply there; now the reply runs in the chat's own context and the text is only passed to the agent as reference [#1583](https://github.com/littlebearapps/untether/issues/1583)
+
+## v0.36.3 (unreleased)
+
+### fixes
+
 - CI: Dependabot auto-merge now checks the PR author instead of the run's actor and merges only updates Dependabot classes as patch or minor, in every ecosystem; GitHub Actions majors and non-semver updates wait for a manual review, and GitHub Actions updates get the same 7-day cooldown as Python ones. The release-validation job passes the base branch name through `env:` [#1603](https://github.com/littlebearapps/untether/issues/1603)
 - Release: the PyPI publish job now runs only from a `v*` tag, and the release build refuses a commit that is not on `master`, so a manual run of the release workflow on a branch, or a tag pushed on an unreviewed commit, can no longer publish [#1580](https://github.com/littlebearapps/untether/issues/1580)
 - Release scripts: `scripts/fleet-rollout.sh`, `scripts/fleet-rollback.sh` and `scripts/staging.sh` install the rc wheel without cross-index dependency resolution. Only the rc wheel is downloaded from TestPyPI (no dependencies), then installed from that file with every dependency coming from PyPI alone [#1604](https://github.com/littlebearapps/untether/issues/1604)
