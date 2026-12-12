@@ -202,8 +202,8 @@ def test_1117_invalid_triggers_notice_names_each_skipped_trigger() -> None:
         phase="startup",
     )
     assert text.startswith("⚠️ Trigger config: 2 triggers skipped")
-    assert "• cron nightly: prompt: required" in text
-    assert "• webhook gh:" in text
+    assert "• cron `nightly`: prompt: required" in text
+    assert "• webhook `gh`:" in text
     assert "started normally" in text
     assert "no earlier secret for it stays active" in text
 
@@ -244,7 +244,7 @@ def test_1117_block_failure_notice_variants() -> None:
         active_secret_webhook_ids=["stripe", "gh"],
     )
     assert "previous crons and webhooks are still running" in live
-    assert "old webhook secret is still active for: gh, stripe" in live
+    assert "old webhook secret is still active for: `gh`, `stripe`" in live
 
     no_secret = format_trigger_block_failure_notice(
         "server.port: bad", phase="reload", running=True
@@ -269,7 +269,7 @@ def test_1146_server_refused_notice_exposed() -> None:
     )
     assert text.startswith("⚠️ Webhook server not started")
     assert "no webhooks are being served" in text
-    assert "open-a, open-b" in text
+    assert "`open-a`, `open-b`" in text
     assert "exposed server" in text
     assert "add auth to those webhooks or remove exposed = true" in text
     assert f"then {_HINT}." in text
@@ -292,7 +292,7 @@ def test_1146_server_refused_notice_non_loopback_and_invalid() -> None:
     )
     assert "non-loopback host" in text
     assert "allow_unauthenticated_webhooks" in text
-    assert "Also skipped (invalid):\n• cron nightly: prompt: required" in text
+    assert "Also skipped (invalid):\n• cron `nightly`: prompt: required" in text
     assert "The other crons started normally." in text
     assert "Fix the skipped entries too." in text
 
@@ -343,7 +343,9 @@ def test_1146_invalid_notice_lists_refused_webhooks_on_reload() -> None:
     )
     assert text.startswith("⚠️ Trigger config: 1 trigger skipped\n")
     assert "(invalid)" not in text
-    assert '• webhook open: refused, auth = "none" isn\'t allowed on an exposed' in text
+    assert (
+        '• webhook `open`: refused, auth = "none" isn\'t allowed on an exposed' in text
+    )
     assert "The other triggers reloaded normally." in text
     assert "remove exposed = true" in text
     assert "applies without a restart" in text
@@ -422,10 +424,12 @@ _TRICKY_ID = "it8_bad*sched`"
 def _assert_literal(rendered: str, entities: list[dict[str, object]]) -> None:
     assert _TRICKY in rendered
     assert _TRICKY_ID in rendered
-    # Only the restart hint's code spans (and linkify, which Telegram clients
-    # apply to 'crons.0.id' anyway) may format anything.
+    # Only code spans (the restart hint, and #1549 config ids) and linkify,
+    # which Telegram clients apply to 'crons.0.id' anyway, may format anything.
     assert {e["type"] for e in entities} <= {"code", "text_link"}
     for entity in entities:
+        if entity["type"] == "code":
+            continue
         offset, length = int(entity["offset"]), int(entity["length"])  # type: ignore[call-overload]
         assert "*" not in rendered[offset : offset + length]
 
@@ -514,7 +518,33 @@ def test_1144_user_text_newlines_cannot_start_markdown_blocks() -> None:
     )
     rendered, entities = _render(text)
     assert "cron a - b: bad # heading 1. item" in rendered
-    assert entities == []
+    assert [e["type"] for e in entities] == ["code"]  # the id (#1549)
+
+
+def test_1549_domain_shaped_ids_are_code_not_links() -> None:
+    """Telegram linked ``incident-example.com`` to a domain nobody owns."""
+    from untether.config_reload_notification import (
+        format_strict_webhook_changes_notice,
+        format_webhook_server_refused_notice,
+    )
+    from untether.triggers.settings import StrictWebhookChange
+
+    for text in (
+        format_strict_webhook_changes_notice(
+            [StrictWebhookChange("incident-example.com", ("skipped: no project",))]
+        ),
+        format_webhook_server_refused_notice(
+            ["incident-example.com"], exposed=False, restart_hint=_HINT
+        ),
+    ):
+        rendered, entities = _render(text)
+        assert "incident-example.com" in rendered
+        assert not [e for e in entities if e["type"] in ("url", "text_link")]
+        start = rendered.index("incident-example.com")
+        assert any(
+            e["type"] == "code" and int(e["offset"]) == start  # type: ignore[call-overload]
+            for e in entities
+        )
 
 
 # ── #1146: block-failure notice when the webhook server never started ──

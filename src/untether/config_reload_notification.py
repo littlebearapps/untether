@@ -31,6 +31,7 @@ generic wording when that can't be detected safely.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -217,17 +218,30 @@ def _user_text(text: str) -> str:
     return escape_markdown(" ".join(text.splitlines()))
 
 
+def _id_text(text: str) -> str:
+    """#1549: a config id as inline code. Code is never auto-linked, so a
+    domain-shaped id (``incident-example.com``) can't become a tappable link
+    to a domain nobody owns; escaped text could."""
+    flat = " ".join(text.splitlines()).strip()
+    if not flat:
+        return _user_text(text)
+    # A fence longer than any backtick run inside, padded when there is one.
+    run = max((len(m) for m in re.findall(r"`+", flat)), default=0)
+    fence, pad = "`" * (run + 1), " " if run else ""
+    return f"{fence}{pad}{flat}{pad}{fence}"
+
+
 def _error_text(error: str) -> str:
     return _user_text(_clip(error))
 
 
 def _ids_text(ids: Sequence[str]) -> str:
-    return ", ".join(_user_text(i) for i in sorted(ids))
+    return ", ".join(_id_text(i) for i in sorted(ids))
 
 
 def _invalid_lines(invalid: Sequence[InvalidTrigger]) -> list[str]:
     return [
-        f"• {item.kind} {_user_text(item.trigger_id)}: {_error_text(item.error)}"
+        f"• {item.kind} {_id_text(item.trigger_id)}: {_error_text(item.error)}"
         for item in invalid
     ]
 
@@ -268,7 +282,7 @@ def format_invalid_triggers_notice(
     header = f"⚠️ Trigger config: {count} {noun} skipped"
     lines = [header if refused else f"{header} (invalid)", *_invalid_lines(invalid)]
     lines.extend(
-        f'• webhook {_user_text(webhook_id)}: refused, auth = "none" isn\'t allowed '
+        f'• webhook {_id_text(webhook_id)}: refused, auth = "none" isn\'t allowed '
         f"{_refusal_where(exposed)}"
         for webhook_id in refused
     )
@@ -420,7 +434,7 @@ def format_strict_webhook_changes_notice(
         f"{STRICT_WEBHOOK_DEFAULTS_RELEASE}"
     ]
     lines.extend(
-        f"• webhook {_user_text(item.webhook_id)}: "
+        f"• webhook {_id_text(item.webhook_id)}: "
         + "; ".join(_user_text(change) for change in item.changes)
         for item in changes
     )

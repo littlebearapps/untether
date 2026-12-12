@@ -263,7 +263,7 @@ def test_strict_changes_notice_text() -> None:
     assert text.startswith(
         "⚠️ Trigger safety: 1 webhook relies on defaults that change in 0.37.0"
     )
-    assert "gh\\_push" in text  # escaped for the markdown renderer
+    assert "`gh_push`" in text  # #1549: ids are inline code
     assert 'webhook_defaults = "strict"' in text
 
 
