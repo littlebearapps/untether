@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from untether.logging import _redact_event_dict, _redact_text, _redact_value
 
 
@@ -361,3 +363,40 @@ class TestRedactUrlUserinfo:
             start = time.perf_counter()
             _redact_text(text)
             assert time.perf_counter() - start < 0.5
+
+
+# #1579: tracebacks never print frame locals and go through the redactor
+
+
+@pytest.mark.parametrize("log_format", ["console", "json"])
+def test_traceback_omits_locals_and_is_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    log_format: str,
+) -> None:
+    from untether.logging import get_logger, setup_logging
+
+    monkeypatch.setenv("TAKOPI_LOG_FORMAT", log_format)
+    monkeypatch.setenv("TAKOPI_LOG_COLOR", "0")
+    setup_logging()
+    oauth = "-".join(["sk", "ant", "oat01", "FAKEOAUTHSECRET" * 4])  # #1599 shape
+    gh = "ghp_" + "F" * 36
+    forged = '{"event": "approval.ingress", "sender_id": 1}'
+
+    def _fails(token: str) -> None:
+        headers = {"Authorization": f"Bearer {token}"}
+        raise ValueError(f"boom {gh}\n{forged}") from KeyError(len(headers))
+
+    try:
+        _fails(oauth)
+    except ValueError:
+        get_logger("t1579").exception("t1579.failed")
+    out = capsys.readouterr().out
+
+    assert "t1579.failed" in out
+    assert "_fails" in out  # the traceback is still there
+    assert "FAKEOAUTHSECRET" not in out
+    assert gh not in out
+    assert not any(
+        line.startswith('{"event": "approval.ingress"') for line in out.splitlines()
+    )

@@ -50,6 +50,7 @@ Include:
 ## Security improvements in v0.36.3
 
 - **`/cmd@other_bot` reaches only that bot** ([#1590](https://github.com/littlebearapps/untether/issues/1590)). In a group with several Untether bots, a permission-mode change, restart or cancel meant for one bot no longer lands on all of them.
+- **Tracebacks no longer print local variables** ([#1579](https://github.com/littlebearapps/untether/issues/1579)). The console log's error tracebacks used to show each frame's locals, so a failed `/usage` call could write the Claude Code OAuth token to the log. Tracebacks are now plain, redacted like every other log field, and indented so they can't imitate a log line.
 
 ## Security improvements in v0.36.2
 
