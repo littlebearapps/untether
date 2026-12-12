@@ -51,6 +51,7 @@ Include:
 
 - **Host operators and approvers for shared bots** ([#1589](https://github.com/littlebearapps/untether/issues/1589), [#1133](https://github.com/littlebearapps/untether/issues/1133)). Optional `admin_user_ids` limits `/restart`, `/auth codex` and pausing every trigger to the users you list, and `approver_user_ids` limits who can answer approvals and questions, scheduled runs included. Both are empty by default, which changes nothing.
 - **`/auth codex` only in a private chat** ([#1582](https://github.com/littlebearapps/untether/issues/1582)). The Codex sign-in code is never posted into a group, and the `codex login` process gets Codex's filtered environment.
+- **Cron and webhook runs can't schedule a loop** ([#1576](https://github.com/littlebearapps/untether/issues/1576)). With Loop mode on, a Claude run started by a cron or webhook used to be able to register a loop through `CronCreate` or `ScheduleWakeup`; its iterations then ran as attended runs in the chat's own permission mode, without the trigger's limits. Untether now refuses to schedule anything from an unattended run and tells the model so.
 - **Tracebacks no longer print local variables** ([#1579](https://github.com/littlebearapps/untether/issues/1579)). The console log's error tracebacks used to show each frame's locals, so a failed `/usage` call could write the Claude Code OAuth token to the log. Tracebacks are now plain, redacted like every other log field, and indented so they can't imitate a log line.
 
 ## Security improvements in v0.36.2

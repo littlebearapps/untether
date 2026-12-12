@@ -374,7 +374,8 @@ The defenses that the legacy `pypi` environment reviewer was providing are alrea
 - Branch protection on master: changes only via PR. The release merge needs Nathan's explicit approval — he merges, or Claude via `/pr-main X.Y.Z --merge`, which the guard asks him to confirm (#917)
 - `validate_release.py` runs in CI on version-bump PRs (changelog format, issue links, date)
 - `release-guard.sh` requires green CI before a `master` merge (`--admin` bypasses the ruleset's own CI requirement)
-- `release.yml` re-validates tag-vs-version match
+- `release.yml` re-validates tag-vs-version match, refuses to build a commit that isn't on `master`, and `publish` runs only from a `v*` tag (a manual run on a branch builds but never publishes, [#1580](https://github.com/littlebearapps/untether/issues/1580))
+- Repo settings (#1580): the `pypi` environment's deployment policy allows only `v*` tags (no reviewer rule), and a tag ruleset on `refs/tags/v*` blocks updates, deletions and force pushes
 - PyPI trusted publishing via OIDC (no static API token to leak)
 - Claude Code must never create tags or push master — `release-guard.sh` (registered in `.claude/settings.json`, #915) denies both
 
