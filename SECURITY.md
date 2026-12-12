@@ -47,6 +47,10 @@ Include:
 - Bot token management — token security is the operator's responsibility
 - Issues requiring physical access to the host machine
 
+## Security improvements in v0.36.3
+
+- **Cron and webhook runs can't schedule a loop** ([#1576](https://github.com/littlebearapps/untether/issues/1576)). With Loop mode on, a Claude run started by a cron or webhook used to be able to register a loop through `CronCreate` or `ScheduleWakeup`; its iterations then ran as attended runs in the chat's own permission mode, without the trigger's limits. Untether now refuses to schedule anything from an unattended run and tells the model so.
+
 ## Security improvements in v0.36.2
 
 v0.36.2 tightens scheduled runs, secrets and engine environments, and adds Codex approvals on the app-server transport. Upgrade notes: [Upgrading to v0.36.2](docs/how-to/update.md#upgrading-to-v0362).
