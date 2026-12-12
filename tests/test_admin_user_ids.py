@@ -169,3 +169,40 @@ def test_only_trigger_pause_resume_is_host_wide_in_config() -> None:
     assert gate("tg:pause").host_wide and gate("tg:resume").host_wide
     assert not gate("vb:on").host_wide
     assert gate("tg") is None  # opening the page stays open
+
+
+@pytest.mark.anyio
+async def test_ids_outside_allowlist_warn_and_notify() -> None:
+    """Review follow-up: a listed id that isn't in allowed_user_ids is refused
+    before any role check, so a typo would lock everyone out silently."""
+    from structlog.testing import capture_logs
+
+    from untether.telegram.loop import _warn_role_ids_outside_allowlist
+
+    cfg, transport, _bot = _cfg(admins=(ADMIN, 999))
+    cfg.allowed_user_ids = (ADMIN, MEMBER)
+    cfg.approver_user_ids = (MEMBER, 888)
+
+    with capture_logs() as logs:
+        await _warn_role_ids_outside_allowlist(cfg)
+
+    warn = [r for r in logs if r.get("event") == "config.role_ids_not_allowed"]
+    assert len(warn) == 1 and warn[0]["log_level"] == "warning"
+    assert warn[0]["admin_user_ids"] == [999]
+    assert warn[0]["approver_user_ids"] == [888]
+    texts = [c["message"].text for c in transport.send_calls]
+    # one notice per admin DM (each allowed user's private chat)
+    assert len(texts) == 2 and all("999" in t and "888" in t for t in texts)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("allowed", "admins"), [((ADMIN, MEMBER), (ADMIN,)), ((), (999,))]
+)
+async def test_ids_inside_allowlist_or_open_bot_are_quiet(allowed, admins) -> None:
+    from untether.telegram.loop import _warn_role_ids_outside_allowlist
+
+    cfg, transport, _bot = _cfg(admins=admins)
+    cfg.allowed_user_ids = allowed  # () = allow_any_user: everyone passes
+    await _warn_role_ids_outside_allowlist(cfg)
+    assert transport.send_calls == []

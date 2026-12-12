@@ -56,7 +56,7 @@ approver_user_ids = [12345, 67890]  # who may answer approvals and questions
 - **`admin_user_ids`** ([#1589](https://github.com/littlebearapps/untether/issues/1589)): only these users can run actions that affect every chat on the host, in any chat: `/restart`, `/auth codex` and pausing or resuming every trigger from `/config`. Without it, any allowed user can `/restart`, and the other two need a group admin in a group (anyone can use them in their own private chat).
 - **`approver_user_ids`** ([#1133](https://github.com/littlebearapps/untether/issues/1133)): only these users can tap Approve / Deny, a plan card or an AskUserQuestion option, or type a question answer, including on cron, webhook, `/at` and loop runs, which have no originator.
 
-Anyone else gets a short refusal (a button toast or a reply), never silence, and the request stays pending for someone who may answer it.
+Anyone else gets a short refusal (a button toast or a reply), never silence, and the request stays pending for someone who may answer it. Every id in either list must also be in `allowed_user_ids`; Untether warns at startup and on reload (log and admin DM) when one isn't, since that user's messages are dropped before any role check.
 
 To find your Telegram user ID:
 
