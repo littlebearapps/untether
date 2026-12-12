@@ -50,6 +50,7 @@ Include:
 ## Security improvements in v0.36.3
 
 - **Changing a chat's or topic's project needs a group admin** ([#1588](https://github.com/littlebearapps/untether/issues/1588)). `/ctx set`, `/ctx clear` and `/topic` are admin-only in groups, and a project directive from anyone else no longer rebinds the topic.
+- **Cron and webhook runs can't schedule a loop** ([#1576](https://github.com/littlebearapps/untether/issues/1576)). With Loop mode on, a Claude run started by a cron or webhook used to be able to register a loop through `CronCreate` or `ScheduleWakeup`; its iterations then ran as attended runs in the chat's own permission mode, without the trigger's limits. Untether now refuses to schedule anything from an unattended run and tells the model so.
 - **Tracebacks no longer print local variables** ([#1579](https://github.com/littlebearapps/untether/issues/1579)). The console log's error tracebacks used to show each frame's locals, so a failed `/usage` call could write the Claude Code OAuth token to the log. Tracebacks are now plain, redacted like every other log field, and indented so they can't imitate a log line.
 
 ## Security improvements in v0.36.2

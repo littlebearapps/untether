@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -144,7 +145,7 @@ def resolve_file_put_paths(
                 None,
                 _path_access_error("put", base_dir, check, kind="upload"),
             )
-        if check.target.exists() and not check.target.is_dir():
+        if os.path.exists(check.target) and not check.target.is_dir():
             return None, None, "upload path is a file."
         return base_dir, None, None
     rel_path = normalize_relative_path(path_value)
@@ -318,7 +319,9 @@ async def _save_document_payload(
     # requested path unless an in-root symlink was followed.
     resolved_path = check.rel
     existing: Path | None = None
-    if target.exists():
+    # ``os.path.exists``: ``Path.exists`` raises ENAMETOOLONG on 3.12/3.13 and
+    # took the bot down (#1578).
+    if os.path.exists(target):
         if target.is_dir():
             return _FilePutResult(
                 name=name,
@@ -342,6 +345,12 @@ async def _save_document_payload(
                     error=f"path denied by rule: `{deny_rule}`",
                 )
             name = target.name
+    # 255 bytes is NAME_MAX on Linux and macOS filesystems; refuse before the
+    # download (the ``_N`` suffix above can push a name over it too).
+    if any(len(os.fsencode(part)) > 255 for part in target.parts):
+        return _FilePutResult(
+            name=name, rel_path=None, size=None, error="file name is too long."
+        )
     payload = await cfg.bot.download_file(file_path)
     if payload is None:
         return _FilePutResult(
@@ -691,7 +700,7 @@ async def _handle_file_get(
         await reply(text=_path_access_error("get", rel_path, check, kind="download"))
         return
     target = check.target
-    if not target.exists():
+    if not os.path.exists(target):  # never raises, unlike Path.exists (#1578)
         await reply(text="file does not exist.")
         return
     if target.is_dir():

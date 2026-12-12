@@ -3989,6 +3989,14 @@ async def run_main_loop(
                 async def _run() -> None:
                     try:
                         await handler(*args)
+                    except Exception as exc:  # noqa: BLE001
+                        # #1578: one upload must never cancel the main task
+                        # group (and with it every run in every chat).
+                        logger.error(
+                            "file_transfer.upload_failed",
+                            error=str(exc),
+                            error_type=type(exc).__name__,
+                        )
                     finally:
                         uploads_in_flight.discard(done)
                         done.set()

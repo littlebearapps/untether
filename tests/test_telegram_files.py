@@ -703,3 +703,17 @@ def test_check_path_access_raw_path_resolved_with_os_semantics(
     assert check.ok
     # The kernel follows ``link`` before ``..``: sub/x.txt, not the root x.txt.
     assert check.rel == Path("sub/x.txt")
+
+
+# #1578 — over-long and NUL-bearing names never raise out of the helpers
+
+
+def test_check_path_access_nul_byte_is_unresolvable(tmp_path: Path) -> None:
+    check = tg_files.check_path_access(tmp_path, Path("a\x00b.txt"), _DEFAULT_GLOBS)
+    assert check.reason == "unresolvable"
+
+
+def test_write_bytes_atomic_removes_temp_file_on_failure(tmp_path: Path) -> None:
+    with pytest.raises(OSError, match="too long"):
+        tg_files.write_bytes_atomic(tmp_path / ("a" * 300), b"x")
+    assert list(tmp_path.iterdir()) == []
