@@ -47,6 +47,10 @@ Include:
 - Bot token management — token security is the operator's responsibility
 - Issues requiring physical access to the host machine
 
+## Security improvements in v0.36.3
+
+- **State files are private** ([#1595](https://github.com/littlebearapps/untether/issues/1595)). The JSON state beside `untether.toml` (undelivered final answers, `/loop` prompts, session ids) is written `0600` in a `0700` folder whatever the service umask, and the config-permissions notice flags a readable state folder or file even when the config holds no secret.
+
 ## Security improvements in v0.36.2
 
 v0.36.2 tightens scheduled runs, secrets and engine environments, and adds Codex approvals on the app-server transport. Upgrade notes: [Upgrading to v0.36.2](docs/how-to/update.md#upgrading-to-v0362).

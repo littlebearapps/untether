@@ -68,7 +68,7 @@ Your Telegram bot token grants full control over the bot. Keep it safe:
 
 ```bash
 chmod 700 ~/.untether
-chmod 600 ~/.untether/untether.toml ~/.untether/untether.toml.bak*
+chmod 600 ~/.untether/untether.toml ~/.untether/untether.toml.bak* ~/.untether/*.json
 ```
 
 Untether writes `untether.toml` and its onboarding backup owner-only (`0600`, a new
@@ -78,6 +78,12 @@ it saves it. At startup, and on a reload that changes the finding, it logs WARNI
 the config holds a secret (the bot token or a webhook `secret`) and other local users
 can read it or its directory, or when a `untether.toml.bak*` backup is readable
 ([#1219](https://github.com/littlebearapps/untether/issues/1219)). Backups made by other tools can only be warned about.
+
+The state files beside the config (`*.json`: undelivered final answers, `/loop` prompts,
+session ids, costs) are owner-only too: each is written `0600` in a `0700` folder whatever
+the service umask, and an older readable file is tightened the next time Untether saves it.
+The same notice names the folder and `chmod 600 ~/.untether/*.json` when other users can
+read them, even with no secret in the config ([#1595](https://github.com/littlebearapps/untether/issues/1595)).
 
 - **Or keep the token out of the file**: set `UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN`
   in the service environment (for example a systemd `EnvironmentFile=` only you can
