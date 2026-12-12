@@ -161,12 +161,6 @@ class TriggerManager:
         }
         self._default_timezone = settings.default_timezone
         self._webhook_defaults = settings.webhook_defaults
-        # #1601: the applied webhooks' secret variables never reach an engine.
-        from ..utils.env_policy import set_withheld_secret_env
-
-        set_withheld_secret_env(
-            wh.secret_env for wh in settings.webhooks if wh.secret_env
-        )
 
         new_cron_ids = {c.id for c in self._crons}
         new_webhook_ids = {wh.id for wh in self._webhooks_by_path.values()}

@@ -478,6 +478,24 @@ class WebhookConfig(TriggerRunOptions):
         return self
 
 
+def withhold_trigger_secret_envs(raw_triggers: object) -> None:
+    """#1601: withhold every ``secret_env`` name in a raw ``[triggers]``
+    block from engines: valid or skipped entries, enabled or not. Called
+    wherever the block is read (start-up and every reload)."""
+    from ..utils.env_policy import withhold_secret_env
+
+    hooks = raw_triggers.get("webhooks") if isinstance(raw_triggers, dict) else None
+    if not isinstance(hooks, list):
+        return
+    withhold_secret_env(
+        name.strip()
+        for hook in hooks
+        if isinstance(hook, dict)
+        and isinstance(name := hook.get("secret_env"), str)
+        and name.strip()
+    )
+
+
 def _read_secret_file(raw_path: str) -> str:
     """#1219: a webhook secret from an owner-only regular file (stripped)."""
     path = Path(raw_path.strip()).expanduser()

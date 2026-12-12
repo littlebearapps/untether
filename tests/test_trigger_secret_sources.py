@@ -264,36 +264,25 @@ def withheld(monkeypatch: pytest.MonkeyPatch):
     from untether.utils import env_policy
 
     monkeypatch.setattr(env_policy, "_SECRET_ENV_NAMES", frozenset())
-    monkeypatch.setattr(env_policy, "_secret_env_warned", set())
     monkeypatch.setattr(env_policy, "load_env_extras", lambda: ((), ()))
     return env_policy
 
 
-def _settings_with(*names: str):
-    from untether.triggers.settings import parse_trigger_config
-
-    return parse_trigger_config(
-        {
-            "enabled": True,
-            "webhooks": [
-                _hook(id=f"h{i}", path=f"/hooks/h{i}", secret_env=name)
-                for i, name in enumerate(names)
-            ],
-        }
-    )
+def _raw(*hooks: dict[str, Any], enabled: bool = True) -> dict[str, Any]:
+    return {"enabled": enabled, "webhooks": list(hooks)}
 
 
-def test_1601_loaded_secret_env_is_withheld_from_engines(
+def test_1601_secret_env_is_withheld_from_engines(
     monkeypatch: pytest.MonkeyPatch, withheld
 ) -> None:
     from untether.context import RunContext
-    from untether.triggers.manager import TriggerManager
+    from untether.triggers.settings import withhold_trigger_secret_envs
     from untether.utils.env_policy import apply_run_env, filtered_env, is_allowed
 
     monkeypatch.setenv("UNTETHER_GH_SECRET", SECRET)
     assert is_allowed("UNTETHER_GH_SECRET")  # the UNTETHER_ prefix passes
     with capture_logs() as logs:
-        TriggerManager(_settings_with("UNTETHER_GH_SECRET"))
+        withhold_trigger_secret_envs(_raw(_hook(secret_env="UNTETHER_GH_SECRET")))
     (warn,) = [e for e in logs if e["event"] == "env_policy.secret_env_allowlisted"]
     assert warn["name"] == "UNTETHER_GH_SECRET" and SECRET not in str(warn)
     assert warn["via"] == "built-in allowlist"
@@ -310,48 +299,62 @@ def test_1601_loaded_secret_env_is_withheld_from_engines(
     assert SECRET not in run.values()
 
 
-def test_1601_withheld_set_follows_the_loaded_config(
-    monkeypatch: pytest.MonkeyPatch, withheld
-) -> None:
-    """Rebuilt on every apply (start, reload, triggers off), never from a
-    stray validation."""
-    from untether.triggers.manager import TriggerManager
+def test_1601_withheld_names_are_sticky(withheld) -> None:
+    """A reload that removes the webhook keeps its variable withheld (it is
+    still in Untether's environment) until the process restarts."""
+    from untether.triggers.settings import withhold_trigger_secret_envs
     from untether.utils.env_policy import is_allowed
 
-    monkeypatch.setenv("UNTETHER_A", SECRET)
-    monkeypatch.setenv("UNTETHER_B", SECRET)
-    WebhookConfig.model_validate(_hook(secret_env="UNTETHER_A"))
-    assert is_allowed("UNTETHER_A")  # validation alone withholds nothing
+    withhold_trigger_secret_envs(_raw(_hook(secret_env="UNTETHER_A")))
+    withhold_trigger_secret_envs(_raw(_hook(secret_env="UNTETHER_B")))  # reload
+    withhold_trigger_secret_envs(None)  # [triggers] removed
+    assert not is_allowed("UNTETHER_A") and not is_allowed("UNTETHER_B")
 
-    manager = TriggerManager(_settings_with("UNTETHER_A"))
-    assert not is_allowed("UNTETHER_A")
-    manager.update(_settings_with("UNTETHER_B"))  # reload: A's webhook removed
-    assert is_allowed("UNTETHER_A") and not is_allowed("UNTETHER_B")
-    manager.disable()
-    assert is_allowed("UNTETHER_B")
+
+def test_1601_skipped_entries_and_disabled_triggers_are_withheld(withheld) -> None:
+    from untether.triggers.settings import withhold_trigger_secret_envs
+    from untether.utils.env_policy import is_allowed
+
+    # An invalid entry (bad auth value, unset variable) is skipped at parse,
+    # but its variable may still be set: withhold it anyway.
+    withhold_trigger_secret_envs(
+        _raw(_hook(id="bad", auth="nope", secret_env="UNTETHER_BAD"))
+    )
+    withhold_trigger_secret_envs(_raw(_hook(secret_env="UNTETHER_OFF"), enabled=False))
+    assert not is_allowed("UNTETHER_BAD") and not is_allowed("UNTETHER_OFF")
+    # Validation alone withholds nothing.
+    assert is_allowed("UNTETHER_ELSEWHERE")
 
 
 def test_1601_warns_when_env_extra_allow_names_the_secret(
     monkeypatch: pytest.MonkeyPatch, withheld
 ) -> None:
-    from untether.triggers.manager import TriggerManager
+    from untether.triggers.settings import withhold_trigger_secret_envs
 
-    monkeypatch.setenv("GH_HOOK_SECRET", SECRET)
     monkeypatch.setattr(withheld, "load_env_extras", lambda: (("GH_HOOK_SECRET",), ()))
+    raw = _raw(_hook(secret_env="GH_HOOK_SECRET"))
     with capture_logs() as logs:
-        TriggerManager(_settings_with("GH_HOOK_SECRET"))
-        TriggerManager(_settings_with("GH_HOOK_SECRET"))  # once per name
+        withhold_trigger_secret_envs(raw)
+        withhold_trigger_secret_envs(raw)  # once per name
     (warn,) = [e for e in logs if e["event"] == "env_policy.secret_env_allowlisted"]
     assert warn["via"] == "env_extra_allow"
 
 
-def test_1601_unlisted_secret_env_logs_nothing(
-    monkeypatch: pytest.MonkeyPatch, withheld
-) -> None:
-    from untether.triggers.manager import TriggerManager
+def test_1601_unlisted_secret_env_logs_nothing(withheld) -> None:
+    from untether.triggers.settings import withhold_trigger_secret_envs
 
-    monkeypatch.setenv("GH_HOOK_SECRET", SECRET)
     with capture_logs() as logs:
-        TriggerManager(_settings_with("GH_HOOK_SECRET"))
+        withhold_trigger_secret_envs(_raw(_hook(secret_env="GH_HOOK_SECRET")))
     assert not [e for e in logs if e["event"] == "env_policy.secret_env_allowlisted"]
     assert "GH_HOOK_SECRET" in withheld._SECRET_ENV_NAMES
+
+
+def test_1601_loop_withholds_at_startup_and_on_every_reload() -> None:
+    """Both places the raw [triggers] block is read call the withholder,
+    whatever ``enabled`` says."""
+    import inspect
+
+    from untether.telegram import loop
+
+    source = inspect.getsource(loop)
+    assert source.count("withhold_trigger_secret_envs(") == 2

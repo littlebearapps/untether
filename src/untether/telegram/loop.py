@@ -2638,6 +2638,11 @@ async def run_main_loop(
                     from ..config import read_config
 
                     raw_triggers = read_config(reload.config_path).get("triggers")
+                    # #1601: sticky, so a removed webhook's variable stays
+                    # withheld while it is still in the environment.
+                    from ..triggers.settings import withhold_trigger_secret_envs
+
+                    withhold_trigger_secret_envs(raw_triggers)
                 except (ConfigError, ValueError, TypeError, OSError) as exc:
                     triggers_read_error = exc
                 triggers_enabled_now = isinstance(raw_triggers, dict) and bool(
@@ -3270,6 +3275,10 @@ async def run_main_loop(
             )
 
             # --- Trigger system (webhooks + cron) ---
+            # #1601: before any engine runs, whatever [triggers] enabled says.
+            from ..triggers.settings import withhold_trigger_secret_envs
+
+            withhold_trigger_secret_envs(cfg.trigger_config)
             trigger_manager: TriggerManager | None = None
             if cfg.trigger_config and cfg.trigger_config.get("enabled"):
                 from ..config_reload_notification import (
