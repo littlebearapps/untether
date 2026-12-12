@@ -223,7 +223,11 @@ async def _admin_gate_refusal(
     hook = getattr(backend, "admin_gate", None)
     if hook is None:
         return None
-    from .overrides import PermissionDecision, check_admin_or_private_ids
+    from .overrides import (
+        HOST_ADMIN_DENIED,
+        PermissionDecision,
+        check_admin_or_private_ids,
+    )
 
     failed_text = _ADMIN_GATE_UNAVAILABLE
     try:
@@ -231,15 +235,29 @@ async def _admin_gate_refusal(
         if gate is None:
             return None
         failed_text = gate.failed_member
-        decision = await check_admin_or_private_ids(
-            cfg,
-            chat_id=chat_id,
-            sender_id=sender_id,
-            is_private=is_private,
-            missing_sender=gate.missing_sender,
-            failed_member=gate.failed_member,
-            denied=gate.denied,
-        )
+        if gate.host_wide and cfg.admin_user_ids:
+            # #1589: the host's operators decide, in every chat.
+            decision = (
+                PermissionDecision(allowed=True)
+                if sender_id in cfg.admin_user_ids
+                else PermissionDecision(
+                    allowed=False,
+                    error_text=HOST_ADMIN_DENIED,
+                    reason="not_host_admin",
+                )
+            )
+        elif not gate.group_admin:
+            return None
+        else:
+            decision = await check_admin_or_private_ids(
+                cfg,
+                chat_id=chat_id,
+                sender_id=sender_id,
+                is_private=is_private,
+                missing_sender=gate.missing_sender,
+                failed_member=gate.failed_member,
+                denied=gate.denied,
+            )
     except Exception as exc:  # noqa: BLE001 — fail closed, never fail open
         logger.warning(
             "command.admin_check_failed",
@@ -484,6 +502,27 @@ async def _dispatch_callback(
                 callback_query_id, text="Not authorised"
             )
         return
+
+    # #1133: opt-in approver list, before the early answer for the same
+    # reason as #388 below. Applies to runs with no originator too.
+    if cfg.approver_user_ids:
+        from ..approval_originator import APPROVER_COMMAND_IDS, NOT_APPROVER_TEXT
+
+        if (
+            command_id in APPROVER_COMMAND_IDS
+            and msg.sender_id not in cfg.approver_user_ids
+        ):
+            logger.warning(
+                "callback.not_approver",
+                chat_id=msg.chat_id,
+                command=command_id,
+                sender_id=msg.sender_id,
+            )
+            if callback_query_id is not None:
+                await cfg.bot.answer_callback_query(
+                    callback_query_id, text=NOT_APPROVER_TEXT
+                )
+            return
 
     # #388: opt-in "only the originator can approve". Checked before the
     # early answer, which reserves a claim and toasts "Approved".

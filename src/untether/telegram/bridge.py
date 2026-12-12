@@ -242,6 +242,9 @@ class TelegramBridgeConfig:
     approval_originator_only: bool = False
     # #1583: this bot's user id (token prefix; getMe's id when not given).
     bot_id: int | None = None
+    # #1589 / #1133: host operators and approvers; empty = no restriction.
+    admin_user_ids: tuple[int, ...] = ()
+    approver_user_ids: tuple[int, ...] = ()
     files: TelegramFilesSettings = field(default_factory=TelegramFilesSettings)
     chat_ids: tuple[int, ...] | None = None
     topics: TelegramTopicsSettings = field(default_factory=TelegramTopicsSettings)
@@ -277,6 +280,8 @@ class TelegramBridgeConfig:
         self.allowed_user_ids = tuple(settings.allowed_user_ids)
         self.allow_any_user = bool(settings.allow_any_user)
         self.approval_originator_only = bool(settings.approval_originator_only)
+        self.admin_user_ids = tuple(settings.admin_user_ids)
+        self.approver_user_ids = tuple(settings.approver_user_ids)
         self.files = settings.files
 
 

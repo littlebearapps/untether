@@ -757,6 +757,34 @@ async def _warn_config_permissions(
     await _notify_trigger_config_problem(cfg, format_config_permissions_notice(fixes))
 
 
+_ROLE_ID_KEYS = ("admin_user_ids", "approver_user_ids")
+
+
+async def _warn_role_ids_outside_allowlist(cfg: TelegramBridgeConfig) -> None:
+    """#1589 / #1133: a listed id that isn't in ``allowed_user_ids`` is dropped
+    before any role check, so a typo silently locks everyone out of those
+    actions. Warn (log + admin-DM notice). Quiet for an open bot."""
+    allowed = set(cfg.allowed_user_ids)
+    if not allowed:
+        return
+    missing = {
+        key: sorted(set(getattr(cfg, key)) - allowed)
+        for key in _ROLE_ID_KEYS
+        if set(getattr(cfg, key)) - allowed
+    }
+    if not missing:
+        return
+    logger.warning("config.role_ids_not_allowed", **missing)
+    lines = "\n".join(
+        f"- `{key}`: {', '.join(str(i) for i in ids)}" for key, ids in missing.items()
+    )
+    await _notify_trigger_config_problem(
+        cfg,
+        "⚠️ These ids aren't in `allowed_user_ids`, so Untether ignores them "
+        f"before checking any role:\n{lines}\nAdd them there or fix the id.",
+    )
+
+
 async def _notify_strict_webhook_changes(
     cfg: TelegramBridgeConfig,
     changes: Sequence[StrictWebhookChange],
@@ -2668,6 +2696,8 @@ async def run_main_loop(
                                 transport="telegram",
                                 keys=hot_keys,
                             )
+                            if {"allowed_user_ids", *_ROLE_ID_KEYS} & set(hot_keys):
+                                tg.start_soon(_warn_role_ids_outside_allowlist, cfg)
                             # #679: re-check the voice endpoint when a key
                             # that affects its SSRF verdict changed (log-only,
                             # background; the helper never raises and is a
@@ -4484,6 +4514,21 @@ async def run_main_loop(
                     from .commands.ask_question import send_next_ask_question_message
 
                     async def _ask_answer_refused(ask_request_id: str) -> bool:
+                        # #1133: with approver_user_ids set, only approvers.
+                        if (
+                            cfg.approver_user_ids
+                            and msg.sender_id not in cfg.approver_user_ids
+                        ):
+                            from .approval_originator import NOT_APPROVER_TEXT
+
+                            logger.warning(
+                                "ask_user_question.not_approver",
+                                chat_id=msg.chat_id,
+                                request_id=ask_request_id,
+                                sender_id=msg.sender_id,
+                            )
+                            await reply(text=NOT_APPROVER_TEXT)
+                            return True
                         # #388: with approval_originator_only on, only the
                         # user who started the run may answer its question.
                         if not cfg.approval_originator_only:
@@ -4634,6 +4679,7 @@ async def run_main_loop(
             # The only way to reach this hook with no allowlist is the explicit
             # `allow_any_user = true` opt-in — log it at INFO every boot so the
             # deviation stays visible in journalctl.
+            tg.start_soon(_warn_role_ids_outside_allowlist, cfg)
             if getattr(cfg, "allow_any_user", False) or not cfg.allowed_user_ids:
                 logger.info(
                     "security.allow_any_user",

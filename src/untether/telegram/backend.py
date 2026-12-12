@@ -429,6 +429,8 @@ class TelegramBackend(TransportBackend):
             allowed_user_ids=tuple(settings.allowed_user_ids),
             allow_any_user=settings.allow_any_user,
             approval_originator_only=settings.approval_originator_only,
+            admin_user_ids=tuple(settings.admin_user_ids),
+            approver_user_ids=tuple(settings.approver_user_ids),
             topics=settings.topics,
             files=settings.files,
             trigger_config=trigger_config,

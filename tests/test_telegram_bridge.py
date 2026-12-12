@@ -6705,6 +6705,52 @@ async def test_388_prompt_run_carries_sender_as_originator() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
+    ("approvers", "sender", "answered"),
+    [((2,), 1, False), ((2,), 2, True), ((), 1, True)],
+    ids=["non-approver-refused", "approver-answers", "no-list"],
+)
+async def test_1133_typed_ask_answer_approvers(
+    monkeypatch, approvers, sender, answered
+) -> None:
+    """#1133: with approver_user_ids set, a typed AskUserQuestion answer from
+    anyone else is refused with a reply, even on a run with no originator."""
+    from untether.runners import claude as claude_mod
+    from untether.telegram.approval_originator import NOT_APPROVER_TEXT
+
+    calls: list[tuple[str, str]] = []
+
+    async def _answer(request_id: str, text: str) -> bool:
+        calls.append((request_id, text))
+        return True
+
+    monkeypatch.setattr("untether.interactive.questions.answer_ask_question", _answer)
+    claude_mod._PENDING_ASK_REQUESTS["req-1133"] = (123, "Which one?")
+    claude_mod._REQUEST_TO_SESSION["req-1133"] = "sess-1133"
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg, transport = _388_loop_cfg(runner, originator_only=False)
+    cfg.approver_user_ids = approvers
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _388_msg("option B", sender)
+
+    try:
+        await run_main_loop(cfg, poller)
+    finally:
+        claude_mod._PENDING_ASK_REQUESTS.pop("req-1133", None)
+        claude_mod._REQUEST_TO_SESSION.pop("req-1133", None)
+
+    assert runner.calls == []
+    texts = [c["message"].text for c in transport.send_calls]
+    if answered:
+        assert calls == [("req-1133", "option B")]
+        assert NOT_APPROVER_TEXT not in texts
+    else:
+        assert calls == []
+        assert texts == [NOT_APPROVER_TEXT]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
     ("originator_only", "sender", "answered"),
     [(True, 1, False), (True, 2, True), (False, 1, True)],
     ids=["other-user-refused", "originator-answers", "setting-off"],

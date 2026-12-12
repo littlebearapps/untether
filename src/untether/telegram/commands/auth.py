@@ -41,6 +41,7 @@ _AUTH_ADMIN_GATE = AdminGate(
     missing_sender="cannot verify sender for /auth.",
     failed_member="failed to verify permissions for /auth.",
     denied="/auth codex is restricted to group admins.",
+    host_wide=True,  # #1589: admin_user_ids, when set, decides in every chat
 )
 _PRIVATE_ONLY_TEXT = (
     "\U0001f512 /auth codex posts a sign-in code, so run it in a private chat"

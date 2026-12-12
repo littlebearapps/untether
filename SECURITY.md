@@ -49,6 +49,7 @@ Include:
 
 ## Security improvements in v0.36.3
 
+- **Host operators and approvers for shared bots** ([#1589](https://github.com/littlebearapps/untether/issues/1589), [#1133](https://github.com/littlebearapps/untether/issues/1133)). Optional `admin_user_ids` limits `/restart`, `/auth codex` and pausing every trigger to the users you list, and `approver_user_ids` limits who can answer approvals and questions, scheduled runs included. Both are empty by default, which changes nothing.
 - **`/auth codex` only in a private chat** ([#1582](https://github.com/littlebearapps/untether/issues/1582)). The Codex sign-in code is never posted into a group, and the `codex login` process gets Codex's filtered environment.
 - **Replies route only from the bot's own messages** ([#1583](https://github.com/littlebearapps/untether/issues/1583)). A resume or `dir:` line in someone else's message can no longer send your reply to another project, branch or session.
 - **Changing a chat's or topic's project needs a group admin** ([#1588](https://github.com/littlebearapps/untether/issues/1588)). `/ctx set`, `/ctx clear` and `/topic` are admin-only in groups, and a project directive from anyone else no longer rebinds the topic.
