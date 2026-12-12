@@ -4627,8 +4627,10 @@ async def run_main_loop(
                     if len(state.seen_messages_order) > _SEEN_MESSAGES_LIMIT:
                         oldest = state.seen_messages_order.popleft()
                         state.seen_message_keys.discard(oldest)
-                if isinstance(update, TelegramIncomingMessage) and (
-                    addressed_to_other_bot(update.text, state.bot_username)
+                if (
+                    isinstance(update, TelegramIncomingMessage)
+                    and not update.is_private  # no other bot can get it there
+                    and addressed_to_other_bot(update.text, state.bot_username)
                 ):
                     # #1590: `/cmd@other_bot` (commands, /cancel, directives).
                     logger.debug(

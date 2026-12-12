@@ -6371,6 +6371,7 @@ async def test_1590_command_for_another_bot_is_ignored(
             reply_to_message_id=None,
             reply_to_text=None,
             sender_id=123,
+            chat_type="supergroup",
         )
 
     await run_main_loop(cfg, poller)
@@ -6398,6 +6399,7 @@ async def test_1590_cancel_and_directive_for_another_bot_are_ignored(
             reply_to_message_id=None,
             reply_to_text=None,
             sender_id=123,
+            chat_type="supergroup",
         )
 
     await run_main_loop(cfg, poller)
@@ -6415,6 +6417,67 @@ def test_1590_addressed_to_other_bot() -> None:
     assert not addressed_to_other_bot("/config pm:x", "this_bot")
     assert not addressed_to_other_bot("hello @other_bot", "this_bot")
     assert not addressed_to_other_bot("/config@dev_bot", None)  # username unknown
+    # Review follow-up: only Telegram's command grammar, never a path prompt.
+    assert not addressed_to_other_bot(
+        "/node_modules/@types/node/index.d.ts fails to resolve", "this_bot"
+    )
+    assert not addressed_to_other_bot("/home/me/.npm/_cacache@2/x is huge", "this_bot")
+    assert not addressed_to_other_bot("/cmd@bot", "this_bot")  # name under 5 chars
+    assert addressed_to_other_bot("/cmd@other_bot\nmore lines", "this_bot")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/node_modules/@types/node/index.d.ts fails to resolve",
+        "/home/me/.npm/_cacache@2/x is huge",
+    ],
+)
+async def test_1590_path_prompts_still_reach_the_engine(text: str) -> None:
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(FakeTransport(), runner)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text=text,
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="supergroup",
+        )
+
+    await run_main_loop(cfg, poller)
+
+    assert len(runner.calls) == 1
+    assert text in runner.calls[0][0]
+
+
+@pytest.mark.anyio
+async def test_1590_private_chat_is_never_filtered() -> None:
+    """No other bot can receive a private chat's message, so `/codex@x` there
+    is still handled (as before)."""
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(FakeTransport(), runner)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text="/codex@other_bot do it",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+        )
+
+    await run_main_loop(cfg, poller)
+
+    assert len(runner.calls) == 1
 
 
 def _388_loop_cfg(runner: ScriptRunner, *, originator_only: bool):
