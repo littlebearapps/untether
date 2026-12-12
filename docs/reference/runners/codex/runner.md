@@ -134,7 +134,7 @@ Native-first record (codex-cli 0.170.0, 2026-11-18): Codex's `shell_environment_
 commands see (not the Codex process, hooks or `notify`), and its default `inherit = "all"` keeps KEY/SECRET/TOKEN
 names. Untether doesn't override it with `-c`; it stays the user's second layer, and Untether's filter only limits what
 Untether hands to Codex, as for Claude, Pi and Antigravity. The spawn environment is Untether's own cross-engine
-surface. `/auth codex`'s `codex login` gets the same filtered env ([#1582](https://github.com/littlebearapps/untether/issues/1582)).
+surface. `/auth codex`'s `codex login` and `/stats auth`'s `codex login status` get the same filtered env ([#1582](https://github.com/littlebearapps/untether/issues/1582)).
 Not covered: the `codex --version` and schema-probe calls still inherit the full env (they run no model or tools; see
 [#375](https://github.com/littlebearapps/untether/issues/375)).
 
