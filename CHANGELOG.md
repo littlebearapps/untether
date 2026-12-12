@@ -4,6 +4,7 @@
 
 ### fixes
 
+- **security(claude):** `--allow-account-switch` (new in Claude Code 2.1.346: a resumed session may continue under another account than the one that started it) is refused in `[engines.claude] extra_args`, since Untether resumes session ids that can come from a chat and never needs it for its own sessions; the CLI flag snapshot and probed version are updated to 2.1.346 [#1639](https://github.com/littlebearapps/untether/issues/1639)
 - CI: Dependabot auto-merge now checks the PR author instead of the run's actor and merges only updates Dependabot classes as patch or minor, in every ecosystem; GitHub Actions majors and non-semver updates wait for a manual review, and GitHub Actions updates get the same 7-day cooldown as Python ones. The release-validation job passes the base branch name through `env:` [#1603](https://github.com/littlebearapps/untether/issues/1603)
 - Release: the PyPI publish job now runs only from a `v*` tag, and the release build refuses a commit that is not on `master`, so a manual run of the release workflow on a branch, or a tag pushed on an unreviewed commit, can no longer publish [#1580](https://github.com/littlebearapps/untether/issues/1580)
 - Release scripts: `scripts/fleet-rollout.sh`, `scripts/fleet-rollback.sh` and `scripts/staging.sh` install the rc wheel without cross-index dependency resolution. Only the rc wheel is downloaded from TestPyPI (no dependencies), then installed from that file with every dependency coming from PyPI alone [#1604](https://github.com/littlebearapps/untether/issues/1604)
