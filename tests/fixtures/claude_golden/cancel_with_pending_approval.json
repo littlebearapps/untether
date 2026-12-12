@@ -390,10 +390,16 @@
     "request_to_channel": {
      "req-bash-1": "<removed>"
     },
+    "request_to_input": {
+     "req-bash-1": "<removed>"
+    },
     "request_to_originator": {
      "req-bash-1": "<removed>"
     },
     "request_to_session": {
+     "req-bash-1": "<removed>"
+    },
+    "request_to_tool_name": {
      "req-bash-1": "<removed>"
     },
     "session_bg_state": [],

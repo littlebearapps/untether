@@ -5298,3 +5298,43 @@ async def test_1411_ia_extras_retire_after_write(
     result = ControlSendResult(status=ControlRequestStatus.PENDING, sent=False)
     await claude_control.IaControlCommand().handle(_ctx_1411(f"{action}:rq-ia"))
     assert retired == []
+
+
+def test_1305_session_cleanup_drops_pending_tool_input() -> None:
+    """#1305: a session that ends with a card pending leaves no tool input
+    (a whole Write payload) or tool name behind."""
+    from untether.runners import claude as claude_mod
+
+    state, factory = _make_state_with_session("sess-1305")
+    state.prompting_mode = True
+    translate_claude_event(
+        _can_use_tool_event(
+            "r-write", "Write", file_path="a.txt", content="x" * 100_000
+        ),
+        title="claude",
+        state=state,
+        factory=factory,
+    )
+    assert "r-write" in claude_mod._REQUEST_TO_INPUT
+    claude_mod._cleanup_session_registries("sess-1305")
+    assert "r-write" not in claude_mod._REQUEST_TO_INPUT
+    assert "r-write" not in claude_mod._REQUEST_TO_TOOL_NAME
+
+
+def test_1305_cli_cancel_of_queued_auto_approve_drops_input() -> None:
+    """#1305: a CLI cancel of a queued auto-approve drops its stored input."""
+    from untether.runners import claude as claude_mod
+
+    state, factory = _plan_approved_state("sess-1305b")
+    translate_claude_event(
+        _can_use_tool_event("r-auto", "Grep", pattern="secret"),
+        title="claude",
+        state=state,
+        factory=factory,
+    )
+    assert "r-auto" in state.auto_approve_queue
+    assert "r-auto" in claude_mod._REQUEST_TO_INPUT
+    _translate_cancel(state, factory, "r-auto")
+    assert "r-auto" not in state.auto_approve_queue
+    assert "r-auto" not in claude_mod._REQUEST_TO_INPUT
+    assert "r-auto" not in claude_mod._REQUEST_TO_TOOL_NAME

@@ -805,8 +805,7 @@ def drop_session(session_key: str) -> list[str]:
 
     Runs the :func:`on_session_dropped` callbacks, then removes every pending
     request of the session with its chat binding, originator, in-flight
-    claim, cancelled-during-write mark and question state (and, for a
-    request registered with its own responder, its input and tool name).
+    claim, cancelled-during-write mark, question state, input and tool name.
     Idempotent. Returns the labels for the cleanup log, in that order.
     """
     from .questions import _ASK_QUESTION_FLOWS, _PENDING_ASK_REQUESTS
@@ -826,11 +825,10 @@ def drop_session(session_key: str) -> list[str]:
         _INFLIGHT_CONTROL_RESPONSES.pop(k, None)
         _CANCELLED_DURING_WRITE.discard(k)  # #684
         _REQUEST_META.pop(k, None)
-        if _REQUEST_TO_RESPONDER.pop(k, None) is not None:
-            # Only for a request with its own responder: Claude's session
-            # cleanup has always left the input / tool-name entries alone.
-            _REQUEST_TO_INPUT.pop(k, None)
-            _REQUEST_TO_TOOL_NAME.pop(k, None)
+        _REQUEST_TO_RESPONDER.pop(k, None)
+        # #1305: nothing can answer it now; a Write input is a whole file.
+        _REQUEST_TO_INPUT.pop(k, None)
+        _REQUEST_TO_TOOL_NAME.pop(k, None)
         # Also clean up any pending ask requests and flows for stale requests
         _PENDING_ASK_REQUESTS.pop(k, None)
         _ASK_QUESTION_FLOWS.pop(k, None)
