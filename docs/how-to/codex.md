@@ -47,6 +47,10 @@ Codex signs in through its own CLI, and Untether never sees your password or tok
   open the link on any device and enter the code. Use this when the host's sign-in has expired and you're away
   from a terminal. Only one sign-in can run at a time. Send it in a private chat with the bot: in a group Untether
   refuses, because anyone who reads the code could redeem it and take over the host's Codex sign-in.
+  If Codex is already signed in, Untether asks first: Codex deletes the current sign-in as soon as the flow starts,
+  for every chat and instance on the host. Send `/auth codex confirm` to go ahead. Untether keeps a private copy of
+  `auth.json` and puts it back if the new sign-in doesn't finish (it fails, times out or is stopped); if the bot
+  restarts mid-flow, the next `/auth codex` puts it back.
 - **API key.** Codex reads `CODEX_API_KEY` (and its other `CODEX_*` settings) from Untether's environment. Untether
   passes Codex only an allowlist of environment variables: if your own Codex config reads a key under another name
   (a provider `env_key`, an MCP `env_vars` entry), add that name to `[security] env_extra_allow`.
