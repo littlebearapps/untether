@@ -1750,11 +1750,17 @@ async def test_handle_file_put_writes_file(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("name", "sent_name"),
+    [("hello.txt", "hello.txt"), ("in\u202efdp.exe", "in\ufffdfdp.exe")],
+    ids=["plain", "bidi"],
+)
 async def test_handle_file_get_sends_document_for_allowed_user(
-    tmp_path: Path,
+    tmp_path: Path, name: str, sent_name: str
 ) -> None:
+    # #1593 follow-up: a bidi control in the name can't disguise the document.
     payload = b"fetch"
-    target = tmp_path / "hello.txt"
+    target = tmp_path / name
     target.write_bytes(payload)
 
     transport = FakeTransport()
@@ -1800,10 +1806,10 @@ async def test_handle_file_get_sends_document_for_allowed_user(
         chat_type="supergroup",
     )
 
-    await _handle_file_get(cfg, msg, "/proj hello.txt", None, None)
+    await _handle_file_get(cfg, msg, f"/proj {name}", None, None)
 
     assert bot.document_calls
-    assert bot.document_calls[0]["filename"] == "hello.txt"
+    assert bot.document_calls[0]["filename"] == sent_name
     assert bot.document_calls[0]["content"] == payload
 
 
@@ -5105,7 +5111,11 @@ async def test_run_main_loop_prompts_with_different_reply_targets_run_separately
 
     await run_main_loop(cfg, poller)
 
-    prompts = sorted(call[0] for call in runner.calls)
+    # #1594: each run's preamble names its own outbox folder, so sort on
+    # the user text after the preamble, not the whole prompt.
+    prompts = sorted(
+        (call[0] for call in runner.calls), key=lambda p: p.rsplit("---", 1)[-1]
+    )
     assert len(prompts) == 2
     assert prompts[0].endswith("about that one")
     assert prompts[1].endswith("about this one")

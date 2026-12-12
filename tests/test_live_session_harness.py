@@ -1186,8 +1186,12 @@ async def test_991_delivery_timeout_keeps_notices_and_turn_files(
     from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
     _watchdog(monkeypatch, post_result_bg_max_hold=1.5)
-    outbox = tmp_path / ".untether-outbox"
-    outbox.mkdir()
+    from untether.telegram import outbox_delivery
+
+    # #1594: pin the run's outbox folder so the test can write into it.
+    monkeypatch.setattr(outbox_delivery, "run_outbox_subdir", lambda *_a: "run-t")
+    outbox = tmp_path / ".untether-outbox" / "run-t"
+    outbox.mkdir(parents=True)
     (outbox / "turn-file.md").write_text("turn file", encoding="utf-8")
     transport = _StallAfterAnswerTransport("waiting")
 
@@ -1240,3 +1244,40 @@ async def test_991_delivery_timeout_still_opens_the_status_message(
     report = next(i for i, (_, text) in enumerate(kinds) if "REPORT: all good" in text)
     # Opened while the agent was still running, before its wake turn's report.
     assert status[0] < report
+
+
+async def test_1591_live_session_owned_before_the_bridge_sees_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review: the runner records the run's chat and topic when it registers
+    the live session, so no steer can reach it unowned in the gap before
+    the bridge handles the StartedEvent."""
+    from untether import live_sessions
+    from untether import runner_bridge as bridge_mod
+    from untether.utils.paths import (
+        reset_run_channel_id,
+        reset_run_thread_id,
+        set_run_channel_id,
+        set_run_thread_id,
+    )
+
+    _watchdog(monkeypatch)
+    monkeypatch.setattr(bridge_mod, "record_session_owner", lambda *a, **k: None)
+    seen: list[Any] = []
+
+    def spy(*args: Any) -> None:
+        seen.append((args, args[1] in claude_mod._LIVE_SESSIONS))
+        real(*args)
+
+    real = live_sessions.record_session_owner
+    monkeypatch.setattr(claude_mod, "record_session_owner", spy)
+    chat_token = set_run_channel_id(-100555)
+    thread_token = set_run_thread_id(42)
+    try:
+        await _drive("bg_bash_wake")
+    finally:
+        reset_run_thread_id(thread_token)
+        reset_run_channel_id(chat_token)
+    ((args, registered),) = seen
+    assert args[2:] == (-100555, 42) and registered is False
+    assert live_sessions._SESSION_OWNER[("claude", args[1])] == (-100555, 42)

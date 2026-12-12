@@ -17,6 +17,7 @@ from ...transport import RenderedMessage
 from ...utils.paths import get_run_base_dir
 from ..files import PathAccess, check_path_access
 from ..render import render_markdown
+from ..reply_context import neutralise_controls
 
 logger = get_logger(__name__)
 
@@ -259,7 +260,8 @@ def _format_listing(
     registered for *chat_id* only (#210).
     """
     rel = dirpath.relative_to(root)
-    rel_display = str(rel) if str(rel) != "." else "/"
+    # #1593: project file names are untrusted; no bidi tricks in labels.
+    rel_display = neutralise_controls(str(rel)) if str(rel) != "." else "/"
 
     text_lines = [f"📁 {rel_display}"]
 
@@ -282,7 +284,10 @@ def _format_listing(
             continue
         pid = _register_path(chat_id, str(d.path))
         dir_buttons.append(
-            {"text": f"📂 {d.name}/", "callback_data": f"browse:d:{pid}"}
+            {
+                "text": f"📂 {neutralise_controls(d.name)}/",
+                "callback_data": f"browse:d:{pid}",
+            }
         )
         shown += 1
     # Pack dir buttons 2 per row
@@ -300,7 +305,10 @@ def _format_listing(
             size_str = "?"
         pid = _register_path(chat_id, str(f.path))
         file_buttons.append(
-            {"text": f"📄 {f.name} ({size_str})", "callback_data": f"browse:f:{pid}"}
+            {
+                "text": f"📄 {neutralise_controls(f.name)} ({size_str})",
+                "callback_data": f"browse:f:{pid}",
+            }
         )
         shown += 1
     # Pack file buttons 2 per row
@@ -497,7 +505,9 @@ class BrowseCommand:
         # The fence outruns any backtick run in the file, so an inner fence
         # can't close the block (#1409); the path keeps its last 200 chars.
         fence = backtick_fence(preview, minimum=3)
-        shown = format_changed_file_path(str(filepath), base_dir=root, width=200)
+        shown = neutralise_controls(
+            format_changed_file_path(str(filepath), base_dir=root, width=200)
+        )
         text, entities = render_markdown(
             f"📄 {shown}\n\n{fence}{lang}\n{preview}\n{fence}"
         )

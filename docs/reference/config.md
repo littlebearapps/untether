@@ -2,7 +2,7 @@
 
 Untether reads configuration from `~/.untether/untether.toml` (or `--config-path`, then `UNTETHER_CONFIG_PATH`).
 
-The file holds your bot token, so Untether writes it and its backups owner-only (`0600`). When it finds the file, a backup or the folder readable by other users, it sends the admins one notice with the `chmod` commands to fix it ([#1219](https://github.com/littlebearapps/untether/issues/1219)).
+The file holds your bot token, so Untether writes it and its backups owner-only (`0600`). The state files Untether keeps beside it (`*.json`) are `0600` in a `0700` folder too ([#1595](https://github.com/littlebearapps/untether/issues/1595)). When it finds the file, a backup, a state file or the folder readable by other users, it sends the admins one notice with the `chmod` commands to fix it ([#1219](https://github.com/littlebearapps/untether/issues/1219)).
 
 If you expect to edit config while Untether is running, set:
 
@@ -155,13 +155,13 @@ When `allowed_user_ids` is set, updates without a sender id (for example, some c
 | `auto_put_mode` | `"upload"`\|`"prompt"` | `"upload"` | Whether uploads also start a run. |
 | `uploads_dir` | string | `"incoming"` | Relative path inside the repo/worktree. |
 | `allowed_user_ids` | int[] | `[]` | Allowed senders for file transfer; empty allows private chats (group usage requires admin). |
-| `deny_globs` | string[] | see below | Glob denylist for `/file put` / `/file get`, `/browse` and the outbox. `**` matches any number of directories, including none, so `**/*.pem` also denies a root-level `key.pem`, and `**/.env.*` a root-level `.env.example` ([#831](https://github.com/littlebearapps/untether/issues/831)). A bare name such as `.env` matches at any depth. Setting the key **replaces** the whole default list. |
-| `outbox_enabled` | bool | `true` | Enable agent-initiated file delivery via `.untether-outbox/`. Requires `enabled = true`. |
+| `deny_globs` | string[] | see below | Glob denylist for `/file put` / `/file get`, `/browse` and the outbox. `**` matches any number of directories, including none, so `**/*.pem` also denies a root-level `key.pem`, and `**/.env.*` a root-level `.env.example` ([#831](https://github.com/littlebearapps/untether/issues/831)). A bare name such as `.env` matches at any depth. Matching ignores case ([#1592](https://github.com/littlebearapps/untether/issues/1592)). Setting the key **replaces** the whole default list; agent config files (`.claude/**`, `.mcp.json`, `CLAUDE.md`…) are a recommended addition, see [Security](../how-to/security.md#agent-configuration-files-recommended-addition). |
+| `outbox_enabled` | bool | `true` | Enable agent-initiated file delivery via `.untether-outbox/`. Each run writes to its own `run-<hash>/` folder inside it, named in the preamble; without the preamble the flat outbox is used, and folders untouched for 7 days are removed ([#1594](https://github.com/littlebearapps/untether/issues/1594)). Requires `enabled = true`. |
 | `outbox_dir` | string | `".untether-outbox"` | Relative outbox directory name (must not be absolute or contain `..`). An outbox that resolves outside the project, including through a symlinked path component, is never scanned or archived (`outbox.outside_root` warning, [#924](https://github.com/littlebearapps/untether/issues/924)). |
-| `outbox_max_files` | int (1–50) | `10` | Max files sent per delivery. Extra files are reported in a notice and moved to `.untether-outbox/.skipped/` (never sent with a later run) ([#924](https://github.com/littlebearapps/untether/issues/924)). |
-| `outbox_cleanup` | bool | `true` | Delete sent files and remove empty outbox directory after delivery. |
-| `outbox_notify_skipped` | bool | `true` | ([#524](https://github.com/littlebearapps/untether/issues/524)) Notify the user when a non-deliverable outbox entry (a subdirectory, or a deny-globbed / oversize file) is skipped and archived to `.untether-outbox/.skipped/`, rather than dropping it silently. |
-| `outbox_stale_policy` | `"archive"`\|`"send"` | `"archive"` | ([#924](https://github.com/littlebearapps/untether/issues/924)) Only entries written or copied into the outbox during the run (later of mtime/ctime, 5 s grace) are sent. `"archive"` moves older leftovers once to `.untether-outbox/.skipped/` with one notice; `"send"` is the old send-everything behaviour. Hot-reloads. |
+| `outbox_max_files` | int (1–50) | `10` | Max files sent per delivery. Extra files are reported in a notice and moved to the run folder's `.skipped/` (never sent with a later run) ([#924](https://github.com/littlebearapps/untether/issues/924)). |
+| `outbox_cleanup` | bool | `true` | Delete sent files and remove the run's empty outbox folder (and the empty outbox) after delivery. |
+| `outbox_notify_skipped` | bool | `true` | ([#524](https://github.com/littlebearapps/untether/issues/524)) Notify the user when a non-deliverable outbox entry (a subdirectory, or a deny-globbed / oversize file) is skipped and archived to the run folder's `.skipped/`, rather than dropping it silently. |
+| `outbox_stale_policy` | `"archive"`\|`"send"` | `"archive"` | ([#924](https://github.com/littlebearapps/untether/issues/924)) Only entries written or copied into the outbox during the run (later of mtime/ctime, 5 s grace) are sent. `"archive"` moves older leftovers once to the run folder's `.skipped/` with one notice; `"send"` is the old send-everything behaviour. Hot-reloads. |
 | `outbox_deliver_directories` | `"off"`\|`"zip"` | `"off"` | ([#628](https://github.com/littlebearapps/untether/issues/628)) When `"zip"`, a subdirectory an agent writes into the outbox (e.g. a `screenshots/` folder from a quality audit) is bundled into a single `<name>.zip` document and delivered, instead of only being archived. Recursive deny-globs, symlink pruning, and per-member / total-input / member-count / final-size caps all apply; anything that fails them falls back to the `.skipped/` archive. |
 
 Default `deny_globs`:
@@ -169,8 +169,10 @@ Default `deny_globs`:
 ```toml
 deny_globs = [
   ".git/**", ".env", "**/.env", "**/.env.*", ".envrc", "**/.envrc",
-  "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/.ssh/**",
-  "**/.netrc", "**/.npmrc", "**/.pypirc",
+  "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/id_ecdsa",
+  "**/id_dsa", "**/*.p12", "**/*.pfx", "**/.ssh/**",
+  "**/.netrc", "**/.npmrc", "**/.pypirc", "**/.dev.vars",
+  "**/.aws/credentials", "**/credentials.json", "**/.git-credentials", "**/.pgpass",
 ]
 ```
 

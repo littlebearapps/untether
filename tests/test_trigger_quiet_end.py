@@ -270,7 +270,9 @@ async def test_unattended_denial_is_never_quiet(journal_path) -> None:
 
 @pytest.mark.anyio
 async def test_outbox_file_is_never_quiet(journal_path, monkeypatch) -> None:
-    monkeypatch.setattr(bridge, "outbox_has_files", lambda cfg, since=None: True)
+    monkeypatch.setattr(
+        bridge, "outbox_has_files", lambda cfg, since=None, sub="": True
+    )
     transport = await _run(Return(answer="[quiet] nothing"))
     assert any("nothing" in t for t in _final_texts(transport))
     (line,) = _lines(journal_path)

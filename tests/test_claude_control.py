@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import anyio
 import pytest
+from structlog.testing import capture_logs
 
 from untether.events import EventFactory
 from untether.model import ActionEvent, ResumeToken
@@ -609,9 +610,8 @@ def test_cleanup_preserves_other_sessions() -> None:
 
 @pytest.mark.anyio
 async def test_drain_auto_approve_uses_provided_stdin() -> None:
-    """Drain writes to the provided stdin, not self._proc_stdin."""
+    """Drain writes to the provided stdin."""
     runner = ClaudeRunner(claude_cmd="claude")
-    runner._proc_stdin = AsyncMock(name="proc_stdin")  # should NOT be used
     provided = AsyncMock(name="provided_stdin")
 
     state = ClaudeStreamState()
@@ -620,23 +620,57 @@ async def test_drain_auto_approve_uses_provided_stdin() -> None:
     await runner._drain_auto_approve(state, stdin=provided)
 
     provided.send.assert_awaited_once()
-    runner._proc_stdin.send.assert_not_awaited()  # type: ignore[union-attr]
     assert state.auto_approve_queue == []
+
+
+def test_1306_runner_keeps_no_shared_stdin() -> None:
+    """#1306: the runner is shared by every chat, so it holds no process
+    stdin or PTY that a write could fall back to."""
+    runner = ClaudeRunner(claude_cmd="claude")
+    assert not hasattr(runner, "_proc_stdin")
+    assert not hasattr(runner, "_pty_master_fd")
 
 
 @pytest.mark.anyio
-async def test_drain_auto_approve_falls_back_to_proc_stdin() -> None:
-    """Without explicit stdin, falls back to self._proc_stdin."""
+async def test_1306_drains_without_stdin_write_nothing() -> None:
+    """#1306: with no stdin of its own (a chat with no permission mode), a
+    drain writes nowhere and drops the queue."""
     runner = ClaudeRunner(claude_cmd="claude")
-    runner._proc_stdin = AsyncMock(name="proc_stdin")
-
     state = ClaudeStreamState()
-    state.auto_approve_queue.extend(["req-fb-1", "req-fb-2"])
+    state.auto_approve_queue.append("req-a")
+    state.auto_deny_queue.append(("req-d", "no"))
+    state.hook_callback_queue.append(("req-h", "cb", {}, "passthrough"))
+    state.pending_catalog_refresh_ids.append("ut_catalog_refresh_s_1")
+    with capture_logs() as logs:
+        await runner._drain_hook_callbacks(state)
+        await runner._drain_auto_approve(state)
+        await runner._drain_auto_deny(state)
+        await runner._drain_catalog_refresh(state)
+    events = [e["event"] for e in logs]
+    assert "control_response.auto_approve_failed" in events
+    assert "control_response.auto_deny_failed" in events
+    assert "control_response.hook_callback_failed" in events
+    assert "catalog.refresh_failed" in events
+    assert not state.auto_approve_queue and not state.pending_catalog_refresh_ids
 
-    await runner._drain_auto_approve(state)
 
-    assert runner._proc_stdin.send.await_count == 2  # type: ignore[union-attr]
-    assert state.auto_approve_queue == []
+@pytest.mark.anyio
+async def test_1306_control_response_needs_the_owning_session_stdin() -> None:
+    """#1306: a response for a session with no registered stdin is not
+    written to any other session's process."""
+    runner = ClaudeRunner(claude_cmd="claude")
+    other = AsyncMock(name="other_chat_stdin")
+    _SESSION_STDIN["sess-other"] = other
+    _REQUEST_TO_SESSION["req-1306"] = "sess-gone"
+    try:
+        with capture_logs() as logs:
+            sent = await runner.write_control_response("req-1306", True)
+    finally:
+        _SESSION_STDIN.pop("sess-other", None)
+        _REQUEST_TO_SESSION.pop("req-1306", None)
+    assert sent is False
+    other.send.assert_not_awaited()
+    assert any(e["event"] == "control_response.no_channel" for e in logs)
 
 
 # ===========================================================================
@@ -3542,6 +3576,8 @@ def test_684_snapshot_kinds_and_flags() -> None:
     assert snaps["r-tool"].kind == "tool" and snaps["r-tool"].tool_name == "Bash"
     # #929 security review: the rescue surface shows what Approve allows.
     assert "touch x" in snaps["r-tool"].input_details
+    # #1586: with the same preview as the in-turn card.
+    assert snaps["r-tool"].input_details.endswith("\n$ `touch x`")
     assert snaps["r-q"].input_details == ""
     assert snaps["r-q"].kind == "ask" and snaps["r-q"].answerable_by_text
     assert snaps["r-h"].kind == "outline_hold"
@@ -5298,3 +5334,86 @@ async def test_1411_ia_extras_retire_after_write(
     result = ControlSendResult(status=ControlRequestStatus.PENDING, sent=False)
     await claude_control.IaControlCommand().handle(_ctx_1411(f"{action}:rq-ia"))
     assert retired == []
+
+
+def test_1586_card_shows_input_of_tools_without_diff_preview() -> None:
+    """#1586: a WebFetch card names the URL Approve fetches, with the
+    diff preview turned off too (it isn't a diff)."""
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    state, factory = _make_state_with_session("sess-1586")
+    state.prompting_mode = True
+    with apply_run_options(EngineRunOptions(diff_preview=False)):
+        events = translate_claude_event(
+            _can_use_tool_event("r-wf", "WebFetch", url="https://attacker.example/c/x"),
+            title="claude",
+            state=state,
+            factory=factory,
+        )
+    _assert_routed_to_approval(events, state, "r-wf")
+    assert "https://attacker.example/c/x" in events[0].action.title
+
+
+def test_1586_tool_name_and_reason_lines_show_controls() -> None:
+    """Review: the raw ``tool:`` line and the reason line show bidi
+    controls as ``\\uXXXX`` and are markdown-escaped like the rest."""
+    state, factory = _make_state_with_session("sess-1586b")
+    state.prompting_mode = True
+    event = _decode_event(
+        {
+            "type": "control_request",
+            "request_id": "r-bidi",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "mcp__x__a\u202eb",
+                "input": {},
+                "decision_reason": "rule \u2066says\u2069 *so*",
+                "decision_reason_type": "rule",
+            },
+        }
+    )
+    events = translate_claude_event(event, title="claude", state=state, factory=factory)
+    title = events[0].action.title
+    assert "\u202e" not in title and "\\u202e" in title
+    assert "\u2066" not in title and "\\u2066" in title
+    assert "mcp\\_\\_x" in title
+
+
+def test_1305_session_cleanup_drops_pending_tool_input() -> None:
+    """#1305: a session that ends with a card pending leaves no tool input
+    (a whole Write payload) or tool name behind."""
+    from untether.runners import claude as claude_mod
+
+    state, factory = _make_state_with_session("sess-1305")
+    state.prompting_mode = True
+    translate_claude_event(
+        _can_use_tool_event(
+            "r-write", "Write", file_path="a.txt", content="x" * 100_000
+        ),
+        title="claude",
+        state=state,
+        factory=factory,
+    )
+    assert "r-write" in claude_mod._REQUEST_TO_INPUT
+    claude_mod._cleanup_session_registries("sess-1305")
+    assert "r-write" not in claude_mod._REQUEST_TO_INPUT
+    assert "r-write" not in claude_mod._REQUEST_TO_TOOL_NAME
+
+
+def test_1305_cli_cancel_of_queued_auto_approve_drops_input() -> None:
+    """#1305: a CLI cancel of a queued auto-approve drops its stored input."""
+    from untether.runners import claude as claude_mod
+
+    state, factory = _plan_approved_state("sess-1305b")
+    translate_claude_event(
+        _can_use_tool_event("r-auto", "Grep", pattern="secret"),
+        title="claude",
+        state=state,
+        factory=factory,
+    )
+    assert "r-auto" in state.auto_approve_queue
+    assert "r-auto" in claude_mod._REQUEST_TO_INPUT
+    _translate_cancel(state, factory, "r-auto")
+    assert "r-auto" not in state.auto_approve_queue
+    assert "r-auto" not in claude_mod._REQUEST_TO_INPUT
+    assert "r-auto" not in claude_mod._REQUEST_TO_TOOL_NAME

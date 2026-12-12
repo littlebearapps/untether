@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from anyio import fail_after as anyio_fail_after
 
 from untether.telegram import outbox_delivery as od
 from untether.telegram.outbox_delivery import (
@@ -1206,3 +1207,245 @@ def test_924_nested_real_outbox_dir_still_works(tmp_path: Path) -> None:
         tmp_path, outbox_dir="out/box", send_after=cutoff, archive_before=cutoff
     )
     assert [n for n, _ in scan.stale] == ["old.md"]
+
+
+# -- #1593: read once through O_NOFOLLOW; no bidi tricks in names --
+
+
+async def _deliver_with_swap(tmp_path: Path, swap) -> tuple[list, od.OutboxResult]:
+    """Deliver ``a.txt`` then ``b.txt``; ``swap(b_path)`` runs after the scan,
+    while ``a.txt`` is being sent (a background process racing the delivery)."""
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "a.txt").write_text("first")
+    (outbox / "b.txt").write_text("innocent")
+    sent: list = []
+
+    async def send_file(chat, thread, name, data, reply, caption):
+        sent.append((name, data))
+        if name == "a.txt":
+            swap(outbox / "b.txt")
+
+    result = await deliver_outbox_files(
+        send_file=send_file,
+        channel_id=1,
+        thread_id=None,
+        reply_to_msg_id=None,
+        run_root=tmp_path,
+        outbox_dir=".untether-outbox",
+        deny_globs=DENY_GLOBS,
+        max_download_bytes=MAX_BYTES,
+        max_files=10,
+        cleanup=False,
+    )
+    return sent, result
+
+
+@pytest.mark.anyio
+async def test_deliver_refuses_symlink_swapped_in_after_scan(tmp_path: Path) -> None:
+    secret = tmp_path / "outside_secret.txt"
+    secret.write_text("HOST SECRET")
+
+    def swap(path: Path) -> None:
+        path.unlink()
+        path.symlink_to(secret)
+
+    sent, result = await _deliver_with_swap(tmp_path, swap)
+    assert [name for name, _ in sent] == ["a.txt"]
+    assert all(b"HOST SECRET" not in data for _, data in sent)
+    assert ("b.txt", "changed after the scan") in result.skipped
+
+
+@pytest.mark.anyio
+async def test_deliver_refuses_fifo_swapped_in_after_scan(tmp_path: Path) -> None:
+    def swap(path: Path) -> None:
+        path.unlink()
+        os.mkfifo(path)
+
+    with anyio_fail_after(10):  # a blocking read would hang here
+        sent, result = await _deliver_with_swap(tmp_path, swap)
+    assert [name for name, _ in sent] == ["a.txt"]
+    assert ("b.txt", "changed after the scan") in result.skipped
+
+
+@pytest.mark.anyio
+async def test_deliver_neutralises_bidi_in_file_name(tmp_path: Path) -> None:
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "invoice\u202efdp.exe").write_text("x")
+    send_file = AsyncMock()
+    await deliver_outbox_files(
+        send_file=send_file,
+        channel_id=1,
+        thread_id=None,
+        reply_to_msg_id=None,
+        run_root=tmp_path,
+        outbox_dir=".untether-outbox",
+        deny_globs=DENY_GLOBS,
+        max_download_bytes=MAX_BYTES,
+        max_files=10,
+        cleanup=False,
+    )
+    _, _, name, data, _, caption = send_file.call_args[0]
+    assert name == "invoice\ufffdfdp.exe"
+    assert "\u202e" not in caption
+    assert data == b"x"
+
+
+def test_read_outbox_file_bounds(tmp_path: Path) -> None:
+    f = tmp_path / "f.bin"
+    f.write_bytes(b"12345")
+    key = od._dir_key(tmp_path)
+    assert od._read_outbox_file(tmp_path, "f.bin", key, 5) == b"12345"
+    assert od._read_outbox_file(tmp_path, "f.bin", key, 4) is None  # over the cap
+    assert od._read_outbox_file(tmp_path, "f.bin", None, 5) is None  # no scan key
+    assert od._read_outbox_file(tmp_path, "f.bin", (0, 0), 5) is None  # other dir
+    f.write_bytes(b"")
+    assert od._read_outbox_file(tmp_path, "f.bin", key, 5) is None
+    assert od._read_outbox_file(tmp_path, "missing", key, 5) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("as_symlink", [True, False], ids=["symlink", "new-dir"])
+async def test_deliver_refuses_outbox_folder_swapped_after_scan(
+    tmp_path: Path, as_symlink: bool
+) -> None:
+    """#1593 follow-up: O_NOFOLLOW guards only the last path component, so
+    the outbox folder itself swapped after the scan (for a symlink to, or a
+    fresh directory holding, another ``b.txt``) must not be read or cleaned."""
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "b.txt").write_text("HOST SECRET")
+    (elsewhere / "a.txt").write_text("keep me")
+
+    def swap(path: Path) -> None:
+        outbox = path.parent
+        outbox.rename(outbox.with_name("moved-away"))
+        if as_symlink:
+            outbox.symlink_to(elsewhere, target_is_directory=True)
+        else:
+            outbox.mkdir()
+            (outbox / "b.txt").write_text("HOST SECRET")
+
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "a.txt").write_text("first")
+    (outbox / "b.txt").write_text("innocent")
+    sent: list = []
+
+    async def send_file(chat, thread, name, data, reply, caption):
+        sent.append((name, data))
+        if name == "a.txt":
+            swap(outbox / "b.txt")
+
+    result = await deliver_outbox_files(
+        send_file=send_file,
+        channel_id=1,
+        thread_id=None,
+        reply_to_msg_id=None,
+        run_root=tmp_path,
+        outbox_dir=".untether-outbox",
+        deny_globs=DENY_GLOBS,
+        max_download_bytes=MAX_BYTES,
+        max_files=10,
+        cleanup=True,
+    )
+    assert [name for name, _ in sent] == ["a.txt"]
+    assert ("b.txt", "changed after the scan") in result.skipped
+    # Cleanup never deletes through the swapped folder.
+    assert (elsewhere / "a.txt").read_text() == "keep me"
+
+
+# -- #1594: one outbox folder per run --
+
+
+def test_run_outbox_subdir_is_per_chat_topic_and_start() -> None:
+    a = od.run_outbox_subdir(1, None, 1000.0)
+    assert a == od.run_outbox_subdir(1, None, 1000.0)  # re-entries share it
+    assert a.startswith("run-") and len(a) == 16
+    others = {
+        od.run_outbox_subdir(2, None, 1000.0),
+        od.run_outbox_subdir(1, 7, 1000.0),
+        od.run_outbox_subdir(1, None, 1000.5),
+    }
+    assert a not in others and len(others) == 3
+
+
+def test_cleanup_removes_run_folder_then_empty_outbox(tmp_path: Path) -> None:
+    run = tmp_path / ".untether-outbox" / "run-a"
+    other = tmp_path / ".untether-outbox" / "run-b"
+    run.mkdir(parents=True)
+    other.mkdir()
+    f = run / "x.md"
+    f.write_text("x")
+    sent = [
+        od.OutboxFile(rel_path=Path(".untether-outbox/run-a/x.md"), abs_path=f, size=1)
+    ]
+    assert cleanup_outbox(tmp_path, ".untether-outbox/run-a", sent) is True
+    assert not run.exists() and other.exists()  # another run's folder stays
+    other.rmdir()
+    run.mkdir()
+    assert cleanup_outbox(tmp_path, ".untether-outbox/run-a", []) is True
+    assert not (tmp_path / ".untether-outbox").exists()
+
+
+def test_prune_old_run_folders(tmp_path: Path) -> None:
+    """#1594 (d): run folders older than 7 days go, except the current one;
+    other entries and recent folders stay."""
+    outbox = tmp_path / ".untether-outbox"
+    now = 10_000_000.0
+    old = now - 8 * 24 * 3600
+    for name in ("run-aaaaaaaaaaaa", "run-cccccccccccc", "keepme", "run-bbbbbbbbbbbb"):
+        (outbox / name).mkdir(parents=True)
+        (outbox / name / "f").write_text("x")
+    for name in ("run-aaaaaaaaaaaa", "run-cccccccccccc", "keepme"):
+        os.utime(outbox / name, (old, old))
+    os.utime(outbox / "run-bbbbbbbbbbbb", (now, now))
+    removed = od.prune_old_run_folders(
+        tmp_path, ".untether-outbox", keep="run-cccccccccccc", now=now
+    )
+    assert removed == ["run-aaaaaaaaaaaa"]
+    assert sorted(p.name for p in outbox.iterdir()) == [
+        "keepme",
+        "run-bbbbbbbbbbbb",
+        "run-cccccccccccc",
+    ]
+
+
+def test_count_outside_run_folder(tmp_path: Path) -> None:
+    """#1594 (c): top-level entries (not run folders) changed since the cutoff,
+    each counted once per run."""
+    outbox = tmp_path / ".untether-outbox"
+    (outbox / "run-aaaaaaaaaaaa").mkdir(parents=True)
+    (outbox / ".skipped").mkdir()
+    (outbox / "a.md").write_text("x")
+    (outbox / "b.md").write_text("x")
+    seen: set = set()
+    since = time.time() - 60
+    count = od.count_outside_run_folder
+    assert count(tmp_path, ".untether-outbox", since=since, seen=seen) == 2
+    assert count(tmp_path, ".untether-outbox", since=since, seen=seen) == 0
+    later = time.time() + 60
+    assert count(tmp_path, ".untether-outbox", since=later, seen=set()) == 0
+    assert count(tmp_path, ".missing", since=None, seen=set()) == 0
+
+
+def test_scan_ignores_run_folders(tmp_path: Path) -> None:
+    """#1594 review: run folders are never classified (sent, skipped, stale)
+    in a flat scan, like the ``.skipped`` graveyard."""
+    outbox = tmp_path / ".untether-outbox"
+    (outbox / "run-0123456789ab").mkdir(parents=True)
+    (outbox / "run-notahexname").mkdir()
+    (outbox / "a.md").write_text("x")
+    scan = od.classify_outbox(
+        tmp_path,
+        outbox_dir=".untether-outbox",
+        deny_globs=DENY_GLOBS,
+        max_download_bytes=MAX_BYTES,
+        max_files=10,
+        archive_before=time.time() + 3600,
+        send_after=time.time() + 3600,
+    )
+    stale = [name for name, _ in scan.stale]
+    assert "run-0123456789ab" not in stale
+    assert sorted(stale) == ["a.md", "run-notahexname"]

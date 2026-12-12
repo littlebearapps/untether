@@ -7,6 +7,7 @@ from unicodedata import category
 __all__ = [
     "REPLY_CONTEXT_MAX_CHARS",
     "append_reply_context",
+    "neutralise_controls",
     "strip_reply_routing_lines",
 ]
 
@@ -27,14 +28,20 @@ _BIDI_CONTROLS = frozenset(
 )
 
 
-def _normalise_reference(text: str) -> str:
-    normalised = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+def neutralise_controls(text: str, *, keep: str = "") -> str:
+    """Replace bidi and control characters (except *keep*) with U+FFFD, so
+    ``invoice<U+202E>fdp.exe`` can't display as ``invoiceexe.pdf`` (#904, #1593)."""
     return "".join(
         "�"
-        if char in _BIDI_CONTROLS or (char not in "\n\t" and category(char) == "Cc")
+        if char in _BIDI_CONTROLS or (char not in keep and category(char) == "Cc")
         else char
-        for char in normalised
+        for char in text
     )
+
+
+def _normalise_reference(text: str) -> str:
+    normalised = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return neutralise_controls(normalised, keep="\n\t")
 
 
 def _escape_bounded_reference(text: str, *, max_chars: int) -> str:

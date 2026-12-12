@@ -68,7 +68,7 @@ Your Telegram bot token grants full control over the bot. Keep it safe:
 
 ```bash
 chmod 700 ~/.untether
-chmod 600 ~/.untether/untether.toml ~/.untether/untether.toml.bak*
+chmod 600 ~/.untether/untether.toml ~/.untether/untether.toml.bak* ~/.untether/*.json
 ```
 
 Untether writes `untether.toml` and its onboarding backup owner-only (`0600`, a new
@@ -78,6 +78,12 @@ it saves it. At startup, and on a reload that changes the finding, it logs WARNI
 the config holds a secret (the bot token or a webhook `secret`) and other local users
 can read it or its directory, or when a `untether.toml.bak*` backup is readable
 ([#1219](https://github.com/littlebearapps/untether/issues/1219)). Backups made by other tools can only be warned about.
+
+The state files beside the config (`*.json`: undelivered final answers, `/loop` prompts,
+session ids, costs) are owner-only too: each is written `0600` in a `0700` folder whatever
+the service umask, and an older readable file is tightened the next time Untether saves it.
+The same notice names the folder and `chmod 600 ~/.untether/*.json` when other users can
+read them, even with no secret in the config ([#1595](https://github.com/littlebearapps/untether/issues/1595)).
 
 - **Or keep the token out of the file**: set `UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN`
   in the service environment (for example a systemd `EnvironmentFile=` only you can
@@ -248,8 +254,10 @@ File transfer includes a deny list that blocks access to sensitive paths. The de
 [transports.telegram.files]
 deny_globs = [
     ".git/**", ".env", "**/.env", "**/.env.*", ".envrc", "**/.envrc",
-    "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/.ssh/**",
-    "**/.netrc", "**/.npmrc", "**/.pypirc",
+    "**/*.pem", "**/*.key", "**/id_rsa", "**/id_ed25519", "**/id_ecdsa",
+    "**/id_dsa", "**/*.p12", "**/*.pfx", "**/.ssh/**",
+    "**/.netrc", "**/.npmrc", "**/.pypirc", "**/.dev.vars",
+    "**/.aws/credentials", "**/credentials.json", "**/.git-credentials", "**/.pgpass",
 ]
 ```
 
@@ -257,8 +265,17 @@ How patterns match ([#831](https://github.com/littlebearapps/untether/issues/831
 
 - `**` matches any number of directories, including none, so `**/*.pem` also covers a `key.pem` at the project root and `**/.ssh/**` covers `.ssh/config` as well as `a/b/.ssh/x/y`.
 - A pattern without a leading `**/` still matches at the end of a path, so `.env` denies `.env` and `app/.env` alike, and `secrets/**` denies everything under any `secrets/` directory.
-- Any `.git` path component is always denied, whatever its case (`.GIT` on macOS counts).
+- Matching ignores case, so `.ENV`, `ID_RSA` or `a/.SSH/config` are denied too: on macOS's default file system they open the same files ([#1592](https://github.com/littlebearapps/untether/issues/1592)). Any `.git` path component is always denied.
 - A project-root `.env.example` matches `**/.env.*`. Replace that pattern with narrower ones if you need to fetch it.
+
+### Agent configuration files (recommended addition)
+
+The defaults don't cover agent and tool configuration, because many people upload these on purpose. A file such as `.claude/settings.json`, `.mcp.json` or `.husky/pre-commit` can run commands on the next agent turn, whatever permission mode the chat is in, so anyone who can use `/file put` can change what the agent runs. If your file-transfer users shouldn't do that, copy the defaults and add:
+
+```toml title="~/.untether/untether.toml"
+    "**/.claude/**", "**/CLAUDE.md", "**/AGENTS.md", "**/.mcp.json",
+    "**/.codex/**", "**/.gemini/**", "**/.husky/**", "**/.vscode/tasks.json",
+```
 
 Add more patterns as needed:
 

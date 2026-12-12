@@ -531,7 +531,7 @@ The store SHOULD be a JSON object keyed by `"<chat_id>:<message_id>"`, each valu
 
 ### 12.1 Agent-initiated file delivery (MAY)
 
-Runners MAY write files to a designated outbox directory (default: `.untether-outbox/` relative to the project root) during a run. The bridge MUST scan the outbox after `CompletedEvent` and deliver any files as Telegram documents.
+Runners MAY write files to a designated outbox directory (default: `.untether-outbox/` relative to the project root) during a run. Each run has its own subdirectory (`run-<hash>/`, named in the preamble), and the bridge MUST scan only that run's subdirectory after `CompletedEvent` and deliver its files as Telegram documents, so concurrent runs on one project never deliver each other's files. Files a run writes directly into the shared outbox are not delivered but MUST be reported as a count. A run whose preamble names no subdirectory uses the flat outbox.
 
 ### 12.2 Constraints (MUST)
 

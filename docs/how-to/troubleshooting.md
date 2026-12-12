@@ -620,7 +620,7 @@ Run `untether doctor` to check the voice API key. It doesn't check the transcrip
     enabled = true
     ```
 
-2. Check `deny_globs` — files matching these patterns are blocked. The defaults cover `.git/**`, `.env` and `.env.*` files, `.envrc`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.ssh/**`, `.netrc`, `.npmrc` and `.pypirc` at any depth, including the project root (see [Security → File transfer deny globs](security.md#file-transfer-deny-globs)). The reply names the rule that matched, for example ``path denied by rule: `**/.env.*` ``. Since v0.36.0 a project-root `.env.example` matches too ([#831](https://github.com/littlebearapps/untether/issues/831)).
+2. Check `deny_globs` — files matching these patterns are blocked. The defaults cover `.git/**`, `.env` and `.env.*` files, `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, SSH keys, `.ssh/**`, `.netrc`, `.npmrc`, `.pypirc`, `.dev.vars`, `.aws/credentials`, `credentials.json`, `.git-credentials` and `.pgpass` at any depth, including the project root, whatever their case (see [Security → File transfer deny globs](security.md#file-transfer-deny-globs)). The reply names the rule that matched, for example ``path denied by rule: `**/.env.*` ``. Since v0.36.0 a project-root `.env.example` matches too ([#831](https://github.com/littlebearapps/untether/issues/831)).
 3. A symlink is checked at the path it points to as well, so `cfg.txt → .env` is refused, and the reply adds `(resolves to …)` ([#390](https://github.com/littlebearapps/untether/issues/390))
 4. In group chats, file transfer requires admin or creator status (unless `files.allowed_user_ids` is set)
 5. Check the `uploads_dir` path exists relative to the project root
@@ -762,9 +762,9 @@ Anthropic's safeguards stopped one of Claude's responses. Claude Code may retry 
 
 ## "⚠️ Config file permissions" warning
 
-**Symptoms:** at startup (or after a config reload) Telegram shows `⚠️ Config file permissions: other users on this host can read untether.toml (it holds a secret) or one of its backups.`, and the log has WARNING `config.file_permissions`.
+**Symptoms:** at startup (or after a config reload) Telegram shows `⚠️ Config file permissions: other users on this host can read untether.toml (it holds a secret), one of its backups, or the state files beside it (answers, loop prompts, session ids).`, and the log has WARNING `config.file_permissions`.
 
-Your `untether.toml` holds the bot token or a webhook secret and other local users can read it, its folder or a `untether.toml.bak*` backup ([#1219](https://github.com/littlebearapps/untether/issues/1219)). Run the `chmod` commands in the notice (usually `chmod 700 ~/.untether` and `chmod 600` on the files). Untether writes the files it saves owner-only from v0.36.2. To keep secrets out of the file altogether, see [Security → Protect your bot token](security.md#protect-your-bot-token).
+Your `untether.toml` holds the bot token or a webhook secret and other local users can read it, its folder or a `untether.toml.bak*` backup ([#1219](https://github.com/littlebearapps/untether/issues/1219)), or, from v0.36.3, the state files beside it (`*.json`) or their folder, whether or not the config holds a secret ([#1595](https://github.com/littlebearapps/untether/issues/1595)). Run the `chmod` commands in the notice (usually `chmod 700 ~/.untether` and `chmod 600` on the files). Untether writes the files it saves owner-only from v0.36.2. To keep secrets out of the file altogether, see [Security → Protect your bot token](security.md#protect-your-bot-token).
 
 ## Tapping an old approval button
 
@@ -964,7 +964,7 @@ Look for `handle.worker_failed`, `handle.runner_failed`, or `config.read.toml_er
 | `antigravity.gate.plugin_changed` | WARNING | The plugin folder `~/.gemini/config/plugins/untether-gate/` no longer matches what Untether installed; questions and steer are off and scheduled agy runs are held |
 | `antigravity.workspace_agent.unavailable` | WARNING | Untether couldn't use its no-shell Workspace agent (with a `reason`); see [above](#antigravity-workspace-agent-file-unavailable) |
 | `antigravity.unattended_full_downgraded` / `antigravity.unattended_ask_downgraded` | WARNING | A cron or webhook run would have inherited Full access or Ask me from its chat or `untether.toml`, so it ran as Workspace |
-| `config.file_permissions` | WARNING | `untether.toml`, its folder or a backup is readable by other users; the `fixes` field lists the `chmod` commands ([#1219](https://github.com/littlebearapps/untether/issues/1219)) |
+| `config.file_permissions` | WARNING | `untether.toml`, its folder, a backup or a state file (`*.json`, [#1595](https://github.com/littlebearapps/untether/issues/1595)) is readable by other users; the `fixes` field lists the `chmod` commands ([#1219](https://github.com/littlebearapps/untether/issues/1219)) |
 | `trigger.webhook.strict_defaults_change` | WARNING | A webhook relies on a default that `webhook_defaults = "strict"` would change (`changes`, `changes_in=0.37.0`) ([#1118](https://github.com/littlebearapps/untether/issues/1118)) |
 | `trigger.max_elapsed.reached` / `trigger.quiet_end` | WARNING / INFO | A trigger run hit its `max_elapsed_s` limit, or ended quietly on its sentinel ([#1125](https://github.com/littlebearapps/untether/issues/1125), [#1220](https://github.com/littlebearapps/untether/issues/1220)) |
 | `codex.permission_mode.needs_app_server` | WARNING | A Codex chat asked for Ask me, Ask before writes, Auto-review or Plan first on the exec transport; the run was refused ([#421](https://github.com/littlebearapps/untether/issues/421)) |

@@ -195,6 +195,21 @@ class TestFormatListing:
         # No ".." button at root
         assert not any("📂 .." in b[0]["text"] for b in buttons if buttons)
 
+    def test_bidi_names_neutralised(self, tmp_path):
+        # #1593 follow-up: button labels and the header can't be reordered.
+        sub = tmp_path / "d\u202eir"
+        sub.mkdir()
+        (sub / "in\u202efdp.exe").write_text("x")
+        (tmp_path / "ok\u202e").mkdir()
+        dirs, files = _list_directory(sub)
+        text, buttons = _format_listing(sub, tmp_path, dirs, files, chat_id=CHAT)
+        labels = [b["text"] for row in buttons for b in row]
+        assert "\u202e" not in text and not any("\u202e" in lab for lab in labels)
+        assert any("in\ufffdfdp.exe" in lab for lab in labels)
+        dirs, files = _list_directory(tmp_path)
+        _, buttons = _format_listing(tmp_path, tmp_path, dirs, files, chat_id=CHAT)
+        assert not any("\u202e" in b["text"] for row in buttons for b in row)
+
     def test_parent_button_in_subdir(self, tmp_path):
         subdir = tmp_path / "src"
         subdir.mkdir()
