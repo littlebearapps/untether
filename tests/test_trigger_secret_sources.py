@@ -358,3 +358,19 @@ def test_1601_loop_withholds_at_startup_and_on_every_reload() -> None:
 
     source = inspect.getsource(loop)
     assert source.count("withhold_trigger_secret_envs(") == 2
+
+
+def test_state_dir_flagged_without_inline_secret(tmp_path: Path) -> None:
+    # #1595: state JSON (final answers, loop prompts, session ids) sits beside
+    # the config, so the directory counts even with no secret in the TOML.
+    path = _config(tmp_path, 0o644, 0o755)
+    state = path.parent / "pending_finals.json"
+    state.write_text("{}", encoding="utf-8")
+    state.chmod(0o644)
+    assert config_permission_fixes(path, {}) == (
+        f"chmod 700 {path.parent}",
+        f"chmod 600 {path.parent}/*.json",
+    )
+    state.chmod(0o600)
+    path.parent.chmod(0o700)
+    assert config_permission_fixes(path, {}) == ()

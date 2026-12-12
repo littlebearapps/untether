@@ -62,6 +62,21 @@ async def test_1277_unreadable_prefs_file_is_kept_not_wiped(tmp_path, damage) ->
 
 
 @pytest.mark.anyio
+async def test_1595_quarantined_backup_is_owner_only(tmp_path) -> None:
+    """#1595: the ``*.corrupt-*`` backup keeps chat state, so it is 0600 even
+    when the damaged file was readable by others."""
+    import stat
+
+    path = tmp_path / "telegram_chat_prefs_state.json"
+    good = await _saved_store(path)
+    path.write_bytes(good[:-20])
+    path.chmod(0o664)
+    assert await ChatPrefsStore(path).get_default_engine(123) is None
+    (backup,) = tmp_path.glob("telegram_chat_prefs_state.json.corrupt-*")
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+
+
+@pytest.mark.anyio
 async def test_1381_quarantine_calls_admin_notice_hook(tmp_path) -> None:
     from untether.telegram.loop import format_state_quarantined_notice
 

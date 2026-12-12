@@ -454,8 +454,8 @@ def format_strict_webhook_changes_notice(
 
 
 def format_config_permissions_notice(fixes: Sequence[str]) -> str:
-    """#1219: the config (or a backup) holding a secret is readable by other
-    local users. Names the ``chmod`` commands only, never a secret."""
+    """#1219: the config (or a backup) holding a secret, or (#1595) the state
+    files beside it, are readable by other local users. Names the ``chmod`` commands only, never a secret."""
     from .markdown import HARD_BREAK
 
     # Hard breaks: the renderer reflows a soft break after a long line (#870).
@@ -463,7 +463,8 @@ def format_config_permissions_notice(fixes: Sequence[str]) -> str:
     return "\n\n".join(
         [
             "⚠️ Config file permissions: other users on this host can read "
-            "untether.toml (it holds a secret) or one of its backups.",
+            "untether.toml (it holds a secret), one of its backups, or the "
+            "state files beside it (answers, loop prompts, session ids).",
             f"To fix it, run:\n{commands}",
             "Untether keeps the files it writes private (0600). You can also "
             "move secrets out of the file: the bot token with "

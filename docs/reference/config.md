@@ -2,7 +2,7 @@
 
 Untether reads configuration from `~/.untether/untether.toml` (or `--config-path`, then `UNTETHER_CONFIG_PATH`).
 
-The file holds your bot token, so Untether writes it and its backups owner-only (`0600`). When it finds the file, a backup or the folder readable by other users, it sends the admins one notice with the `chmod` commands to fix it ([#1219](https://github.com/littlebearapps/untether/issues/1219)).
+The file holds your bot token, so Untether writes it and its backups owner-only (`0600`). The state files Untether keeps beside it (`*.json`) are `0600` in a `0700` folder too ([#1595](https://github.com/littlebearapps/untether/issues/1595)). When it finds the file, a backup, a state file or the folder readable by other users, it sends the admins one notice with the `chmod` commands to fix it ([#1219](https://github.com/littlebearapps/untether/issues/1219)).
 
 If you expect to edit config while Untether is running, set:
 

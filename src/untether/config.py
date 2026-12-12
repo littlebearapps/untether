@@ -173,20 +173,25 @@ def config_permission_fixes(path: Path, raw: dict[str, Any]) -> tuple[str, ...]:
     """#1219: ``chmod`` commands that make the config, its directory and its
     backups private, or ``()`` when nothing needs fixing.
 
-    The file and directory count only when the TOML holds an inline secret;
-    a ``<name>.bak*`` backup always counts (it may hold an older token).
+    The file counts only when the TOML holds an inline secret; the directory
+    also counts when it holds Untether's state JSON (final answers, loop
+    prompts, session ids, #1595), and so do state files readable by others.
+    A ``<name>.bak*`` backup always counts (it may hold an older token).
     Never reads or returns a secret value.
     """
     fixes: list[str] = []
-    if _has_inline_secret(raw):
-        if _readable_by_others(path):
-            fixes.append(f"chmod 600 {path}")
-        if _readable_by_others(path.parent):
-            fixes.append(f"chmod 700 {path.parent}")
+    inline_secret = _has_inline_secret(raw)
     try:
+        state_files = sorted(path.parent.glob("*.json"))
         backups = sorted(path.parent.glob(f"{path.name}.bak*"))
     except OSError:
-        backups = []
+        state_files, backups = [], []
+    if inline_secret and _readable_by_others(path):
+        fixes.append(f"chmod 600 {path}")
+    if (inline_secret or state_files) and _readable_by_others(path.parent):
+        fixes.append(f"chmod 700 {path.parent}")
+    if any(_readable_by_others(state) for state in state_files):
+        fixes.append(f"chmod 600 {path.parent}/*.json")
     if any(_readable_by_others(backup) for backup in backups):
         fixes.append(f"chmod 600 {path.parent / path.name}.bak*")
     return tuple(fixes)

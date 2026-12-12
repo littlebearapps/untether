@@ -718,8 +718,9 @@ async def _warn_config_permissions(
     config_path: Path | None,
 ) -> None:
     """#1219: warn (log + one Telegram notice) when the config holds an
-    inline secret and other local users can read it or its directory, or a
-    backup is readable. Only when a finding is new. Never raises."""
+    inline secret and other local users can read it or its directory, a
+    backup is readable, or (#1595) the state files or their directory are.
+    Only when a finding is new. Never raises."""
     if config_path is None:
         return
     from ..config import config_permission_fixes, read_config
@@ -741,9 +742,10 @@ async def _warn_config_permissions(
         path=str(config_path),
         fixes=list(fixes),
         hint=(
-            "The config holds a secret (bot token or webhook secret) other "
-            "local users can read; run the chmod commands, or move the secret "
-            "to the environment (see docs/reference/env-vars.md)."
+            "Other local users can read the config (bot token or webhook "
+            "secret), a backup or Untether's state files; run the chmod "
+            "commands, or move secrets to the environment (see "
+            "docs/reference/env-vars.md)."
         ),
     )
     from ..config_reload_notification import format_config_permissions_notice
