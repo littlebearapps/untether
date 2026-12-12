@@ -738,7 +738,7 @@ A session that closes by itself between tasks (about a minute after the last bac
 
 **Symptoms:** The progress message shows `⚠️ Asked for auto mode — Claude Code is running default (auto mode isn't available for this model); approvals will be requested`, and Approve / Deny buttons appear in a chat set to **Auto**.
 
-Claude Code's auto mode needs a model that supports it. On one that doesn't (for example Haiku via `/model`), Claude Code silently starts in its prompting `default` mode instead. Since v0.36.0 Untether notices, shows this line, logs `claude.permission_mode.mismatch`, and sends each permission request to Telegram rather than approving it unseen ([#751](https://github.com/littlebearapps/untether/issues/751)). Switch to a model that supports auto mode (Opus 4.6+, Sonnet 4.6+, Fable 5), or pick a different mode with `/planmode`.
+Claude Code's auto mode needs a model that supports it and must not be turned off in Claude Code's settings (`permissions.disableAutoMode`) or by a gateway. Where it isn't available, Claude Code silently starts in its prompting `default` mode instead. Since v0.36.0 Untether notices, shows this line, logs `claude.permission_mode.mismatch`, and sends each permission request to Telegram rather than approving it unseen ([#751](https://github.com/littlebearapps/untether/issues/751)); since v0.36.3 that includes shell commands and file edits ([#1577](https://github.com/littlebearapps/untether/issues/1577)). Switch to a model that supports auto mode (Opus 4.6+, Sonnet 4.6+, Fable 5), or pick a different mode with `/planmode`.
 
 ## A cron or webhook run stopped with a plan, or shows `🔒 unattended … denied`
 

@@ -154,6 +154,7 @@ from .run_options import (
     VALID_PERMISSION_MODES_BY_ENGINE,
     EngineRunOptions,
     claude_cli_permission_mode,
+    claude_implicit_allowed_tools,
     claude_sends_allowed_tools,
     get_run_options,
     is_claude_plan_auto,
@@ -10762,6 +10763,10 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     )
             else:
                 allowed_tools = None
+        if allowed_tools is not None and not explicit:
+            allowed_tools = _coerce_comma_list(
+                claude_implicit_allowed_tools(effective_mode, allowed_tools.split(","))
+            )
         if allowed_tools is not None:
             args.extend(["--allowedTools", allowed_tools])
         if self._skips_permissions():

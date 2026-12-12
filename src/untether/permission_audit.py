@@ -49,6 +49,7 @@ from .runners.run_options import (
     CLAUDE_WEBHOOK_BYPASS_FALLBACK_MODE,
     LEGACY_CLAUDE_PLAN_AUTO_MODE,
     VALID_PERMISSION_MODES_BY_ENGINE,
+    claude_implicit_allowed_tools,
     claude_sends_allowed_tools,
     claude_tap_waits_for,
     is_claude_prompting_mode,
@@ -562,6 +563,8 @@ def _webhook_tools_risk(
     # the downgraded `default` included.
     if not claude_sends_allowed_tools(run_mode, explicit=explicit):
         return None
+    if not explicit:
+        allowed = tuple(claude_implicit_allowed_tools(run_mode, list(allowed)))
     tools = _preapproved_risky_tools(allowed)
     if not tools:
         return None

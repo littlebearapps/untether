@@ -5,6 +5,7 @@
 ### fixes
 
 - **fix(antigravity):** Ask me blocks a tool again when Untether's gate hook crashes or times out on agy 1.5.25 and later. agy 1.5.25 started running the tool when a `PreToolUse` hook exits non-zero, times out or prints something that isn't a decision, so a hook that died before answering (for example an import error just after an upgrade) let the tool run without approval. The plugin's hook command now prints the hook's answer only when it exited cleanly and a deny otherwise, and the hook gives up at least 20 s before agy's own hook timeout. This is plugin version 3: run `untether agy-gate install` again after upgrading, or Ask me stays refused until you do [#1476](https://github.com/littlebearapps/untether/issues/1476)
+- **security(claude):** a chat on `auto` now sends only `Read` from the default allowlist instead of `Bash,Read,Edit,Write`. When Claude Code can't honour `auto` (auto mode turned off in settings, a model or gateway without it) it runs `default`, and the allowlist used to let Bash, Edit and Write run with no approval card even though the chat said approvals would be requested; they now ask. An `allowed_tools` you set yourself is still sent as written [#1577](https://github.com/littlebearapps/untether/issues/1577)
 
 ## v0.36.2 (2026-12-10)
 
