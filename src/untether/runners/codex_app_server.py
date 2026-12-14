@@ -397,9 +397,11 @@ _UNTRUSTED_READ_ONLY_NOTE = (
     ' read-only. To allow writes, add `[projects."<repo root>"] trust_level ='
     ' "trusted"` to `~/.codex/config.toml`.'
 )
+# Its own row: progress rows are cut at 300 characters (#1675).
 _UNTRUSTED_REVIEWER_NOTE = (
-    " Codex's reviewer isn't used in a project you haven't trusted: a request"
-    " to write outside the sandbox comes to you as an approval card."
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Codex's reviewer isn't used in a"
+    " project you haven't trusted: a request to write outside the sandbox comes"
+    " to you as an approval card."
 )
 _NO_EARLIER_SESSION_NOTE = (
     "No earlier Codex session in this project; started a new one."
@@ -2339,18 +2341,20 @@ class CodexAppServerRunner(CodexRunner):
             sandbox_mode=sandbox_mode,
             mode_sandbox=wanted,
         )
-        note = _UNTRUSTED_READ_ONLY_NOTE
+        notes = {}
+        if wanted in _WRITABLE_SANDBOX_MODES:
+            notes["codex.untrusted_read_only"] = _UNTRUSTED_READ_ONLY_NOTE
         if state.tier.reviewer != "user":
             # #1675: Codex's reviewer approves sandbox escalations by itself,
             # which would let a declined project be written with nobody asked.
             state.tier = replace(state.tier, reviewer="user")
-            note += _UNTRUSTED_REVIEWER_NOTE
-        if wanted in _WRITABLE_SANDBOX_MODES:
+            notes["codex.untrusted_reviewer"] = _UNTRUSTED_REVIEWER_NOTE
+        for action_id, title in notes.items():
             state.pending_rows.append(
                 state.factory.action_completed(
-                    action_id="codex.untrusted_read_only",
+                    action_id=action_id,
                     kind="warning",
-                    title=note,
+                    title=title,
                     ok=True,
                     level="warning",
                 )
