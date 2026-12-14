@@ -1445,6 +1445,15 @@ async def test_1676_idle_chat_is_told_why_its_message_waits(owners: Any) -> None
     assert _texts(cfg) == [fallback_notice("other_chat", "claude")]
 
 
+async def test_1676_stale_owner_with_no_live_process_is_silent(owners: Any) -> None:
+    """The other chat's run has ended: this message runs at once, so there is
+    nothing queued to explain."""
+    owners.record_session_owner("claude", SID, CHAT + 1, None)
+    cfg = _cfg("steer")
+    assert await _steer(cfg) is False
+    assert _texts(cfg) == []
+
+
 async def test_1591_steer_from_the_owning_chat_still_writes(owners: Any) -> None:
     _live, pipe = _install()
     owners.record_session_owner("claude", SID, CHAT, None)
