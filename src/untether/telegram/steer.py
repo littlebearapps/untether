@@ -406,7 +406,8 @@ async def maybe_steer(
         explicit=explicit is not None,
         busy=active is not None,
     )
-    if explicit is not None:
+    if explicit is not None or reason == "other_chat":
+        # #1676: other_chat always queues behind that chat's run, busy or not.
         notify = True
     elif active is None:
         # Default steer mode with nothing running: the message simply runs.

@@ -136,7 +136,9 @@ Untether never marks a project as trusted for you. Codex decides what may write,
 Codex doesn't know would make Codex save it as trusted. So on app-server, **Full auto, Ask me and Auto-review run
 read-only in a project Codex doesn't list as trusted**, and a ⚠️ row says why. That includes a project marked
 `trust_level = "untrusted"`, which got a writable sandbox before v0.36.3
-([#1581](https://github.com/littlebearapps/untether/issues/1581)). Codex also skips an untrusted project's `.codex/`
+([#1581](https://github.com/littlebearapps/untether/issues/1581)). There, a request from Codex to write outside the
+sandbox always comes to you as an approval card: on Auto-review, Codex's own reviewer isn't used ([#1675](https://github.com/littlebearapps/untether/issues/1675)).
+Codex also skips an untrusted project's `.codex/`
 settings and MCP servers (on both transports).
 
 To trust a project, add it to `~/.codex/config.toml` (or run `codex` in the folder once and accept its prompt):
