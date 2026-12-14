@@ -199,7 +199,9 @@ writable sandbox would make Codex trust it for this and future chats, and a proj
 is one you declined to trust (it used to get a writable sandbox; [#1581](https://github.com/littlebearapps/untether/issues/1581)).
 Add or change the entry yourself to allow writes; Untether never trusts a project for you. Codex looks for an entry for the working folder, then for its git repo root, and never a
 parent folder: a repo nested inside a trusted folder, a linked worktree or a submodule needs its own
-`[projects."<repo root>"] trust_level = "trusted"`. Full auto on app-server follows the same rule.
+`[projects."<repo root>"] trust_level = "trusted"`. Full auto on app-server follows the same rule. In such a project
+Auto-review doesn't use Codex's reviewer: when Codex asks to write outside the read-only sandbox, the request comes to
+you as an approval card, as on Ask me ([#1675](https://github.com/littlebearapps/untether/issues/1675)).
 
 **Cron and webhook runs never ask:** every policy runs with Codex's `never` approval policy, so actions that need
 approval fail inside the sandbox and the model is told. If a request still arrives, it is declined and the final

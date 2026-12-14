@@ -1434,6 +1434,17 @@ async def test_1591_steer_from_another_chat_writes_nothing(owners: Any) -> None:
     assert _texts(cfg) == [fallback_notice("other_chat", "claude")]
 
 
+async def test_1676_idle_chat_is_told_why_its_message_waits(owners: Any) -> None:
+    """Steer mode by default, nothing running in this chat: the message queues
+    behind another chat's run, so say why (it used to queue silently)."""
+    _live, pipe = _install()
+    owners.record_session_owner("claude", SID, CHAT + 1, None)
+    cfg = _cfg("steer")
+    assert await _steer(cfg) is False
+    assert pipe.sent == []
+    assert _texts(cfg) == [fallback_notice("other_chat", "claude")]
+
+
 async def test_1591_steer_from_the_owning_chat_still_writes(owners: Any) -> None:
     _live, pipe = _install()
     owners.record_session_owner("claude", SID, CHAT, None)

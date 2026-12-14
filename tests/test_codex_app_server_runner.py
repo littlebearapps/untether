@@ -870,6 +870,41 @@ async def test_writable_tier_in_nested_repo_under_trusted_parent_runs_read_only(
 
 
 @pytest.mark.anyio
+async def test_auto_review_in_untrusted_project_sends_escalations_to_the_user(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    # #1675: Codex's reviewer approved an out-of-sandbox write in a project
+    # the user declined to trust; there the escalation must reach the user.
+    _git("init", cwd=project)
+    untrusted = {"projects": {str(project): {"trust_level": "untrusted"}}}
+    fake = Fake(tmp_path, config=untrusted)
+    events = await _run(
+        _runner(fake), options=EngineRunOptions(permission_mode="review")
+    )
+    start = fake.requests("thread/start")[0]
+    assert start["sandbox"] == "read-only"
+    assert start["approvalsReviewer"] == "user"
+    assert start["approvalPolicy"] == "on-request"
+    note = next(
+        e.action.title
+        for e in events
+        if getattr(getattr(e, "action", None), "id", "") == "codex.untrusted_read_only"
+    )
+    assert "approval card" in note
+
+
+@pytest.mark.anyio
+async def test_auto_review_in_trusted_project_keeps_codex_reviewer(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    _git("init", cwd=project)
+    trusted = {"projects": {str(project): {"trust_level": "trusted"}}}
+    fake = Fake(tmp_path, config=trusted)
+    await _run(_runner(fake), options=EngineRunOptions(permission_mode="review"))
+    assert fake.requests("thread/start")[0]["approvalsReviewer"] == "auto_review"
+
+
+@pytest.mark.anyio
 async def test_writable_tier_in_subdir_of_trusted_repo_keeps_workspace_write(
     tmp_path: Path, project: Path, gate_calls: list[str]
 ) -> None:

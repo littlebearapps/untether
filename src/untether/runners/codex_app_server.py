@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -396,6 +396,10 @@ _UNTRUSTED_READ_ONLY_NOTE = (
     " future chats. Untether doesn't trust projects for you, so this run is"
     ' read-only. To allow writes, add `[projects."<repo root>"] trust_level ='
     ' "trusted"` to `~/.codex/config.toml`.'
+)
+_UNTRUSTED_REVIEWER_NOTE = (
+    " Codex's reviewer isn't used in a project you haven't trusted: a request"
+    " to write outside the sandbox comes to you as an approval card."
 )
 _NO_EARLIER_SESSION_NOTE = (
     "No earlier Codex session in this project; started a new one."
@@ -2335,12 +2339,18 @@ class CodexAppServerRunner(CodexRunner):
             sandbox_mode=sandbox_mode,
             mode_sandbox=wanted,
         )
+        note = _UNTRUSTED_READ_ONLY_NOTE
+        if state.tier.reviewer != "user":
+            # #1675: Codex's reviewer approves sandbox escalations by itself,
+            # which would let a declined project be written with nobody asked.
+            state.tier = replace(state.tier, reviewer="user")
+            note += _UNTRUSTED_REVIEWER_NOTE
         if wanted in _WRITABLE_SANDBOX_MODES:
             state.pending_rows.append(
                 state.factory.action_completed(
                     action_id="codex.untrusted_read_only",
                     kind="warning",
-                    title=_UNTRUSTED_READ_ONLY_NOTE,
+                    title=note,
                     ok=True,
                     level="warning",
                 )
