@@ -3369,6 +3369,7 @@ async def run_main_loop(
                         return True
                 return False
 
+            trigger_manager: TriggerManager | None = None
             loop_scheduler.install(
                 tg,
                 run_job,
@@ -3376,6 +3377,9 @@ async def run_main_loop(
                 cfg.chat_id,
                 state_path=loop_state_path,
                 is_chat_busy=_is_chat_busy,
+                default_timezone=lambda: trigger_manager.default_timezone
+                if trigger_manager
+                else None,
             )
 
             # #1219: a readable config holding a secret, or a readable backup.
@@ -3388,7 +3392,6 @@ async def run_main_loop(
             from ..triggers.settings import withhold_trigger_secret_envs
 
             withhold_trigger_secret_envs(cfg.trigger_config)
-            trigger_manager: TriggerManager | None = None
             if cfg.trigger_config and cfg.trigger_config.get("enabled"):
                 from ..config_reload_notification import (
                     format_invalid_triggers_notice,
