@@ -806,6 +806,12 @@ def _cwd(path: Path):
         reset_run_base_dir(token)
 
 
+def _untrusted_rows(mode: str | None) -> list[str]:
+    # #1675: Auto-review also says Codex's reviewer isn't used there.
+    extra = ["codex.untrusted_reviewer"] if mode == "review" else []
+    return ["codex.untrusted_read_only", *extra]
+
+
 def _trust_rows(events: list[Any]) -> list[str]:
     return [e.action.id for e in events if isinstance(e, ActionEvent)]
 
@@ -864,9 +870,43 @@ async def test_writable_tier_in_nested_repo_under_trusted_parent_runs_read_only(
         )
     assert _completed(events).ok
     assert fake.requests("thread/start")[0]["sandbox"] == "read-only"
-    assert _trust_rows(events) == ["codex.untrusted_read_only"]
+    assert _trust_rows(events) == _untrusted_rows(mode)
     logged = [e for e in logs if e["event"] == "codex.app_server.untrusted_read_only"]
     assert logged[0]["repo_root"] == str(project)
+
+
+@pytest.mark.anyio
+async def test_auto_review_in_untrusted_project_sends_escalations_to_the_user(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    # #1675: Codex's reviewer approved an out-of-sandbox write in a project
+    # the user declined to trust; there the escalation must reach the user.
+    _git("init", cwd=project)
+    untrusted = {"projects": {str(project): {"trust_level": "untrusted"}}}
+    fake = Fake(tmp_path, config=untrusted)
+    events = await _run(
+        _runner(fake), options=EngineRunOptions(permission_mode="review")
+    )
+    start = fake.requests("thread/start")[0]
+    assert start["sandbox"] == "read-only"
+    assert start["approvalsReviewer"] == "user"
+    assert start["approvalPolicy"] == "on-request"
+    titles = {e.action.id: e.action.title for e in events if isinstance(e, ActionEvent)}
+    assert list(titles) == ["codex.untrusted_read_only", "codex.untrusted_reviewer"]
+    assert "approval card" in titles["codex.untrusted_reviewer"]
+    # Progress rows are cut at 300 characters: each note must fit whole.
+    assert all(len(title) <= 300 for title in titles.values())
+
+
+@pytest.mark.anyio
+async def test_auto_review_in_trusted_project_keeps_codex_reviewer(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    _git("init", cwd=project)
+    trusted = {"projects": {str(project): {"trust_level": "trusted"}}}
+    fake = Fake(tmp_path, config=trusted)
+    await _run(_runner(fake), options=EngineRunOptions(permission_mode="review"))
+    assert fake.requests("thread/start")[0]["approvalsReviewer"] == "auto_review"
 
 
 @pytest.mark.anyio
@@ -929,7 +969,7 @@ async def test_writable_tier_keeps_its_sandbox_only_in_a_trusted_project(
         assert _trust_rows(events) == []
     else:
         assert sent == "read-only"
-        assert _trust_rows(events) == ["codex.untrusted_read_only"]
+        assert _trust_rows(events) == _untrusted_rows(mode)
 
 
 @pytest.mark.anyio

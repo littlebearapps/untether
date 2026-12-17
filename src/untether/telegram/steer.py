@@ -250,6 +250,7 @@ async def maybe_steer(
             return False
     reason: FallbackReason | None = None
     session_id: str | None = None
+    owner_live = False
     # #977: steering needs a live-session backend that can write mid-turn;
     # #981: or a steer-only target (Antigravity's gate, no live process).
     backend = steer_backend(target_engine)
@@ -261,6 +262,9 @@ async def maybe_steer(
         # #1591: a session id typed or quoted from another chat never reaches
         # that chat's process, which runs under that chat's permission mode.
         reason = "other_chat"
+        # #1676: only a live process makes this message wait; a stale owner
+        # (that chat's run has ended) lets it run at once, with nothing to say.
+        owner_live = backend.get(resume_token.value) is not None
     else:
         session_id = resume_token.value
 
@@ -406,7 +410,8 @@ async def maybe_steer(
         explicit=explicit is not None,
         busy=active is not None,
     )
-    if explicit is not None:
+    if explicit is not None or owner_live:
+        # #1676: queued behind the other chat's run even when this chat is idle.
         notify = True
     elif active is None:
         # Default steer mode with nothing running: the message simply runs.

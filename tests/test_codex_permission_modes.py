@@ -147,7 +147,9 @@ async def test_writable_tier_in_untrusted_project_runs_read_only_with_row(
     assert start["sandbox"] == "read-only"
     assert start["approvalPolicy"] == "on-request"
     rows = [e.action.id for e in events if isinstance(e, ActionEvent)]
-    assert rows == ["codex.untrusted_read_only"]
+    # #1675: Auto-review also says Codex's reviewer isn't used there.
+    extra = ["codex.untrusted_reviewer"] if mode == "review" else []
+    assert rows == ["codex.untrusted_read_only", *extra]
     assert _completed(events).ok
 
 

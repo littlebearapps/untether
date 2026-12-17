@@ -74,7 +74,8 @@ async def inject_live_followup(
         # #1591: another chat's (or topic's) live process: neither written
         # into nor closed. The job resumes the session as its own run once
         # that process has exited (the documented hand-off).
-        logger.info(
+        # Polled while the job waits (#1676); steer.fallback logs it at INFO.
+        logger.debug(
             f"{ns}.inject_refused_other_chat",
             session_id=session_id,
             chat_id=job.chat_id,
