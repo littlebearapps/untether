@@ -1276,12 +1276,13 @@ def _next_cron_fire(expression: str) -> float | None:
     )
     # Inside the first occurrence of a repeated hour, the next interval
     # can have an earlier wall time. Walk only that overlap in real time.
-    if not local.fold and len(minutes) > 1:
-        overlap = int(local.replace(fold=1).timestamp() - now)
-        for offset in range(60, overlap + 1, 60):
-            instant = int(now // 60) * 60 + offset
+    if not local.fold:
+        overlap_end = local.replace(fold=1).timestamp()
+        instant = int(now // 60) * 60 + 60
+        while instant <= overlap_end:
             if cron_matches(expression, datetime.datetime.fromtimestamp(instant, tz)):
                 return now_monotonic + (instant - now)
+            instant += 60
     horizon = start + datetime.timedelta(days=366, minutes=-1)
     # #1598: walk days, then the expression's own hours and minutes, instead
     # of every minute: an agent-supplied date that never comes (31 February)

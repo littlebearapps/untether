@@ -2141,6 +2141,35 @@ def test_loop_cron_elapsed_time_across_dst(monkeypatch, utc_start, expression, h
     assert loop_scheduler._next_cron_fire(expression) == 10 + hours * 3600
 
 
+@pytest.mark.parametrize(
+    ("zone", "utc_start", "expression", "seconds"),
+    [
+        ("Australia/Melbourne", "2026-04-04T15:59:00+00:00", "0 * * * *", 60),
+        (
+            "Australia/Lord_Howe",
+            "2026-04-04T14:30:20.123456+00:00",
+            "*/30 * * * *",
+            1779.8765438,
+        ),
+    ],
+)
+def test_cron_finds_repeated_hour_with_fractional_clock(
+    monkeypatch, zone, utc_start, expression, seconds
+):
+    from types import SimpleNamespace
+
+    start = datetime.datetime.fromisoformat(utc_start).timestamp()
+    if zone == "Australia/Lord_Howe":
+        start += 0.0000002
+    monkeypatch.setattr(
+        loop_scheduler,
+        "time",
+        SimpleNamespace(time=lambda: start, monotonic=lambda: 10),
+    )
+    monkeypatch.setattr(loop_scheduler, "_DEFAULT_TIMEZONE", lambda: zone)
+    assert loop_scheduler._next_cron_fire(expression) == pytest.approx(10 + seconds)
+
+
 async def test_loop_cron_overdue_after_suspend(monkeypatch):
     from unittest.mock import AsyncMock
 
