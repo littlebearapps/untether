@@ -492,6 +492,43 @@ def test_tool_progress_translates_to_no_events() -> None:
     )
 
 
+# #1672 — top-level `keep_alive` heartbeat line. It carries no payload (and
+# may carry session metadata); before the fix msgspec raised:
+# Invalid value 'keep_alive' - at `$.type`.
+def test_decode_keep_alive_heartbeat() -> None:
+    payload = {
+        "type": "keep_alive",
+        "session_id": "8e8245e8-952c-4b70-9c6f-4c1cb4d4a687",
+        "uuid": "a9786562-4e78-418e-b48a-b14e57a1076d",
+    }
+    decoded = claude_schema.decode_stream_json_line(json.dumps(payload).encode())
+    assert isinstance(decoded, claude_schema.StreamKeepAliveMessage)
+    assert decoded.session_id == "8e8245e8-952c-4b70-9c6f-4c1cb4d4a687"
+
+
+def test_decode_keep_alive_payloadless_and_unknown_fields() -> None:
+    decoded = claude_schema.decode_stream_json_line(
+        json.dumps({"type": "keep_alive", "some_future_field": {"a": 1}}).encode()
+    )
+    assert isinstance(decoded, claude_schema.StreamKeepAliveMessage)
+    assert decoded.session_id is None
+
+
+def test_keep_alive_translates_to_no_events() -> None:
+    from untether.runners.claude import ClaudeStreamState, translate_claude_event
+
+    decoded = claude_schema.decode_stream_json_line(
+        json.dumps({"type": "keep_alive"}).encode()
+    )
+    state = ClaudeStreamState()
+    assert (
+        translate_claude_event(
+            decoded, title="claude", state=state, factory=state.factory
+        )
+        == []
+    )
+
+
 # ---------------------------------------------------------------------------
 # #792 — system/api_retry (CLI 2.1.283 zod: SDKAPIRetryMessage)
 # ---------------------------------------------------------------------------
