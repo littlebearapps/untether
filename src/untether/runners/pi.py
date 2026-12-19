@@ -95,7 +95,7 @@ class PiStreamState:
     # #1517: "attempt N/M" of the open retry row, for its ✗ title when the
     # next AutoRetryStart (Pi sends one per attempt) closes it.
     retry_label: str | None = None
-    # #1255: an agent_end was seen; the run completes on agent_settled or exit.
+    # Only the latest low-level run can complete on agent_settled or clean exit.
     agent_ended: bool = False
     # #225: latch once the runner has emitted the JSONL-derived model into
     # meta. Prevents us from re-emitting supplementary StartedEvents on every
@@ -397,6 +397,10 @@ def translate_pi_event(
                         state.jsonl_model_emitted = True
             return out
 
+        case pi_schema.AgentStart():
+            state.agent_ended = False
+            return out
+
         case pi_schema.AgentEnd(messages=messages):
             # #1255: agent_end closes one low-level run; Pi may still retry,
             # compact-and-retry or run queued messages. Record the outcome and
@@ -414,7 +418,7 @@ def translate_pi_event(
             return out
 
         case pi_schema.AgentSettled():
-            # Settled without any agent_end (the run failed to start): leave
+            # Settled without a matching agent_end for this run: leave
             # it to the stream-end path, which reports the missing agent_end.
             if state.agent_ended:
                 out.append(_completed_event(state, source="agent_settled"))
@@ -759,10 +763,6 @@ class PiRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state: PiStreamState,
         stderr_lines: list[str] | None = None,
     ) -> list[UntetherEvent]:
-        # #1255: Pi already ended a run; report it as Untether did before it
-        # waited for agent_settled.
-        if state.agent_ended:
-            return [_completed_event(state, source=f"exit_rc_{rc}")]
         parts = [f"pi failed ({_rc_label(rc)})."]
         session = _session_label(found_session, resume)
         if session:
