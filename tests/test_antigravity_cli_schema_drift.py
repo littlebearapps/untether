@@ -385,6 +385,11 @@ def test_usage_payload_shape(
             fraction = bucket.get("remaining_fraction")
             assert isinstance(fraction, int | float) and 0 <= fraction <= 1
             reset = bucket.get("reset_time")
+            if reset is None:
+                # agy 1.6.1 omits reset_time for a window that hasn't started
+                # (agy's own text output leaves the column blank), #1691.
+                assert "reset_time" not in bucket and fraction == 1, bucket
+                continue
             assert isinstance(reset, str)
             assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z", reset)
 

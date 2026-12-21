@@ -103,6 +103,29 @@ def test_parse_quota_caps_and_clamps() -> None:
     assert len(b.name) <= quota.MAX_NAME_CHARS
 
 
+def test_parse_quota_bucket_without_reset_time() -> None:
+    """agy 1.6.1 omits ``reset_time`` for an unused bucket (#1691)."""
+    data = {
+        "groups": [
+            {
+                "name": "Claude and GPT models",
+                "buckets": [
+                    {"id": "3p-5h", "window": "5h", "remaining_fraction": 1},
+                ],
+            }
+        ]
+    }
+    groups = quota.parse_quota(data)
+    (bucket,) = groups[0].buckets
+    assert bucket.resets_at is None
+    assert bucket.utilisation == 0
+    text = "\n".join(quota.format_quota_html(groups))
+    assert "resets" not in text
+    assert quota.format_quota_footer(
+        quota.QuotaSnapshot(groups=groups, age_s=0.0), always_show=True
+    ) == ["⚡ Claude and GPT models 5h: 0%"]
+
+
 @pytest.mark.parametrize("bad", [True, "0.5", float("nan"), float("inf"), None])
 def test_parse_quota_skips_non_numeric_fraction(bad: Any) -> None:
     data = {
