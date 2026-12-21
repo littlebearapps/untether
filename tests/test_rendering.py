@@ -1437,3 +1437,50 @@ def test_1249_split_list_item_four_space_fence_not_reopened() -> None:
 
     assert len(chunks) > 1
     assert sum(c.count("```bash") for c in chunks) == 1
+
+
+@pytest.mark.parametrize(
+    ("marker", "label"),
+    [
+        ("NOTE", "ℹ️ Note"),
+        ("TIP", "💡 Tip"),
+        ("IMPORTANT", "❗ Important"),
+        ("WARNING", "⚠️ Warning"),
+        ("CAUTION", "🛑 Caution"),
+        ("note", "ℹ️ Note"),
+    ],
+)
+def test_1692_github_alert_marker_becomes_a_bold_label(marker: str, label: str) -> None:
+    text, entities = render_markdown(f"> [!{marker}]\n> Keep the backup.")
+
+    assert text == f"{label}\nKeep the backup."
+    assert {
+        "type": "blockquote",
+        "offset": 0,
+        "length": len(text.encode("utf-16-le")) // 2,
+    } in entities
+    bold = [e for e in entities if e["type"] == "bold"]
+    assert bold == [
+        {"type": "bold", "offset": 0, "length": len(label.encode("utf-16-le")) // 2}
+    ]
+
+
+def test_1692_alert_marker_with_text_on_its_line() -> None:
+    text, _ = render_markdown("> [!IMPORTANT] Back up first.")
+
+    assert text == "❗ Important\nBack up first."
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "```\n> [!NOTE]\n```",  # code block: left as written
+        "[!NOTE] not in a quote",
+        "> quote first\n> [!NOTE]",  # GitHub only reads the quote's first line
+        "> [!UNKNOWN]\n> text",
+    ],
+)
+def test_1692_non_alerts_left_alone(body: str) -> None:
+    text, _ = render_markdown(body)
+
+    assert "[!" in text

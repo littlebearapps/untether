@@ -152,7 +152,8 @@ async def run_cron_scheduler(
             else:
                 continue
             if dispatched == DISPATCH_REFUSED:
-                # #896: the daily cost budget refused it before anything ran.
+                # #896: the daily cost budget refused it before anything ran
+                # (or #1694: Claude's usage limit holds it until its reset).
                 # Not recorded as fired, and a one-shot is not consumed: like
                 # a one-shot skipped by /pause, it stays active and fires at
                 # its next schedule match. Not retried every tick (the gate
@@ -164,7 +165,8 @@ async def run_cron_scheduler(
                         "triggers.cron.run_once_refused",
                         cron_id=cron.id,
                         hint=(
-                            "The daily cost budget refused this one-shot; it "
+                            "The daily cost budget or Claude's usage limit "
+                            "refused this one-shot; it "
                             "stays scheduled and fires at its next schedule "
                             "match."
                         ),

@@ -294,6 +294,11 @@ _CODEX_REMOTE_HINT = (
 _CODEX_CLOUD_HINT = (
     "opens the session on Codex Cloud; Untether can't apply its permission modes there"
 )
+_CODEX_SUBAGENTS_HINT = (
+    "is exec-only and only works on a new prompt, so before `exec` (and on"
+    " resume) codex rejects it; set `agents.enabled = false` (or `true`) in"
+    " `~/.codex/config.toml` instead"
+)
 _CODEX_BLOCKED: dict[str, tuple[BlockedCategory, str]] = {
     # managed (existing #407 set, every spelling)
     "--skip-git-repo-check": ("managed", _CODEX_MANAGED_HINT),
@@ -316,6 +321,10 @@ _CODEX_BLOCKED: dict[str, tuple[BlockedCategory, str]] = {
         "managed",
         "is managed by Untether: it is exec-only, and before `exec` codex rejects it",
     ),
+    # 0.179.0 (#1695): no sandbox/approval effect (children inherit the turn's),
+    # but exec-only and fresh-prompt-only, so codex refuses them every run here.
+    "--subagents": ("managed", _CODEX_SUBAGENTS_HINT),
+    "--no-subagents": ("managed", _CODEX_SUBAGENTS_HINT),
     # bypass
     "--dangerously-bypass-approvals-and-sandbox": ("bypass", _CODEX_BYPASS_HINT),
     "--yolo": ("bypass", _CODEX_BYPASS_HINT),

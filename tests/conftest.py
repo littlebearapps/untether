@@ -111,8 +111,12 @@ def _isolated_claude_spawn_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     """#1467: ``claude.build_runner`` records the settings a spawn uses; a
     test that builds one must not close another test's live sessions."""
     from untether.runners import claude
+    from untether.telegram import budget_notice
 
     monkeypatch.setattr(claude, "SPAWN_SETTINGS", None)
+    # #1694: a replayed `rejected` snapshot arms the module-level usage hold.
+    monkeypatch.setattr(claude, "_USAGE_HOLD", {})
+    monkeypatch.setattr(budget_notice, "_HOLD_NOTICED", set())
 
 
 @pytest.fixture(autouse=True)

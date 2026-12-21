@@ -124,6 +124,16 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "log out and sign in again",
         "Run `codex login` to re-authenticate.",
     ),
+    # #1687: Pi 1.10 with no key or sign-in for the chosen model's provider
+    # ("No API key found for mistral."). Pi's own advice, /login, is a Pi TUI
+    # command, so the hint says where to run it.
+    (
+        "no api key found for",
+        "Pi has no API key or sign-in for that model's provider on this host."
+        " Sign in there (run `pi`, then `/login`), or set the provider's key"
+        " variable (such as `MISTRAL_API_KEY`) for the Untether service"
+        " \N{EM DASH} or use `/model clear` to go back to Pi's default model.",
+    ),
     (
         "anthropic_api_key",
         "Check that ANTHROPIC_API_KEY is set in your environment.",

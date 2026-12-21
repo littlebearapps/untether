@@ -57,7 +57,7 @@ After the session's first compaction, a number in brackets follows the percentag
 
 The count works the same way for Codex on the app-server transport, Pi and Antigravity. Pi has no percentage, so its status line shows `🗜️ 1` on its own. Antigravity counts both a `/compact` you send and the compactions agy does on its own. Codex on the default `exec` transport and OpenCode don't report compactions, so they show no count.
 
-Antigravity chats can show an estimate instead, written `~3% ctx`: the tokens the model last read against the window Google publishes for that model. It appears only when the chat has a model set that Untether has a published figure for, and there is no progress row for agy's own automatic compaction (it is counted, see below); a [`/compact`](antigravity.md#compact-the-conversation) you send is answered `🗜️ Context compacted (manual)`. See [Use Antigravity CLI](antigravity.md#models-and-effort).
+Antigravity chats can show an estimate instead, written `~3% ctx`: the tokens the model last read against the window Google publishes for that model. It appears only when the chat has a model set that Untether has a published figure for, and there is no progress row for agy's own automatic compaction (it is counted, see below); a [`/compact`](antigravity.md#compact-the-conversation) you send is answered `🗜️ Context compacted (manual)` (agy 1.5.18 and older; newer agy doesn't offer `/compact` headless). See [Use Antigravity CLI](antigravity.md#models-and-effort).
 
 When Claude compacts its context, the progress message shows one row for it (a single step):
 

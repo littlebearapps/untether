@@ -685,9 +685,47 @@ def _inline_loose_list_items(tokens: list[Token]) -> None:
             tokens[idx + 3].hidden = True
 
 
+# #1692: GitHub alert blockquotes (`> [!NOTE]`); commonmark leaves the marker
+# as literal text, so it becomes a bold emoji label on its own line.
+_ALERT_RE = re.compile(
+    r"\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*", re.IGNORECASE
+)
+_ALERT_LABELS = {
+    "NOTE": "\N{INFORMATION SOURCE}\ufe0f Note",
+    "TIP": "\N{ELECTRIC LIGHT BULB} Tip",
+    "IMPORTANT": "\N{HEAVY EXCLAMATION MARK SYMBOL} Important",
+    "WARNING": "\N{WARNING SIGN}\ufe0f Warning",
+    "CAUTION": "\N{OCTAGONAL SIGN} Caution",
+}
+
+
+def _label_github_alerts(tokens: list[Token]) -> None:
+    for idx, tok in enumerate(tokens[:-2]):
+        if tok.type != "blockquote_open" or tokens[idx + 1].type != "paragraph_open":
+            continue
+        children = tokens[idx + 2].children
+        if not children or children[0].type != "text":
+            continue
+        match = _ALERT_RE.match(children[0].content)
+        if match is None:
+            continue
+        rest = children[0].content[match.end() :]
+        label = [
+            Token("strong_open", "strong", 1, markup="**"),
+            _text_token(_ALERT_LABELS[match.group(1).upper()]),
+            Token("strong_close", "strong", -1, markup="**"),
+        ]
+        if rest:
+            label += [Token("hardbreak", "br", 0), _text_token(rest)]
+        elif len(children) > 1 and children[1].type == "softbreak":
+            children[1] = Token("hardbreak", "br", 0)
+        children[:1] = label
+
+
 def _render_html(md: str) -> str:
     env: dict[str, Any] = {}
     tokens = _normalise_tokens(_MD_RENDERER.parse(md, env))
+    _label_github_alerts(tokens)
     _inline_loose_list_items(tokens)
     _number_ordered_lists(tokens)
     return _MD_RENDERER.renderer.render(tokens, _MD_RENDERER.options, env)
