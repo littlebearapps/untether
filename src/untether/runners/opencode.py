@@ -935,7 +935,7 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             CompletedEvent(
                 engine=ENGINE,
                 ok=False,
-                answer=state.last_text or message,
+                answer=state.last_text or "",
                 resume=resume_for_completed,
                 error=message,
             ),
@@ -961,7 +961,7 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 CompletedEvent(
                     engine=ENGINE,
                     ok=False,
-                    answer=state.last_text or message,
+                    answer=state.last_text or "",
                     resume=resume_for_completed,
                     error=message,
                 )
@@ -994,7 +994,7 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             CompletedEvent(
                 engine=ENGINE,
                 ok=False,
-                answer=state.last_text or message,
+                answer=state.last_text or "",
                 resume=found_session,
                 error=message,
             )
