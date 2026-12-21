@@ -470,6 +470,31 @@ async def test_config_gt_revoke_clears_record_and_logs(tmp_path: Path) -> None:
     (log,) = [r for r in logs if r["event"] == "antigravity.config_trust_revoked"]
     assert log["reason"] == "user" and log["sender_id"] == 11
     assert log["chat_id"] == 555
+    # #1693: a deliberate tap is routine, so INFO (matches config_trusted).
+    assert log["log_level"] == "info" and log["saved"] is True
+
+
+def test_trust_revoke_unsaved_stays_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1693: a revoke whose removal couldn't be saved stays WARNING, since
+    the record would come back from disk."""
+    from structlog.testing import capture_logs
+
+    from untether.telegram.commands import antigravity_trust
+    from untether.utils.antigravity_state import TrustStore
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    root = _trust_record(project, tmp_path)
+    monkeypatch.setattr(TrustStore, "_write", lambda self, records: False)
+    with capture_logs() as logs:
+        saved = antigravity_trust.revoke(
+            tmp_path / "untether.toml", 555, root, sender_id=11
+        )
+    assert saved is False
+    (log,) = [r for r in logs if r["event"] == "antigravity.config_trust_revoked"]
+    assert log["log_level"] == "warning" and log["reason"] == "user"
 
 
 @pytest.mark.anyio

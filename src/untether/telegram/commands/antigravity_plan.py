@@ -14,6 +14,9 @@ answer acts on the *conversation*, not on a waiting process:
 
 Callback data: ``agy_plan:<approve|deny|discuss>:<request id>``.
 
+#1688: Codex's async question card uses ``agy_plan:a<i>:<request id>``; a tap
+resumes the thread with option *i* as the next user message, like Approve.
+
 Codex's plan card (#965, D4) uses the same callback: the plan's ``engine``
 picks the resume token, the approve prompt ("Implement the plan.") and the
 approved run's mode (Ask me); "Let's discuss" reads "Keep planning".
@@ -36,6 +39,7 @@ _EARLY_TOASTS = {
     "approve": "Approved",
     "deny": "Denied",
     "discuss": "Let's discuss…",
+    antigravity_plan.ANSWER: "Sending your answer…",
 }
 _EXPIRED_TOAST = "This plan has expired"
 _SUPERSEDED_TOAST = "A newer plan replaced this one"
@@ -58,15 +62,25 @@ _MOVED_TEXT = (
 def _parse(args_text: str) -> tuple[str, str] | None:
     action, _, request_id = (args_text or "").partition(":")
     action = action.lower()
-    if action not in antigravity_plan.ACTIONS or not request_id:
+    known = action in antigravity_plan.ACTIONS
+    if not (known or antigravity_plan.answer_index(action) is not None):
+        return None
+    if not request_id:
         return None
     return action, request_id
+
+
+def _toast_key(action: str) -> str:
+    """``a<i>`` taps share one toast (#1688)."""
+    if antigravity_plan.answer_index(action) is not None:
+        return antigravity_plan.ANSWER
+    return action
 
 
 def _early_toast(action: str, plan: antigravity_plan.PendingPlan | None) -> str:
     if action == "discuss" and plan is not None:
         return antigravity_plan.discuss_toast(plan.engine)  # #965
-    return _EARLY_TOASTS[action]
+    return _EARLY_TOASTS[_toast_key(action)]
 
 
 def _refusal_toast(reason: str) -> str:
@@ -126,7 +140,7 @@ class AntigravityPlanCommand:
             reason, plan = antigravity_plan.claim(request_id, channel_id, claim_owner)
         except Exception:  # noqa: BLE001 — a toast must never take out the tap
             logger.debug("antigravity.plan.early_toast_failed", exc_info=True)
-            return _EARLY_TOASTS[action]
+            return _EARLY_TOASTS[_toast_key(action)]
         return _early_toast(action, plan) if reason == "ok" else _refusal_toast(reason)
 
     @staticmethod
@@ -156,14 +170,22 @@ class AntigravityPlanCommand:
                 channel_id=channel_id,
             )
             if reason != "claimed" and await self._retire_card(
-                ctx, card_ref, plan, reason
+                ctx, card_ref, plan, reason, action
             ):
                 # #1074: the card now says why and has no buttons; the toast
                 # said so too, so nothing more is posted.
                 return None
             return CommandResult(text=_refusal_text(reason), notify=False)
 
-        if action == "approve":
+        index = antigravity_plan.answer_index(action)
+        options = plan.extra.get("options")
+        if index is not None and (
+            not isinstance(options, list) or index >= len(options)
+        ):
+            antigravity_plan.release(owner)
+            logger.warning("antigravity.plan.invalid_callback", args_text=ctx.args_text)
+            return CommandResult(text="Invalid plan callback", notify=False)
+        if action == "approve" or index is not None:
             enqueue = getattr(ctx.executor, "enqueue_resume", None)
             if enqueue is None:
                 antigravity_plan.release(owner)
@@ -171,7 +193,12 @@ class AntigravityPlanCommand:
                     "antigravity.plan.approve_unavailable", request_id=request_id
                 )
                 return CommandResult(text=_UNAVAILABLE_TEXT, notify=True)
-            context = antigravity_plan.approve_context(plan)
+            # #1688: an answer keeps the run's own context (the chat's mode).
+            context = (
+                antigravity_plan.approve_context(plan)
+                if index is None
+                else plan.context
+            )
             if plan.cwd is not None:
                 # Never carry a plan out somewhere else than it was written
                 # for (a project's path or worktree can change in between).
@@ -191,10 +218,14 @@ class AntigravityPlanCommand:
                     )
                     await self._edit_card(ctx, card_ref, plan, "deny")
                     return CommandResult(text=_MOVED_TEXT, notify=True)
-            antigravity_plan.resolve(request_id, "approve")
-            await self._edit_card(ctx, card_ref, plan, "approve")
+            decision = "approve" if index is None else antigravity_plan.ANSWER
+            prompt = antigravity_plan.approve_prompt(plan.engine)
+            if index is not None:
+                prompt = plan.extra["answer"] = options[index]  # type: ignore[index]
+            antigravity_plan.resolve(request_id, decision)
+            await self._edit_card(ctx, card_ref, plan, decision)
             await enqueue(
-                antigravity_plan.approve_prompt(plan.engine),
+                prompt,
                 ResumeToken(engine=plan.engine, value=plan.conversation_id),
                 context=context,
                 reply_to_message_id=ctx.message.message_id,
@@ -202,7 +233,7 @@ class AntigravityPlanCommand:
             )
             logger.info(
                 "antigravity.plan.decision",
-                decision="approve",
+                decision=decision,
                 path="resume",
                 request_id=request_id,
                 session_id=plan.conversation_id,
@@ -228,20 +259,23 @@ class AntigravityPlanCommand:
         ref: MessageRef,
         plan: antigravity_plan.PendingPlan | None,
         reason: str,
+        action: str = "",
     ) -> bool:
         """#1074: a tap on a card that can't be answered (replaced by a newer
         plan, expired, already answered) takes its buttons off, so it can't
         be tapped again. A tap still being acted on (``claimed``) is left to
         the tap that holds it."""
         if plan is None:  # expired, restarted, or another chat's card
-            text = _EXPIRED_TEXT
+            text = (
+                antigravity_plan.QUESTION_EXPIRED_TEXT
+                if antigravity_plan.answer_index(action) is not None
+                else _EXPIRED_TEXT
+            )
         else:
             if reason == "superseded":
                 antigravity_plan.mark_retired(plan.request_id)
-            text = antigravity_plan.card_text(
-                plan.name,
-                "closed" if reason == "closed" else plan.status,
-                engine=plan.engine,
+            text = antigravity_plan.plan_card_text(
+                plan, "closed" if reason == "closed" else plan.status
             )
         return await cls._edit_text(ctx, ref, text)
 
@@ -254,7 +288,7 @@ class AntigravityPlanCommand:
         decision: str,
     ) -> None:
         """The card shows the decision and loses its buttons."""
-        text = antigravity_plan.card_text(plan.name, decision, engine=plan.engine)
+        text = antigravity_plan.plan_card_text(plan, decision)
         await cls._edit_text(ctx, ref, text)
 
     @staticmethod

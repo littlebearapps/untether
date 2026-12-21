@@ -606,6 +606,12 @@ class TestCodexBuildRunnerDenylist:
     def test_209_codex_managed_additions_rejected(self, extra: list[str]) -> None:
         self._rejected(extra, match="managed by Untether")
 
+    # #1695: exec-only and fresh-prompt-only, so from extra_args (before `exec`)
+    # codex rejects them on every run; the hint names the config key instead.
+    @pytest.mark.parametrize("extra", [["--subagents"], ["--no-subagents"]])
+    def test_1695_codex_subagent_flags_rejected(self, extra: list[str]) -> None:
+        self._rejected(extra, match="agents.enabled")
+
     def test_209_codex_double_dash_rejected(self) -> None:
         self._rejected(["--"], match="bare `--`")
 

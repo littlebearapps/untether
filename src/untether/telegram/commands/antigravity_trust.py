@@ -85,7 +85,8 @@ def revoke(
     if store is None or record is None:
         return None
     saved = store.revoke(chat_id, root)
-    logger.warning(
+    # A deliberate tap is routine (#1693); an unsaved removal could come back.
+    (logger.info if saved else logger.warning)(
         "antigravity.config_trust_revoked",
         reason="user",
         chat_id=chat_id,

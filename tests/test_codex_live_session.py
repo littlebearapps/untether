@@ -36,7 +36,7 @@ from tests.test_codex_app_server_turns import (
 )
 from untether.live_followup import inject_live_followup
 from untether.live_sessions import live_backend
-from untether.model import CompletedEvent, TurnEvent
+from untether.model import ActionEvent, CompletedEvent, TurnEvent
 from untether.runners import codex_app_server as gate
 from untether.runners.codex_rpc import CodexRpcPeer, Response, RpcError
 from untether.runners.run_options import EngineRunOptions, apply_run_options
@@ -488,6 +488,42 @@ async def test_cancel_mid_turn_interrupts_then_closes(
     ]
     assert [(e.turn, e.ok) for e in done] == [(2, False)]
     assert sum(isinstance(e, CompletedEvent) for e in run.events) == 1
+
+
+@pytest.mark.anyio
+async def test_cancel_with_a_card_open_reads_cancelled_not_withdrawn(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    """#1689: /cancel or /new interrupts the turn waiting on a card; Codex
+    then clears it, but the row says the user cancelled, not Codex."""
+    request = {
+        "id": 71,
+        "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": THREAD, "itemId": "c9", "command": "rm -rf build"},
+    }
+    fake = Fake(tmp_path, followup={"approval": request, "hold": True})
+
+    async def body(run: LiveRun) -> None:
+        await gate.start_followup(run.state, "x", command_uuid="f1")
+        with anyio.fail_after(5):
+            while not run.state.cards.pending:
+                await anyio.sleep(0.01)
+        # Codex's thread/status/changed flag (the fake doesn't send it).
+        run.state.waiting[THREAD] = ("waitingOnApproval",)
+        assert await BACKEND.interrupt_pending_turn(THREAD) is True
+        assert await BACKEND.close(THREAD, "cancel", notice=True) is True
+
+    run = await _live(fake, body)
+    [closed] = [
+        e
+        for e in run.events
+        if isinstance(e, ActionEvent)
+        and e.phase == "completed"
+        and (e.action.detail or {}).get("request_id")
+    ]
+    assert closed.action.title.startswith("⏹️ Cancelled: ")
+    assert "Withdrawn" not in closed.action.title
+    assert closed.ok is False
 
 
 @pytest.mark.anyio
