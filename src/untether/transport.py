@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -40,6 +40,9 @@ class SendOptions:
 _MESSAGE_KIND: ContextVar[str | None] = ContextVar(
     "untether_message_kind", default=None
 )
+_ABANDONED_FOLLOWUP: ContextVar[Callable[[], None] | None] = ContextVar(
+    "untether_abandoned_followup", default=None
+)
 
 
 @contextmanager
@@ -54,6 +57,19 @@ def message_kind(kind: str | None) -> Iterator[None]:
 
 def current_message_kind() -> str | None:
     return _MESSAGE_KIND.get()
+
+
+@contextmanager
+def abandoned_followup(callback: Callable[[], None]) -> Generator[None]:
+    token = _ABANDONED_FOLLOWUP.set(callback)
+    try:
+        yield
+    finally:
+        _ABANDONED_FOLLOWUP.reset(token)
+
+
+def current_abandoned_followup() -> Callable[[], None] | None:
+    return _ABANDONED_FOLLOWUP.get()
 
 
 class Transport(Protocol):

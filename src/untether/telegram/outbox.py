@@ -62,6 +62,9 @@ class OutboxOp:
     #: at close), so a final can still be kept for redelivery. Never called
     #: for a superseded op: a newer op took its place.
     on_dropped: Callable[[], None] | None = None
+    on_abandoned: Callable[[object], Awaitable[None]] | None = None
+    abandoned: bool = False
+    abandoned_cleanup_started: bool = False
     done: anyio.Event = field(default_factory=anyio.Event)
     result: Any = None
 
@@ -141,8 +144,42 @@ class TelegramOutbox:
             self._cond.notify()
         if not wait:
             return None
-        await op.done.wait()
+        try:
+            await op.done.wait()
+        except anyio.get_cancelled_exc_class():
+            if op.on_abandoned is not None:
+                with anyio.CancelScope(shield=True):
+                    await self._abandon(key=key, op=op)
+            raise
         return op.result
+
+    async def _abandon(self, *, key: Hashable, op: OutboxOp) -> None:
+        # Picking a pending operation and abandoning it share this lock, so
+        # either it is dropped before dispatch or its result has one owner.
+        async with self._cond:
+            if self._pending.get(key) is op:
+                self._pending.pop(key)
+                op.drop()
+                self._cond.notify_all()
+                return
+            op.abandoned = True
+            done = op.done.is_set()
+        if done:
+            await self._finish_abandoned(op)
+
+    async def _finish_abandoned(self, op: OutboxOp) -> None:
+        if op.on_abandoned is None:
+            return
+        async with self._cond:
+            if op.abandoned_cleanup_started:
+                return
+            op.abandoned_cleanup_started = True
+        try:
+            await op.on_abandoned(op.result)
+        except Exception:  # noqa: BLE001 - the outbox must keep draining
+            logger.warning(
+                "outbox.abandoned_cleanup.failed", label=op.label, exc_info=True
+            )
 
     async def drop_pending(self, *, key: Hashable) -> None:
         async with self._cond:
@@ -288,7 +325,9 @@ class TelegramOutbox:
                 except RetryAfter as exc:
                     self.retry_at = max(self.retry_at, self._clock() + exc.retry_after)
                     async with self._cond:
-                        if self._closed:
+                        if op.abandoned:
+                            op.drop()
+                        elif self._closed:
                             logger.warning(
                                 "outbox.retry_after.closed",
                                 label=op.label,
@@ -316,6 +355,8 @@ class TelegramOutbox:
                     op.chat_id
                 )
                 op.set_result(result)
+                if op.abandoned:
+                    await self._finish_abandoned(op)
         except cancel_exc:
             logger.debug("outbox.worker.cancelled")
             return

@@ -9,7 +9,7 @@ import anyio
 import httpx
 
 from ..logging import get_logger
-from ..transport import current_message_kind
+from ..transport import current_abandoned_followup, current_message_kind
 from .api_models import Chat, ChatMember, File, ForumTopic, Message, Update, User
 from .client_api import BotClient, HttpBotClient, SendOutcome, TelegramRetryAfter
 from .outbox import (
@@ -119,6 +119,7 @@ class TelegramClient:
         wait: bool = True,
         superseded_result: Any = None,
         on_dropped: Callable[[], None] | None = None,
+        on_abandoned: Callable[[object], Awaitable[None]] | None = None,
     ) -> Any:
         request = OutboxOp(
             execute=execute,
@@ -129,6 +130,7 @@ class TelegramClient:
             kind=current_message_kind(),
             superseded_result=superseded_result,
             on_dropped=on_dropped,
+            on_abandoned=on_abandoned,
         )
         return await self._outbox.enqueue(key=key, op=request, wait=wait)
 
@@ -210,6 +212,16 @@ class TelegramClient:
                 **({"on_failure": on_failure} if on_failure is not None else {}),
             )
 
+        report_unknown = current_abandoned_followup()
+
+        async def discard_abandoned_progress(result: object) -> None:
+            if isinstance(result, Message):
+                await self.delete_message(chat_id, result.message_id, wait=False)
+                if replace_message_id is not None:
+                    await self.delete_message(chat_id, replace_message_id, wait=False)
+            elif report_unknown is not None:
+                report_unknown()
+
         if replace_message_id is not None:
             await self._outbox.drop_pending(key=("edit", chat_id, replace_message_id))
         result = await self.enqueue_op(
@@ -226,6 +238,11 @@ class TelegramClient:
             # #1286: a send the outbox drops before dispatch was never sent.
             on_dropped=(
                 (lambda: on_failure("resendable")) if on_failure is not None else None
+            ),
+            on_abandoned=(
+                discard_abandoned_progress
+                if current_message_kind() == "followup_progress"
+                else None
             ),
         )
         if replace_message_id is not None and result is not None:
@@ -302,6 +319,10 @@ class TelegramClient:
                 wait=wait,
             )
 
+        async def discard_abandoned_edit(result: object) -> None:
+            if isinstance(result, Message):
+                await self.delete_message(chat_id, message_id, wait=False)
+
         # #598: opt this op into the SUPERSEDED disposition so a coalesced edit
         # (a newer same-key edit, or a delete/replace dropping this one) is
         # distinguishable from a real failure. The transport layer treats
@@ -318,6 +339,11 @@ class TelegramClient:
             chat_id=chat_id,
             wait=wait,
             superseded_result=SUPERSEDED,
+            on_abandoned=(
+                discard_abandoned_edit
+                if current_message_kind() == "followup_progress"
+                else None
+            ),
         )
 
     async def delete_message(
