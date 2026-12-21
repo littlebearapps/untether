@@ -4,6 +4,7 @@
 
 ### fixes
 
+- **fix(antigravity):** tapping 🔒 Revoke trust in `/config` now logs `antigravity.config_trust_revoked` at INFO, like `config_trusted`, since it's a deliberate choice; a revoke whose removal couldn't be saved, and the automatic revokes after a config change or failed re-check, still log at WARNING [#1693](https://github.com/littlebearapps/untether/issues/1693)
 - **fix(telegram):** GitHub alert blocks in a reply or plan (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`, which Antigravity's Plan first plans often use) now show as a bold "ℹ️ Note", "💡 Tip", "❗ Important", "⚠️ Warning" or "🛑 Caution" heading in the quote instead of the raw `[!NOTE]` marker [#1692](https://github.com/littlebearapps/untether/issues/1692)
 - **fix(antigravity):** the Antigravity CLI drift check no longer fails on agy 1.6.1, which leaves out the reset time for a usage window that hasn't started yet; `/usage` already showed such a window as 0% used with no reset time, and a unit test now pins that [#1691](https://github.com/littlebearapps/untether/issues/1691)
 - **fix(opencode):** an OpenCode run that fails before it has written anything (for example, a resume line naming a session that no longer exists) now shows the failure text once on the error card, not twice [#1686](https://github.com/littlebearapps/untether/issues/1686)
