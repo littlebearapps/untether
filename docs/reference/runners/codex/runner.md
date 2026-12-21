@@ -289,6 +289,20 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   (`codex.app_server.question`). A tap or typed reply goes back as `{answers: {<id>: {answers: [..]}}}`
   (`codex.app_server.question.answered`, lengths only) and the row closes `❓ answered`. `serverRequest/resolved`
   before an answer gives "❓ question withdrawn — Codex stopped waiting".
+- **Async questions ([#1688](https://github.com/littlebearapps/untether/issues/1688)).** From codex-cli 0.177 the Plan
+  mode tool list offers `request_user_input_async` up front, and the model uses it rather than the blocking tool (seen on
+  0.177.4 and 0.179.0, `gpt-6.1-sol`). Codex answers the tool `{"accepted": true}` at once and sends the question as an
+  `agentMessage` item with `delivery: "async"` and `questions: [{title, options}]` (stable schema fields; `text` is the
+  title plus `- option` lines, phase `final_answer`). No server request comes; the reply "arrives asynchronously as a
+  new user message". Untether keeps that text at the top of the final, so a later `final_answer` ("choose … above") can't
+  hide it. One question with options, in an attended run with Ask mode on, also gets a card after the final, "❓ Codex
+  asked — <title>", with one button per option (up to 4; `codex.app_server.async_question card=True`). It shares the
+  plan card's store and callback (`agy_plan:a<i>:<id>`, originator check included). A tap resumes the thread with the
+  option as the next message through the same queue as Approve (a warm session takes it as a follow-up:
+  `codex.live_session.injected`), logs `antigravity.plan.decision decision=answer` and edits the card to "✅ Sent to
+  Codex: <option>". A typed reply also answers, and any later run on the thread retires the card ("No longer current").
+  Several questions, a free-text question, cron/webhook runs and Ask mode off get the text only (typed reply). The
+  blocking `item/tool/requestUserInput` path above is unchanged.
 - **Secret questions.** For a question marked `isSecret`, the typed reply is never echoed ("Answer sent to Codex."),
   logged or shown on a row (`❓ answered (hidden)`), and leaves Untether's stores once sent. The user's own message
   stays in the chat.
@@ -359,5 +373,6 @@ What the Codex runner builds itself, and why (native-first rule, step 4). Checke
 | Preamble skipped on plan turns ([#965](https://github.com/littlebearapps/untether/issues/965)) | custom | 0.171.0, 2026-11-28 | Codex's Plan template governs the output, and the preamble's summary format fights its `<proposed_plan>` block (`preamble.skipped reason=codex_plan_mode`). Other turns keep the preamble (Preamble row above) |
 | Plan checklist row ([#965](https://github.com/littlebearapps/untether/issues/965)) | native, opportunistic | 0.171.0, 2026-11-28 (P7) | `turn/plan/updated` (stable) depends on the model calling `update_plan`; P7 saw none on `gpt-6.1-sol`. A row only when it arrives |
 | Question buttons ([#965](https://github.com/littlebearapps/untether/issues/965)) | native + rendering | 0.171.0, 2026-11-28 (P7) | `item/tool/requestUserInput` is a stable method with an "EXPERIMENTAL" payload, read leniently (null `options`, at most 3 questions and 4 options); the shared ask keyboard is Untether's surface |
+| Async question card ([#1688](https://github.com/littlebearapps/untether/issues/1688)) | native + rendering | 0.179.0, 2026-12-21 | `request_user_input_async` arrives as the stable `agentMessage.delivery`/`questions` fields; the answer is a plain next user message, as the tool's contract says (Codex has no answer request for it). The option buttons and their store (reusing the plan card's) are Untether's surface. Not built: buttons for several questions or free-text questions (typed reply). No native opt-out exists that keeps the blocking tool (openai/codex#43821) |
 | `isSecret` never echoed ([#965](https://github.com/littlebearapps/untether/issues/965), D5) | custom (policy) | 0.171.0, 2026-11-28 | Codex flags the question, but the answer passes through Telegram and Untether. Untether never repeats, logs or shows it and drops it once sent; the user's own message isn't deleted |
 | Empty answers for unattended runs and Ask mode off ([#965](https://github.com/littlebearapps/untether/issues/965)) | native fallback | 0.171.0, 2026-11-28 | `{answers: {}}` is a valid `ToolRequestUserInputResponse`, and Codex's Plan template has the model carry on with its best judgement when a question comes back unanswered. It replaces the old `-32601` refusal |

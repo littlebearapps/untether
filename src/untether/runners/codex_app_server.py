@@ -788,6 +788,9 @@ class AppServerRunState(CodexRunState):
     experimental: bool = False
     reset: bool = False
     plan_text: str | None = None
+    # #1688: this turn's ``request_user_input_async`` message (its text and
+    # questions); the answer comes back as the next user message.
+    async_question: cas.AgentMessageItem | None = None
     # The chat's effort at spawn (a live follow-up has no run options).
     effort: str | None = None
     # 965-2 plan card: ``plan-auto`` approves by itself; ``approved_plan`` =
@@ -1891,6 +1894,11 @@ class CodexAppServerRunner(CodexRunner):
             if phase != "completed":
                 return []
             self._note_moderation(item, state)
+            if item.delivery == "async" and item.questions:
+                # #1688: a later final_answer must not hide the question
+                # (``_answer`` keeps it; ``_plan_outcome`` adds its card).
+                state.async_question = item
+                return []
             state.turn_agent_messages.append(
                 _AgentMessageSummary(text=item.text, phase=item.phase)
             )
@@ -2029,6 +2037,11 @@ class CodexAppServerRunner(CodexRunner):
     def _answer(state: AppServerRunState) -> str:
         messages = state.turn_agent_messages
         selected = _select_final_answer(messages)
+        question = state.async_question.text.strip() if state.async_question else ""
+        if question and question not in (selected or ""):
+            # #1688: Codex's own text for its async question (title and
+            # "- option" lines), before whatever it said next.
+            selected = f"{question}\n\n{selected}" if selected else question
         if selected is None and state.plan_text:
             return state.plan_text  # #965: a plan turn has no agent message
         if selected is None and messages:
@@ -2146,6 +2159,10 @@ class CodexAppServerRunner(CodexRunner):
                     auto=state.plan_auto,
                 )
                 usage[REVIEW_CARD_KEY] = card
+        if REVIEW_CARD_KEY not in usage:
+            card = self._async_question_card(state)
+            if card is not None:
+                usage[REVIEW_CARD_KEY] = card
         if state.superseded_cards:
             retired = antigravity_plan.retire(
                 state.superseded_cards, "superseded" if state.plan else "closed"
@@ -2154,6 +2171,71 @@ class CodexAppServerRunner(CodexRunner):
             if retired:
                 usage[RETIRED_CARDS_KEY] = retired
         return answer, usage or None
+
+    @staticmethod
+    def _async_question_card(state: AppServerRunState) -> dict[str, Any] | None:
+        """#1688: option buttons for this turn's ``request_user_input_async``
+        question (its text is already in the final, ``_answer``). Only one
+        question with options gets a card; several, or free text, are
+        answered by a typed reply. None when nobody can tap (cron/webhook)
+        or Ask mode is off."""
+        from ..utils import antigravity_plan
+        from ..utils.paths import (
+            get_run_channel_id,
+            get_run_context,
+            get_run_sender_id,
+            get_run_thread_id,
+        )
+
+        item = state.async_question
+        if (
+            item is None
+            or not state.thread_id
+            or state.unattended is not None
+            or state.ask_questions is False
+        ):
+            return None
+        questions = item.questions or []
+        first = questions[0] if len(questions) == 1 else None
+        title = first.get("title") if isinstance(first, dict) else None
+        raw = first.get("options") if isinstance(first, dict) else None
+        options = [
+            o.strip()
+            for o in (raw if isinstance(raw, list) else [])
+            if isinstance(o, str) and o.strip()
+        ][: antigravity_plan.QUESTION_MAX_OPTIONS]
+        if not isinstance(title, str) or not title.strip() or not options:
+            logger.info(
+                "codex.app_server.async_question",
+                questions=len(questions),
+                card=False,
+            )
+            return None
+        base = get_run_base_dir()
+        pending = antigravity_plan.register(
+            engine=ENGINE,
+            conversation_id=state.thread_id,
+            name=" ".join(title.split()),
+            channel_id=get_run_channel_id(),
+            thread_id=get_run_thread_id(),
+            context=get_run_context(),
+            cwd=str(base) if base is not None else None,
+            originator=get_run_sender_id(),
+        )
+        pending.extra["options"] = options
+        state.superseded_cards.extend(pending.extra.get("superseded", ()))
+        logger.info(
+            "codex.app_server.async_question",
+            questions=1,
+            card=True,
+            options=len(options),
+            request_id=pending.request_id,
+        )
+        return {
+            "id": pending.request_id,
+            "text": antigravity_plan.plan_card_text(pending),
+            "buttons": antigravity_plan.question_keyboard(pending.request_id, options),
+        }
 
     def _on_response(
         self, msg: Response, *, state: AppServerRunState, resume: ResumeToken | None
@@ -2630,6 +2712,7 @@ class CodexAppServerRunner(CodexRunner):
         state.turn_open = True
         state.turn_agent_messages.clear()
         state.plan_text = None
+        state.async_question = None
         state.card_stop = False
         if not (state.live_mode and state.completed_turns):
             return []
