@@ -2894,6 +2894,19 @@ _RATE_LIMIT_WINDOW_LABELS: dict[str, str] = {
 # namespace shares the reset). Value: (monotonic deadline, display string).
 _RATE_LIMIT_RESET_LATCH: dict[str, tuple[float, str]] = {}
 
+# #1694: the usage hold. A native `rejected` rate_limit_event for a window that
+# stops every model latches its own `resetsAt` (epoch seconds) per auth
+# namespace; until then cron/webhook Claude runs are skipped before they spawn
+# (`telegram/loop.py`). The per-model weekly windows (Opus, Sonnet) and the
+# extra-usage window leave other models usable, so they never hold. Cleared at
+# `resetsAt` or by any successful result. In memory: a restart forgets it, and
+# the next refused run re-arms it.
+_USAGE_HOLD_WINDOWS: frozenset[str] = frozenset(
+    {"five_hour", "seven_day", "seven_day_overage_included"}
+)
+# Value: (resetsAt epoch seconds, rate_limit_type).
+_USAGE_HOLD: dict[str, tuple[float, str]] = {}
+
 # Case-insensitive; timezone REQUIRED — without an explicit zone the clock
 # time is unresolvable (containers commonly run UTC while the account does
 # not), so we fail closed to the 60s default rather than guess.
@@ -3082,6 +3095,45 @@ def _latched_rate_limit_reset() -> tuple[float, str] | None:
         _RATE_LIMIT_RESET_LATCH.pop(key, None)
         return None
     return remaining, display
+
+
+def _arm_usage_hold(info: claude_schema.RateLimitInfo) -> None:
+    """#1694: latch a `rejected` snapshot's own reset as the usage hold (the
+    later reset wins when two account-wide windows are both spent)."""
+    window = info.rate_limit_type
+    if window not in _USAGE_HOLD_WINDOWS or info.resets_at is None:
+        return
+    key = _rate_limit_latch_key()
+    current = _USAGE_HOLD.get(key)
+    if current is not None and current[0] >= info.resets_at:
+        return
+    _USAGE_HOLD[key] = (info.resets_at, window)
+    logger.info(
+        "claude.usage_hold.armed", rate_limit_type=window, resets_at=info.resets_at
+    )
+
+
+def _clear_usage_hold() -> None:
+    """#1694: a successful result proves the account can run again."""
+    if _USAGE_HOLD.pop(_rate_limit_latch_key(), None) is not None:
+        logger.info("claude.usage_hold.cleared", reason="run_succeeded")
+
+
+def usage_hold() -> tuple[float, str, str] | None:
+    """#1694: ``(resetsAt epoch, window label, reset display)`` — e.g.
+    ``(1797973200.0, "7-day", "Wed 08:00 AEDT")`` — while a native usage
+    limit is in force for this auth namespace, else None (an expired hold is
+    pruned)."""
+    key = _rate_limit_latch_key()
+    entry = _USAGE_HOLD.get(key)
+    if entry is None:
+        return None
+    resets_at, window = entry
+    if resets_at <= time.time():
+        _USAGE_HOLD.pop(key, None)
+        logger.info("claude.usage_hold.cleared", reason="reset_passed")
+        return None
+    return resets_at, _rate_limit_window_label(window), _format_reset_clock(resets_at)
 
 
 def _action_cap_clause(text: str | None) -> tuple[str, str] | None:
@@ -3527,6 +3579,7 @@ def _translate_rate_limit_event(
                 return []
             # The stream's own reset time is authoritative — it beats the
             # #692 result-text parse.
+            _arm_usage_hold(info)
             retry_s = remaining
             source = "resets_at"
             reset_display = _format_reset_clock(info.resets_at)
@@ -9501,6 +9554,8 @@ def _translate_claude_event_base(
             return out
         case claude_schema.StreamResultMessage():
             ok = not event.is_error
+            if ok:
+                _clear_usage_hold()  # #1694
             result_text = event.result or ""
             if ok and not result_text and state.last_assistant_text:
                 result_text = state.last_assistant_text

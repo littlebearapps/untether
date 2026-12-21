@@ -2,6 +2,10 @@
 
 ## v0.36.3 (unreleased)
 
+### changes
+
+- **feat(claude):** once Claude Code reports that a 5-hour or weekly usage limit is used up (its `rate_limit_event` with status `rejected` and a reset time), cron and webhook runs on Claude are skipped until that reset instead of each starting Claude only to fail with an error final. Each chat gets one quiet notice per limit, such as "⏸️ Skipped cron:daily: Claude's 7-day usage limit is reached until Wed 08:00 AEDT …", and every skip is logged (`claude.usage_hold.run_skipped`) and journalled as refused. Skipped runs are not replayed after the reset. Messages you send, `/at` and loop runs, and other engines are not held, and the hold ends early as soon as any Claude run succeeds. A per-model weekly limit (Opus or Sonnet) doesn't hold runs, since other models still work [#1694](https://github.com/littlebearapps/untether/issues/1694)
+
 ### fixes
 
 - **fix(antigravity):** tapping 🔒 Revoke trust in `/config` now logs `antigravity.config_trust_revoked` at INFO, like `config_trusted`, since it's a deliberate choice; a revoke whose removal couldn't be saved, and the automatic revokes after a config change or failed re-check, still log at WARNING [#1693](https://github.com/littlebearapps/untether/issues/1693)
