@@ -19,7 +19,7 @@ flags and sessions, and a Gemini CLI setup doesn't carry over.
 | Permission modes | Workspace (default), Plan first, Ask me, Full access. Full access applies only when you choose it (in `/config`, `[antigravity] permission_mode` or a cron's own setting) |
 | Approval buttons (Ask me), question buttons, `/steer` | Yes, with [Untether's agy plugin](#telegram-questions-and-steer) installed on the host |
 | `/usage` | agy's quota groups and AI credits, at no token cost |
-| `/compact` | Yes, where agy offers it headless: agy's own compaction of the chat's conversation. No other agy slash command is passed through |
+| `/compact` | agy 1.3.5 to 1.5.18 only: agy's own compaction of the chat's conversation. From agy 1.5.25 on (1.6.1 included) agy doesn't offer it headless, so Untether says so and starts nothing ([what to do instead](#compact-the-conversation)). No other agy slash command is passed through |
 | Cost | Tokens only, no dollar figure, so `[cost_budget]` never trips |
 | Live sessions | Opt-in (`live_sessions = true`, off by default): Workspace and Full access chats keep agy running between messages. See [Live sessions](#live-sessions) |
 
@@ -382,16 +382,26 @@ With no model set (agy's default), or a model Untether has no published figure f
 
 ## Compact the conversation
 
-Send `/compact` to have agy summarise the chat's conversation and free up its context window. Untether passes it
+Send `/compact` to have agy summarise the chat's conversation and free up its context window. This works with agy
+1.3.5 to 1.5.18; newer agy releases don't offer it headless (see the first point below). Untether passes it
 to agy as agy's own command (it is the only agy slash command that gets through; anything else starting with `/`
 still reaches the model as text) and answers
 `🗜️ Context compacted (manual)` when agy reports the compaction. agy doesn't say how much smaller the context got,
 so there is no token figure: the `~N% ctx` on your next message shows the drop. `/compact <message>` compacts and
 then answers the message, under a `🗜️ Context compacted.` line.
 
-- Some agy releases (such as 1.5.25) don't offer `/compact` headless. Untether checks first, at no token cost, and
-  if it isn't offered replies `Compaction isn't available: …` and starts nothing. agy still compacts long
-  conversations on its own.
+- agy 1.5.25 and later (checked up to 1.6.1) don't offer `/compact` headless. Untether checks first, at no token
+  cost, and if it isn't offered replies `Compaction isn't available: …`, starts nothing and keeps the conversation.
+  What you can do instead, all native to agy:
+  - nothing: agy still compacts long conversations on its own, and each compaction is counted in the status line
+    (`~5% ctx (1)`);
+  - compact by hand in agy's own terminal on the host: run `agy --conversation <id>` with the id from the chat's
+    resume line (`↩️ agy --conversation …`), type `/compact`, wait for `Conversation compacted`, quit, then carry on
+    in Telegram as usual. Do this while the chat isn't running anything;
+  - or send `/new` to start a fresh conversation.
+
+  `agy conversations compact` is something else: it shrinks old conversation files on disk and doesn't free any
+  context.
 - In a new chat, or after `/new`, there is nothing to compact: Untether replies
   `Nothing to compact: this chat has no Antigravity conversation yet.` and starts nothing.
 - Sent while a run is working, `/compact` waits its turn like any follow-up and runs when that run ends. It is
@@ -519,7 +529,7 @@ This is a tripwire with known limits, not isolation. The limits are listed in th
 - Claude Code's extras: the Pause & Outline Plan button, Loop mode and a
   progress row when the conversation is compacted automatically (agy's own compactions are only counted in the
   status line; `/compact` is confirmed).
-- agy's other slash commands: only `/compact` is passed through (see
+- agy's other slash commands: only `/compact` is passed through, on agy versions that offer it headless (see
   [Compact the conversation](#compact-the-conversation)); any other `/`-leading message reaches the model as
   text.
 - agy's own Auto mode (`--mode auto`, agy 1.3.5): none of the permission modes uses it. Workspace never runs shell

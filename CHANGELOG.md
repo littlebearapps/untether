@@ -52,6 +52,7 @@
 
 ### docs
 
+- **antigravity:** the docs no longer say `/compact` works on every agy version. agy compacts headlessly from 1.3.5 to 1.5.18. From 1.5.25 on (1.6.1 included) it doesn't offer `/compact` to Untether, which replies `Compaction isn't available` and starts nothing. The Antigravity guide, error list and command reference now give the native ways round it: let agy compact on its own, run `/compact` in agy's own terminal with `agy --conversation <id>` from the chat's resume line, or send `/new` [#1690](https://github.com/littlebearapps/untether/issues/1690)
 - security documentation brought in line with the v0.36.3 fixes: one "Security improvements in v0.36.3" section in `SECURITY.md` covering every fix, an "Upgrading to v0.36.3" section in the update guide (agy plugin reinstall, newly refused uploads and webhook writes, per-run outbox folder for custom preambles, state-permission notice, Codex read-only in untrusted projects, `auto` allowlist, group-chat command changes and `/auth codex confirm`, Codex 0.177.3 and `persistent`, renamed `loop=` / `at=` log fields, Dependabot), `admin_user_ids` / `approver_user_ids` in the security, group-chat and transport docs, webhook auth, reload and file-write wording corrected across the trigger docs, the stale v0.36.3 ACP roadmap lines moved to v0.36.4, and the test catalogue folded to one entry per test file with current counts [#1661](https://github.com/littlebearapps/untether/issues/1661)
 
 ## v0.36.2 (2026-12-10)
