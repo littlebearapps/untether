@@ -176,7 +176,8 @@ App-server only. Checked against codex-cli 0.171.0 (schema, source, and the toke
   grants nothing.
 - **Answers.** `CodexResponder` (engine `codex`, `ia:` prefix) writes the answer from the tap through the peer's
   locked write. `serverRequest/resolved` closes the card with the answer, or withdraws it ("⏹️ Withdrawn by Codex")
-  when Codex dropped it unanswered. Cards still open at `turn/completed` are retired, and the run's end drops the
+  when Codex dropped it unanswered, or "⏹️ Cancelled" when it was dropped because Untether interrupted the turn
+  (`/cancel`, `/new`, time limit: `interrupted_turn`, #1689; `serverRequest/resolved` carries no reason, 0.179.0). Cards still open at `turn/completed` are retired, and the run's end drops the
   session, so a late tap writes nothing. There's no deadline: Codex has none for these requests.
 - **Auto-review.** `item/autoApprovalReview/started|completed` give 🛡️ rows (allowed, denied with the rationale,
   timed out, stopped); no card, no push. `guardianWarning` gives a ⚠️ row. `codexErrorInfo: "tooManyDenials"` (with

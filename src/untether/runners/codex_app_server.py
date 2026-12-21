@@ -424,6 +424,7 @@ _STOPPED_BY_CARD = (
     " next message."
 )
 _WITHDRAWN = "\N{BLACK SQUARE FOR STOP}\N{VARIATION SELECTOR-16} Withdrawn by Codex"
+_CANCELLED = "\N{BLACK SQUARE FOR STOP}\N{VARIATION SELECTOR-16} Cancelled"
 # Items with no row: the prompt echo and hook text (plan: ``_item_rows``, #965).
 _SILENT_ITEM_TYPES = frozenset({"userMessage", "hookPrompt"})
 # #1448: ``subAgentActivity.kind`` → row wording (others shown as sent).
@@ -719,6 +720,9 @@ class AppServerRunState(CodexRunState):
     unattended_denied: list[str] = field(default_factory=list)
     # A card's Stop (``cancel``) interrupted the turn on purpose.
     card_stop: bool = False
+    # #1689: the turn Untether interrupted (/cancel, /new, time limit); its
+    # unanswered cards read "Cancelled", not "Withdrawn by Codex".
+    interrupted_turn: str | None = None
     # #1412: the main thread's turn/completed arrived (any status); mirrored
     # onto ``JsonlStreamState.saw_result`` for session.summary.
     saw_result: bool = False
@@ -1750,13 +1754,25 @@ class CodexAppServerRunner(CodexRunner):
     def _close_card(
         self, state: AppServerRunState, request_id: str, pending: approvals.Pending
     ) -> UntetherEvent:
+        # serverRequest/resolved carries no reason (0.179.0): we know we interrupted.
+        cancelled = state.interrupted_turn is not None and pending.turn_id in (
+            None,
+            state.interrupted_turn,
+        )
         if pending.method == approvals.USER_INPUT:
             if pending.answer is None:
                 withdraw(request_id)
                 logger.info(
-                    "codex.app_server.question.withdrawn", request_id=request_id
+                    "codex.app_server.question.withdrawn",
+                    request_id=request_id,
+                    cancelled=cancelled,
                 )
-                title, ok = approvals.QUESTION_WITHDRAWN, False
+                title = (
+                    approvals.QUESTION_CANCELLED
+                    if cancelled
+                    else approvals.QUESTION_WITHDRAWN
+                )
+                ok = False
             else:
                 # D5: never the answer itself on a secret question's row.
                 title, ok = (
@@ -1776,8 +1792,13 @@ class CodexAppServerRunner(CodexRunner):
             )
         if pending.answer is None:
             withdraw(request_id)
-            logger.info("codex.app_server.approval.withdrawn", request_id=request_id)
-            title, ok = f"{_WITHDRAWN}: {pending.label}", False
+            logger.info(
+                "codex.app_server.approval.withdrawn",
+                request_id=request_id,
+                cancelled=cancelled,
+            )
+            title = f"{_CANCELLED if cancelled else _WITHDRAWN}: {pending.label}"
+            ok = False
         else:
             title = f"{approvals.ANSWER_TITLES[pending.answer]}: {pending.label}"
             ok = pending.answer in {"approve", "session", "always"}
@@ -3685,6 +3706,7 @@ async def interrupt_pending_turn(
     ):
         return False
     target = state.turn_id
+    state.interrupted_turn = target
     try:
         await state.peer.submit(  # type: ignore[union-attr]
             "turn/interrupt", {"threadId": session_id, "turnId": target}
