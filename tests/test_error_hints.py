@@ -579,6 +579,20 @@ class TestAntigravityHints:
         assert hint is not None
         assert "pi --list-models" in hint and "/model clear" in hint
 
+    def test_pi_no_api_key(self):
+        # #1687: Pi 1.10's text for a provider with no key or sign-in, as the
+        # runner reports it (CLI-exit line first), plus the model-registry
+        # variant. Sending again or /new can't help, so not the generic hint.
+        for msg in (
+            "pi failed (rc=1).\nsession: 01a29235 · resumed\nNo API key found"
+            " for mistral.\n\nUse /login to log into a provider via OAuth or"
+            " API key. See:\n  [path]/providers.md",
+            'No API key found for "mistral"',
+        ):
+            hint = get_error_hint(msg) or ""
+            assert "/login" in hint and "/model clear" in hint, msg
+            assert "/new" not in hint, msg
+
     def test_effort_errors_outrank_invalid_model(self):
         effort_hint = _hint_for('" effort (available:')
         for msg in (
