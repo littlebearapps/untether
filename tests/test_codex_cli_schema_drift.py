@@ -31,7 +31,7 @@ from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.schemas.codex import CODEX_USAGE_FIELDS
 
 # Last CLI these probes were re-derived against.
-PROBED_CLI_VERSION = "0.177.3"
+PROBED_CLI_VERSION = "0.179.0"
 
 pytestmark = pytest.mark.skipif(
     shutil.which("codex") is None, reason="codex CLI not installed"
@@ -170,6 +170,8 @@ _209_EXEC_FLAGS = (
     "--ignore-user-config",
     "--ephemeral",
     "--trust",
+    "--subagents",
+    "--no-subagents",
 )
 # Inherited into exec from the ROOT position, where extra_args sit.
 _209_ROOT_LIVE = (
@@ -186,6 +188,8 @@ _209_ROOT_REJECTED = (
     "--ignore-user-config",
     "--ephemeral",
     "--trust",
+    "--subagents",
+    "--no-subagents",
 )
 
 # Every long flag in `codex --help` plus `codex exec --help` on 0.169.0, classified
@@ -231,6 +235,10 @@ CODEX_FLAGS_CLASSIFIED_0_169_0: dict[str, str] = {
     # exec takes them too (`codex exec --cloud`, #1664); still blocked.
     "--cloud": "blocked",
     "--env": "blocked",
+    # 0.179.0: `agents.enabled` for a new local thread; children inherit the
+    # turn's sandbox and approval policy. Exec-only and fresh-prompt-only (#1695).
+    "--subagents": "managed",
+    "--no-subagents": "managed",
     "--no-alt-screen": "root-only",
     "--no-daemon": "root-only",
 }
