@@ -4,6 +4,7 @@
 
 ### fixes
 
+- **fix(telegram):** GitHub alert blocks in a reply or plan (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`, which Antigravity's Plan first plans often use) now show as a bold "ℹ️ Note", "💡 Tip", "❗ Important", "⚠️ Warning" or "🛑 Caution" heading in the quote instead of the raw `[!NOTE]` marker [#1692](https://github.com/littlebearapps/untether/issues/1692)
 - **fix(antigravity):** the Antigravity CLI drift check no longer fails on agy 1.6.1, which leaves out the reset time for a usage window that hasn't started yet; `/usage` already showed such a window as 0% used with no reset time, and a unit test now pins that [#1691](https://github.com/littlebearapps/untether/issues/1691)
 - **fix(opencode):** an OpenCode run that fails before it has written anything (for example, a resume line naming a session that no longer exists) now shows the failure text once on the error card, not twice [#1686](https://github.com/littlebearapps/untether/issues/1686)
 - **fix(pi):** when a Pi chat picks a model whose provider has no API key or sign-in on the host ("No API key found for mistral"), the error now says to sign in on the host (`pi`, then `/login`) or set the provider's key variable for the Untether service, or `/model clear` to go back to Pi's default, instead of the generic "send it again / /new" advice, which can't help [#1687](https://github.com/littlebearapps/untether/issues/1687)
