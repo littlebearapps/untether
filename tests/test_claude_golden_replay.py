@@ -453,6 +453,7 @@ def _log_line(entry: dict[str, Any], norm: _Normaliser) -> str | None:
 
 
 _TIME_FIELDS = frozenset({"at", "age_s"})
+_OTHER_ENGINE_FIELDS = frozenset({"engine"})  # #1714: None for Claude
 
 
 def _registry_snapshot(norm: _Normaliser) -> dict[str, Any]:
@@ -462,7 +463,12 @@ def _registry_snapshot(norm: _Normaliser) -> dict[str, Any]:
     def strip(obj: Any) -> Any:
         value = norm.value(obj)
         if isinstance(value, dict):
-            return {k: v for k, v in value.items() if k not in _TIME_FIELDS}
+            return {
+                k: v
+                for k, v in value.items()
+                if k not in _TIME_FIELDS
+                and not (k in _OTHER_ENGINE_FIELDS and v is None)
+            }
         return value
 
     snap: dict[str, Any] = {

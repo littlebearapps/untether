@@ -71,12 +71,14 @@ class HandledControl:
     ``action``: approve | deny | discuss | chat | auto | cancelled | timeout |
     superseded (``None`` when unknown). ``outcome``: answered | cancelled |
     expired. ``channel_id``: the chat that resolved it (scopes the memo, #715).
+    ``engine``: who withdrew a ``cancelled`` request (#1714; None: Claude).
     """
 
     action: str | None
     outcome: str
     channel_id: int | None
     at: float
+    engine: str | None = None
 
 
 # Outcomes that record a request Untether can no longer answer; a later tap
@@ -266,6 +268,7 @@ def mark_request_handled(
     action: str | None = None,
     outcome: str = "answered",
     channel_id: int | None = None,
+    engine: str | None = None,
 ) -> None:
     """Record *request_id* as resolved so the reconcile loop can retire it.
 
@@ -298,7 +301,11 @@ def mark_request_handled(
     if channel_id is None:
         channel_id = get_run_channel_id()
     _HANDLED_REQUESTS[request_id] = HandledControl(
-        action=action, outcome=outcome, channel_id=channel_id, at=time.monotonic()
+        action=action,
+        outcome=outcome,
+        channel_id=channel_id,
+        at=time.monotonic(),
+        engine=engine,
     )
     _HANDLED_REQUESTS.move_to_end(request_id)
     while len(_HANDLED_REQUESTS) > _HANDLED_REQUESTS_MAX:
@@ -625,7 +632,7 @@ async def respond(
         # Clean up the mapping after use. ``pop``, not ``del``: the claim
         # makes a concurrent delete impossible, but it is cheap insurance.
         _REQUEST_TO_SESSION.pop(request_id, None)
-        _REQUEST_TO_RESPONDER.pop(request_id, None)
+        asker = _REQUEST_TO_RESPONDER.pop(request_id, None)
         _REQUEST_META.pop(request_id, None)
         if request_id in _CANCELLED_DURING_WRITE:
             # #684: the CLI withdrew the request while we were writing; it
@@ -635,6 +642,7 @@ async def respond(
                 action="cancelled",
                 outcome="cancelled",
                 channel_id=channel_id,
+                engine=asker.engine if asker is not None else None,
             )
             return ControlSendResult(
                 status=ControlRequestStatus.CANCELLED,
@@ -761,6 +769,7 @@ def withdraw(
         # the ``cancelled`` outcome (#685 respond path).
         _CANCELLED_DURING_WRITE.add(request_id)
         return True
+    asker = _REQUEST_TO_RESPONDER.get(request_id)
     if deregister:
         _REQUEST_TO_SESSION.pop(request_id, None)
         _REQUEST_TO_RESPONDER.pop(request_id, None)
@@ -772,6 +781,7 @@ def withdraw(
         action="cancelled",
         outcome="cancelled",
         channel_id=get_run_channel_id() if channel_id is None else channel_id,
+        engine=asker.engine if asker is not None else None,
     )
     return False
 

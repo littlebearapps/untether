@@ -2991,8 +2991,8 @@ def stream_holds_background(stream: Any) -> bool:
     )
 
 
-# #1077: the push sent with a question card names the engine asking.
-_QUESTION_ENGINE_NAMES = {
+# #1077, #1714: the engine's name in messages about what it asked.
+ENGINE_NAMES = {
     "claude": "Claude Code",
     "antigravity": "Antigravity",
     "codex": "Codex",
@@ -3000,7 +3000,7 @@ _QUESTION_ENGINE_NAMES = {
 
 
 def question_notify_text(engine: str) -> str:
-    return f"Question from {_QUESTION_ENGINE_NAMES.get(engine, engine)}"
+    return f"Question from {ENGINE_NAMES.get(engine, engine)}"
 
 
 class ProgressEdits:

@@ -777,10 +777,10 @@ The notice lists only what applies. Either your `untether.toml` holds the bot to
 | Popup | Meaning |
 |---|---|
 | `Already answered — <what the first tap did>` | Someone already answered this request. Nothing more is sent to Claude Code and nothing is posted in the chat ([#685](https://github.com/littlebearapps/untether/issues/685), [#945](https://github.com/littlebearapps/untether/issues/945)). |
-| `No longer needed` | Claude Code withdrew the request (for example the turn ended) ([#684](https://github.com/littlebearapps/untether/issues/684)). |
+| `No longer needed` | The engine withdrew the request (for example the turn ended) ([#684](https://github.com/littlebearapps/untether/issues/684)). |
 | `This request has expired` | A newer request replaced it, or Untether no longer knows about it (for example after a restart). Requests no longer time out after 5 minutes ([#844](https://github.com/littlebearapps/untether/issues/844)). |
 
-A tap that lands while a request is being withdrawn is answered with `⏹️ Claude Code withdrew this request — nothing to answer.`
+A tap that lands while a request is being withdrawn is answered with `⏹️ Claude Code withdrew this request — nothing to answer.` (or Codex or Antigravity, whichever asked)
 
 ## An engine "failed to load" after editing `extra_args`
 
