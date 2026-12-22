@@ -2113,7 +2113,8 @@ def _export_error(error: str | None) -> str | None:
 
 def _export_answer(answer: str | None, *, ok: bool | None) -> str | None:
     """#1516: a failed run's answer is usually the error text; a successful
-    answer is the agent's own text, so its links stay as written."""
+    answer is the agent's own text, so it stays as written: the redactor also
+    masks ``password: str`` in code and every URL parameter (#1715)."""
     return redact_error_secrets(answer) if answer and ok is False else answer
 
 
@@ -2154,12 +2155,9 @@ def _record_export_event(
             event_dict["action"] = {
                 "id": evt.action.id,
                 "kind": evt.action.kind,
-                # #1516: an export file travels further than the card, so URL
-                # secrets are masked on every row; a failed row's title can
-                # quote engine error text, so it gets the card's redactor.
-                "title": redact_error_secrets(evt.action.title)
-                if evt.ok is False
-                else redact_url_secrets(evt.action.title),
+                # #1516, #1715: an export file travels further than the card,
+                # so secrets are masked on every row, whatever its outcome.
+                "title": redact_error_secrets(evt.action.title),
             }
         elif isinstance(evt, CompletedEvent):
             event_dict["ok"] = evt.ok

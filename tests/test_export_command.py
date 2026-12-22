@@ -693,3 +693,50 @@ def test_1516_export_keeps_successful_answer_urls() -> None:
         "fetch https://example.com/search?q=[REDACTED]"
     )
     assert events[-1]["answer"] == f"See {url}"
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_1715_export_masks_secrets_on_every_action_row(ok: bool) -> None:
+    """The ▸, ↻ and ✓/✗ rows of a command are all masked, in both formats."""
+    from untether.events import EventFactory
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+
+    _reset()
+    factory = EventFactory(engine="codex")
+    token = ResumeToken(engine="codex", value="sess-1715")
+    fakes = ("sk-ant-api03-FAKE1715aaaaaaaaaaaaaaaa", "github_pat_FAKE1715bbbbbbbbbb")
+    title = f'echo "k={fakes[0]} t={fakes[1]}"'
+    row = {"action_id": "c1", "kind": "command", "title": title}
+    _record_export_event(factory.started(token, title="codex"), None)
+    _record_export_event(factory.action_started(**row), token)
+    _record_export_event(factory.action_updated(**row), token)
+    _record_export_event(factory.action_completed(**row, ok=ok), token)
+
+    _, events, usage = _SESSION_HISTORY[(0, "sess-1715")]
+    md = _format_export_markdown("sess-1715", events, usage)
+    as_json = _format_export_json("sess-1715", events, usage)
+    for text in (md, as_json):
+        assert "FAKE1715" not in text
+        assert text.count("k=[secret] t=[secret]") == 3
+
+
+def test_1715_export_leaves_a_successful_answer_as_written() -> None:
+    """The card redactor masks every ``name: value`` pair and URL parameter,
+    so it would break code and links in the agent's own answer."""
+    from untether.events import EventFactory
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+
+    _reset()
+    factory = EventFactory(engine="codex")
+    token = ResumeToken(engine="codex", value="sess-1715b")
+    answer = (
+        "def login(user: str, password: str) -> Token: ...\n"
+        'api_key = os.environ["OPENAI_API_KEY"]\n'
+        "See https://github.com/o/r/issues?q=is%3Aopen&page=2"
+    )
+    _record_export_event(factory.started(token, title="codex"), None)
+    _record_export_event(factory.completed_ok(answer=answer, resume=token), token)
+    _, events, _ = _SESSION_HISTORY[(0, "sess-1715b")]
+    assert events[-1]["answer"] == answer

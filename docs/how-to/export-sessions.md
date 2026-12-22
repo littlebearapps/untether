@@ -71,7 +71,7 @@ Each session records:
 - The final answer text
 - Usage and cost data (when reported by the engine). Claude reports a running total across resumed turns, so its cost is labelled as the session total; turns and duration are the last run's
 
-A command `/cancel` stopped shows as ✗, the same as on the progress card. Errors and row titles have URL login details and query values masked, as on the final card.
+A command `/cancel` stopped shows as ✗, the same as on the progress card. Errors, a failed run's answer and every action row (started, finished or failed) have secrets masked as on an error card: keys, tokens and `password=…` style values show as `[secret]`, and URL login details and query values as `[REDACTED]` ([#1715](https://github.com/littlebearapps/untether/issues/1715)). A successful run's answer is exported exactly as the agent wrote it, because masking would break ordinary code and links in it, so check it for secrets before you share the file.
 
 ## Long transcripts
 
