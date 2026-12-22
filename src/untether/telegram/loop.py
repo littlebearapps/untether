@@ -726,12 +726,14 @@ async def _warn_config_permissions(
     """#1219: warn (log + one Telegram notice) when the config holds an
     inline secret and other local users can read it or its directory, a
     backup is readable, or (#1595) the state files or their directory are.
+    Untether's own state files are tightened first (#1710).
     Only when a finding is new. Never raises."""
     if config_path is None:
         return
-    from ..config import config_permission_fixes, read_config
+    from ..config import config_permission_fixes, read_config, tighten_state_files
 
     try:
+        tighten_state_files(config_path.parent)
         fixes = config_permission_fixes(
             config_path, read_config(config_path, log_toml_errors=False)
         )
@@ -739,7 +741,7 @@ async def _warn_config_permissions(
         logger.debug("config.file_permissions.check_failed", exc_info=True)
         return
     previous = state.config_permission_fixes
-    state.config_permission_fixes = fixes
+    state.config_permission_fixes = tuple(fixes)
     # Only a new finding warns; a partial fix just updates the state.
     if not set(fixes) - set(previous):
         return
@@ -747,10 +749,10 @@ async def _warn_config_permissions(
         "config.file_permissions",
         path=str(config_path),
         fixes=list(fixes),
+        found=list(fixes.values()),
         hint=(
-            "Other local users can read the config (bot token or webhook "
-            "secret), a backup or Untether's state files; run the chmod "
-            "commands, or move secrets to the environment (see "
+            "Other local users may be able to read what `found` lists; run "
+            "the chmod commands, or move secrets to the environment (see "
             "docs/reference/env-vars.md)."
         ),
     )

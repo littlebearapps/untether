@@ -32,7 +32,7 @@ generic wording when that can't be detected safely.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -453,18 +453,20 @@ def format_strict_webhook_changes_notice(
     )
 
 
-def format_config_permissions_notice(fixes: Sequence[str]) -> str:
+def format_config_permissions_notice(fixes: Mapping[str, str]) -> str:
     """#1219: the config (or a backup) holding a secret, or (#1595) the state
-    files beside it, are readable by other local users. Names the ``chmod`` commands only, never a secret."""
+    files beside it, are readable by other local users. ``fixes`` is
+    ``config_permission_fixes``'s ``{chmod command: what it fixes}``: names
+    what was found (#1710) and the commands, never a secret."""
     from .markdown import HARD_BREAK
 
     # Hard breaks: the renderer reflows a soft break after a long line (#870).
     commands = HARD_BREAK.join(f"`{fix}`" for fix in fixes)
+    found = HARD_BREAK.join(f"• {what}" for what in fixes.values())
     return "\n\n".join(
         [
-            "⚠️ Config file permissions: other users on this host can read "
-            "untether.toml (it holds a secret), one of its backups, or the "
-            "state files beside it (answers, loop prompts, session ids).",
+            "⚠️ Config file permissions: other users on this host may be able "
+            f"to read:{HARD_BREAK}{found}",
             f"To fix it, run:\n{commands}",
             "Untether keeps the files it writes private (0600). You can also "
             "move secrets out of the file: the bot token with "

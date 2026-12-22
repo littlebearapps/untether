@@ -98,13 +98,16 @@ it saves it. At startup, and on a reload that changes the finding, it logs WARNI
 `config.file_permissions` and posts one Telegram notice with the `chmod` commands when
 the config holds a secret (the bot token or a webhook `secret`) and other local users
 can read it or its directory, or when a `untether.toml.bak*` backup is readable
-([#1219](https://github.com/littlebearapps/untether/issues/1219)). Backups made by other tools can only be warned about.
+([#1219](https://github.com/littlebearapps/untether/issues/1219)). A loose file inside a
+folder that shuts everyone else out (`0700`, at any level above it) isn't reported, since
+nobody else can reach it ([#1710](https://github.com/littlebearapps/untether/issues/1710)). Backups made by other tools can only be warned about.
 
 The state files beside the config (`*.json`: undelivered final answers, `/loop` prompts,
 session ids, costs) are owner-only too: each is written `0600` in a `0700` folder whatever
-the service umask, and an older readable file is tightened the next time Untether saves it.
-The same notice names the folder and `chmod 600 ~/.untether/*.json` when other users can
-read them, even with no secret in the config ([#1595](https://github.com/littlebearapps/untether/issues/1595)).
+the service umask, and Untether tightens an older readable one at startup (its own state
+files only; it never changes a file it doesn't know or doesn't own).
+The same notice names the folder, and `chmod 600 ~/.untether/*.json` when other users can
+read a `*.json` file Untether couldn't tighten, even with no secret in the config ([#1595](https://github.com/littlebearapps/untether/issues/1595)).
 
 - **Or keep the token out of the file**: set `UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN`
   in the service environment (for example a systemd `EnvironmentFile=` only you can

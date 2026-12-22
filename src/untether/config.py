@@ -4,6 +4,7 @@ import os
 import stat
 import tempfile
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -144,8 +145,9 @@ class ProjectsConfig:
         return tuple(self.chat_map.keys())
 
 
-#: #1219: group/other permission bits.
+#: #1219: group/other permission bits, and the ones that let them through a folder.
 _GROUP_OTHER_BITS = 0o077
+_GROUP_OTHER_SEARCH = 0o011
 
 
 def _has_inline_secret(raw: dict[str, Any]) -> bool:
@@ -162,16 +164,95 @@ def _has_inline_secret(raw: dict[str, Any]) -> bool:
     )
 
 
+#: #1710: every JSON state file Untether writes beside the config. The folder
+#: may hold other people's files too (``config_path`` can point anywhere), so
+#: only these are ever tightened.
+STATE_FILE_NAMES = frozenset(
+    {
+        "active_loops.json",
+        "active_progress.json",
+        "antigravity_notices.json",
+        "antigravity_seen_config.json",
+        "antigravity_trust.json",
+        "context_windows.json",
+        "daily_cost.json",
+        "last_update_id.json",
+        "pending_finals.json",
+        "run_once_fired.json",
+        "run_once_pending.json",
+        "session_costs.json",
+        "session_quarantine.json",
+        "stats.json",
+        "telegram_chat_prefs_state.json",
+        "telegram_chat_sessions_state.json",
+        "telegram_topics_state.json",
+        "triggers_history.json",
+    }
+)
+
+
+def tighten_state_files(directory: Path) -> None:
+    """#1710: make Untether's own state files owner-only. New writes already
+    are (#1595), but a rarely rewritten file kept its old mode. Skips anything
+    that isn't a regular file of ours (symlinks included). Never raises."""
+    tightened: list[str] = []
+    for name in sorted(STATE_FILE_NAMES):
+        try:
+            fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            info = os.fstat(fd)
+            if (
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.geteuid()
+                and info.st_mode & _GROUP_OTHER_BITS
+            ):
+                os.fchmod(fd, stat.S_IMODE(info.st_mode) & 0o600)
+                tightened.append(name)
+        except OSError:
+            continue  # still loose: config_permission_fixes reports it
+        finally:
+            os.close(fd)
+    if tightened:
+        logger.info(
+            "config.state_files_tightened", path=str(directory), files=tightened
+        )
+
+
+def _dirs_above(path: Path) -> Iterable[Path]:
+    return path.parents
+
+
 def _readable_by_others(path: Path) -> bool:
+    """Group/other bits are set *and* a user other than the owner can get to
+    it. #1710: a folder above it with no group/other search bit blocks
+    everyone; group access is assumed usable, since who is in the group isn't
+    checked."""
     try:
-        return bool(stat.S_IMODE(path.stat().st_mode) & _GROUP_OTHER_BITS)
-    except OSError:
+        real = path.resolve()
+        if not real.stat().st_mode & _GROUP_OTHER_BITS:
+            return False
+    except (OSError, RuntimeError):
         return False
+    for directory in _dirs_above(real):
+        try:
+            if not directory.stat().st_mode & _GROUP_OTHER_SEARCH:
+                return False
+        except OSError:
+            continue
+    return True
 
 
-def config_permission_fixes(path: Path, raw: dict[str, Any]) -> tuple[str, ...]:
+def _names(paths: list[Path], shown: int = 3) -> str:
+    text = ", ".join(f"`{p.name}`" for p in paths[:shown])
+    return f"{text} and {len(paths) - shown} more" if len(paths) > shown else text
+
+
+def config_permission_fixes(path: Path, raw: dict[str, Any]) -> dict[str, str]:
     """#1219: ``chmod`` commands that make the config, its directory and its
-    backups private, or ``()`` when nothing needs fixing.
+    backups private, each with what it fixes (#1710). Empty when nothing
+    that needs it can be read by others.
 
     The file counts only when the TOML holds an inline secret; the directory
     also counts when it holds Untether's state JSON (final answers, loop
@@ -179,7 +260,7 @@ def config_permission_fixes(path: Path, raw: dict[str, Any]) -> tuple[str, ...]:
     A ``<name>.bak*`` backup always counts (it may hold an older token).
     Never reads or returns a secret value.
     """
-    fixes: list[str] = []
+    fixes: dict[str, str] = {}
     inline_secret = _has_inline_secret(raw)
     try:
         state_files = sorted(path.parent.glob("*.json"))
@@ -187,14 +268,22 @@ def config_permission_fixes(path: Path, raw: dict[str, Any]) -> tuple[str, ...]:
     except OSError:
         state_files, backups = [], []
     if inline_secret and _readable_by_others(path):
-        fixes.append(f"chmod 600 {path}")
+        fixes[f"chmod 600 {path}"] = f"`{path.name}`, which holds a secret"
     if (inline_secret or state_files) and _readable_by_others(path.parent):
-        fixes.append(f"chmod 700 {path.parent}")
-    if any(_readable_by_others(state) for state in state_files):
-        fixes.append(f"chmod 600 {path.parent}/*.json")
-    if any(_readable_by_others(backup) for backup in backups):
-        fixes.append(f"chmod 600 {path.parent / path.name}.bak*")
-    return tuple(fixes)
+        fixes[f"chmod 700 {path.parent}"] = (
+            f"the folder `{path.parent}` (the names of the files in it)"
+        )
+    if loose := [state for state in state_files if _readable_by_others(state)]:
+        fixes[f"chmod 600 {path.parent}/*.json"] = (
+            f"{_names(loose)} (state files hold answers, loop prompts and session ids)"
+            if any(state.name in STATE_FILE_NAMES for state in loose)
+            else _names(loose)
+        )
+    if loose := [backup for backup in backups if _readable_by_others(backup)]:
+        fixes[f"chmod 600 {path.parent / path.name}.bak*"] = (
+            f"{_names(loose)}, which may hold an older token"
+        )
+    return fixes
 
 
 def dump_toml(config: dict[str, Any]) -> str:

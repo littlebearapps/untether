@@ -518,7 +518,9 @@ def _trigger_notices() -> list[str]:
         crn.format_webhook_server_refused_notice(
             ["hook"], exposed=True, restart_hint=hint
         ),
-        crn.format_config_permissions_notice(["chmod 600 untether.toml"]),
+        crn.format_config_permissions_notice(
+            {"chmod 600 untether.toml": "`untether.toml`, which holds a secret"}
+        ),
     ]
 
 

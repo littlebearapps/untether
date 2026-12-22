@@ -525,9 +525,13 @@ class TestTriggerNoticeAudience:
         assert _targets(transport) == [(cfg.chat_id, None)]
 
     @pytest.mark.anyio
-    async def test_1248_permissions_notice_admin_only(self, tmp_path: Path):
+    async def test_1248_permissions_notice_admin_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         from untether.telegram.loop import _warn_config_permissions
 
+        # Only the file is loose: treat the folders above as open (#1710).
+        monkeypatch.setattr("untether.config._dirs_above", lambda path: [])
         cfg_dir = tmp_path / "cfg"
         cfg_dir.mkdir(mode=0o700)
         path = cfg_dir / "untether.toml"
