@@ -578,6 +578,20 @@ class StreamCommandLifecycleMessage(
     uuid: str | None = None
 
 
+# #1672 — `keep_alive` is a payload-less heartbeat line Claude Code emits
+# to keep a quiet stream open. Without a member here msgspec raised:
+# Invalid value 'keep_alive' - at `$.type`. Fields are optional and unknown
+# fields are tolerated so an upstream shape change cannot drop the line.
+class StreamKeepAliveMessage(
+    msgspec.Struct,
+    tag="keep_alive",
+    tag_field="type",
+    forbid_unknown_fields=False,
+):
+    session_id: str | None = None
+    uuid: str | None = None
+
+
 type StreamJsonMessage = (
     StreamUserMessage
     | StreamAssistantMessage
@@ -590,6 +604,7 @@ type StreamJsonMessage = (
     | StreamRateLimitMessage
     | StreamToolProgressMessage
     | StreamCommandLifecycleMessage
+    | StreamKeepAliveMessage
 )
 
 

@@ -5975,6 +5975,7 @@ async def send_initial_progress(
     context_line: str | None = None,
     thread_id: ThreadId | None = None,
     trigger: str | None = None,
+    followup_progress: bool = False,
 ) -> ProgressMessageState:
     last_rendered: RenderedMessage | None = None
 
@@ -5994,7 +5995,7 @@ async def send_initial_progress(
     # lost response ends it there, so copies never pile up. A send that
     # certainly failed is not repeated.
     for attempt in range(2):
-        with message_kind("progress"):
+        with message_kind("followup_progress" if followup_progress else "progress"):
             sent_ref, _ = await _send_or_edit_message(
                 cfg.transport,
                 channel_id=channel_id,
@@ -7006,6 +7007,9 @@ _TURN_PUSH_REASONS = frozenset(
 # A wake turn gets a progress message only if it outlives this, uses a tool
 # or raises an approval (#776 D-10) — short turns send just their final.
 _TURN_LAZY_PROGRESS_S = 5.0
+# How long a closing turn waits for a progress send already in flight. Well
+# under the run-end close's own 60 s, so the final still gets its share.
+_TURN_PROGRESS_CLOSE_WAIT_S = 30.0
 # #806: run-close reasons meaning the user cancelled an in-flight turn. /new
 # sets the same ``cancel_requested`` event as /cancel, so both arrive here
 # as "cancel" (``_bg_close_reason``); closes the lifecycle initiates itself
@@ -7345,6 +7349,7 @@ class _TurnCtx:
     progress_gave_up: bool = False
     edits_scope: anyio.CancelScope | None = None
     lazy_scope: anyio.CancelScope | None = None
+    create_scope: anyio.CancelScope | None = None
     delivery: dict[str, bool] = field(default_factory=lambda: {"sent": False})
     # #806: what ``_account_completion`` settled for this turn. A turn's
     # spend is accounted once: an aborted turn accounts before its
@@ -7475,6 +7480,8 @@ class FollowupTurnRouter:
         return ctx
 
     async def _lazy_progress(self, ctx: _TurnCtx) -> None:
+        if self.current is not ctx:
+            return
         scope = anyio.CancelScope()
         ctx.lazy_scope = scope
         # Only the wait is cancellable: cancelling a create mid-send would
@@ -7498,11 +7505,35 @@ class FollowupTurnRouter:
             if ctx.progress_gave_up:
                 return
             try:
-                await self._create_progress(ctx)
+                # No limit while the turn is open (an approval request needs
+                # this message, however late); ``aclose`` sets one.
+                with anyio.CancelScope() as scope:
+                    ctx.create_scope = scope
+                    await self._create_progress(ctx)
+                if scope.cancelled_caught:
+                    logger.warning("live_turn.progress_timeout", turn=ctx.turn)
             except Exception:  # noqa: BLE001 — a progress message is best-effort
                 logger.warning(
                     "live_turn.progress_failed", turn=ctx.turn, exc_info=True
                 )
+
+    async def _request_progress(self, ctx: _TurnCtx) -> None:
+        """Create the progress message and wait for it, but in the run-level
+        task group: a /cancel then ends only this wait, so it stops the
+        engine at once, and ``aclose`` adopts the send still in flight."""
+        if self._tg is None:
+            await self._ensure_progress(ctx)
+            return
+        done = anyio.Event()
+
+        async def create() -> None:
+            try:
+                await self._ensure_progress(ctx)
+            finally:
+                done.set()
+
+        self._tg.start_soon(create)
+        await done.wait()
 
     async def on_turn(self, evt: TurnEvent) -> None:
         if evt.phase == "started":
@@ -7609,7 +7640,7 @@ class FollowupTurnRouter:
                 logger.warning(
                     "live_turn.delivery_failed", turn=ctx.turn, exc_info=True
                 )
-        await self._finish(ctx)
+            await self._finish(ctx)
 
     async def on_event(self, evt: UntetherEvent) -> None:
         ctx = self.current
@@ -7623,7 +7654,11 @@ class FollowupTurnRouter:
             and evt.action.kind != "telemetry"
             and (self._progress_for is None or self._progress_for(evt))
         ):
-            await self._ensure_progress(ctx)
+            try:
+                await self._request_progress(ctx)
+            except anyio.get_cancelled_exc_class():
+                ctx.tracker.note_event(evt)  # the cancelled card lists it
+                raise
         if ctx.edits is not None:
             await ctx.edits.on_event(evt)
         else:
@@ -7650,44 +7685,51 @@ class FollowupTurnRouter:
         ctx = self.current
         if ctx is None:
             return
-        if (
-            not ctx.delivery["sent"]
-            and reason in _TURN_CANCEL_REASONS
-            and self._deliver_cancelled is not None
-        ):
-            logger.info(
-                "live_turn.cancelled",
-                turn=ctx.turn,
-                reason=reason,
-                turn_reason=ctx.reason,
+        if ctx.lazy_scope is not None:
+            ctx.lazy_scope.cancel()
+        ctx.progress_gave_up = True  # a queued request must not start another
+        if ctx.create_scope is not None:
+            ctx.create_scope.deadline = (
+                anyio.current_time() + _TURN_PROGRESS_CLOSE_WAIT_S
             )
-            if ctx.lazy_scope is not None:
-                ctx.lazy_scope.cancel()
-            async with ctx.progress_lock:
+        async with ctx.progress_lock:
+            if self.current is not ctx:
+                return
+            if (
+                not ctx.delivery["sent"]
+                and reason in _TURN_CANCEL_REASONS
+                and self._deliver_cancelled is not None
+            ):
+                logger.info(
+                    "live_turn.cancelled",
+                    turn=ctx.turn,
+                    reason=reason,
+                    turn_reason=ctx.reason,
+                )
                 try:
                     await self._deliver_cancelled(ctx)
                 except Exception:  # noqa: BLE001
                     logger.debug("live_turn.cancel_delivery_failed", exc_info=True)
-        if not ctx.delivery["sent"]:
-            logger.info(
-                "live_turn.interrupted",
-                turn=ctx.turn,
-                reason=ctx.reason,
-                close_reason=reason,
-            )
-            try:
-                await self._deliver(
-                    CompletedEvent(
-                        engine=ctx.tracker.engine,
-                        ok=False,
-                        answer="",
-                        error="the session ended before this turn finished",
-                    ),
-                    ctx,
+            if not ctx.delivery["sent"]:
+                logger.info(
+                    "live_turn.interrupted",
+                    turn=ctx.turn,
+                    reason=ctx.reason,
+                    close_reason=reason,
                 )
-            except Exception:  # noqa: BLE001
-                logger.debug("live_turn.interrupt_delivery_failed", exc_info=True)
-        await self._finish(ctx)
+                try:
+                    await self._deliver(
+                        CompletedEvent(
+                            engine=ctx.tracker.engine,
+                            ok=False,
+                            answer="",
+                            error="the session ended before this turn finished",
+                        ),
+                        ctx,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug("live_turn.interrupt_delivery_failed", exc_info=True)
+            await self._finish(ctx)
 
 
 # #952: engines whose CompletedEvent.usage carries a turn count. For these a
@@ -9865,9 +9907,10 @@ async def handle_message(
             context_line=context_line,
             thread_id=incoming.thread_id,
             trigger=unattended_trigger(context),  # #1515
+            followup_progress=True,
         )
         if st.ref is None:
-            ctx.progress_gave_up = st.unconfirmed  # #1029
+            ctx.progress_gave_up |= st.unconfirmed  # #1029
             return
         turn_edits = ProgressEdits(
             transport=cfg.transport,

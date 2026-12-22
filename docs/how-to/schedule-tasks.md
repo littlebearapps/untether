@@ -46,6 +46,8 @@ Claude Code has a built-in `/loop <interval> <prompt>` command (and a no-interva
 5. A self-paced `ScheduleWakeup` longer than 5 minutes (`inline_threshold_seconds`) fires inside the open session. Untether fires it only if the session has closed by then.
 6. State persists to `active_loops.json` (sibling of `untether.toml`) — loops survive Untether restarts.
 
+Recurring schedules use `default_timezone` from `[triggers]` when triggers are on and it is set, otherwise the host's timezone, and keep their local time when daylight saving starts or ends. When an hour repeats, "every N minutes" and hourly loops keep running through it and a loop with fixed hours runs once; a time that is skipped that day doesn't run. One-off tasks always use the host's timezone, because Claude works them out from the host's clock ([#1356](https://github.com/littlebearapps/untether/issues/1356)).
+
 A schedule that can never fire (such as `0 9 31 2 *`, 31 February) is refused straight away and nothing is scheduled ([#1598](https://github.com/littlebearapps/untether/issues/1598)).
 
 Only runs you start from the chat can schedule. A Claude run started by a cron or webhook can't, even with Loop mode on: its `CronCreate` is declined, Claude is told that unattended runs can't schedule, and no wake-up is registered as an Untether loop ([#1576](https://github.com/littlebearapps/untether/issues/1576)). Put a recurring job in a [cron trigger](#cron-triggers) instead.

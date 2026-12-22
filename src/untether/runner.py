@@ -341,6 +341,8 @@ def _liveness_only_label(raw: dict[str, Any], etype: str) -> str | None:
     hook_subtype = _hook_frame_subtype(raw, etype)
     if hook_subtype is not None:
         return f"hook:{hook_subtype}"
+    if etype == "keep_alive":
+        return etype  # #1672: Claude's heartbeat; "receivers must ignore it"
     if etype != "system":
         return None
     subtype = raw.get("subtype")
