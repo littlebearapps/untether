@@ -3236,7 +3236,7 @@ async def run_main_loop(
                 overrides apply. The dispatcher sees the refusal, so a
                 ``run_once`` cron isn't consumed by a run that never started."""
                 from ..budget_gate import daily_gate
-                from .budget_notice import skip_unattended_run
+                from .budget_notice import skip_if_usage_held, skip_unattended_run
 
                 # #1597: before anything that may raise (the dispatcher allows
                 # the run on an exception); fails closed by itself.
@@ -3259,7 +3259,13 @@ async def run_main_loop(
                 )
                 blocked = daily_gate(run_options)
                 if blocked is None:
-                    return False
+                    # #1694: or hold it while Claude's usage limit is spent.
+                    return await skip_if_usage_held(
+                        cfg.exec_cfg.transport,
+                        chat_id=chat_id,
+                        context=context,
+                        engine=engine,
+                    )
                 await skip_unattended_run(
                     cfg.exec_cfg.transport,
                     chat_id=chat_id,

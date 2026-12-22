@@ -99,6 +99,65 @@ async def skip_unattended_run(
     )
 
 
+# #1694: (chat_id, resetsAt) pairs already told about a usage hold — one
+# notice per chat per hold, however many crons fire before the reset.
+_HOLD_NOTICED: set[tuple[int, float]] = set()
+
+
+async def skip_if_usage_held(
+    transport: Transport,
+    *,
+    chat_id: int,
+    context: RunContext | None,
+    engine: str,
+) -> bool:
+    """#1694: skip a cron / webhook Claude run while Claude's own usage limit
+    (its native ``rate_limit_event`` reset) is in force, instead of spawning
+    one to be refused. Logged every time; the chat hears once per hold. Not
+    replayed after the reset. Only the trigger dispatcher asks — a person's
+    messages always run. Other engines are never held."""
+    if engine != "claude":
+        return False
+    from ..runners.claude import usage_hold
+
+    hold = usage_hold()
+    if hold is None:
+        return False
+    resets_at, window, reset_display = hold
+    label = (context.trigger_source if context is not None else None) or (
+        "a scheduled run"
+    )
+    for key in [k for k in _HOLD_NOTICED if k[1] != resets_at]:
+        _HOLD_NOTICED.discard(key)
+    first = (chat_id, resets_at) not in _HOLD_NOTICED
+    _HOLD_NOTICED.add((chat_id, resets_at))
+    logger.warning(
+        "claude.usage_hold.run_skipped",
+        chat_id=chat_id,
+        trigger=label,
+        window=window,
+        resets_at=resets_at,
+        notice_sent=first,
+    )
+    if not first:
+        return True
+    await _send_notice(
+        transport,
+        chat_id=chat_id,
+        thread_id=None,
+        reply_to_msg_id=None,
+        text=(
+            f"\N{DOUBLE VERTICAL BAR}\N{VARIATION SELECTOR-16} Skipped {label}: "
+            f"Claude's {window} usage limit is reached until {reset_display}. "
+            "Scheduled Claude runs in this chat are held until then and not "
+            "replayed; messages you send still run."
+        ),
+        extra={},
+        notify=False,
+    )
+    return True
+
+
 async def refuse_run(
     transport: Transport,
     *,

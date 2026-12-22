@@ -56,6 +56,7 @@ MAX_OPTIONS = 4
 QUESTION_ANSWERED = "❓ answered"
 QUESTION_ANSWERED_SECRET = "❓ answered (hidden)"
 QUESTION_WITHDRAWN = "❓ question withdrawn — Codex stopped waiting"
+QUESTION_CANCELLED = "❓ question cancelled"  # #1689: the user's /cancel or /new
 _PREFIX_MAX = 40
 
 # Closing row per answer (the card's title after the tap).

@@ -243,7 +243,7 @@ Antigravity CLI (`agy`) errors are Untether's own messages, written when the run
 | `agy reported a model/agent error` | agy exited with a turn-level failure | Retry; check `/usage` |
 | `antigravity ended with status <status>` | agy finished with a status other than success or error | Retry, or split the task |
 | `antigravity failed (<exit>)` | agy exited without a result | Read the excerpt underneath; URLs, tokens and paths in it are redacted |
-| `Compaction isn't available` | This agy version has no headless `/compact` (agy 1.5.25, for example), so nothing was started | Nothing to do: agy still compacts long conversations on its own |
+| `Compaction isn't available` | This agy version has no headless `/compact` (agy 1.5.25 and later, 1.6.1 included; it worked up to 1.5.18), so nothing was started and the conversation is kept | Usually nothing: agy still compacts long conversations on its own. To compact now, run `agy --conversation <id>` on the host with the id from the chat's resume line, type `/compact`, quit, and carry on in Telegram; or send `/new` for a fresh conversation ([details](../how-to/antigravity.md#compact-the-conversation)) |
 
 ## Account errors
 

@@ -663,26 +663,56 @@ def test_error_event_no_prior_text_uses_error_message() -> None:
     assert "Rate limit" in completed.answer
 
 
-def test_process_error_no_prior_text_uses_error_message() -> None:
-    """process_error_events with empty state produces non-empty answer."""
+def test_process_error_no_prior_text_leaves_answer_empty() -> None:
+    """#1686: with no assistant text the failure goes in ``error`` only; the
+    bridge renders it once (an answer copy printed it twice)."""
     runner = OpenCodeRunner(opencode_cmd="opencode")
     state = OpenCodeStreamState()
+    resume = ResumeToken(engine=ENGINE, value="ses_fake")
+    events = runner.process_error_events(
+        1,
+        resume=resume,
+        found_session=None,
+        state=state,
+        stderr_lines=["Error: Session not found"],
+    )
+    completed = next(e for e in events if isinstance(e, CompletedEvent))
+    assert completed.answer == ""
+    assert "opencode failed" in (completed.error or "")
+    assert "Session not found" in (completed.error or "")
+
+
+def test_process_error_keeps_prior_assistant_text() -> None:
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    state = OpenCodeStreamState()
+    state.last_text = "partial answer"
     events = runner.process_error_events(
         1, resume=None, found_session=None, state=state
     )
     completed = next(e for e in events if isinstance(e, CompletedEvent))
-    assert completed.answer != ""
-    assert "opencode failed" in completed.answer
+    assert completed.answer == "partial answer"
 
 
-def test_stream_end_no_session_no_text_uses_error_message() -> None:
-    """stream_end_events no-session path with no text produces non-empty answer."""
+def test_stream_end_no_session_no_text_leaves_answer_empty() -> None:
+    """#1686: the no-session failure goes in ``error`` only."""
     runner = OpenCodeRunner(opencode_cmd="opencode")
     state = OpenCodeStreamState()
-    events = runner.stream_end_events(resume=None, found_session=None, state=state)
+    resume = ResumeToken(engine=ENGINE, value="ses_fake")
+    events = runner.stream_end_events(resume=resume, found_session=None, state=state)
     completed = next(e for e in events if isinstance(e, CompletedEvent))
-    assert completed.answer != ""
-    assert "no session_id" in completed.answer
+    assert completed.answer == ""
+    assert "no session_id" in (completed.error or "")
+
+
+def test_stream_end_no_result_no_text_leaves_answer_empty() -> None:
+    """#1686: the no-result failure goes in ``error`` only."""
+    runner = OpenCodeRunner(opencode_cmd="opencode")
+    state = OpenCodeStreamState()
+    found = ResumeToken(engine=ENGINE, value="ses_fake")
+    events = runner.stream_end_events(resume=None, found_session=found, state=state)
+    completed = next(e for e in events if isinstance(e, CompletedEvent))
+    assert completed.answer == ""
+    assert "without a result event" in (completed.error or "")
 
 
 # --- #150: OpenCode empty body fallback to last_tool_error ---

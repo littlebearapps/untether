@@ -31,7 +31,7 @@ from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.schemas.codex import CODEX_USAGE_FIELDS
 
 # Last CLI these probes were re-derived against.
-PROBED_CLI_VERSION = "0.177.3"
+PROBED_CLI_VERSION = "0.179.0"
 
 pytestmark = pytest.mark.skipif(
     shutil.which("codex") is None, reason="codex CLI not installed"
@@ -170,6 +170,8 @@ _209_EXEC_FLAGS = (
     "--ignore-user-config",
     "--ephemeral",
     "--trust",
+    "--subagents",
+    "--no-subagents",
 )
 # Inherited into exec from the ROOT position, where extra_args sit.
 _209_ROOT_LIVE = (
@@ -186,6 +188,8 @@ _209_ROOT_REJECTED = (
     "--ignore-user-config",
     "--ephemeral",
     "--trust",
+    "--subagents",
+    "--no-subagents",
 )
 
 # Every long flag in `codex --help` plus `codex exec --help` on 0.169.0, classified
@@ -231,6 +235,10 @@ CODEX_FLAGS_CLASSIFIED_0_169_0: dict[str, str] = {
     # exec takes them too (`codex exec --cloud`, #1664); still blocked.
     "--cloud": "blocked",
     "--env": "blocked",
+    # 0.179.0: `agents.enabled` for a new local thread; children inherit the
+    # turn's sandbox and approval policy. Exec-only and fresh-prompt-only (#1695).
+    "--subagents": "managed",
+    "--no-subagents": "managed",
     "--no-alt-screen": "root-only",
     "--no-daemon": "root-only",
 }
@@ -483,3 +491,39 @@ def test_419_app_server_usage_field_set_matches_schema(tmp_path: Path) -> None:
         f"Usage {sorted(CODEX_USAGE_FIELDS)} (last green on codex-cli "
         f"{PROBED_CLI_VERSION})"
     )
+
+
+def test_1688_async_question_fields_in_schema(tmp_path: Path) -> None:
+    """#1688: ``request_user_input_async`` questions arrive on the
+    ``agentMessage`` item (``delivery: "async"``, ``questions: [{title,
+    options}]``), which ``AgentMessageItem`` reads. A rename fails here, and
+    the tool name must still be in the binary (zero-token)."""
+    import json
+
+    out = tmp_path / "schema"
+    proc = _run_codex(
+        ["app-server", "generate-json-schema", "--out", str(out)], tmp_path
+    )
+    if proc.returncode != 0:
+        pytest.skip(f"app-server generate-json-schema rc={proc.returncode}")
+    defs: dict = {}
+    for path in sorted(out.glob("*.json")):
+        data = json.loads(path.read_text())
+        defs.update(data.get("definitions") or data.get("$defs") or {})
+    question = defs.get("AsyncUserInputQuestion")
+    assert question is not None, "AsyncUserInputQuestion missing from schema"
+    assert {"title", "options"} <= set(question.get("properties", {}))
+    assert defs.get("AgentMessageDelivery", {}).get("enum") == ["async"]
+    agent = next(
+        v
+        for v in defs["ThreadItem"]["oneOf"]
+        if v["properties"].get("type", {}).get("enum") == ["agentMessage"]
+    )
+    assert {"delivery", "questions"} <= set(agent["properties"]), (
+        f"agentMessage lost delivery/questions (last green on codex-cli "
+        f"{PROBED_CLI_VERSION})"
+    )
+
+
+def test_1688_async_question_tool_in_binary(codex_blob) -> None:
+    assert codex_blob.find(b"request_user_input_async") != -1

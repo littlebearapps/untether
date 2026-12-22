@@ -202,6 +202,10 @@ class AgentMessageItem(_Wire):
     text: str = ""
     phase: str | None = None
     moderation: dict[str, Any] | None = None
+    # #1688: ``request_user_input_async``'s question ("async" + questions);
+    # read loosely, each question as a dict (``title``, ``options``).
+    delivery: str | None = None
+    questions: list[Any] | None = None
     type: str = "agentMessage"
 
 

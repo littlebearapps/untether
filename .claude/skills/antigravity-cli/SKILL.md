@@ -144,8 +144,9 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
   stderr and starts a new conversation (Untether stops it); agy ≥ 1.5.20 refuses with an error `result` and exit 1.
   Either way Untether clears the saved session (`_RESUME_FAILURE_RE`: `antigravity conversation not found`) unless
   the id came from `/continue`.
-- `/compact` uses agy's native command only when `-p /help` lists `compact` (or agy is no newer than the probed
-  version); otherwise it replies `Compaction isn't available` (`compact_unavailable`, #1472).
+- `/compact` uses agy's native command only when `-p /help` lists `compact` (or agy is 1.5.18 or older,
+  `_LAST_HEADLESS_COMPACT_VERSION`); otherwise it replies `Compaction isn't available` (`compact_unavailable`, #1472).
+  agy 1.5.25 to 1.6.1 have no headless `/compact` (only the TUI has it, #1690), so expect the refusal.
 - `/continue` never uses agy's `--continue` (it also matches parent/child dirs): it reads
   `~/.gemini/antigravity-cli/cache/last_conversations.json` for the exact realpath of the run directory, refuses an id
   listed under two paths, and never clears the chat's saved session on failure.

@@ -407,6 +407,66 @@ def card_text(
     return f"{head}\n\n{text.status.get(decision, decision)}"
 
 
+# #1688: Codex's ``request_user_input_async`` question card shares this store
+# and callback (``agy_plan:a<i>:<request id>``). Codex doesn't wait for it:
+# a tap resumes the thread with the option as the next user message, the
+# tool's own contract ("any reply arrives … as a new user message").
+ANSWER = "answer"
+QUESTION_MAX_OPTIONS = 4
+_QUESTION_TITLE_CHARS = 1000
+QUESTION_CAPTION = (
+    "Tap an answer to send it to Codex, or reply in this chat in your own words."
+)
+_QUESTION_STATUS = {
+    "superseded": "ℹ️ No longer current — Codex has moved on.",
+    "closed": "ℹ️ No longer current — Codex has moved on.",
+    # The cwd check refused the tap (the chat's project moved).
+    "deny": "⚠️ Not sent — this chat's project changed. Reply in the chat instead.",
+}
+QUESTION_EXPIRED_TEXT = (
+    "⚠️ This question has expired (or Untether restarted) — reply in this "
+    "chat to answer Codex."
+)
+
+
+def answer_action(index: int) -> str:
+    return f"a{index}"
+
+
+def answer_index(action: str) -> int | None:
+    """The option index of an ``a<i>`` tap, else None."""
+    if len(action) == 2 and action[0] == "a" and action[1].isdigit():
+        return int(action[1])
+    return None
+
+
+def question_keyboard(
+    request_id: str, options: list[str]
+) -> list[list[dict[str, str]]]:
+    return [
+        [
+            {
+                "text": option if len(option) <= 60 else f"{option[:59]}…",
+                "callback_data": callback_data(answer_action(i), request_id),
+            }
+        ]
+        for i, option in enumerate(options)
+    ]
+
+
+def plan_card_text(plan: PendingPlan, decision: str | None = None) -> str:
+    """A card's text: a question card's (#1688) or ``card_text``."""
+    options = plan.extra.get("options")
+    if options is None:
+        return card_text(plan.name, decision, engine=plan.engine)
+    head = f"❓ Codex asked — {plan.name[:_QUESTION_TITLE_CHARS]}"
+    if decision is None:
+        return f"{head}\n\n{QUESTION_CAPTION}"
+    if decision == ANSWER:
+        return f"{head}\n\n✅ Sent to Codex: {plan.extra.get('answer', '')}"
+    return f"{head}\n\n{_QUESTION_STATUS.get(decision, decision)}"
+
+
 # ── pending plan cards ──────────────────────────────────────────────────────
 
 
@@ -532,7 +592,7 @@ def retire(
             out.append(
                 {
                     "id": rid,
-                    "text": card_text(plan.name, decision, engine=plan.engine),
+                    "text": plan_card_text(plan, decision),
                 }
             )
     return out
