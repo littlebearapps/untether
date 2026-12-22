@@ -753,3 +753,47 @@ def test_claude_logged_out_hint_without_a_hostname(monkeypatch) -> None:
     monkeypatch.setattr(socket, "gethostname", lambda: "")
     hint = get_error_hint("Not logged in \N{MIDDLE DOT} Please run /login") or ""
     assert hint.startswith("Claude Code on `the host` isn't logged in.")
+
+
+# --- #1718: OpenAI-style plain-text provider errors -------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "pattern"),
+    [
+        (
+            "Incorrect API key provided: sk-FAKE. You can find your API key at"
+            " https://platform.openai.com/account/api-keys.",
+            "invalid_api_key",
+        ),
+        (
+            "This model's maximum context length is 8192 tokens. However, your"
+            " messages resulted in 9001 tokens.",
+            "context_length_exceeded",
+        ),
+        # The JSON bodies also carry the generic request type.
+        (
+            '{"type": "invalid_request_error", "message":'
+            ' "Incorrect API key provided: sk-FAKE"}',
+            "invalid_api_key",
+        ),
+        (
+            '{"type": "invalid_request_error", "message":'
+            ' "This model\'s maximum context length is 8192 tokens."}',
+            "context_length_exceeded",
+        ),
+        # Texts that already had a hint keep it.
+        (
+            "Error: OPENAI_API_KEY is set, but: Incorrect API key provided: sk-FAKE",
+            "openai_api_key",
+        ),
+        (
+            "max_tokens is too large: 9000. This model's maximum context length"
+            " is 8192 tokens.",
+            "max_tokens",
+        ),
+        ("Rate limit reached. maximum context length is 8192 tokens", "rate limit"),
+    ],
+)
+def test_1718_plain_provider_errors(raw: str, pattern: str) -> None:
+    assert get_error_hint(raw) == _hint_for(pattern)

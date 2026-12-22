@@ -297,7 +297,8 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   title plus `- option` lines, phase `final_answer`). No server request comes; the reply "arrives asynchronously as a
   new user message". Untether keeps that text at the top of the final, so a later `final_answer` ("choose … above") can't
   hide it. One question with options, in an attended run with Ask mode on, also gets a card after the final, "❓ Codex
-  asked — <title>", with one button per option (up to 4; `codex.app_server.async_question card=True`). It shares the
+  asked — <title>", with one button per option (up to 4, then "+N more in the message above: type your answer.",
+  [#1712](https://github.com/littlebearapps/untether/issues/1712); `codex.app_server.async_question card=True`, `options` is the real count, `buttons` those shown). It shares the
   plan card's store and callback (`agy_plan:a<i>:<id>`, originator check included). A tap resumes the thread with the
   option as the next message through the same queue as Approve (a warm session takes it as a follow-up:
   `codex.live_session.injected`), logs `antigravity.plan.decision decision=answer` and edits the card to "✅ Sent to

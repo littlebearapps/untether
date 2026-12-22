@@ -348,6 +348,24 @@ def test_strict_keeps_the_webhooks_own_mode_and_tools() -> None:
     assert (opts.permission_mode, opts.allowed_tools) == ("auto", ("Read",))
 
 
+def test_1701_mode_source_tells_strict_defaults_from_the_webhooks_own() -> None:
+    from untether.runners.run_options import permission_mode_source
+
+    def source(ctx: RunContext) -> str:
+        chat = EngineRunOptions(permission_mode="plan")
+        opts = _apply_trigger_overrides(chat, ctx, engine="claude", log=False)
+        assert opts is not None
+        with apply_run_options(opts):
+            state = ClaudeRunner(claude_cmd="claude").new_state("hi", None)
+        assert state.unattended_mode_source == permission_mode_source(opts)
+        return permission_mode_source(opts)
+
+    assert source(_strict_ctx()) == "strict_defaults"
+    assert source(_strict_ctx(permission_mode="acceptEdits")) == "trigger"
+    compat = RunContext(trigger_source="webhook:gh")
+    assert source(compat) == "chat"
+
+
 def test_strict_leaves_other_engines_alone() -> None:
     opts = _apply_trigger_overrides(None, _strict_ctx(), engine="pi", log=False)
     assert opts is not None

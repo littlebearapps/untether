@@ -131,7 +131,7 @@ Toggle ask mode on or off via `/config` → Ask mode. When off, questions are au
 Each request can be answered once. A second tap (yours or someone else's in a group) doesn't send anything to Claude Code; you get a popup instead ([#685](https://github.com/littlebearapps/untether/issues/685), [#684](https://github.com/littlebearapps/untether/issues/684)):
 
 - **Already answered — approved** (or `denied`, …) — the toast says what the first tap did; nothing is posted in the chat ([#945](https://github.com/littlebearapps/untether/issues/945))
-- **No longer needed** — Claude Code withdrew the request, for example because the turn ended; its buttons are removed
+- **No longer needed** — the engine withdrew the request, for example because the turn ended; its buttons are removed
 - **This request has expired** — a newer request replaced it, or Untether no longer knows about it (for example after a restart)
 
 Buttons only work in the chat they were posted in: a forged approval sent from another chat reads as expired and changes nothing ([#388](https://github.com/littlebearapps/untether/issues/388)).
@@ -330,8 +330,10 @@ Good to know:
   replaces a card, the old card loses its buttons and says `Replaced by a newer plan — use the latest card.` Cards
   expire after 24 hours or when Untether restarts; tapping an expired card takes its buttons off. Send a message to
   get a fresh plan.
-- If Antigravity answers without writing a plan, there is nothing to approve: the answer ends with a note saying
-  so. Reply to keep planning.
+- While Antigravity works on a new message, the earlier plan's card is on hold. If that message is cancelled, fails
+  or brings no new plan, you can still approve the earlier one, unless Antigravity had already started rewriting the
+  plan.
+- If Antigravity answers without writing a plan, the answer ends with a note saying so. Reply to keep planning.
 - If Antigravity tries to change a file while planning (copying the plan into the project, say), agy blocks it:
   the step shows `⚠️ Blocked: file change` and the answer ends `Plan first doesn't change files until you approve
   the plan.` A file outside the project is blocked as in Workspace.

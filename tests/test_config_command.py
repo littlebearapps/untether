@@ -2413,17 +2413,52 @@ class TestCodexReasoningCatalogue:
         assert "Current: <b>default (low)</b>" in msg.text
 
     @pytest.mark.anyio
-    async def test_button_tap_never_reads(self, tmp_path, monkeypatch):
+    async def test_button_tap_uses_the_hour_cache(self, tmp_path, monkeypatch):
+        """A tap accepts any cached read (None: the 1 h cache), so it only
+        asks Codex when nothing is cached (#1700)."""
         from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
 
         ctx = _codex_page_ctx(tmp_path, monkeypatch)
         ctx.args_text = "rs:max"
         ctx.text = "config:rs:max"
+        ctx.callback_query_id = "cb-max"
         await ConfigCommand().handle(ctx)
-        assert ctx.catalogue_calls == []
+        assert ctx.catalogue_max_ages == [None]
         prefs = ChatPrefsStore(resolve_prefs_path(tmp_path / "prefs.json"))
         override = await prefs.get_engine_override(123, "codex")
         assert override is not None and override.reasoning == "max"
+        assert ConfigCommand.pop_late_toast("cb-max") == "Reasoning: max"
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("why", ["model_lacks_it", "unlisted_model", "read_failed"])
+    async def test_1700_stale_tap_with_a_cold_catalogue_saves_nothing(
+        self, tmp_path, monkeypatch, why
+    ):
+        """#1670: with nothing cached, a tap used to be checked against the
+        whole vocabulary, so `persistent` was saved and then ignored."""
+        from untether.telegram.chat_prefs import shared_prefs_store
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        ctx = _codex_page_ctx(tmp_path, monkeypatch, fail=why == "read_failed")
+        prefs = shared_prefs_store(tmp_path / "prefs.json")
+        if why == "unlisted_model":
+            await prefs.set_engine_override(
+                123, "codex", EngineOverrides(model="my-proxy-model")
+            )
+        ctx.args_text = "rs:per"
+        ctx.text = "config:rs:per"
+        ctx.callback_query_id = "cb-per"
+        assert ConfigCommand.defers_answer("rs:per")
+        await ConfigCommand().handle(ctx)
+        override = await prefs.get_engine_override(123, "codex")
+        assert override is None or override.reasoning is None
+        assert (
+            ConfigCommand.pop_late_toast("cb-per")
+            == "persistent isn't available for this model."
+        )
+        # The levels there are, from the page itself.
+        data = _buttons_data(_last_edit_msg(ctx))
+        assert "config:rs:xhi" in data and "config:rs:per" not in data
 
 
 class TestReasoning:
@@ -3162,19 +3197,23 @@ class TestAntigravityEffortPage:
     async def test_antigravity_effort_setter_keeps_other_overrides(
         self, tmp_path, monkeypatch
     ):
-        """#903: the setter goes through ``with_override``; a tap never
-        spawns the probe."""
-        calls = self._stub(monkeypatch, error="must_not_run")
+        """#903: the setter goes through ``with_override``; a tap after the
+        page was opened uses its probe."""
+        calls = self._stub(
+            monkeypatch, {"adjustable": True, "available": ["low", "high"]}
+        )
         await self._set(tmp_path, model="gemini-3.8-flash", permission_mode="full")
         await ConfigCommand().handle(self._ctx(tmp_path, "hi"))
         override = await self._override(tmp_path)
         assert override.reasoning == "high"
         assert override.model == "gemini-3.8-flash"
         assert override.permission_mode == "full"
-        assert calls == []
-        # ultra isn't an agy level: a crafted tap stores nothing.
-        await ConfigCommand().handle(self._ctx(tmp_path, "ult"))
-        assert (await self._override(tmp_path)).reasoning == "high"
+        # ultra isn't an agy level, and this model lacks medium (#1700): a
+        # crafted or stale tap stores nothing.
+        for action in ("ult", "med"):
+            await ConfigCommand().handle(self._ctx(tmp_path, action))
+            assert (await self._override(tmp_path)).reasoning == "high"
+        assert calls == ["gemini-3.8-flash"]
 
     def test_antigravity_model_hint_static(self):
         from untether.telegram.commands.config import _engine_model_hint

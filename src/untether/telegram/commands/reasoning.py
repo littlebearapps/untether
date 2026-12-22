@@ -8,8 +8,6 @@ from ...utils.error_display import NO_CONFIG_PATH
 from ..chat_prefs import ChatPrefsStore
 from ..engine_overrides import (
     FREE_FORM_REASONING_ENGINES,
-    allowed_reasoning_levels,
-    codex_reasoning_levels,
     reasoning_level_allowed,
     resolve_override_value,
     with_override,
@@ -18,6 +16,7 @@ from ..files import split_command_args
 from ..topic_state import TopicStateStore
 from ..topics import _topic_key
 from ..types import TelegramIncomingMessage
+from .config import model_reasoning_levels
 from .overrides import (
     ENGINE_SOURCE_LABELS,
     OVERRIDE_SOURCE_LABELS,
@@ -46,6 +45,21 @@ _FREE_FORM_LINE = (
 )
 
 
+def _levels_line(engine: str, levels: tuple[str, ...], known: bool) -> str:
+    listed = ", ".join(levels)
+    if engine in FREE_FORM_REASONING_ENGINES:
+        return _FREE_FORM_LINE.format(levels=listed)
+    if not levels:
+        return "this model has a fixed level, so there is none to set."
+    line = f"available levels: {listed}"
+    if not known:
+        line += (
+            "\nCouldn't check which levels this model supports, so these are "
+            "the usual ones."
+        )
+    return line
+
+
 async def _handle_reasoning_command(
     cfg: TelegramBridgeConfig,
     msg: TelegramIncomingMessage,
@@ -66,6 +80,26 @@ async def _handle_reasoning_command(
     tokens = split_command_args(args_text)
     action = tokens[0].lower() if tokens else "show"
     engine_ids = {engine.lower() for engine in cfg.runtime.engine_ids}
+
+    async def _levels_here(engine: str) -> tuple[tuple[str, ...], bool]:
+        """The levels of the model a plain message here runs on *engine*."""
+        topic_override = chat_override = None
+        if tkey is not None and topic_store is not None:
+            topic_override = await topic_store.get_engine_override(
+                tkey[0], tkey[1], engine
+            )
+        if chat_prefs is not None:
+            chat_override = await chat_prefs.get_engine_override(msg.chat_id, engine)
+        model = resolve_override_value(
+            topic_override=topic_override, chat_override=chat_override, field="model"
+        ).value
+        return await model_reasoning_levels(
+            cfg.runtime,
+            engine,
+            model,
+            context=ambient_context,
+            chat_id=msg.chat_id,
+        )
 
     if action in {"show", ""}:
         selection = await resolve_engine_selection(
@@ -105,20 +139,8 @@ async def _handle_reasoning_command(
             "unavailable" if chat_prefs is None else resolution.chat_value or "none"
         )
         defaults_line = f"defaults: topic: {topic_label}, chat: {chat_label}"
-        if engine == "codex":
-            # #846: the model's own levels when Codex's catalogue is cached.
-            model = resolve_override_value(
-                topic_override=topic_override,
-                chat_override=chat_override,
-                field="model",
-            ).value
-            levels = codex_reasoning_levels(model)
-        else:
-            levels = allowed_reasoning_levels(engine)
-        available_levels = ", ".join(levels)
-        available_line = f"available levels: {available_levels}"
-        if engine in FREE_FORM_REASONING_ENGINES:
-            available_line = _FREE_FORM_LINE.format(levels=available_levels)
+        levels, known = await _levels_here(engine)
+        available_line = _levels_line(engine, levels, known)
         await reply(
             text="\n\n".join(
                 [engine_line, reasoning_line, defaults_line, available_line]
@@ -160,14 +182,17 @@ async def _handle_reasoning_command(
                 )
                 return
         normalized_level = level.strip().lower()
-        allowed = allowed_reasoning_levels(engine)
-        if not reasoning_level_allowed(engine, normalized_level):
-            levels_line = (
-                _FREE_FORM_LINE.format(levels=", ".join(allowed))
-                if engine in FREE_FORM_REASONING_ENGINES
-                else f"available levels: {', '.join(allowed)}"
+        levels, known = await _levels_here(engine)
+        in_vocabulary = reasoning_level_allowed(engine, normalized_level)
+        if not in_vocabulary or (
+            engine not in FREE_FORM_REASONING_ENGINES and normalized_level not in levels
+        ):
+            problem = (
+                f"reasoning level `{normalized_level}` isn't available for this model."
+                if in_vocabulary
+                else f"unknown reasoning level `{level}`."
             )
-            await reply(text=f"unknown reasoning level `{level}`.\n{levels_line}")
+            await reply(text=f"{problem}\n{_levels_line(engine, levels, known)}")
             return
         try:
             scope = await apply_engine_override(

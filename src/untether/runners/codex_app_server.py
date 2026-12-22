@@ -1721,7 +1721,7 @@ class CodexAppServerRunner(CodexRunner):
             "codex.app_server.question",
             request_id=request_id,
             questions=len(questions),
-            options=[len(q["options"]) for q in questions],
+            options=[len(q["options"]) + len(q["more"]) for q in questions],
             secret=secret,
         )
         return [
@@ -2220,11 +2220,12 @@ class CodexAppServerRunner(CodexRunner):
         first = questions[0] if len(questions) == 1 else None
         title = first.get("title") if isinstance(first, dict) else None
         raw = first.get("options") if isinstance(first, dict) else None
-        options = [
+        offered = [
             o.strip()
             for o in (raw if isinstance(raw, list) else [])
             if isinstance(o, str) and o.strip()
-        ][: antigravity_plan.QUESTION_MAX_OPTIONS]
+        ]
+        options = offered[: antigravity_plan.QUESTION_MAX_OPTIONS]
         if not isinstance(title, str) or not title.strip() or not options:
             logger.info(
                 "codex.app_server.async_question",
@@ -2244,12 +2245,14 @@ class CodexAppServerRunner(CodexRunner):
             originator=get_run_sender_id(),
         )
         pending.extra["options"] = options
+        pending.extra["more_options"] = len(offered) - len(options)  # #1712
         state.superseded_cards.extend(pending.extra.get("superseded", ()))
         logger.info(
             "codex.app_server.async_question",
             questions=1,
             card=True,
-            options=len(options),
+            options=len(offered),
+            buttons=len(options),
             request_id=pending.request_id,
         )
         return {

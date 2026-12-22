@@ -502,6 +502,17 @@ async def test_stop_records_fully_idle(harness: Harness) -> None:
 
 
 @pytest.mark.anyio
+async def test_1723_the_hold_ends_at_agys_next_model_call(harness: Harness) -> None:
+    await harness.call("Stop", {"conversationId": CID, "fullyIdle": False})
+    # A subagent's model call says nothing about the run's own turn.
+    harness.gate.add_children(["child-1"])
+    await harness.call("PreInvocation", {"conversationId": "child-1"})
+    assert harness.gate.stop_not_idle is True
+    await harness.call("PreInvocation", {"conversationId": CID})
+    assert harness.gate.stop_not_idle is None
+
+
+@pytest.mark.anyio
 async def test_aclose_withdraws_held_question(harness: Harness) -> None:
     async def hook() -> None:
         await harness.call("PreToolUse", _ask_payload())

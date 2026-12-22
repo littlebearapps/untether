@@ -1134,6 +1134,169 @@ async def test_approval_push_waits_for_the_buttons_1083() -> None:
     assert "approval" in push["message"].text.lower()
 
 
+class _HeldPushTransport(FakeTransport):
+    """#1319: each "Action required" push lands only once its gate opens,
+    like a send queued behind group-chat pacing. As in the outbox, a push
+    already handed over still lands when the waiting task is cancelled."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gates: list[anyio.Event] = []
+
+    async def send(self, **kwargs: Any) -> MessageRef:
+        ref = await super().send(**kwargs)
+        gate = anyio.Event()
+        self.gates.append(gate)
+        await gate.wait()
+        return ref
+
+
+async def _settle_1319() -> None:
+    for _ in range(20):
+        await anyio.lowlevel.checkpoint()
+
+
+def _render_1319(edits: ProgressEdits) -> None:
+    edits.event_seq += 1
+    with contextlib.suppress(anyio.WouldBlock):
+        edits.signal_send.send_nowait(None)
+
+
+@pytest.mark.anyio
+async def test_1319_push_landing_after_the_answer_is_deleted() -> None:
+    """The approval was answered while its push was still queued: the push
+    is removed as soon as it lands, not left in the chat for good."""
+    transport = _HeldPushTransport()
+    presenter = _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        presenter.set_approval_buttons()
+        _render_1319(edits)
+        await _settle_1319()
+        presenter.set_no_approval()
+        _render_1319(edits)
+        await _settle_1319()
+        assert transport.delete_calls == []  # nothing to delete yet
+        transport.gates[0].set()
+        await _settle_1319()
+        (push,) = transport.send_calls
+        assert transport.delete_calls == [push["ref"]]
+        assert edits._approval_notify_ref is None
+        edits.signal_send.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("late_first", [True, False])
+async def test_1319_late_push_leaves_the_next_approvals_push_alone(
+    late_first: bool, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Push A lands while approval B is pending, before or after push B.
+    Only A is deleted; B stays tracked, here and for a restart's cleanup."""
+    import untether.runner_bridge as rb
+    from untether.telegram.progress_persistence import (
+        NOTIFY_KEY,
+        load_active_progress,
+        register_progress,
+    )
+
+    path = tmp_path / "active_progress.json"
+    monkeypatch.setattr(rb, "_PROGRESS_PERSISTENCE_PATH", path)
+    register_progress(path, "123:1", chat_id=123, message_id=1)
+    transport = _HeldPushTransport()
+    presenter = _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        for approval in (True, False, True):
+            if approval:
+                presenter.set_approval_buttons()
+            else:
+                presenter.set_no_approval()
+            _render_1319(edits)
+            await _settle_1319()
+        push_a, push_b = (c["ref"] for c in transport.send_calls)
+        for index in (0, 1) if late_first else (1, 0):
+            transport.gates[index].set()
+            await _settle_1319()
+
+        assert transport.delete_calls == [push_a]
+        assert edits._approval_notify_ref == push_b
+        entry = load_active_progress(path)["123:1"]
+        assert entry[NOTIFY_KEY] == push_b.message_id
+
+        presenter.set_no_approval()
+        _render_1319(edits)
+        await _settle_1319()
+        assert transport.delete_calls == [push_a, push_b]
+        assert NOTIFY_KEY not in load_active_progress(path)["123:1"]
+        edits.signal_send.close()
+
+
+@pytest.mark.anyio
+async def test_1319_push_in_flight_at_run_end_is_deleted(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run ends (``delete_ephemeral``, then its edits are cancelled)
+    while the push is still queued. The outbox sends it all the same, so the
+    wait for it must outlive the cancel."""
+    import untether.runner_bridge as rb
+    from untether.telegram.progress_persistence import (
+        NOTIFY_KEY,
+        load_active_progress,
+        register_progress,
+    )
+
+    path = tmp_path / "active_progress.json"
+    monkeypatch.setattr(rb, "_PROGRESS_PERSISTENCE_PATH", path)
+    register_progress(path, "123:1", chat_id=123, message_id=1)
+    transport = _HeldPushTransport()
+    presenter = _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+    scope = anyio.CancelScope()
+
+    async def run_edits() -> None:
+        with scope:
+            await edits.run()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run_edits)
+        presenter.set_approval_buttons()
+        _render_1319(edits)
+        await _settle_1319()
+        await edits.delete_ephemeral()
+        scope.cancel()
+        await _settle_1319()
+        transport.gates[0].set()
+
+    (push,) = transport.send_calls
+    assert transport.delete_calls == [push["ref"]]
+    assert NOTIFY_KEY not in load_active_progress(path)["123:1"]
+
+
+@pytest.mark.anyio
+async def test_1319_no_push_once_the_run_has_ended() -> None:
+    """The run ends while the edit with the buttons is still on its way: a
+    push started after that would have nothing to clean it up."""
+    transport = _SlowEditTransport()
+    presenter = _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        presenter.set_approval_buttons()
+        _render_1319(edits)
+        await _settle_1319()
+        await edits.delete_ephemeral()
+        transport.release.set()
+        await _settle_1319()
+        edits.signal_send.close()
+
+    assert transport.send_calls == []
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("engine", "expected"),
@@ -9896,6 +10059,86 @@ async def test_596_no_usage_reporting_not_flagged() -> None:
     assert not any(r.get("event") == "runner.empty_result" for r in logs)
 
 
+_1719_LINE = "Finished without a final message."
+
+
+async def _run_1719(usage: dict[str, Any] | None, **cfg_extra: Any) -> FakeTransport:
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="", usage=usage)], engine=CODEX_ENGINE)
+    await handle_message(
+        ExecBridgeConfig(
+            transport=transport,
+            presenter=MarkdownPresenter(),
+            final_notify=False,
+            **cfg_extra,
+        ),
+        runner=runner,
+        incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+        resume_token=None,
+    )
+    return transport
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("usage", [None, {"num_turns": 3, "duration_api_ms": 900}])
+async def test_1719_success_without_text_is_done(usage: dict[str, Any] | None) -> None:
+    """A successful run with an empty answer isn't a bare ``error`` card, and
+    the log still says the engine sent no text."""
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        transport = await _run_1719(usage)
+    text = transport.edit_calls[-1]["message"].text
+    assert text.startswith("done")
+    assert _1719_LINE in text
+    done = [r for r in logs if r.get("event") == "runner.completed"]
+    assert [r["answer_len"] for r in done] == [0]
+
+
+@pytest.mark.anyio
+async def test_1719_empty_result_anomaly_keeps_its_own_card(monkeypatch) -> None:
+    _disable_empty_resend(monkeypatch)
+    transport = await _run_1719({"num_turns": 0, "duration_api_ms": 0})
+    text = transport.edit_calls[-1]["message"].text
+    assert text.startswith("error")
+    assert _1719_LINE not in text
+
+
+@pytest.mark.anyio
+async def test_1719_review_card_stands_in_for_the_text() -> None:
+    card = {"text": "card text", "buttons": [[{"text": "ok", "callback_data": "x"}]]}
+    transport = await _run_1719({"review_card": card})
+    text = transport.edit_calls[-1]["message"].text
+    assert text.startswith("done")
+    assert _1719_LINE not in text
+
+
+@pytest.mark.anyio
+async def test_1719_outbox_files_stand_in_for_the_text(tmp_path) -> None:
+    from untether.settings import TelegramFilesSettings
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    (outbox / "result.txt").write_text("hello", encoding="utf-8")
+    sent: list[str] = []
+
+    async def send_file(_ch, _th, filename, _content, _reply, _caption):
+        sent.append(filename)
+
+    token = set_run_base_dir(tmp_path)
+    try:
+        transport = await _run_1719(
+            None, send_file=send_file, outbox_config=TelegramFilesSettings(enabled=True)
+        )
+    finally:
+        reset_run_base_dir(token)
+    text = transport.edit_calls[-1]["message"].text
+    assert text.startswith("done")
+    assert _1719_LINE not in text
+    assert sent == ["result.txt"]
+
+
 class _EmptyThenAnswerRunner(MockRunner):
     """#596: first run() emits an empty no-op resume (0 turns / $0, ok=True);
     the next run() delivers a real answer — models the upstream empty-resume
@@ -13913,10 +14156,14 @@ def test_1159_webhook_hint_names_where_the_mode_came_from(monkeypatch) -> None:
     trigger = hint(3, "trigger")
     assert "sets its own permission_mode" in trigger
     assert "chat's permission mode" not in trigger
+    strict = hint(5, "strict_defaults")  # #1701
+    assert '[triggers] webhook_defaults = "strict"' in strict
+    assert "sets its own" not in strict
+    assert "chat's permission mode" not in strict
     guard = hint(4, "webhook_guard")
     assert "never inherit bypassPermissions" in guard
     assert "ran in default mode" in guard
-    for text in (chat, toml, trigger, guard):
+    for text in (chat, toml, trigger, strict, guard):
         assert "pre-approve the tools" in text
     assert rb._unattended_usage(None) is None
 
@@ -14809,6 +15056,53 @@ async def test_920_refire_replaces_previous() -> None:
     assert edits._approval_reminder_ref == second["ref"]
 
 
+def _stalled_1711(transport: FakeTransport, clock: _FakeClock) -> ProgressEdits:
+    edits = _make_edits(transport, _KeyboardPresenter(), clock=clock)
+    edits._stall_check_interval = 0.01
+    edits._STALL_THRESHOLD_SECONDS = 0.05
+    edits._stall_repeat_seconds = 0.05
+    edits._last_event_at = 100.0
+    return edits
+
+
+@pytest.mark.anyio
+async def test_1711_stall_notice_is_replaced_then_removed_at_run_end() -> None:
+    """A "⏳ … /cancel to stop." notice outlived its run. Like the #920
+    reminder there is one at a time, and none once the run has ended."""
+    transport = FakeTransport()
+    clock = _FakeClock(start=100.0)
+    edits = _stalled_1711(transport, clock)
+    await _run_920(
+        edits, [lambda: clock.set(100.1), 0.03, lambda: clock.set(100.2), 0.03]
+    )
+    first, second = transport.send_calls
+    assert second["message"].text.endswith("/cancel to stop.")
+    assert first["options"].replace is None
+    assert second["options"].replace == first["ref"]
+
+    await edits.delete_ephemeral()
+    await edits.delete_ephemeral()
+    assert transport.delete_calls == [second["ref"]]
+
+
+@pytest.mark.anyio
+async def test_1711_stall_notice_goes_once_a_live_run_has_its_final() -> None:
+    """A live session outlives the run's final, so ``delete_ephemeral`` can
+    be hours away: the notice goes at the next tick after the final."""
+    transport = FakeTransport()
+    clock = _FakeClock(start=100.0)
+    edits = _stalled_1711(transport, clock)
+
+    def _final() -> None:
+        assert transport.delete_calls == []
+        edits._last_event_at = clock()
+        edits._finalizing = True
+
+    await _run_920(edits, [lambda: clock.set(100.1), 0.03, _final, 0.03])
+    (notice,) = transport.send_calls
+    assert transport.delete_calls == [notice["ref"]]
+
+
 @pytest.mark.anyio
 async def test_920_cadence_every_30_min() -> None:
     """Regression: after 30 min the reminder repeated every 3 min."""
@@ -15020,7 +15314,9 @@ async def test_920_send_failure_keeps_previous_ref() -> None:
 
 
 @pytest.mark.anyio
-async def test_920_genuine_stall_not_tracked() -> None:
+async def test_920_genuine_stall_is_not_the_approval_reminder() -> None:
+    """A stall notice never takes the reminder's place. #1711: it too is
+    removed at run end (#920 had left it in the chat)."""
     from untether.model import Action, ActionEvent
 
     transport = FakeTransport()
@@ -15040,9 +15336,9 @@ async def test_920_genuine_stall_not_tracked() -> None:
     await _run_920(edits, [lambda: clock.set(100.2), 0.03])
     assert any("No progress" in c["message"].text for c in transport.send_calls)
     assert edits._approval_reminder_ref is None
-    before = list(transport.delete_calls)
+    assert transport.delete_calls == []
     await edits.delete_ephemeral()
-    assert transport.delete_calls == before
+    assert transport.delete_calls == [transport.send_calls[-1]["ref"]]
 
 
 @pytest.mark.anyio

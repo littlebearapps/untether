@@ -296,6 +296,31 @@ async def test_run_keeps_a_tracked_progress_message_after_a_lost_send() -> None:
     assert 100 not in touched
 
 
+async def test_1716_placeholder_run_keeps_a_tracked_message_after_a_lost_send() -> None:
+    """The same for a run that already had a "queued" placeholder, whose
+    edit now happens beside the engine's launch: the edit fails, the new
+    card's response is lost, and the one resend is tracked and finalised."""
+
+    class _NoEditBot(_FlakyBot):
+        async def edit_message_text(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    bot = _NoEditBot(["lost"])
+    running_tasks: dict[MessageRef, RunningTask] = {}
+    await handle_message(
+        _exec_cfg(bot),
+        runner=ScriptRunner([Return(answer="done")], engine="codex"),
+        incoming=IncomingMessage(channel_id=CHAT, message_id=10, text="hi"),
+        resume_token=None,
+        running_tasks=running_tasks,
+        progress_ref=MessageRef(channel_id=CHAT, message_id=50),
+    )
+
+    assert [p["message_id"] for p in bot.posted if _has_cancel(p)] == [100, 101]
+    assert bot.send_calls[-1]["replace_message_id"] == 101
+    assert running_tasks == {}
+
+
 async def test_run_without_progress_after_a_failed_send_is_unchanged() -> None:
     bot = _FlakyBot(["failed"])
     await handle_message(

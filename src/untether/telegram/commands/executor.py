@@ -234,7 +234,10 @@ async def _run_engine(
     progress_ref: MessageRef | None = None,
     run_options: EngineRunOptions | None = None,
     budget_bypass: bool = False,
+    may_start: Callable[[], Awaitable[bool]] | None = None,
 ) -> None:
+    """``may_start`` (#1717): see ``handle_message``. Not passed on to a
+    budget refusal's Run anyway: that tap is a new decision."""
     reply = partial(
         send_plain,
         exec_cfg.transport,
@@ -407,6 +410,7 @@ async def _run_engine(
                     on_resume_failed=on_resume_failed,
                     progress_ref=progress_ref,
                     outbox_since=outbox_since,
+                    may_start=may_start,
                 )
         finally:
             reset_run_base_dir(run_base_token)

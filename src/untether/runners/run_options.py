@@ -38,6 +38,10 @@ class EngineRunOptions:
     # inherited from the chat or TOML look identical; only the agy runner
     # reads this, so unattended runs never inherit Full access.
     trigger_permission_mode: str | None = None
+    # #1701: ``trigger_permission_mode`` came from ``[triggers]
+    # webhook_defaults = "strict"``, not from the webhook. Only read by
+    # ``permission_mode_source`` (the 🔒 footer's hint).
+    strict_webhook_mode: bool = False
     # #1118: a trigger's own Claude allowlist; replaces the engine-wide
     # `allowed_tools` for that run (``()`` = send no ``--allowedTools``).
     # ``None`` keeps the engine config. Only ClaudeRunner reads it.
@@ -234,6 +238,8 @@ def permission_mode_source(options: EngineRunOptions | None) -> str:
     """#1159: where a run's permission mode came from, for the unattended
     footer's hint.
 
+    ``"strict_defaults"`` — ``[triggers] webhook_defaults = "strict"`` chose it
+    for a webhook that sets none (#1701);
     ``"trigger"`` — the trigger's own ``permission_mode`` (a cron's);
     ``"chat"`` — the chat/topic preference (``/planmode``, ``/config``);
     ``"engine_config"`` — neither, so the engine's ``untether.toml`` section
@@ -242,7 +248,7 @@ def permission_mode_source(options: EngineRunOptions | None) -> str:
     checked first.
     """
     if options is not None and options.trigger_permission_mode is not None:
-        return "trigger"
+        return "strict_defaults" if options.strict_webhook_mode else "trigger"
     if options is not None and options.permission_mode is not None:
         return "chat"
     return "engine_config"

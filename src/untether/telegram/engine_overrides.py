@@ -53,12 +53,19 @@ CODEX_FALLBACK_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 _CODEX_CMD = "codex"  # build_runner's command; the read caches key on it
 
 
-def codex_reasoning_levels(model: str | None) -> tuple[str, ...]:
+def codex_cached_levels(model: str | None) -> tuple[str, ...] | None:
     """The levels *model* (None: Codex's effective model) lists in the
-    cached catalogue, else the whole vocabulary. Peek only: never spawns."""
+    cached catalogue, or None. Peek only: never spawns."""
     from ..runners.codex_reads import peek_levels
 
-    return peek_levels(_CODEX_CMD, model) or CODEX_REASONING_VOCAB
+    return peek_levels(_CODEX_CMD, model)
+
+
+def codex_reasoning_levels(model: str | None) -> tuple[str, ...]:
+    """What a *run* accepts: the cached levels, else the whole vocabulary, so
+    a level saved earlier isn't dropped just because nothing is cached. What
+    can be set is ``commands.config.model_reasoning_levels`` (#1700)."""
+    return codex_cached_levels(model) or CODEX_REASONING_VOCAB
 
 
 # Engines whose question buttons need nothing on the host. Antigravity's
@@ -374,7 +381,7 @@ def supports_reasoning(engine: str) -> bool:
 
 
 def reasoning_level_allowed(engine: str, level: str) -> bool:
-    """Engine-wide check of a level (Codex's per-model narrowing is separate).
+    """Engine-wide check of a level (per-model narrowing is separate).
     #1519: OpenCode takes any safe token as a provider-specific variant."""
     if engine in FREE_FORM_REASONING_ENGINES:
         return reasoning_problem(level) is None

@@ -162,6 +162,26 @@ def _sidecar(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _plan_path(root: Path, target: str) -> Path | None:
+    """*target* when it is a plan-named ``.md`` directly inside *root*."""
+    try:
+        path = Path(os.path.expanduser(target)).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if path.parent != root or path.suffix != ".md" or path.name in _NOT_PLANS:
+        return None
+    return path
+
+
+def touches_plan(conversation_id: str | None, tool_name: str, params: Any) -> bool:
+    """#1299: whether this step (running or finished) writes a plan file of
+    the conversation, so an older card's plan is no longer the current one."""
+    writes: list[str] = []
+    note_plan_write(writes, tool_name, params)
+    root = _conversation_dir(conversation_id) if conversation_id and writes else None
+    return root is not None and _plan_path(root, writes[0]) is not None
+
+
 def find_plan(conversation_id: str | None, writes: list[str]) -> PlanArtifact | None:
     """The plan this turn wrote, newest write first, or None.
 
@@ -178,16 +198,11 @@ def find_plan(conversation_id: str | None, writes: list[str]) -> PlanArtifact | 
         return None
     seen: set[Path] = set()
     for target in reversed(writes):
-        try:
-            path = Path(os.path.expanduser(target)).resolve()
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if path in seen or path.parent != root:
+        path = _plan_path(root, target)
+        if path is None or path in seen:
             continue
         seen.add(path)
         name = path.name
-        if not name.endswith(".md") or name in _NOT_PLANS:
-            continue
         meta = _sidecar(path)
         if meta is not None and meta.get("requestFeedback") is not True:
             continue
@@ -231,6 +246,12 @@ NO_PLAN_NOTE = (
     "Antigravity make changes."
 )
 
+# #1299: the same, while the conversation's earlier card can still be approved.
+PLAN_KEPT_NOTE = (
+    "ℹ️ Plan first: no new plan was written this time, so the earlier plan "
+    "still stands. Approve it on its card, or reply to keep planning."
+)
+
 
 def approved_header(name: str) -> str:
     return f"📋 Plan (approved) — `{name}`"
@@ -267,6 +288,13 @@ def unattended_hint(
             return (
                 "this webhook sets its own permission_mode \N{EM DASH} set it to "
                 f'"{mode}" on the webhook to let it make changes'
+            )
+        if source == "strict_defaults":  # #1701
+            return (
+                '[triggers] webhook_defaults = "strict" chose this webhook\'s '
+                f'mode \N{EM DASH} set engine and permission_mode = "{mode}" on '
+                'the webhook to let it make changes (Codex\'s "auto" also needs '
+                "allow_unsafe_permission_mode = true)"
             )
         return (
             f"webhooks use the chat's /planmode, else {section} "
@@ -461,6 +489,9 @@ def plan_card_text(plan: PendingPlan, decision: str | None = None) -> str:
         return card_text(plan.name, decision, engine=plan.engine)
     head = f"❓ Codex asked — {plan.name[:_QUESTION_TITLE_CHARS]}"
     if decision is None:
+        if more := plan.extra.get("more_options"):
+            # #1712: the final above the card lists every option.
+            head += f"\n\n+{more} more in the message above: type your answer."
         return f"{head}\n\n{QUESTION_CAPTION}"
     if decision == ANSWER:
         return f"{head}\n\n✅ Sent to Codex: {plan.extra.get('answer', '')}"
@@ -491,6 +522,10 @@ _LOCK = threading.Lock()
 _PENDING: dict[str, PendingPlan] = {}
 # conversation id → the plan whose Approve is waiting for its resumed run.
 _APPROVED: dict[str, PendingPlan] = {}
+# #1299: Antigravity conversations with a plan turn running now. Their open
+# cards can't be answered until it ends: an Approve would wait behind the turn
+# and then carry out whatever plan it wrote.
+_PLANNING: set[str] = set()
 
 
 def _now() -> float:
@@ -554,11 +589,42 @@ def _supersede_locked(match: Callable[[PendingPlan], bool]) -> list[str]:
 
 
 def supersede(conversation_id: str) -> list[str]:
-    """A new run on this conversation started: older cards can't be
-    approved any more (their plan is being rewritten, or plan mode is off:
-    #1474). Returns their ids."""
+    """Older cards of this conversation can't be approved any more (their
+    plan is being rewritten, or plan mode is off: #1474). Returns their ids."""
     with _LOCK:
         return _supersede_locked(lambda p: p.conversation_id == conversation_id)
+
+
+def plan_turn_started(conversation_id: str) -> None:
+    """#1299: hold the conversation's open cards while a plan turn runs."""
+    with _LOCK:
+        _PLANNING.add(conversation_id)
+
+
+def plan_turn_ended(conversation_id: str) -> None:
+    """#1299: lift the hold; a card the turn didn't replace works again. One
+    it did, on a run that ended without telling the bridge (/cancel), reads
+    ``closed``: no newer card exists."""
+    with _LOCK:
+        _PLANNING.discard(conversation_id)
+        for plan in _PENDING.values():
+            if plan.conversation_id == conversation_id and plan.status == "superseded":
+                plan.extra.setdefault("retired", "closed")
+
+
+def is_planning(conversation_id: str) -> bool:
+    with _LOCK:
+        return conversation_id in _PLANNING
+
+
+def has_open_card(conversation_id: str | None) -> bool:
+    """A card still showing its buttons (Let's discuss took them off)."""
+    with _LOCK:
+        _sweep(_now())
+        return any(
+            p.conversation_id == conversation_id and p.status == "pending"
+            for p in _PENDING.values()
+        )
 
 
 def supersede_chat(
@@ -640,7 +706,7 @@ def claim(
 ) -> tuple[str, PendingPlan | None]:
     """``("ok", plan)`` when *owner* now holds the card (or already did),
     else ``(reason, plan_or_None)`` with reason ``expired`` / ``claimed`` /
-    ``superseded`` / ``answered``. Synchronous: two taps can't both win."""
+    ``superseded`` / ``planning`` / ``answered``. Synchronous: two taps can't both win."""
     with _LOCK:
         _sweep(_now())
         plan = _visible(_PENDING.get(request_id), channel_id)
@@ -651,6 +717,8 @@ def claim(
         if plan.status == "superseded":
             return superseded_reason(plan), plan
         if plan.status in ("pending", "discuss"):
+            if plan.conversation_id in _PLANNING:
+                return "planning", plan
             plan.extra["prior_status"] = plan.status
             plan.status = "claimed"
             plan.claim_owner = owner
@@ -766,3 +834,4 @@ def _reset_for_tests() -> None:
     with _LOCK:
         _PENDING.clear()
         _APPROVED.clear()
+        _PLANNING.clear()

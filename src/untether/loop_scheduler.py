@@ -1032,6 +1032,8 @@ async def _spawn_loop_iteration(entry: _LoopEntry) -> bool:
     if notify_ref is None:
         logger.error("loop.notify_failed", loop=entry.token, chat_id=entry.chat_id)
         return False
+    if entry.cancelled:
+        return False  # #1717: /new or /cancel while the notice was being sent
     fire_prompt = entry.prompt
     if fire_prompt == "<<autonomous-loop-dynamic>>":
         fire_prompt = entry.fallback_first_user_message or fire_prompt

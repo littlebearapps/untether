@@ -127,6 +127,25 @@ async def test_question_text_kept_and_card_posted(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("count", "note"), [(4, False), (6, True)])
+async def test_1712_card_says_how_many_options_have_no_button(
+    tmp_path: Path, project: Path, gate_calls: list[str], count: int, note: bool
+) -> None:
+    options = list("ABCDEF")[:count]
+    with capture_logs() as logs:
+        done = await _ask_run(
+            tmp_path, questions=[{"title": _TITLE, "options": options}]
+        )
+    card = review_card(done.usage)
+    assert card is not None
+    assert [b["text"] for row in card["buttons"] for b in row] == list("ABCD")
+    assert ("+2 more in the message above: type your answer." in card["text"]) is note
+    assert f"- {options[-1]}" in done.answer  # the message above lists them all
+    (log,) = [e for e in logs if e["event"] == "codex.app_server.async_question"]
+    assert log["options"] == count and log["buttons"] == 4
+
+
+@pytest.mark.anyio
 async def test_question_only_turn_is_not_doubled(
     tmp_path: Path, project: Path, gate_calls: list[str]
 ) -> None:

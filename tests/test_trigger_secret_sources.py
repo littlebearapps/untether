@@ -14,7 +14,8 @@ from typing import Any
 import pytest
 from structlog.testing import capture_logs
 
-from untether.config import config_permission_fixes
+from untether import config as config_module
+from untether.config import config_permission_fixes, tighten_state_files
 from untether.config_reload_notification import format_config_permissions_notice
 from untether.triggers.settings import (
     WebhookConfig,
@@ -140,16 +141,30 @@ def _config(tmp_path: Path, mode: int = 0o600, dir_mode: int = 0o700) -> Path:
     return path
 
 
+@pytest.fixture(autouse=True)
+def _tmp_root_is_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """pytest's own 0700 folders would make every test file unreachable."""
+    monkeypatch.setattr(
+        config_module,
+        "_dirs_above",
+        lambda path: [d for d in path.parents if tmp_path in d.parents],
+    )
+
+
+def _fixes(path: Path, raw: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(config_permission_fixes(path, raw))
+
+
 INLINE_TOKEN = {"transports": {"telegram": {"bot_token": "t"}}}
 
 
 def test_private_config_needs_nothing(tmp_path: Path) -> None:
-    assert config_permission_fixes(_config(tmp_path), INLINE_TOKEN) == ()
+    assert _fixes(_config(tmp_path), INLINE_TOKEN) == ()
 
 
 def test_readable_config_with_inline_token(tmp_path: Path) -> None:
     path = _config(tmp_path, 0o664, 0o775)
-    assert config_permission_fixes(path, INLINE_TOKEN) == (
+    assert _fixes(path, INLINE_TOKEN) == (
         f"chmod 600 {path}",
         f"chmod 700 {path.parent}",
     )
@@ -163,32 +178,36 @@ def test_readable_config_with_inline_token(tmp_path: Path) -> None:
     ],
 )
 def test_other_inline_secrets_count(tmp_path: Path, raw: dict[str, Any]) -> None:
-    path = _config(tmp_path, 0o644)
-    assert config_permission_fixes(path, raw) == (f"chmod 600 {path}",)
+    path = _config(tmp_path, 0o644, 0o711)
+    assert _fixes(path, raw) == (f"chmod 600 {path}", f"chmod 700 {path.parent}")
 
 
 def test_no_inline_secret_no_file_warning(tmp_path: Path) -> None:
     raw = {"triggers": {"webhooks": [{"id": "gh", "secret_env": "X"}]}}
-    assert config_permission_fixes(_config(tmp_path, 0o644, 0o755), raw) == ()
+    assert _fixes(_config(tmp_path, 0o644, 0o755), raw) == ()
 
 
 def test_readable_backup_always_flagged(tmp_path: Path) -> None:
-    path = _config(tmp_path)
+    path = _config(tmp_path, dir_mode=0o711)
     backup = path.parent / "untether.toml.bak-20261105"
     backup.write_text("", encoding="utf-8")
     backup.chmod(0o644)
-    assert config_permission_fixes(path, {}) == (
-        f"chmod 600 {path.parent / 'untether.toml'}.bak*",
-    )
+    assert _fixes(path, {}) == (f"chmod 600 {path.parent / 'untether.toml'}.bak*",)
     backup.chmod(0o600)
-    assert config_permission_fixes(path, {}) == ()
+    assert _fixes(path, {}) == ()
 
 
 def test_permissions_notice_names_commands_only() -> None:
     text = format_config_permissions_notice(
-        ["chmod 600 /home/u/.untether/untether.toml"]
+        {
+            "chmod 600 /home/u/.untether/untether.toml": (
+                "`untether.toml`, which holds a secret"
+            )
+        }
     )
     assert text.startswith("⚠️ Config file permissions")
+    assert "`untether.toml`, which holds a secret" in text
+    assert "state files" not in text  # #1710: only what was found
     assert "`chmod 600 /home/u/.untether/untether.toml`" in text
     assert "UNTETHER__TRANSPORTS__TELEGRAM__BOT_TOKEN" in text
 
@@ -203,10 +222,101 @@ def test_permissions_notice_keeps_each_command_on_its_own_line() -> None:
         "chmod 600 /home/nathan/.untether-dev/untether.toml.bak*",
     ]
     text, _ = prepare_telegram(
-        MarkdownParts(header=format_config_permissions_notice(fixes))
+        MarkdownParts(
+            header=format_config_permissions_notice(dict.fromkeys(fixes, "x"))
+        )
     )
     lines = text.splitlines()
     assert all(fix in lines for fix in fixes)
+
+
+def _state(directory: Path, name: str, mode: int = 0o664) -> Path:
+    path = directory / name
+    path.write_text("{}", encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def test_1710_unreachable_files_are_not_reported(tmp_path: Path) -> None:
+    """A folder other users can't enter makes the files in it unreadable,
+    whatever their own mode, however far up it is."""
+    path = _config(tmp_path, 0o644, 0o700)
+    _state(path.parent, "stats.json")
+    _state(path.parent, "untether.toml.bak1")
+    assert _fixes(path, INLINE_TOKEN) == ()
+
+    path.parent.chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    path = path.parent.rename(home / "cfg") / path.name
+    home.chmod(0o700)
+    assert _fixes(path, INLINE_TOKEN) == ()
+    home.chmod(0o744)  # readable but not searchable: still no way in
+    assert _fixes(path, INLINE_TOKEN) == ()
+
+
+@pytest.mark.parametrize("dir_mode", [0o755, 0o750, 0o711, 0o701, 0o710])
+def test_1710_reachable_files_still_are(tmp_path: Path, dir_mode: int) -> None:
+    path = _config(tmp_path, 0o644, dir_mode)
+    fixes = config_permission_fixes(path, INLINE_TOKEN)
+    assert fixes[f"chmod 600 {path}"] == "`untether.toml`, which holds a secret"
+
+
+def test_1710_a_symlinked_config_is_judged_where_it_really_is(tmp_path: Path) -> None:
+    path = _config(tmp_path, 0o600, 0o700)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    path.unlink()
+    path.symlink_to(_state(shared, "real.toml"))
+    assert _fixes(path, INLINE_TOKEN) == (f"chmod 600 {path}",)
+
+
+def test_1710_names_the_files_found(tmp_path: Path) -> None:
+    path = _config(tmp_path, 0o600, 0o711)
+    _state(path.parent, "stats.json")
+    fixes = config_permission_fixes(path, INLINE_TOKEN)
+    text = format_config_permissions_notice(fixes)
+    assert "`stats.json` (state files hold" in text
+    assert "which holds a secret" not in text
+
+
+def test_1710_tighten_touches_only_untethers_own_state(tmp_path: Path) -> None:
+    folder = _config(tmp_path, 0o644, 0o755).parent
+    ours = _state(folder, "run_once_fired.json")
+    theirs = _state(folder, "package.json")
+    target = _state(tmp_path, "elsewhere.json")
+    (folder / "stats.json").symlink_to(target)
+    (folder / "daily_cost.json").mkdir()
+
+    with capture_logs() as logs:
+        tighten_state_files(folder)
+        tighten_state_files(folder)
+
+    mode = lambda p: p.stat().st_mode & 0o777  # noqa: E731
+    assert mode(ours) == 0o600
+    assert mode(theirs) == mode(target) == 0o664
+    assert mode(folder / "untether.toml") == 0o644
+    events = [e for e in logs if e["event"] == "config.state_files_tightened"]
+    assert [e["files"] for e in events] == [["run_once_fired.json"]]
+
+
+def test_1710_state_file_names_cover_every_state_module() -> None:
+    """Every ``"<name>.json"`` a module writes beside the config is listed."""
+    import re
+
+    src = Path(config_module.__file__).parent
+    pattern = re.compile(
+        r'(?:_FILENAME|_FILE)(?:: \w+)? = "([a-z_]+\.json)"'
+        r'|config_path\.with_name\("([a-z_]+\.json)"\)'
+    )
+    found = {
+        a or b
+        for file in src.rglob("*.py")
+        if file.name != "gate_plugin.py"  # agy's own plugin files
+        for a, b in pattern.findall(file.read_text(encoding="utf-8"))
+    }
+    assert found == config_module.STATE_FILE_NAMES
 
 
 # --- the loop's warning ----------------------------------------------------
@@ -217,7 +327,7 @@ async def test_loop_warns_once_per_finding(tmp_path: Path) -> None:
     from tests.telegram_fakes import FakeTransport, make_cfg
     from untether.telegram.loop import TelegramLoopState, _warn_config_permissions
 
-    path = _config(tmp_path, 0o644)
+    path = _config(tmp_path, 0o644, 0o711)
     path.write_text(
         f'[transports.telegram]\nbot_token = "{SECRET}"\n', encoding="utf-8"
     )
@@ -236,8 +346,10 @@ async def test_loop_warns_once_per_finding(tmp_path: Path) -> None:
     assert SECRET not in transport.send_calls[0]["message"].text
 
     path.chmod(0o600)
+    path.parent.chmod(0o700)
     await _warn_config_permissions(cfg, state, path)  # fixed: quiet, forgotten
     assert state.config_permission_fixes == ()
+    path.parent.chmod(0o711)
     path.chmod(0o644)
     await _warn_config_permissions(cfg, state, path)  # broken again: warns
     assert len(transport.send_calls) == 2
@@ -253,7 +365,27 @@ async def test_loop_warns_once_per_finding(tmp_path: Path) -> None:
     backup.chmod(0o600)
     await _warn_config_permissions(cfg, state, path)
     assert len(transport.send_calls) == 3
-    assert len(state.config_permission_fixes) == 1
+    assert len(state.config_permission_fixes) == 2
+
+
+@pytest.mark.anyio
+async def test_1710_loose_state_file_does_not_warn_again_each_restart(
+    tmp_path: Path,
+) -> None:
+    from tests.telegram_fakes import FakeTransport, make_cfg
+    from untether.telegram.loop import TelegramLoopState, _warn_config_permissions
+
+    path = _config(tmp_path, 0o600, 0o711)
+    path.write_text(f'bot_token = "{SECRET}"\n', encoding="utf-8")
+    path.parent.chmod(0o700)
+    old = _state(path.parent, "session_quarantine.json")
+    transport = FakeTransport()
+    for _restart in range(2):
+        state = TelegramLoopState.__new__(TelegramLoopState)
+        state.config_permission_fixes = ()
+        await _warn_config_permissions(make_cfg(transport), state, path)
+    assert transport.send_calls == []
+    assert old.stat().st_mode & 0o777 == 0o600
 
 
 # ── #1601: a secret_env name the allowlist passes never reaches an engine ──
@@ -367,10 +499,10 @@ def test_state_dir_flagged_without_inline_secret(tmp_path: Path) -> None:
     state = path.parent / "pending_finals.json"
     state.write_text("{}", encoding="utf-8")
     state.chmod(0o644)
-    assert config_permission_fixes(path, {}) == (
+    assert _fixes(path, {}) == (
         f"chmod 700 {path.parent}",
         f"chmod 600 {path.parent}/*.json",
     )
     state.chmod(0o600)
     path.parent.chmod(0o700)
-    assert config_permission_fixes(path, {}) == ()
+    assert _fixes(path, {}) == ()

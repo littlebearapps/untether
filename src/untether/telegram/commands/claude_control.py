@@ -25,6 +25,7 @@ from ...interactive.registry import (
 )
 from ...logging import get_logger
 from ...runner_bridge import (
+    ENGINE_NAMES,
     delete_outline_messages,
     register_ephemeral_message,
     retire_answered_keyboard,
@@ -115,7 +116,7 @@ _NOT_FOUND_TEXT = (
     "⚠️ Control request not found or session ended \N{EM DASH} send a message"
     " to carry on"
 )
-_CANCELLED_TEXT = "⏹️ Claude Code withdrew this request — nothing to answer."
+_CANCELLED_TEXT = "⏹️ {name} withdrew this request — nothing to answer."
 
 # #685: what the first resolution did, for the silent "already answered" line.
 # Shared with #684 (cancelled / superseded).
@@ -191,7 +192,8 @@ def _already_handled_result(
         outcome=prior.outcome if prior is not None else None,
     )
     if status is ControlRequestStatus.CANCELLED:
-        text = _CANCELLED_TEXT
+        engine = (prior.engine if prior is not None else None) or "claude"
+        text = _CANCELLED_TEXT.format(name=ENGINE_NAMES.get(engine, engine))  # #1714
     elif _is_expired(prior):
         text = f"ℹ️ {_EXPIRED_TOAST} — {_prior_label(prior)}"
     else:

@@ -418,6 +418,40 @@ def test_translate_injected_user_input_not_a_new_run() -> None:
     assert _completed(events).ok is True
 
 
+_LIST = "Results:\n\n- one\n  - nested\n- two\n"
+_CODE = "```python\ndef f():\n    return 1\n\n\nx = f()\n```\n"
+
+
+@pytest.mark.parametrize(
+    ("fragments", "response", "expected"),
+    [
+        # agy 1.6.1 joins its messages with one newline, a space in Markdown.
+        (["First.\n", "Second.\n"], "First.\nSecond.\n", "First.\n\nSecond."),
+        # Code blocks and lists inside a message stay exactly as written.
+        (
+            ["Hi.\n", _LIST, _CODE],
+            f"Hi.\n{_LIST}{_CODE}",
+            f"Hi.\n\n{_LIST}\n{_CODE[:-1]}",
+        ),
+        # A final agy rewrote (or that is only its last message) is agy's own.
+        (["First.\n", "Second.\n"], "First, then second.\n", "First, then second.\n"),
+        (["First.\n", "Second.\n"], "Second.\n", "Second.\n"),
+        (["First.\n", "Second.\n"], "Second.\nFirst.\n", "Second.\nFirst.\n"),
+        # Already separated, or one message: unchanged.
+        (["First.\n", "Second.\n"], "First.\n\nSecond.", "First.\n\nSecond."),
+        (["Only\nline.\n"], "Only\nline.\n", "Only\nline.\n"),
+        (["Only\nline.\n", "\n"], "Only\nline.\n", "Only\nline.\n"),
+    ],
+)
+def test_1724_separate_messages_get_a_paragraph_break(
+    fragments: list[str], response: str, expected: str
+) -> None:
+    runner = _runner()
+    state = runner.new_state("p", None)
+    state.text_by_step = dict(enumerate(fragments, start=1))
+    assert runner._answer(state, response) == expected
+
+
 def test_translate_text_fallback_joins_steps() -> None:
     cid = "c-12345678"
     lines = [

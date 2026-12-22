@@ -2113,7 +2113,8 @@ def _export_error(error: str | None) -> str | None:
 
 def _export_answer(answer: str | None, *, ok: bool | None) -> str | None:
     """#1516: a failed run's answer is usually the error text; a successful
-    answer is the agent's own text, so its links stay as written."""
+    answer is the agent's own text, so it stays as written: the redactor also
+    masks ``password: str`` in code and every URL parameter (#1715)."""
     return redact_error_secrets(answer) if answer and ok is False else answer
 
 
@@ -2154,12 +2155,9 @@ def _record_export_event(
             event_dict["action"] = {
                 "id": evt.action.id,
                 "kind": evt.action.kind,
-                # #1516: an export file travels further than the card, so URL
-                # secrets are masked on every row; a failed row's title can
-                # quote engine error text, so it gets the card's redactor.
-                "title": redact_error_secrets(evt.action.title)
-                if evt.ok is False
-                else redact_url_secrets(evt.action.title),
+                # #1516, #1715: an export file travels further than the card,
+                # so secrets are masked on every row, whatever its outcome.
+                "title": redact_error_secrets(evt.action.title),
             }
         elif isinstance(evt, CompletedEvent):
             event_dict["ok"] = evt.ok
@@ -2547,6 +2545,13 @@ def _webhook_unattended_hint(source: object) -> str:
         return (
             "this webhook sets its own permission_mode \N{EM DASH} change it on "
             "the webhook in untether.toml, or pre-approve the tools"
+        )
+    if source == "strict_defaults":  # #1701
+        return (
+            '[triggers] webhook_defaults = "strict" runs this webhook in '
+            "Claude's default mode \N{EM DASH} set engine and permission_mode on "
+            "the webhook in untether.toml, or pre-approve the tools with its "
+            "allowed_tools"
         )
     if source == "webhook_guard":
         return (
@@ -2986,8 +2991,8 @@ def stream_holds_background(stream: Any) -> bool:
     )
 
 
-# #1077: the push sent with a question card names the engine asking.
-_QUESTION_ENGINE_NAMES = {
+# #1077, #1714: the engine's name in messages about what it asked.
+ENGINE_NAMES = {
     "claude": "Claude Code",
     "antigravity": "Antigravity",
     "codex": "Codex",
@@ -2995,7 +3000,7 @@ _QUESTION_ENGINE_NAMES = {
 
 
 def question_notify_text(engine: str) -> str:
-    return f"Question from {_QUESTION_ENGINE_NAMES.get(engine, engine)}"
+    return f"Question from {ENGINE_NAMES.get(engine, engine)}"
 
 
 class ProgressEdits:
@@ -3031,11 +3036,17 @@ class ProgressEdits:
         self.thread_id = thread_id
         self._approval_notified: bool = False
         self._approval_notify_ref: MessageRef | None = None
+        # #1319: which approval a push belongs to. Bumped once that approval
+        # is answered or the run/turn ends, so a push landing later is stale.
+        self._approval_notify_seq: int = 0
         # #920: the pending-approval stall reminder is owned like
         # ``_approval_notify_ref``: one visible copy (a refire replaces it),
         # deleted once its request resolves or the run/turn ends.
         self._approval_reminder_ref: MessageRef | None = None
         self._approval_reminder_request_id: str | None = None
+        # #1711: the latest stall notice, owned the same way. Not in
+        # ``_EPHEMERAL_MSGS``: its hourly sweep would forget a long run's.
+        self._stall_notice_ref: MessageRef | None = None
         # #920: reminder-specific "first reminder already sent" flag. Picks
         # the 10-min vs 30-min approval threshold; reset whenever no approval
         # is pending so each approval in a run gets its own 10-min reminder.
@@ -3426,6 +3437,9 @@ class ProgressEdits:
                 logger.debug(
                     "progress_edits.approval_reminder_retire_failed", exc_info=True
                 )
+            # #1711: a live session outlives the run's final by hours.
+            if self._finalizing:
+                await self._retire_stall_notice()
             # #929: then the standalone approval surfaces (retire answered,
             # retry failed sends, re-post due) — fixed order after #920's
             # retire (review amendment 5), also before the live-idle continue.
@@ -4293,11 +4307,12 @@ class ProgressEdits:
                     await self._send_approval_reminder(text, _approval_info, mins)
                     continue
                 try:
-                    await self.transport.send(
+                    ref = await self.transport.send(
                         channel_id=self.channel_id,
                         message=RenderedMessage(text=text),
                         options=SendOptions(
                             thread_id=self.thread_id,
+                            replace=self._stall_notice_ref,
                         ),
                     )
                 except Exception:  # noqa: BLE001
@@ -4305,6 +4320,8 @@ class ProgressEdits:
                         "progress_edits.stall_notify_failed",
                         exc_info=True,
                     )
+                else:
+                    self._stall_notice_ref = ref or self._stall_notice_ref
 
     def _bump_heartbeat(self) -> None:
         """Wake the render loop without changing stall counters or last_event_at.
@@ -5354,6 +5371,7 @@ class ProgressEdits:
                 self._outline_just_resolved = True
 
             pending_notify: str | None = None
+            notify_seq = self._approval_notify_seq
             try:
                 # Send full outline as separate message(s) when approval buttons appear
                 if has_approval and not had_approval and not self._outline_sent:
@@ -5410,6 +5428,7 @@ class ProgressEdits:
                 elif had_approval and not has_approval:
                     ref_to_delete = self._approval_notify_ref
                     self._approval_notify_ref = None
+                    self._approval_notify_seq += 1
                     self._approval_notified = False
                     if ref_to_delete is not None:
                         self._persist_approval_notify(None)
@@ -5506,15 +5525,27 @@ class ProgressEdits:
                 # never crash a run because a progress edit failed to send.
                 logger.warning("progress_edits.transport_error", exc_info=True)
             if pending_notify is not None:
-                bg_tg.start_soon(self._send_approval_notify, pending_notify)
+                bg_tg.start_soon(self._send_approval_notify, pending_notify, notify_seq)
 
             self.rendered_seq = seq_at_render
 
-    async def _send_approval_notify(self, text: str) -> None:
-        """The "Action required" push, a reply to the progress message."""
+    async def _send_approval_notify(self, text: str, seq: int) -> None:
+        """The "Action required" push, a reply to the progress message.
+
+        #1319: the push can land seconds later (group pacing), after its
+        approval was answered, after the next approval's push, or after the
+        run ended. The outbox sends it even when this task is cancelled, so
+        the wait is shielded (bounded) and a stale push is deleted on landing
+        without touching the next approval's ref.
+        """
+        if seq != self._approval_notify_seq:
+            return
         try:
-            with message_kind("approval_notify"):
-                self._approval_notify_ref = await self.transport.send(
+            with (
+                anyio.move_on_after(_NOTIFY_LANDING_TIMEOUT_S, shield=True),
+                message_kind("approval_notify"),
+            ):
+                ref = await self.transport.send(
                     channel_id=self.channel_id,
                     message=RenderedMessage(text=text),
                     options=SendOptions(
@@ -5523,11 +5554,15 @@ class ProgressEdits:
                         thread_id=self.thread_id,
                     ),
                 )
+                if ref is None:
+                    return
+                if seq != self._approval_notify_seq:
+                    await self.transport.delete(ref=ref)
+                    return
+                self._approval_notify_ref = ref
+                self._persist_approval_notify(int(ref.message_id))
         except Exception:  # noqa: BLE001
             logger.debug("progress_edits.notify_send_failed", exc_info=True)
-            return
-        if self._approval_notify_ref is not None:
-            self._persist_approval_notify(self._approval_notify_ref.message_id)
 
     def _persist_approval_notify(self, message_id: int | None) -> None:
         """#1084: keep the approval push beside its progress message in
@@ -5805,6 +5840,24 @@ class ProgressEdits:
             message_id=ref.message_id,
         )
 
+    async def _retire_stall_notice(self) -> None:
+        """#1711: delete the stall notice once its run is done."""
+        ref = self._stall_notice_ref
+        if ref is None:
+            return
+        self._stall_notice_ref = None
+        try:
+            with message_kind("ephemeral"):
+                await self.transport.delete(ref=ref)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "ephemeral.delete.failed",
+                chat_id=self.channel_id,
+                message_id=ref.message_id,
+                error=str(exc),
+                error_type=exc.__class__.__name__,
+            )
+
     async def _maybe_retire_approval_reminder(self) -> None:
         """#920: heartbeat check — retire the reminder once its request is
         answered (``resolved``) or replaced by a newer one (``superseded``)."""
@@ -5823,6 +5876,7 @@ class ProgressEdits:
 
     async def delete_ephemeral(self) -> None:
         """Delete any tracked ephemeral notification messages."""
+        self._approval_notify_seq += 1  # #1319: a push still in flight is stale
         if self._approval_notify_ref is not None:
             try:
                 with message_kind("approval_notify"):
@@ -5839,6 +5893,7 @@ class ProgressEdits:
             self._persist_approval_notify(None)
         # #920: then the pending-approval reminder (run end / turn close).
         await self._retire_approval_reminder("run_end")
+        await self._retire_stall_notice()
         # #929: then (run-level only — turn edits share the reference) the
         # standalone approval surfaces; the session is closing, and closing
         # stdin rejects their requests.
@@ -6004,6 +6059,11 @@ class RunOutcome:
 #: #991: the steps that follow the delivery (``on_delivered``) get the same
 #: bound again, in their own scope.
 _EARLY_DELIVERY_TIMEOUT_S = 60.0
+# #1319: how long an approval push's landing is awaited past a cancel.
+_NOTIFY_LANDING_TIMEOUT_S = 60.0
+# #1716: how long the "queued" → "starting" card may hold back repaints, the
+# final or a cancel.
+_STARTING_CARD_TIMEOUT_S = 60.0
 
 
 # #845: after a native interrupt ended the turn, how long /cancel lets the
@@ -6638,6 +6698,9 @@ async def send_result_message(
             await cfg.transport.delete(ref=progress_ref)
     return final_msg
 
+
+# #1719: the body of a successful run that sent no final text.
+_NO_FINAL_TEXT = "Finished without a final message."
 
 # #1166: the run's progress card after its final send came back empty.
 _FINAL_UNCONFIRMED_NOTICE = (
@@ -7917,6 +7980,7 @@ async def handle_message(
     clock: Callable[[], float] = time.monotonic,
     quarantine_store: QuarantineStore | None = None,
     outbox_since: float | None = None,
+    may_start: Callable[[], Awaitable[bool]] | None = None,
     _auto_continued_count: int = 0,
     _empty_resent_count: int = 0,
     _stream_idle_retried_count: int = 0,
@@ -8211,6 +8275,19 @@ async def handle_message(
                         logger.debug("session.clear_failed", exc_info=True)
                 resume_token = None
 
+    # #1717: a /new sent while this waited (cwd lookup, hand-off, a recovery
+    # re-entry's gap) found no running task to cancel. Asked right before the
+    # run registers below, with no await in between once it says yes.
+    if may_start is not None and not await may_start():
+        logger.info(
+            "handle.superseded_by_new",
+            channel_id=incoming.channel_id,
+            user_msg_id=incoming.message_id,
+            engine=runner.engine,
+            resume=resume_token.value if resume_token else None,
+        )
+        return
+
     started_at = clock()
     is_resume_line = runner.is_resume_line
     resume_strip = strip_resume_line or is_resume_line
@@ -8286,9 +8363,9 @@ async def handle_message(
             thread_id=incoming.thread_id,
         )
         running_tasks[starting_ref] = running_task
-    sent = False
-    try:
-        progress_state = await send_initial_progress(
+
+    async def _send_starting_card() -> ProgressMessageState:
+        return await send_initial_progress(
             cfg,
             channel_id=incoming.channel_id,
             reply_to=user_ref,
@@ -8300,15 +8377,26 @@ async def handle_message(
             thread_id=incoming.thread_id,
             trigger=unattended_trigger(context),  # #1515
         )
-        sent = True
-    finally:
-        if running_task is not None and running_tasks is not None:
-            if running_tasks.get(starting_ref) is running_task:
-                running_tasks.pop(starting_ref, None)
-            if not sent:
-                # Anyone waiting on this run (a reply routed to it) moves on.
-                running_task.done.set()
-    progress_ref = progress_state.ref
+
+    # #1716: a run that already has its "queued" placeholder starts at once;
+    # ``_show_starting`` edits that card beside the launch. Only a run with no
+    # card (a fresh prompt, a cron) waits here, for its message id.
+    has_placeholder = progress_ref is not None
+    last_rendered: RenderedMessage | None = None
+    if not has_placeholder:
+        sent = False
+        try:
+            progress_state = await _send_starting_card()
+            sent = True
+        finally:
+            if running_task is not None and running_tasks is not None:
+                if running_tasks.get(starting_ref) is running_task:
+                    running_tasks.pop(starting_ref, None)
+                if not sent:
+                    # Anyone waiting on this run (a reply routed to it) moves on.
+                    running_task.done.set()
+        progress_ref = progress_state.ref
+        last_rendered = progress_state.last_rendered
 
     edits = ProgressEdits(
         transport=cfg.transport,
@@ -8318,7 +8406,7 @@ async def handle_message(
         tracker=progress_tracker,
         started_at=started_at,
         clock=clock,
-        last_rendered=progress_state.last_rendered,
+        last_rendered=last_rendered,
         resume_formatter=runner.format_resume,
         context_line=context_line,
         thread_id=incoming.thread_id,
@@ -8654,6 +8742,10 @@ async def handle_message(
         # #776: ``turn`` is a follow-up turn of a live session (its own
         # tracker / progress message / anchor / header); None is the run
         # itself and behaves exactly as before.
+        if turn is None:
+            # #1716: let a starting card still on its way settle first, as it
+            # may change ``progress_ref`` (read below).
+            await edits.stop_repaints()
         delivery = turn.delivery if turn is not None else final_delivery
         t_tracker = turn.tracker if turn is not None else progress_tracker
         t_edits = turn.edits if turn is not None else edits
@@ -8871,14 +8963,17 @@ async def handle_message(
         # filled in after it.
         compaction_ok = _compaction_manual_success(completed.usage)
         empty_result_anomaly = False
+        zero_work = bool(
+            completed.usage
+            and (completed.usage.get("num_turns", 1) or 0) == 0
+            and (completed.usage.get("duration_api_ms", 1) or 0) == 0
+        )
         if (
             turn is None
             and run_ok is True
             and not run_outcome.cancelled
             and not final_answer.strip()
-            and completed.usage
-            and (completed.usage.get("num_turns", 1) or 0) == 0
-            and (completed.usage.get("duration_api_ms", 1) or 0) == 0
+            and zero_work
             and not compaction_ok
         ):
             empty_result_anomaly = True
@@ -9004,6 +9099,15 @@ async def handle_message(
                     # never break final-message delivery.
                     logger.debug("session.quarantine_clear_failed", exc_info=True)
 
+        # #1719: a run that did its work but sent no final text (Pi, OpenCode)
+        # succeeded. A #596 zero-work result and a stopped run did not.
+        no_final_text = (
+            run_ok is True
+            and not run_outcome.cancelled
+            and not final_answer.strip()
+            and not zero_work
+            and (running_task is None or running_task.stop_reason is None)
+        )
         status = (
             "error"
             if run_ok is False
@@ -9013,7 +9117,7 @@ async def handle_message(
                 if (empty_result_anomaly and empty_resume["pending"])
                 else "error"
                 if empty_result_anomaly
-                else ("done" if final_answer.strip() else "error")
+                else ("done" if final_answer.strip() or no_final_text else "error")
             )
         )
         final_resume = completed.resume or run_outcome.resume
@@ -9092,6 +9196,14 @@ async def handle_message(
                     "Plan outline complete. Resume and say "
                     '"approved" to proceed, or send feedback to revise.'
                 )
+
+        if (
+            no_final_text
+            # A decision card or outbox files stand in for the text.
+            and review_card(completed.usage) is None
+            and not outbox_has_files(cfg, run_outbox_since, outbox_subdir)
+        ):
+            final_answer = _NO_FINAL_TEXT
 
         if turn is not None and turn.header:
             final_answer = (
@@ -10274,9 +10386,42 @@ async def handle_message(
     cancel_exc_type = anyio.get_cancelled_exc_class()
     edits_scope = anyio.CancelScope()
 
+    async def _show_starting() -> None:
+        """#1716: turn the "queued" placeholder into "starting" while the
+        engine launches, and adopt the new card if the edit failed (#103).
+
+        Repaints wait for it, and so does the final (``stop_repaints`` takes
+        the same lock), so "starting" never lands over either. Shielded, as a
+        replacement card cut off mid-send would stay in the chat untracked.
+        """
+        nonlocal progress_ref, task_ref
+        async with edits._edit_lock:
+            if edits._finalizing:
+                return  # the final replaces the placeholder itself
+            try:
+                with anyio.move_on_after(_STARTING_CARD_TIMEOUT_S, shield=True):
+                    state = await _send_starting_card()
+                    if state.ref is None:
+                        return  # keep the placeholder: the final retires it
+                    progress_ref = edits.progress_ref = state.ref
+                    edits.last_rendered = state.last_rendered
+                    if (
+                        running_task is not None
+                        and running_tasks is not None
+                        and task_ref is not None
+                        and running_tasks.get(task_ref) is running_task
+                    ):
+                        running_tasks.pop(task_ref)
+                        task_ref = state.ref
+                        running_tasks[task_ref] = running_task
+            except Exception:  # noqa: BLE001 — the card is best-effort
+                logger.warning("progress.starting_card_failed", exc_info=True)
+
     async def run_edits() -> None:
         try:
             with edits_scope:
+                if has_placeholder:
+                    await _show_starting()
                 await edits.run()
         except cancel_exc_type:
             # Edits are best-effort; cancellation should not bubble into the task group.
@@ -10609,6 +10754,7 @@ async def handle_message(
                 quarantine_store=_qstore,
                 # #924: the dispatch's outbox cutoff survives the re-entry.
                 outbox_since=run_outbox_since,
+                may_start=may_start,
                 # Carry ALL recovery counters so an alternating empty-resume ↔
                 # auto-continue ↔ stream-idle-retry chain can't reset another
                 # guard and loop.
@@ -10772,6 +10918,7 @@ async def handle_message(
                 quarantine_store=_qstore,
                 # #924: files subprocess 1 wrote stay fresh for subprocess 2.
                 outbox_since=run_outbox_since,
+                may_start=may_start,
                 _auto_continued_count=_auto_continued_count + 1,
                 # Carry the other recovery guards so they can't be reset by an
                 # interleaved auto-continue (see #596 auto-resend / #572 retry).
@@ -10858,6 +11005,7 @@ async def handle_message(
                 clock=clock,
                 quarantine_store=_qstore,
                 outbox_since=run_outbox_since,  # #924
+                may_start=may_start,
                 # Carry the other recovery counters so an alternating chain
                 # can't reset another guard and loop.
                 _auto_continued_count=_auto_continued_count,

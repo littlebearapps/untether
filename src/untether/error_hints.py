@@ -156,6 +156,12 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "API key is invalid or expired."
         " Check your API key configuration and try again.",
     ),
+    # #1718: OpenAI-style 401 text without the ``invalid_api_key`` code.
+    (
+        "incorrect api key provided",
+        "API key is invalid or expired."
+        " Check your API key configuration and try again.",
+    ),
     (
         "api_key_invalid",
         "API key is invalid or expired."
@@ -355,6 +361,11 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
     (
         "too many tokens",
         "Token limit exceeded. Start a fresh session with /new.",
+    ),
+    # #1718: the plain-text form of ``context_length_exceeded``.
+    (
+        "maximum context length",
+        "Session context is too long. Start a fresh session with /new.",
     ),
     # --- Content safety ---
     (

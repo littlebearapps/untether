@@ -23,7 +23,11 @@ A prompt still in line has no ``queued`` card and isn't waiting on a first
 start, so ``/cancel`` and ``/new`` reach it here (:func:`drop_waiting`): every
 prompt that hasn't started its turn yet is dropped and told so when its turn
 comes, like the #807 barrier's and ``first_start``'s dropped messages. One
-that has started (sending its ``queued`` card, say) carries on as before.
+that has started (sending its ``queued`` card, say) is out of ``/cancel``'s
+sight too: when ``/cancel`` finds nothing running or queued it drops that one
+as well (``in_flight``, #1727), and the prompt checks once more before it is
+queued (:func:`place`). ``/new`` covers it with the scheduler's
+``reset_guard`` (#1717).
 """
 
 from __future__ import annotations
@@ -51,6 +55,7 @@ class Ticket:
     turn: anyio.Event = field(default_factory=anyio.Event)
     started: bool = False
     finished: bool = False
+    placed: bool = False
     dropped_by: str | None = None
 
 
@@ -78,6 +83,17 @@ async def wait_turn(ticket: Ticket | None) -> str | None:
     return ticket.dropped_by
 
 
+def place(ticket: Ticket | None) -> str | None:
+    """#1727: call it right before the prompt is queued. Returns the command
+    that dropped it meanwhile; else None, and from here ``/cancel`` finds it
+    in the queue, so :func:`drop_waiting` leaves it alone."""
+    if ticket is None:
+        return None
+    if ticket.dropped_by is None:
+        ticket.placed = True
+    return ticket.dropped_by
+
+
 def done(ticket: Ticket | None) -> None:
     """Leave the line (idempotent): the prompt has its place, or gave up."""
     if ticket is None or ticket.finished:
@@ -98,11 +114,16 @@ def done(ticket: Ticket | None) -> None:
 
 
 def drop_waiting(
-    chat_id: int, *, thread_filter: ThreadFilter | None, command: str
+    chat_id: int,
+    *,
+    thread_filter: ThreadFilter | None,
+    command: str,
+    in_flight: bool = False,
 ) -> int:
     """Drop the prompts in this chat's (or thread's) lines that haven't
-    started their turn yet; each replies when its turn comes and never runs.
-    Returns how many were dropped."""
+    started their turn yet (``in_flight``: or have, but have no place yet);
+    each says so when its turn comes and never runs. Returns how many were
+    dropped."""
     dropped = 0
     for scope, line in _LINES.items():
         if scope[0] != chat_id:
@@ -110,7 +131,11 @@ def drop_waiting(
         if thread_filter is not None and not thread_filter(scope[1]):
             continue
         for ticket in line:
-            if not ticket.started and ticket.dropped_by is None:
+            if (
+                (in_flight or not ticket.started)
+                and not ticket.placed
+                and ticket.dropped_by is None
+            ):
                 ticket.dropped_by = command
                 dropped += 1
     if dropped:

@@ -199,6 +199,24 @@ async def test_p7_question_renders_buttons(tmp_path: Path, project: Path) -> Non
 
 
 @pytest.mark.anyio
+async def test_1712_options_past_the_fourth_are_named(
+    tmp_path: Path, project: Path
+) -> None:
+    options = [{"label": c, "description": ""} for c in "ABCDEF"]
+    fake = Fake(
+        tmp_path,
+        approvals=[{"request": _request([_question("q", "Which?", options=options)])}],
+    )
+    with capture_logs() as logs:
+        events = await _drive(fake, lambda rid: _tap(rid, 0))
+    (card,) = _cards(events)
+    assert card.action.title == "❓ Which?\n+2 more: E, F (type your answer)"
+    assert _labels(card) == ["A", "B", "C", "D", "Other (type reply)"]
+    (log,) = [e for e in logs if e["event"] == "codex.app_server.question"]
+    assert log["options"] == [6]
+
+
+@pytest.mark.anyio
 async def test_option_tap_answers_by_id(tmp_path: Path, project: Path) -> None:
     fake = Fake(tmp_path, approvals=[{"request": _p7_request(4)}])
     events = await _drive(fake, lambda rid: _tap(rid, 1))

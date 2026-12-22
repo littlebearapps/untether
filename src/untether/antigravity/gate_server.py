@@ -518,6 +518,8 @@ class GateRun:
         self.closed = False
         self.dead = False  # hooks don't run for this run (liveness)
         self.preinvocation_seen = False
+        # agy ended its turn and is waiting for background work (``Stop`` with
+        # ``fullyIdle: false``), until its next model call (#1723).
         self.stop_not_idle: bool | None = None
         self._tool_requests: set[tuple[str, int]] = set()
         self._tool_steps: dict[int, tuple[float, str]] = {}
@@ -871,6 +873,8 @@ class GateRun:
         self.preinvocation_seen = True
         cid = payload.get("conversationId")
         invocation = payload.get("invocationNum")
+        if cid is not None and cid == self.conversation_id:
+            self.stop_not_idle = None
         if (
             not self.steer_queue
             or not self.steer_open
@@ -1543,7 +1547,8 @@ class _AgySteer:
         command_uuid = kwargs.get("command_uuid") or secrets.token_hex(8)
         if not run.queue_steer(text, str(command_uuid)):
             return "window_closed"
-        return "steered"
+        # #1723: agy reads it at its next model call, after that work ends.
+        return "steered_held" if run.stop_not_idle else "steered"
 
 
 STEER_BACKEND = _AgySteer()

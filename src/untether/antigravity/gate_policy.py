@@ -181,7 +181,15 @@ _SAFE_KEYS: dict[str, frozenset[str]] = {
     # agy 1.5.x (#1272).
     "read_file": frozenset({"Path", "StartLine", "EndLine", "ByteOffset"}),
     "write_file": frozenset(
-        {"Path", "Content", "Overwrite", "ArtifactMetadata", "Description"}
+        {
+            "Path",
+            "Content",
+            "Overwrite",
+            # #1722: agy 1.6.1's schema: append Content to the end of the file.
+            "Append",
+            "ArtifactMetadata",
+            "Description",
+        }
     ),
     "edit_file": frozenset(
         {"Path", *_HUNK_KEYS, "Edits", "ArtifactMetadata", "Description"}

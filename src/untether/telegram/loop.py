@@ -68,6 +68,7 @@ from .commands.handlers import (
 )
 from .commands.parse import addressed_to_other_bot, is_cancel_command, parse_dot_typo
 from .commands.reply import make_reply
+from .commands.topics import _close_dropped_card
 from .context import _merge_topic_context, _usage_ctx_set, _usage_topic
 from .engine_defaults import resolve_engine_for_message
 from .engine_overrides import drop_unsupported_reasoning, merge_overrides
@@ -347,19 +348,20 @@ def _apply_trigger_overrides(
         for name in _TRIGGER_OVERRIDE_FIELDS
         if (value := getattr(context, name, None)) is not None
     }
+    derived: dict[str, object] = {}
     if context.strict_webhook and engine is not None:
         # #1118 strict: a webhook never runs mode-less (Claude's legacy `-p`
         # path) or in the chat's mode, and Claude pre-approves nothing
         # unless the webhook lists its own tools.
         strict_mode = STRICT_WEBHOOK_DEFAULT_MODES.get(engine)
-        if strict_mode is not None:
-            fields.setdefault("permission_mode", strict_mode)
+        if strict_mode is not None and "permission_mode" not in fields:
+            fields["permission_mode"] = strict_mode
+            derived["strict_webhook_mode"] = True  # #1701
         if engine == "claude":
             fields.setdefault("allowed_tools", ())
     # #835: derived, not configured — the shared predicate marks cron and
     # webhook runs so the runner denies anything that would wait for a tap.
     # Never logged as an "override".
-    derived: dict[str, object] = {}
     if (source := unattended_trigger(context)) is not None:
         derived["unattended_trigger"] = source
     if "permission_mode" in fields:
@@ -724,12 +726,14 @@ async def _warn_config_permissions(
     """#1219: warn (log + one Telegram notice) when the config holds an
     inline secret and other local users can read it or its directory, a
     backup is readable, or (#1595) the state files or their directory are.
+    Untether's own state files are tightened first (#1710).
     Only when a finding is new. Never raises."""
     if config_path is None:
         return
-    from ..config import config_permission_fixes, read_config
+    from ..config import config_permission_fixes, read_config, tighten_state_files
 
     try:
+        tighten_state_files(config_path.parent)
         fixes = config_permission_fixes(
             config_path, read_config(config_path, log_toml_errors=False)
         )
@@ -737,7 +741,7 @@ async def _warn_config_permissions(
         logger.debug("config.file_permissions.check_failed", exc_info=True)
         return
     previous = state.config_permission_fixes
-    state.config_permission_fixes = fixes
+    state.config_permission_fixes = tuple(fixes)
     # Only a new finding warns; a partial fix just updates the state.
     if not set(fixes) - set(previous):
         return
@@ -745,10 +749,10 @@ async def _warn_config_permissions(
         "config.file_permissions",
         path=str(config_path),
         fixes=list(fixes),
+        found=list(fixes.values()),
         hint=(
-            "Other local users can read the config (bot token or webhook "
-            "secret), a backup or Untether's state files; run the chmod "
-            "commands, or move secrets to the environment (see "
+            "Other local users may be able to read what `found` lists; run "
+            "the chmod commands, or move secrets to the environment (see "
             "docs/reference/env-vars.md)."
         ),
     )
@@ -1006,6 +1010,7 @@ def _dispatch_builtin_command(
                 resolved_scope=resolved_scope,
                 scope_chat_ids=scope_chat_ids,
                 running_tasks=ctx.running_tasks,
+                scheduler=ctx.scheduler,
             )
         elif ctx.chat_session_store is not None:
             handler = partial(
@@ -1015,6 +1020,7 @@ def _dispatch_builtin_command(
                 ctx.chat_session_store,
                 ctx.chat_session_key,
                 running_tasks=ctx.running_tasks,
+                scheduler=ctx.scheduler,
             )
         else:
             # Stateless mode: just cancel running tasks and reply
@@ -1022,7 +1028,9 @@ def _dispatch_builtin_command(
                 from .commands.topics import (
                     _cancel_chat_tasks_counted,
                     _cancelled_label,
+                    _close_dropped_cards,
                     _retire_plan_cards,
+                    _supersede_plan_cards,
                 )
 
                 # #826: a forum topic's /new only cancels that topic's runs.
@@ -1031,8 +1039,11 @@ def _dispatch_builtin_command(
                     ctx.running_tasks,
                     thread_filter=thread_filter_for(msg),
                     thread_id=msg.thread_id,
+                    scheduler=ctx.scheduler,
                 )
-                await _retire_plan_cards(cfg, msg)  # #1474
+                plan_cards = _supersede_plan_cards(msg)  # #1474
+                await _close_dropped_cards(cfg, cancelled)
+                await _retire_plan_cards(cfg, plan_cards)
                 # #895: an idle post-result live session is "closed", not a run.
                 label = _cancelled_label(cancelled) or "no stored sessions to clear"
                 await reply(text=f"{label} for this chat.")
@@ -1437,6 +1448,7 @@ class TelegramCommandContext:
     running_tasks: RunningTasks | None = None
     chat_session_store: ChatSessionStore | None = None
     chat_session_key: tuple[int, int | None] | None = None
+    scheduler: ThreadScheduler | None = None
 
 
 def _classify_message(
@@ -1968,6 +1980,7 @@ class ResumeResolver:
         prompt_text: str,
         reply_quote_text: str | None = None,
         reply_reference_text: str | None = None,
+        superseded: Callable[[], bool] | None = None,
     ) -> ResumeDecision:
         if resume_token is not None:
             return ResumeDecision(
@@ -1989,7 +2002,10 @@ class ResumeResolver:
                 self._task_group.start_soon(
                     send_with_resume,
                     self._cfg,
-                    self._enqueue_resume,
+                    # #1717: a /new while the queued card is sent drops it.
+                    partial(self._enqueue_resume, superseded=superseded)
+                    if superseded is not None
+                    else self._enqueue_resume,
                     running_task,
                     chat_id,
                     user_msg_id,
@@ -3081,6 +3097,8 @@ async def run_main_loop(
                 topic_key: tuple[int, int] | None,
                 chat_session_key: tuple[int, int | None] | None,
                 on_saved: Callable[[], None] | None = None,
+                *,
+                superseded: Callable[[], bool],
             ) -> Callable[[ResumeToken, anyio.Event], Awaitable[None]] | None:
                 if base_cb is None and topic_key is None and chat_session_key is None:
                     return None
@@ -3089,6 +3107,15 @@ async def run_main_loop(
                     try:
                         if base_cb is not None:
                             await base_cb(token, done)
+                        if superseded():
+                            # #1717: /new cleared the stored session since
+                            # this run was asked for: don't put it back.
+                            logger.info(
+                                "session.save_superseded_by_new",
+                                engine=token.engine,
+                                session_id=token.value,
+                            )
+                            return
                         if state.topic_store is not None and topic_key is not None:
                             await state.topic_store.set_session_resume(
                                 topic_key[0], topic_key[1], token
@@ -3140,7 +3167,38 @@ async def run_main_loop(
                 engine_override: EngineId | None = None,
                 progress_ref: MessageRef | None = None,
                 on_session_saved: Callable[[], None] | None = None,
+                superseded: Callable[[], bool] | None = None,
             ) -> None:
+                # #1717: ``superseded`` — a /new has reached this chat/thread
+                # since the message arrived (default: since now).
+                if superseded is None:
+                    superseded = scheduler.reset_guard(chat_id, thread_id)
+                started = False
+
+                async def may_start() -> bool:
+                    nonlocal started
+                    if not superseded():
+                        started = True
+                        return True
+                    if not started:  # else a recovery re-entry: already told
+                        await _close_dropped_card(
+                            cfg,
+                            chat_id=chat_id,
+                            user_msg_id=user_msg_id,
+                            thread_id=thread_id,
+                            progress_ref=progress_ref,
+                        )
+                    return False
+
+                if superseded():
+                    logger.info(
+                        "prompt.superseded_by_new",
+                        chat_id=chat_id,
+                        user_msg_id=user_msg_id,
+                        resume=resume_token.value if resume_token else None,
+                    )
+                    await may_start()
+                    return
                 topic_key = (
                     (chat_id, thread_id)
                     if state.topic_store is not None
@@ -3209,6 +3267,7 @@ async def run_main_loop(
                         topic_key,
                         chat_session_key,
                         on_saved=on_session_saved,
+                        superseded=superseded,
                     ),
                     on_resume_failed=wrap_on_resume_failed(topic_key, chat_session_key),
                     # Run the engine the options and the approval audit were
@@ -3223,6 +3282,7 @@ async def run_main_loop(
                     show_resume_line=show_resume_line,
                     progress_ref=progress_ref,
                     run_options=run_options,
+                    may_start=may_start,
                 )
 
             async def trigger_budget_refused(
@@ -3289,6 +3349,7 @@ async def run_main_loop(
                     scheduler.note_thread_known,
                     None,
                     job.progress_ref,
+                    superseded=job.superseded,
                 )
 
             from ..live_followup import inject_live_followup
@@ -3700,9 +3761,12 @@ async def run_main_loop(
                 # (queued, waiting on the first start, steered or started)
                 # awaits — the steer notice and the queued card are Telegram
                 # sends — so it runs one prompt at a time, in arrival order.
-                dropped_in_line = await arrival_order.wait_turn(ticket)
                 chat_id = msg.chat_id
                 user_msg_id = msg.message_id
+                # #1717: before the first await, so a /new that lands while
+                # this is on its way to the queue still drops it.
+                superseded = scheduler.reset_guard(chat_id, msg.thread_id)
+                dropped_in_line = await arrival_order.wait_turn(ticket)
                 if ticket is not None:
                     # #1265: a settings command sent just before this prompt
                     # (e.g. /planmode) lands first. Not for /continue (no
@@ -3774,6 +3838,7 @@ async def run_main_loop(
                     prompt_text=prompt_text,
                     reply_quote_text=reply_quote_text,
                     reply_reference_text=reply_reference_text,
+                    superseded=superseded,
                 )
                 if resume_decision.handled_by_running_task:
                     return
@@ -3838,6 +3903,12 @@ async def run_main_loop(
                             topic_key=topic_key,
                             engine_for_session=engine_resolution.engine,
                         )
+                if ticket is not None and ticket.dropped_by is not None:
+                    # #1727: /cancel while it was on its way here.
+                    await make_reply(cfg, msg)(
+                        text=dropped_notice(1, command=ticket.dropped_by)
+                    )
+                    return
                 # Past the wait: the scheduler / a registered first start
                 # covers this message from here.
                 first_start.close_route(route)
@@ -3855,6 +3926,7 @@ async def run_main_loop(
                             reply_ref,
                             scheduler.note_thread_known,
                             engine_override,
+                            superseded=superseded,
                         )
                         return
                     key = start_key
@@ -3887,6 +3959,7 @@ async def run_main_loop(
                             note_first_known,
                             engine_override,
                             on_session_saved=settle,
+                            superseded=superseded,
                         )
                     finally:
                         settle()
@@ -3899,6 +3972,18 @@ async def run_main_loop(
                     resume_token=resume_token,
                     context=context,
                 )
+                dropped_by = arrival_order.place(ticket)
+                if dropped_by is not None:
+                    # #1727: /cancel while the queued card was being sent.
+                    await _close_dropped_card(
+                        cfg,
+                        chat_id=chat_id,
+                        user_msg_id=user_msg_id,
+                        thread_id=msg.thread_id,
+                        progress_ref=progress_ref,
+                        command=dropped_by,
+                    )
+                    return
                 await scheduler.enqueue_resume(
                     chat_id,
                     user_msg_id,
@@ -3908,6 +3993,7 @@ async def run_main_loop(
                     msg.thread_id,
                     chat_session_key,
                     progress_ref,
+                    superseded,
                 )
                 arrival_order.done(ticket)
 
@@ -4372,6 +4458,7 @@ async def run_main_loop(
                         running_tasks=state.running_tasks,
                         chat_session_store=state.chat_session_store,
                         chat_session_key=chat_session_key,
+                        scheduler=scheduler,
                     ),
                     command_id=command_id,
                 ):
@@ -4504,6 +4591,9 @@ async def run_main_loop(
                                 scheduler.note_thread_known,
                                 topic_key,
                                 chat_session_key,
+                                superseded=scheduler.reset_guard(
+                                    chat_id, msg.thread_id
+                                ),
                             ),
                             stateful_mode,
                             default_engine_override,
@@ -4863,6 +4953,9 @@ async def run_main_loop(
                                     scheduler.note_thread_known,
                                     cb_topic_key,
                                     None,  # No chat session key for callbacks
+                                    superseded=scheduler.reset_guard(
+                                        update.chat_id, cb_thread_id
+                                    ),
                                 ),
                                 cb_stateful_mode,
                                 None,  # No engine override for callbacks

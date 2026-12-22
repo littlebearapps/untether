@@ -395,6 +395,38 @@ def test_withdraw_idle_retires_and_records_cancelled() -> None:
     assert lookup.status is ControlRequestStatus.CANCELLED
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("during_write", [False, True])
+@pytest.mark.parametrize(
+    ("engine", "name"), [("codex", "Codex"), ("antigravity", "Antigravity")]
+)
+async def test_1714_late_tap_names_the_engine_that_withdrew(
+    engine: str, name: str, during_write: bool
+) -> None:
+    """The reply to a tap on a withdrawn request said "Claude Code" for every
+    engine (Claude's own wording is pinned by the golden fixtures)."""
+    from types import SimpleNamespace
+
+    from untether.telegram.commands.claude_control import IA_BACKEND
+
+    fake = FakeResponder()
+    fake.engine = engine
+    registry.register("rq-1", session_key="conv", responder=fake, tool_name="x")
+    if during_write:
+        fake.during_write = lambda rid: registry.withdraw(rid, channel_id=CHAT_A)
+    else:
+        registry.withdraw("rq-1", channel_id=CHAT_A)
+    result = await IA_BACKEND.handle(
+        SimpleNamespace(
+            args_text="approve:rq-1",
+            message=SimpleNamespace(channel_id=CHAT_A),
+            callback_query_id="cb-1",
+        )
+    )
+    assert result is not None
+    assert result.text == f"⏹️ {name} withdrew this request — nothing to answer."
+
+
 def test_expire_is_terminal_against_later_answer() -> None:
     registry.register("ag-1", session_key="conv", responder=FakeResponder())
     assert registry.expire("ag-1", channel_id=CHAT_A) is True
