@@ -55,7 +55,7 @@ These are checked first. The end-of-life patterns must outrank the generic `inva
 | `openai_api_key` | Check that OPENAI_API_KEY is set in your environment. | Codex, OpenCode |
 | `google_api_key` | Check that your Google API key is set in your environment. | Gemini |
 | `authentication_error` | API key is invalid or expired. Check your API key configuration. | Claude, Pi |
-| `invalid_api_key` / `api_key_invalid` | API key is invalid or expired. Check your API key configuration. | All |
+| `invalid_api_key` / `api_key_invalid` / `incorrect api key provided` | API key is invalid or expired. Check your API key configuration. | All |
 | `invalid x-api-key` | API key is invalid or expired. Check your API key configuration. | Claude |
 
 ## Subscription and billing
@@ -118,6 +118,7 @@ A model id or session id that could be read as a command-line flag is refused be
 | `max_tokens` | Token limit exceeded. Start a fresh session with `/new`. | Claude, Codex, OpenCode |
 | `context window` | Session context is too long. Start a fresh session with `/new`. | Claude, Codex, OpenCode |
 | `too many tokens` | Token limit exceeded. Start a fresh session with `/new`. | All |
+| `maximum context length` | Session context is too long. Start a fresh session with `/new` ([#1718](https://github.com/littlebearapps/untether/issues/1718)). | All |
 
 ## Content safety
 
