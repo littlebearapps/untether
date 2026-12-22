@@ -3900,6 +3900,12 @@ async def run_main_loop(
                             topic_key=topic_key,
                             engine_for_session=engine_resolution.engine,
                         )
+                if ticket is not None and ticket.dropped_by is not None:
+                    # #1727: /cancel while it was on its way here.
+                    await make_reply(cfg, msg)(
+                        text=dropped_notice(1, command=ticket.dropped_by)
+                    )
+                    return
                 # Past the wait: the scheduler / a registered first start
                 # covers this message from here.
                 first_start.close_route(route)
@@ -3963,6 +3969,18 @@ async def run_main_loop(
                     resume_token=resume_token,
                     context=context,
                 )
+                dropped_by = arrival_order.place(ticket)
+                if dropped_by is not None:
+                    # #1727: /cancel while the queued card was being sent.
+                    await _close_dropped_card(
+                        cfg,
+                        chat_id=chat_id,
+                        user_msg_id=user_msg_id,
+                        thread_id=msg.thread_id,
+                        progress_ref=progress_ref,
+                        command=dropped_by,
+                    )
+                    return
                 await scheduler.enqueue_resume(
                     chat_id,
                     user_msg_id,

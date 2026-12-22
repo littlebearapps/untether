@@ -207,6 +207,12 @@ async def handle_cancel(
                     text="multiple jobs queued — reply to the progress message to cancel a specific one."
                 )
                 return
+        # #1727: a prompt still on its way to the queue (sending its queued
+        # card, say) is in neither list above; its card says it was dropped.
+        if arrival_order.drop_waiting(
+            chat_id, thread_filter=tf, command="cancel", in_flight=True
+        ):
+            return
         # Check pending /at delays for this chat (#288).
         from .. import at_scheduler
 

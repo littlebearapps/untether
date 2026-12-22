@@ -725,6 +725,92 @@ async def test_cancel_or_new_during_first_start_drops_followups_in_line(
     assert await store.get_session_resume(CHAT, None, "codex") is None
 
 
+async def test_1727_cancel_drops_a_prompt_still_sending_its_queued_card(
+    tmp_path: Path,
+) -> None:
+    """#1727: nothing runs and C's queued card is still in flight (group
+    pacing), so C is neither a run nor a queued job. /cancel answered "nothing
+    running" and C then ran. Now C's card says it was dropped, D in line behind
+    it is dropped too, and a prompt sent after /cancel runs."""
+    from untether.telegram import arrival_order
+
+    engine = "codex"
+    state_path = tmp_path / "untether.toml"
+    token = ResumeToken(engine=engine, value="conv-0")
+    store = ChatSessionStore(resolve_sessions_path(state_path))
+    await store.set_session_resume(CHAT, None, token)
+    runner = HeldResumeRunner(engine)
+    runner.release.set()
+    transport = QueuedCardGatedTransport()
+    cfg = TelegramBridgeConfig(
+        bot=FakeBot(),
+        runtime=TransportRuntime(
+            router=_make_router(runner),
+            projects=_empty_projects(),
+            config_path=state_path,
+        ),
+        chat_id=CHAT,
+        startup_msg="",
+        exec_cfg=ExecBridgeConfig(
+            transport=transport, presenter=MarkdownPresenter(), final_notify=True
+        ),
+        forward_coalesce_s=0.0,
+        media_group_debounce_s=0.0,
+        session_mode="chat",
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("C", 11)
+        with anyio.fail_after(5):
+            await transport.card_in_flight.wait()
+        yield _msg("D", 12)
+        await anyio.sleep(0.1)  # D is in line behind C
+        yield _msg("/cancel", 13)
+        await anyio.sleep(0.2)  # the command has run
+        transport.release.set()
+        await _wait_for(lambda: _dropped_notices(transport))
+        yield _msg("E", 14)
+        await _wait_for(lambda: runner.calls)
+        await anyio.sleep(0.3)  # C or D would have run by now
+
+    await telegram_loop.run_main_loop(cfg, poller)
+    assert [(_tail(p), r) for p, r in runner.calls] == [("E", token)]
+    sent = [c["message"].text for c in transport.send_calls]
+    assert not [text for text in sent if "nothing running" in text]
+    (behind,) = _dropped_notices(transport)
+    assert behind["options"].reply_to.message_id == 12
+    card = next(
+        c["ref"]
+        for c in transport.send_calls
+        if "queued" in c["message"].text and c["options"].reply_to.message_id == 11
+    )
+    assert [c["message"].text for c in transport.edit_calls if c["ref"] == card] == [
+        "🗑️ Dropped 1 message sent just before /cancel — "
+        "send it again if you still need it."
+    ]
+    assert arrival_order._LINES == {}
+
+
+async def test_1727_in_flight_drop_leaves_a_placed_prompt_alone() -> None:
+    """#1727: once a prompt is on its way into the queue, /cancel finds it
+    there: marking it dropped as well would swallow the /cancel."""
+    from untether.telegram import arrival_order
+
+    ticket = arrival_order.take((CHAT, None, None))
+    await arrival_order.wait_turn(ticket)
+    assert arrival_order.place(ticket) is None
+    drop = {"thread_filter": None, "command": "cancel", "in_flight": True}
+    assert arrival_order.drop_waiting(CHAT, **drop) == 0
+    arrival_order.done(ticket)
+
+    ticket = arrival_order.take((CHAT, None, None))
+    await arrival_order.wait_turn(ticket)
+    assert arrival_order.drop_waiting(CHAT, **drop) == 1
+    assert arrival_order.place(ticket) == "cancel"
+    arrival_order.done(ticket)
+    assert arrival_order.place(None) is None
+
+
 async def test_arrival_order_drop_skips_started_prompts_and_other_threads() -> None:
     """#1164 review: only prompts that haven't started their turn are dropped,
     and only in the matching chat/thread."""

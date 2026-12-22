@@ -155,12 +155,14 @@ async def _close_dropped_card(
     user_msg_id: int,
     thread_id: int | None,
     progress_ref: MessageRef | None,
+    command: str = "new",
 ) -> None:
-    """#1717: tell the sender ``/new`` dropped their message: on its queued
-    card, or as a reply when it has none (or the edit fails)."""
+    """#1717: tell the sender ``/new`` (#1727: or ``/cancel``) dropped their
+    message: on its queued card, or as a reply when it has none (or the edit
+    fails)."""
     from ..first_start import dropped_notice
 
-    message = RenderedMessage(text=dropped_notice(1, command="new"))
+    message = RenderedMessage(text=dropped_notice(1, command=command))
     transport = cfg.exec_cfg.transport
     if (
         progress_ref is not None
