@@ -6254,3 +6254,24 @@ class TestSettingsBarrier:
                 await ConfigCommand().handle(ctx)
             ctx.executor.edit.assert_called_once()
             release.set()
+
+
+@pytest.mark.anyio
+async def test_followup_visible_on_codex_app_server_without_override(tmp_path):
+    ctx = _app_server(
+        _make_ctx(config_path=tmp_path / "prefs.json", default_engine="codex")
+    )
+    await ConfigCommand().handle(ctx)
+    home = _last_send_msg(ctx)
+    assert "Follow-up:" in home.text
+    assert "config:fu" in _buttons_data(home)
+
+
+@pytest.mark.anyio
+async def test_followup_hidden_on_codex_exec_without_override(tmp_path):
+    ctx = _make_ctx(config_path=tmp_path / "prefs.json", default_engine="codex")
+    ctx.runtime.resolve_runner.return_value.runner.transport = "exec"
+    await ConfigCommand().handle(ctx)
+    home = _last_send_msg(ctx)
+    assert "Follow-up:" not in home.text
+    assert "config:fu" not in _buttons_data(home)

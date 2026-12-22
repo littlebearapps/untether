@@ -521,8 +521,10 @@ async def _page_home(ctx: CommandContext) -> None:
     followup_in_layout = current_engine == "claude" or (
         current_engine == "antigravity" and show_ask_questions
     )
+    # App-server Codex can steer too, even before the chat has an override.
+    codex_followup = current_engine == "codex" and _codex_transport(ctx) == "app-server"
     # #1721: a saved override can always be seen and cleared, whatever the engine.
-    if followup_in_layout or followup_chat is not None:
+    if followup_in_layout or codex_followup or followup_chat is not None:
         lines.append(
             f"Follow-up: <b>{followup_label}</b>{_home_hint('fu', followup_label)}"
         )
@@ -702,7 +704,7 @@ async def _page_home(ctx: CommandContext) -> None:
         else:
             buttons.append([{"text": "ℹ️ About", "callback_data": "config:ab"}])
 
-    if followup_chat is not None and not followup_in_layout:
+    if (codex_followup or followup_chat is not None) and not followup_in_layout:
         buttons.append([{"text": "↪️ Follow-up", "callback_data": "config:fu"}])
 
     # #296: a ⏰ Triggers navigation button whenever triggers are enabled
