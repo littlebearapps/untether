@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 import anyio
 import pytest
 
@@ -198,10 +200,7 @@ async def test_close_waits_for_in_flight_progress_before_error_final() -> None:
     assert closed == [2]
 
 
-async def test_action_cancellation_is_not_held_by_a_stalled_progress_send(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(rb, "_TURN_PROGRESS_CREATE_TIMEOUT_S", 0.1)
+async def test_action_cancellation_is_not_held_by_a_stalled_progress_send() -> None:
     create_started = anyio.Event()
     release_create = anyio.Event()
     action_stopped = anyio.Event()
@@ -247,10 +246,9 @@ async def test_action_cancellation_is_not_held_by_a_stalled_progress_send(
     assert stopped_before_send_completed
 
 
-async def test_cancelled_final_keeps_existing_placeholder_after_create_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(rb, "_TURN_PROGRESS_CREATE_TIMEOUT_S", 0.1)
+async def test_cancelled_final_keeps_existing_placeholder_after_create_cancelled() -> (
+    None
+):
     create_started = anyio.Event()
     never = anyio.Event()
     action_done = anyio.Event()
@@ -350,3 +348,139 @@ async def test_cancel_delivery_failure_falls_back_once_under_concurrent_close() 
 
     assert finals == [False]
     assert closed == [2]
+
+
+def _router(
+    create: Callable[[rb._TurnCtx], Awaitable[None]],
+    cancelled: list[MessageRef | None],
+) -> rb.FollowupTurnRouter:
+    async def close(_ctx: rb._TurnCtx) -> None:
+        return None
+
+    async def deliver(_completed: CompletedEvent, _ctx: rb._TurnCtx) -> None:
+        raise AssertionError("the cancelled card should be delivered")
+
+    async def deliver_cancelled(ctx: rb._TurnCtx) -> None:
+        assert [a.action.title for a in ctx.tracker.snapshot().actions] == ["ls"]
+        cancelled.append(ctx.progress_ref)
+        ctx.delivery["sent"] = True
+
+    return rb.FollowupTurnRouter(
+        new_tracker=lambda: rb.ProgressTracker(engine="claude"),
+        create_progress=create,
+        close_progress=close,
+        deliver=deliver,
+        default_reply_to=MessageRef(channel_id=1, message_id=10),
+        followup_notify=False,
+        deliver_cancelled=deliver_cancelled,
+    )
+
+
+async def test_cancel_stops_the_engine_while_the_progress_send_is_stalled() -> None:
+    """A /cancel must end the event pull (and so the engine) at once; the
+    stalled send is adopted later, by the close."""
+    create_started = anyio.Event()
+    release_create = anyio.Event()
+    engine_stopped = anyio.Event()
+    engine_scope = anyio.CancelScope()
+    cancelled: list[MessageRef | None] = []
+    ref = MessageRef(channel_id=1, message_id=99)
+
+    async def create(ctx: rb._TurnCtx) -> None:
+        create_started.set()
+        await release_create.wait()
+        ctx.progress_ref = ref
+
+    router = _router(create, cancelled)
+    factory = EventFactory(engine="claude")
+    action = factory.action_started(action_id="tool-1", kind="command", title="ls")
+
+    async def pull_events() -> None:
+        with engine_scope:
+            await router.on_event(action)
+        engine_stopped.set()
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            router.bind_task_group(tg)
+            await router.on_turn(factory.turn_started(turn=2, reason="followup"))
+            tg.start_soon(pull_events)
+            await create_started.wait()
+            engine_scope.cancel()
+            with anyio.move_on_after(0.5):
+                await engine_stopped.wait()
+            stopped_while_stalled = engine_stopped.is_set()
+            tg.start_soon(router.aclose, "cancel")
+            await anyio.lowlevel.checkpoint()
+            assert cancelled == []
+            release_create.set()
+
+    assert stopped_while_stalled
+    assert cancelled == [ref]
+
+
+async def test_long_stall_still_shows_an_open_turns_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a closing turn gives up on its progress message: an approval
+    request waits on that message, so an open turn must get it however long
+    Telegram stalls."""
+    monkeypatch.setattr(rb, "_TURN_PROGRESS_CLOSE_WAIT_S", 0.05)
+
+    async def create(ctx: rb._TurnCtx) -> None:
+        await anyio.sleep(0.3)
+        ctx.progress_ref = MessageRef(channel_id=1, message_id=99)
+
+    router = _router(create, [])
+    factory = EventFactory(engine="claude")
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            router.bind_task_group(tg)
+            await router.on_turn(factory.turn_started(turn=2, reason="followup"))
+            await router.on_event(
+                factory.action_started(action_id="tool-1", kind="warning", title="ls")
+            )
+            assert router.current is not None
+            assert router.current.progress_ref is not None
+            tg.cancel_scope.cancel()
+
+
+async def test_close_gives_up_on_a_stalled_progress_and_starts_no_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run-end close has its own limit, so a stall must leave it time to
+    deliver, even with a second progress request queued ahead of it."""
+    monkeypatch.setattr(rb, "_TURN_LAZY_PROGRESS_S", 0.0)
+    monkeypatch.setattr(rb, "_TURN_PROGRESS_CLOSE_WAIT_S", 0.05)
+    create_started = anyio.Event()
+    creates = 0
+    cancelled: list[MessageRef | None] = []
+
+    async def create(_ctx: rb._TurnCtx) -> None:
+        nonlocal creates
+        creates += 1
+        create_started.set()
+        await anyio.sleep_forever()
+
+    router = _router(create, cancelled)
+    factory = EventFactory(engine="claude")
+    engine_scope = anyio.CancelScope()
+
+    async def pull_events() -> None:
+        with engine_scope:
+            await router.on_event(
+                factory.action_started(action_id="tool-1", kind="command", title="ls")
+            )
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            router.bind_task_group(tg)
+            await router.on_turn(factory.turn_started(turn=2, reason="followup"))
+            await create_started.wait()
+            tg.start_soon(pull_events)
+            await anyio.wait_all_tasks_blocked()
+            engine_scope.cancel()
+            await router.aclose("cancel")
+
+    assert creates == 1
+    assert cancelled == [None]
