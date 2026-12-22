@@ -966,6 +966,31 @@ def test_agy_1_3_4_write_fields_allowed(root: Path) -> None:
     ).allow
 
 
+def test_1722_write_file_append_in_the_project_allowed(
+    root: Path, tmp_path: Path
+) -> None:
+    """agy 1.5+'s ``write_file`` with ``Append`` (live on 1.6.1): the same
+    file as without it, so it's judged by its path alone."""
+
+    def verdict(path: Path, **extra: object) -> gate_policy.Verdict:
+        args = {"Path": str(path), "Content": "gamma\n", "Append": True, **extra}
+        return classify("write_file", args, root=root, conversation_id=CID)
+
+    assert verdict(root / "notes.txt").allow
+    assert verdict(root / "notes.txt", Overwrite=False, Description="x").allow
+    outside = verdict(tmp_path / "elsewhere.txt")
+    assert not outside.allow and outside.why == "outside"
+    assert not verdict(root / ".." / "elsewhere.txt").allow
+    for name in (".git/config", ".agents/hooks.json", ".env"):
+        protected = verdict(root / name)
+        assert not protected.allow and protected.why == "protected", name
+    (root / "link.txt").symlink_to(tmp_path / "elsewhere.txt")
+    assert not verdict(root / "link.txt").allow
+    # Not in agy 1.6.1's ``write_file`` schema, so they still ask.
+    for key in ("EmptyFile", "Mode", "TargetFile"):
+        assert not verdict(root / "notes.txt", **{key: True}).allow, key
+
+
 # ── security review 3: case-variant keys, symlinks at write time ───────────
 
 
