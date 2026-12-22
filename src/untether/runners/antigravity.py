@@ -4580,11 +4580,18 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         return out
 
     def _answer(self, state: AntigravityStreamState, response: str | None) -> str:
-        if response:
-            return response
-        return "\n\n".join(
-            state.text_by_step[i].rstrip("\n") for i in sorted(state.text_by_step)
+        parts = [
+            text.rstrip("\n")
+            for _, text in sorted(state.text_by_step.items())
+            if text.strip()
+        ]
+        joined = "\n\n".join(parts)
+        # #1724: agy joins its messages with one newline, which Markdown shows
+        # as a space; the same text gets paragraph breaks, a rewrite is kept.
+        same = len(parts) > 1 and "".join(joined.split()) == "".join(
+            (response or "").split()
         )
+        return response if response and not same else joined
 
     def _plan_review(
         self,

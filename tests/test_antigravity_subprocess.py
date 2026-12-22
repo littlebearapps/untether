@@ -504,9 +504,10 @@ async def test_background_held_result_is_expected_wait(
     events, logs, runner = await _run_background(tmp_path, monkeypatch)
     done = _assert_contract(events)
     assert done.ok is True
-    # One Completed with both replies, concatenated by agy.
+    # One Completed with both replies, as separate paragraphs (#1724; agy
+    # joins them with one newline).
     assert done.answer == (
-        "STARTED\nThe background task has finished successfully (`bg.txt` created).\n"
+        "STARTED\n\nThe background task has finished successfully (`bg.txt` created)."
     )
     names = [e["event"] for e in logs]
     assert "subprocess.liveness_stall" not in names
