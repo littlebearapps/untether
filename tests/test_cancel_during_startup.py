@@ -5,7 +5,9 @@ been sent (or the queued placeholder edited to "starting") — a send that
 waits behind group-chat pacing for seconds. A ``/cancel`` in that window
 answered "nothing running" and the run then went ahead. The run is now
 visible to ``/cancel`` and ``/new`` from before that send, and a run
-cancelled before it starts never spawns the engine. The scheduler likewise
+cancelled before it starts never spawns the engine. #1716: a run that already
+has its queued placeholder no longer waits for that edit at all, so there a
+``/cancel`` stops an engine that is already running. The scheduler likewise
 keeps a follow-up that it has taken off the queue — but that is still
 waiting for the session's previous run — cancellable from its placeholder.
 """
@@ -28,7 +30,7 @@ from untether.runner_bridge import (
     RunningTask,
     handle_message,
 )
-from untether.runners.mock import ErrorReturn, Return, ScriptRunner
+from untether.runners.mock import ErrorReturn, Return, ScriptRunner, Wait
 from untether.scheduler import ThreadJob, ThreadScheduler
 from untether.telegram.commands.cancel import handle_cancel
 from untether.telegram.commands.topics import _cancel_chat_tasks
@@ -158,11 +160,10 @@ async def _start(
 
 async def test_1082_cancel_fallback_finds_a_resumed_run_still_starting() -> None:
     """The live repro: the queued card is being edited to "starting" behind
-    pacing; a plain /cancel cancels the run instead of "nothing running",
-    and the engine is never started."""
+    pacing; a plain /cancel cancels the run instead of "nothing running"."""
     transport = _PacedTransport()
     replies = ReplyTransport()
-    runner = ScriptRunner([Return(answer="should not run")], engine="codex")
+    runner = ScriptRunner([Wait(anyio.Event())], engine="codex")
     running_tasks: dict = {}
     resume = ResumeToken(engine="codex", value="sess-1082")
 
@@ -182,7 +183,6 @@ async def test_1082_cancel_fallback_finds_a_resumed_run_still_starting() -> None
             transport.release.set()
 
     assert replies.send_calls == []  # no "nothing running in this chat."
-    assert runner.calls == []  # never spawned
     assert running_tasks == {}
     final = transport.edit_calls[-1]
     assert final["ref"] == PLACEHOLDER
@@ -190,7 +190,6 @@ async def test_1082_cancel_fallback_finds_a_resumed_run_still_starting() -> None
     assert "sess-1082" in final["message"].text  # the session is still named
     events = [e["event"] for e in logs]
     assert "cancel.requested" in events
-    assert "handle.cancelled_before_start" in events
     assert "handle.cancelled" in events
     assert "session.summary.no_events" not in events
 
@@ -199,7 +198,7 @@ async def test_1082_cancel_reply_to_starting_placeholder() -> None:
     """Replying /cancel to the queued/starting card finds the run too."""
     transport = _PacedTransport()
     replies = ReplyTransport()
-    runner = ScriptRunner([Return(answer="should not run")], engine="claude")
+    runner = ScriptRunner([Wait(anyio.Event())], engine="claude")
     running_tasks: dict = {}
 
     async with anyio.create_task_group() as tg:
@@ -219,7 +218,7 @@ async def test_1082_cancel_reply_to_starting_placeholder() -> None:
         transport.release.set()
 
     assert replies.send_calls == []
-    assert runner.calls == []
+    assert running_tasks == {}
     assert "cancelled" in transport.edit_calls[-1]["message"].text
 
 
@@ -231,13 +230,16 @@ async def test_1082_new_run_without_placeholder_is_cancellable() -> None:
     runner = ScriptRunner([Return(answer="should not run")], engine="opencode")
     running_tasks: dict = {}
 
-    async with anyio.create_task_group() as tg:
-        await _start(tg, transport, runner, running_tasks)
-        ((ref, task),) = running_tasks.items()
-        assert (ref.channel_id, ref.message_id) == (CHAT, USER_MSG)
-        assert task.edits is None
-        await handle_cancel(make_cfg(replies), _cancel_msg(), running_tasks)
-        transport.release.set()
+    with capture_logs() as logs:
+        async with anyio.create_task_group() as tg:
+            await _start(tg, transport, runner, running_tasks)
+            ((ref, task),) = running_tasks.items()
+            assert (ref.channel_id, ref.message_id) == (CHAT, USER_MSG)
+            assert task.edits is None
+            await handle_cancel(make_cfg(replies), _cancel_msg(), running_tasks)
+            transport.release.set()
+
+    assert "handle.cancelled_before_start" in [e["event"] for e in logs]
 
     assert replies.send_calls == []
     assert runner.calls == []
@@ -296,8 +298,6 @@ async def test_1082_uncancelled_run_moves_to_its_progress_message() -> None:
     failed and a new message was sent), and the start-up key is gone."""
     transport = _PacedTransport(fail_edit=True)
     hold = anyio.Event()
-    from untether.runners.mock import Wait
-
     runner = ScriptRunner([Wait(hold), Return(answer="done")], engine="codex")
     running_tasks: dict = {}
     seen: list[MessageRef] = []
@@ -307,7 +307,8 @@ async def test_1082_uncancelled_run_moves_to_its_progress_message() -> None:
         starting = running_tasks[PLACEHOLDER]
         transport.release.set()
         with anyio.fail_after(2):
-            await starting.resume_ready.wait()
+            while PLACEHOLDER in running_tasks:
+                await anyio.lowlevel.checkpoint()
         seen = list(running_tasks)
         assert running_tasks[seen[0]] is starting
         assert starting.edits is not None
@@ -505,8 +506,6 @@ async def test_1084_cancel_after_start_before_events_keeps_resume_line(
     its first event (``handle.cancelled resume=None``) dropped the resume
     line from the cancelled card. It names the session it was started
     with — except ``/continue``, whose token names no session."""
-    from untether.runners.mock import Wait
-
     transport = ReplyTransport()
     never = anyio.Event()
     runner = ScriptRunner([Wait(never)], engine="codex", emit_session_start=False)
@@ -558,7 +557,6 @@ async def test_1084_continue_cancelled_before_start_has_no_empty_resume_line() -
             transport,
             runner,
             running_tasks,
-            progress_ref=PLACEHOLDER,
             resume_token=ResumeToken(engine="codex", value="", is_continue=True),
         )
         await handle_cancel(make_cfg(replies), _cancel_msg(), running_tasks)
@@ -598,7 +596,6 @@ async def test_1284_run_without_progress_message_stays_cancellable(
     """The run stays under its start-up key, so a /cancel after the engine
     has started still stops it, and its stall watchdog runs."""
     from untether.runner_bridge import ProgressEdits
-    from untether.runners.mock import Wait
 
     monitored = anyio.Event()
 
@@ -649,3 +646,84 @@ async def test_1284_events_feed_stall_bookkeeping_without_a_card() -> None:
     )
     assert edits._last_event_at == 100.0
     assert edits.engine_event_count == 1
+
+
+# --- #1716: the engine's launch no longer waits for the placeholder edit ----
+
+
+async def test_1716_engine_starts_while_the_placeholder_edit_is_queued() -> None:
+    """In a group the "queued" → "starting" edit waits ~3 s for its slot;
+    the engine is already running by then, and the card still says so before
+    anything else is written to it."""
+    transport = _PacedTransport()
+    runner = ScriptRunner([Return(answer="all done")], engine="codex")
+    running_tasks: dict = {}
+
+    async with anyio.create_task_group() as tg:
+        await _start(tg, transport, runner, running_tasks, progress_ref=PLACEHOLDER)
+        with anyio.fail_after(2):
+            while not runner.calls:
+                await anyio.lowlevel.checkpoint()
+        assert transport.edit_calls == []  # still waiting for its slot
+        transport.release.set()
+
+    first = transport.edit_calls[0]
+    assert first["ref"] == PLACEHOLDER
+    assert "starting" in first["message"].text
+    # The answer finished first but is written last, and nothing follows it.
+    assert "all done" in transport.send_calls[-1]["message"].text
+    assert transport.send_calls[-1]["options"].replace == PLACEHOLDER
+    assert len(transport.edit_calls) == 1
+    assert running_tasks == {}
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_1716_failed_placeholder_edit_still_gets_a_card(cancel: bool) -> None:
+    """#103: the first edit fails, so a new card replaces the one stuck on
+    "queued". A run that ends (or is cancelled) in that window finishes on
+    the new card; neither card is left behind."""
+    transport = _PacedTransport(fail_edit=True)
+    step = Wait(anyio.Event()) if cancel else Return(answer="all done")
+    runner = ScriptRunner([step], engine="codex")
+    running_tasks: dict = {}
+
+    async with anyio.create_task_group() as tg:
+        await _start(tg, transport, runner, running_tasks, progress_ref=PLACEHOLDER)
+        with anyio.fail_after(2):
+            while not runner.calls:
+                await anyio.lowlevel.checkpoint()
+        if cancel:
+            running_tasks[PLACEHOLDER].cancel_requested.set()
+            for _ in range(20):
+                await anyio.lowlevel.checkpoint()
+        transport.release.set()
+
+    card = transport.send_calls[0]
+    assert "starting" in card["message"].text
+    assert card["options"].replace == PLACEHOLDER
+    if cancel:
+        assert len(transport.send_calls) == 1
+        assert transport.edit_calls[-1]["ref"] == card["ref"]
+        assert "cancelled" in transport.edit_calls[-1]["message"].text
+    else:
+        (final,) = transport.send_calls[1:]
+        assert "all done" in final["message"].text
+        assert final["options"].replace == card["ref"]
+    assert running_tasks == {}
+
+
+async def test_1716_placeholder_edit_error_does_not_stop_the_run() -> None:
+    class _BrokenEditTransport(_PacedTransport):
+        async def edit(self, **kwargs: Any) -> MessageRef | None:  # type: ignore[override]
+            self.waiting.set()
+            raise RuntimeError("transport down")
+
+    transport = _BrokenEditTransport()
+    transport.release.set()
+    runner = ScriptRunner([Return(answer="all done")], engine="codex")
+
+    async with anyio.create_task_group() as tg:
+        await _start(tg, transport, runner, {}, progress_ref=PLACEHOLDER)
+
+    assert "all done" in transport.send_calls[-1]["message"].text
+    assert transport.send_calls[-1]["options"].replace == PLACEHOLDER

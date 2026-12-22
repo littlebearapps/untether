@@ -6055,6 +6055,9 @@ class RunOutcome:
 _EARLY_DELIVERY_TIMEOUT_S = 60.0
 # #1319: how long an approval push's landing is awaited past a cancel.
 _NOTIFY_LANDING_TIMEOUT_S = 60.0
+# #1716: how long the "queued" → "starting" card may hold back repaints, the
+# final or a cancel.
+_STARTING_CARD_TIMEOUT_S = 60.0
 
 
 # #845: after a native interrupt ended the turn, how long /cancel lets the
@@ -8296,9 +8299,9 @@ async def handle_message(
             thread_id=incoming.thread_id,
         )
         running_tasks[starting_ref] = running_task
-    sent = False
-    try:
-        progress_state = await send_initial_progress(
+
+    async def _send_starting_card() -> ProgressMessageState:
+        return await send_initial_progress(
             cfg,
             channel_id=incoming.channel_id,
             reply_to=user_ref,
@@ -8310,15 +8313,26 @@ async def handle_message(
             thread_id=incoming.thread_id,
             trigger=unattended_trigger(context),  # #1515
         )
-        sent = True
-    finally:
-        if running_task is not None and running_tasks is not None:
-            if running_tasks.get(starting_ref) is running_task:
-                running_tasks.pop(starting_ref, None)
-            if not sent:
-                # Anyone waiting on this run (a reply routed to it) moves on.
-                running_task.done.set()
-    progress_ref = progress_state.ref
+
+    # #1716: a run that already has its "queued" placeholder starts at once;
+    # ``_show_starting`` edits that card beside the launch. Only a run with no
+    # card (a fresh prompt, a cron) waits here, for its message id.
+    has_placeholder = progress_ref is not None
+    last_rendered: RenderedMessage | None = None
+    if not has_placeholder:
+        sent = False
+        try:
+            progress_state = await _send_starting_card()
+            sent = True
+        finally:
+            if running_task is not None and running_tasks is not None:
+                if running_tasks.get(starting_ref) is running_task:
+                    running_tasks.pop(starting_ref, None)
+                if not sent:
+                    # Anyone waiting on this run (a reply routed to it) moves on.
+                    running_task.done.set()
+        progress_ref = progress_state.ref
+        last_rendered = progress_state.last_rendered
 
     edits = ProgressEdits(
         transport=cfg.transport,
@@ -8328,7 +8342,7 @@ async def handle_message(
         tracker=progress_tracker,
         started_at=started_at,
         clock=clock,
-        last_rendered=progress_state.last_rendered,
+        last_rendered=last_rendered,
         resume_formatter=runner.format_resume,
         context_line=context_line,
         thread_id=incoming.thread_id,
@@ -8664,6 +8678,10 @@ async def handle_message(
         # #776: ``turn`` is a follow-up turn of a live session (its own
         # tracker / progress message / anchor / header); None is the run
         # itself and behaves exactly as before.
+        if turn is None:
+            # #1716: let a starting card still on its way settle first, as it
+            # may change ``progress_ref`` (read below).
+            await edits.stop_repaints()
         delivery = turn.delivery if turn is not None else final_delivery
         t_tracker = turn.tracker if turn is not None else progress_tracker
         t_edits = turn.edits if turn is not None else edits
@@ -10283,9 +10301,42 @@ async def handle_message(
     cancel_exc_type = anyio.get_cancelled_exc_class()
     edits_scope = anyio.CancelScope()
 
+    async def _show_starting() -> None:
+        """#1716: turn the "queued" placeholder into "starting" while the
+        engine launches, and adopt the new card if the edit failed (#103).
+
+        Repaints wait for it, and so does the final (``stop_repaints`` takes
+        the same lock), so "starting" never lands over either. Shielded, as a
+        replacement card cut off mid-send would stay in the chat untracked.
+        """
+        nonlocal progress_ref, task_ref
+        async with edits._edit_lock:
+            if edits._finalizing:
+                return  # the final replaces the placeholder itself
+            try:
+                with anyio.move_on_after(_STARTING_CARD_TIMEOUT_S, shield=True):
+                    state = await _send_starting_card()
+                    if state.ref is None:
+                        return  # keep the placeholder: the final retires it
+                    progress_ref = edits.progress_ref = state.ref
+                    edits.last_rendered = state.last_rendered
+                    if (
+                        running_task is not None
+                        and running_tasks is not None
+                        and task_ref is not None
+                        and running_tasks.get(task_ref) is running_task
+                    ):
+                        running_tasks.pop(task_ref)
+                        task_ref = state.ref
+                        running_tasks[task_ref] = running_task
+            except Exception:  # noqa: BLE001 — the card is best-effort
+                logger.warning("progress.starting_card_failed", exc_info=True)
+
     async def run_edits() -> None:
         try:
             with edits_scope:
+                if has_placeholder:
+                    await _show_starting()
                 await edits.run()
         except cancel_exc_type:
             # Edits are best-effort; cancellation should not bubble into the task group.
