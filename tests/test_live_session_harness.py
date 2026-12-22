@@ -6,6 +6,7 @@ Proves post-result turns reach Telegram as their own messages (phase 04).
 
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,7 +29,7 @@ from untether.runners.claude import ClaudeRunner
 from untether.session_quarantine import QuarantineStore, set_quarantine_store
 from untether.settings import ProgressSettings, WatchdogSettings
 from untether.telegram.bridge import TelegramPresenter
-from untether.transport import MessageRef
+from untether.transport import MessageRef, RenderedMessage
 
 pytestmark = pytest.mark.anyio
 
@@ -52,6 +53,8 @@ _ENV = (
     "FAKE_CLAUDE_NO_QUERY_INIT",
     # #1001
     "FAKE_CLAUDE_DEATH",
+    # #1732
+    "FAKE_CLAUDE_START_LAG_S",
 )
 
 
@@ -1281,3 +1284,169 @@ async def test_1591_live_session_owned_before_the_bridge_sees_it(
     ((args, registered),) = seen
     assert args[2:] == (-100555, 42) and registered is False
     assert live_sessions._SESSION_OWNER[("claude", args[1])] == (-100555, 42)
+
+
+@pytest.mark.parametrize("command", ["new", "cancel", "cancel, new"])
+async def test_1732_new_stops_a_written_followup_that_has_not_started(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """The follow-up is already in Claude's stdin when ``/new`` lands, so
+    closing stdin alone lets it run. ``/cancel`` still leaves it to run."""
+    from untether.live_followup import inject_live_followup
+    from untether.model import ResumeToken
+    from untether.scheduler import ThreadJob
+    from untether.telegram.commands.topics import _cancel_chat_tasks_counted
+
+    _watchdog(monkeypatch, post_result_limbo_grace=30.0)
+    os.environ["FAKE_CLAUDE_SCENARIO"] = "followup"
+    os.environ["FAKE_CLAUDE_START_LAG_S"] = "0.8"
+    sid = "fake-live-session"
+    transport = _OrderedTransport()
+    card = await transport.send(channel_id=123, message=RenderedMessage(text="queued"))
+    running: dict[MessageRef, RunningTask] = {}
+    job = ThreadJob(
+        chat_id=123,
+        user_msg_id=11,
+        text="AFTER",
+        resume_token=ResumeToken("claude", sid),
+        progress_ref=card,
+    )
+
+    async def interfere() -> None:
+        while not any("ECHO" in t or "first" in t for t in _texts(transport)[1:]):
+            await anyio.sleep(0.02)
+            live = claude_mod._LIVE_SESSIONS.get(sid)
+            if live is not None and live.idle:
+                break
+        assert await inject_live_followup(job) is True
+        assert claude_mod._LIVE_SESSIONS[sid].state.awaiting_injected
+        if "cancel" in command:
+            next(iter(running.values())).cancel_requested.set()
+        if command == "cancel, new":  # while the close is still finishing
+            while not claude_mod._LIVE_SESSIONS[sid].closing:
+                await anyio.sleep(0.02)
+            await anyio.sleep(0.1)
+        if "new" in command:
+            counts = _cancel_chat_tasks_counted(123, running)
+            assert counts.cancelled == (command == "new")
+
+    with capture_logs() as logs, anyio.fail_after(25):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(interfere)
+            await handle_message(
+                ExecBridgeConfig(
+                    transport=transport,
+                    presenter=MarkdownPresenter(),
+                    final_notify=False,
+                ),
+                runner=_LiveRunner(
+                    claude_cmd=str(FAKE_CLI), permission_mode="bypassPermissions"
+                ),
+                incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
+                resume_token=None,
+                running_tasks=running,
+            )
+
+    ran = any("ECHO: AFTER" in text for _, text, _ in transport.log)
+    notices = [
+        c["message"].text
+        for c in transport.edit_calls
+        if c["ref"] == card and c["message"].text.startswith("🗑️ Dropped 1 message")
+    ]
+    assert sid not in claude_mod._LIVE_SESSIONS
+    # The answer already delivered stays delivered.
+    assert any(e["event"] == "handle.cancelled_after_delivery" for e in logs)
+    if "new" in command:
+        assert not ran
+        assert len(notices) == 1 and "just before /new" in notices[0]
+    else:
+        assert ran
+        assert notices == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("answer", [1, 2])
+async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
+    monkeypatch: pytest.MonkeyPatch, answer: int
+) -> None:
+    """The live failure: the previous answer (the run's first or a later one)
+    is still going out when ``/new`` lands. The process must go at once, not
+    after the send, and that answer must still arrive."""
+    import untether.runner_bridge as rb
+    from untether.live_followup import inject_live_followup
+    from untether.model import ResumeToken
+    from untether.scheduler import ThreadJob
+    from untether.telegram.commands.topics import _cancel_chat_tasks_counted
+
+    _watchdog(monkeypatch, post_result_limbo_grace=30.0)
+    os.environ["FAKE_CLAUDE_SCENARIO"] = "followup"
+    os.environ["FAKE_CLAUDE_START_LAG_S"] = "0.8"
+    sid = "fake-live-session"
+    transport = _OrderedTransport()
+    card = await transport.send(channel_id=123, message=RenderedMessage(text="queued"))
+    running: dict[MessageRef, RunningTask] = {}
+    sending, sent = anyio.Event(), anyio.Event()
+    calls = 0
+
+    async def footer(_runner: Any, message: Any, *_a: Any, **_k: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == answer:
+            sending.set()
+            with anyio.move_on_after(5):
+                await sent.wait()
+        return message
+
+    monkeypatch.setattr(rb, "_append_subscription_footer", footer)
+
+    async def write(text: str, ref: MessageRef | None = None) -> None:
+        while (live := claude_mod._LIVE_SESSIONS.get(sid)) is None or not live.idle:
+            await anyio.sleep(0.02)
+        job = ThreadJob(
+            chat_id=123,
+            user_msg_id=11,
+            text=text,
+            resume_token=ResumeToken("claude", sid),
+            progress_ref=ref,
+        )
+        assert await inject_live_followup(job) is True
+
+    async def interfere() -> None:
+        if answer == 2:
+            await write("ONE")
+        await sending.wait()
+        await write("TWO", card)
+        pid = claude_mod._LIVE_SESSIONS[sid].pid
+        assert pid is not None
+        _cancel_chat_tasks_counted(123, running)
+        with anyio.fail_after(0.7):  # before TWO's turn would have started
+            with contextlib.suppress(ProcessLookupError):
+                while True:
+                    os.kill(pid, 0)
+                    await anyio.sleep(0.02)
+        sent.set()
+
+    with capture_logs() as logs, anyio.fail_after(25):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(interfere)
+            await handle_message(
+                ExecBridgeConfig(
+                    transport=transport,
+                    presenter=MarkdownPresenter(),
+                    final_notify=False,
+                ),
+                runner=_LiveRunner(
+                    claude_cmd=str(FAKE_CLI), permission_mode="bypassPermissions"
+                ),
+                incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
+                resume_token=None,
+                running_tasks=running,
+            )
+
+    texts = [text for _, text, _ in transport.log]
+    assert any(("ECHO: ONE" if answer == 2 else "FIRST") in t for t in texts), texts
+    assert not any("ECHO: TWO" in t or "cancelled" in t for t in texts)
+    dropped = [c for c in transport.edit_calls if c["ref"] == card]
+    assert "just before /new" in dropped[-1]["message"].text
+    # Untether's own stop is not reported as a crash.
+    assert not [e for e in logs if e["event"].endswith("died_unexpectedly")]

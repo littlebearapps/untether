@@ -11717,6 +11717,39 @@ async def test_633_handoff_timeout_quarantines_and_starts_fresh(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("stuck", [True, False])
+async def test_1733_continue_at_the_wait_limit_starts_fresh_with_a_notice(
+    quarantine_store, monkeypatch, stuck: bool
+) -> None:
+    """A process that never exits still holds the session a ``/continue``
+    would resume: say so and start fresh, never two owners."""
+    from untether.live_sessions import live_backend
+    from untether.settings import AutoContinueSettings
+
+    monkeypatch.setattr(
+        "untether.runner_bridge._load_auto_continue_settings",
+        lambda: AutoContinueSettings(session_handoff_timeout_s=0.0),
+    )
+    monkeypatch.setattr(
+        type(live_backend("codex")), "closing_cwds", lambda _: {None} if stuck else ()
+    )
+    transport = FakeTransport()
+    runner = _RecordingRunner(engine="codex", resume_value="fresh", answer="ok")
+    token = ResumeToken(engine="codex", value="", is_continue=True)
+    await handle_message(
+        ExecBridgeConfig(
+            transport=transport, presenter=MarkdownPresenter(), final_notify=False
+        ),
+        runner=runner,
+        incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+        resume_token=token,
+    )
+    assert [resume for _, resume in runner.calls] == [None if stuck else token]
+    notices = [c for c in transport.send_calls if "still busy" in c["message"].text]
+    assert len(notices) == stuck
+
+
+@pytest.mark.anyio
 async def test_633_handoff_exit_resumes_normally(quarantine_store, monkeypatch) -> None:
     """If the prior owner exits within the window we resume as usual — W4 must
     not turn a normal follow-up into a fresh session."""

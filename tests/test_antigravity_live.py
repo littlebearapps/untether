@@ -699,6 +699,49 @@ async def test_continue_closes_idle_warm_session_first(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("already_closing", [False, True])
+async def test_1733_continue_waits_for_the_closed_process_to_exit(
+    project: Path,  # noqa: F811
+    warm: Path,
+    already_closing: bool,
+) -> None:
+    """Two ``agy`` processes on one conversation can fork it."""
+    job = ThreadJob(
+        chat_id=1,
+        user_msg_id=2,
+        text="again",
+        resume_token=ResumeToken("antigravity", "", is_continue=True),
+    )
+
+    async def cwd_for(_job: ThreadJob) -> Path:
+        return project
+
+    async def body(run: WarmRun) -> None:
+        if already_closing:
+            await BACKEND.close(CID, "cancel")
+            assert BACKEND.idle_count() == 0
+        assert agy_live.entry(CID) is not None
+        assert await inject_live_followup(job, cwd_for=cwd_for) is False
+        assert agy_live.entry(CID) is None
+
+    await _drive(_runner(), body)
+
+
+@pytest.mark.anyio
+async def test_1733_a_run_being_cancelled_counts_as_closing(
+    project: Path,  # noqa: F811
+    warm: Path,
+) -> None:
+    async def body(run: WarmRun) -> None:
+        assert not BACKEND.closing_cwds()
+        await BACKEND.close_steer_window(CID, "cancel")
+        assert BACKEND.closing_cwds() == {project}
+        await BACKEND.close(CID, "cancel")
+
+    await _drive(_runner(), body)
+
+
+@pytest.mark.anyio
 async def test_options_changed_closes_instead_of_injecting(
     project: Path,  # noqa: F811
     warm: Path,

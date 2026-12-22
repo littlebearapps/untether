@@ -1189,6 +1189,9 @@ async def _run_errored_turn(
         def add_listener(self, sid: str, cb) -> bool:
             return False
 
+        async def close_steer_window(self, *a) -> bool:
+            return False
+
         async def interrupt_pending_turn(self, sid: str, **kw) -> bool:
             release.set()
             return True
@@ -1352,6 +1355,8 @@ async def test_806_aborted_turn_is_accounted_once_when_its_render_is_interrupted
     from untether import cost_tracker, session_stats
 
     monkeypatch.setattr(cost_tracker, "_daily_cost", ("", 0.0))
+    # #1732: a /cancel lets the render finish; it is cut off at this limit.
+    monkeypatch.setattr(rb, "_EARLY_DELIVERY_TIMEOUT_S", 0.2)
     stats_runs: list[dict] = []
     monkeypatch.setattr(session_stats, "record_run", lambda **kw: stats_runs.append(kw))
     running: dict[MessageRef, rb.RunningTask] = {}

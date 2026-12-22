@@ -38,6 +38,10 @@ RESULT_DELAY_S = float(os.environ.get("FAKE_CLAUDE_RESULT_DELAY_S", "0"))
 # frame is its answer — the tool-free shape whose header read ``0s``.
 FOLLOWUP_DELAY_S = float(os.environ.get("FAKE_CLAUDE_FOLLOWUP_DELAY_S", "0"))
 
+# #1732: how long a written follow-up is held before its turn starts (the
+# real CLI takes 1-2 s). It then runs even if stdin has closed meanwhile.
+START_LAG_S = float(os.environ.get("FAKE_CLAUDE_START_LAG_S", "0"))
+
 # #775: how long the steer scenarios wait for a steered user line.
 STEER_WAIT_S = float(os.environ.get("FAKE_CLAUDE_STEER_WAIT_S", "5"))
 
@@ -453,6 +457,7 @@ def serve_followups() -> None:
             break
         cmd = obj.get("uuid")
         lifecycle(cmd, "queued")
+        time.sleep(START_LAG_S)
         lifecycle(cmd, "started")
         flush_withheld()  # #812: withheld async-hook responses land now
         if FOLLOWUP_DELAY_S > 0:

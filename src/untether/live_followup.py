@@ -20,7 +20,11 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from .live_sessions import live_backend, session_owned_elsewhere
+from .live_sessions import (
+    live_backend,
+    session_owned_elsewhere,
+    wait_closing_exited,
+)
 from .logging import get_logger
 from .scheduler import ThreadJob
 from .transport import MessageRef
@@ -48,7 +52,11 @@ async def inject_live_followup(
     backend = live_backend(token.engine)
     if backend is None or not backend.enabled():
         return False
-    from .runner_bridge import register_followup_anchor, settle_followup_anchor
+    from .runner_bridge import (
+        _load_auto_continue_settings,
+        register_followup_anchor,
+        settle_followup_anchor,
+    )
 
     # Log events keep the engine's own namespace (``claude.live_session.*``).
     ns = f"{backend.log_ns}.live_session"
@@ -57,7 +65,7 @@ async def inject_live_followup(
         # behind a live run (every /continue shares one scheduler key), it
         # would wait for that session's idle timer: close a clean-idle one in
         # its directory now, and it runs once that process has exited.
-        if backend.idle_count() == 0:
+        if backend.idle_count() == 0 and not backend.closing_cwds():
             return False
         try:
             continue_cwd = await cwd_for(job) if cwd_for is not None else None
@@ -66,6 +74,17 @@ async def inject_live_followup(
         closed = await backend.close_idle_for_continue(continue_cwd)
         if closed:
             logger.info(f"{ns}.continue_closed", chat_id=job.chat_id, closed=closed)
+        # #1733: here rather than in the run, so /cancel and /new can still
+        # drop the message from its queued card. At the limit the run's own
+        # hand-off check (``handle_message``) decides.
+        settings = _load_auto_continue_settings()
+        if settings.serialize_session_owner:
+            await wait_closing_exited(
+                backend,
+                continue_cwd,
+                settings.session_handoff_timeout_s,
+                cancel=cancel,
+            )
         return False
     session_id = token.value
     if session_owned_elsewhere(

@@ -36,7 +36,7 @@ from tests.test_codex_app_server_turns import (
 )
 from untether.live_followup import inject_live_followup
 from untether.live_sessions import live_backend
-from untether.model import ActionEvent, CompletedEvent, TurnEvent
+from untether.model import ActionEvent, CompletedEvent, ResumeToken, TurnEvent
 from untether.runners import codex_app_server as gate
 from untether.runners.codex_rpc import CodexRpcPeer, Response, RpcError
 from untether.runners.run_options import EngineRunOptions, apply_run_options
@@ -47,6 +47,12 @@ gate_calls = _rt.gate_calls
 _fresh_cache = _rt._fresh_cache
 
 BACKEND = live_backend("codex")
+CONTINUE_JOB = ThreadJob(
+    chat_id=1,
+    user_msg_id=2,
+    text="again",
+    resume_token=ResumeToken("codex", "", is_continue=True),
+)
 
 
 @pytest.fixture(autouse=True)
@@ -604,6 +610,46 @@ async def test_close_idle_for_continue_closes_sessions_in_that_cwd(
         assert await BACKEND.close_idle_for_continue(tmp_path) == 0
         assert await BACKEND.close_idle_for_continue(project) == 1
         assert run.state.live_close_reason == "continue"
+
+    await _live(fake, body)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("already_closing", [False, True])
+async def test_1733_continue_waits_for_the_closed_process_to_exit(
+    tmp_path: Path, project: Path, gate_calls: list[str], already_closing: bool
+) -> None:
+    """Codex refuses a thread whose old process is still exiting ("already
+    has an active writer"). ``already_closing``: a second ``/continue``, or
+    one just after the idle close or a ``/cancel``."""
+    fake = Fake(tmp_path)
+
+    async def cwd_for(_job: ThreadJob) -> Path:
+        return project
+
+    async def body(run: LiveRun) -> None:
+        if already_closing:
+            await gate.close_live_session(THREAD, "cancel")
+            assert BACKEND.idle_count() == 0
+        assert THREAD in gate._RUNS_BY_THREAD
+        assert await inject_live_followup(CONTINUE_JOB, cwd_for=cwd_for) is False
+        assert THREAD not in gate._RUNS_BY_THREAD
+
+    await _live(fake, body)
+
+
+@pytest.mark.anyio
+async def test_1733_a_run_being_cancelled_counts_as_closing(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    """The bridge refuses steers first, then interrupts the turn (up to 3 s)."""
+    fake = Fake(tmp_path)
+
+    async def body(run: LiveRun) -> None:
+        assert not BACKEND.closing_cwds()
+        await BACKEND.close_steer_window(THREAD, "cancel")
+        assert BACKEND.closing_cwds() == {project}
+        await gate.close_live_session(THREAD, "cancel")
 
     await _live(fake, body)
 
