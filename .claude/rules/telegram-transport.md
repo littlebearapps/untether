@@ -151,6 +151,13 @@ neither a card nor a first-start wait: `/new` always calls `arrival_order.drop_w
 dropped prompt replies with the same notice when its turn comes. A `/cancel` of a run that has its session leaves
 in-line prompts to queue and run, like its queued follow-ups.
 
+`/new` also empties the `ThreadScheduler` queue for its scope (`drop_for_new`, #1717) and closes each queued card with
+the dropped notice. A message on its way into the queue, or a job taken off it that isn't a running task yet (cwd
+lookup, session hand-off, a recovery re-entry), is in neither place: it carries a `scheduler.reset_guard(...)` taken
+before its first await, checked in `run_job`, right before `handle_message` registers the run (`may_start`) and before
+the session is saved. Any new path that starts a run on a stored session must pass that guard on. In the `/new`
+handlers, clear the stored session **before** any Telegram edit.
+
 ## After changes
 
 If this change will be released, run integration tests T1-T10 (Telegram transport), S7 (rapid-fire), S8 (long prompt) via `@untether_dev_bot`. See `docs/reference/integration-testing.md` — the "Changed area" table maps `telegram/*.py` changes to required tests.

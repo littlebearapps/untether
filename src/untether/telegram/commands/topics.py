@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from ...context import RunContext
 from ...logging import get_logger
@@ -10,7 +10,8 @@ from ...runner_bridge import (
     running_task_is_delivered_teardown,
     running_task_is_idle_after_result,
 )
-from ...transport import RenderedMessage, SendOptions
+from ...scheduler import ThreadJob, ThreadScheduler
+from ...transport import MessageRef, RenderedMessage, SendOptions
 from ...transport_runtime import TransportRuntime
 from ...utils.error_display import error_reply
 from ..chat_prefs import ChatPrefsStore
@@ -46,11 +47,13 @@ logger = get_logger(__name__)
 
 
 class _CancelCounts(NamedTuple):
-    """What ``/new`` cancelled: runs + pending loop entries, and how many of
-    those were idle post-result live sessions (#895)."""
+    """What ``/new`` cancelled: runs + queued follow-ups + pending loop
+    entries, how many of those were idle post-result live sessions (#895),
+    and the queued jobs it dropped, whose cards are still to close (#1717)."""
 
     cancelled: int
     idle: int = 0
+    dropped: tuple[ThreadJob, ...] = ()
 
     @property
     def only_idle(self) -> bool:
@@ -63,6 +66,7 @@ def _cancel_chat_tasks_counted(
     *,
     thread_filter: ThreadFilter | None = None,
     thread_id: int | None = None,
+    scheduler: ThreadScheduler | None = None,
 ) -> _CancelCounts:
     """Cancel the running tasks for a chat (or one of its threads).
 
@@ -116,6 +120,24 @@ def _cancel_chat_tasks_counted(
 
     first_start.drop_waiting(chat_id, thread_filter=thread_filter, command="new")
     arrival_order.drop_waiting(chat_id, thread_filter=thread_filter, command="new")
+    # #1717: a queued follow-up would run on the old session once its run
+    # stops, and save that session back.
+    dropped = (
+        scheduler.drop_for_new(
+            chat_id, thread_filter=thread_filter, thread_id=thread_id
+        )
+        if scheduler is not None
+        else []
+    )
+    if dropped:
+        cancelled += len(dropped)
+        logger.info(
+            "new.queue_dropped",
+            chat_id=chat_id,
+            thread_id=thread_id,
+            scoped=thread_filter is not None,
+            dropped=len(dropped),
+        )
     # #289: drop pending loop entries for the chat too.  Mirror the at
     # scheduler integration in handle_cancel — /new should leave no trace.
     from ... import loop_scheduler
@@ -123,7 +145,51 @@ def _cancel_chat_tasks_counted(
     cancelled += loop_scheduler.cancel_pending_for_chat(
         chat_id, thread_filter=thread_filter
     )
-    return _CancelCounts(cancelled=cancelled, idle=idle)
+    return _CancelCounts(cancelled=cancelled, idle=idle, dropped=tuple(dropped))
+
+
+async def _close_dropped_card(
+    cfg: TelegramBridgeConfig,
+    *,
+    chat_id: int,
+    user_msg_id: int,
+    thread_id: int | None,
+    progress_ref: MessageRef | None,
+) -> None:
+    """#1717: tell the sender ``/new`` dropped their message: on its queued
+    card, or as a reply when it has none (or the edit fails)."""
+    from ..first_start import dropped_notice
+
+    message = RenderedMessage(text=dropped_notice(1, command="new"))
+    transport = cfg.exec_cfg.transport
+    if (
+        progress_ref is not None
+        and await transport.edit(ref=progress_ref, message=message) is not None
+    ):
+        return
+    await transport.send(
+        channel_id=chat_id,
+        message=message,
+        options=SendOptions(
+            reply_to=MessageRef(
+                channel_id=chat_id, message_id=user_msg_id, thread_id=thread_id
+            ),
+            thread_id=thread_id,
+        ),
+    )
+
+
+async def _close_dropped_cards(
+    cfg: TelegramBridgeConfig, cancelled: _CancelCounts
+) -> None:
+    for job in cancelled.dropped:
+        await _close_dropped_card(
+            cfg,
+            chat_id=cast(int, job.chat_id),
+            user_msg_id=cast(int, job.user_msg_id),
+            thread_id=cast("int | None", job.thread_id),
+            progress_ref=job.progress_ref,
+        )
 
 
 def _cancel_chat_tasks(
@@ -383,7 +449,9 @@ async def _handle_chat_ctx_command(
 
 
 def _cancel_for_new(
-    msg: TelegramIncomingMessage, running_tasks: RunningTasks | None
+    msg: TelegramIncomingMessage,
+    running_tasks: RunningTasks | None,
+    scheduler: ThreadScheduler | None = None,
 ) -> _CancelCounts:
     """``/new``'s cancel step, scoped to the sender's thread (#826)."""
     cancelled = _cancel_chat_tasks_counted(
@@ -391,6 +459,7 @@ def _cancel_for_new(
         running_tasks,
         thread_filter=thread_filter_for(msg),
         thread_id=msg.thread_id,
+        scheduler=scheduler,
     )
     if cancelled.cancelled:
         logger.info(
@@ -403,16 +472,20 @@ def _cancel_for_new(
     return cancelled
 
 
-async def _retire_plan_cards(
-    cfg: TelegramBridgeConfig, msg: TelegramIncomingMessage
-) -> None:
+def _supersede_plan_cards(msg: TelegramIncomingMessage) -> list[str]:
     """#1474: ``/new`` leaves no plan card that can still be approved (an
     Approve would resume the old thread). Same scope as ``/new``'s cancel."""
+    from ...utils import antigravity_plan
+
+    return antigravity_plan.supersede_chat(msg.chat_id, thread_filter_for(msg))
+
+
+async def _retire_plan_cards(cfg: TelegramBridgeConfig, ids: list[str]) -> None:
+    """Close the cards :func:`_supersede_plan_cards` superseded."""
     from ...runner import RETIRED_CARDS_KEY
     from ...runner_bridge import _retire_review_cards
     from ...utils import antigravity_plan
 
-    ids = antigravity_plan.supersede_chat(msg.chat_id, thread_filter_for(msg))
     if ids:
         retired = antigravity_plan.retire(ids, "closed")
         await _retire_review_cards(cfg.exec_cfg.transport, {RETIRED_CARDS_KEY: retired})
@@ -431,6 +504,7 @@ async def _handle_new_command(
     resolved_scope: str | None = None,
     scope_chat_ids: frozenset[int] | None = None,
     running_tasks: RunningTasks | None = None,
+    scheduler: ThreadScheduler | None = None,
 ) -> None:
     reply = make_reply(cfg, msg)
     error = _topics_command_error(
@@ -446,9 +520,12 @@ async def _handle_new_command(
     if tkey is None:
         await reply(text="this command only works inside a topic.")
         return
-    cancelled = _cancel_for_new(msg, running_tasks)
-    await _retire_plan_cards(cfg, msg)
+    cancelled = _cancel_for_new(msg, running_tasks, scheduler)
+    plan_cards = _supersede_plan_cards(msg)
+    # #1717: before the card edits, which can wait seconds behind pacing.
     await store.clear_sessions(*tkey)
+    await _close_dropped_cards(cfg, cancelled)
+    await _retire_plan_cards(cfg, plan_cards)
     await reply(
         text=f"\N{BROOM} {_cleared_label(cancelled)} stored sessions for this topic."
     )
@@ -460,15 +537,19 @@ async def _handle_chat_new_command(
     store: ChatSessionStore,
     session_key: tuple[int, int | None] | None,
     running_tasks: RunningTasks | None = None,
+    scheduler: ThreadScheduler | None = None,
 ) -> None:
     reply = make_reply(cfg, msg)
-    cancelled = _cancel_for_new(msg, running_tasks)
-    await _retire_plan_cards(cfg, msg)
+    cancelled = _cancel_for_new(msg, running_tasks, scheduler)
+    plan_cards = _supersede_plan_cards(msg)
+    # #1717: before the card edits, which can wait seconds behind pacing.
+    if session_key is not None:
+        await store.clear_sessions(session_key[0], session_key[1])
+    await _close_dropped_cards(cfg, cancelled)
+    await _retire_plan_cards(cfg, plan_cards)
     if session_key is None and not cancelled.cancelled:
         await reply(text="no stored sessions to clear for this chat.")
         return
-    if session_key is not None:
-        await store.clear_sessions(session_key[0], session_key[1])
     label = _cleared_label(cancelled)
     if msg.chat_type == "private":
         text = f"\N{BROOM} {label} stored sessions for this chat."

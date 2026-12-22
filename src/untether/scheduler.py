@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import anyio
@@ -25,6 +25,9 @@ class ThreadJob:
     thread_id: ThreadId | None = None
     session_key: tuple[int, int | None] | None = None
     progress_ref: MessageRef | None = None
+    # #1717: True once a ``/new`` has reached the job's chat/thread since its
+    # message arrived (see ``ThreadScheduler.reset_guard``).
+    superseded: Callable[[], bool] | None = field(default=None, compare=False)
 
 
 @dataclass(slots=True)
@@ -50,6 +53,9 @@ RunJob = Callable[[ThreadJob], Awaitable[None]]
 # (so it must not also be run via --resume). Called as
 # ``inject(job, cancel=InjectCancel())`` (#935).
 InjectJob = Callable[..., Awaitable[bool]]
+
+
+ThreadFilter = Callable[[ThreadId | None], bool]
 
 
 class TaskGroup(Protocol):
@@ -85,6 +91,11 @@ class ThreadScheduler:
         # #1164: jobs taken off the queue that haven't started yet (being
         # offered to the live session, or held behind the previous run).
         self._unstarted: dict[str, int] = {}
+        # #1717: the latest ``/new`` per chat and thread scope.
+        self._resets = 0
+        self._last_reset: dict[
+            tuple[ChannelId, bool, ThreadId | None], tuple[int, ThreadFilter | None]
+        ] = {}
 
     @staticmethod
     def thread_key(token: ResumeToken) -> str:
@@ -144,7 +155,10 @@ class ThreadScheduler:
         thread_id: ThreadId | None = None,
         session_key: tuple[int, int | None] | None = None,
         progress_ref: MessageRef | None = None,
+        superseded: Callable[[], bool] | None = None,
     ) -> None:
+        """``superseded`` (#1717): the :meth:`reset_guard` taken when the
+        message arrived. Default: one taken now."""
         await self.enqueue(
             ThreadJob(
                 chat_id=chat_id,
@@ -155,14 +169,65 @@ class ThreadScheduler:
                 thread_id=thread_id,
                 session_key=session_key,
                 progress_ref=progress_ref,
+                superseded=superseded or self.reset_guard(chat_id, thread_id),
             )
         )
+
+    def reset_guard(
+        self, chat_id: ChannelId, thread_id: ThreadId | None
+    ) -> Callable[[], bool]:
+        """#1717: a predicate that turns True once a later ``/new`` covers
+        this chat and thread. ``drop_for_new`` only sees jobs in the queue; a
+        message still on its way there, or a job just taken off it and not
+        yet a running task, carries this instead."""
+        taken = self._resets
+
+        def superseded() -> bool:
+            return any(
+                count > taken
+                and chat == chat_id
+                and (thread_filter is None or thread_filter(thread_id))
+                for (chat, *_), (count, thread_filter) in self._last_reset.items()
+            )
+
+        return superseded
+
+    def drop_for_new(
+        self,
+        chat_id: ChannelId,
+        *,
+        thread_filter: ThreadFilter | None = None,
+        thread_id: ThreadId | None = None,
+    ) -> list[ThreadJob]:
+        """#1717: ``/new`` drops the chat's (#826: or thread's) queued jobs
+        and marks everything older as superseded. Returns the dropped jobs so
+        the caller can close their cards.
+
+        Sync, so nothing runs between this and ``/new`` cancelling the running
+        tasks; no critical section under ``_lock`` awaits."""
+        self._resets += 1
+        scope = (chat_id, thread_filter is not None, thread_id)
+        self._last_reset[scope] = (self._resets, thread_filter)
+        dropped: list[ThreadJob] = []
+        for job in self.queued_for_chat(chat_id, thread_filter=thread_filter):
+            assert job.progress_ref is not None
+            if self._drop_listed((chat_id, job.progress_ref.message_id)) is not None:
+                dropped.append(job)
+        # Jobs with no queued card (its send failed, or an approved plan).
+        for queue in self._pending_by_thread.values():
+            for job in list(queue):
+                if job.chat_id == chat_id and (
+                    thread_filter is None or thread_filter(job.thread_id)
+                ):
+                    queue.remove(job)
+                    dropped.append(job)
+        return dropped
 
     def queued_for_chat(
         self,
         chat_id: ChannelId,
         *,
-        thread_filter: Callable[[ThreadId | None], bool] | None = None,
+        thread_filter: ThreadFilter | None = None,
     ) -> list[ThreadJob]:
         """Return queued jobs for a specific chat (sync, for cancel fallback).
 
@@ -180,32 +245,36 @@ class ThreadScheduler:
     async def cancel_queued(
         self, chat_id: ChannelId, progress_msg_id: MessageId
     ) -> ThreadJob | None:
-        progress_key = (chat_id, progress_msg_id)
         async with self._lock:
-            token = self._injecting.get(progress_key)
-            if token is not None and token.claimed:
-                return None  # #935: being written into the live session
-            job = self._queued_by_progress.pop(progress_key, None)
-            if job is None:
-                return None
-            if token is not None:
-                token.cancelled = True  # #935: the injector drops it
-                return job
-            if progress_key in self._held:
-                # #1082: the worker sees it gone and never runs it.
-                self._held.discard(progress_key)
-                return job
-            thread_key = self.thread_key(job.resume_token)
-            queue = self._pending_by_thread.get(thread_key)
-            if queue is None:
-                return None
-            try:
-                queue.remove(job)
-            except ValueError:
-                return None
-            if not queue:
-                self._pending_by_thread.pop(thread_key, None)
+            return self._drop_listed((chat_id, progress_msg_id))
+
+    def _drop_listed(
+        self, progress_key: tuple[ChannelId, MessageId]
+    ) -> ThreadJob | None:
+        token = self._injecting.get(progress_key)
+        if token is not None and token.claimed:
+            return None  # #935: being written into the live session
+        job = self._queued_by_progress.pop(progress_key, None)
+        if job is None:
+            return None
+        if token is not None:
+            token.cancelled = True  # #935: the injector drops it
             return job
+        if progress_key in self._held:
+            # #1082: the worker sees it gone and never runs it.
+            self._held.discard(progress_key)
+            return job
+        thread_key = self.thread_key(job.resume_token)
+        queue = self._pending_by_thread.get(thread_key)
+        if queue is None:
+            return None
+        try:
+            queue.remove(job)
+        except ValueError:
+            return None
+        if not queue:
+            self._pending_by_thread.pop(thread_key, None)
+        return job
 
     async def _clear_busy(self, key: str, done: anyio.Event) -> None:
         await done.wait()
@@ -286,7 +355,10 @@ class ThreadScheduler:
         inject = self._inject_job
         assert inject is not None
         try:
-            injected = await inject(job, cancel=token)
+            # #1717: a job /new superseded goes to ``run_job``, which drops it.
+            injected = not (job.superseded and job.superseded()) and await inject(
+                job, cancel=token
+            )
         except Exception:  # noqa: BLE001 — fall back to resume
             logger.warning("scheduler.inject_failed", key=key, exc_info=True)
             injected = False

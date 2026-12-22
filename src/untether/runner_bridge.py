@@ -7938,6 +7938,7 @@ async def handle_message(
     clock: Callable[[], float] = time.monotonic,
     quarantine_store: QuarantineStore | None = None,
     outbox_since: float | None = None,
+    may_start: Callable[[], Awaitable[bool]] | None = None,
     _auto_continued_count: int = 0,
     _empty_resent_count: int = 0,
     _stream_idle_retried_count: int = 0,
@@ -8231,6 +8232,19 @@ async def handle_message(
                     except Exception:  # noqa: BLE001
                         logger.debug("session.clear_failed", exc_info=True)
                 resume_token = None
+
+    # #1717: a /new sent while this waited (cwd lookup, hand-off, a recovery
+    # re-entry's gap) found no running task to cancel. Asked right before the
+    # run registers below, with no await in between once it says yes.
+    if may_start is not None and not await may_start():
+        logger.info(
+            "handle.superseded_by_new",
+            channel_id=incoming.channel_id,
+            user_msg_id=incoming.message_id,
+            engine=runner.engine,
+            resume=resume_token.value if resume_token else None,
+        )
+        return
 
     started_at = clock()
     is_resume_line = runner.is_resume_line
@@ -10697,6 +10711,7 @@ async def handle_message(
                 quarantine_store=_qstore,
                 # #924: the dispatch's outbox cutoff survives the re-entry.
                 outbox_since=run_outbox_since,
+                may_start=may_start,
                 # Carry ALL recovery counters so an alternating empty-resume ↔
                 # auto-continue ↔ stream-idle-retry chain can't reset another
                 # guard and loop.
@@ -10860,6 +10875,7 @@ async def handle_message(
                 quarantine_store=_qstore,
                 # #924: files subprocess 1 wrote stay fresh for subprocess 2.
                 outbox_since=run_outbox_since,
+                may_start=may_start,
                 _auto_continued_count=_auto_continued_count + 1,
                 # Carry the other recovery guards so they can't be reset by an
                 # interleaved auto-continue (see #596 auto-resend / #572 retry).
@@ -10946,6 +10962,7 @@ async def handle_message(
                 clock=clock,
                 quarantine_store=_qstore,
                 outbox_since=run_outbox_since,  # #924
+                may_start=may_start,
                 # Carry the other recovery counters so an alternating chain
                 # can't reset another guard and loop.
                 _auto_continued_count=_auto_continued_count,
