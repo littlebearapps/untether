@@ -215,10 +215,10 @@ class TelegramClient:
         report_unknown = current_abandoned_followup()
 
         async def discard_abandoned_progress(result: object) -> None:
+            # The replaced message stays: the turn still owns it, and deleting
+            # it would drop a final queued as an edit of it.
             if isinstance(result, Message):
                 await self.delete_message(chat_id, result.message_id, wait=False)
-                if replace_message_id is not None:
-                    await self.delete_message(chat_id, replace_message_id, wait=False)
             elif report_unknown is not None:
                 report_unknown()
 
@@ -319,10 +319,6 @@ class TelegramClient:
                 wait=wait,
             )
 
-        async def discard_abandoned_edit(result: object) -> None:
-            if isinstance(result, Message):
-                await self.delete_message(chat_id, message_id, wait=False)
-
         # #598: opt this op into the SUPERSEDED disposition so a coalesced edit
         # (a newer same-key edit, or a delete/replace dropping this one) is
         # distinguishable from a real failure. The transport layer treats
@@ -339,11 +335,6 @@ class TelegramClient:
             chat_id=chat_id,
             wait=wait,
             superseded_result=SUPERSEDED,
-            on_abandoned=(
-                discard_abandoned_edit
-                if current_message_kind() == "followup_progress"
-                else None
-            ),
         )
 
     async def delete_message(

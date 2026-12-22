@@ -364,85 +364,79 @@ async def test_cancel_after_send_completed_still_discards_result() -> None:
     assert stopped.is_set()
 
 
-async def test_abandoned_inflight_edit_deletes_placeholder_after_late_success() -> None:
+@pytest.mark.parametrize("late", ["edit", "replacement"])
+async def test_late_progress_never_drops_the_final_queued_on_its_placeholder(
+    late: str,
+) -> None:
+    """The turn keeps its "queued" placeholder when its progress send is
+    given up, and its final is edited into it. Deleting the placeholder when
+    the late progress lands would drop that queued edit: a lost answer."""
     started = anyio.Event()
     release = anyio.Event()
     stopped = anyio.Event()
     scope = anyio.CancelScope()
 
-    class SlowEditBot(ControlledBot):
-        async def edit_message_text(
-            self,
-            chat_id: int,
-            message_id: int,
-            text: str,
-            entities: list[dict[str, Any]] | None = None,
-            parse_mode: str | None = None,
-            reply_markup: dict | None = None,
-            *,
-            wait: bool = True,
-        ) -> Message | None:
-            started.set()
-            await release.wait()
-            return await super().edit_message_text(
-                chat_id, message_id, text, entities, parse_mode, reply_markup, wait=wait
-            )
+    class SlowBot(FakeBot):
+        def __init__(self) -> None:
+            super().__init__()
+            self.visible = {99: "queued"}
 
-    bot = SlowEditBot()
+        async def _stall(self, text: str) -> None:
+            if text == "working":
+                started.set()
+                await release.wait()
+
+        async def send_message(  # type: ignore[override]
+            self, chat_id: int, text: str, *args: Any, **kwargs: Any
+        ) -> Message | None:
+            await self._stall(text)
+            self.visible[100] = text
+            return Message(message_id=100, chat=Chat(id=chat_id, type="private"))
+
+        async def edit_message_text(  # type: ignore[override]
+            self, chat_id: int, message_id: int, text: str, *args: Any, **kwargs: Any
+        ) -> Message | None:
+            await self._stall(text)
+            self.visible[message_id] = text
+            return Message(message_id=message_id, chat=Chat(id=chat_id, type="private"))
+
+        async def delete_message(self, chat_id: int, message_id: int) -> bool:
+            return self.visible.pop(message_id, None) is not None
+
+    bot = SlowBot()
     client = TelegramClient(client=bot, private_chat_rps=0.0)
 
-    async def edit_progress() -> None:
+    async def progress() -> None:
         with scope, message_kind("followup_progress"):
-            await client.edit_message_text(1, 99, "working")
+            if late == "edit":
+                await client.edit_message_text(1, 99, "working")
+            else:
+                await client.send_message(1, "working", replace_message_id=99)
         stopped.set()
+
+    async def final() -> None:
+        with message_kind("final"):
+            await client.edit_message_text(1, 99, "ANSWER")
 
     with anyio.fail_after(5):
         await client._outbox.ensure_worker()
         try:
             async with anyio.create_task_group() as tg:
-                tg.start_soon(edit_progress)
+                tg.start_soon(progress)
                 await started.wait()
                 scope.cancel()
                 await stopped.wait()
+                tg.start_soon(final)
+                while not client._outbox._pending:
+                    await anyio.lowlevel.checkpoint()
                 release.set()
-                with anyio.move_on_after(1):
-                    await bot.deleted.wait()
-                was_deleted = bot.deleted.is_set()
+            while client._outbox._pending:
+                await anyio.lowlevel.checkpoint()
         finally:
             release.set()
             await client.close()
 
-    assert was_deleted
-    assert bot.delete_calls == [(1, 99)]
-
-
-async def test_abandoned_replacement_deletes_both_messages() -> None:
-    bot = ControlledBot()
-    client = TelegramClient(client=bot, private_chat_rps=0.0)
-    stopped = anyio.Event()
-    scope = anyio.CancelScope()
-
-    async def send_progress() -> None:
-        with scope, message_kind("followup_progress"):
-            await client.send_message(1, "working", replace_message_id=99)
-        stopped.set()
-
-    with anyio.fail_after(5):
-        await client._outbox.ensure_worker()
-        try:
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(send_progress)
-                await bot.working_started.wait()
-                scope.cancel()
-                await stopped.wait()
-                bot.release_working.set()
-                while len(bot.delete_calls) < 2:
-                    await anyio.lowlevel.checkpoint()
-        finally:
-            bot.release_working.set()
-            await client.close()
-
-    assert bot.delete_calls == [(1, 1), (1, 99)]
+    assert bot.visible == {99: "ANSWER"}
 
 
 async def test_abandoned_cleanup_runs_once_under_race() -> None:
