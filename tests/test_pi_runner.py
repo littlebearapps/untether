@@ -631,7 +631,14 @@ def _retry_stream(*, will_retry: bool, settled: bool) -> list[str]:
     return lines
 
 
-def _fake_pi(tmp_path: Path, lines: list[str], *, pad_lines: int = 0) -> Path:
+def _fake_pi(
+    tmp_path: Path,
+    lines: list[str],
+    *,
+    pad_lines: int = 0,
+    rc: int = 0,
+    stderr: str = "",
+) -> Path:
     import sys
 
     script = tmp_path / "fake_pi"
@@ -639,6 +646,7 @@ def _fake_pi(tmp_path: Path, lines: list[str], *, pad_lines: int = 0) -> Path:
     script.write_text(
         f"#!{sys.executable}\n"
         "import sys\n"
+        f"sys.stderr.write({stderr!r})\n"
         f"for line in {lines!r}:\n"
         f"    if line == {_PAD!r}:\n"
         f"        for _ in range({pad_lines}):\n"
@@ -646,6 +654,7 @@ def _fake_pi(tmp_path: Path, lines: list[str], *, pad_lines: int = 0) -> Path:
         "        continue\n"
         "    sys.stdout.write(line + '\\n')\n"
         "    sys.stdout.flush()\n"
+        f"sys.exit({rc})\n"
     )
     script.chmod(0o755)
     return script
@@ -687,6 +696,44 @@ async def test_run_legacy_pi_without_agent_settled_completes_at_exit(
     assert len(completed) == 1
     assert completed[0].ok is True
     assert completed[0].answer == "Retried answer"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("retry_in_progress", [False, True])
+async def test_unsettled_process_failure_keeps_answer_and_reports_crash(
+    tmp_path: Path, retry_in_progress: bool
+) -> None:
+    lines = _retry_stream(will_retry=True, settled=False)
+    if retry_in_progress:
+        # The retry starts but dies before producing an answer.
+        lines = lines[: lines.index(_PAD)]
+    script = _fake_pi(tmp_path, lines, rc=137, stderr="out of memory\n")
+    events = await _run_fake_pi(tmp_path, script)
+
+    assert isinstance(events[0], StartedEvent)
+    assert [e for e in events if isinstance(e, CompletedEvent)] == [events[-1]]
+    final = events[-1]
+    assert final.ok is False
+    assert final.answer == ("" if retry_in_progress else "Retried answer")
+    assert "pi failed (rc=137)" in final.error
+    assert "out of memory" in final.error
+    assert "503 overloaded" not in final.error
+    assert isinstance(events[-2], ActionEvent)
+    assert events[-2].action.title == final.error
+
+
+@pytest.mark.anyio
+async def test_clean_exit_during_retry_reports_missing_agent_end(
+    tmp_path: Path,
+) -> None:
+    lines = _retry_stream(will_retry=True, settled=False)
+    events = await _run_fake_pi(
+        tmp_path, _fake_pi(tmp_path, lines[: lines.index(_PAD)])
+    )
+
+    assert isinstance(events[-1], CompletedEvent)
+    assert events[-1].ok is False
+    assert "finished without an agent_end event" in events[-1].error
 
 
 @pytest.mark.anyio

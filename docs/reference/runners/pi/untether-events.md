@@ -118,11 +118,10 @@ queued messages (Pi's `docs/json.md` §Event sequence). So `agent_end` records
 the outcome and emits nothing; the run completes on:
 
 - `agent_settled` (Pi ≥ 0.80.5): `{"type":"agent_settled","aborted":false}`.
-  An `agent_settled` with no earlier `agent_end` emits nothing (the stream-end
-  path reports it).
-- process exit, for Pi < 0.80.5, which has no `agent_settled` (and for a later Pi
-  that exits without one). A non-zero exit after an `agent_end` also completes
-  with that outcome, as before #1255.
+  A new `agent_start` clears the previous run’s end marker. Without a matching
+  `agent_end`, settlement emits nothing and the exit path reports the failure.
+- clean process exit after the latest run's `agent_end`, for Pi < 0.80.5 or a
+  later Pi that exits without sending `agent_settled`.
 
 Untether keeps reading stdout until then, so Pi never blocks on a full pipe
 while it retries (#1255). `agent_end.willRetry` (Pi ≥ 0.75.4) isn't used: it
@@ -199,7 +198,7 @@ Mapping:
 
 ### 4.7 Other events
 
-Other known types (`agent_start`, `turn_*`, `message_start`, `message_update`,
+Other known types (`turn_*`, `message_start`, `message_update`,
 `tool_execution_update`) are decoded and ignored, and so is the rest of Pi
 1.5.2's event union: `queue_update`, `entry_appended` (Pi sends one between
 `auto_retry_start` and the retried `agent_start`), `session_info_changed`,
@@ -214,8 +213,9 @@ action.
 If the first translated event is not the `session` header, `started` is emitted
 on that event instead.
 
-A non-zero exit code before any `agent_end` emits a warning action plus a
-failing `completed` (`pi failed (rc=…)` with a stderr excerpt).
+A non-zero exit before settlement emits a warning and a failing `completed`
+with the usual process diagnostics (exit code and filtered stderr excerpt),
+keeping any recorded answer even if Pi already sent an `agent_end` (#1352).
 
 ### 4.8 Stream-end fallback diagnostics (no `agent_end`)
 

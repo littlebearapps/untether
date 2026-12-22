@@ -1548,6 +1548,17 @@ def test_684_cancel_frame_is_control_traffic() -> None:
     assert stream.recent_events[-1][1] == "control_cancel_request"
 
 
+def test_1672_keep_alive_never_becomes_last_event_type() -> None:
+    """A trailing heartbeat must not hide the tool_result (auto-continue
+    gate) or the result (#470 post-result check) before it."""
+    feed, stream, _state = _claude_line_handler("sess-1672")
+    stream.last_event_type = "user"
+    assert feed({"type": "keep_alive"}) == []
+    assert stream.last_event_type == "user"
+    assert stream.recent_events[-1][1] == "keep_alive"
+    assert stream.last_stdout_at > 0
+
+
 def test_684_ring_cancel_resolves_approval() -> None:
     from untether.runner import JsonlStreamState, _approval_pending
 
