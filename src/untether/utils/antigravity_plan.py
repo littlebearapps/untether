@@ -489,6 +489,9 @@ def plan_card_text(plan: PendingPlan, decision: str | None = None) -> str:
         return card_text(plan.name, decision, engine=plan.engine)
     head = f"❓ Codex asked — {plan.name[:_QUESTION_TITLE_CHARS]}"
     if decision is None:
+        if more := plan.extra.get("more_options"):
+            # #1712: the final above the card lists every option.
+            head += f"\n\n+{more} more in the message above: type your answer."
         return f"{head}\n\n{QUESTION_CAPTION}"
     if decision == ANSWER:
         return f"{head}\n\n✅ Sent to Codex: {plan.extra.get('answer', '')}"

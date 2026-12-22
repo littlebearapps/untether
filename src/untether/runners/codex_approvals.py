@@ -480,6 +480,8 @@ def question_flow(
                     {"label": o.label, "description": o.description}
                     for o in (q.options or [])[:MAX_OPTIONS]
                 ],
+                # #1712: named on the card, since they get no button.
+                "more": [o.label for o in (q.options or [])[MAX_OPTIONS:]],
                 "multiSelect": False,
                 "id": q.id,
                 "secret": q.is_secret,

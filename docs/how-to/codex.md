@@ -168,7 +168,8 @@ See [Plan mode → Codex](plan-mode.md#codex-cli-plan-first).
 ### Questions
 
 Codex asks questions only in Plan mode. Each one shows as option buttons plus **Other (type reply)**, up to three
-questions at a time; tap an option or type your answer. A question Codex marks as secret is never echoed, logged or
+questions at a time; tap an option or type your answer. Only the first four options get a button; the card says how
+many more there are, and you can type one of those ([#1712](https://github.com/littlebearapps/untether/issues/1712)). A question Codex marks as secret is never echoed, logged or
 shown on the progress message. To stop the buttons, turn off `/config` → **Questions (plan mode only)**: Codex then
 gets an empty answer and carries on with its best judgement.
 
