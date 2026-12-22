@@ -1134,6 +1134,169 @@ async def test_approval_push_waits_for_the_buttons_1083() -> None:
     assert "approval" in push["message"].text.lower()
 
 
+class _HeldPushTransport(FakeTransport):
+    """#1319: each "Action required" push lands only once its gate opens,
+    like a send queued behind group-chat pacing. As in the outbox, a push
+    already handed over still lands when the waiting task is cancelled."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gates: list[anyio.Event] = []
+
+    async def send(self, **kwargs: Any) -> MessageRef:
+        ref = await super().send(**kwargs)
+        gate = anyio.Event()
+        self.gates.append(gate)
+        await gate.wait()
+        return ref
+
+
+async def _settle_1319() -> None:
+    for _ in range(20):
+        await anyio.lowlevel.checkpoint()
+
+
+def _render_1319(edits: ProgressEdits) -> None:
+    edits.event_seq += 1
+    with contextlib.suppress(anyio.WouldBlock):
+        edits.signal_send.send_nowait(None)
+
+
+@pytest.mark.anyio
+async def test_1319_push_landing_after_the_answer_is_deleted() -> None:
+    """The approval was answered while its push was still queued: the push
+    is removed as soon as it lands, not left in the chat for good."""
+    transport = _HeldPushTransport()
+    presenter = _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        presenter.set_approval_buttons()
+        _render_1319(edits)
+        await _settle_1319()
+        presenter.set_no_approval()
+        _render_1319(edits)
+        await _settle_1319()
+        assert transport.delete_calls == []  # nothing to delete yet
+        transport.gates[0].set()
+        await _settle_1319()
+        (push,) = transport.send_calls
+        assert transport.delete_calls == [push["ref"]]
+        assert edits._approval_notify_ref is None
+        edits.signal_send.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("late_first", [True, False])
+async def test_1319_late_push_leaves_the_next_approvals_push_alone(
+    late_first: bool, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Push A lands while approval B is pending, before or after push B.
+    Only A is deleted; B stays tracked, here and for a restart's cleanup."""
+    import untether.runner_bridge as rb
+    from untether.telegram.progress_persistence import (
+        NOTIFY_KEY,
+        load_active_progress,
+        register_progress,
+    )
+
+    path = tmp_path / "active_progress.json"
+    monkeypatch.setattr(rb, "_PROGRESS_PERSISTENCE_PATH", path)
+    register_progress(path, "123:1", chat_id=123, message_id=1)
+    transport = _HeldPushTransport()
+    presenter = _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        for approval in (True, False, True):
+            if approval:
+                presenter.set_approval_buttons()
+            else:
+                presenter.set_no_approval()
+            _render_1319(edits)
+            await _settle_1319()
+        push_a, push_b = (c["ref"] for c in transport.send_calls)
+        for index in (0, 1) if late_first else (1, 0):
+            transport.gates[index].set()
+            await _settle_1319()
+
+        assert transport.delete_calls == [push_a]
+        assert edits._approval_notify_ref == push_b
+        entry = load_active_progress(path)["123:1"]
+        assert entry[NOTIFY_KEY] == push_b.message_id
+
+        presenter.set_no_approval()
+        _render_1319(edits)
+        await _settle_1319()
+        assert transport.delete_calls == [push_a, push_b]
+        assert NOTIFY_KEY not in load_active_progress(path)["123:1"]
+        edits.signal_send.close()
+
+
+@pytest.mark.anyio
+async def test_1319_push_in_flight_at_run_end_is_deleted(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run ends (``delete_ephemeral``, then its edits are cancelled)
+    while the push is still queued. The outbox sends it all the same, so the
+    wait for it must outlive the cancel."""
+    import untether.runner_bridge as rb
+    from untether.telegram.progress_persistence import (
+        NOTIFY_KEY,
+        load_active_progress,
+        register_progress,
+    )
+
+    path = tmp_path / "active_progress.json"
+    monkeypatch.setattr(rb, "_PROGRESS_PERSISTENCE_PATH", path)
+    register_progress(path, "123:1", chat_id=123, message_id=1)
+    transport = _HeldPushTransport()
+    presenter = _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+    scope = anyio.CancelScope()
+
+    async def run_edits() -> None:
+        with scope:
+            await edits.run()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run_edits)
+        presenter.set_approval_buttons()
+        _render_1319(edits)
+        await _settle_1319()
+        await edits.delete_ephemeral()
+        scope.cancel()
+        await _settle_1319()
+        transport.gates[0].set()
+
+    (push,) = transport.send_calls
+    assert transport.delete_calls == [push["ref"]]
+    assert NOTIFY_KEY not in load_active_progress(path)["123:1"]
+
+
+@pytest.mark.anyio
+async def test_1319_no_push_once_the_run_has_ended() -> None:
+    """The run ends while the edit with the buttons is still on its way: a
+    push started after that would have nothing to clean it up."""
+    transport = _SlowEditTransport()
+    presenter = _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        presenter.set_approval_buttons()
+        _render_1319(edits)
+        await _settle_1319()
+        await edits.delete_ephemeral()
+        transport.release.set()
+        await _settle_1319()
+        edits.signal_send.close()
+
+    assert transport.send_calls == []
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("engine", "expected"),

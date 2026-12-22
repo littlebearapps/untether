@@ -3031,6 +3031,9 @@ class ProgressEdits:
         self.thread_id = thread_id
         self._approval_notified: bool = False
         self._approval_notify_ref: MessageRef | None = None
+        # #1319: which approval a push belongs to. Bumped once that approval
+        # is answered or the run/turn ends, so a push landing later is stale.
+        self._approval_notify_seq: int = 0
         # #920: the pending-approval stall reminder is owned like
         # ``_approval_notify_ref``: one visible copy (a refire replaces it),
         # deleted once its request resolves or the run/turn ends.
@@ -5354,6 +5357,7 @@ class ProgressEdits:
                 self._outline_just_resolved = True
 
             pending_notify: str | None = None
+            notify_seq = self._approval_notify_seq
             try:
                 # Send full outline as separate message(s) when approval buttons appear
                 if has_approval and not had_approval and not self._outline_sent:
@@ -5410,6 +5414,7 @@ class ProgressEdits:
                 elif had_approval and not has_approval:
                     ref_to_delete = self._approval_notify_ref
                     self._approval_notify_ref = None
+                    self._approval_notify_seq += 1
                     self._approval_notified = False
                     if ref_to_delete is not None:
                         self._persist_approval_notify(None)
@@ -5506,15 +5511,27 @@ class ProgressEdits:
                 # never crash a run because a progress edit failed to send.
                 logger.warning("progress_edits.transport_error", exc_info=True)
             if pending_notify is not None:
-                bg_tg.start_soon(self._send_approval_notify, pending_notify)
+                bg_tg.start_soon(self._send_approval_notify, pending_notify, notify_seq)
 
             self.rendered_seq = seq_at_render
 
-    async def _send_approval_notify(self, text: str) -> None:
-        """The "Action required" push, a reply to the progress message."""
+    async def _send_approval_notify(self, text: str, seq: int) -> None:
+        """The "Action required" push, a reply to the progress message.
+
+        #1319: the push can land seconds later (group pacing), after its
+        approval was answered, after the next approval's push, or after the
+        run ended. The outbox sends it even when this task is cancelled, so
+        the wait is shielded (bounded) and a stale push is deleted on landing
+        without touching the next approval's ref.
+        """
+        if seq != self._approval_notify_seq:
+            return
         try:
-            with message_kind("approval_notify"):
-                self._approval_notify_ref = await self.transport.send(
+            with (
+                anyio.move_on_after(_NOTIFY_LANDING_TIMEOUT_S, shield=True),
+                message_kind("approval_notify"),
+            ):
+                ref = await self.transport.send(
                     channel_id=self.channel_id,
                     message=RenderedMessage(text=text),
                     options=SendOptions(
@@ -5523,11 +5540,15 @@ class ProgressEdits:
                         thread_id=self.thread_id,
                     ),
                 )
+                if ref is None:
+                    return
+                if seq != self._approval_notify_seq:
+                    await self.transport.delete(ref=ref)
+                    return
+                self._approval_notify_ref = ref
+                self._persist_approval_notify(int(ref.message_id))
         except Exception:  # noqa: BLE001
             logger.debug("progress_edits.notify_send_failed", exc_info=True)
-            return
-        if self._approval_notify_ref is not None:
-            self._persist_approval_notify(self._approval_notify_ref.message_id)
 
     def _persist_approval_notify(self, message_id: int | None) -> None:
         """#1084: keep the approval push beside its progress message in
@@ -5823,6 +5844,7 @@ class ProgressEdits:
 
     async def delete_ephemeral(self) -> None:
         """Delete any tracked ephemeral notification messages."""
+        self._approval_notify_seq += 1  # #1319: a push still in flight is stale
         if self._approval_notify_ref is not None:
             try:
                 with message_kind("approval_notify"):
@@ -6003,6 +6025,8 @@ class RunOutcome:
 #: #991: the steps that follow the delivery (``on_delivered``) get the same
 #: bound again, in their own scope.
 _EARLY_DELIVERY_TIMEOUT_S = 60.0
+# #1319: how long an approval push's landing is awaited past a cancel.
+_NOTIFY_LANDING_TIMEOUT_S = 60.0
 
 
 # #845: after a native interrupt ended the turn, how long /cancel lets the
