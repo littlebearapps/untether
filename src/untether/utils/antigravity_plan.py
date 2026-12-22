@@ -268,6 +268,13 @@ def unattended_hint(
                 "this webhook sets its own permission_mode \N{EM DASH} set it to "
                 f'"{mode}" on the webhook to let it make changes'
             )
+        if source == "strict_defaults":  # #1701
+            return (
+                '[triggers] webhook_defaults = "strict" chose this webhook\'s '
+                f'mode \N{EM DASH} set engine and permission_mode = "{mode}" on '
+                'the webhook to let it make changes (Codex\'s "auto" also needs '
+                "allow_unsafe_permission_mode = true)"
+            )
         return (
             f"webhooks use the chat's /planmode, else {section} "
             f"permission_mode in untether.toml \N{EM DASH} {fix}"

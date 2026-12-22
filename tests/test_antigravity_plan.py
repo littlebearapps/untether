@@ -469,6 +469,10 @@ def test_1159_unattended_hint_names_the_modes_source() -> None:
     trigger = plan_mod.unattended_hint("webhook:w", "trigger")
     assert "sets its own permission_mode" in trigger
     assert "chat's permission mode" not in trigger
+    strict = plan_mod.unattended_hint("webhook:w", "strict_defaults", engine="codex")
+    assert '[triggers] webhook_defaults = "strict"' in strict  # #1701
+    assert 'permission_mode = "auto" on the webhook' in strict
+    assert "sets its own" not in strict
     unknown = plan_mod.unattended_hint("webhook:w")
     assert "the chat's /planmode, else [antigravity] permission_mode" in unknown
     # Crons keep their own remedy whatever the source.

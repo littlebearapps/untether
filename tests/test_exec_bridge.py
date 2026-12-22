@@ -14156,10 +14156,14 @@ def test_1159_webhook_hint_names_where_the_mode_came_from(monkeypatch) -> None:
     trigger = hint(3, "trigger")
     assert "sets its own permission_mode" in trigger
     assert "chat's permission mode" not in trigger
+    strict = hint(5, "strict_defaults")  # #1701
+    assert '[triggers] webhook_defaults = "strict"' in strict
+    assert "sets its own" not in strict
+    assert "chat's permission mode" not in strict
     guard = hint(4, "webhook_guard")
     assert "never inherit bypassPermissions" in guard
     assert "ran in default mode" in guard
-    for text in (chat, toml, trigger, guard):
+    for text in (chat, toml, trigger, strict, guard):
         assert "pre-approve the tools" in text
     assert rb._unattended_usage(None) is None
 

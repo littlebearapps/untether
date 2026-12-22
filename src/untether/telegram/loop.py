@@ -347,19 +347,20 @@ def _apply_trigger_overrides(
         for name in _TRIGGER_OVERRIDE_FIELDS
         if (value := getattr(context, name, None)) is not None
     }
+    derived: dict[str, object] = {}
     if context.strict_webhook and engine is not None:
         # #1118 strict: a webhook never runs mode-less (Claude's legacy `-p`
         # path) or in the chat's mode, and Claude pre-approves nothing
         # unless the webhook lists its own tools.
         strict_mode = STRICT_WEBHOOK_DEFAULT_MODES.get(engine)
-        if strict_mode is not None:
-            fields.setdefault("permission_mode", strict_mode)
+        if strict_mode is not None and "permission_mode" not in fields:
+            fields["permission_mode"] = strict_mode
+            derived["strict_webhook_mode"] = True  # #1701
         if engine == "claude":
             fields.setdefault("allowed_tools", ())
     # #835: derived, not configured — the shared predicate marks cron and
     # webhook runs so the runner denies anything that would wait for a tap.
     # Never logged as an "override".
-    derived: dict[str, object] = {}
     if (source := unattended_trigger(context)) is not None:
         derived["unattended_trigger"] = source
     if "permission_mode" in fields:

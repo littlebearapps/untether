@@ -2546,6 +2546,13 @@ def _webhook_unattended_hint(source: object) -> str:
             "this webhook sets its own permission_mode \N{EM DASH} change it on "
             "the webhook in untether.toml, or pre-approve the tools"
         )
+    if source == "strict_defaults":  # #1701
+        return (
+            '[triggers] webhook_defaults = "strict" runs this webhook in '
+            "Claude's default mode \N{EM DASH} set engine and permission_mode on "
+            "the webhook in untether.toml, or pre-approve the tools with its "
+            "allowed_tools"
+        )
     if source == "webhook_guard":
         return (
             "webhooks never inherit bypassPermissions, so this one ran in "
