@@ -43,6 +43,13 @@ logger = get_logger(__name__)
 FOLLOWUP_COMMAND_IDS: frozenset[str] = frozenset({"steer", "queue"})
 
 STEERED_ACK = "\N{RIGHTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16} Steered into the current run."
+# #1723: agy has ended its turn and only waits for background work.
+STEER_HELD_ACK = (
+    "\N{RIGHTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16} Sent to the current "
+    "run. Antigravity is waiting for its background work and reads this when "
+    "that finishes."
+)
+_WRITTEN = ("steered", "steered_held", "written_idle")
 
 FallbackReason = Literal[
     "engine", "no_live", "closing", "starting", "queued", "other_chat"
@@ -352,11 +359,9 @@ async def maybe_steer(
             finally:
                 # Exactly once on every exit: only a written line keeps its
                 # anchor; any fallback (or exception) drops it.
-                settle_followup_anchor(
-                    command_uuid, written=outcome in ("steered", "written_idle")
-                )
-            if outcome in ("steered", "written_idle"):
-                mid_turn = outcome == "steered"
+                settle_followup_anchor(command_uuid, written=outcome in _WRITTEN)
+            if outcome in _WRITTEN:
+                mid_turn = outcome != "written_idle"
                 logger.info(
                     "steer.written",
                     chat_id=chat_id,
@@ -376,7 +381,9 @@ async def maybe_steer(
                         chat_id=chat_id,
                         user_msg_id=user_msg_id,
                         thread_id=thread_id,
-                        text=STEERED_ACK,
+                        text=STEER_HELD_ACK
+                        if outcome == "steered_held"
+                        else STEERED_ACK,
                     )
                 return True
             if outcome == "options_changed":

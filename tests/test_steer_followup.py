@@ -1269,6 +1269,36 @@ async def test_agy_steer_queues_into_the_running_gated_turn(
     assert item.command_uuid in rb._FOLLOWUP_ANCHORS
 
 
+async def test_1723_agy_steer_during_a_background_hold_says_it_waits(
+    agy_gate_installed: None,
+) -> None:
+    """agy ended its turn and waits for background work: the message is read
+    when that ends, so the reply doesn't claim it joined a running turn."""
+    from untether.antigravity import gate_server
+    from untether.events import EventFactory
+    from untether.telegram.steer import STEER_HELD_ACK
+
+    gate = gate_server.GateRun(config_path=None, factory=EventFactory("antigravity"))
+    gate.set_conversation(AGY_CID)
+    gate_server._RUNS[gate.session_key] = gate
+    gate._on_stop({"conversationId": AGY_CID, "fullyIdle": False})
+    cfg = _cfg("steer")
+    with structlog.testing.capture_logs() as logs:
+        assert await _steer(cfg, engine="antigravity", token=AGY_TOKEN) is True
+    assert _texts(cfg) == [STEER_HELD_ACK]
+    assert "background work" in STEER_HELD_ACK
+    # Still a written steer: queued on the gate, anchored, not a new run.
+    (item,) = gate.steer_queue
+    assert item.command_uuid in rb._FOLLOWUP_ANCHORS
+    (written,) = [log for log in logs if log["event"] == "steer.written"]
+    assert written["mid_turn"] is True
+    # The work ended and agy is working again: an ordinary steer.
+    assert gate._on_pre_invocation({"conversationId": AGY_CID, "invocationNum": 2})
+    cfg = _cfg("steer")
+    assert await _steer(cfg, engine="antigravity", token=AGY_TOKEN) is True
+    assert _texts(cfg) == [STEERED_ACK]
+
+
 async def test_agy_compact_is_never_steered(agy_gate_installed: None) -> None:
     """#1114: agy's /compact is its own run on the conversation; steered
     into a running turn it would reach the model as text. It queues."""

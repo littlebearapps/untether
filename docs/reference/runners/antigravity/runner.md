@@ -779,6 +779,12 @@ the bridge's `⚠️ The session ended before this message ran — please send i
 `claude.live_session.followup_not_run`). In a warm process the steer window opens at each turn's `user_input` step
 and closes at that turn's `result`, so a steer only ever reaches the turn that is running.
 
+While agy has ended its turn but holds its result for [background work](#background-commands), there is no model call
+to inject into: the steer is read at the first one after that work ends (a hold can last 30 minutes). `Stop` with
+`fullyIdle: false` tells Untether about the hold, so the reply is then `↪️ Sent to the current run. Antigravity is
+waiting for its background work and reads this when that finishes.`
+([#1723](https://github.com/littlebearapps/untether/issues/1723)).
+
 ### Liveness, tripwire, `Stop`
 
 `PreInvocation` fires before every model call, so a model step (`agent_response`, `tool`, `subagent`, `finish`) with
