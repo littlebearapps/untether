@@ -68,7 +68,7 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 | Key | Type | Default | Notes |
 |-----|------|---------|-------|
 | `enabled` | bool | `false` | Master switch. When `false`, no server or cron loop starts. |
-| `default_timezone` | string\|null | `null` | Default IANA timezone for all crons (e.g. `"Australia/Melbourne"`). Per-cron `timezone` overrides this. |
+| `default_timezone` | string\|null | `null` | Default IANA timezone for all crons (e.g. `"Australia/Melbourne"`). Per-cron `timezone` overrides this. Recurring Loop mode schedules use it too (not one-off ones). |
 | `allow_unauthenticated_webhooks` | bool | `false` | Opt-in to serve `auth = "none"` webhooks on a non-loopback `host` (see [Authentication](#authentication)). Local demos only. |
 | `webhook_defaults` | string | `"compat"` | `"strict"` gives every webhook the safe defaults in [Webhook safe defaults](#webhook-safe-defaults); `"compat"` keeps the 0.36.1 behaviour and warns about each webhook that strict would change. `"strict"` becomes the default in 0.37.0. Hot-reloads ([#1118](https://github.com/littlebearapps/untether/issues/1118)). |
 

@@ -1888,7 +1888,9 @@ class TestExpiryNotice:
             loop_scheduler.install(tg, _noop_run_job, transport, 1)
             try:
                 entry = self._cron(374)
-                monkeypatch.setattr(loop_scheduler, "_next_cron_fire", lambda _e: None)
+                monkeypatch.setattr(
+                    loop_scheduler, "_next_cron_fire", lambda _e, **_kw: None
+                )
                 loop_scheduler._rearm_or_expire(entry)
                 await anyio.wait_all_tasks_blocked()
                 assert self._notices(transport) == [
@@ -2109,3 +2111,115 @@ class TestCancelOwned:
                 assert loop_scheduler.active_count() == 0
             finally:
                 tg.cancel_scope.cancel()
+
+
+@pytest.mark.parametrize(
+    ("utc_start", "expression", "hours"),
+    [
+        ("2026-04-04T14:30:00+00:00", "0 9 * * *", 8.5),
+        ("2026-10-03T15:30:00+00:00", "0 9 * * *", 6.5),
+        ("2026-04-04T15:59:00+00:00", "* * * * *", 1 / 60),
+        ("2026-04-04T15:55:00+00:00", "*/5 * * * *", 5 / 60),
+        # During the second 02:00 hour, use the still-upcoming 02:30.
+        ("2026-04-04T16:15:00+00:00", "30 2 * * *", 0.25),
+        # 02:30 is skipped when Melbourne springs forward.
+        ("2026-10-03T15:30:00+00:00", "30 2 * * *", 24),
+    ],
+)
+def test_loop_cron_elapsed_time_across_dst(monkeypatch, utc_start, expression, hours):
+    from types import SimpleNamespace
+
+    start = datetime.datetime.fromisoformat(utc_start).timestamp()
+    monkeypatch.setattr(
+        loop_scheduler,
+        "time",
+        SimpleNamespace(time=lambda: start, monotonic=lambda: 10),
+    )
+    monkeypatch.setattr(
+        loop_scheduler,
+        "_DEFAULT_TIMEZONE",
+        lambda: "Australia/Melbourne",
+    )
+    assert loop_scheduler._next_cron_fire(expression) == 10 + hours * 3600
+
+
+@pytest.mark.parametrize(
+    ("zone", "utc_start", "expression", "seconds"),
+    [
+        ("Australia/Melbourne", "2026-04-04T15:59:00+00:00", "0 * * * *", 60),
+        (
+            "Australia/Lord_Howe",
+            "2026-04-04T14:30:20.123456+00:00",
+            "*/30 * * * *",
+            1779.8765438,
+        ),
+    ],
+)
+def test_cron_finds_repeated_hour_with_fractional_clock(
+    monkeypatch, zone, utc_start, expression, seconds
+):
+    from types import SimpleNamespace
+
+    start = datetime.datetime.fromisoformat(utc_start).timestamp()
+    if zone == "Australia/Lord_Howe":
+        start += 0.0000002
+    monkeypatch.setattr(
+        loop_scheduler,
+        "time",
+        SimpleNamespace(time=lambda: start, monotonic=lambda: 10),
+    )
+    monkeypatch.setattr(loop_scheduler, "_DEFAULT_TIMEZONE", lambda: zone)
+    assert loop_scheduler._next_cron_fire(expression) == pytest.approx(10 + seconds)
+
+
+def _freeze(monkeypatch, utc: str) -> None:
+    from types import SimpleNamespace
+
+    start = datetime.datetime.fromisoformat(utc).timestamp()
+    monkeypatch.setattr(
+        loop_scheduler,
+        "time",
+        SimpleNamespace(time=lambda: start, monotonic=lambda: 10),
+    )
+
+
+def test_fixed_time_loop_runs_once_when_the_hour_repeats(monkeypatch):
+    """Melbourne 02:30 on 5 April 2026 happens twice; a daily loop that ran
+    at the first one is next due the following day."""
+    _freeze(monkeypatch, "2026-04-04T15:30:00+00:00")  # 02:30 AEDT
+    monkeypatch.setattr(
+        loop_scheduler, "_DEFAULT_TIMEZONE", lambda: "Australia/Melbourne"
+    )
+    assert loop_scheduler._next_cron_fire("30 2 * * *") == 10 + 25 * 3600
+
+
+def test_one_shot_ignores_default_timezone(monkeypatch):
+    """Claude pins a one-shot's date and time from the host clock."""
+    now = datetime.datetime(2026, 12, 22, 14, 28).astimezone()  # host local
+    _freeze(monkeypatch, now.isoformat())
+    host_hours = now.utcoffset().total_seconds() / 3600
+    other = "Etc/GMT-14" if host_hours < 1 else "Etc/GMT+12"
+    monkeypatch.setattr(loop_scheduler, "_DEFAULT_TIMEZONE", lambda: other)
+    expression = "30 14 22 12 *"
+    assert loop_scheduler._next_cron_fire(expression, recurring=False) == 10 + 120
+    assert loop_scheduler._next_cron_fire(expression) != 10 + 120
+
+
+async def test_loop_cron_overdue_after_suspend(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    async with anyio.create_task_group() as tg:
+        loop_scheduler.install(tg, RunJobRecorder(), FakeTransport(), 1)
+        try:
+            token = _register_simple_cron()
+            entry = loop_scheduler._PENDING_BY_TOKEN[token]
+            entry.fire_at_monotonic = time.monotonic() + 3600
+            entry.fire_at_wallclock = time.time() - 1
+            fire = AsyncMock()
+            monkeypatch.setattr(loop_scheduler, "_fire", fire)
+            with anyio.fail_after(0.5):
+                await loop_scheduler._arm_timer(token, entry.generation)
+            fire.assert_awaited_once_with(token)
+        finally:
+            tg.cancel_scope.cancel()
+            loop_scheduler.uninstall()
