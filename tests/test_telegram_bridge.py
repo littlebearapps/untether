@@ -3257,6 +3257,54 @@ async def _reasoning_for(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("seeded", [True, False])
+async def test_1700_reasoning_shows_and_accepts_one_codex_list(
+    tmp_path: Path, seeded: bool
+) -> None:
+    """The listing and the refusal use the model's own levels, and a level the
+    model lacks is refused, not saved and then ignored on every run. With
+    nothing cached and Codex not answering, both use the usual four."""
+    from tests.test_codex_reads import seed_catalogue
+
+    if seeded:
+        seed_catalogue()  # effective model gpt-6.1-sol: no `persistent`
+    levels = "low, medium, high, xhigh" + (", max, ultra" if seeded else "")
+    shown, _ = await _reasoning_for(tmp_path, "codex", "")
+    refused, chat_prefs = await _reasoning_for(tmp_path, "codex", "set persistent")
+    unknown, _ = await _reasoning_for(tmp_path, "codex", "set minimal")
+    assert "reasoning level persistent isn't available for this model" in refused
+    assert "unknown reasoning level minimal" in unknown
+    for text in (shown, refused, unknown):
+        listed = text.split("available levels: ")[1].splitlines()[0]
+        assert listed == levels
+        assert ("these are the usual ones" in text) is not seeded
+    assert await chat_prefs.get_engine_override(123, CODEX_ENGINE) is None
+    if seeded:
+        text, chat_prefs = await _reasoning_for(tmp_path, "codex", "set ultra")
+        assert "chat reasoning override set to ultra for codex." in text
+
+
+@pytest.mark.anyio
+async def test_1700_reasoning_checks_antigravity_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from untether.utils import antigravity_quota
+
+    async def efforts(runner: object, model: str | None) -> tuple[str, ...]:
+        return ("low", "high") if model is None else ()
+
+    monkeypatch.setattr(antigravity_quota, "agy_model_efforts", efforts)
+    text, chat_prefs = await _reasoning_for(tmp_path, "antigravity", "set medium")
+    assert "reasoning level medium isn't available for this model" in text
+    assert "available levels: low, high" in text
+    await chat_prefs.set_engine_override(
+        123, "antigravity", EngineOverrides(model="gpt-oss-120b")
+    )
+    text, _ = await _reasoning_for(tmp_path, "antigravity", "set high")
+    assert "this model has a fixed level" in text
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("level", ["off", "minimal", "xhigh", "max"])
 async def test_reasoning_command_set_pi_levels(tmp_path: Path, level: str) -> None:
     """#1519: Pi takes its own `--thinking` levels."""

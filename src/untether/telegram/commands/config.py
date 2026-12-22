@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import re
 import time
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 
@@ -27,6 +27,10 @@ from ._permission_mode_text import (
     mode_display,
 )
 from .overrides import HOST_SETTINGS_ADMIN_GATE, SETTINGS_ADMIN_GATE, AdminGate
+
+if TYPE_CHECKING:
+    from ...context import RunContext
+    from ...transport_runtime import TransportRuntime
 
 logger = get_logger(__name__)
 
@@ -1807,12 +1811,12 @@ _RS_LABELS: dict[str, str] = {v: k for k, v in _RS_ACTIONS.items()}
 
 
 def _antigravity_runner_and_model(
-    ctx: CommandContext, override_model: str | None
+    runtime: TransportRuntime, override_model: str | None
 ) -> tuple[Any, str | None]:
     """The agy runner and the model a plain message in this chat would use
     (chat override, then ``[antigravity] model``, else agy's default)."""
     try:
-        runner = ctx.runtime.resolve_runner(
+        runner = runtime.resolve_runner(
             resume_token=None, engine_override="antigravity"
         ).runner
     except Exception:  # noqa: BLE001 — a label must never break /config
@@ -1855,12 +1859,17 @@ def _effective_reasoning(
 
 
 async def _codex_catalogue(
-    ctx: CommandContext, override_model: str | None
+    runtime: TransportRuntime,
+    context: RunContext | None,
+    chat_id: int,
+    override_model: str | None,
+    *,
+    max_age_s: float | None = None,
 ) -> tuple[Any, str | None, str]:
-    """#846: Codex's catalogue (re-read once older than 60 s, #1412; a
-    zero-token app-server read bounded at 10 s), the model a plain message
-    here would run and where that model comes from. ``(None, override, "")``
-    when it can't be read."""
+    """#846: Codex's catalogue (cached, or re-read once older than
+    *max_age_s*; a zero-token app-server read bounded at 10 s), the model a
+    plain message here would run and where that model comes from.
+    ``(None, override, "")`` when it can't be read."""
     from pathlib import Path
 
     from ...runners import codex_reads
@@ -1868,19 +1877,20 @@ async def _codex_catalogue(
 
     source = " (this chat)" if override_model else ""
     try:
-        runner = ctx.runtime.resolve_runner(
+        runner = runtime.resolve_runner(
             resume_token=None, engine_override="codex"
         ).runner
     except Exception:  # noqa: BLE001 — a label must never break /config
         return None, override_model, source
     if not isinstance(runner, CodexRunner):
         return None, override_model, source
-    cwd = str(await anyio.to_thread.run_sync(_chat_project_cwd, ctx) or Path.cwd())
+    folder = await anyio.to_thread.run_sync(_project_cwd, runtime, context, chat_id)
+    cwd = str(folder or Path.cwd())
     catalogue = None
     with anyio.move_on_after(codex_reads.READ_TIMEOUT_S + 1.0):
         try:
             catalogue = await codex_reads.get_catalogue(
-                runner, cwd, max_age_s=codex_reads.REASONING_PAGE_MAX_AGE_S
+                runner, cwd, max_age_s=max_age_s
             )
         except codex_reads.CodexReadError:
             catalogue = None  # logged by the cache
@@ -1891,6 +1901,43 @@ async def _codex_catalogue(
     if catalogue.config is not None and catalogue.config.model:
         return catalogue, catalogue.config.model, " (from your Codex config)"
     return catalogue, catalogue.default_model, " (Codex default)"
+
+
+async def model_reasoning_levels(
+    runtime: TransportRuntime,
+    engine: str,
+    model: str | None,
+    *,
+    context: RunContext | None,
+    chat_id: int,
+) -> tuple[tuple[str, ...], bool]:
+    """#1700: ``(levels, known)`` for *model* (None: the engine's own), the one
+    list `/reasoning`, its refusal and a `/config` tap offer and accept, and
+    what the Reasoning page shows. Codex and Antigravity are asked when
+    nothing is cached (zero-token, 10 s at most). ``known`` is False when they
+    can't say (or Codex doesn't list the model): only the levels every model
+    takes are offered then, so none is saved that the run would drop."""
+    from ..engine_overrides import (
+        AGY_FALLBACK_LEVELS,
+        CODEX_FALLBACK_LEVELS,
+        allowed_reasoning_levels,
+        codex_cached_levels,
+    )
+
+    if engine == "codex":
+        catalogue, model, _ = await _codex_catalogue(runtime, context, chat_id, model)
+        info = catalogue.models.get(model or "") if catalogue else None
+        # A read for another project still lists this account's models.
+        levels = info.levels if info else codex_cached_levels(model)
+        return (levels, True) if levels else (CODEX_FALLBACK_LEVELS, False)
+    allowed = allowed_reasoning_levels(engine)
+    if engine == "antigravity":
+        runner, model = _antigravity_runner_and_model(runtime, model)
+        available = await _antigravity_model_efforts(runner, model)
+        if available is None:
+            return AGY_FALLBACK_LEVELS, False
+        return tuple(lv for lv in allowed if lv in available), True
+    return allowed, True
 
 
 async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> None:
@@ -1927,16 +1974,16 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
 
     if action in _RS_ACTIONS:
         level = _RS_ACTIONS[action]
-        # Defensive: only render-time UI exposes engine-allowed levels, but
-        # crafted callback_data could try to persist e.g. `max` on Codex.
-        # Reject anything outside the engine's allow list. #309 CodeRabbit.
-        allowed = allowed_reasoning_levels(current_engine)
-        if current_engine == "codex":
-            # #846: the model's own levels when the catalogue is cached.
-            from ..engine_overrides import codex_reasoning_levels
-
-            tapped = await prefs.get_engine_override(chat_id, current_engine)
-            allowed = codex_reasoning_levels(tapped.model if tapped else None)
+        # A stale button or crafted callback_data can name a level this
+        # engine or model doesn't have (#309, #846): refuse it.
+        tapped = await prefs.get_engine_override(chat_id, current_engine)
+        allowed, _ = await model_reasoning_levels(
+            ctx.runtime,
+            current_engine,
+            tapped.model if tapped else None,
+            context=ctx.ambient_context,
+            chat_id=chat_id,
+        )
         if level not in allowed:
             logger.warning(
                 "config.reasoning.unsupported_level",
@@ -1946,7 +1993,9 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
                 reasoning_level=level,
                 allowed=sorted(allowed),
             )
-            await _page_home(ctx)
+            # #1700: say so, and show the levels there are.
+            _set_late_toast(ctx, f"{level} isn't available for this model.")
+            await _page_reasoning(ctx)
             return
         current = await prefs.get_engine_override(chat_id, current_engine)
         updated = with_override(current, reasoning=level)
@@ -1958,6 +2007,7 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
             engine=current_engine,
             reasoning_level=level,
         )
+        _set_late_toast(ctx, _TOAST_LABELS["rs"][action])
         await _page_home(ctx)
         return
     elif action == "clr":
@@ -1970,6 +2020,7 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
             sender_id=ctx.message.sender_id,
             engine=current_engine,
         )
+        _set_late_toast(ctx, _TOAST_LABELS["rs"][action])
         await _page_home(ctx)
         return
 
@@ -1993,7 +2044,7 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
     agy_lines: list[str] = []
     if current_engine == "antigravity":
         agy_runner, agy_model = _antigravity_runner_and_model(
-            ctx, override.model if override else None
+            ctx.runtime, override.model if override else None
         )
         available = await _antigravity_model_efforts(agy_runner, agy_model)
         model_label = (
@@ -2028,10 +2079,15 @@ async def _page_reasoning(ctx: CommandContext, action: str | None = None) -> Non
     if current_engine == "codex":
         # #846: the model's levels, descriptions and default from Codex's own
         # model/list + config/read. On a page open only (taps return above).
+        from ...runners.codex_reads import REASONING_PAGE_MAX_AGE_S
         from ..engine_overrides import CODEX_FALLBACK_LEVELS, codex_default_level
 
         catalogue, model, source = await _codex_catalogue(
-            ctx, override.model if override else None
+            ctx.runtime,
+            ctx.ambient_context,
+            chat_id,
+            override.model if override else None,
+            max_age_s=REASONING_PAGE_MAX_AGE_S,  # #1412
         )
         info = catalogue.models.get(model or "") if catalogue else None
         if catalogue is None or info is None:
@@ -2285,16 +2341,21 @@ def _code_spans(text: str) -> str:
     return _BACKTICK_SPAN.sub(r"<code>\1</code>", html.escape(text))
 
 
-def _chat_project_cwd(ctx: CommandContext) -> Any:
-    """The folder a plain message in this chat runs agy in, or None. Blocking
+def _project_cwd(
+    runtime: TransportRuntime, context: RunContext | None, chat_id: int
+) -> Any:
+    """The folder a plain message in this chat runs in, or None. Blocking
     (git), so callers run it in a worker thread (#1298)."""
     try:
-        context = ctx.ambient_context or ctx.runtime.default_context_for_chat(
-            ctx.message.channel_id
+        return runtime.resolve_run_cwd(
+            context or runtime.default_context_for_chat(chat_id)
         )
-        return ctx.runtime.resolve_run_cwd(context)
     except Exception:  # noqa: BLE001 — a status line must never break /config
         return None
+
+
+def _chat_project_cwd(ctx: CommandContext) -> Any:
+    return _project_cwd(ctx.runtime, ctx.ambient_context, ctx.message.channel_id)
 
 
 async def _page_agy_gate(ctx: CommandContext, action: str | None = None) -> None:
@@ -2312,7 +2373,7 @@ async def _page_agy_gate(ctx: CommandContext, action: str | None = None) -> None
             note = "No project folder for this chat, so there is nothing to check."
         else:
             gate_precheck.clear_cache(cwd)
-            runner, _model = _antigravity_runner_and_model(ctx, None)
+            runner, _model = _antigravity_runner_and_model(ctx.runtime, None)
             if runner is None:
                 note = "Antigravity isn't set up on this Untether instance."
             else:
@@ -3609,7 +3670,8 @@ _TOAST_LABELS: dict[str, dict[str, str]] = {
 # engines can run, whether any triggers exist). A tap on them is answered
 # after the handler ran, with the toast for what it actually did, so a stale
 # button never announces a change it didn't make.
-_LATE_ANSWER_PAGES: frozenset[str] = frozenset({"pm", "ag", "tg"})
+# #1700: `rs` too, since the model's own levels decide.
+_LATE_ANSWER_PAGES: frozenset[str] = frozenset({"pm", "ag", "tg", "rs"})
 _STALE_TOAST = "Out of date, nothing changed. Reopen /config."
 # callback query id -> toast; popped by the dispatch when it answers.
 _LATE_TOASTS: dict[str, str] = {}

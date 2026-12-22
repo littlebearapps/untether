@@ -7,7 +7,7 @@ sanity check (phase 02, REVIEW-2 M5), the on-demand ``/usage`` quota
 ``agy_model_efforts`` when ``/config`` → Effort opens, ``peek_model_efforts``
 for the runner). 13's ``-p /hooks`` precheck reuses ``run_agy_slash``. The
 quota is fetched only when someone sends ``/usage`` and the effort list only
-when the Effort page opens — never before, during or after an agy run (D5,
+when the Effort page or `/reasoning` asks (#1700) — never before, during or after an agy run (D5,
 REVIEW M8).
 
 ``run_agy_slash`` runs the guard first (#838), then agy through
@@ -937,7 +937,8 @@ async def agy_model_efforts(
     """The effort levels *model* accepts, from the cache or one zero-token
     ``-p /effort`` probe (≤ 10 s). Cached for the process lifetime per agy
     binary and model; a failure returns None and is not cached. Only the
-    ``/config`` Effort page calls this (D29: on page open, not per run)."""
+    ``/config`` Effort page and setting a level call this (D29, #1700: never
+    per run)."""
     global _EFFORT_LOCK
     cmd = runner.command()
     hit = peek_model_efforts(cmd, model)
