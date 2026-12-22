@@ -1888,7 +1888,9 @@ class TestExpiryNotice:
             loop_scheduler.install(tg, _noop_run_job, transport, 1)
             try:
                 entry = self._cron(374)
-                monkeypatch.setattr(loop_scheduler, "_next_cron_fire", lambda _e: None)
+                monkeypatch.setattr(
+                    loop_scheduler, "_next_cron_fire", lambda _e, **_kw: None
+                )
                 loop_scheduler._rearm_or_expire(entry)
                 await anyio.wait_all_tasks_blocked()
                 assert self._notices(transport) == [
@@ -2168,6 +2170,39 @@ def test_cron_finds_repeated_hour_with_fractional_clock(
     )
     monkeypatch.setattr(loop_scheduler, "_DEFAULT_TIMEZONE", lambda: zone)
     assert loop_scheduler._next_cron_fire(expression) == pytest.approx(10 + seconds)
+
+
+def _freeze(monkeypatch, utc: str) -> None:
+    from types import SimpleNamespace
+
+    start = datetime.datetime.fromisoformat(utc).timestamp()
+    monkeypatch.setattr(
+        loop_scheduler,
+        "time",
+        SimpleNamespace(time=lambda: start, monotonic=lambda: 10),
+    )
+
+
+def test_fixed_time_loop_runs_once_when_the_hour_repeats(monkeypatch):
+    """Melbourne 02:30 on 5 April 2026 happens twice; a daily loop that ran
+    at the first one is next due the following day."""
+    _freeze(monkeypatch, "2026-04-04T15:30:00+00:00")  # 02:30 AEDT
+    monkeypatch.setattr(
+        loop_scheduler, "_DEFAULT_TIMEZONE", lambda: "Australia/Melbourne"
+    )
+    assert loop_scheduler._next_cron_fire("30 2 * * *") == 10 + 25 * 3600
+
+
+def test_one_shot_ignores_default_timezone(monkeypatch):
+    """Claude pins a one-shot's date and time from the host clock."""
+    now = datetime.datetime(2026, 12, 22, 14, 28).astimezone()  # host local
+    _freeze(monkeypatch, now.isoformat())
+    host_hours = now.utcoffset().total_seconds() / 3600
+    other = "Etc/GMT-14" if host_hours < 1 else "Etc/GMT+12"
+    monkeypatch.setattr(loop_scheduler, "_DEFAULT_TIMEZONE", lambda: other)
+    expression = "30 14 22 12 *"
+    assert loop_scheduler._next_cron_fire(expression, recurring=False) == 10 + 120
+    assert loop_scheduler._next_cron_fire(expression) != 10 + 120
 
 
 async def test_loop_cron_overdue_after_suspend(monkeypatch):

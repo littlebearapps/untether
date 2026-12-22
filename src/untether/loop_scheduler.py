@@ -260,7 +260,7 @@ def register_pending_cron(
     """
     if _TASK_GROUP is None or _RUN_JOB is None:
         raise LoopSchedulerError("loop_scheduler not installed")
-    fire_at_monotonic = _next_cron_fire(cron_expression)
+    fire_at_monotonic = _next_cron_fire(cron_expression, recurring=recurring)
     if fire_at_monotonic is None:
         raise LoopSchedulerError(f"invalid cron expression: {cron_expression!r}")
     now_monotonic = time.monotonic()
@@ -1253,7 +1253,7 @@ def _redundancy_check_interval() -> int:
         return 30
 
 
-def _next_cron_fire(expression: str) -> float | None:
+def _next_cron_fire(expression: str, *, recurring: bool = True) -> float | None:
     """Compute the next monotonic-clock instant matching ``expression``.
 
     Looks from ``now + 60s`` (to avoid double-firing the current minute) up
@@ -1267,7 +1267,9 @@ def _next_cron_fire(expression: str) -> float | None:
     except CronExpressionError:
         return None
     now_monotonic = time.monotonic()
-    zone = _DEFAULT_TIMEZONE() if _DEFAULT_TIMEZONE else None
+    # Claude pins a one-shot ("in 10 minutes") from the host's clock, so only
+    # recurring loops follow [triggers] default_timezone.
+    zone = _DEFAULT_TIMEZONE() if _DEFAULT_TIMEZONE and recurring else None
     tz = ZoneInfo(zone) if zone else None
     now = time.time()
     local = datetime.datetime.fromtimestamp(now, tz)
@@ -1276,7 +1278,8 @@ def _next_cron_fire(expression: str) -> float | None:
     )
     # Inside the first occurrence of a repeated hour, the next interval
     # can have an earlier wall time. Walk only that overlap in real time.
-    if not local.fold:
+    # A recurring loop with fixed hours had its turn the first time round.
+    if not local.fold and (len(hours) == 24 or not recurring):
         overlap_end = local.replace(fold=1).timestamp()
         instant = int(now // 60) * 60 + 60
         while instant <= overlap_end:
