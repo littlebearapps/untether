@@ -10,18 +10,24 @@ the per-engine idle count never raises.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 from untether import live_sessions
+from untether.live_followup import inject_live_followup
 from untether.live_sessions import (
     idle_live_session_counts,
     live_backend,
     supports_live_session,
+    wait_closing_exited,
 )
+from untether.model import ResumeToken
 from untether.runners import claude as claude_mod
 from untether.runners.claude import ClaudeStreamState, LiveSession
+from untether.scheduler import InjectCancel, ThreadJob
 
 SID = "sid-seam"
 
@@ -483,3 +489,102 @@ async def test_agy_options_changed_during_the_wait_closes_instead_of_writing(
     assert not [e for e in logs if e["event"] == "antigravity.live_session.injected"]
     (closed,) = [e for e in logs if e["event"] == "antigravity.live_session.closed"]
     assert closed["reason"] == "options_changed"
+
+
+# ── /continue waits for a closing process (#1733) ───────────────────────────
+
+
+class _ClosingBackend(_FakeBackend):
+    def __init__(self, *cwds: Path | None) -> None:
+        super().__init__()
+        self.closing = list(cwds)
+        self.continue_closes: list[Path | None] = []
+
+    def closing_cwds(self) -> list[Path | None]:
+        return self.closing
+
+    async def close_idle_for_continue(self, cwd: Path | None) -> int:
+        self.continue_closes.append(cwd)
+        return 0
+
+
+async def _continue(backend: _ClosingBackend, cwd: Path, cancel: Any = None) -> int:
+    """``inject_live_followup`` for a ``/continue``; how often it asked for
+    the folder."""
+    asked: list[int] = []
+
+    async def cwd_for(_job: object) -> Path:
+        asked.append(1)
+        return cwd
+
+    job = ThreadJob(
+        chat_id=1,
+        user_msg_id=2,
+        text="again",
+        resume_token=ResumeToken(engine=backend.engine, value="", is_continue=True),
+    )
+    with anyio.fail_after(5):
+        assert await inject_live_followup(job, cwd_for=cwd_for, cancel=cancel) is False
+    return len(asked)
+
+
+@pytest.mark.anyio
+async def test_1733_continue_waits_only_for_its_own_folder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    backend = _ClosingBackend(Path("/a"))
+    monkeypatch.setitem(live_sessions._BACKENDS, "fake", backend)
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) == 3:
+            backend.closing.clear()
+
+    monkeypatch.setattr(live_sessions.anyio, "sleep", sleep)
+    assert await _continue(backend, Path("/b")) == 1
+    assert sleeps == []
+    assert await _continue(backend, Path("/a")) == 1
+    assert len(sleeps) == 3
+    # Nothing warm or closing: not even the folder lookup (#1716's gain).
+    assert await _continue(backend, Path("/a")) == 0
+    assert backend.continue_closes == [Path("/b"), Path("/a")]
+
+
+@pytest.mark.anyio
+async def test_1733_cancel_ends_the_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = _ClosingBackend(Path("/a"))
+    monkeypatch.setitem(live_sessions._BACKENDS, "fake", backend)
+    cancel = InjectCancel()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_continue, backend, Path("/a"), cancel)
+        await anyio.sleep(0.05)
+        cancel.cancelled = True  # the queued card's /cancel, or /new
+
+
+@pytest.mark.anyio
+async def test_1733_no_wait_when_hand_offs_are_switched_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from untether.settings import AutoContinueSettings
+
+    monkeypatch.setattr(
+        "untether.runner_bridge._load_auto_continue_settings",
+        lambda: AutoContinueSettings(serialize_session_owner=False),
+    )
+    monkeypatch.setitem(live_sessions._BACKENDS, "fake", _ClosingBackend(Path("/a")))
+    await _continue(live_sessions._BACKENDS["fake"], Path("/a"))  # type: ignore[arg-type]
+
+
+@pytest.mark.anyio
+async def test_1733_the_wait_has_a_limit() -> None:
+    backend: Any = _ClosingBackend(None)
+    assert await wait_closing_exited(backend, None, 0.0) is False
+    backend.closing.clear()
+    assert await wait_closing_exited(backend, None, 0.0) is True
+
+
+def test_1733_claude_does_not_wait_here(monkeypatch: pytest.MonkeyPatch) -> None:
+    """It waits at spawn (#1275): never twice."""
+    _install(monkeypatch).closing = True
+    assert not live_backend("claude").closing_cwds()

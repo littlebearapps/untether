@@ -1040,9 +1040,9 @@ class CodexAppServerRunner(CodexRunner):
         # follow-up); ``[watchdog] live_sessions = false`` keeps per-run (D1).
         enabled, state.idle_grace_s, state.live_max_s = _live_settings()
         state.live_mode = self.keep_live and enabled and state.unattended is None
+        state.spawn_cwd = get_run_base_dir()  # #996, #1733
         if state.live_mode:
             state.spawn_options = run_options
-            state.spawn_cwd = get_run_base_dir()  # #996
         state.extra_args = tuple(self.extra_args)
         args = [*self.extra_args, "app-server", "--listen", "stdio://"]
         state.argv = list(args)

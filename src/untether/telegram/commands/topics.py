@@ -87,11 +87,18 @@ def _cancel_chat_tasks_counted(
     skipped: set[int] = set()
     if running_tasks:
         for ref, task in running_tasks.items():
-            if ref.channel_id != chat_id or task.cancel_requested.is_set():
+            if ref.channel_id != chat_id:
                 continue
+            stopping = task.cancel_requested.is_set()
             if thread_filter is not None and not thread_filter(task.thread_id):
                 # #776: a live run sits under several refs — count it once.
-                skipped.add(id(task))
+                if not stopping:
+                    skipped.add(id(task))
+                continue
+            # #1732: before the event wakes its canceller; after a /cancel too,
+            # whose close would still let a written follow-up run.
+            task.reset.set()
+            if stopping:
                 continue
             task.cancel_requested.set()
             if running_task_is_delivered_teardown(task):

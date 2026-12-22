@@ -82,6 +82,8 @@ class WarmEntry:
     abs_cap_deferred: bool = False
     closed_at: float | None = None
     escalated: bool = False
+    # #1733: a /cancel is stopping it; the process may take a moment to exit.
+    cancelling: bool = False
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     listeners: list[Any] = field(default_factory=list)
 
@@ -432,6 +434,9 @@ async def close_steer_window(session_id: str, reason: str) -> bool:
     the window synchronously, so nothing is injected after this returns."""
     from . import gate_server
 
+    e = entry(session_id)
+    if e is not None:
+        e.cancelling = True
     run = gate_server.active_run(session_id)
     if run is None:
         return False

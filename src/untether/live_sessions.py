@@ -22,11 +22,14 @@ through their own module logger.
 from __future__ import annotations
 
 import importlib
+import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Protocol
+
+import anyio
 
 __all__ = [
     "LiveSessionBackend",
@@ -38,6 +41,7 @@ __all__ = [
     "session_owned_elsewhere",
     "steer_backend",
     "supports_live_session",
+    "wait_closing_exited",
 ]
 
 
@@ -113,6 +117,16 @@ class LiveSessionBackend(Protocol):
     async def close_idle_for_continue(self, cwd: Path | None) -> int:
         """Close clean-idle sessions spawned in ``cwd`` for a ``/continue``
         there (#1275); returns how many were closed."""
+        ...
+
+    def closing_cwds(self) -> Collection[Path | None]:
+        """Where processes told to close haven't exited yet (#1733): a
+        ``/continue`` there would meet one still holding its session."""
+        ...
+
+    def followup_unstarted(self, session_id: str) -> bool:
+        """A follow-up is written but its turn hasn't started (#1732): the
+        engine may still run it after its stdin closes."""
         ...
 
     async def inject_when_idle(
@@ -211,6 +225,13 @@ class _ClaudeLive:
 
     async def close_idle_for_continue(self, cwd: Path | None) -> int:
         return await self._claude().close_idle_live_sessions_for_continue(cwd)
+
+    def closing_cwds(self) -> Collection[Path | None]:
+        return ()  # waits at spawn: ``_release_live_sessions_for_continue``
+
+    def followup_unstarted(self, session_id: str) -> bool:
+        live = self.get(session_id)
+        return live is not None and bool(live.state.awaiting_injected)
 
     async def inject_when_idle(
         self, session_id: str, text: str, *, command_uuid: str, **kwargs: Any
@@ -332,6 +353,16 @@ class _CodexLive:
     async def close_idle_for_continue(self, cwd: Path | None) -> int:
         return await self._cas().close_idle_for_continue(cwd)
 
+    def closing_cwds(self) -> Collection[Path | None]:
+        # A per-run process being torn down holds its thread too, and so does
+        # one a /cancel is still interrupting (steers are refused first).
+        runs = self._cas()._RUNS_BY_THREAD.values()
+        return {s.spawn_cwd for s in runs if s.closing or s.steer_closed}
+
+    def followup_unstarted(self, session_id: str) -> bool:
+        live = self._live(session_id)
+        return live is not None and live.pending_start is not None
+
     async def inject_when_idle(
         self, session_id: str, text: str, *, command_uuid: str, **kwargs: Any
     ) -> bool:
@@ -446,6 +477,15 @@ class _AgyLive:
 
     async def close_idle_for_continue(self, cwd: Path | None) -> int:
         return await self._live().close_idle_for_continue(cwd)
+
+    def closing_cwds(self) -> Collection[Path | None]:
+        entries = self._live()._ENTRIES
+        return {e.spawn_cwd for e in entries if e.closing or e.cancelling}
+
+    def followup_unstarted(self, session_id: str) -> bool:
+        live = self._live()
+        entry = live.entry(session_id)
+        return entry is not None and live.line_pending(entry.state)
 
     async def inject_when_idle(
         self, session_id: str, text: str, *, command_uuid: str, **kwargs: Any
@@ -567,6 +607,27 @@ def steer_backend(engine: str | None) -> Any:
         return None
     module, name = target
     return getattr(importlib.import_module(module), name)
+
+
+CLOSING_POLL_S = 0.1
+
+
+async def wait_closing_exited(
+    backend: LiveSessionBackend,
+    cwd: Path | None,
+    timeout_s: float,
+    *,
+    cancel: Any = None,
+) -> bool:
+    """#1733: wait until no closing process spawned in ``cwd`` is left, for a
+    ``/continue`` there. False once ``timeout_s`` has passed or ``cancel``
+    (the scheduler's #935 token) is cancelled."""
+    deadline = time.monotonic() + timeout_s
+    while cwd in backend.closing_cwds():
+        if time.monotonic() >= deadline or (cancel is not None and cancel.cancelled):
+            return False
+        await anyio.sleep(CLOSING_POLL_S)
+    return True
 
 
 def supports_live_session(engine: str | None) -> bool:

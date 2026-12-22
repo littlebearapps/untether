@@ -39,7 +39,7 @@ from .error_hints import codex_error_info_hint as _codex_error_info_hint
 from .error_hints import get_error_hint as _get_error_hint
 from .events import EventFactory
 from .interactive.buttons import CONTROL_CALLBACK_PREFIXES
-from .live_sessions import live_backend, record_session_owner
+from .live_sessions import live_backend, record_session_owner, wait_closing_exited
 from .logging import bind_run_context, get_logger
 from .markdown import _short_model_name, format_meta_line, render_event_cli
 from .model import (
@@ -2838,6 +2838,9 @@ class RunningTask:
     # #1412: the time limit only closed an answered session with nothing in
     # flight (no work was stopped).
     stopped_idle: bool = False
+    # #1732: set by /new (after a /cancel too): a follow-up already written
+    # into its live session must not run (a plain /cancel leaves it to run).
+    reset: anyio.Event = field(default_factory=anyio.Event)
 
 
 RunningTasks = dict[MessageRef, RunningTask]
@@ -6234,8 +6237,13 @@ async def run_runner_with_cancel(
 
     try:
         async with anyio.create_task_group() as tg:
+            # #1732: set while run_runner hands an answer to Telegram, when a
+            # cancel can't reach the engine (or would lose that answer).
+            delivering: anyio.Event | None = None
+            stopping = False
 
             async def run_runner() -> None:
+                nonlocal delivering
                 events = _with_compaction_counts(
                     runner.run(prompt, resume_token),
                     engine=runner.engine,
@@ -6258,7 +6266,11 @@ async def run_runner_with_cancel(
                                 channel_id=channel_id,
                             )
                             if turn_router is not None:
+                                delivering = anyio.Event()
                                 await turn_router.on_turn(evt)
+                                delivering.set()
+                                if stopping:
+                                    break
                             continue
                         if turn_router is not None and turn_router.active:
                             _record_export_event(
@@ -6354,6 +6366,7 @@ async def run_runner_with_cancel(
                                     evt, outcome.resume, channel_id=channel_id
                                 )
                                 handed_over = False
+                                delivering = anyio.Event()
                                 try:
                                     # #614: shield the delivery — a /cancel
                                     # landing mid-send would otherwise cancel
@@ -6410,6 +6423,9 @@ async def run_runner_with_cancel(
                                             "final.post_delivery_failed",
                                             exc_info=True,
                                         )
+                                delivering.set()
+                                if stopping:
+                                    break
                                 continue
                         # A3: Record events for /export
                         _record_export_event(evt, outcome.resume, channel_id=channel_id)
@@ -6466,10 +6482,11 @@ async def run_runner_with_cancel(
                     if task.resume is not None
                     else None
                 )
-                if task.resume is not None and live is not None and live.supports_steer:
+                if task.resume is not None and live is not None:
                     # #775: no steer may land in a run being cancelled — it
                     # would be killed with the process. Later messages fall
-                    # back to the queue path (and --resume).
+                    # back to the queue path (and --resume). #1733: a
+                    # /continue waits for this process from here on.
                     await live.close_steer_window(task.resume.value, "cancel")
                 # #845: a turn waiting on an approval ends through the CLI's
                 # native interrupt (no further model call); a live session is
@@ -6484,12 +6501,50 @@ async def run_runner_with_cancel(
                         task.resume.value, any_turn=time_limit
                     )
                 )
+
+                def must_stop() -> bool:
+                    # #1732: after /new, a follow-up written but not started
+                    # counts as an active turn: closing stdin lets it run.
+                    return (
+                        task.reset.is_set()
+                        and task.resume is not None
+                        and live is not None
+                        and (
+                            not running_task_is_live_idle(task)
+                            or live.followup_unstarted(task.resume.value)
+                        )
+                    )
+
+                async def finish_delivery(delivered: anyio.Event) -> None:
+                    # #1732: an answer on its way out still arrives. The next
+                    # turn's tools may be running meanwhile, so its process is
+                    # stopped now; closed first, so that the exit counts as
+                    # Untether's and not as a crash (#1001).
+                    nonlocal stopping
+                    stopping = True
+                    state = getattr(edits.stream, "engine_state", None)
+                    if (
+                        live is not None
+                        and task.resume is not None
+                        and stream_handle.pid is not None
+                        and getattr(state, "live_mode", False)
+                        and (must_stop() or not running_task_is_live_idle(task))
+                    ):
+                        from .utils.subprocess import signal_pid_group
+
+                        with anyio.move_on_after(1):
+                            await live.close(task.resume.value, "cancel")
+                        signal_pid_group(stream_handle.pid, _signal.SIGTERM)
+                    with anyio.move_on_after(_EARLY_DELIVERY_TIMEOUT_S):
+                        await delivered.wait()
+
                 # #776: /cancel (or /new) on a live session that is only
                 # holding between turns closes its stdin — the CLI stops its
                 # background tasks and exits cleanly (no SIGTERM, nothing
                 # quarantined). An active turn is still killed as before.
                 if (
                     running_task_is_live_idle(task)
+                    and not must_stop()
                     and task.resume is not None
                     and live is not None
                     and await live.close(
@@ -6499,12 +6554,24 @@ async def run_runner_with_cancel(
                     )
                 ):
                     with anyio.move_on_after(20):
-                        await runner_finished.wait()
+                        async with anyio.create_task_group() as closing:
+
+                            async def stop_on_reset() -> None:
+                                # /new while /cancel's close is finishing.
+                                await task.reset.wait()
+                                if must_stop():
+                                    closing.cancel_scope.cancel()
+
+                            closing.start_soon(stop_on_reset)
+                            await runner_finished.wait()
+                            closing.cancel_scope.cancel()
                 elif interrupted:
                     # The turn is over (an errored first result closes its
                     # own stdin): let the CLI exit before falling back.
                     with anyio.move_on_after(_INTERRUPTED_EXIT_WAIT_S):
                         await runner_finished.wait()
+                if delivering is not None and not delivering.is_set():
+                    await finish_delivery(delivering)
                 tg.cancel_scope.cancel()
 
             async def thread_pid() -> None:
@@ -8120,10 +8187,21 @@ async def handle_message(
         _ac_cfg = _load_auto_continue_settings()
         if getattr(_ac_cfg, "serialize_session_owner", True):
             try:
-                _handoff = await _live.wait_for_handoff(
-                    resume_token.value,
-                    getattr(_ac_cfg, "session_handoff_timeout_s", 30.0),
-                )
+                _handoff_s = getattr(_ac_cfg, "session_handoff_timeout_s", 30.0)
+                if resume_token.is_continue:
+                    # #1733: names no session, so it waits on its directory.
+                    # ``inject_live_followup`` has already waited out the
+                    # limit; this only covers a close that began since.
+                    from .utils.paths import get_run_base_dir
+
+                    _exited = await wait_closing_exited(
+                        _live, get_run_base_dir(), min(_handoff_s, 15.0)
+                    )
+                    _handoff = "free" if _exited else "timed_out"
+                else:
+                    _handoff = await _live.wait_for_handoff(
+                        resume_token.value, _handoff_s
+                    )
                 # #647: the base timeout expired while the prior owner is
                 # still alive. If it is alive because it is legitimately
                 # finishing background work (default-background subagents,
@@ -10084,13 +10162,18 @@ async def handle_message(
         # #921: a follow-up whose write is still in flight is its writer's
         # to resolve — wait (bounded) for its verdict before draining.
         await _await_in_flight_followups(sid.value)
+        text = (
+            "\N{WARNING SIGN} The session ended before this message ran "
+            "— please send it again."
+        )
+        reset = running_task is not None and running_task.reset.is_set()
+        if reset:  # #1732: /new dropped it, like a message still queued
+            from .telegram.first_start import dropped_notice
+
+            text = dropped_notice(1, command="new")
         for reply_to, placeholder in drain_followup_anchors(sid.value):
             await _send_unrun_notice(
-                sid.value,
-                reply_to,
-                placeholder,
-                "\N{WARNING SIGN} The session ended before this message ran "
-                "— please send it again.",
+                sid.value, reply_to, placeholder, text, expected=reset
             )
 
     async def _send_unrun_notice(
@@ -10098,6 +10181,8 @@ async def handle_message(
         reply_to: MessageRef,
         placeholder: MessageRef | None,
         text: str,
+        *,
+        expected: bool = False,
     ) -> None:
         try:
             # #823: name the surface on a failed edit/send's error line.
@@ -10118,7 +10203,7 @@ async def handle_message(
             logger.debug("live_followup.unrun_notice_failed", exc_info=True)
         # #1083: an Antigravity steer that never ran logs under its own
         # engine's name; Claude's event name is unchanged.
-        logger.warning(
+        (logger.info if expected else logger.warning)(
             "claude.live_session.followup_not_run"
             if runner.engine == "claude"
             else f"{runner.engine}.steer.not_run",
