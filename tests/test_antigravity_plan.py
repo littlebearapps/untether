@@ -20,7 +20,7 @@ import pytest
 import structlog.testing
 
 from untether.context import RunContext
-from untether.model import CompletedEvent, ResumeToken
+from untether.model import CompletedEvent, ResumeToken, StartedEvent
 from untether.runner import (
     RETIRED_CARDS_KEY,
     REVIEW_CARD_KEY,
@@ -479,12 +479,200 @@ def test_1159_unattended_hint_names_the_modes_source() -> None:
     assert "on the cron" in plan_mod.unattended_hint("cron:c", "engine_config")
 
 
-def test_a_new_plan_turn_supersedes_the_conversations_cards() -> None:
-    old = _register()
+RESUME = ResumeToken(engine="antigravity", value=CID)
+STILL_PENDING = ("pending", {})  # status, and nothing marked it retired
+
+
+def _state_of(plan: Any) -> tuple[str, dict[str, Any]]:
+    return plan.status, plan.extra
+
+
+def _plan_turn(prompt: str = "also cover tests") -> tuple[AntigravityRunner, Any]:
+    """A plan turn on the conversation, started as ``run_impl`` does."""
     runner = AntigravityRunner(antigravity_cmd="agy")
     with apply_run_options(PLAN):
-        runner.new_state("revise it", ResumeToken(engine="antigravity", value=CID))
-    assert plan_mod.claim(old.request_id, 4242, "t")[0] == "superseded"
+        state = runner.new_state(prompt, RESUME)
+        runner.start_run(prompt, RESUME, state=state)
+    return runner, state
+
+
+def _feed(runner: AntigravityRunner, state: Any, lines: list[str]) -> list[Any]:
+    out: list[Any] = []
+    with apply_run_options(PLAN):
+        for line in lines:
+            out.extend(
+                runner.translate(
+                    schema.decode_event(line),
+                    state=state,
+                    resume=RESUME,
+                    found_session=None,
+                )
+            )
+    return out
+
+
+def _lines_until_plan_write() -> list[str]:
+    """``context_turn`` up to the plan write's ACTIVE step (still running)."""
+    lines = _lines("context_turn")
+    index = next(i for i, ln in enumerate(lines) if '"write_to_file","tool_info"' in ln)
+    assert '"ACTIVE"' in lines[index]
+    return lines[: index + 1]
+
+
+@pytest.mark.anyio
+async def test_1299_the_old_card_is_on_hold_while_a_plan_turn_runs() -> None:
+    """Approving then would carry out whatever plan the turn ends up writing,
+    or both plans: the tap is refused and the card keeps its buttons."""
+    old = _register()
+    _plan_turn()
+    rid = old.request_id
+    toast = "Antigravity is still working on your last message"
+    cmd = AntigravityPlanCommand
+    assert cmd.early_answer_toast(f"approve:{rid}", channel_id=4242) == toast
+    assert (
+        cmd.early_answer_toast(f"approve:{rid}", channel_id=4242, claim_owner="a")
+        == toast
+    )
+    executor = _Executor()
+    result = await cmd().handle(_ctx("approve", rid, executor=executor))
+    assert result is not None and "on hold" in result.text
+    assert executor.enqueued == [] and executor.edits == []
+    assert plan_mod.take_approved(CID) is None
+    # Another conversation's card isn't held.
+    other = _register(cid="0d0d0d0d-1111-4222-8333-444444444444")
+    assert plan_mod.claim(other.request_id, 4242, "t")[0] == "ok"
+    # The turn ended with no new plan: the card works again.
+    plan_mod.plan_turn_ended(CID)
+    assert _state_of(old) == STILL_PENDING
+    assert plan_mod.claim(rid, 4242, "t")[0] == "ok"
+
+
+@pytest.mark.parametrize("end", ["killed", "rc", "no_result", "interrupted"])
+def test_1299_a_failed_plan_turn_leaves_the_old_card(home: Path, end: str) -> None:
+    old = _register()
+    runner, state = _plan_turn()
+    events: list[Any] = []
+    if end == "killed":
+        state.kill_reason = "quota"
+        events = runner.process_error_events(
+            -15, resume=RESUME, found_session=None, state=state
+        )
+    elif end == "rc":
+        events = runner.process_error_events(
+            1, resume=RESUME, found_session=None, state=state
+        )
+    elif end == "no_result":
+        events = runner.stream_end_events(
+            resume=RESUME, found_session=None, state=state
+        )
+    else:
+        result = {
+            "conversation_id": CID,
+            "status": "ERROR",
+            "error": "interrupted",
+        }
+        events = _feed(
+            runner, state, [json.dumps({"event": "result", "result": result})]
+        )
+    done = _completed(events)
+    assert done.ok is False
+    assert retired_cards(done.usage) == []
+    plan_mod.plan_turn_ended(CID)
+    assert _state_of(old) == STILL_PENDING
+
+
+@pytest.mark.parametrize("end", ["killed", "rc", "no_result"])
+def test_1299_a_failed_turn_that_touched_the_plan_closes_the_old_card(
+    home: Path, end: str
+) -> None:
+    """agy was rewriting the plan when it stopped, so the old card's plan is
+    not what an Approve would carry out: closed, without naming a newer card."""
+    old = _register()
+    runner, state = _plan_turn()
+    _feed(runner, state, _lines_until_plan_write())
+    assert old.status == "superseded"
+    if end == "no_result":
+        events = runner.stream_end_events(
+            resume=RESUME, found_session=None, state=state
+        )
+    else:
+        state.kill_reason = "quota" if end == "killed" else None
+        events = runner.process_error_events(
+            1, resume=RESUME, found_session=None, state=state
+        )
+    ((rid, text),) = retired_cards(_completed(events).usage)
+    assert rid == old.request_id
+    assert text.endswith("ℹ️ No longer current — nothing was changed.")
+
+
+def test_1299_a_cancelled_turn_that_touched_the_plan_closes_the_old_card(
+    home: Path,
+) -> None:
+    """/cancel ends the run without a CompletedEvent, so nothing edits the
+    card; a tap must still not say a newer plan replaced it."""
+    old = _register()
+    runner, state = _plan_turn()
+    _feed(runner, state, _lines_until_plan_write())
+    plan_mod.plan_turn_ended(CID)
+    assert plan_mod.claim(old.request_id, 4242, "t")[0] == "closed"
+
+
+def test_1299_a_plan_turn_that_writes_no_plan_leaves_the_old_card(home: Path) -> None:
+    old = _register()
+    lines = [ln for ln in _lines("context_turn") if '"write_to_file","' not in ln]
+    events, _ = _replay(lines, options=PLAN, resume=RESUME)
+    done = _completed(events)
+    assert done.ok is True and retired_cards(done.usage) == []
+    assert done.answer.endswith(plan_mod.PLAN_KEPT_NOTE)
+    plan_mod.plan_turn_ended(CID)
+    assert _state_of(old) == STILL_PENDING
+
+
+def test_1299_no_plan_note_after_lets_discuss(home: Path) -> None:
+    """The discussed card already lost its buttons: nothing to point at."""
+    old = _register()
+    plan_mod.resolve(old.request_id, "discuss")
+    lines = [ln for ln in _lines("context_turn") if '"write_to_file","' not in ln]
+    events, _ = _replay(lines, options=PLAN, resume=RESUME)
+    assert _completed(events).answer.endswith(plan_mod.NO_PLAN_NOTE)
+
+
+def test_1299_new_during_the_plan_turn_still_closes_the_card() -> None:
+    old = _register()
+    _plan_turn()
+    assert plan_mod.supersede_chat(4242, None) == [old.request_id]
+    plan_mod.plan_turn_ended(CID)
+    assert plan_mod.claim(old.request_id, 4242, "t")[0] == "closed"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stop", ["end", "cancelled"])
+async def test_1299_run_impl_always_lifts_the_hold(
+    home: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+) -> None:
+    """The real run path: agy exits rc 1 with no result, or the bridge closes
+    the run mid-turn (/cancel)."""
+    from untether.runner_bridge import _close_runner_events
+
+    old = _register()
+    script = project.parent / "agy.script"
+    init = _lines("context_turn")[0]
+    script.write_text(f"out:{init}\nrc:1\n")
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCRIPT", str(script))
+    runner = AntigravityRunner(antigravity_cmd=str(FAKE_AGY))
+    held: list[str] = []
+    with apply_run_options(PLAN):
+        run = runner.run("also cover tests", RESUME)
+        async for evt in run:
+            held.append(plan_mod.claim(old.request_id, 4242, "t")[0])
+            if stop == "cancelled" and isinstance(evt, StartedEvent):
+                break
+        await _close_runner_events(run)
+    assert held and set(held) == {"planning"}
+    assert _state_of(old) == STILL_PENDING
 
 
 def test_the_approved_run_says_so(home: Path) -> None:

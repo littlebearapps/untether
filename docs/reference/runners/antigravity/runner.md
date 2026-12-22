@@ -470,7 +470,7 @@ by resuming the conversation; there is no hook gate and nothing is held open.
    plan is capped at 8,000 characters in Telegram.
 3. **The card.** The final shows `📋 Plan — <file>`, the plan, then agy's own reply. Right after it comes a card
    with **✅ Approve Plan**, **❌ Deny** and **💬 Let's discuss**. The card answers only in the chat it was posted
-   in, only once, and only while it is the conversation's newest plan (a new plan turn retires older cards);
+   in, only once, and only while it is the conversation's newest plan (see step 7);
    cards last 24 hours and don't survive a restart. With `approval_originator_only` on, only the person whose
    message started the plan run can answer it.
 4. **Approve** queues a follow-up in the chat, like a reply: agy resumes the same conversation with
@@ -481,9 +481,19 @@ by resuming the conversation; there is no hook gate and nothing is held open.
 5. **Deny** runs nothing. The conversation is kept: a message carries on planning, `/new` starts over.
 6. **Let's discuss** runs nothing either. Your next message is a plan turn on the same conversation; agy rewrites
    the plan (probed 2026-10-13: the same file, project untouched) and a new card appears.
-7. **No plan written** (the model answered instead): the answer is shown as usual with a one-line note that there
-   is nothing to approve yet (`antigravity.plan.no_artifact`).
-8. **Cron and webhook runs** ([#835](https://github.com/littlebearapps/untether/issues/835)): nobody can approve,
+7. **An older card while a new plan turn runs** ([#1299](https://github.com/littlebearapps/untether/issues/1299)) is
+   on hold: a tap runs nothing, says `Antigravity is still working on your last message` and leaves the buttons
+   (`antigravity.plan.tap_refused reason=planning`). How the turn ends decides the card:
+   - A new plan card is posted: the old card loses its buttons and says `Replaced by a newer plan`.
+   - The turn is cancelled, stopped, fails or writes no plan, and agy hadn't started writing a plan file: the old
+     card works again.
+   - agy had started writing a plan file (`antigravity.plan.superseded`) but no card came: the old card is closed
+     (`No longer current`), because approving it could carry out the unfinished rewrite. After `/cancel` its buttons
+     stay until it's tapped.
+8. **No plan written** (the model answered instead): the answer is shown as usual with a one-line note that there
+   is nothing to approve yet, or that the earlier plan still stands when its card is open
+   (`antigravity.plan.no_artifact`).
+9. **Cron and webhook runs** ([#835](https://github.com/littlebearapps/untether/issues/835)): nobody can approve,
    so the plan is posted and nothing runs. There is no card; the footer says
    `🔒 unattended (cron:…) · denied plan approval — nobody to approve`, with a hint the first time
    (`permission.unattended_deny`, `reason=plan_mode`). To let a cron make changes, give it

@@ -276,7 +276,7 @@ If you switched a chat from Workspace or Plan first to Ask me, the conversation 
 
 ### Antigravity Plan first: "This plan card has expired" or "A newer plan replaced this one"
 
-Plan cards live in Untether's memory for 24 hours and only the newest card for a conversation can be approved. After a restart, or once you have sent another message (which plans again), older cards no longer work. Send a message to get a fresh plan and use its card. If Antigravity answers without writing a plan, the answer ends with "no plan was written this time"; reply to keep planning.
+Plan cards live in Untether's memory for 24 hours and only the newest card for a conversation can be approved. After a restart, or once Antigravity has written a newer plan, older cards no longer work. While it works on another message the card is on hold ("Antigravity is still working on your last message"); if no new plan comes, you can approve the earlier one. Send a message to get a fresh plan and use its card. If Antigravity answers without writing a plan, the answer ends with "no plan was written this time"; reply to keep planning.
 
 ### "That Antigravity conversation no longer exists"
 

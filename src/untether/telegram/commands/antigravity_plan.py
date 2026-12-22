@@ -44,6 +44,8 @@ _EARLY_TOASTS = {
 _EXPIRED_TOAST = "This plan has expired"
 _SUPERSEDED_TOAST = "A newer plan replaced this one"
 _CLOSED_TOAST = "This plan is no longer current"
+# #1299: a plan turn is running on the conversation.
+_PLANNING_TOAST = "Antigravity is still working on your last message"
 
 _EXPIRED_TEXT = (
     "⚠️ This plan card has expired (or Untether restarted) — send a message "
@@ -51,6 +53,10 @@ _EXPIRED_TEXT = (
 )
 _SUPERSEDED_TEXT = "ℹ️ A newer plan replaced this one — use the latest card."
 _CLOSED_TEXT = "ℹ️ This plan is no longer current — nothing was changed."
+_PLANNING_TEXT = (
+    "ℹ️ Antigravity is still working on your last message, so this plan is on "
+    "hold. If no new plan comes, you can approve this one afterwards."
+)
 _ALREADY_TEXT = f"ℹ️ {_ALREADY_ANSWERED_TOAST}"
 _UNAVAILABLE_TEXT = "⚠️ Untether couldn't start the approved run here — try again."
 _MOVED_TEXT = (
@@ -88,6 +94,8 @@ def _refusal_toast(reason: str) -> str:
         return _SUPERSEDED_TOAST
     if reason == "closed":
         return _CLOSED_TOAST
+    if reason == "planning":
+        return _PLANNING_TOAST
     if reason == "expired":
         return _EXPIRED_TOAST
     return _ALREADY_ANSWERED_TOAST
@@ -98,6 +106,8 @@ def _refusal_text(reason: str) -> str:
         return _SUPERSEDED_TEXT
     if reason == "closed":
         return _CLOSED_TEXT
+    if reason == "planning":
+        return _PLANNING_TEXT
     if reason == "expired":
         return _EXPIRED_TEXT
     return _ALREADY_TEXT
@@ -131,6 +141,8 @@ class AntigravityPlanCommand:
                 if plan is None:
                     return _EXPIRED_TOAST
                 if plan.status in ("pending", "discuss"):
+                    if antigravity_plan.is_planning(plan.conversation_id):
+                        return _PLANNING_TOAST
                     return _early_toast(action, plan)
                 return _refusal_toast(
                     antigravity_plan.superseded_reason(plan)
@@ -169,7 +181,7 @@ class AntigravityPlanCommand:
                 reason=reason,
                 channel_id=channel_id,
             )
-            if reason != "claimed" and await self._retire_card(
+            if reason not in ("claimed", "planning") and await self._retire_card(
                 ctx, card_ref, plan, reason, action
             ):
                 # #1074: the card now says why and has no buttons; the toast

@@ -1901,6 +1901,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         _note_warning(warnings, evt)
                     yield evt
         finally:
+            if decision.mode == "plan" and resume is not None:
+                from ..utils import antigravity_plan
+
+                antigravity_plan.plan_turn_ended(resume.value)  # #1299
             _GATE.set(None)
             _DECISION.set(None)
             _WARM.set(None)
@@ -3112,9 +3116,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 session_id=expected,
                 with_message=" " in compact,
             )
-            approved, superseded = None, []
+            approved = None
         else:
-            approved, superseded = self._plan_bookkeeping(mode, prompt, expected)
+            approved = self._plan_bookkeeping(mode, prompt, expected)
         if approved is not None:
             label += " · plan approved"
         if precheck is not None:
@@ -3158,7 +3162,6 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             ),
             trigger_source=get_run_trigger_source(),
             approved_plan=approved,
-            superseded_cards=superseded,
             compact=compact,
         )
         if warm is not None:
@@ -3168,27 +3171,25 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     @staticmethod
     def _plan_bookkeeping(
         mode: str, prompt: str, conversation_id: str | None
-    ) -> tuple[str | None, list[str]]:
-        """#981, at the start of a run on a known conversation: a new plan
-        turn retires the conversation's older plan cards (their ids, for the
-        bridge to take their buttons off, #1074); the run an Approve queued
-        (Workspace, Untether's approve prompt) takes the approval and returns
-        the plan's file name for the footer and the final."""
+    ) -> str | None:
+        """#981, at the start of a run on a known conversation: a plan turn
+        holds the conversation's open plan cards until it ends (#1299; a new
+        plan replaces them, ``run_impl`` lifts the hold); the run an Approve
+        queued (Workspace, Untether's approve prompt) takes the approval and
+        returns the plan's file name for the footer and the final."""
         if conversation_id is None:
-            return None, []
+            return None
         from ..utils import antigravity_plan
 
         if mode == "plan":
-            superseded = antigravity_plan.supersede(conversation_id)
-            if superseded:
-                logger.info("antigravity.plan.superseded", session_id=conversation_id)
-            return None, superseded
+            antigravity_plan.plan_turn_started(conversation_id)
+            return None
         if mode != "workspace" or not prompt.rstrip().endswith(
             antigravity_plan.APPROVE_PROMPT
         ):
-            return None, []
+            return None
         plan = antigravity_plan.take_approved(conversation_id)
-        return (plan.name if plan is not None else None), []
+        return plan.name if plan is not None else None
 
     def start_run(
         self,
@@ -3361,7 +3362,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 error=text,
                 answer=answer,
                 resume=token,
-                usage={**(usage or {}), ERROR_EXPLAINED_KEY: True},
+                usage={
+                    **_with_retired_cards(usage or {}, state),
+                    ERROR_EXPLAINED_KEY: True,
+                },
             )
         )
         return out
@@ -3823,17 +3827,25 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             out.extend(self._gate_step(su, state))
 
         if step_type == "tool":
-            if st == "DONE" and state.effective_mode == "plan":
-                # #981: the plan artifact is a finished write into the
-                # conversation's own folder (resolved at the result).
+            if state.effective_mode == "plan":
                 from ..utils import antigravity_plan
 
                 info = su.tool_info
-                antigravity_plan.note_plan_write(
-                    state.plan_writes,
-                    su.tool_name or (info.name if info and info.name else ""),
-                    info.parameters if info is not None else None,
-                )
+                tool = su.tool_name or (info.name if info and info.name else "")
+                params = info.parameters if info is not None else None
+                if st == "DONE":
+                    # #981: the plan artifact is a finished write into the
+                    # conversation's own folder (resolved at the result).
+                    antigravity_plan.note_plan_write(state.plan_writes, tool, params)
+                if antigravity_plan.touches_plan(state.session_id, tool, params):
+                    # #1299: from its first write on, an older card's plan is
+                    # out of date even if this turn never finishes.
+                    retired = antigravity_plan.supersede(state.session_id or "")
+                    if retired:
+                        state.superseded_cards.extend(retired)
+                        logger.info(
+                            "antigravity.plan.superseded", session_id=state.session_id
+                        )
             out.extend(self._translate_tool(su, state, action_id))
             return out
         if step_type == "subagent":
@@ -4601,7 +4613,13 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 trigger=state.unattended,
             )
             if state.unattended is None:
-                answer = _append_paragraph(answer, antigravity_plan.NO_PLAN_NOTE)
+                kept = antigravity_plan.has_open_card(state.session_id)
+                answer = _append_paragraph(
+                    answer,
+                    antigravity_plan.PLAN_KEPT_NOTE
+                    if kept
+                    else antigravity_plan.NO_PLAN_NOTE,
+                )
             return answer, usage
         answer = antigravity_plan.plan_answer(plan, answer)
         logger.info(
@@ -4766,8 +4784,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             answer = _prepend_paragraph(
                 answer, antigravity_plan.approved_header(state.approved_plan)
             )
-        if state.superseded_cards:
-            usage = _with_retired_cards(usage, state.superseded_cards)
+        usage = _with_retired_cards(usage, state)
         factory = state.factory
         run_options = get_run_options()
         if (
@@ -5099,6 +5116,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 error=message,
                 answer=self._answer(state, None),
                 resume=found_session or self._resume_for_completed(state, resume),
+                usage=_with_retired_cards({}, state) or None,
             )
         )
         return out
@@ -5147,6 +5165,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 error="\n".join(parts),
                 answer=self._answer(state, None),
                 resume=session,
+                usage=_with_retired_cards({}, state) or None,
             )
         )
         return out
@@ -5200,12 +5219,20 @@ def _add_run_tokens(totals: dict[str, int], usage: agy_schema.StepUsage | None) 
             totals[key] = totals.get(key, 0) + value
 
 
-def _with_retired_cards(usage: dict[str, Any], ids: list[str]) -> dict[str, Any]:
+def _with_retired_cards(
+    usage: dict[str, Any], state: AntigravityStreamState
+) -> dict[str, Any]:
     """#1074: the replaced plan cards still showing buttons, for the bridge
-    to edit (``usage[RETIRED_CARDS_KEY]``)."""
+    to edit (``usage[RETIRED_CARDS_KEY]``). #1299: ``closed`` when this turn
+    leaves no newer card to use instead."""
+    if not state.superseded_cards:
+        return usage
     from ..utils import antigravity_plan
 
-    retired = antigravity_plan.retire(ids)
+    retired = antigravity_plan.retire(
+        state.superseded_cards,
+        "superseded" if REVIEW_CARD_KEY in usage else "closed",
+    )
     return {**usage, RETIRED_CARDS_KEY: retired} if retired else usage
 
 
