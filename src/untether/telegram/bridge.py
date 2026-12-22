@@ -27,6 +27,7 @@ from ..transport import (
     RenderedMessage,
     SendOptions,
     Transport,
+    abandoned_followup,
     current_message_kind,
 )
 from ..transport_runtime import TransportRuntime
@@ -623,30 +624,40 @@ class TelegramTransport:
             replace_message_id=replace_message_id,
             notify=notify,
         )
-        try:
-            sent = await self._bot.send_message(
+
+        def note_abandoned_unconfirmed() -> None:
+            self._note_send_failed(
                 chat_id=chat_id,
-                text=message.text,
-                entities=message.extra.get("entities"),
-                parse_mode=message.extra.get("parse_mode"),
                 reply_markup=message.extra.get("reply_markup"),
-                reply_to_message_id=reply_to_message_id,
-                message_thread_id=message_thread_id,
-                replace_message_id=replace_message_id,
-                disable_notification=not notify,
-                **keep,
+                sent_from=sent_from,
             )
+
+        try:
+            with abandoned_followup(note_abandoned_unconfirmed):
+                sent = await self._bot.send_message(
+                    chat_id=chat_id,
+                    text=message.text,
+                    entities=message.extra.get("entities"),
+                    parse_mode=message.extra.get("parse_mode"),
+                    reply_markup=message.extra.get("reply_markup"),
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
+                    replace_message_id=replace_message_id,
+                    disable_notification=not notify,
+                    **keep,
+                )
         except anyio.get_cancelled_exc_class():
-            # #928: the first chunk is queued and still goes out — so must
-            # the rest of a multi-chunk message.
-            state["split"] = True
-            await self._queue_followups(
-                chat_id=chat_id,
-                followups=followups,
-                reply_to_message_id=reply_to_message_id,
-                message_thread_id=message_thread_id,
-                notify=notify,
-            )
+            if current_message_kind() != "followup_progress":
+                # #928: the first chunk is queued and still goes out — so
+                # must the rest of a multi-chunk message.
+                state["split"] = True
+                await self._queue_followups(
+                    chat_id=chat_id,
+                    followups=followups,
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
+                    notify=notify,
+                )
             raise
         if sent is None:
             delivery_unknown = self._note_send_failed(
@@ -706,13 +717,14 @@ class TelegramTransport:
                 wait=wait,
             )
         except anyio.get_cancelled_exc_class():
-            # #928: the edit is queued and still lands — so must the rest of
-            # a multi-chunk message (see ``send``).
-            await self._queue_followups(
-                chat_id=chat_id,
-                followups=followups,
-                **self._edit_followup_route(message),
-            )
+            if current_message_kind() != "followup_progress":
+                # #928: the edit is queued and still lands — so must the
+                # rest of a multi-chunk message (see ``send``).
+                await self._queue_followups(
+                    chat_id=chat_id,
+                    followups=followups,
+                    **self._edit_followup_route(message),
+                )
             raise
         if edited is SUPERSEDED:
             # #598: a newer same-key edit (or a delete/replace) coalesced this

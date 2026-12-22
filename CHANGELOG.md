@@ -8,6 +8,7 @@
 
 ### fixes
 
+- **fix(telegram):** cancelling a live follow-up just as its progress message is sent now turns that message into the cancelled final instead of leaving a working card with a dead cancel button [#1550](https://github.com/littlebearapps/untether/issues/1550)
 - **fix(loop):** Keep cron runs on local time across daylight saving changes and recheck overdue runs after sleep. Recurring loops now follow `[triggers] default_timezone` when triggers are on and it is set, instead of always the host timezone; one-off tasks stay on the host timezone [#1356](https://github.com/littlebearapps/untether/issues/1356)
 - **fix(pi):** if Pi crashes before settling, Untether reports the exit code and stderr excerpt and keeps any answer. After a new `agent_start`, a clean exit without its own `agent_end` is reported as an incomplete run [#1352](https://github.com/littlebearapps/untether/issues/1352)
 - **fix(codex):** Untether's Codex checks are re-taken on codex-cli 0.179.0. Its new `--subagents` / `--no-subagents` flags are refused in `[engines.codex] extra_args` with a hint: Codex accepts them only after `exec` on a new prompt, so from `extra_args` every run would fail. They don't change the sandbox or approvals (a subagent keeps its parent's); to turn subagent tools off, set `agents.enabled = false` in `~/.codex/config.toml` [#1695](https://github.com/littlebearapps/untether/issues/1695)
