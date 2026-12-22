@@ -3039,6 +3039,9 @@ class ProgressEdits:
         # deleted once its request resolves or the run/turn ends.
         self._approval_reminder_ref: MessageRef | None = None
         self._approval_reminder_request_id: str | None = None
+        # #1711: the latest stall notice, owned the same way. Not in
+        # ``_EPHEMERAL_MSGS``: its hourly sweep would forget a long run's.
+        self._stall_notice_ref: MessageRef | None = None
         # #920: reminder-specific "first reminder already sent" flag. Picks
         # the 10-min vs 30-min approval threshold; reset whenever no approval
         # is pending so each approval in a run gets its own 10-min reminder.
@@ -3429,6 +3432,9 @@ class ProgressEdits:
                 logger.debug(
                     "progress_edits.approval_reminder_retire_failed", exc_info=True
                 )
+            # #1711: a live session outlives the run's final by hours.
+            if self._finalizing:
+                await self._retire_stall_notice()
             # #929: then the standalone approval surfaces (retire answered,
             # retry failed sends, re-post due) — fixed order after #920's
             # retire (review amendment 5), also before the live-idle continue.
@@ -4296,11 +4302,12 @@ class ProgressEdits:
                     await self._send_approval_reminder(text, _approval_info, mins)
                     continue
                 try:
-                    await self.transport.send(
+                    ref = await self.transport.send(
                         channel_id=self.channel_id,
                         message=RenderedMessage(text=text),
                         options=SendOptions(
                             thread_id=self.thread_id,
+                            replace=self._stall_notice_ref,
                         ),
                     )
                 except Exception:  # noqa: BLE001
@@ -4308,6 +4315,8 @@ class ProgressEdits:
                         "progress_edits.stall_notify_failed",
                         exc_info=True,
                     )
+                else:
+                    self._stall_notice_ref = ref or self._stall_notice_ref
 
     def _bump_heartbeat(self) -> None:
         """Wake the render loop without changing stall counters or last_event_at.
@@ -5826,6 +5835,24 @@ class ProgressEdits:
             message_id=ref.message_id,
         )
 
+    async def _retire_stall_notice(self) -> None:
+        """#1711: delete the stall notice once its run is done."""
+        ref = self._stall_notice_ref
+        if ref is None:
+            return
+        self._stall_notice_ref = None
+        try:
+            with message_kind("ephemeral"):
+                await self.transport.delete(ref=ref)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "ephemeral.delete.failed",
+                chat_id=self.channel_id,
+                message_id=ref.message_id,
+                error=str(exc),
+                error_type=exc.__class__.__name__,
+            )
+
     async def _maybe_retire_approval_reminder(self) -> None:
         """#920: heartbeat check — retire the reminder once its request is
         answered (``resolved``) or replaced by a newer one (``superseded``)."""
@@ -5861,6 +5888,7 @@ class ProgressEdits:
             self._persist_approval_notify(None)
         # #920: then the pending-approval reminder (run end / turn close).
         await self._retire_approval_reminder("run_end")
+        await self._retire_stall_notice()
         # #929: then (run-level only — turn edits share the reference) the
         # standalone approval surfaces; the session is closing, and closing
         # stdin rejects their requests.

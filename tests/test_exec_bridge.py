@@ -14972,6 +14972,53 @@ async def test_920_refire_replaces_previous() -> None:
     assert edits._approval_reminder_ref == second["ref"]
 
 
+def _stalled_1711(transport: FakeTransport, clock: _FakeClock) -> ProgressEdits:
+    edits = _make_edits(transport, _KeyboardPresenter(), clock=clock)
+    edits._stall_check_interval = 0.01
+    edits._STALL_THRESHOLD_SECONDS = 0.05
+    edits._stall_repeat_seconds = 0.05
+    edits._last_event_at = 100.0
+    return edits
+
+
+@pytest.mark.anyio
+async def test_1711_stall_notice_is_replaced_then_removed_at_run_end() -> None:
+    """A "⏳ … /cancel to stop." notice outlived its run. Like the #920
+    reminder there is one at a time, and none once the run has ended."""
+    transport = FakeTransport()
+    clock = _FakeClock(start=100.0)
+    edits = _stalled_1711(transport, clock)
+    await _run_920(
+        edits, [lambda: clock.set(100.1), 0.03, lambda: clock.set(100.2), 0.03]
+    )
+    first, second = transport.send_calls
+    assert second["message"].text.endswith("/cancel to stop.")
+    assert first["options"].replace is None
+    assert second["options"].replace == first["ref"]
+
+    await edits.delete_ephemeral()
+    await edits.delete_ephemeral()
+    assert transport.delete_calls == [second["ref"]]
+
+
+@pytest.mark.anyio
+async def test_1711_stall_notice_goes_once_a_live_run_has_its_final() -> None:
+    """A live session outlives the run's final, so ``delete_ephemeral`` can
+    be hours away: the notice goes at the next tick after the final."""
+    transport = FakeTransport()
+    clock = _FakeClock(start=100.0)
+    edits = _stalled_1711(transport, clock)
+
+    def _final() -> None:
+        assert transport.delete_calls == []
+        edits._last_event_at = clock()
+        edits._finalizing = True
+
+    await _run_920(edits, [lambda: clock.set(100.1), 0.03, _final, 0.03])
+    (notice,) = transport.send_calls
+    assert transport.delete_calls == [notice["ref"]]
+
+
 @pytest.mark.anyio
 async def test_920_cadence_every_30_min() -> None:
     """Regression: after 30 min the reminder repeated every 3 min."""
@@ -15183,7 +15230,9 @@ async def test_920_send_failure_keeps_previous_ref() -> None:
 
 
 @pytest.mark.anyio
-async def test_920_genuine_stall_not_tracked() -> None:
+async def test_920_genuine_stall_is_not_the_approval_reminder() -> None:
+    """A stall notice never takes the reminder's place. #1711: it too is
+    removed at run end (#920 had left it in the chat)."""
     from untether.model import Action, ActionEvent
 
     transport = FakeTransport()
@@ -15203,9 +15252,9 @@ async def test_920_genuine_stall_not_tracked() -> None:
     await _run_920(edits, [lambda: clock.set(100.2), 0.03])
     assert any("No progress" in c["message"].text for c in transport.send_calls)
     assert edits._approval_reminder_ref is None
-    before = list(transport.delete_calls)
+    assert transport.delete_calls == []
     await edits.delete_ephemeral()
-    assert transport.delete_calls == before
+    assert transport.delete_calls == [transport.send_calls[-1]["ref"]]
 
 
 @pytest.mark.anyio
