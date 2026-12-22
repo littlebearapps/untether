@@ -6691,6 +6691,9 @@ async def send_result_message(
     return final_msg
 
 
+# #1719: the body of a successful run that sent no final text.
+_NO_FINAL_TEXT = "Finished without a final message."
+
 # #1166: the run's progress card after its final send came back empty.
 _FINAL_UNCONFIRMED_NOTICE = (
     "\N{WARNING SIGN} Telegram didn't confirm that the reply arrived. If it "
@@ -8897,14 +8900,17 @@ async def handle_message(
         # filled in after it.
         compaction_ok = _compaction_manual_success(completed.usage)
         empty_result_anomaly = False
+        zero_work = bool(
+            completed.usage
+            and (completed.usage.get("num_turns", 1) or 0) == 0
+            and (completed.usage.get("duration_api_ms", 1) or 0) == 0
+        )
         if (
             turn is None
             and run_ok is True
             and not run_outcome.cancelled
             and not final_answer.strip()
-            and completed.usage
-            and (completed.usage.get("num_turns", 1) or 0) == 0
-            and (completed.usage.get("duration_api_ms", 1) or 0) == 0
+            and zero_work
             and not compaction_ok
         ):
             empty_result_anomaly = True
@@ -9030,6 +9036,15 @@ async def handle_message(
                     # never break final-message delivery.
                     logger.debug("session.quarantine_clear_failed", exc_info=True)
 
+        # #1719: a run that did its work but sent no final text (Pi, OpenCode)
+        # succeeded. A #596 zero-work result and a stopped run did not.
+        no_final_text = (
+            run_ok is True
+            and not run_outcome.cancelled
+            and not final_answer.strip()
+            and not zero_work
+            and (running_task is None or running_task.stop_reason is None)
+        )
         status = (
             "error"
             if run_ok is False
@@ -9039,7 +9054,7 @@ async def handle_message(
                 if (empty_result_anomaly and empty_resume["pending"])
                 else "error"
                 if empty_result_anomaly
-                else ("done" if final_answer.strip() else "error")
+                else ("done" if final_answer.strip() or no_final_text else "error")
             )
         )
         final_resume = completed.resume or run_outcome.resume
@@ -9118,6 +9133,14 @@ async def handle_message(
                     "Plan outline complete. Resume and say "
                     '"approved" to proceed, or send feedback to revise.'
                 )
+
+        if (
+            no_final_text
+            # A decision card or outbox files stand in for the text.
+            and review_card(completed.usage) is None
+            and not outbox_has_files(cfg, run_outbox_since, outbox_subdir)
+        ):
+            final_answer = _NO_FINAL_TEXT
 
         if turn is not None and turn.header:
             final_answer = (

@@ -10059,6 +10059,86 @@ async def test_596_no_usage_reporting_not_flagged() -> None:
     assert not any(r.get("event") == "runner.empty_result" for r in logs)
 
 
+_1719_LINE = "Finished without a final message."
+
+
+async def _run_1719(usage: dict[str, Any] | None, **cfg_extra: Any) -> FakeTransport:
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="", usage=usage)], engine=CODEX_ENGINE)
+    await handle_message(
+        ExecBridgeConfig(
+            transport=transport,
+            presenter=MarkdownPresenter(),
+            final_notify=False,
+            **cfg_extra,
+        ),
+        runner=runner,
+        incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+        resume_token=None,
+    )
+    return transport
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("usage", [None, {"num_turns": 3, "duration_api_ms": 900}])
+async def test_1719_success_without_text_is_done(usage: dict[str, Any] | None) -> None:
+    """A successful run with an empty answer isn't a bare ``error`` card, and
+    the log still says the engine sent no text."""
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        transport = await _run_1719(usage)
+    text = transport.edit_calls[-1]["message"].text
+    assert text.startswith("done")
+    assert _1719_LINE in text
+    done = [r for r in logs if r.get("event") == "runner.completed"]
+    assert [r["answer_len"] for r in done] == [0]
+
+
+@pytest.mark.anyio
+async def test_1719_empty_result_anomaly_keeps_its_own_card(monkeypatch) -> None:
+    _disable_empty_resend(monkeypatch)
+    transport = await _run_1719({"num_turns": 0, "duration_api_ms": 0})
+    text = transport.edit_calls[-1]["message"].text
+    assert text.startswith("error")
+    assert _1719_LINE not in text
+
+
+@pytest.mark.anyio
+async def test_1719_review_card_stands_in_for_the_text() -> None:
+    card = {"text": "card text", "buttons": [[{"text": "ok", "callback_data": "x"}]]}
+    transport = await _run_1719({"review_card": card})
+    text = transport.edit_calls[-1]["message"].text
+    assert text.startswith("done")
+    assert _1719_LINE not in text
+
+
+@pytest.mark.anyio
+async def test_1719_outbox_files_stand_in_for_the_text(tmp_path) -> None:
+    from untether.settings import TelegramFilesSettings
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    (outbox / "result.txt").write_text("hello", encoding="utf-8")
+    sent: list[str] = []
+
+    async def send_file(_ch, _th, filename, _content, _reply, _caption):
+        sent.append(filename)
+
+    token = set_run_base_dir(tmp_path)
+    try:
+        transport = await _run_1719(
+            None, send_file=send_file, outbox_config=TelegramFilesSettings(enabled=True)
+        )
+    finally:
+        reset_run_base_dir(token)
+    text = transport.edit_calls[-1]["message"].text
+    assert text.startswith("done")
+    assert _1719_LINE not in text
+    assert sent == ["result.txt"]
+
+
 class _EmptyThenAnswerRunner(MockRunner):
     """#596: first run() emits an empty no-op resume (0 turns / $0, ok=True);
     the next run() delivers a real answer — models the upstream empty-resume
