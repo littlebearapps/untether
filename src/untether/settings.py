@@ -555,8 +555,10 @@ class WatchdogSettings(BaseModel):
     # Claude CLI leaks MCP node children on exit fleet-wide (1/run on sl,
     # 11-37/day on nsd, driving the #589 OOM kills). Killing everything the
     # session spawned at session end is the #573 lifecycle policy (OWASP
-    # ASI08/ASI10); it also terminates user-backgrounded Bash tasks that
-    # outlive the run. Set false to keep survivors.
+    # ASI08/ASI10); it also terminates backgrounded Bash tasks that outlive
+    # the run where the runner captured them (Claude, Antigravity; not Pi or
+    # OpenCode, whose shells leave the process tree, #1720). Set false to
+    # keep survivors.
     reap_orphans: bool = True
     tool_timeout: float = Field(default=600.0, ge=60, le=7200)
     mcp_tool_timeout: float = Field(default=900.0, ge=60, le=7200)
