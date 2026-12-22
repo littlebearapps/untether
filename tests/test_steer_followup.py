@@ -18,7 +18,7 @@ from untether.runners import claude as claude_mod
 from untether.runners.claude import ClaudeStreamState, LiveSession
 from untether.settings import TelegramTransportSettings
 from untether.telegram import steer as steer_mod
-from untether.telegram.chat_prefs import ChatPrefsStore
+from untether.telegram.chat_prefs import ChatPrefsStore, shared_prefs_store
 from untether.telegram.commands.config import ConfigCommand
 from untether.telegram.commands.followup import (
     QUEUE_BACKEND,
@@ -1102,7 +1102,7 @@ async def test_config_page_renders_and_sets(tmp_path: Path) -> None:
 async def test_config_page_notice_on_other_engines(tmp_path: Path) -> None:
     ctx = _config_ctx("fu", config_path=tmp_path / "untether.toml", engine="codex")
     await ConfigCommand().handle(ctx)
-    assert "Claude Code and Antigravity only" in _edited(ctx).text
+    assert "<b>codex</b> runs here always queue follow-ups" in _edited(ctx).text
 
 
 async def test_config_page_names_the_chat_engine(tmp_path: Path) -> None:
@@ -1142,6 +1142,27 @@ async def test_config_home_hides_followup_on_codex(tmp_path: Path) -> None:
     msg = ctx.executor.send.call_args[0][0]
     assert "Follow-up" not in msg.text
     assert "config:fu" not in _data(msg)
+
+
+@pytest.mark.parametrize("engine", ["opencode", "pi", "codex", "antigravity"])
+async def test_1721_config_home_shows_a_saved_followup_override(
+    tmp_path: Path, engine: str
+) -> None:
+    """`/queue` in a chat whose engine can't steer saved an override with no
+    way to clear it there: the page is offered while one is set."""
+    path = tmp_path / "untether.toml"
+    prefs = shared_prefs_store(path)
+    await prefs.set_followup_mode(CHAT, "queue")
+    ctx = _config_ctx("", config_path=path, engine=engine)
+    await ConfigCommand().handle(ctx)
+    msg = ctx.executor.send.call_args[0][0]
+    assert "Follow-up: <b>queue</b>" in msg.text
+    assert _data(msg).count("config:fu") == 1
+
+    ctx = _config_ctx("fu:clr", config_path=path, engine=engine)
+    await ConfigCommand().handle(ctx)
+    assert await prefs.get_followup_mode(CHAT) is None
+    assert "config:fu" not in _data(_edited(ctx))
 
 
 @pytest.mark.parametrize(

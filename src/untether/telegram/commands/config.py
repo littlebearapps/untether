@@ -285,6 +285,7 @@ async def _page_home(ctx: CommandContext) -> None:
     pm_label = "—"
     listen_label = "all"
     followup_label = _followup_default()
+    followup_chat: str | None = None
     model_label = "default"
     reasoning_label = "default"
     rs_ignored: str | None = None
@@ -516,10 +517,12 @@ async def _page_home(ctx: CommandContext) -> None:
         model_hint = f"  · {engine_hint}"
     lines.append(f"Model: <b>{_shown_model(model_label)}</b>{model_hint}")
     lines.append(f"Listen: <b>{listen_label}</b>{_home_hint('tr', listen_label)}")
-    if current_engine == "claude" or (
+    # #981: agy steers through Untether's agy plugin (same predicate).
+    followup_in_layout = current_engine == "claude" or (
         current_engine == "antigravity" and show_ask_questions
-    ):
-        # #981: agy steers through Untether's agy plugin (same predicate).
+    )
+    # #1721: a saved override can always be seen and cleared, whatever the engine.
+    if followup_in_layout or followup_chat is not None:
         lines.append(
             f"Follow-up: <b>{followup_label}</b>{_home_hint('fu', followup_label)}"
         )
@@ -698,6 +701,9 @@ async def _page_home(ctx: CommandContext) -> None:
                 buttons.append(row4)
         else:
             buttons.append([{"text": "ℹ️ About", "callback_data": "config:ab"}])
+
+    if followup_chat is not None and not followup_in_layout:
+        buttons.append([{"text": "↪️ Follow-up", "callback_data": "config:fu"}])
 
     # #296: a ⏰ Triggers navigation button whenever triggers are enabled
     # (even with none configured, D2 — the page explains how to add one),
@@ -1648,6 +1654,7 @@ def _followup_default() -> str:
 
 
 async def _page_followup(ctx: CommandContext, action: str | None = None) -> None:
+    from ...live_sessions import steer_backend
     from ..chat_prefs import shared_prefs_store
 
     config_path = ctx.config_path
@@ -1722,11 +1729,13 @@ async def _page_followup(ctx: CommandContext, action: str | None = None) -> None
                 " follow-ups queue."
             ),
         ]
-    elif current_engine != "claude":
+    elif (backend := steer_backend(current_engine)) is None or not (
+        backend.supports_steer
+    ):
         lines += [
             "",
-            f"⚠️ Steer is Claude Code and Antigravity only — <b>{current_engine}</b>"
-            " runs always queue follow-ups.",
+            "⚠️ Steer works on Claude Code, Codex (app-server) and Antigravity"
+            f" only — <b>{current_engine}</b> runs here always queue follow-ups.",
         ]
     lines += ["", _learn_more("steer-follow-ups")]
 
