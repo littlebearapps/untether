@@ -11,6 +11,7 @@
 
 ### fixes
 
+- **fix(telegram):** `/continue` or `/ctx` with a directive that can't be resolved, such as two engine directives, or a reply to a message whose `dir:` line names a project that's no longer in your config, no longer stops the bot. It replies with the error and carries on [#1756](https://github.com/littlebearapps/untether/issues/1756)
 - **fix(codex):** show Follow-up in `/config` for app-server chats before an override is set [#1730](https://github.com/littlebearapps/untether/issues/1730)
 
 - **fix(codex, antigravity):** `/continue` sent while the chat's last session was still open no longer fails on Codex's app-server transport with "already has an active writer", or runs two Antigravity processes on one conversation. It now waits for the old process to exit first, usually under 3 seconds, and `/cancel` or `/new` can still drop it meanwhile [#1733](https://github.com/littlebearapps/untether/issues/1733)
