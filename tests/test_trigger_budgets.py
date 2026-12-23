@@ -332,6 +332,7 @@ async def test_max_elapsed_stops_the_run_and_journals_it(tmp_path, monkeypatch) 
         for raw in (tmp_path / journal.JOURNAL_FILENAME).read_text().splitlines()
     ]
     assert line["outcome"] == "max_elapsed" and line["run_id"] == "rid"
+    assert line["model"] is None  # #1553: none requested, none reported
 
 
 async def _limited_run(
@@ -368,6 +369,65 @@ async def _limited_run(
     path = tmp_path / journal.JOURNAL_FILENAME
     lines = [json.loads(raw) for raw in path.read_text().splitlines()]
     return transport, logs, lines
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "max_elapsed", "error"])
+@pytest.mark.anyio
+async def test_unfinished_run_journals_the_model(
+    tmp_path, monkeypatch, outcome: str
+) -> None:
+    """#1553: a run with no result still records the model it started on."""
+    from untether.model import ResumeToken, StartedEvent
+    from untether.runners.mock import Emit, Raise
+
+    journal.init_journal(tmp_path / "untether.toml")
+    limit_s = 0.05 if outcome == "max_elapsed" else 30.0
+    monkeypatch.setattr(bridge, "trigger_elapsed_limit", lambda engine, ctx: limit_s)
+    started = StartedEvent(
+        engine="pi",
+        resume=ResumeToken(engine="pi", value="s-1553"),
+        meta={"model": "openai/gpt-x"},
+    )
+    stop = Raise(RuntimeError("boom")) if outcome == "error" else Wait(anyio.Event())
+    runner = ScriptRunner(
+        [Emit(started), stop],
+        engine="pi",
+        resume_value="s-1553",
+        emit_session_start=False,
+    )
+    running: dict = {}
+
+    async def cancel() -> None:
+        while not any(task.resume for task in running.values()):
+            await anyio.sleep(0.01)
+        next(iter(running.values())).cancel_requested.set()
+
+    try:
+        # Rendering the runner error's traceback alone can take seconds.
+        with anyio.fail_after(30):
+            async with anyio.create_task_group() as tg:
+                if outcome == "cancelled":
+                    tg.start_soon(cancel)
+                await handle_message(
+                    ExecBridgeConfig(
+                        transport=FakeTransport(),
+                        presenter=MarkdownPresenter(),
+                        final_notify=True,
+                    ),
+                    runner=runner,
+                    incoming=IncomingMessage(channel_id=1, message_id=10, text="go"),
+                    resume_token=None,
+                    context=RunContext(trigger_source="cron:watch", run_id="rid"),
+                    running_tasks=running,
+                )
+    finally:
+        journal.reset_journal()
+    (line,) = [
+        json.loads(raw)
+        for raw in (tmp_path / journal.JOURNAL_FILENAME).read_text().splitlines()
+    ]
+    assert line["outcome"] == outcome
+    assert line["model"] == "openai/gpt-x"
 
 
 def _answer(text: str = "done") -> Any:

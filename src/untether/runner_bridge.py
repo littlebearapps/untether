@@ -8672,6 +8672,10 @@ async def handle_message(
         journal_state["written"] = True
         from .triggers.journal import record_run
 
+        # #1553: cancelled, time-limited and failed runs pass no model of their own.
+        fields.setdefault(
+            "model", _model_log_fields(progress_tracker.meta).get("model")
+        )
         record_run(context, outcome=outcome, ok=ok, engine=runner.engine, **fields)
 
     # #596: set by _deliver_final when an empty-result no-op resume is detected
