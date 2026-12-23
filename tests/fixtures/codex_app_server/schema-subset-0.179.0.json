@@ -1,5 +1,5 @@
 {
- "codex_version": "0.177.3",
+ "codex_version": "0.179.0",
  "subset": {
   "client_notification initialized": {
    "names": {},
@@ -127,6 +127,7 @@
     "result.initialTurnsPage": "E",
     "result.instructionSources": "S",
     "result.itemsBackwardsCursor": "S",
+    "result.itemsRevision": "S",
     "result.model": "S",
     "result.modelProvider": "S",
     "result.multiAgentMode": "E",
@@ -155,6 +156,7 @@
     "params.ephemeral": "S",
     "params.experimentalRawEvents": "E",
     "params.historyMode": "E",
+    "params.isolatedDynamicTools": "E",
     "params.mockExperimentalField": "E",
     "params.model": "S",
     "params.modelProvider": "S",
@@ -176,6 +178,7 @@
     "result.cwd": "S",
     "result.disabledPluginIds": "S",
     "result.instructionSources": "S",
+    "result.isolatedDynamicTools": "E",
     "result.model": "S",
     "result.modelProvider": "S",
     "result.multiAgentMode": "E",

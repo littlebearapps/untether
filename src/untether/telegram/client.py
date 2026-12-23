@@ -23,6 +23,7 @@ from .outbox import (
     _Superseded,
 )
 from .parsing import parse_incoming_update, poll_incoming
+from .tap_guard import note_buttons_sent
 
 logger = get_logger(__name__)
 
@@ -223,7 +224,11 @@ class TelegramClient:
                 report_unknown()
 
         if replace_message_id is not None:
-            await self._outbox.drop_pending(key=("edit", chat_id, replace_message_id))
+            # #1642: like the queueing itself (``TelegramOutbox.enqueue``).
+            with anyio.CancelScope(shield=current_message_kind() == "final"):
+                await self._outbox.drop_pending(
+                    key=("edit", chat_id, replace_message_id)
+                )
         result = await self.enqueue_op(
             key=(
                 ("send", chat_id, replace_message_id)
@@ -309,7 +314,7 @@ class TelegramClient:
         wait: bool = True,
     ) -> Message | _Superseded | None:
         async def execute() -> Message | None:
-            return await self._client.edit_message_text(
+            edited = await self._client.edit_message_text(
                 chat_id=chat_id,
                 message_id=message_id,
                 text=text,
@@ -318,6 +323,9 @@ class TelegramClient:
                 reply_markup=reply_markup,
                 wait=wait,
             )
+            if edited is not None:
+                note_buttons_sent(chat_id, message_id, reply_markup)  # #1738
+            return edited
 
         # #598: opt this op into the SUPERSEDED disposition so a coalesced edit
         # (a newer same-key edit, or a delete/replace dropping this one) is
@@ -348,10 +356,13 @@ class TelegramClient:
         await self.drop_pending_edits(chat_id=chat_id, message_id=message_id)
 
         async def execute() -> bool:
-            return await self._client.delete_message(
+            deleted = await self._client.delete_message(
                 chat_id=chat_id,
                 message_id=message_id,
             )
+            if deleted:
+                note_buttons_sent(chat_id, message_id, None)  # #1738
+            return deleted
 
         return bool(
             await self.enqueue_op(

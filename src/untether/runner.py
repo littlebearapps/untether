@@ -35,6 +35,7 @@ from .utils.paths import get_run_base_dir, get_run_context
 from .utils.streams import drain_stderr, iter_bytes_lines
 from .utils.subprocess import (
     kill_process,
+    log_process_exit,
     manage_subprocess,
     terminate_process,
     wait_for_process,
@@ -2186,7 +2187,7 @@ class JsonlSubprocessRunner(BaseRunner):
 
             rc = await proc.wait()
             stream.proc_returncode = rc
-            logger.info("subprocess.exit", pid=proc.pid, rc=rc)
+            log_process_exit(proc, rc, logger)
             if stream.did_emit_completed:
                 return
             found_session = stream.found_session

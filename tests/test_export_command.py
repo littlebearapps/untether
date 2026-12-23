@@ -740,3 +740,87 @@ def test_1715_export_leaves_a_successful_answer_as_written() -> None:
     _record_export_event(factory.completed_ok(answer=answer, resume=token), token)
     _, events, _ = _SESSION_HISTORY[(0, "sess-1715b")]
     assert events[-1]["answer"] == answer
+
+
+def test_1739_export_lists_compactions_but_not_thinking() -> None:
+    """#1739: a finished compaction (``detail["compaction"]``) is in both
+    formats, once; thinking and every other ``note`` stays out of Markdown."""
+    import json
+
+    from untether.events import EventFactory
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+
+    _reset()
+    factory = EventFactory(engine="codex")
+    token = ResumeToken(engine="codex", value="sess-1739")
+    row = {"action_id": "claude.compaction.1", "kind": "note"}
+    done = "🗜️ Context compacted"
+    events_in = [
+        factory.started(token, title="codex"),
+        factory.action_completed(
+            action_id="t1", kind="note", title="private thought", ok=True
+        ),
+        factory.action_started(**row, title="🗜️ Compacting context…"),
+        # Claude closes the row twice: the plain title, then the token counts.
+        factory.action_completed(**row, title=done, ok=True),
+        factory.action_completed(
+            **row,
+            title=f"{done} · 182k → 41k tokens (auto)",
+            ok=True,
+            detail={"compaction": True},
+        ),
+        # agy's compaction has no row on the card, so none here either.
+        factory.action_completed(
+            action_id="agy1",
+            kind="telemetry",
+            title="agy compaction",
+            ok=True,
+            detail={"compaction": True},
+        ),
+    ]
+    for evt in events_in:
+        _record_export_event(evt, token)
+
+    _, events, usage = _SESSION_HISTORY[(0, "sess-1739")]
+    md = _format_export_markdown("sess-1739", events, usage)
+    assert f"- ✓ {done} · 182k → 41k tokens (auto)" in md.splitlines()
+    assert md.count("Context compacted") == 1
+    assert "Compacting context" not in md
+    assert "private thought" not in md
+    assert "agy compaction" not in md
+
+    exported = json.loads(_format_export_json("sess-1739", events, usage))["events"]
+    flagged = [e["action"] for e in exported if e.get("action", {}).get("compaction")]
+    assert [a["title"] for a in flagged] == [f"{done} · 182k → 41k tokens (auto)"]
+
+
+def test_1739_claude_and_pi_compaction_rows_reach_the_export() -> None:
+    """The rows those runners emit, through the real recorder."""
+    from tests.test_claude_compaction import _replay
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+    from untether.runners.pi import PiStreamState, translate_pi_event
+    from untether.schemas import pi as pi_schema
+
+    pi = PiStreamState(resume=ResumeToken(engine="pi", value="s"))
+    pi_events = [
+        out
+        for raw in (
+            pi_schema.CompactionStart(reason="threshold"),
+            pi_schema.CompactionEnd(result={"tokensBefore": 1200}),
+        )
+        for out in translate_pi_event(raw, title="pi", meta=None, state=pi)
+    ]
+    _, claude_events = _replay("claude_compaction_2.1.285.jsonl", live=True)
+    for engine, events_in, title in (
+        ("claude", claude_events, "🗜️ Context compacted · 51k → 2.2k tokens (manual)"),
+        ("pi", pi_events, "context compacted (1,200 tokens)"),
+    ):
+        _reset()
+        token = ResumeToken(engine=engine, value="sess-1739b")
+        for evt in events_in:
+            _record_export_event(evt, token)
+        _, events, usage = _SESSION_HISTORY[(0, "sess-1739b")]
+        lines = _format_export_markdown("sess-1739b", events, usage).splitlines()
+        assert [x for x in lines if "compact" in x.lower()] == [f"- ✓ {title}"]

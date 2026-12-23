@@ -6,9 +6,9 @@ lifecycle timers shrunk to fractions of a second.
 
 from __future__ import annotations
 
-import math
 import os
 import time
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -450,7 +450,11 @@ async def test_idle_close_overrunning_grace_exits_on_sigint(
 
     _settings(monkeypatch)
     with capture_logs() as logs:
-        runner, events = await _run("ignore_eof")
+        # #1642: the wait ends when the CLI exits. A CLI that SIGINT stops
+        # never uses up this grace, however slowly the host lets it exit.
+        runner, events = await _run(
+            "ignore_eof", timeout=60, timings={"_live_close_sigint_grace_s": 30.0}
+        )
     assert isinstance(events[-1], CompletedEvent)
     assert runner.current_stream.sigterm_sent is False
     assert not quarantine.is_quarantined("claude", SID)
@@ -1183,30 +1187,25 @@ async def test_829_silent_agent_still_closes_at_max_hold(
 
 
 async def test_829_close_is_timed_from_the_last_progress(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """F on rc14: progress for 1 s, then silence — the 0.5 s hold counts from
     the last frame, not from the result."""
     from structlog.testing import capture_logs
 
-    marker = tmp_path / "last_progress"
     _settings(monkeypatch, post_result_bg_max_hold=0.5)
-    _progress_env(
-        progress_s=0.1, progress_for_s=1.0, progress_then="silent", marker_file=marker
-    )
-    clock = _CloseClock()
+    _progress_env(progress_s=0.1, progress_for_s=1.0, progress_then="silent")
     with capture_logs() as logs:
-        runner, _ = await _run("bg_agent_progressing", on_event=clock.on_event)
+        runner, _ = await _run("bg_agent_progressing")
     assert _engine_state(runner).live_close_reason == "max_hold"
-    _, closed_at = clock.first("closing")
-    last_progress = float(marker.read_text())
-    # #1376: cross-process clocks; the authoritative floor is Untether's own
-    # ``last_progress_age_s`` below.
-    assert 0.4 <= closed_at - last_progress < 1.2
-    assert clock.result_at is not None and closed_at - clock.result_at >= 1.3
-    closes = _events(logs, "claude.live_session.stdin_closed")
-    assert closes[0]["reason"] == "max_hold"
-    assert closes[0]["last_progress_age_s"] >= 0.5
+    rearmed = _events(logs, "claude.live_session.hold_rearmed")
+    assert rearmed and {e["source"] for e in rearmed} == {"task_progress"}
+    # #1376, #1642: Untether's own clock only. Timed from the result, the close
+    # would come 0.1 s after a frame. The fake CLI's clock can't say so: on a
+    # slow host its frames come late, and closing early is then right.
+    (closed,) = _events(logs, "claude.live_session.stdin_closed")
+    assert closed["reason"] == "max_hold"
+    assert closed["last_progress_age_s"] >= 0.5
 
 
 async def test_829_kill_switch_restores_turn_based_hold(
@@ -1287,35 +1286,37 @@ async def test_829_printing_background_bash_rearms_once_per_window(
     grows — checked only when the hold would expire, one re-arm per window."""
     from structlog.testing import capture_logs
 
-    marker = tmp_path / "last_write"
+    # #1642: the command "prints" when the runner looks at its file, so each
+    # of the first ``windows`` looks finds a new write and the next finds none.
+    # A command printing on its own timer lost that race on a slow host.
+    windows = 3
+    output = tmp_path / "b1.output"
+    looks: list[float] = []
+    real_mtimes = claude_mod._output_file_mtimes
+
+    def printing_mtimes(paths: list[str]) -> dict[str, float]:
+        looks.append(time.time())
+        if len(looks) <= windows:
+            with output.open("a") as fh:
+                fh.write("tick\n")
+        return real_mtimes(paths)
+
+    monkeypatch.setattr(claude_mod, "_output_file_mtimes", printing_mtimes)
     _settings(monkeypatch, post_result_bg_max_hold=0.5)
-    _progress_env(
-        progress_s=0.1,
-        progress_for_s=2.0,
-        marker_file=marker,
-        output_file=tmp_path / "b1.output",
-    )
-    clock = _CloseClock()
+    _progress_env(progress_for_s=0, output_file=output)
     with capture_logs() as logs:
-        runner, _ = await _run("bg_bash_printing", on_event=clock.on_event)
+        runner, _ = await _run("bg_bash_printing")
     state = _engine_state(runner)
     assert state.live_close_reason == "max_hold"
-    assert state.bg_output_files == {"toolu_bg": str(tmp_path / "b1.output")}
-    _, closed_at = clock.first("closing")
-    assert clock.result_at is not None and closed_at - clock.result_at >= 2.0
-    assert 0.4 <= closed_at - float(marker.read_text()) < 1.3
+    assert state.bg_output_files == {"toolu_bg": str(output)}
     rearmed = _events(logs, "claude.live_session.hold_rearmed")
-    assert rearmed and {e["source"] for e in rearmed} == {"bash_output"}
-    # At most one re-arm per 0.5 s window (less the 0.1 s write interval):
-    # ~4 while it prints, plus the one on the last write before the close.
-    # #959: an unchanged file no longer re-arms on later polls (see
-    # test_959_unchanged_output_file_maps_to_the_same_activity_time); a slow
-    # runner can still stretch the printing, so bound by its measured span.
-    print_span = float(marker.read_text()) - clock.result_at
-    assert 2 <= len(rearmed) <= max(6, math.ceil(print_span / 0.4) + 1), rearmed
-    # Re-armed to a write newer than the previous re-arm: never older than
-    # one hold (+ a poll), or the check ran on a stale mtime.
-    assert all(e["activity_age_s"] < 0.7 for e in rearmed), rearmed
+    assert [e["source"] for e in rearmed] == ["bash_output"] * windows
+    # The look that finds no new write closes at once: it never re-arms on the
+    # same write (#959), and no look came before a whole hold had passed since
+    # the last write (less the file clock's few milliseconds).
+    assert len(looks) == windows + 1
+    gaps = [b - a for a, b in pairwise(looks)]
+    assert all(gap >= 0.45 for gap in gaps), gaps
 
 
 async def test_829_silent_background_bash_still_closes(

@@ -318,21 +318,23 @@ _DENIED_FAMILY: dict[str, frozenset[str]] = {
     "read_file": _FILE_TOOLS,
     "write_file": _FILE_TOOLS,
 }
+# #1741: agy also refuses protected files inside the project (``.env``,
+# ``.git``, ``.vscode``), and a denial doesn't say which case it was.
+_OUTSIDE_LABEL = "protected file or one outside the project"
 _DENIED_LABEL: dict[str, str] = {
     "command": "shell command",
     "unsandboxed": "shell command",
     "mcp": "MCP tool",
     "read_url": "web fetch",
     "execute_url": "browser action",
-    "read_file": "file outside the project",
-    "write_file": "file outside the project",
+    "read_file": _OUTSIDE_LABEL,
+    "write_file": _OUTSIDE_LABEL,
 }
 # #1073: in Plan first a refused write is plan mode itself (agy denies every
 # file change but the plan, inside the project too: the rc4 QA run's copy to
-# ``.untether-outbox/``). A refused read is still outside the project (the
-# QA ``ListDir`` was the project's parent); in-project reads go ahead.
+# ``.untether-outbox/``). A refused read is protected or outside the project
+# (the QA ``ListDir`` was the project's parent); other reads go ahead.
 _PLAN_WRITE_LABEL = "file change"
-_OUTSIDE_LABEL = "file outside the project"
 
 
 def _denied_label(action: str, mode: str | None) -> str:
@@ -534,8 +536,8 @@ _AGY_ENV_EXTRAS: tuple[str, ...] = (
 
 _MIN_AGY_VERSION: tuple[int, ...] = (1, 3, 1)
 # The newest agy the fixtures and drift notes were checked against (#1091,
-# #1156, #1160, #1209, #1272, #977).
-PROBED_CLI_VERSION = "1.5.18"
+# #1156, #1160, #1209, #1272, #977, #1742).
+PROBED_CLI_VERSION = "1.6.2"
 # #1472: the last agy seen compacting on a headless ``/compact`` (0.36.2rc6);
 # 1.5.25 hands it to the model instead.
 _LAST_HEADLESS_COMPACT_VERSION: tuple[int, ...] = (1, 5, 18)
@@ -1062,7 +1064,7 @@ def denial_paragraph(
 
 def _plan_denial_text(labels: list[str]) -> str:
     """#1073: a Plan first denial names what plan mode refused — a file
-    change anywhere (the plan is the only write), a file outside the project
+    change anywhere (the plan is the only write), a file it can't reach
     (as in Workspace) — rather than calling every file one outside."""
     others = [label for label in labels if label != _PLAN_WRITE_LABEL]
     parts = ["changing a file"] if _PLAN_WRITE_LABEL in labels else []
@@ -1072,7 +1074,9 @@ def _plan_denial_text(labels: list[str]) -> str:
     if _PLAN_WRITE_LABEL in labels:
         return f"{what} — Plan first doesn't change files until you approve the plan."
     if others == [_OUTSIDE_LABEL]:
-        return f"{what} — Plan first works only with the project's own files."
+        return (
+            f"{what} — Plan first works only with the project's own unprotected files."
+        )
     return (
         f"{what} — Plan first doesn't let it change anything until you approve a plan."
     )
@@ -1581,6 +1585,11 @@ class AntigravityStreamState:
     warm_proc: Any = None
     warm_lock: anyio.Lock = field(default_factory=anyio.Lock)
     warm_closing: str | None = None
+
+    @property
+    def being_killed(self) -> bool:
+        """Untether has decided to stop this process (#1737)."""
+        return self.kill_reason is not None or self.permission_refused
 
     # -- the bridge's live-session probes (#776 names; #977) -----------------
 
@@ -2928,7 +2937,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         payload = self.stdin_payload(prompt, None, state=state)
         assert payload is not None
         async with state.warm_lock:
-            if state.warm_closing:
+            if state.warm_closing or state.being_killed:
                 return "closed"
             # Before the write: agy's ``user_input`` step may come back first.
             state.warm_uuids.append(command_uuid)

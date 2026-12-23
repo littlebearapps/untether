@@ -16,7 +16,7 @@ switch transport without losing its session.
 
 | | |
 |---|---|
-| Tested against | codex-cli **0.179.0** for exec (2026-12-21, [#1695](https://github.com/littlebearapps/untether/issues/1695): flag snapshot re-taken, new `--subagents` / `--no-subagents` refused in `extra_args`, see the #209 row below; app-server subset unchanged, so the fixture stays on 0.177.3) and **0.177.3** for the app-server schema (2026-12-12, [#1664](https://github.com/littlebearapps/untether/issues/1664): flag snapshot re-taken, no new flags; fixture re-derived, additions only; earlier 0.174.0 for exec, [#1514](https://github.com/littlebearapps/untether/issues/1514), and 0.172.0 for the schema, [#1448](https://github.com/littlebearapps/untether/issues/1448)). 0.175.0 limits `-c` to legacy keys; the ones Untether sends (`model_reasoning_effort`, `web_search`, `notify`) are still accepted (exec flag snapshot `PROBED_CLI_VERSION` in `tests/test_codex_cli_schema_drift.py`; app-server schema `PROBED_APP_SERVER_VERSION` in `src/untether/schemas/codex_app_server.py`) |
+| Tested against | codex-cli **0.179.0** for exec (2026-12-21, [#1695](https://github.com/littlebearapps/untether/issues/1695): flag snapshot re-taken, new `--subagents` / `--no-subagents` refused in `extra_args`, see the #209 row below) and for the app-server schema (2026-12-23, [#1742](https://github.com/littlebearapps/untether/issues/1742): fixture re-derived, three added fields, nothing removed; earlier 0.177.3 for the schema, [#1664](https://github.com/littlebearapps/untether/issues/1664), 0.174.0 for exec, [#1514](https://github.com/littlebearapps/untether/issues/1514), and 0.172.0 for the schema, [#1448](https://github.com/littlebearapps/untether/issues/1448)). 0.175.0 limits `-c` to legacy keys; the ones Untether sends (`model_reasoning_effort`, `web_search`, `notify`) are still accepted (exec flag snapshot `PROBED_CLI_VERSION` in `tests/test_codex_cli_schema_drift.py`; app-server schema `PROBED_APP_SERVER_VERSION` in `src/untether/schemas/codex_app_server.py`) |
 
 ## Transports
 
@@ -96,7 +96,7 @@ that, never a version comparison, to decide whether a CLI can run the app-server
 - **Subset.** `runners/codex_app_server.schema_subset()` reduces both bundles to `{key: {tier, names}}`: a method's
   params (`params.*`) and response (`result.*`) property names, a type's properties, an enum's values. Anything in
   the stable bundle is `S`; anything only in the experimental bundle is `E`.
-- **Fixture.** `tests/fixtures/codex_app_server/schema-subset-0.177.3.json` (codex-cli 0.177.3, 2026-12-12, [#1664](https://github.com/littlebearapps/untether/issues/1664); [#1448](https://github.com/littlebearapps/untether/issues/1448) added `subAgentActivity` on 0.172.0), written
+- **Fixture.** `tests/fixtures/codex_app_server/schema-subset-0.179.0.json` (codex-cli 0.179.0, 2026-12-23, [#1742](https://github.com/littlebearapps/untether/issues/1742); [#1448](https://github.com/littlebearapps/untether/issues/1448) added `subAgentActivity` on 0.172.0), written
   by `scripts/codex_app_server_schema_subset.py`. `tests/test_codex_app_server_schema.py` (CI) checks the contract
   against it; `tests/test_codex_app_server_drift.py` (lba-1 only) regenerates both bundles from the installed CLI and
   fails when a fixture method, field, variant or enum value is removed or changes tier. The same file runs one

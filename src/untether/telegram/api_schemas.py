@@ -122,6 +122,8 @@ class CallbackQueryMessage(msgspec.Struct, forbid_unknown_fields=False):
     chat: Chat
     # #1029: when Telegram posted the message (0 if it is inaccessible).
     date: int | None = None
+    # #1738: a plan outline replies to its run's progress card.
+    reply_to_message: MessageReply | None = None
 
 
 class CallbackQuery(msgspec.Struct, forbid_unknown_fields=False):

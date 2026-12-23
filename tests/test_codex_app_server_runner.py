@@ -356,12 +356,16 @@ for line in sys.stdin:
                  "params": {"itemId": "i", "threadId": "t", "turnId": "u"}})
             log.write(sys.stdin.readline())
             log.flush()
+        if SC.get("close_stdin_after_init"):
+            # #1642: before the answer, so the client's next write always fails.
+            # Closed after it, a slow close let the write into the pipe, and the
+            # client then waited for an answer that never came.
+            os.close(0)
         out({"id": rid, "result": {"userAgent": "fake/0", "codexHome": "",
              "platformFamily": "unix", "platformOs": "linux"}})
         for n in SC.get("after_init", []):
             out(n)
         if SC.get("close_stdin_after_init"):
-            os.close(0)
             time.sleep(30)
         if SC.get("hang_after_init"):
             time.sleep(30)

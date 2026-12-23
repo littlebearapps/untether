@@ -295,6 +295,8 @@ async def test_interrupt_any_turn_needs_no_pending_request() -> None:
         assert await interrupt_pending_turn(sid, grace_s=0.05, any_turn=True) is False
         (call,) = fake_stdin.send.await_args_list
         assert json.loads(call.args[0])["request"] == {"subtype": "interrupt"}
+        # #1441: the close it leads to names the time limit, not an error.
+        assert _SESSION_BG_STATE[sid].interrupt_reason == "max_elapsed"
     finally:
         _SESSION_BG_STATE.pop(sid, None)
         _SESSION_STDIN.pop(sid, None)

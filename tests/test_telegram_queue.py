@@ -1,3 +1,4 @@
+import contextlib
 from typing import Any
 
 import anyio
@@ -577,6 +578,84 @@ async def test_928_bounded_multichunk_send_queues_remaining_chunks(
             await anyio.sleep(0.01)
     await anyio.sleep(0.05)  # nothing further (no duplicate) goes out
     assert texts == ["chunk 1", "chunk 2", "chunk 3"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["send", "edit"])
+async def test_1642_final_cancelled_before_it_is_queued_loses_no_part(
+    mode: str,
+) -> None:
+    """#1642: a delivery bound that had already run out when the final reached
+    the transport cut the first part's own queueing short, and only the parts
+    after it went out."""
+    from untether.telegram.bridge import TelegramTransport
+    from untether.transport import (
+        MessageRef,
+        RenderedMessage,
+        SendOptions,
+        message_kind,
+    )
+
+    bot = FakeBot()
+    sent: list[str] = []
+    original_send = bot.send_message
+
+    async def recording_send(chat_id: int, text: str, **kwargs: Any):
+        sent.append(text)
+        return await original_send(chat_id, text, **kwargs)
+
+    bot.send_message = recording_send  # type: ignore[method-assign]
+    client = TelegramClient(client=bot, private_chat_rps=0.0, group_chat_rps=0.0)
+    transport = TelegramTransport(client)
+    await client.send_message(chat_id=1, text="warm-up")  # starts the outbox
+    ref = MessageRef(channel_id=1, message_id=7)
+    message = RenderedMessage(
+        text="chunk 1", extra={"followups": [RenderedMessage(text="chunk 2")]}
+    )
+
+    with anyio.CancelScope() as scope, message_kind("final"):
+        scope.cancel()
+        with contextlib.suppress(anyio.get_cancelled_exc_class()):
+            await anyio.lowlevel.checkpoint()  # delivered: from here every await raises
+        if mode == "send":
+            await transport.send(
+                channel_id=1, message=message, options=SendOptions(replace=ref)
+            )
+        else:
+            await transport.edit(ref=ref, message=message)
+    assert scope.cancelled_caught
+
+    with anyio.fail_after(10):
+        await client.flush_outbox()
+        await anyio.wait_all_tasks_blocked()
+    assert sorted([*sent, *bot.edit_calls]) == ["chunk 1", "chunk 2", "warm-up"]
+
+
+@pytest.mark.anyio
+async def test_1642_final_cancelled_after_close_is_kept_whole() -> None:
+    """#1642: the same cut at shutdown, once the outbox is closed: every part
+    is kept for redelivery (#1286), the first one too."""
+    from untether.telegram.bridge import TelegramTransport
+    from untether.transport import RenderedMessage, message_kind
+
+    client = TelegramClient(client=FakeBot(), private_chat_rps=0.0, group_chat_rps=0.0)
+    transport = TelegramTransport(client)
+    await client.send_message(chat_id=1, text="warm-up")  # starts the outbox
+    await client.close()
+    message = RenderedMessage(
+        text="chunk 1", extra={"followups": [RenderedMessage(text="chunk 2")]}
+    )
+
+    with anyio.CancelScope() as scope, message_kind("final"):
+        scope.cancel()
+        await transport.send(channel_id=1, message=message)
+
+    kept = [
+        chunk["text"]
+        for entry in transport.pending_finals._entries.values()
+        for chunk in entry["chunks"]
+    ]
+    assert kept == ["chunk 1", "chunk 2"]
 
 
 @pytest.mark.anyio
