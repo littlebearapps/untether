@@ -127,8 +127,8 @@ command (for example a 1500-word essay), because Workspace blocks shell loops.
 > **Antigravity in Workspace (0.36.1rc1):** Workspace runs use Untether's no-shell agent ([#1037](https://github.com/littlebearapps/untether/issues/1037)), so `agy`
 > answers with its file tools. **U4:** `agy` has no rename or delete file tool in this mode, so it copies the file to
 > the new name and leaves the original; that is the expected result. A conversation keeps the agent it started
-> with: after switching a chat between Workspace and Full access, send `/new` before the next row. **U2:** agy 1.5
-> Workspace has no folder-list tool, so expect one read action; that is by design.
+> with: after switching a chat between Workspace and Full access, send `/new` before the next row. **U2:** Workspace
+> on agy 1.5 and later has no folder-list tool, so expect one read action; that is by design.
 
 | # | Test | What to send | What to verify | Catches |
 |---|------|-------------|----------------|---------|
@@ -2063,7 +2063,7 @@ R362-1274 runs on the **`untether-dev-ws`** forum instance (supergroup `-1003669
 
 ### Antigravity (#1272)
 
-Run on agy 1.5.x (note `agy_version` from AG-1's `antigravity.session.started`). Clean git tree in the test project first; restore the mode with `/config` → Permission mode → Clear override, then `/new`.
+Run on agy 1.5 or later (note `agy_version` from AG-1's `antigravity.session.started`). Clean git tree in the test project first; restore the mode with `/config` → Permission mode → Clear override, then `/new`.
 
 | ID | Steps | Expected in Telegram | Expected log signature |
 |---|---|---|---|
@@ -2132,7 +2132,7 @@ Use a dummy config, never the real one with `--show-secrets`.
 | ID | Steps | Expected in Telegram | Expected log signature |
 |---|---|---|---|
 | R362-1375 Stop hook keeps the answer (Claude) | Add a project Stop hook to `test-projects/test-claude/.claude/settings.local.json` that returns `additionalContext` once (a marker file stops it firing twice), e.g. "Also say BOARD UPDATED". `/new`, `What is 17*23?`. Repeat once as a live-session follow-up, then remove the hook and run once more | The final shows `17 × 23 = 391`, a blank line, then the follow-up (`BOARD UPDATED`); the follow-up turn does the same; the hook-free run is unchanged. If Claude restates the answer itself, nothing is prepended | `claude.stop_hook.answer_kept` on the hook runs only |
-| R362-1368 Workspace on agy 1.5 (Antigravity) | Workspace mode, `/new`, `List the files in this project, then read README.md` | The final says Workspace has no tool to list or search, quotes the README, and points to Full access then `/new` | a `read_file` tool row; no unknown-tool or tool-name-conflict error |
+| R362-1368 Workspace on agy 1.5 and later (Antigravity) | Workspace mode, `/new`, `List the files in this project, then read README.md` | The final says Workspace has no tool to list or search, quotes the README, and points to Full access then `/new` | a `read_file` tool row; no unknown-tool or tool-name-conflict error |
 | R362-1365 captioned upload (Claude) | Send a small text file with the caption `Summarise this file` | The file is saved and the caption runs as the prompt. The outage path (getFile timeout, then "the message wasn't sent") is unit-only: `test_1365_*` | no `failed to fetch file metadata` |
 | R362-1373 unreadable prefs file | `/planmode on` in a test chat; `chmod 000` the dev chat-prefs file and `touch` it; `/planmode show`, then `/planmode off`; `chmod 600` it and restore the mode | `show` still shows the saved override; `off` replies "error: couldn't save this setting: the chat settings file can't be read right now, so nothing changed." | `command.failed` at **warning**, no traceback |
 | R362-1369 `/model clear` on a resumed thread (Codex app-server) | `transport = "app-server"`. `/model set gpt-nonexistent`, `Reply OK` (fails with the model-not-found hint), `/model clear`, `Reply OK` (no `/new`) | The hint names `/new`; the second `Reply OK` answers on the same thread | `runner.completed ok=True model=<Codex config model>` |
