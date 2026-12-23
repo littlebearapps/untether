@@ -8,6 +8,8 @@
 
 ### fixes
 
+- **fix(codex):** show Follow-up in `/config` for app-server chats before an override is set [#1730](https://github.com/littlebearapps/untether/issues/1730)
+
 - **fix(codex, antigravity):** `/continue` sent while the chat's last session was still open no longer fails on Codex's app-server transport with "already has an active writer", or runs two Antigravity processes on one conversation. It now waits for the old process to exit first, usually under 3 seconds, and `/cancel` or `/new` can still drop it meanwhile [#1733](https://github.com/littlebearapps/untether/issues/1733)
 - **fix(claude, antigravity):** `/new` sent just after an answer now also stops a queued follow-up that had already been handed to the open session but hadn't started. It used to run anyway, tools included, and post its answer after the reset. The same goes for `/new` sent while a `/cancel` is still closing the session. Its card now shows the same 🗑️ notice as other dropped messages, and an answer that is already being sent is still delivered (after a `/cancel` too) [#1732](https://github.com/littlebearapps/untether/issues/1732)
 - **fix(telegram):** a long answer no longer loses a part when sending it takes longer than a minute. If the time limit ran out just before a part was queued, that part was dropped and only the later ones arrived; the same could happen to an answer still being sent while Untether was shutting down. The tests that failed on a busy host now wait for events or use a controlled clock [#1642](https://github.com/littlebearapps/untether/issues/1642)
