@@ -751,3 +751,27 @@ def test_extra_question_options_are_bounded_and_counted() -> None:
     assert "option-4" in title and "option-19" in title
     assert "option-20" not in title
     assert ", … (type your answer)" in title
+
+
+def test_extra_options_fit_long_multi_question_html_card() -> None:
+    from untether.interactive.questions import AskQuestionState, format_question_message
+
+    (question,) = gate_server.normalise_questions(
+        {"questions": [{"question": "Q" * 3200, "options": ["A" * 60] * 20}]}
+    )
+    flow = AskQuestionState(
+        request_id="test",
+        channel_id=CHAT,
+        questions=[{"question": "first"}, question],
+        current_index=1,
+    )
+    card = format_question_message(flow, escape_html=True)
+    assert len(card.encode("utf-16-le")) // 2 <= 3500
+    assert card.startswith("❓ Question 2 of 2: ")
+    assert "+16 more:" in card and "(type your answer)" in card
+
+    question["question"] = "<&😀" * 2000
+    card = format_question_message(flow, escape_html=True)
+    assert len(card.encode("utf-16-le")) // 2 <= 3500
+    assert "&lt;" in card and "&amp;" in card
+    assert "(type your answer)" in card
