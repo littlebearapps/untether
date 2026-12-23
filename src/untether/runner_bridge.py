@@ -2159,6 +2159,9 @@ def _record_export_event(
                 # so secrets are masked on every row, whatever its outcome.
                 "title": redact_error_secrets(evt.action.title),
             }
+            if (evt.action.detail or {}).get("compaction") is True:
+                # #1739: tells the finished compaction from thinking notes.
+                event_dict["action"]["compaction"] = True
         elif isinstance(evt, CompletedEvent):
             event_dict["ok"] = evt.ok
             event_dict["answer"] = _export_answer(evt.answer, ok=evt.ok)

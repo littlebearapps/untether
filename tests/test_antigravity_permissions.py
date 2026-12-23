@@ -452,24 +452,28 @@ def test_plan_first_read_denial_stays_outside_the_project() -> None:
     )
     events, _ = _replay(lines, options=EngineRunOptions(permission_mode="plan"))
     titles = [e.action.title for e in _done_actions(events)]
-    assert "⚠️ Blocked: file outside the project (ListDir)" in titles
+    assert "⚠️ Blocked: protected file or one outside the project (ListDir)" in titles
     answer = _completed(events).answer
     assert (
-        "⚠️ Antigravity was blocked from using a file outside the project —"
-        " Plan first works only with the project's own files." in answer
+        "⚠️ Antigravity was blocked from using a protected file or one outside the project —"
+        " Plan first works only with the project's own unprotected files." in answer
     )
 
 
-def test_workspace_write_denial_wording_unchanged() -> None:
+def test_workspace_write_denial_covers_protected_project_files() -> None:
+    """#1741: agy also refuses ``.vscode/x.json`` inside the project, and the
+    denial doesn't say which case it was."""
     lines = _with_result(
         _lines("ok"),
         denied_actions=[{"action": "write_file", "display_name": "WriteToFile"}],
     )
     events, _ = _replay(lines)
     titles = [e.action.title for e in _done_actions(events)]
-    assert "⚠️ Blocked: file outside the project (WriteToFile)" in titles
     assert (
-        "\n\n⚠️ Antigravity was blocked from using a file outside the project —"
+        "⚠️ Blocked: protected file or one outside the project (WriteToFile)" in titles
+    )
+    assert (
+        "\n\n⚠️ Antigravity was blocked from using a protected file or one outside the project —"
         " headless runs can't ask for approval" in _completed(events).answer
     )
 

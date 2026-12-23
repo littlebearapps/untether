@@ -938,7 +938,7 @@ Mirror the existing `CodexRunner` tests patterns.
 
 ---
 
-## Implementation checklist (v0.3.0)
+## Implementation checklist
 
 * [x] Export `BACKEND = EngineBackend(...)` from `src/untether/runners/claude.py`.
 * [x] Add `src/untether/runners/claude.py` implementing the `Runner` protocol.

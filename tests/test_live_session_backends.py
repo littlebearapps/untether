@@ -344,6 +344,7 @@ def test_idle_counts_include_agy(monkeypatch: pytest.MonkeyPatch) -> None:
     state = SimpleNamespace(
         session_id=SID,
         warm_closing=None,
+        being_killed=False,
         warm_proc=proc,
         warm_turns=1,
         warm_turn_open=False,

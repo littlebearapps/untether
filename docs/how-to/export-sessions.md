@@ -14,7 +14,7 @@ Untether replies with the full transcript attached as a Markdown file (`untether
 
 - **Usage** — cost, turns and duration (or token counts when the engine reports no cost), labelled `last run` or, for Codex, `thread total` ([#859](https://github.com/littlebearapps/untether/issues/859)). For Antigravity each figure names its own scope, e.g. `38.4s (last run) · 24263 in / 303 out tokens (thread total)` ([#1158](https://github.com/littlebearapps/untether/issues/1158))
 - **Engine and model**
-- **Action timeline** — each tool call with status and title
+- **Action timeline** — each tool call with status and title, plus a line where the agent compacted its context (Claude Code, Codex on app-server and Pi). Thinking and other notes are left out
 - **Final answer** — the agent's full response text for each run
 - **Later turns** — in a Claude live session, each follow-up you sent into it and each 🔔 background wake turn, under its own `## Turn N (follow-up)` / `## Turn N (background task finished)` heading with its actions and answer
 

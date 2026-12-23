@@ -14,6 +14,7 @@ from ...runner_bridge import (
 from ...scheduler import ThreadJob, ThreadScheduler
 from ...transport import MessageRef, message_kind
 from .. import arrival_order, first_start
+from ..tap_guard import just_tapped
 from ..topics import _norm_thread, thread_filter_for, thread_scope_label
 from ..types import TelegramCallbackQuery, TelegramIncomingMessage
 from .reply import make_reply
@@ -56,6 +57,11 @@ def _claim_cancel(chat_id: int, message_id: int) -> bool:
         return False
     _RECENT_CANCELS[key] = now
     return True
+
+
+JUST_TAPPED_TOAST = (
+    "not cancelled: another button was just tapped. Tap cancel again to stop the run."
+)
 
 
 def _drop_first_start_waiters(chat_id: int, task: RunningTask) -> int:
@@ -383,6 +389,17 @@ async def handle_callback_cancel(
         await cfg.bot.answer_callback_query(
             callback_query_id=query.callback_query_id,
             text="nothing is currently running for that message.",
+        )
+        return
+    if just_tapped(query.chat_id, query.message_id):
+        logger.info(
+            "cancel.ignored_after_tap",
+            chat_id=query.chat_id,
+            progress_message_id=query.message_id,
+        )
+        await cfg.bot.answer_callback_query(
+            callback_query_id=query.callback_query_id,
+            text=JUST_TAPPED_TOAST,
         )
         return
     if not _claim_cancel(query.chat_id, query.message_id):

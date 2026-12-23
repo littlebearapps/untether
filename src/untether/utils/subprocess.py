@@ -5,6 +5,7 @@ import os
 import shutil
 import signal
 import sys
+import weakref
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
@@ -341,6 +342,17 @@ def live_engine_subprocess_count() -> int:
     return _LIVE_ENGINE_SUBPROCESSES
 
 
+# #1744: processes whose ``subprocess.exit`` line is out already.
+_EXIT_LOGGED: weakref.WeakSet[Process] = weakref.WeakSet()
+
+
+def log_process_exit(proc: Process, rc: int, log: Any) -> None:
+    """The caller's own ``subprocess.exit`` line inside
+    :func:`manage_subprocess`, whose teardown then doesn't log a second."""
+    _EXIT_LOGGED.add(proc)
+    log.info("subprocess.exit", pid=proc.pid, rc=rc)
+
+
 @asynccontextmanager
 async def manage_subprocess(
     cmd: Sequence[str],
@@ -354,8 +366,9 @@ async def manage_subprocess(
     """Ensure subprocesses receive SIGTERM, then SIGKILL after a 10s timeout.
 
     ``log_teardown_exit`` (#1062): log ``subprocess.exit`` (``reason=
-    "teardown"``) for a process this context stopped itself, for a caller
-    whose own exit line is skipped when its run is cancelled.
+    "teardown"``) when the caller hasn't (:func:`log_process_exit`), however
+    its body ended: a cancel, or a run closed at a ``yield``, which arrives
+    here as a group of ``GeneratorExit`` (#1744).
 
     ``reap_orphans`` (#590, ``[watchdog] reap_orphans``): after the leader
     has exited — including clean rc=0 — sweep surviving process-group
@@ -369,38 +382,26 @@ async def manage_subprocess(
         kwargs.setdefault("start_new_session", True)
     proc = await anyio.open_process(cmd, **kwargs)
     _incr_live_engine_subprocesses(1)
-    cancelled = False
     try:
         yield proc
-    except anyio.get_cancelled_exc_class():
-        cancelled = True
-        raise
     finally:
         _incr_live_engine_subprocesses(-1)
-        if proc.returncode is not None and cancelled and log_teardown_exit:
-            # A cancel after the process exited skips the caller's exit line too.
+        killed = False
+        if proc.returncode is None:
+            with anyio.CancelScope(shield=True):
+                terminate_process(proc)
+                killed = await wait_for_process(proc, timeout=10.0)
+                if killed:
+                    kill_process(proc)
+                    await proc.wait()
+        if log_teardown_exit and proc not in _EXIT_LOGGED:
             logger.info(
                 "subprocess.exit",
                 pid=proc.pid,
                 rc=proc.returncode,
                 reason="teardown",
-                killed=False,
+                killed=killed,
             )
-        elif proc.returncode is None:
-            with anyio.CancelScope(shield=True):
-                terminate_process(proc)
-                timed_out = await wait_for_process(proc, timeout=10.0)
-                if timed_out:
-                    kill_process(proc)
-                    await proc.wait()
-            if log_teardown_exit:
-                logger.info(
-                    "subprocess.exit",
-                    pid=proc.pid,
-                    rc=proc.returncode,
-                    reason="teardown",
-                    killed=timed_out,
-                )
         # #590: the leader is dead — reap group survivors (leaked MCP
         # children etc.) before releasing the transport.
         if reap_orphans:

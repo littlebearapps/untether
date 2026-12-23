@@ -95,15 +95,20 @@ async def test_manage_subprocess_logs_exit_when_torn_down() -> None:
 
 
 @pytest.mark.anyio
-async def test_manage_subprocess_logs_no_teardown_exit_after_a_clean_exit() -> None:
+async def test_manage_subprocess_leaves_the_exit_line_to_a_caller_that_logged_it() -> (
+    None
+):
     import structlog.testing
 
     with structlog.testing.capture_logs() as logs:
         async with subprocess_utils.manage_subprocess(
             [sys.executable, "-c", "pass"], log_teardown_exit=True
         ) as proc:
-            await proc.wait()
-    assert [e for e in logs if e["event"] == "subprocess.exit"] == []
+            subprocess_utils.log_process_exit(
+                proc, await proc.wait(), subprocess_utils.logger
+            )
+    (exit_line,) = [e for e in logs if e["event"] == "subprocess.exit"]
+    assert exit_line["rc"] == 0 and "reason" not in exit_line
 
 
 @pytest.mark.anyio

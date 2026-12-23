@@ -97,7 +97,7 @@ account email in `/usage` or `/stats auth`.
 - [ ] `antigravity-permission-mode.jpg` — `/config` → Permission mode on a host **without** the plugin: Workspace / Full access / 🔒 Ask me — set up / Plan first, the 🔐 Telegram approvals button and the "send /new" warning line. (`how-to/antigravity.md`)
 - [ ] `antigravity-full-access-toast.jpg` — The toast after picking Full access: "Permission mode: full access — send /new if you're switching from Workspace or Plan first (not from Ask me)". (`how-to/antigravity.md`)
 - [ ] `antigravity-ask-me-card.jpg` — An Ask me approval card for `$ git status` with ✅ Approve / ❌ Deny / ✅ Always allow this command here. (`how-to/antigravity.md`)
-- [ ] `antigravity-blocked-outside-project.jpg` — A Workspace run with a "⚠️ Blocked: file outside the project" row and the blocked notice at the end of the reply. (`how-to/antigravity.md`)
+- [ ] `antigravity-blocked-outside-project.jpg` — A Workspace run with a "⚠️ Blocked: protected file or one outside the project" row and the blocked notice at the end of the reply. (`how-to/antigravity.md`)
 - [ ] `antigravity-question-card.jpg` — An Antigravity `ask_question` card with option buttons and Other (type reply), with the progress row above it. (`how-to/antigravity.md`)
 - [ ] `antigravity-agy-gate-status.jpg` — Terminal output of `untether agy-gate status --project <folder>` with the plugin installed and loaded (crop the home-folder path). (`how-to/antigravity.md`)
 - [ ] `antigravity-effort-limited.jpg` — `/config` → Effort in a chat whose model is set without an effort suffix, showing only the levels that model accepts. (`how-to/antigravity.md`)

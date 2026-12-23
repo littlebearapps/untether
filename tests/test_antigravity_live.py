@@ -523,7 +523,8 @@ from types import SimpleNamespace  # noqa: E402
 
 from untether.antigravity import live as agy_live  # noqa: E402
 from untether.live_followup import inject_live_followup  # noqa: E402
-from untether.scheduler import ThreadJob  # noqa: E402
+from untether.scheduler import ThreadJob, ThreadScheduler  # noqa: E402
+from untether.transport import MessageRef  # noqa: E402
 
 BACKEND = live_sessions.live_backend("antigravity")
 TOKEN = ResumeToken(engine="antigravity", value=CID)
@@ -1036,3 +1037,139 @@ async def test_direct_close_still_escalates_after_the_exit_grace() -> None:
         agy_live._ENTRIES.remove(entry)
     assert proc.terminated == 1 and entry.escalated
     assert len(_ev(logs, "antigravity.live_session.close_escalated")) == 1
+
+
+# ── a follow-up queued during the first turn (#1737) ─────────────────────────
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ends", ["answer", "new", "card_cancel", "run_cancel"])
+async def test_1737_followup_queued_during_the_first_turn(
+    project: Path,  # noqa: F811
+    warm: Path,
+    fast: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ends: str,
+) -> None:
+    """The scheduler's worker offers the message once, then holds it until the
+    process exits: refused during turn 1, it waited out the idle grace. It is
+    written as soon as the turn ends; ``/new`` and a cancel on its queued card
+    drop it, and a cancelled run leaves it to resume (#1717, #1732)."""
+    switch_on(monkeypatch, tmp_path)
+    # Longer than the test: only the hand-over can deliver the message.
+    monkeypatch.setattr(agy_live, "_live_settings", lambda: (60.0, 14400.0))
+    go = tmp_path / "go"
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_GO", str(go))
+    lines = (FIXTURES / "warm_two_turns.script").read_text().splitlines()
+    first_result = next(i for i, line in enumerate(lines) if '"event":"result"' in line)
+    lines.insert(first_result, "wait_go:")
+    script = tmp_path / "gated.script"
+    script.write_text("\n".join(lines))
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCRIPT", str(script))
+
+    resumed: list[str] = []
+
+    async def run_job(job: ThreadJob) -> None:
+        resumed.append(job.text)
+
+    run = WarmRun(_runner())
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tg:
+            scheduler = ThreadScheduler(
+                task_group=tg, run_job=run_job, inject_job=inject_live_followup
+            )
+            tg.start_soon(run.consume, "ONE")
+            await run.until(lambda e: isinstance(e, StartedEvent))
+            await scheduler.note_thread_known(TOKEN, run.done)
+            card = MessageRef(channel_id=1, message_id=3)
+            await scheduler.enqueue_resume(1, 2, "TWO", TOKEN, progress_ref=card)
+            await anyio.sleep(0.2)
+            assert _stdin_lines(warm) == ["ONE"]  # never written mid-turn
+            assert BACKEND is not None and BACKEND.linger_info(CID) == (False, 0)
+            if ends == "new":
+                assert [j.text for j in scheduler.drop_for_new(1)] == ["TWO"]
+            elif ends == "card_cancel":
+                assert await scheduler.cancel_queued(1, 3) is not None
+            elif ends == "run_cancel":
+                await BACKEND.close_steer_window(CID, "cancel")
+                run.scope.cancel()
+                await run.done.wait()
+            go.touch()
+            if ends == "answer":
+                await run.until(_turn("completed", 2))
+            elif ends != "run_cancel":
+                await run.until(_is_completed)
+                await anyio.sleep(0.2)
+            await BACKEND.close(CID, "test")
+            await run.done.wait()
+
+    assert _stdin_lines(warm) == (["ONE", "TWO"] if ends == "answer" else ["ONE"])
+    assert resumed == (["TWO"] if ends == "run_cancel" else [])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("queued", ["before_the_kill", "after_the_kill"])
+async def test_1737_followup_is_not_written_to_a_dying_process(
+    project: Path,  # noqa: F811
+    warm: Path,
+    fast: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    queued: str,
+) -> None:
+    """A quota line makes Untether stop agy, which ignores SIGTERM and still
+    prints its result, so it looks idle until the SIGKILL. The message must
+    resume afterwards, not be lost with the process."""
+    switch_on(monkeypatch, tmp_path)
+    monkeypatch.setattr(agy_live, "_live_settings", lambda: (60.0, 14400.0))
+    go = tmp_path / "go"
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_GO", str(go))
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_IGNORE_TERM", "1")
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_TIME_SCALE", "1")
+    lines = [
+        line
+        for line in (FIXTURES / "warm_two_turns.script").read_text().splitlines()
+        if not line.startswith("sleep:")
+    ]
+    first_result = next(i for i, line in enumerate(lines) if '"event":"result"' in line)
+    lines[first_result] = lines[first_result].replace('"SUCCESS"', '"ERROR"', 1)
+    lines[first_result:first_result] = [
+        "wait_go:",
+        "err:Individual quota reached for gemini-3.8-flash, retrying in 30s",
+        "sleep:0.5",
+    ]
+    script = tmp_path / "dying.script"
+    script.write_text("\n".join(lines))
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCRIPT", str(script))
+
+    resumed: list[str] = []
+
+    async def run_job(job: ThreadJob) -> None:
+        resumed.append(job.text)
+
+    run = WarmRun(_runner())
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tg:
+            scheduler = ThreadScheduler(
+                task_group=tg, run_job=run_job, inject_job=inject_live_followup
+            )
+            tg.start_soon(run.consume, "ONE")
+            await run.until(lambda e: isinstance(e, StartedEvent))
+            await scheduler.note_thread_known(TOKEN, run.done)
+            entry = agy_live.entry(CID)
+            assert entry is not None
+            if queued == "before_the_kill":
+                await scheduler.enqueue_resume(1, 2, "TWO", TOKEN)
+                await anyio.sleep(0.2)
+            go.touch()
+            while entry.state.kill_reason is None:
+                await anyio.sleep(0.01)
+            if queued == "after_the_kill":
+                await scheduler.enqueue_resume(1, 2, "TWO", TOKEN)
+            await run.done.wait()
+            while not resumed:
+                await anyio.sleep(0.01)
+
+    assert _stdin_lines(warm) == ["ONE"]
+    assert resumed == ["TWO"]

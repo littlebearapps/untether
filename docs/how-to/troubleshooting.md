@@ -238,7 +238,7 @@ The chat is in **Workspace** mode, which has no shell, web or MCP tools: the com
 
 **Symptoms:** a `⚠️ Blocked: …` row, and the reply ends with "headless runs can't ask for approval, so it stopped there. To allow it: /config → Permission mode → Full access, then /new."
 
-- **A file outside the project.** Workspace only reaches the project. Switch to **Full access** in `/config` → **Permission mode**, then send `/new`.
+- **A protected file or one outside the project.** Workspace only reaches the project, and agy protects some files inside it too (such as `.env`, `.git` and `.vscode`). Switch to **Full access** in `/config` → **Permission mode**, then send `/new`.
 - **A shell command** (`⚠️ Blocked: shell command (RunCommand) — …`). Workspace conversations normally have no shell tool at all, so this means the conversation isn't on Untether's no-shell agent: it started in Full access, or the [agent file is unavailable](#antigravity-workspace-agent-file-unavailable). Send `/new` to get a clean Workspace conversation, or switch to Full access and send `/new`. When the conversation started in Full access, the notice itself says so and asks for `/new`. In these conversations an exact allow rule such as `command(git status)` in `permissions.allow` in agy's settings file also lets that one command through.
 
 For a cron, set `permission_mode = "full"` on the cron itself (a webhook also needs `allow_unsafe_permission_mode = true`). See [Permission mode](interactive-approval.md#antigravity-cli-permission-mode).
@@ -476,7 +476,7 @@ Once a limit is hit, background tasks that finish afterwards don't each push the
 
 **Symptoms:** Claude Code goes silent immediately after an MCP tool returns — the `tool_result` arrives in the JSONL stream but the assistant never responds. Ring buffer fills with `user`/`tool_result` events and stays there. Often hits Cloudflare's remote MCP servers via `mcp-remote`.
 
-Root cause is upstream — [claude-code#39700](https://github.com/anthropics/claude-code/issues/39700) combined with undici's idle-body timeout in `mcp-remote` ([geelen/mcp-remote#226](https://github.com/geelen/mcp-remote/issues/226)) — but Untether ships an opt-in detector plus a tiered workaround ([#322](https://github.com/littlebearapps/untether/issues/322)).
+Root cause is upstream — [claude-code#39700](https://github.com/anthropics/claude-code/issues/39700) combined with undici's idle-body timeout in `mcp-remote` ([punkpeye/mcp-remote#226](https://github.com/punkpeye/mcp-remote/issues/226)) — but Untether ships an opt-in detector plus a tiered workaround ([#322](https://github.com/littlebearapps/untether/issues/322)).
 
 Enable in `~/.untether/untether.toml`:
 

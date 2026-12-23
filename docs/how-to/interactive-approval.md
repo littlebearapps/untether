@@ -134,6 +134,8 @@ Each request can be answered once. A second tap (yours or someone else's in a gr
 - **No longer needed** — the engine withdrew the request, for example because the turn ended; its buttons are removed
 - **This request has expired** — a newer request replaced it, or Untether no longer knows about it (for example after a restart)
 
+Once you answer, the message can shrink to just its **cancel** button, right where Approve was. So for 2 seconds after you tap an approval, question or plan button, and again for 2 seconds once those buttons have gone, a tap on cancel on that same message doesn't stop the run; a popup says so. In a busy group the buttons can take a few seconds to go. The same goes for the run's progress message when you tap a button under its plan outline. Tap cancel again if you meant it. A typed `/cancel` always works at once ([#1738](https://github.com/littlebearapps/untether/issues/1738)).
+
 Buttons only work in the chat they were posted in: a forged approval sent from another chat reads as expired and changes nothing ([#388](https://github.com/littlebearapps/untether/issues/388)).
 
 An unanswered request waits for you: Claude Code has no deadline on it, and Untether no longer denies it after 5 minutes ([#844](https://github.com/littlebearapps/untether/issues/844)). You get reminders while it waits, and the session closes at its 4-hour cap.
@@ -353,10 +355,10 @@ Good to know:
 
 **The managed agent file.** Untether writes `~/.gemini/config/agents/untether-workspace/agent.md` (agy's user-level custom-agent folder) and passes `--agent=untether-workspace` on Workspace runs. Untether rewrites the file if it is changed, so don't edit it. It does nothing for your own interactive `agy` unless you pick that agent there. If Untether can't write the file, the path is a symlink, or the project defines agy agents or plugins of its own (under `.agents/`), the run goes ahead without the agent and the log has a `antigravity.workspace_agent.unavailable` warning; see [Troubleshooting](troubleshooting.md#antigravity-workspace-agent-file-unavailable). Full access never passes `--agent`.
 
-**When agy blocks a tool.** A read or write outside the project isn't carried out. The progress message shows a ⚠️ Blocked row, the turn stops there, and the final reply ends with how to allow it:
+**When agy blocks a tool.** A read or write outside the project, or of a file agy protects inside it (such as `.env`, `.git` and `.vscode`), isn't carried out. The progress message shows a ⚠️ Blocked row, the turn stops there, and the final reply ends with how to allow it:
 
 !!! untether "Untether"
-    ⚠️ Antigravity was blocked from using a file outside the project — headless runs can't ask for approval, so it stopped there. To allow it: /config → Permission mode → Full access, then /new.
+    ⚠️ Antigravity was blocked from using a protected file or one outside the project — headless runs can't ask for approval, so it stopped there. To allow it: /config → Permission mode → Full access, then /new.
 
 A blocked shell command (a row such as `⚠️ Blocked: shell command (RunCommand) — npm test`) can still happen in a conversation that isn't on the no-shell agent: one started in Full access, or when the agent file is unavailable. Its notice names the shell command and adds an allow-rule hint: "…Full access, then /new, or add an allow rule such as `command(git status)` to agy's settings file." When the conversation started in Full access and the chat is now on Workspace, the notice says that instead: "This conversation started without Workspace's no-shell tools (in Full access, for example), and agy keeps the tools a conversation started with, so it still tried the shell. Send /new to start a Workspace conversation, or pick Full access in /config to let it run."
 

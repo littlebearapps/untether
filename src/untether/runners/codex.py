@@ -281,7 +281,7 @@ def find_exec_only_flag(extra_args: list[str]) -> str | None:
 # inherit_exec_root_options). Codex findings Q1; probes in plan 01 §3.3.
 _CODEX_MANAGED_HINT = "is managed by Untether and cannot be overridden"
 _CODEX_BYPASS_HINT = (
-    "bypasses Codex's sandbox/approval/hook-trust checks and is not accepted in"
+    "bypasses Codex's sandbox, approval or hook-trust checks and is not accepted in"
     f" `extra_args`; see {SECURITY_DOC_REF}"
 )
 _CODEX_WORKSPACE_HINT = (

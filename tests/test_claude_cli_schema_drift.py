@@ -47,8 +47,9 @@ from untether.schemas.claude import (
 # Last CLI these constants were re-derived against. The structural (js_blob)
 # probes were last run green on 2.1.337, the last build with readable JS.
 # 2.1.346: the file is green (JS probes skip on the native build); the flag
-# snapshot gained `--allow-account-switch` (#1639).
-PROBED_CLI_VERSION = "2.1.346"
+# snapshot gained `--allow-account-switch` (#1639). 2.1.354 (2026-12-23): green,
+# no new flag, JS probes still skip (#1742).
+PROBED_CLI_VERSION = "2.1.354"
 
 # A minified JS identifier character. Names can contain ``$`` (CLI 2.1.301
 # names the auto-refusal helper ``$lr``; 2.1.302 names the aborted predicate

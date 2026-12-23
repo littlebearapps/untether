@@ -99,6 +99,7 @@ from untether.settings import (
     WatchdogSettings,
 )
 from untether.telegram import steer as steer_mod
+from untether.telegram import tap_guard as tap_guard_mod
 from untether.telegram.bridge import TelegramPresenter
 from untether.telegram.commands import cancel as cancel_mod
 from untether.telegram.commands import claude_control as claude_control_mod
@@ -144,6 +145,10 @@ REPLAY_TIMEOUT_S = 300.0  # one whole replay
 # it outlasts the whole replay. A grace that did expire would still be
 # recorded (``claude.live_session.close_grace_expired``) and fail the diff.
 CLOSE_GRACE_S = 2 * REPLAY_TIMEOUT_S
+# #1642: the progress heartbeat and the post-result watchdog tick every 30 s of
+# real time. On a slow host one step took longer than that, and a tick's log
+# line and repaint landed in the snapshot.
+NEVER_S = 1_000_000.0
 
 # sha256 of every file in tests/fixtures/claude_golden/. Pinned so a snapshot
 # cannot be regenerated without a second, reviewable diff in this file.
@@ -644,6 +649,7 @@ _PROCESS_STATE: tuple[tuple[Any, tuple[str, ...]], ...] = (
     ),
     (steer_mod, ("_NOTICED",)),
     (cancel_mod, ("_RECENT_CANCELS",)),
+    (tap_guard_mod, ("_RECENT_TAPS",)),
     (export_mod, ("_SESSION_HISTORY",)),
     (background_status_mod, ("_COUNT_SOURCES",)),
 )
@@ -801,7 +807,7 @@ class _Replay:
         mp = self.monkeypatch
         progress = ProgressSettings(
             **{"min_render_interval": 0.0, **self.config.get("progress", {})}
-        )
+        ).model_copy(update={"heartbeat_interval": NEVER_S})
         mp.setattr(bridge_mod, "_load_progress_settings", lambda: progress)
         watchdog = WatchdogSettings.model_construct(
             **{
@@ -866,6 +872,7 @@ class _Replay:
         # Python 3.14 under coverage) a 2 s grace expired between them, so
         # the runner SIGINTed the puppet and the next emit hit a broken pipe.
         runner._live_close_grace_s = CLOSE_GRACE_S
+        runner._watchdog_min_poll_s = NEVER_S
         # #1186: never read the host's Codex plugin job state.
         runner._codex_plugin_state_roots = ()
         self.runner = runner

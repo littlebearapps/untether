@@ -4856,8 +4856,8 @@ async def test_1285_slow_voice_note_does_not_block_other_chats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """#1285: a transcription still running in chat A no longer holds the
-    update loop: chat B's prompt runs meanwhile, and A's later text still
-    reaches the engine after the voice note."""
+    update loop: chat B's prompt runs meanwhile, and A's later text is still
+    handed on after the voice note."""
     runner = ScriptRunner([Return(answer="ok")], engine="claude")
     router = AutoRouter(
         entries=[RunnerEntry(engine=runner.engine, runner=runner)],
@@ -4912,18 +4912,22 @@ async def test_1285_slow_voice_note_does_not_block_other_chats(
         yield _text(456, 2, "other chat")
         yield _text(123, 3, "typed after")
         # Only reached when the loop isn't stuck on chat A's transcription.
-        with anyio.fail_after(5):
+        with anyio.fail_after(30):
             while not any("other chat" in p for p, _ in runner.calls):
                 await anyio.sleep(0.01)
         release.set()
 
-    with anyio.fail_after(10):
+    with capture_logs() as logs, anyio.fail_after(60):
         await run_main_loop(cfg, poller)
 
     prompts = [p for p, _ in runner.calls]
     assert "other chat" in prompts[0]
     joined = "\n".join(prompts[1:])
-    assert joined.index("spoken words") < joined.index("typed after")
+    assert "spoken words" in joined and "typed after" in joined
+    # #1642: the order they leave the update loop in. With no coalesce window
+    # each starts its own run, and which run reaches the engine first is chance.
+    handed_on = [e["message_id"] for e in logs if e["event"] == "forward.prompt.bypass"]
+    assert handed_on == [2, 1, 3]
 
 
 def _679_voice_cfg(

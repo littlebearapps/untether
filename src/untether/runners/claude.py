@@ -141,6 +141,7 @@ from ..utils.paths import (
 from ..utils.proc_diag import CliScan, hook_clock
 from ..utils.streams import drain_stderr
 from ..utils.subprocess import (
+    log_process_exit,
     manage_subprocess,
     redact_env_i_args,
     signal_pid_group,
@@ -1676,6 +1677,7 @@ async def interrupt_pending_turn(
     ):
         return False
     state.interrupt_seq += 1
+    state.interrupt_reason = "max_elapsed" if any_turn else "cancel"
     request_id = f"ut_interrupt_{session_id}_{state.interrupt_seq}"
     payload = {
         "type": "control_request",
@@ -2487,6 +2489,8 @@ class ClaudeStreamState:
     catalog_refresh_seq: int = 0
     # #845: ``ut_interrupt_<session_id>_<seq>`` (parent-initiated interrupt).
     interrupt_seq: int = 0
+    # #1441: why it was sent, as the close reason of the turn it ends.
+    interrupt_reason: str | None = None
     # #837: ``ut_pending_probe_<session_id>_<seq>`` (a second ``initialize``
     # asking the CLI which requests it still waits on). Replies by id: the
     # ``pending_permission_requests`` list, or None when the field is absent.
@@ -11200,9 +11204,13 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     # could be injected into a broken session. Close it now:
                     # the CLI exits, the reader hits EOF, the run ends and the
                     # error is delivered straight away.
+                    # #1441: a result Untether's own interrupt asked for isn't
+                    # an error. The bridge closes for it too, so whichever
+                    # comes first must give the same reason: ``error`` would
+                    # quarantine a session the user only cancelled.
                     sid = evt.resume.value if evt.resume else registered_session_id
                     if sid is not None:
-                        await close_live_session(sid, "error")
+                        await close_live_session(sid, state.interrupt_reason or "error")
                     logger.info(
                         "claude.live_session.closed_after_result",
                         session_id=sid,
@@ -13583,7 +13591,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # auto-continue applies to (nsd fleet logs: 2 auto-continues
                 # fired straight after a rc=143 SIGTERM exit).
                 stream.proc_returncode = rc
-                run_logger.info("subprocess.exit", pid=proc.pid, rc=rc)
+                log_process_exit(proc, rc, run_logger)
                 if stream.did_emit_completed:
                     if state.live_mode:
                         # #1001: an idle live session that died on its own.

@@ -13,10 +13,33 @@ The structlog `_redact_event_dict` processor must strip:
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 
 import pytest
 
 from untether.logging import _redact_event_dict, _redact_text, _redact_value
+
+
+def _assert_linear(redactor: Callable[[str], str], make: Callable[[int], str]) -> None:
+    """Four times the input may cost about four times the CPU, not sixteen.
+
+    #1642: a ratio of this thread's CPU time, not a wall-clock limit, so a
+    busy or slow host can't fail it. Noise only ever adds time, so the best
+    of up to five samples decides."""
+
+    def cost(text: str) -> float:
+        start = time.thread_time()
+        redactor(text)
+        return time.thread_time() - start
+
+    small_text, large_text = make(1), make(4)
+    small = large = float("inf")
+    for _ in range(5):
+        small = min(small, cost(small_text))
+        large = min(large, cost(large_text))
+        if large < small * 9:
+            return
+    pytest.fail(f"{redactor.__name__}: {small:.4f} s, then {large:.4f} s for 4x")
 
 
 class TestRedactText:
@@ -349,21 +372,21 @@ class TestRedactUrlUserinfo:
         )
 
     def test_no_quadratic_blowup(self) -> None:
-        for text in (
-            "a" * 200_000 + "://" + "b" * 200_000,
-            "://" * 100_000,
-            ("://" + "x" * 600) * 500,
+        for make in (
+            lambda k: "a" * 5_000 * k + "://" + "b" * 5_000 * k,
+            lambda k: "://" * 2_500 * k,
+            lambda k: ("://" + "x" * 600) * 12 * k,
             # #1065: the query-string pass
-            "a" * 200_000 + "://" + "b" * 200_000 + "?",
-            "://" * 100_000 + "?",
-            ("://" + "x" * 600 + "?") * 500,
-            ("a" * 20 + "://?") * 20_000,
-            "https://h/?" + "a" * 400_000,
-            "https://h/?" + "a=bcdefgh&" * 40_000,
+            lambda k: "a" * 5_000 * k + "://" + "b" * 5_000 * k + "?",
+            lambda k: "://" * 2_500 * k + "?",
+            lambda k: ("://" + "x" * 600 + "?") * 12 * k,
+            lambda k: ("a" * 20 + "://?") * 500 * k,
+            lambda k: "https://h/?" + "a" * 10_000 * k,
+            lambda k: "https://h/?" + "a=bcdefgh&" * 1_000 * k,
+            # URL_RE's bounded scheme: a long word that is not a URL
+            lambda k: "https://h/?x " + "a" * 5_000 * k,
         ):
-            start = time.perf_counter()
-            _redact_text(text)
-            assert time.perf_counter() - start < 0.5
+            _assert_linear(_redact_text, make)
 
 
 # #1579: tracebacks never print frame locals and go through the redactor
@@ -523,31 +546,29 @@ def test_agy_redactor_uses_the_shared_shapes() -> None:
 
 
 @pytest.mark.parametrize(
-    "text",
+    "make",
     [
-        "sk-" + "a" * 200_000,
-        "--api-key " * 20_000,
-        "--a-" * 50_000 + "token",
-        "token" + "=" * 200_000,
-        "123456789:" * 20_000,
-        "Authorization: " * 13_000,
-        "Bearer " * 28_000,
-        "api_key" * 28_000 + "=",
-        "eyJ" + "a." * 100_000,
-        "xoxb-" + "1-" * 100_000,
-        "accessToken" * 18_000,
-        "token=" + "a[" * 100_000,
-        "token=" + "[REDACTED]" * 20_000,
-        "task-sk-" * 25_000,
+        lambda k: "sk-" + "a" * 5_000 * k,
+        lambda k: "--api-key " * 500 * k,
+        lambda k: "--a-" * 1_250 * k + "token",
+        lambda k: "token" + "=" * 5_000 * k,
+        lambda k: "123456789:" * 500 * k,
+        lambda k: "Authorization: " * 325 * k,
+        lambda k: "Bearer " * 700 * k,
+        lambda k: "api_key" * 700 * k + "=",
+        lambda k: "eyJ" + "a." * 2_500 * k,
+        lambda k: "xoxb-" + "1-" * 2_500 * k,
+        lambda k: "accessToken" * 450 * k,
+        lambda k: "token=" + "a[" * 2_500 * k,
+        lambda k: "token=" + "[REDACTED]" * 500 * k,
+        lambda k: "task-sk-" * 625 * k,
     ],
 )
-def test_shared_redaction_stays_linear(text: str) -> None:
+def test_shared_redaction_stays_linear(make: Callable[[int], str]) -> None:
     from untether.utils.error_display import redact_error_secrets
 
     for redactor in (_redact_text, redact_error_secrets):
-        start = time.perf_counter()
-        redactor(text)
-        assert time.perf_counter() - start < 0.5, redactor.__name__
+        _assert_linear(redactor, make)
 
 
 # #1599 review: the shared set never masks less than the redactor it replaced.

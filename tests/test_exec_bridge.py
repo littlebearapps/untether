@@ -1,4 +1,5 @@
 import contextlib
+import inspect
 import os
 import sys
 import time
@@ -9758,14 +9759,40 @@ async def test_591_error_result_waits_for_post_return_path() -> None:
         hang.set()
 
 
+def _hold_delivery_bound(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """#1642: the early-delivery bound runs out when the returned function is
+    called, not after some milliseconds, so a slow host can't move it."""
+    import untether.runner_bridge as rb
+
+    bound_s = 86_400.0
+    scopes: list[anyio.CancelScope] = []
+    real = anyio.move_on_after
+
+    def move_on_after(delay: float | None, shield: bool = False) -> anyio.CancelScope:
+        scope = real(delay, shield=shield)
+        if delay == bound_s:
+            scopes.append(scope)
+        return scope
+
+    monkeypatch.setattr(rb, "_EARLY_DELIVERY_TIMEOUT_S", bound_s)
+    monkeypatch.setattr(anyio, "move_on_after", move_on_after)
+
+    def run_out() -> None:
+        scopes[0].deadline = anyio.current_time()
+
+    return run_out
+
+
 class _StallAfterFinalSendTransport(FakeTransport):
     """A final send (``options.replace`` set) lands, then the call stalls —
     the #928 shape: Telegram's replace-delete of the progress message hit a
-    ``ReadTimeout`` retry after the final was already on the wire."""
+    ``ReadTimeout`` retry after the final was already on the wire. The
+    delivery bound then runs out (``on_stall``)."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_stall: Callable[[], None]) -> None:
         super().__init__()
         self.stalled = False
+        self._on_stall = on_stall
 
     async def send(
         self,
@@ -9779,6 +9806,7 @@ class _StallAfterFinalSendTransport(FakeTransport):
         )
         if options is not None and options.replace is not None and not self.stalled:
             self.stalled = True
+            self._on_stall()
             await anyio.sleep_forever()
         return ref
 
@@ -9793,10 +9821,7 @@ async def test_928_early_delivery_timeout_after_send_does_not_redeliver(
     same final again — a second ``runner.completed`` and a duplicate
     message. The send is committed once handed to the transport; a timeout
     is logged, never redelivered."""
-    import untether.runner_bridge as rb
-
-    monkeypatch.setattr(rb, "_EARLY_DELIVERY_TIMEOUT_S", 0.2)
-    transport = _StallAfterFinalSendTransport()
+    transport = _StallAfterFinalSendTransport(_hold_delivery_bound(monkeypatch))
     hang = anyio.Event()
     runner = ScriptRunner(
         # The generator returns at session close with the same result.
@@ -9826,7 +9851,7 @@ async def test_928_early_delivery_timeout_after_send_does_not_redeliver(
                 )
 
             tg.start_soon(_run)
-            with anyio.fail_after(5.0):
+            with anyio.fail_after(30.0):
                 while not any(
                     r.get("event") == "final.early_delivery_timeout" for r in logs
                 ):
@@ -9849,12 +9874,11 @@ async def test_991_delivery_timeout_mid_split_final_sends_every_chunk_once(
     close does not send the final again."""
     import re
 
-    import untether.runner_bridge as rb
     from tests.telegram_fakes import FakeBot
     from untether.telegram.bridge import TelegramPresenter, TelegramTransport
     from untether.telegram.client import TelegramClient
 
-    monkeypatch.setattr(rb, "_EARLY_DELIVERY_TIMEOUT_S", 0.2)
+    run_out = _hold_delivery_bound(monkeypatch)
     answer = "\n\n".join(f"Paragraph {i}. " + "word " * 120 for i in range(20))
     bot = FakeBot()
     chunks: list[str] = []
@@ -9865,22 +9889,11 @@ async def test_991_delivery_timeout_mid_split_final_sends_every_chunk_once(
         if "Paragraph" in text:
             chunks.append(text)
             if len(chunks) == 2:
+                run_out()
                 await release.wait()  # chunk 2 is stuck in a network retry
         return await original_send(chat_id, text, *args, **kwargs)
 
-    original_edit = bot.edit_message_text
-
-    async def recording_edit(chat_id: int, message_id: int, text: str, *args, **kw):
-        # On a slow host chunk 1 can go out as an edit of the progress
-        # message instead of a new send; it still counts as a chunk.
-        if "Paragraph" in text:
-            chunks.append(text)
-            if len(chunks) == 2:
-                await release.wait()
-        return await original_edit(chat_id, message_id, text, *args, **kw)
-
     bot.send_message = stalling_send  # type: ignore[method-assign]
-    bot.edit_message_text = recording_edit  # type: ignore[method-assign]
     client = TelegramClient(client=bot, private_chat_rps=0.0, group_chat_rps=0.0)
     await client.send_message(chat_id=123, text="warm-up")  # starts the outbox
     hang = anyio.Event()
@@ -9906,16 +9919,16 @@ async def test_991_delivery_timeout_mid_split_final_sends_every_chunk_once(
                 )
 
             tg.start_soon(_run)
-            with anyio.fail_after(5.0):
+            with anyio.fail_after(30.0):
                 while not any(
                     r.get("event") == "final.early_delivery_timeout" for r in logs
                 ):
                     await anyio.sleep(0.01)
-            assert len(chunks) == 2, "the bound fired between chunk 1 and chunk 2"
+            assert len(chunks) == 2
             release.set()
             hang.set()  # session closes: the run generator returns
 
-        with anyio.fail_after(5.0):
+        with anyio.fail_after(30.0):
             while "Paragraph 19." not in "".join(chunks):
                 await anyio.sleep(0.01)
         await anyio.sleep(0.05)  # nothing further (no duplicate) goes out
@@ -14778,16 +14791,7 @@ async def _drive_reminder_919(edits, clock, *, end=100.2) -> None:
     edits._STALL_THRESHOLD_APPROVAL_FIRST = 0.1
     edits._STALL_THRESHOLD_APPROVAL = 1000.0
     clock.set(100.0)
-
-    async with anyio.create_task_group() as tg:
-
-        async def drive() -> None:
-            clock.set(end)
-            await anyio.sleep(0.05)
-            edits.signal_send.close()
-
-        tg.start_soon(edits.run)
-        tg.start_soon(drive)
+    await _run_920(edits, [lambda: clock.set(end), 1])
 
 
 @pytest.mark.anyio
@@ -14826,17 +14830,7 @@ async def test_919_reminder_no_warned_suffix() -> None:
     edits._STALL_THRESHOLD_APPROVAL = 0.1
     clock.set(100.0)
 
-    async with anyio.create_task_group() as tg:
-
-        async def drive() -> None:
-            clock.set(100.2)
-            await anyio.sleep(0.03)
-            clock.set(100.5)
-            await anyio.sleep(0.03)
-            edits.signal_send.close()
-
-        tg.start_soon(edits.run)
-        tg.start_soon(drive)
+    await _run_920(edits, [lambda: clock.set(100.2), 1, lambda: clock.set(100.5), 1])
 
     reminders = [
         c["message"].text
@@ -14866,16 +14860,7 @@ async def test_919_genuine_stall_last_line_display() -> None:
         )
     )
     clock.set(100.0)
-
-    async with anyio.create_task_group() as tg:
-
-        async def drive() -> None:
-            clock.set(100.2)
-            await anyio.sleep(0.05)
-            edits.signal_send.close()
-
-        tg.start_soon(edits.run)
-        tg.start_soon(drive)
+    await _run_920(edits, [lambda: clock.set(100.2), 1])
 
     texts = [c["message"].text for c in transport.send_calls]
     stalls = [t for t in texts if t.startswith("⏳")]
@@ -14944,16 +14929,36 @@ def _reminders_920(transport) -> list[dict]:
 
 
 async def _run_920(edits, steps) -> None:
-    """Run the monitor while ``steps`` (a list of callables / sleeps) execute."""
+    """Run the monitor while ``steps`` execute: a callable (sync or async) is
+    called, a number waits for that many whole monitor passes.
+
+    #1642: passes, not milliseconds. A stalled host used to close the monitor
+    before it had looked at the clock a step had just set."""
+    passes = 0
+    tick = edits._heartbeat_tick  # opens every pass
+
+    def _counted() -> None:
+        nonlocal passes
+        passes += 1
+        tick()
+
+    edits._heartbeat_tick = _counted
 
     async with anyio.create_task_group() as tg:
 
         async def drive() -> None:
             for step in steps:
                 if callable(step):
-                    step()
-                else:
-                    await anyio.sleep(step)
+                    result = step()
+                    if inspect.isawaitable(result):
+                        await result
+                    continue
+                # The pass now open may have read the old state: when the one
+                # after the ``step``-th new pass opens, those have finished.
+                until = passes + step + 1
+                with anyio.fail_after(30):
+                    while passes < until:
+                        await anyio.sleep(0.001)
             edits.signal_send.close()
 
         tg.start_soon(edits.run)
@@ -14969,7 +14974,7 @@ async def test_920_reminder_ref_tracked() -> None:
     _with_snaps_919(edits, [_snap_919("r-1", kind="tool", tool_name="Write")])
     _fast_920(edits)
     with structlog.testing.capture_logs() as logs:
-        await _run_920(edits, [lambda: clock.set(100.2), 0.05])
+        await _run_920(edits, [lambda: clock.set(100.2), 1])
     (reminder,) = _reminders_920(transport)
     assert edits._approval_reminder_ref == reminder["ref"]
     assert edits._approval_reminder_request_id == "r-1"
@@ -14998,7 +15003,7 @@ async def test_920_reminder_deleted_when_resolved() -> None:
         )
 
     with structlog.testing.capture_logs() as logs:
-        await _run_920(edits, [lambda: clock.set(100.2), 0.03, _resolve, 0.03])
+        await _run_920(edits, [lambda: clock.set(100.2), 1, _resolve, 1])
     (reminder,) = _reminders_920(transport)
     assert reminder["ref"] in transport.delete_calls
     assert edits._approval_reminder_ref is None
@@ -15046,19 +15051,17 @@ async def test_920_reminder_superseded_by_new_request() -> None:
         )
 
     with structlog.testing.capture_logs() as logs:
-        async with anyio.create_task_group() as tg:
-
-            async def drive() -> None:
-                clock.set(100.2)
-                await anyio.sleep(0.03)
-                await _new_request()
-                await anyio.sleep(0.03)
-                clock.set(100.4)  # past the new request's own first threshold
-                await anyio.sleep(0.03)
-                edits.signal_send.close()
-
-            tg.start_soon(edits.run)
-            tg.start_soon(drive)
+        await _run_920(
+            edits,
+            [
+                lambda: clock.set(100.2),
+                1,
+                _new_request,
+                1,
+                lambda: clock.set(100.4),  # past the new request's first threshold
+                1,
+            ],
+        )
 
     reminders = _reminders_920(transport)
     assert len(reminders) == 2
@@ -15082,7 +15085,7 @@ async def test_920_refire_replaces_previous() -> None:
     _fast_920(edits, first=0.1, repeat=0.5)
     await _run_920(
         edits,
-        [lambda: clock.set(100.2), 0.03, lambda: clock.set(100.8), 0.03],
+        [lambda: clock.set(100.2), 1, lambda: clock.set(100.8), 1],
     )
     first, second = _reminders_920(transport)
     assert second["options"].replace == first["ref"]
@@ -15105,9 +15108,7 @@ async def test_1711_stall_notice_is_replaced_then_removed_at_run_end() -> None:
     transport = FakeTransport()
     clock = _FakeClock(start=100.0)
     edits = _stalled_1711(transport, clock)
-    await _run_920(
-        edits, [lambda: clock.set(100.1), 0.03, lambda: clock.set(100.2), 0.03]
-    )
+    await _run_920(edits, [lambda: clock.set(100.1), 1, lambda: clock.set(100.2), 1])
     first, second = transport.send_calls
     assert second["message"].text.endswith("/cancel to stop.")
     assert first["options"].replace is None
@@ -15131,7 +15132,7 @@ async def test_1711_stall_notice_goes_once_a_live_run_has_its_final() -> None:
         edits._last_event_at = clock()
         edits._finalizing = True
 
-    await _run_920(edits, [lambda: clock.set(100.1), 0.03, _final, 0.03])
+    await _run_920(edits, [lambda: clock.set(100.1), 1, _final, 1])
     (notice,) = transport.send_calls
     assert transport.delete_calls == [notice["ref"]]
 
@@ -15160,7 +15161,7 @@ async def test_920_cadence_every_30_min() -> None:
     steps: list[Any] = []
     for t in range(0, 3001, 30):
         steps.append(lambda t=t: clock.set(float(t)))
-        steps.append(0.004)
+        steps.append(1)
     await _run_920(edits, steps)
 
     assert len(sent_at) == 2, sent_at
@@ -15224,7 +15225,7 @@ async def test_920_repeat_reminder_not_swallowed_by_activity_suppression(
     steps: list[Any] = []
     for t in range(0, 3001, 30):
         steps.append(lambda t=t: clock.set(float(t)))
-        steps.append(0.004)
+        steps.append(1)
     with patch(
         "untether.utils.proc_diag.collect_proc_diag",
         side_effect=sleeping_cpu_diag,
@@ -15258,21 +15259,9 @@ async def test_920_second_approval_gets_first_threshold() -> None:
         await edits.on_event(
             _tool_action_919(action_id="ctrl.2", tool_name="Bash", request_id="r-2")
         )
+        clock.set(100.5)  # B's age 0.3 s: past FIRST (0.1), not refire
 
-    async with anyio.create_task_group() as tg:
-
-        async def drive() -> None:
-            clock.set(100.2)
-            await anyio.sleep(0.03)
-            _resolve_a()
-            await anyio.sleep(0.03)
-            await _approval_b()
-            clock.set(100.5)  # B's age 0.3 s: past FIRST (0.1), not refire
-            await anyio.sleep(0.03)
-            edits.signal_send.close()
-
-        tg.start_soon(edits.run)
-        tg.start_soon(drive)
+    await _run_920(edits, [lambda: clock.set(100.2), 1, _resolve_a, 1, _approval_b, 1])
 
     reminders = _reminders_920(transport)
     assert len(reminders) == 2
@@ -15290,7 +15279,7 @@ async def test_920_rate_limit_wait_does_not_delay_first_approval_reminder() -> N
     await edits.on_event(_tool_action_919(tool_name="Write", request_id="r-1"))
     _with_snaps_919(edits, [_snap_919("r-1")])
     _fast_920(edits, first=0.1, repeat=1000.0)
-    await _run_920(edits, [lambda: clock.set(100.2), 0.05])
+    await _run_920(edits, [lambda: clock.set(100.2), 1])
     assert len(_reminders_920(transport)) == 1
 
 
@@ -15341,7 +15330,7 @@ async def test_920_send_failure_keeps_previous_ref() -> None:
         state["fail"] = True
         clock.set(100.8)
 
-    await _run_920(edits, [lambda: clock.set(100.2), 0.03, _fail, 0.03])
+    await _run_920(edits, [lambda: clock.set(100.2), 1, _fail, 1])
     (first,) = _reminders_920(transport)
     assert edits._approval_reminder_ref == first["ref"]
 
@@ -15366,7 +15355,7 @@ async def test_920_genuine_stall_is_not_the_approval_reminder() -> None:
             ok=True,
         )
     )
-    await _run_920(edits, [lambda: clock.set(100.2), 0.03])
+    await _run_920(edits, [lambda: clock.set(100.2), 1])
     assert any("No progress" in c["message"].text for c in transport.send_calls)
     assert edits._approval_reminder_ref is None
     assert transport.delete_calls == []
@@ -15390,7 +15379,7 @@ async def test_920_retire_runs_while_live_idle() -> None:
     edits._approval_first_reminder_sent = True
     _fast_920(edits)
     assert holder["awaiting"] is False
-    await _run_920(edits, [lambda: clock.set(100.2), 0.03])
+    await _run_920(edits, [lambda: clock.set(100.2), 1])
     assert ref in transport.delete_calls
     assert edits._approval_reminder_ref is None
     assert edits._approval_first_reminder_sent is False
@@ -15414,7 +15403,7 @@ async def test_920_retire_probe_error_does_not_kill_monitor() -> None:
         orig()
 
     edits._heartbeat_tick = _count  # type: ignore[method-assign]
-    await _run_920(edits, [lambda: clock.set(100.2), 0.04])
+    await _run_920(edits, [lambda: clock.set(100.2), 3])
     assert ticks["n"] >= 3
     # Still pending (probe error is not "resolved"): the ref survives and
     # the refire replaced it.

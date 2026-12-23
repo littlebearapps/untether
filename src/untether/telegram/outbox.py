@@ -119,29 +119,34 @@ class TelegramOutbox:
             self._tg.start_soon(self.run)
 
     async def enqueue(self, *, key: Hashable, op: OutboxOp, wait: bool = True) -> Any:
-        await self.ensure_worker()
-        async with self._cond:
-            if self._closed:
-                logger.warning(
-                    "outbox.enqueue.closed", label=op.label, chat_id=op.chat_id
-                )
-                op.drop()
-                return op.result
-            previous = self._pending.get(key)
-            if previous is not None:
-                logger.debug(
-                    "outbox.enqueue.superseded",
-                    label=op.label,
-                    chat_id=op.chat_id,
-                    prev_label=previous.label,
-                )
-                op.queued_at = previous.queued_at
-                # #1411: a plain repaint replacing a queued keyboard edit
-                # carries the new buttons too, so it keeps the keyboard's slot.
-                op.priority = min(op.priority, previous.priority)
-                previous.set_result(previous.superseded_result)
-            self._pending[key] = op
-            self._cond.notify()
+        if self._tg is None and not self._closed:
+            await self.ensure_worker()
+        # #1642: a final's caller may already be cancelled (its delivery bound),
+        # and takes this part as queued either way (#928). Queueing is immediate,
+        # never the network, so it is not cut short.
+        with anyio.CancelScope(shield=op.kind == "final"):
+            async with self._cond:
+                if self._closed:
+                    logger.warning(
+                        "outbox.enqueue.closed", label=op.label, chat_id=op.chat_id
+                    )
+                    op.drop()
+                    return op.result
+                previous = self._pending.get(key)
+                if previous is not None:
+                    logger.debug(
+                        "outbox.enqueue.superseded",
+                        label=op.label,
+                        chat_id=op.chat_id,
+                        prev_label=previous.label,
+                    )
+                    op.queued_at = previous.queued_at
+                    # #1411: a plain repaint replacing a queued keyboard edit
+                    # carries the new buttons too, so it keeps the keyboard's slot.
+                    op.priority = min(op.priority, previous.priority)
+                    previous.set_result(previous.superseded_result)
+                self._pending[key] = op
+                self._cond.notify()
         if not wait:
             return None
         try:
