@@ -364,17 +364,15 @@ def test_scan_ignores_the_agent_file_but_not_a_link_beside_it(tmp_path: Path) ->
 def test_denial_notice_points_at_new_and_keeps_the_rule_hint_for_shell() -> None:
     shell = agy.denial_paragraph(["shell command"], mode="workspace", trigger=None)
     assert "Full access, then /new, or add an allow rule" in shell
-    outside = agy.denial_paragraph(
-        ["file outside the project"], mode="workspace", trigger=None
-    )
+    outside = agy.denial_paragraph([agy._OUTSIDE_LABEL], mode="workspace", trigger=None)
     assert outside.endswith("Full access, then /new.")
     assert "allow rule" not in outside
     cron = agy.denial_paragraph(
-        ["file outside the project"], mode="workspace", trigger="cron:x"
+        [agy._OUTSIDE_LABEL], mode="workspace", trigger="cron:x"
     )
     assert cron.endswith('set `permission_mode = "full"` on this cron.')
     hook = agy.denial_paragraph(
-        ["file outside the project"], mode="workspace", trigger="webhook:x"
+        [agy._OUTSIDE_LABEL], mode="workspace", trigger="webhook:x"
     )
     assert hook.endswith(
         "`allow_unsafe_permission_mode = true` on this webhook, or run it from the chat."
@@ -445,9 +443,7 @@ def test_kept_shell_wording_is_for_attended_runs_only() -> None:
         ["shell command"], mode="workspace", trigger="cron:x", kept_shell=True
     )
     assert "on this cron" in cron and "no-shell tools" not in cron
-    files = agy.denial_paragraph(
-        ["file outside the project"], mode="workspace", trigger=None
-    )
+    files = agy.denial_paragraph([agy._OUTSIDE_LABEL], mode="workspace", trigger=None)
     assert "no-shell tools" not in files
 
 

@@ -259,17 +259,17 @@ Workspace runs use a no-shell agent that Untether manages. Its tools are file to
 | Run a shell command (tests, `git`, a build) | No. Antigravity says in plain words that this needs Full access; nothing runs |
 | Delete or rename a file | No. A "rename" is a copy: the new file is written and the original stays |
 | Web fetches, MCP tools, subagents | No |
-| Files outside the project | Blocked by agy, with a ⚠️ notice |
+| Files outside the project, and ones agy protects inside it (such as `.env`, `.git` and `.vscode`) | Blocked by agy, with a ⚠️ notice |
 | Ask you a question | Yes, as buttons with [Untether's agy plugin](#telegram-questions-and-steer); without it the question is skipped and agy carries on |
 
 When agy blocks something, the progress message shows a `⚠️ Blocked` row, the turn stops there, and the reply ends
 with how to allow it:
 
 !!! untether "Untether"
-    ⚠️ Antigravity was blocked from using a file outside the project — headless runs can't ask for approval, so it
-    stopped there. To allow it: /config → Permission mode → Full access, then /new.
+    ⚠️ Antigravity was blocked from using a protected file or one outside the project — headless runs can't ask for
+    approval, so it stopped there. To allow it: /config → Permission mode → Full access, then /new.
 
-<!-- TODO: capture screenshot: antigravity-blocked-outside-project — a Workspace run with a "⚠️ Blocked: file outside the project" row and the blocked notice at the end of the reply -->
+<!-- TODO: capture screenshot: antigravity-blocked-outside-project — a Workspace run with a "⚠️ Blocked: protected file or one outside the project" row and the blocked notice at the end of the reply -->
 <!-- <img src="../assets/screenshots/antigravity-blocked-outside-project.jpg" alt="Antigravity blocked from using a file outside the project" width="360" loading="lazy" /> -->
 
 !!! warning "Workspace is not a sandbox"

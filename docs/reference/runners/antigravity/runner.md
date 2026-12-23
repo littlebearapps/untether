@@ -566,10 +566,10 @@ A blocked tool doesn't fail in agy's stream: the step ends normally with no outp
 `denied_actions`. Untether turns that into a row and an explanation:
 
 - the step becomes `⚠️ Blocked: shell command (RunCommand) — <command>` (also `MCP tool`, `web fetch`,
-  `browser action`, `file outside the project`);
+  `browser action`, `protected file or one outside the project`);
 - the final reply ends with a paragraph that depends on how the run started, for example in a chat:
-  `⚠️ Antigravity was blocked from using a file outside the project — headless runs can't ask for approval, so it
-  stopped there. To allow it: /config → Permission mode → Full access, then /new.` A cron is told to set
+  `⚠️ Antigravity was blocked from using a protected file or one outside the project — headless runs can't ask
+  for approval, so it stopped there. To allow it: /config → Permission mode → Full access, then /new.` A cron is told to set
   `permission_mode = "full"` on the cron; a webhook is told it never gets Full access; in Full access the paragraph
   points at agy's own `permissions.deny` rules. Only a blocked shell command also gets
   `or add an allow rule such as command(git status) to agy's settings file`.
