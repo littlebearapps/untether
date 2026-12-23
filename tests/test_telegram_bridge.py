@@ -6079,15 +6079,25 @@ async def test_run_main_loop_hides_resume_line_without_context(
     [
         ("/continue /codex /codex", None, "multiple engine directives"),
         ("/continue", "done\n\ndir: gone", "unknown project 'gone' in ctx line"),
+        ("/ctx", "done\n\ndir: gone", "unknown project 'gone' in ctx line"),
     ],
 )
 async def test_run_main_loop_command_directive_error_keeps_polling(
-    command: str, reply_to_text: str | None, error: str
+    command: str, reply_to_text: str | None, error: str, tmp_path: Path
 ) -> None:
     """#1756: an unresolvable directive in a command must not stop the bot."""
     transport = FakeTransport()
     runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
     cfg = make_cfg(transport, runner)
+    # /ctx keeps its binding beside the config file.
+    cfg = replace(
+        cfg,
+        runtime=TransportRuntime(
+            router=_make_router(runner),
+            projects=_empty_projects(),
+            config_path=tmp_path / "untether.toml",
+        ),
+    )
 
     async def poller(_cfg: TelegramBridgeConfig):
         yield TelegramIncomingMessage(
