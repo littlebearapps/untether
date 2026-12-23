@@ -320,7 +320,11 @@ def format_question_message(
     q = flow.questions[flow.current_index]
     question_text = q.get("question", "")
     if more := q.get("more"):
-        question_text += f"\n+{len(more)} more: {', '.join(more)} (type your answer)"
+        count = q.get("more_count", len(more))
+        shown = ", ".join(more)
+        if count > len(more):
+            shown += ", …"
+        question_text += f"\n+{count} more: {shown} (type your answer)"
     if escape_html:
         question_text = html.escape(question_text, quote=False)
     total = len(flow.questions)
