@@ -625,6 +625,12 @@ reads as expired and answers nothing
 ([#388](https://github.com/littlebearapps/untether/issues/388)). Other callback
 families already act only on the tapping chat.
 
+An accepted `claude_control:`, `ia:`, `aq:` or `agy_plan:` tap also holds the
+`cancel` button on that same message for 2 seconds, because the keyboard shrinks to
+it where Approve was: a cancel tap in that time gets a toast and stops nothing
+(INFO `cancel.ignored_after_answer`). A typed `/cancel` is never held
+([#1738](https://github.com/littlebearapps/untether/issues/1738)).
+
 With `approval_originator_only = true` (opt-in, hot-reloads), `_dispatch_callback`
 also refuses a `claude_control:`, `ia:`, `aq:` or `agy_plan:` (Antigravity plan
 card, #981) tap from anyone but the run's originator, **before** the early answer reserves a claim: toast

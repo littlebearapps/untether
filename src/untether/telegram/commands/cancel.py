@@ -58,6 +58,30 @@ def _claim_cancel(chat_id: int, message_id: int) -> bool:
     return True
 
 
+# #1738: answering a card shrinks its keyboard to the cancel button, which can
+# land where Approve was, so the second of two quick taps cancelled the run.
+_ANSWER_GUARD_S = 2.0
+_RECENT_ANSWERS: dict[tuple[int, int], float] = {}
+ANSWERED_TOAST = (
+    "not cancelled: another button here was just tapped. "
+    "Tap cancel again to stop the run."
+)
+
+
+def note_card_answered(chat_id: int, message_id: int) -> None:
+    """Hold this card's cancel *button* (never a typed ``/cancel``) briefly.
+    Side-effect: GCs expired entries."""
+    now = time.monotonic()
+    for k in [k for k, t in _RECENT_ANSWERS.items() if now - t >= _ANSWER_GUARD_S]:
+        _RECENT_ANSWERS.pop(k, None)
+    _RECENT_ANSWERS[(chat_id, message_id)] = now
+
+
+def _just_answered(chat_id: int, message_id: int) -> bool:
+    answered = _RECENT_ANSWERS.get((chat_id, message_id))
+    return answered is not None and time.monotonic() - answered < _ANSWER_GUARD_S
+
+
 def _drop_first_start_waiters(chat_id: int, task: RunningTask) -> int:
     """#1157: cancelling a run that hasn't reported its session yet also
     drops the messages waiting on it (they have no queued card to cancel
@@ -383,6 +407,17 @@ async def handle_callback_cancel(
         await cfg.bot.answer_callback_query(
             callback_query_id=query.callback_query_id,
             text="nothing is currently running for that message.",
+        )
+        return
+    if _just_answered(query.chat_id, query.message_id):
+        logger.info(
+            "cancel.ignored_after_answer",
+            chat_id=query.chat_id,
+            progress_message_id=query.message_id,
+        )
+        await cfg.bot.answer_callback_query(
+            callback_query_id=query.callback_query_id,
+            text=ANSWERED_TOAST,
         )
         return
     if not _claim_cancel(query.chat_id, query.message_id):

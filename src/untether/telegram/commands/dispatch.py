@@ -19,6 +19,7 @@ from ...utils.error_display import user_safe_error
 from ..chat_prefs import ChatPrefsNotSaved
 from ..files import split_command_args
 from ..types import TelegramCallbackQuery, TelegramIncomingMessage
+from .cancel import note_card_answered
 from .executor import _TelegramCommandExecutor
 
 if TYPE_CHECKING:
@@ -503,10 +504,12 @@ async def _dispatch_callback(
             )
         return
 
+    from ..approval_originator import APPROVER_COMMAND_IDS
+
     # #1133: opt-in approver list, before the early answer for the same
     # reason as #388 below. Applies to runs with no originator too.
     if cfg.approver_user_ids:
-        from ..approval_originator import APPROVER_COMMAND_IDS, NOT_APPROVER_TEXT
+        from ..approval_originator import NOT_APPROVER_TEXT
 
         if (
             command_id in APPROVER_COMMAND_IDS
@@ -549,6 +552,11 @@ async def _dispatch_callback(
                     callback_query_id, text=NOT_ORIGINATOR_TEXT
                 )
             return
+
+    if command_id in APPROVER_COMMAND_IDS:
+        # #1738: every approval, question and plan answer, on every engine.
+        # Before the first await, so the next tap can't get in ahead of it.
+        note_card_answered(msg.chat_id, msg.message_id)
 
     allowlist = cfg.runtime.allowlist
     chat_id = msg.chat_id

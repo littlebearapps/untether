@@ -134,6 +134,8 @@ Each request can be answered once. A second tap (yours or someone else's in a gr
 - **No longer needed** — the engine withdrew the request, for example because the turn ended; its buttons are removed
 - **This request has expired** — a newer request replaced it, or Untether no longer knows about it (for example after a restart)
 
+Once you answer, the message can shrink to just its **cancel** button, right where Approve was. So a tap on cancel within 2 seconds of answering on that same message doesn't stop the run; a popup says so. Tap cancel again if you meant it. A typed `/cancel` always works at once ([#1738](https://github.com/littlebearapps/untether/issues/1738)).
+
 Buttons only work in the chat they were posted in: a forged approval sent from another chat reads as expired and changes nothing ([#388](https://github.com/littlebearapps/untether/issues/388)).
 
 An unanswered request waits for you: Claude Code has no deadline on it, and Untether no longer denies it after 5 minutes ([#844](https://github.com/littlebearapps/untether/issues/844)). You get reminders while it waits, and the session closes at its 4-hour cap.
