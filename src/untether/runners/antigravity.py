@@ -1582,6 +1582,11 @@ class AntigravityStreamState:
     warm_lock: anyio.Lock = field(default_factory=anyio.Lock)
     warm_closing: str | None = None
 
+    @property
+    def being_killed(self) -> bool:
+        """Untether has decided to stop this process (#1737)."""
+        return self.kill_reason is not None or self.permission_refused
+
     # -- the bridge's live-session probes (#776 names; #977) -----------------
 
     @property
@@ -2928,7 +2933,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         payload = self.stdin_payload(prompt, None, state=state)
         assert payload is not None
         async with state.warm_lock:
-            if state.warm_closing:
+            if state.warm_closing or state.being_killed:
                 return "closed"
             # Before the write: agy's ``user_input`` step may come back first.
             state.warm_uuids.append(command_uuid)

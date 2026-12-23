@@ -1106,3 +1106,70 @@ async def test_1737_followup_queued_during_the_first_turn(
 
     assert _stdin_lines(warm) == (["ONE", "TWO"] if ends == "answer" else ["ONE"])
     assert resumed == (["TWO"] if ends == "run_cancel" else [])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("queued", ["before_the_kill", "after_the_kill"])
+async def test_1737_followup_is_not_written_to_a_dying_process(
+    project: Path,  # noqa: F811
+    warm: Path,
+    fast: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    queued: str,
+) -> None:
+    """A quota line makes Untether stop agy, which ignores SIGTERM and still
+    prints its result, so it looks idle until the SIGKILL. The message must
+    resume afterwards, not be lost with the process."""
+    switch_on(monkeypatch, tmp_path)
+    monkeypatch.setattr(agy_live, "_live_settings", lambda: (60.0, 14400.0))
+    go = tmp_path / "go"
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_GO", str(go))
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_IGNORE_TERM", "1")
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_TIME_SCALE", "1")
+    lines = [
+        line
+        for line in (FIXTURES / "warm_two_turns.script").read_text().splitlines()
+        if not line.startswith("sleep:")
+    ]
+    first_result = next(i for i, line in enumerate(lines) if '"event":"result"' in line)
+    lines[first_result] = lines[first_result].replace('"SUCCESS"', '"ERROR"', 1)
+    lines[first_result:first_result] = [
+        "wait_go:",
+        "err:Individual quota reached for gemini-3.8-flash, retrying in 30s",
+        "sleep:0.5",
+    ]
+    script = tmp_path / "dying.script"
+    script.write_text("\n".join(lines))
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCRIPT", str(script))
+
+    resumed: list[str] = []
+
+    async def run_job(job: ThreadJob) -> None:
+        resumed.append(job.text)
+
+    run = WarmRun(_runner())
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tg:
+            scheduler = ThreadScheduler(
+                task_group=tg, run_job=run_job, inject_job=inject_live_followup
+            )
+            tg.start_soon(run.consume, "ONE")
+            await run.until(lambda e: isinstance(e, StartedEvent))
+            await scheduler.note_thread_known(TOKEN, run.done)
+            entry = agy_live.entry(CID)
+            assert entry is not None
+            if queued == "before_the_kill":
+                await scheduler.enqueue_resume(1, 2, "TWO", TOKEN)
+                await anyio.sleep(0.2)
+            go.touch()
+            while entry.state.kill_reason is None:
+                await anyio.sleep(0.01)
+            if queued == "after_the_kill":
+                await scheduler.enqueue_resume(1, 2, "TWO", TOKEN)
+            await run.done.wait()
+            while not resumed:
+                await anyio.sleep(0.01)
+
+    assert _stdin_lines(warm) == ["ONE"]
+    assert resumed == ["TWO"]
