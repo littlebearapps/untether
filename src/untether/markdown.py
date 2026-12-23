@@ -242,7 +242,7 @@ _WEB_SEARCH_PREFIX: dict[str, str] = {
 
 
 def format_action_title(action: Action, *, command_width: int | None) -> str:
-    title = redact_error_secrets(str(action.title or ""))
+    title = str(action.title or "") if action.kind == "warning" and isinstance(action.detail, dict) and "request_id" in action.detail else redact_error_secrets(str(action.title or ""))
     kind = action.kind
     if kind == "command":
         # #871: a fence longer than any backtick in the command, so an inner
