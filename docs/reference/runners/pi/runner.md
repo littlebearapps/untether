@@ -1,4 +1,4 @@
-Below is a concrete implementation spec for the **Pi (pi-coding-agent CLI)** runner shipped in Untether (v0.5.0).
+Below is a concrete implementation spec for the **Pi (pi-coding-agent CLI)** runner.
 
 ---
 

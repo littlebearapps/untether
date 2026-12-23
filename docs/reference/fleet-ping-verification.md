@@ -15,8 +15,8 @@ small.)
 ## When to run
 
 Immediately after `scripts/fleet-rollout.sh <version>` reports all hosts `OK`, and
-after `scripts/fleet-status.sh` shows every host on the target version. Version-on-disk
-+ service-active + `🏓 pong` together mean the rollout truly landed.
+after `scripts/fleet-status.sh` shows every host on the target version. The right version
+on disk, an active service and `🏓 pong` together mean the rollout truly landed.
 
 ## The five bots
 

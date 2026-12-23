@@ -5,8 +5,7 @@ description: "Common questions about Untether: installation, supported engines, 
 
 # Frequently Asked Questions
 
-> Quick answers to the questions users ask most often. Also surfaced at
-> <https://littlebearapps.com/help/untether/faq/>. Website: <https://untether.cc>.
+> Quick answers to the questions users ask most often. Website: <https://untether.cc>.
 
 ## What is Untether?
 

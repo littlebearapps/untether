@@ -28,7 +28,7 @@ The Untether event model uses 3 event types. The `action` event includes a `phas
 
 ### 1) `started`
 
-Emitted once **as soon as you know the resume token** (Codex: `thread.started.thread_id`).
+Emitted **as soon as the resume token is known** (Codex: `thread.started.thread_id`).
 
 ```json
 {
@@ -82,11 +82,11 @@ Emitted once at end-of-run with the **final answer** (from `agent_message`) and 
 
 The runner forwards `turn.completed.usage` unchanged: all five fields, as the thread's running total. The bridge then rewrites the five flat fields to **this run's delta** using the per-thread ledger in `session_costs.json`, and adds `thread_total_usage` (the running total) and `token_delta_source` ([#419](https://github.com/littlebearapps/untether/issues/419); details in the [cheatsheet](exec-json-cheatsheet.md)). `/usage` in a Codex chat shows the token totals of the chat's last Codex session, with cached input and reasoning output shown as subsets ([#417](https://github.com/littlebearapps/untether/issues/417)). Codex has no subscription-quota data.
 
-Why this fits Untether cleanly:
+How the three events are used:
 
-* Your `started` corresponds to the old “session.started” concept (runner learns resume token; bridge can now safely serialise per thread). 
-* Your `action` is “everything that would have been action.started/action.completed/log/error” collapsed into one stream. 
-* Your `completed` corresponds to final `RunResult` + status, using Codex’s `agent_message` as the answer source.  
+* `started` carries the resume token. The runner takes that thread's session lock before it passes the event on, so runs on one thread never overlap.
+* `action` carries every step, note and warning, with `phase` for its lifecycle.
+* `completed` carries the final status, the answer (from Codex's `agent_message` items) and the usage.
 
 ---
 
@@ -100,7 +100,7 @@ From the bridge/runner point of view:
 4. Codex runner spawns `codex exec --json ...` and reads JSONL line-by-line. 
 5. The *first moment the runner can know thread identity* is:
 
-   * `thread.started` → contains `thread_id` (this is your resume value)
+   * `thread.started` → contains `thread_id` (the resume value)
 6. Runner must (per Untether’s concurrency invariant) **acquire the per-thread lock as soon as the new thread token is known**, before emitting `started`. 
 7. Runner translates subsequent Codex JSONL lines into `action` events for progress rendering.
 8. Runner captures the final answer from `item.completed` where `item.type="agent_message"`. 
@@ -108,7 +108,7 @@ From the bridge/runner point of view:
 
 ---
 
-## Direct translation: every Codex `exec --json` line → your 3-event schema
+## Direct translation: every Codex `exec --json` line → the 3-event schema
 
 Codex emits two categories: **top-level lines** and **item lines**. 
 
@@ -128,7 +128,7 @@ Codex:
 
   * `resume.value = thread_id`
 
-This is exactly the “learn resume tag” moment you described. 
+On a new thread this is the first line that names it. On a resumed run the id must match the one Untether asked for; a different id ends the run with an error.
 
 ---
 
@@ -140,13 +140,13 @@ Codex:
 {"type":"turn.started"}
 ```
 
-→ Untether (recommended):
+→ Untether:
 
-* emit **`action`** with a synthetic action id, e.g. `"turn_0"`
+* emit **`action`** with a synthetic action id, `turn_<n>`, counted from `turn_0` within the run
 
   * `kind="turn"`, `phase="started"`, `title="turn started"`
 
-You *can* also drop it if your UI doesn’t care, but if you want “every codex type translates”, this maps cleanly into `action`.
+It also clears the answer stored for the previous turn.
 
 ---
 
@@ -166,7 +166,7 @@ Codex includes usage:
   * `answer = last seen agent_message text` (or `""` if none)
   * `usage = usage` (optional)
 
-This is your authoritative “run succeeded” boundary. 
+This line is what marks the run as succeeded.
 
 ---
 
@@ -214,8 +214,8 @@ The run ends via `turn.completed` / `turn.failed`, or when the process exits: a 
 
 ### B) Item lines: `item.started`, `item.updated`, `item.completed`
 
-All item lines include `item.id` and it is stable across updates/completion. 
-That means your `action.action.id` should just be `item.id` — perfect match to “stable within a run”.
+All item lines include `item.id`, which stays the same from `item.started` to `item.completed`, so it is used
+unchanged as `action.action.id`.
 
 #### General rule (for any item.* line)
 
@@ -353,7 +353,7 @@ Codex includes checklist items with `completed` booleans.
 * `phase` maps 1:1 to started/updated/completed
 * `ok=true` when phase completed
 
-This is the one case where `item.updated` is common; your unified `action` event is exactly the right shape for it.
+This is the one item type where `item.updated` is common; each update edits the same row.
 
 ---
 
@@ -384,9 +384,9 @@ Cheatsheet: this is a **non-fatal warning** (different from top-level fatal `err
 
 ---
 
-## Suggested “single-pass” translator logic (pseudocode)
+## Translator logic (simplified pseudocode)
 
-This shows how to implement it without needing more than one pass or complicated buffering:
+The translation is a single pass over the stream:
 
 ```python
 final_answer = None
@@ -411,6 +411,8 @@ for line in codex_jsonl_stream:
         emit({"type":"action","engine":"codex",
               "action":{"id":f"turn_{turn_index}","kind":"turn","title":"turn started","detail":{}},
               "phase":"started"})
+        turn_index += 1
+        final_answer = None
         continue
 
     if t == "item.started" or t == "item.updated" or t == "item.completed":
@@ -418,7 +420,8 @@ for line in codex_jsonl_stream:
         item_type = item["type"]
         item_id = item["id"]
 
-        if t == "item.completed" and item_type == "agent_message":
+        if t == "item.completed" and item_type == "agent_message" and item.get("phase") != "commentary":
+            # simplified: a `final_answer` message wins over a later one with no phase
             final_answer = item.get("text","")
             continue
 
@@ -453,15 +456,12 @@ This design preserves the Untether ordering/serialisation principles: `started` 
 
 ---
 
-## One practical note: what “completed” should mean
+## When `completed` is emitted
 
-Even though you *learn* the final answer at `agent_message`, you generally want `completed` to be emitted at the **turn boundary** (`turn.completed` / `turn.failed`), because:
+The answer text arrives in `agent_message`, but `completed` is emitted at the **turn boundary** (`turn.completed` / `turn.failed`), because:
 
-* you can attach usage (`turn.completed.usage`) only there, 
-* you guarantee `completed` is truly the last event,
-* you still use `agent_message` as the authoritative answer payload.
-
-That still matches your intent (“completed is when we get final answer”) because the answer comes from `agent_message`; you just *publish* it at the terminal boundary.
+* only `turn.completed` carries the usage,
+* items can still follow an `agent_message`, and `completed` must be the run's last event.
 
 ---
 

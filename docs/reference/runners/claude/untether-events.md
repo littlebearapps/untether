@@ -420,7 +420,7 @@ exported). Full rules: runner spec → "Context usage" and "Compaction".
 
 ---
 
-## 7. Implementation checklist (v0.3.0)
+## 7. Implementation checklist
 
 Claude Code runner implementation summary (no Untether domain model changes):
 
