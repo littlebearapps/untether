@@ -6074,6 +6074,53 @@ async def test_run_main_loop_hides_resume_line_without_context(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("command", "reply_to_text", "error"),
+    [
+        ("/continue /codex /codex", None, "multiple engine directives"),
+        ("/continue", "done\n\ndir: gone", "unknown project 'gone' in ctx line"),
+    ],
+)
+async def test_run_main_loop_command_directive_error_keeps_polling(
+    command: str, reply_to_text: str | None, error: str
+) -> None:
+    """#1756: an unresolvable directive in a command must not stop the bot."""
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(transport, runner)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text=command,
+            reply_to_message_id=20 if reply_to_text else None,
+            reply_to_text=reply_to_text,
+            reply_to_is_bot=bool(reply_to_text),
+            reply_to_sender_id=1 if reply_to_text else None,  # FakeBot.get_me().id
+            sender_id=123,
+            chat_type="private",
+        )
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=2,
+            text="hello",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+        )
+
+    await run_main_loop(cfg, poller)
+
+    assert any(error in call["message"].text for call in transport.send_calls)
+    assert len(runner.calls) == 1  # the command itself started nothing
+    assert runner.calls[0][0].endswith("hello")
+
+
+@pytest.mark.anyio
 async def test_run_main_loop_applies_chat_bound_context(
     tmp_path: Path,
 ) -> None:

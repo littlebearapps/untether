@@ -4504,12 +4504,16 @@ async def run_main_loop(
 
                 if command_id == "continue":
                     prompt_text = args_text.strip() if args_text else ""
-                    resolved = cfg.runtime.resolve_message(
-                        text=prompt_text,
-                        reply_text=msg.routing_reply_text,
-                        ambient_context=ambient_context,
-                        chat_id=chat_id,
-                    )
+                    try:
+                        resolved = cfg.runtime.resolve_message(
+                            text=prompt_text,
+                            reply_text=msg.routing_reply_text,
+                            ambient_context=ambient_context,
+                            chat_id=chat_id,
+                        )
+                    except DirectiveError as exc:
+                        await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
+                        return
                     engine_resolution = await resolve_engine_defaults(
                         explicit_engine=resolved.engine_override,
                         context=resolved.context,
