@@ -1450,3 +1450,5 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
     assert "just before /new" in dropped[-1]["message"].text
     # Untether's own stop is not reported as a crash.
     assert not [e for e in logs if e["event"].endswith("died_unexpectedly")]
+    names = [e["event"] for e in logs]  # #1744
+    assert names.count("subprocess.exit") == names.count("subprocess.spawn") == 1

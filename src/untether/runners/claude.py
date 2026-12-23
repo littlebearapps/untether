@@ -141,6 +141,7 @@ from ..utils.paths import (
 from ..utils.proc_diag import CliScan, hook_clock
 from ..utils.streams import drain_stderr
 from ..utils.subprocess import (
+    log_process_exit,
     manage_subprocess,
     redact_env_i_args,
     signal_pid_group,
@@ -13583,7 +13584,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # auto-continue applies to (nsd fleet logs: 2 auto-continues
                 # fired straight after a rc=143 SIGTERM exit).
                 stream.proc_returncode = rc
-                run_logger.info("subprocess.exit", pid=proc.pid, rc=rc)
+                log_process_exit(proc, rc, run_logger)
                 if stream.did_emit_completed:
                     if state.live_mode:
                         # #1001: an idle live session that died on its own.

@@ -2336,3 +2336,9 @@ Attestation run 2026-11-27 on `44a7a284`, 0 FAILs. Every required row PASS excep
 | R363-1733 `/continue` with a warm session ([#1733](https://github.com/littlebearapps/untether/issues/1733)) | CX-42; AG-68 started with a normal message, sent within 2 s of the answer; R362-1275a on Claude; and `/cancel` in the middle of a turn with `/continue` straight after, on Codex app-server and Antigravity | The old process is gone before the new `subprocess.spawn` on every engine (its `subprocess.exit` line can be logged up to about 0.5 s late: sample the pid if the order looks wrong); never two processes on one conversation; with nothing warm, no added delay |
 
 **Required for 0.36.3rc6:** a delta on rc5: every row above, Tier 7, Tier 1 on all five supported engines, B-LIVE-1…7, B-RESUME, the Codex live-session and steer rows, AG-62…AG-69 and Tier 2 C1–C6.
+
+## 0.36.3rc7 scenarios
+
+| ID | Steps | Pass |
+|---|---|---|
+| R363-1744 one exit line per spawn ([#1744](https://github.com/littlebearapps/untether/issues/1744)) | Live session, `Reply with exactly: ONE`; send `/new` as soon as the answer appears (at least 5 tries on Claude), then the same with `/cancel`. Repeat on Antigravity with `live_sessions = true` and on Codex app-server | One `subprocess.exit` for each `subprocess.spawn` pid, never two; `reason=teardown` when the run was stopped. On Codex and Antigravity the line can follow the next `subprocess.spawn` by up to about 0.5 s (the watchdog's poll) |
