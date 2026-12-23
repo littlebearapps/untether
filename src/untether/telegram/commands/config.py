@@ -264,6 +264,17 @@ def _home_hint(setting: str, value: str) -> str:
     return f"  · {hint}" if hint else ""
 
 
+def _footer_defaults() -> Any:
+    """The ``[footer]`` settings a chat without its own override gets."""
+    from ...settings import FooterSettings, load_settings_if_exists
+
+    try:
+        result = load_settings_if_exists()
+        return result[0].footer if result else FooterSettings()
+    except (OSError, ValueError, KeyError):
+        return FooterSettings()
+
+
 async def _page_home(ctx: CommandContext) -> None:
     from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import (
@@ -398,16 +409,8 @@ async def _page_home(ctx: CommandContext) -> None:
     has_sub_usage = current_engine in SUBSCRIPTION_USAGE_SUPPORTED_ENGINES
 
     # Resolve cost & usage label to effective values
+    _footer_cfg = _footer_defaults()
     if show_cost_usage:
-        from ...settings import FooterSettings
-        from ...settings import load_settings_if_exists as _load_cu_cfg
-
-        try:
-            _cu_result = _load_cu_cfg()
-            _footer_cfg = _cu_result[0].footer if _cu_result else FooterSettings()
-        except (OSError, ValueError, KeyError):
-            _footer_cfg = FooterSettings()
-
         _eff_ac = _cu_ac if _cu_ac is not None else _footer_cfg.show_api_cost
         _eff_su = _cu_su if _cu_su is not None else _footer_cfg.show_subscription_usage
         parts: list[str] = []
@@ -501,12 +504,16 @@ async def _page_home(ctx: CommandContext) -> None:
     else:
         rl_label = "on" if _resume_default else "off"
 
+    il = engine_override.show_info_line if engine_override else None
+    il_on = _footer_cfg.show_info_line if il is None else il
+
     # --- Display ---
     lines.append("<b>Display</b>")
     if show_cost_usage:
         lines.append(f"Cost & usage: <b>{cu_label}</b>")
     lines.append(f"Verbose: <b>{vb_display}</b>{_home_hint('vb', verbose_label)}")
     lines.append(f"Resume line: <b>{rl_label}</b>")
+    lines.append(f"Info line: <b>{'on' if il_on else 'off'}</b>")
     lines.append("")
 
     # --- Routing ---
@@ -704,6 +711,8 @@ async def _page_home(ctx: CommandContext) -> None:
                 buttons.append(row4)
         else:
             buttons.append([{"text": "ℹ️ About", "callback_data": "config:ab"}])
+
+    buttons.append([{"text": "🏷 Info line", "callback_data": "config:il"}])
 
     if (codex_followup or followup_chat is not None) and not followup_in_layout:
         buttons.append([{"text": "↪️ Follow-up", "callback_data": "config:fu"}])
@@ -1495,6 +1504,8 @@ async def _page_engine(ctx: CommandContext, action: str | None = None) -> None:
         _shown_model(model_override) if model_override else f"default ({engine_hint})"
     )
 
+    has_picker = current_engine == "opencode" and current_engine in available  # #512
+
     lines = [
         "<b>⚙️ Engine & model</b>",
         "",
@@ -1504,7 +1515,8 @@ async def _page_engine(ctx: CommandContext, action: str | None = None) -> None:
         f"Engine: <b>{effective_label}</b>",
         f"Model: <b>{model_label}</b>",
         "",
-        "Use <code>/model set &lt;name&gt;</code> to choose a model.",
+        ("Tap <b>Choose model</b>, or use" if has_picker else "Use")
+        + " <code>/model set &lt;name&gt;</code> to choose a model.",
     ]
 
     if any(eid in DEPRECATED_ENGINES for eid in available):
@@ -1542,6 +1554,8 @@ async def _page_engine(ctx: CommandContext, action: str | None = None) -> None:
         engine_buttons[i : i + 2] for i in range(0, len(engine_buttons), 2)
     ]
 
+    if has_picker:
+        buttons.append([{"text": "Choose model", "callback_data": "config:md:v0"}])
     buttons.append(
         [
             {"text": "Clear engine", "callback_data": "config:ag:clr"},
@@ -1767,16 +1781,24 @@ async def _page_followup(ctx: CommandContext, action: str | None = None) -> None
 # ---------------------------------------------------------------------------
 
 
-async def _page_model(ctx: CommandContext, action: str | None = None) -> None:
-    """Legacy model page — redirects to the merged engine & model page.
+# #512: the picker's callback data, after ``config:md:``. A view only shows a
+# page: ``v<page>`` (providers) or ``v<provider>.<page>`` (its models). A pick
+# is ``s<list fingerprint>.<index>``: an index alone could name another model
+# once the list changed.
+_MD_VIEW_RE = re.compile(r"v([0-9]{1,4})(?:\.([0-9]{1,4}))?")
+_MD_PICK_RE = re.compile(r"s([0-9a-f]{8})\.([0-9]{1,5})")
+_MD_PROVIDERS_PER_PAGE = 20
+_MD_MODELS_PER_PAGE = 10
 
-    Kept for backwards compatibility (deep links to ``config:md``).
-    The ``clr`` action is still handled here, then redirects to engine page.
-    """
+
+async def _page_model(ctx: CommandContext, action: str | None = None) -> None:
+    """OpenCode's model picker (#512). Anything else shows the merged engine &
+    model page (old ``config:md`` buttons); ``clr`` is still handled here."""
     from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import with_override
 
     if action == "clr":
+        _set_late_toast(ctx, _TOAST_LABELS["md"][action])
         config_path = ctx.config_path
         if config_path is not None:
             prefs = shared_prefs_store(config_path)
@@ -1794,8 +1816,173 @@ async def _page_model(ctx: CommandContext, action: str | None = None) -> None:
         await _page_engine(ctx)
         return
 
+    if pick := _MD_PICK_RE.fullmatch(action or ""):
+        await _pick_opencode_model(ctx, pick[1], int(pick[2]))
+        return
+    view = _MD_VIEW_RE.fullmatch(action or "")
+    if view is not None or action == "re":
+        await _page_opencode_models(ctx, view)
+        return
+    if action is not None:
+        _set_late_toast(ctx, _STALE_TOAST)
+
     # For navigation, redirect to the merged engine & model page
     await _page_engine(ctx)
+
+
+async def _opencode_here(ctx: CommandContext) -> tuple[Any, Any] | None:
+    """``(runner, folder)`` when a plain message in this chat runs OpenCode."""
+    from ...runners.opencode import OpenCodeRunner
+
+    engine, _ = await _resolve_effective_engine(ctx)
+    if engine != "opencode" or ctx.config_path is None:
+        return None
+    try:
+        runner = ctx.runtime.resolve_runner(
+            resume_token=None, engine_override=engine
+        ).runner
+    except Exception:  # noqa: BLE001 — e.g. not installed: no picker
+        return None
+    if not isinstance(runner, OpenCodeRunner):
+        return None
+    return runner, await anyio.to_thread.run_sync(_chat_project_cwd, ctx)
+
+
+async def _pick_opencode_model(
+    ctx: CommandContext, fingerprint: str, index: int
+) -> None:
+    from ...runners.opencode import picked_opencode_model
+    from ..chat_prefs import shared_prefs_store
+    from ..engine_overrides import with_override
+
+    here = await _opencode_here(ctx)
+    model = picked_opencode_model(*here, fingerprint, index) if here else None
+    if model is None or ctx.config_path is None:
+        # Another engine now, a restart, or the list expired or changed: refuse
+        # rather than guess, and leave the page alone (as in #1473).
+        _set_late_toast(ctx, _STALE_TOAST)
+        return
+    prefs = shared_prefs_store(ctx.config_path)
+    chat_id = ctx.message.channel_id
+    current = await prefs.get_engine_override(chat_id, "opencode")
+    updated = with_override(current, model=model)
+    await prefs.set_engine_override(chat_id, "opencode", updated)
+    logger.info(
+        "config.model.set",
+        chat_id=chat_id,
+        sender_id=ctx.message.sender_id,
+        engine="opencode",
+        model=model,
+    )
+    _set_late_toast(ctx, f"Model: {model}"[:200])  # Telegram's toast limit
+    await _page_engine(ctx)
+
+
+async def _page_opencode_models(
+    ctx: CommandContext, view: re.Match[str] | None
+) -> None:
+    """The providers, or one provider's models. *view* None: Refresh."""
+    from ...runners.opencode import peek_opencode_models, read_opencode_models
+    from ..chat_prefs import shared_prefs_store
+    from ..engine_overrides import get_engine_default_model
+
+    here = await _opencode_here(ctx)
+    if here is None or ctx.config_path is None:
+        await _page_engine(ctx)
+        return
+    runner, cwd = here
+    title = "<b>⚙️ OpenCode models</b>"
+    back = {"text": "← Back", "callback_data": "config:ag"}
+    refresh = {"text": "↻ Refresh", "callback_data": "config:md:re"}
+    if _is_callback(ctx) and (view is None or not peek_opencode_models(runner, cwd)):
+        # No Back button here: the list would replace the page it opened.
+        await _respond(ctx, f"{title}\n\nAsking OpenCode for its models…", [])
+    models = await read_opencode_models(runner, cwd, refresh=view is None)
+    if models is None:
+        await _respond(
+            ctx,
+            f"{title}\n\nOpenCode didn't return a model list.\n\n"
+            "Use <code>/model set &lt;name&gt;</code> to choose a model.",
+            [[refresh, back]],
+        )
+        return
+
+    prefs = shared_prefs_store(ctx.config_path)
+    override = await prefs.get_engine_override(ctx.message.channel_id, "opencode")
+    active = (
+        (override.model if override else None)
+        or runner.model
+        or get_engine_default_model("opencode")
+        or ""
+    )
+    providers: dict[str, list[tuple[int, str]]] = {}
+    for index, model in enumerate(models.ids):
+        provider, _, name = model.partition("/")
+        providers.setdefault(provider, []).append((index, name))
+
+    chosen: int | None = None
+    page = int(view[1]) if view is not None else 0
+    if view is not None and view[2] is not None:
+        chosen, page = int(view[1]), int(view[2])
+        if chosen >= len(providers):  # an old button; the list is shorter now
+            chosen, page = None, 0
+    if len(providers) == 1:
+        chosen = 0  # nothing to choose between
+
+    if chosen is None:
+        heading = "Choose a provider."
+        prefix, columns, size = "v", 2, _MD_PROVIDERS_PER_PAGE
+        items = [
+            {
+                "text": _check(
+                    f"{provider} ({len(found)})",
+                    active=active.partition("/")[0] == provider,
+                ),
+                "callback_data": f"config:md:{prefix}{n}.0",
+            }
+            for n, (provider, found) in enumerate(providers.items())
+        ]
+    else:
+        provider, found = list(providers.items())[chosen]
+        heading = (
+            f"Provider: <b>{html.escape(provider)}</b>\n\n"
+            "Tap a model to use it in this chat from the next run."
+        )
+        prefix, columns, size = f"v{chosen}.", 1, _MD_MODELS_PER_PAGE
+        pick = f"s{models.fingerprint}."
+        items = [
+            {
+                "text": _check(name, active=active == f"{provider}/{name}"),
+                "callback_data": f"config:md:{pick}{index}",
+            }
+            for index, name in found
+        ]
+        if len(providers) > 1:
+            back = {"text": "← Back", "callback_data": "config:md:v0"}
+
+    pages = (len(items) + size - 1) // size
+    page = min(page, pages - 1)
+    shown = items[page * size : (page + 1) * size]
+    buttons = [shown[i : i + columns] for i in range(0, len(shown), columns)]
+    if pages > 1:
+        heading += f"\nPage {page + 1} of {pages}."
+        buttons.append(
+            [
+                {"text": label, "callback_data": f"config:md:{prefix}{target}"}
+                for label, target in (("‹ Prev", page - 1), ("Next ›", page + 1))
+                if 0 <= target < pages
+            ]
+        )
+    buttons.append([refresh, back])
+    lines = [
+        title,
+        "",
+        f"Model: <b>{_shown_model(active) if active else 'default'}</b>",
+        heading,
+        "",
+        _learn_more("model-reasoning"),
+    ]
+    await _respond(ctx, "\n".join(lines), buttons)
 
 
 # ---------------------------------------------------------------------------
@@ -3000,14 +3187,7 @@ async def _page_cost_usage(ctx: CommandContext, action: str | None = None) -> No
     ac = override.show_api_cost if override else None
     su = override.show_subscription_usage if override else None
     # Unset per-chat values fall back to ``[footer]``, as on the home page.
-    from ...settings import FooterSettings
-    from ...settings import load_settings_if_exists as _load_footer_cfg
-
-    try:
-        _footer_result = _load_footer_cfg()
-        footer_cfg = _footer_result[0].footer if _footer_result else FooterSettings()
-    except (OSError, ValueError, KeyError):
-        footer_cfg = FooterSettings()
+    footer_cfg = _footer_defaults()
     ac_default = footer_cfg.show_api_cost
     su_default = footer_cfg.show_subscription_usage
 
@@ -3209,6 +3389,77 @@ async def _page_resume_line(ctx: CommandContext, action: str | None = None) -> N
             on_data="config:rl:on",
             off_data="config:rl:off",
             clr_data="config:rl:clr",
+        ),
+        [{"text": "← Back", "callback_data": "config:home"}],
+    ]
+
+    await _respond(ctx, "\n".join(lines), buttons)
+
+
+# ---------------------------------------------------------------------------
+# Info line (#243)
+# ---------------------------------------------------------------------------
+
+
+async def _page_info_line(ctx: CommandContext, action: str | None = None) -> None:
+    from ..chat_prefs import shared_prefs_store
+    from ..engine_overrides import with_override
+
+    config_path = ctx.config_path
+    if config_path is None:
+        await _respond(
+            ctx,
+            f"<b>🏷 Info line</b>\n\nUnavailable {NO_CONFIG_PATH}",
+            [[{"text": "← Back", "callback_data": "config:home"}]],
+        )
+        return
+
+    prefs = shared_prefs_store(config_path)
+    chat_id = ctx.message.channel_id
+    current_engine, _ = await _resolve_effective_engine(ctx)
+    override = await prefs.get_engine_override(chat_id, current_engine)
+
+    if action in ("on", "off", "clr"):
+        new_val = {"on": True, "off": False, "clr": None}[action]
+        updated = with_override(override, show_info_line=new_val)
+        await prefs.set_engine_override(chat_id, current_engine, updated)
+        logger.info(
+            "config.info_line.set",
+            chat_id=chat_id,
+            sender_id=ctx.message.sender_id,
+            value=new_val,
+        )
+        await _page_home(ctx)
+        return
+
+    current = override.show_info_line if override else None
+    default = _footer_defaults().show_info_line
+    shown = default if current is None else current
+
+    lines = [
+        "<b>🏷 Info line</b>",
+        "",
+        f"Current: <b>{'on' if shown else 'off'}</b>",
+        "",
+        "Shows the project, branch, model and permission mode under each message.",
+        "",
+        "⚠️ With it off, a reply can't read the project or branch from an old "
+        "message. If that message shows a resume line, the reply goes back to "
+        "its session's project until Untether restarts. Otherwise it runs in "
+        "the project this chat or topic is set to. The resume line and "
+        "warnings aren't affected.",
+        "",
+        _learn_more("context-resolution", "context-footer-dir"),
+    ]
+
+    buttons = [
+        _toggle_row(
+            "Info",
+            current=current,
+            default=default,
+            on_data="config:il:on",
+            off_data="config:il:off",
+            clr_data="config:il:clr",
         ),
         [{"text": "← Back", "callback_data": "config:home"}],
     ]
@@ -3506,6 +3757,7 @@ _PAGES: dict[str, object] = {
     "dp": _page_diff_preview,
     "cu": _page_cost_usage,
     "rl": _page_resume_line,
+    "il": _page_info_line,
     "ab": _page_about,
     "loop": _page_loop,
     "gt": _page_agy_gate,
@@ -3558,6 +3810,7 @@ _MUTATING_ACTIONS: dict[str, frozenset[str]] = {
     # Pause / resume stops or restarts every cron and webhook on the host,
     # not only this chat's.
     "tg": frozenset({"pause", "resume"}),
+    # #512: a pick (``_MD_PICK_RE``) isn't listed anywhere, so it's a change.
     "md": frozenset({"clr"}),
     "rs": frozenset({*_RS_ACTIONS, "clr"}),
     "aq": _ON_OFF_CLR,
@@ -3567,6 +3820,7 @@ _MUTATING_ACTIONS: dict[str, frozenset[str]] = {
         f"{prefix}_{act}" for prefix in ("ac", "su", "bg", "bc") for act in _ON_OFF_CLR
     ),
     "rl": _ON_OFF_CLR,
+    "il": _ON_OFF_CLR,
     "ab": frozenset(),
     # #980: read-only status; Re-check (`rc`) is in _OPEN_ACTIONS. #1032:
     # Revoke trust (`rv`) removes this chat's Ask me trust record.
@@ -3584,6 +3838,9 @@ _OPEN_ACTIONS: dict[str, frozenset[str]] = {
     # #980: re-runs agy's own zero-token `-p /hooks` listing for this chat's
     # project; changes no setting and writes nothing (REVIEW-2 m3).
     "gt": frozenset({"rc"}),
+    # #512: re-reads OpenCode's model list. The picker's own pages are open
+    # too, by pattern (``classify_config_action``).
+    "md": frozenset({"re"}),
 }
 
 CONFIG_ADMIN_GATE = SETTINGS_ADMIN_GATE
@@ -3677,6 +3934,11 @@ _TOAST_LABELS: dict[str, dict[str, str]] = {
         "off": "Resume line: off",
         "clr": "Resume line: cleared",
     },
+    "il": {
+        "on": "Info line: on",
+        "off": "Info line: off",
+        "clr": "Info line: cleared",
+    },
     "loop": {
         "on": "🔁 Loop mode: on",
         "off": "🔁 Loop mode: off",
@@ -3693,8 +3955,9 @@ _TOAST_LABELS: dict[str, dict[str, str]] = {
 # engines can run, whether any triggers exist). A tap on them is answered
 # after the handler ran, with the toast for what it actually did, so a stale
 # button never announces a change it didn't make.
-# #1700: `rs` too, since the model's own levels decide.
-_LATE_ANSWER_PAGES: frozenset[str] = frozenset({"pm", "ag", "tg", "rs"})
+# #1700: `rs` too, since the model's own levels decide. #512: `md` too, since
+# a picked index may belong to an old list.
+_LATE_ANSWER_PAGES: frozenset[str] = frozenset({"pm", "ag", "tg", "rs", "md"})
 _STALE_TOAST = "Out of date, nothing changed. Reopen /config."
 # callback query id -> toast; popped by the dispatch when it answers.
 _LATE_TOASTS: dict[str, str] = {}
@@ -3740,6 +4003,8 @@ def classify_config_action(args_text: str) -> ConfigActionKind:
         # Home, a page with no action, or an unknown page (which renders home).
         return "open"
     if action in _OPEN_ACTIONS.get(page, frozenset()):
+        return "open"
+    if page == "md" and _MD_VIEW_RE.fullmatch(action):
         return "open"
     return "mutating"
 

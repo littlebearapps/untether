@@ -1016,6 +1016,8 @@ async def test_config_allow_rules_and_non_workspace_access_warn_once_per_digest(
     assert events[0].meta["permissionMode"] == (
         "workspace (agy allows files outside the project)"
     )
+    # #243: marked as a warning, so hiding the 🏷 line keeps it.
+    assert events[0].meta["modeWarning"] == events[0].meta["permissionMode"]
     widened = [e for e in logs if e["event"] == "antigravity.config.widened"]
     assert {e["key"] for e in widened} == {
         "allowNonWorkspaceAccess",
@@ -1024,9 +1026,11 @@ async def test_config_allow_rules_and_non_workspace_access_warn_once_per_digest(
     assert all("command(git status)" not in json.dumps(e) for e in logs)
     events = await _run(runner)  # same digest → no rows again
     assert not _warning_rows(events)
+    assert "modeWarning" in events[0].meta  # ... but every run is marked
     agy_config["value"] = _config(permissions={"allow": ["command(ls)"]})
     events = await _run(runner)
     assert any("1 command pattern(s)" in r.action.title for r in _warning_rows(events))
+    assert "modeWarning" not in events[0].meta
 
 
 @pytest.mark.anyio

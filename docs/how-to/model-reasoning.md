@@ -42,7 +42,7 @@ The override applies to the current chat (or topic, if you're in a forum thread)
 A model id can't start with a dash or contain spaces or control characters: `/model set` refuses such a value, and so does a run that gets one from a cron or `untether.toml` ([#1034](https://github.com/littlebearapps/untether/issues/1034)).
 
 !!! note "OpenCode: use provider/model format"
-    OpenCode requires the `provider/model` format for model overrides (e.g. `openai/gpt-5.5`, `anthropic/claude-sonnet-5-5`). Using just the model name will fail. Example: `/model set opencode openai/gpt-5.5`.
+    OpenCode requires the `provider/model` format for model overrides (e.g. `openai/gpt-5.5`, `anthropic/claude-sonnet-5-5`). Using just the model name will fail. Example: `/model set opencode openai/gpt-5.5`. To pick from a list instead, open `/config` → ⚙️ Engine & model → **Choose model** ([#512](https://github.com/littlebearapps/untether/issues/512)). It sets the chat's model; for a topic of its own, use `/model set` in the topic.
 
 ## Clear model override
 

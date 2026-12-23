@@ -252,7 +252,8 @@ Rules the runner enforces:
     - Full access is unaffected: it doesn't depend on the setting.
 - **Widened settings are shown.** `permissions.allow` rules or `allowNonWorkspaceAccess` in agy's settings add a
   ⚠️ row (once per project and settings change), and the footer label becomes
-  `workspace (agy allows files outside the project)`.
+  `workspace (agy allows files outside the project)`. With the 🏷 line hidden (#243) that
+  label shows as a ⚠️ footer line instead.
 
 ### Ask me
 

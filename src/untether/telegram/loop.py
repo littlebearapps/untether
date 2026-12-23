@@ -22,9 +22,13 @@ from ..context import (
     attended_context,
     unattended_trigger,
 )
-from ..directives import DirectiveError
+from ..directives import DirectiveError, has_context_line, strip_context_lines
 from ..ids import RESERVED_CHAT_COMMANDS, RESERVED_COMMAND_IDS
-from ..live_sessions import live_backend, note_thread_scoped_chat
+from ..live_sessions import (
+    live_backend,
+    note_thread_scoped_chat,
+    session_run_context,
+)
 from ..logging import get_logger
 from ..model import EngineId, ResumeToken
 from ..progress import ProgressTracker
@@ -69,7 +73,12 @@ from .commands.handlers import (
 from .commands.parse import addressed_to_other_bot, is_cancel_command, parse_dot_typo
 from .commands.reply import make_reply
 from .commands.topics import _close_dropped_card
-from .context import _merge_topic_context, _usage_ctx_set, _usage_topic
+from .context import (
+    _merge_topic_context,
+    _usage_ctx_set,
+    _usage_topic,
+    queued_context_line,
+)
 from .engine_defaults import resolve_engine_for_message
 from .engine_overrides import drop_unsupported_reasoning, merge_overrides
 from .first_start import dropped_notice
@@ -230,6 +239,7 @@ async def _resolve_engine_run_options(
             show_api_cost=merged.show_api_cost,
             show_subscription_usage=merged.show_subscription_usage,
             show_resume_line=merged.show_resume_line,
+            show_info_line=merged.show_info_line,
             budget_enabled=merged.budget_enabled,
             budget_auto_cancel=merged.budget_auto_cancel,
             loop_enabled=merged.loop_enabled,
@@ -2283,7 +2293,9 @@ async def _send_queued_progress(
 ) -> MessageRef | None:
     tracker = ProgressTracker(engine=resume_token.engine)
     tracker.set_resume(resume_token)
-    context_line = cfg.runtime.format_context_line(context)
+    context_line = await queued_context_line(
+        cfg.runtime, chat_id=chat_id, engine=resume_token.engine, context=context
+    )
     state = tracker.snapshot(context_line=context_line)
     message = cfg.exec_cfg.presenter.render_progress(
         state,
@@ -4366,6 +4378,58 @@ async def run_main_loop(
                     ambient_context=ambient_context,
                 )
 
+            async def hidden_context_line(msg: TelegramIncomingMessage) -> str | None:
+                """#243: with the 🏷 line hidden for the engine that wrote the
+                replied-to message (its resume line's, else the chat's), the
+                ``dir:`` line Untether recorded for that session, or "". None
+                when the line is shown, or there is nothing to replace."""
+                from ..runner_bridge import _load_footer_settings
+
+                text = msg.reply_to_text or ""
+                reply_text = strip_context_lines(text)
+                topic_key = resolve_topic_key(msg)
+                _, ambient_context = await resolve_ambient_context(
+                    msg.chat_id, topic_key
+                )
+                resolved = cfg.runtime.resolve_message(
+                    text="",
+                    reply_text=reply_text,
+                    ambient_context=ambient_context,
+                    chat_id=msg.chat_id,
+                )
+                token = resolved.resume_token
+                ran_in = (
+                    session_run_context(token.engine, token.value, msg.chat_id)
+                    if token is not None
+                    else None
+                )
+                if ran_in is not None and (
+                    ran_in.project is None
+                    or cfg.runtime.normalize_project_key(ran_in.project) is None
+                ):
+                    ran_in = None  # e.g. removed from the config since
+                if ran_in is None and not has_context_line(text):
+                    return None
+                resolution = await resolve_engine_defaults(
+                    explicit_engine=token.engine if token is not None else None,
+                    context=resolved.context,
+                    chat_id=msg.chat_id,
+                    topic_key=topic_key,
+                )
+                options = await _resolve_engine_run_options(
+                    msg.chat_id,
+                    topic_key[1] if topic_key is not None else None,
+                    resolution.engine,
+                    chat_prefs=state.chat_prefs,
+                    topic_store=state.topic_store,
+                )
+                shown = options.show_info_line if options is not None else None
+                if shown is None:
+                    shown = _load_footer_settings().show_info_line
+                if shown:
+                    return None
+                return cfg.runtime.format_context_line(ran_in) or ""
+
             async def route_message(msg: TelegramIncomingMessage) -> None:
                 if thread_filter_for(msg) is not None:
                     note_thread_scoped_chat(msg.chat_id)  # #1591
@@ -4918,7 +4982,11 @@ async def run_main_loop(
                     if update.reply_to_text is not None and reply_is_from_self(
                         update, cfg.bot_id
                     ):
-                        update = replace(update, reply_to_is_self=True)
+                        update = replace(
+                            update,
+                            reply_to_is_self=True,
+                            hidden_context_line=await hidden_context_line(update),
+                        )
                 if isinstance(update, TelegramCallbackQuery):
                     if update.data == CANCEL_CALLBACK_DATA:
                         tg.start_soon(

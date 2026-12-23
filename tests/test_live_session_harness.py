@@ -1300,7 +1300,7 @@ async def test_1591_live_session_owned_before_the_bridge_sees_it(
         reset_run_channel_id(chat_token)
     ((args, registered),) = seen
     assert args[2:] == (-100555, 42) and registered is False
-    assert live_sessions._SESSION_OWNER[("claude", args[1])] == (-100555, 42)
+    assert live_sessions._SESSION_OWNER[("claude", args[1])][:2] == (-100555, 42)
 
 
 @pytest.mark.parametrize("command", ["new", "cancel", "cancel, new"])

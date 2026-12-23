@@ -5231,6 +5231,85 @@ class TestResumeLine:
         assert "Unavailable" in _last_edit_msg(ctx).text
 
 
+class TestInfoLine243:
+    """#243: the 🏷 Info line page and home row, on every engine."""
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "engine", ["claude", "codex", "opencode", "pi", "antigravity", "gemini"]
+    )
+    async def test_home_row_and_page(self, tmp_path, engine):
+        path = tmp_path / "state.json"
+        ctx = _make_ctx(config_path=path, default_engine=engine)
+        await ConfigCommand().handle(ctx)
+        home = _last_send_msg(ctx)
+        assert "Info line: <b>on</b>" in home.text
+        assert "config:il" in _buttons_data(home)
+
+        ctx = _make_ctx(
+            args_text="il", text="config:il", config_path=path, default_engine=engine
+        )
+        await ConfigCommand().handle(ctx)
+        page = _last_edit_msg(ctx)
+        assert "a reply can't read the project or branch from an old" in page.text
+        assert "✓ On" in _buttons_labels(page)
+
+    @pytest.mark.anyio
+    async def test_toggle_keeps_other_overrides_and_clears(self, tmp_path):
+        from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
+        from untether.telegram.engine_overrides import EngineOverrides
+
+        path = tmp_path / "state.json"
+        prefs = ChatPrefsStore(resolve_prefs_path(path))
+        await prefs.set_engine_override(
+            123, "claude", EngineOverrides(loop_enabled=True)
+        )
+        for action, stored, label in (
+            ("off", False, "off"),
+            ("on", True, "on"),
+            ("clr", None, "on"),
+        ):
+            ctx = _make_ctx(
+                args_text=f"il:{action}",
+                text=f"config:il:{action}",
+                config_path=path,
+                default_engine="claude",
+            )
+            await ConfigCommand().handle(ctx)
+            override = await prefs.get_engine_override(123, "claude")
+            assert override == EngineOverrides(loop_enabled=True, show_info_line=stored)
+            assert f"Info line: <b>{label}</b>" in _last_edit_msg(ctx).text
+
+    @pytest.mark.anyio
+    async def test_unset_follows_the_footer_setting(self, tmp_path):
+        from unittest.mock import patch
+
+        from untether.settings import FooterSettings
+
+        settings = MagicMock(footer=FooterSettings(show_info_line=False))
+        ctx = _make_ctx(
+            args_text="il", text="config:il", config_path=tmp_path / "state.json"
+        )
+        with patch(
+            "untether.settings.load_settings_if_exists",
+            return_value=(settings, tmp_path / "untether.toml"),
+        ):
+            await ConfigCommand().handle(ctx)
+        assert "Current: <b>off</b>" in _last_edit_msg(ctx).text
+
+    @pytest.mark.anyio
+    async def test_no_config_path(self):
+        ctx = _make_ctx(args_text="il", text="config:il", config_path=None)
+        await ConfigCommand().handle(ctx)
+        assert "Unavailable" in _last_edit_msg(ctx).text
+
+    def test_toasts(self):
+        toast = ConfigCommand.early_answer_toast
+        assert toast("il:off") == "Info line: off"
+        assert toast("il:clr") == "Info line: cleared"
+        assert toast("il") is None
+
+
 # ---------------------------------------------------------------------------
 # Resume line toasts
 # ---------------------------------------------------------------------------

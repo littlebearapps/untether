@@ -14,11 +14,13 @@ Session IDs use the format: ses_XXXX (e.g., ses_494719016ffe85dkDMj0FPRbHK)
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,12 +57,14 @@ from ..schemas import opencode as opencode_schema
 from ..utils import engine_argv
 from ..utils.env_policy import (
     NETWORK_ENV_NAMES,
+    apply_run_env,
     filtered_env,
     load_env_extras,
     log_dropped_once,
     log_user_extensions_once,
 )
 from ..utils.paths import relativize_path
+from ..utils.subprocess import manage_subprocess
 from .run_options import get_run_options
 from .tool_actions import tool_input_path, tool_kind_and_title
 
@@ -999,6 +1003,149 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 error=message,
             )
         ]
+
+
+# --- model list (#512) -------------------------------------------------------
+
+_MODELS_TIMEOUT_S = 20.0  # about 3 s on 1.19.6; its plugins load first
+_MODELS_MAX_BYTES = 1_000_000
+_MODELS_TTL_S = 300.0
+_MODELS_FAILURE_TTL_S = 30.0
+_MODELS_REFRESH_GAP_S = 15.0  # ↻ Refresh is open to non-admins; a read costs CPU
+# A tap still counts on a list this old, so a page drawn just before the TTL
+# ran out keeps working for a while.
+_MODELS_TAP_MAX_AGE_S = 900.0
+
+
+@dataclass(frozen=True, slots=True)
+class OpenCodeModels:
+    """One ``opencode models`` read. ``ids`` is empty when the read failed."""
+
+    ids: tuple[str, ...]
+    read_at: float  # time.monotonic()
+
+    @property
+    def fingerprint(self) -> str:
+        """Ties a button's index to exactly this list, in this order."""
+        return hashlib.sha256("\n".join(self.ids).encode()).hexdigest()[:8]
+
+
+# Keyed by (command, folder): OpenCode's config can add providers per project.
+_MODELS_CACHE: dict[tuple[str, str], OpenCodeModels] = {}
+_MODELS_LOCKS: dict[tuple[str, str], anyio.Lock] = {}
+
+
+def reset_models_cache() -> None:
+    _MODELS_CACHE.clear()
+    _MODELS_LOCKS.clear()
+
+
+def parse_opencode_models(output: str) -> tuple[str, ...]:
+    """``opencode models`` prints one ``provider/model`` per line. Anything
+    else (plugin noise, colour codes, an id `/model set` would refuse) is
+    dropped, so every id kept is printable and safe to pass as ``--model``."""
+    ids: dict[str, None] = {}
+    for raw in output.splitlines():
+        line = raw.strip()
+        provider, _, name = line.partition("/")
+        if (
+            provider
+            and name
+            and "\ufffd" not in line  # undecodable: not the real id
+            and engine_argv.model_problem(line) is None
+        ):
+            ids[line] = None
+    return tuple(ids)
+
+
+async def _run_opencode_models(
+    runner: OpenCodeRunner, cwd: Path | None
+) -> tuple[str, ...]:
+    """Run ``opencode models`` (no session, no model call) as a run is spawned:
+    same command, filtered env, folder and guards. Empty on any failure."""
+    if (
+        await runner._unsupported_version_event(None) is not None
+        or runner._check_prespawn_ram_guard(None) is not None
+    ):
+        return ()
+    started = time.monotonic()
+    out = bytearray()
+    rc: int | None = None
+    error: str | None = None
+    try:
+        with anyio.fail_after(_MODELS_TIMEOUT_S):
+            async with manage_subprocess(
+                [runner.command(), "models"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=apply_run_env(runner.env(state=None), None),
+                cwd=cwd,
+            ) as proc:
+                assert proc.stdout is not None  # nosec B101 — PIPE above
+                async for chunk in proc.stdout:
+                    out += chunk
+                    if len(out) > _MODELS_MAX_BYTES:
+                        error = "too_large"
+                        break
+                else:
+                    rc = await proc.wait()
+    except TimeoutError:
+        error = "timeout"
+    except OSError as exc:
+        error = type(exc).__name__
+    ids: tuple[str, ...] = ()
+    if error is None and rc == 0:
+        ids = parse_opencode_models(out.decode("utf-8", errors="replace"))
+    (logger.info if ids else logger.warning)(
+        "opencode.models.read",
+        elapsed_ms=int((time.monotonic() - started) * 1000),
+        models=len(ids),
+        rc=rc,
+        error=error,
+    )
+    return ids
+
+
+async def read_opencode_models(
+    runner: OpenCodeRunner, cwd: Path | None, *, refresh: bool = False
+) -> OpenCodeModels | None:
+    """The models OpenCode offers in *cwd*, cached; None when it can't say.
+    One spawn at a time per folder: callers that waited use its answer."""
+    key = (runner.command(), str(cwd or ""))
+    asked_at = time.monotonic()
+    async with _MODELS_LOCKS.setdefault(key, anyio.Lock()):
+        hit = _MODELS_CACHE.get(key)
+        if hit is not None:
+            ttl = _MODELS_TTL_S if hit.ids else _MODELS_FAILURE_TTL_S
+            if refresh:
+                ttl = _MODELS_REFRESH_GAP_S if hit.ids else 0.0
+            if hit.read_at >= asked_at or time.monotonic() - hit.read_at < ttl:
+                return hit if hit.ids else None
+        ids = await _run_opencode_models(runner, cwd)
+        hit = _MODELS_CACHE[key] = OpenCodeModels(ids, time.monotonic())
+    return hit if hit.ids else None
+
+
+def peek_opencode_models(
+    runner: OpenCodeRunner, cwd: Path | None, *, max_age_s: float = _MODELS_TTL_S
+) -> OpenCodeModels | None:
+    """The cached list for *cwd* if younger than *max_age_s*; never spawns."""
+    hit = _MODELS_CACHE.get((runner.command(), str(cwd or "")))
+    if hit is None or not hit.ids or time.monotonic() - hit.read_at >= max_age_s:
+        return None
+    return hit
+
+
+def picked_opencode_model(
+    runner: OpenCodeRunner, cwd: Path | None, fingerprint: str, index: int
+) -> str | None:
+    """The model a picker button stands for, or None when its list is gone,
+    too old or no longer the same."""
+    models = peek_opencode_models(runner, cwd, max_age_s=_MODELS_TAP_MAX_AGE_S)
+    if models is None or models.fingerprint != fingerprint:
+        return None
+    return models.ids[index] if index < len(models.ids) else None
 
 
 def _read_opencode_default_model() -> str | None:
