@@ -264,6 +264,17 @@ def _home_hint(setting: str, value: str) -> str:
     return f"  · {hint}" if hint else ""
 
 
+def _footer_defaults() -> Any:
+    """The ``[footer]`` settings a chat without its own override gets."""
+    from ...settings import FooterSettings, load_settings_if_exists
+
+    try:
+        result = load_settings_if_exists()
+        return result[0].footer if result else FooterSettings()
+    except (OSError, ValueError, KeyError):
+        return FooterSettings()
+
+
 async def _page_home(ctx: CommandContext) -> None:
     from ..chat_prefs import shared_prefs_store
     from ..engine_overrides import (
@@ -398,16 +409,8 @@ async def _page_home(ctx: CommandContext) -> None:
     has_sub_usage = current_engine in SUBSCRIPTION_USAGE_SUPPORTED_ENGINES
 
     # Resolve cost & usage label to effective values
+    _footer_cfg = _footer_defaults()
     if show_cost_usage:
-        from ...settings import FooterSettings
-        from ...settings import load_settings_if_exists as _load_cu_cfg
-
-        try:
-            _cu_result = _load_cu_cfg()
-            _footer_cfg = _cu_result[0].footer if _cu_result else FooterSettings()
-        except (OSError, ValueError, KeyError):
-            _footer_cfg = FooterSettings()
-
         _eff_ac = _cu_ac if _cu_ac is not None else _footer_cfg.show_api_cost
         _eff_su = _cu_su if _cu_su is not None else _footer_cfg.show_subscription_usage
         parts: list[str] = []
@@ -501,12 +504,16 @@ async def _page_home(ctx: CommandContext) -> None:
     else:
         rl_label = "on" if _resume_default else "off"
 
+    il = engine_override.show_info_line if engine_override else None
+    il_on = _footer_cfg.show_info_line if il is None else il
+
     # --- Display ---
     lines.append("<b>Display</b>")
     if show_cost_usage:
         lines.append(f"Cost & usage: <b>{cu_label}</b>")
     lines.append(f"Verbose: <b>{vb_display}</b>{_home_hint('vb', verbose_label)}")
     lines.append(f"Resume line: <b>{rl_label}</b>")
+    lines.append(f"Info line: <b>{'on' if il_on else 'off'}</b>")
     lines.append("")
 
     # --- Routing ---
@@ -704,6 +711,8 @@ async def _page_home(ctx: CommandContext) -> None:
                 buttons.append(row4)
         else:
             buttons.append([{"text": "ℹ️ About", "callback_data": "config:ab"}])
+
+    buttons.append([{"text": "🏷 Info line", "callback_data": "config:il"}])
 
     if (codex_followup or followup_chat is not None) and not followup_in_layout:
         buttons.append([{"text": "↪️ Follow-up", "callback_data": "config:fu"}])
@@ -3000,14 +3009,7 @@ async def _page_cost_usage(ctx: CommandContext, action: str | None = None) -> No
     ac = override.show_api_cost if override else None
     su = override.show_subscription_usage if override else None
     # Unset per-chat values fall back to ``[footer]``, as on the home page.
-    from ...settings import FooterSettings
-    from ...settings import load_settings_if_exists as _load_footer_cfg
-
-    try:
-        _footer_result = _load_footer_cfg()
-        footer_cfg = _footer_result[0].footer if _footer_result else FooterSettings()
-    except (OSError, ValueError, KeyError):
-        footer_cfg = FooterSettings()
+    footer_cfg = _footer_defaults()
     ac_default = footer_cfg.show_api_cost
     su_default = footer_cfg.show_subscription_usage
 
@@ -3209,6 +3211,77 @@ async def _page_resume_line(ctx: CommandContext, action: str | None = None) -> N
             on_data="config:rl:on",
             off_data="config:rl:off",
             clr_data="config:rl:clr",
+        ),
+        [{"text": "← Back", "callback_data": "config:home"}],
+    ]
+
+    await _respond(ctx, "\n".join(lines), buttons)
+
+
+# ---------------------------------------------------------------------------
+# Info line (#243)
+# ---------------------------------------------------------------------------
+
+
+async def _page_info_line(ctx: CommandContext, action: str | None = None) -> None:
+    from ..chat_prefs import shared_prefs_store
+    from ..engine_overrides import with_override
+
+    config_path = ctx.config_path
+    if config_path is None:
+        await _respond(
+            ctx,
+            f"<b>🏷 Info line</b>\n\nUnavailable {NO_CONFIG_PATH}",
+            [[{"text": "← Back", "callback_data": "config:home"}]],
+        )
+        return
+
+    prefs = shared_prefs_store(config_path)
+    chat_id = ctx.message.channel_id
+    current_engine, _ = await _resolve_effective_engine(ctx)
+    override = await prefs.get_engine_override(chat_id, current_engine)
+
+    if action in ("on", "off", "clr"):
+        new_val = {"on": True, "off": False, "clr": None}[action]
+        updated = with_override(override, show_info_line=new_val)
+        await prefs.set_engine_override(chat_id, current_engine, updated)
+        logger.info(
+            "config.info_line.set",
+            chat_id=chat_id,
+            sender_id=ctx.message.sender_id,
+            value=new_val,
+        )
+        await _page_home(ctx)
+        return
+
+    current = override.show_info_line if override else None
+    default = _footer_defaults().show_info_line
+    shown = default if current is None else current
+
+    lines = [
+        "<b>🏷 Info line</b>",
+        "",
+        f"Current: <b>{'on' if shown else 'off'}</b>",
+        "",
+        "Shows the project, branch, model and permission mode under each message.",
+        "",
+        "⚠️ With it off, a reply can't read the project or branch from an old "
+        "message. If that message shows a resume line, the reply goes back to "
+        "its session's project until Untether restarts. Otherwise it runs in "
+        "the project this chat or topic is set to. The resume line and "
+        "warnings aren't affected.",
+        "",
+        _learn_more("context-resolution", "context-footer-dir"),
+    ]
+
+    buttons = [
+        _toggle_row(
+            "Info",
+            current=current,
+            default=default,
+            on_data="config:il:on",
+            off_data="config:il:off",
+            clr_data="config:il:clr",
         ),
         [{"text": "← Back", "callback_data": "config:home"}],
     ]
@@ -3506,6 +3579,7 @@ _PAGES: dict[str, object] = {
     "dp": _page_diff_preview,
     "cu": _page_cost_usage,
     "rl": _page_resume_line,
+    "il": _page_info_line,
     "ab": _page_about,
     "loop": _page_loop,
     "gt": _page_agy_gate,
@@ -3567,6 +3641,7 @@ _MUTATING_ACTIONS: dict[str, frozenset[str]] = {
         f"{prefix}_{act}" for prefix in ("ac", "su", "bg", "bc") for act in _ON_OFF_CLR
     ),
     "rl": _ON_OFF_CLR,
+    "il": _ON_OFF_CLR,
     "ab": frozenset(),
     # #980: read-only status; Re-check (`rc`) is in _OPEN_ACTIONS. #1032:
     # Revoke trust (`rv`) removes this chat's Ask me trust record.
@@ -3676,6 +3751,11 @@ _TOAST_LABELS: dict[str, dict[str, str]] = {
         "on": "Resume line: on",
         "off": "Resume line: off",
         "clr": "Resume line: cleared",
+    },
+    "il": {
+        "on": "Info line: on",
+        "off": "Info line: off",
+        "clr": "Info line: cleared",
     },
     "loop": {
         "on": "🔁 Loop mode: on",

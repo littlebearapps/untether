@@ -330,7 +330,7 @@ async def test_1591_run_records_the_owning_chat() -> None:
             on_thread_known=None,
             channel_id=777,
         )
-    assert live_sessions._SESSION_OWNER[("claude", "sess-1591")] == (777, None)
+    assert live_sessions._SESSION_OWNER[("claude", "sess-1591")][:2] == (777, None)
 
 
 # ── FollowupTurnRouter (phase 04) ───────────────────────────────────────────
@@ -972,6 +972,10 @@ from untether.runners.mock import (  # noqa: E402
     ScriptRunner,
     Sleep,
 )
+from untether.runners.run_options import (  # noqa: E402
+    EngineRunOptions,
+    apply_run_options,
+)
 
 _TOKEN = ResumeToken(engine="claude", value="sess-798")
 
@@ -1061,6 +1065,20 @@ async def test_turn_final_carries_turn_complete_marker(reason: str) -> None:
     assert final.count(TURN_COMPLETE_MARKER) == 1
     assert "opus" in final  # the run's meta is kept alongside the marker
     assert all(TURN_COMPLETE_MARKER not in t for t in progress)
+
+
+async def test_243_hidden_info_line_covers_a_live_turn() -> None:
+    """The turn's own marker must not bring the 🏷 line back."""
+    with apply_run_options(EngineRunOptions(show_info_line=False)):
+        transport, run_progress = await _run_with_turn(
+            Emit(_turn("started", reason="followup")),
+            Emit(_action()),
+            Emit(
+                _turn("completed", reason="followup", ok=True, answer="TURN-2-ANSWER")
+            ),
+        )
+    final, progress = _turn_texts(transport, run_progress, "TURN-2-ANSWER")
+    assert all("\N{LABEL}" not in t for t in (final, *progress))
 
 
 async def test_failed_turn_final_has_no_turn_complete_marker() -> None:

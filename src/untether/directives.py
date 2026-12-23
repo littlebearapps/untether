@@ -114,6 +114,34 @@ def parse_directives(
     )
 
 
+def _context_line_tokens(line: str) -> list[str]:
+    """The words after ``dir:`` / ``ctx:``; empty when *line* isn't one."""
+    stripped = line.strip()
+    if stripped.startswith("`") and stripped.endswith("`") and len(stripped) > 1:
+        stripped = stripped[1:-1].strip()
+    elif stripped.startswith("`"):
+        stripped = stripped[1:].strip()
+    elif stripped.endswith("`"):
+        stripped = stripped[:-1].strip()
+    # Strip 🏷 emoji prefix from combined info line
+    if stripped.startswith("\N{LABEL} "):
+        stripped = stripped[2:].strip()
+    if not stripped.lower().startswith(("ctx:", "dir:")):
+        return []
+    return stripped.split(":", 1)[1].split()
+
+
+def has_context_line(text: str) -> bool:
+    return any(_context_line_tokens(line) for line in text.splitlines())
+
+
+def strip_context_lines(text: str) -> str:
+    """*text* without the lines ``parse_context_line`` would read (#243)."""
+    return "\n".join(
+        line for line in text.splitlines() if not _context_line_tokens(line)
+    )
+
+
 def parse_context_line(
     text: str | None, *, projects: ProjectsConfig
 ) -> RunContext | None:
@@ -121,24 +149,7 @@ def parse_context_line(
         return None
     ctx: RunContext | None = None
     for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("`") and stripped.endswith("`") and len(stripped) > 1:
-            stripped = stripped[1:-1].strip()
-        elif stripped.startswith("`"):
-            stripped = stripped[1:].strip()
-        elif stripped.endswith("`"):
-            stripped = stripped[:-1].strip()
-        # Strip 🏷 emoji prefix from combined info line
-        if stripped.startswith("\N{LABEL} "):
-            stripped = stripped[2:].strip()
-        if not (
-            stripped.lower().startswith("ctx:") or stripped.lower().startswith("dir:")
-        ):
-            continue
-        content = stripped.split(":", 1)[1].strip()
-        if not content:
-            continue
-        tokens = content.split()
+        tokens = _context_line_tokens(line)
         if not tokens:
             continue
         project = tokens[0]

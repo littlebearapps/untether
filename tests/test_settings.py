@@ -756,6 +756,7 @@ def test_footer_defaults() -> None:
     footer = FooterSettings()
     assert footer.show_api_cost is True
     assert footer.show_subscription_usage is False
+    assert footer.show_info_line is True  # #243
 
 
 def test_footer_from_toml(tmp_path: Path) -> None:
@@ -768,11 +769,13 @@ def test_footer_from_toml(tmp_path: Path) -> None:
         "allow_any_user = true\n"
         "[footer]\n"
         "show_api_cost = false\n"
-        "show_subscription_usage = true\n",
+        "show_subscription_usage = true\n"
+        "show_info_line = false\n",
         encoding="utf-8",
     )
 
     settings, _ = load_settings(config_path)
+    assert settings.footer.show_info_line is False
     assert settings.footer.show_api_cost is False
     assert settings.footer.show_subscription_usage is True
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from ..directives import strip_context_lines
+
 
 @dataclass(frozen=True, slots=True)
 class TelegramVoice:
@@ -49,13 +51,23 @@ class TelegramIncomingMessage:
     # #1583: set by the poll loop only when the replied-to message is this
     # bot's own (see ``routing_reply_text``).
     reply_to_is_self: bool = False
+    # #243: set by the poll loop when the 🏷 line is hidden here, so a `dir:`
+    # line in the replied-to text isn't Untether's (the model wrote it). Holds
+    # Untether's own line for the session replied to, "" when it knows none.
+    hidden_context_line: str | None = None
 
     @property
     def routing_reply_text(self) -> str | None:
         """The replied-to text the routing parsers (``dir:``, resume lines)
         may read: only this bot's own message, never another author's (#1583).
+        Where the 🏷 line is hidden, Untether's own ``dir:`` line replaces any
+        in the text (#243).
         Reply context for the prompt (#736) still uses ``reply_to_text``."""
-        return self.reply_to_text if self.reply_to_is_self else None
+        if not self.reply_to_is_self or self.reply_to_text is None:
+            return None
+        if self.hidden_context_line is None:
+            return self.reply_to_text
+        return f"{strip_context_lines(self.reply_to_text)}\n{self.hidden_context_line}"
 
     @property
     def is_private(self) -> bool:

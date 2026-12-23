@@ -26,6 +26,7 @@ Display
 Cost & usage: cost on, sub off
 Verbose: off  · compact progress
 Resume line: on
+Info line: on
 
 Routing
 Engine: claude (default)
@@ -41,6 +42,7 @@ Effort: default  · high
 [📡 Listen]        [🔁 Loop mode]
 [🧠 Effort]        [⚙️ Engine & model]
 [↪️ Follow-up]     [ℹ️ About]
+[🏷 Info line]
 [⏰ Triggers]      [⏸ Pause triggers]   ← only when [triggers] is enabled
 
 📖 Help guides · 🐛 Report a bug
@@ -96,7 +98,7 @@ Settings are engine-specific and only appear when relevant:
 - **Ask mode** — Claude Code, Antigravity CLI once [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) is installed on the host ([#980](https://github.com/littlebearapps/untether/issues/980)), and Codex CLI on the app-server transport, labelled **Questions (plan mode only)** because Codex asks only in Plan first ([#965](https://github.com/littlebearapps/untether/issues/965)). Hidden for other engines.
 - **Diff preview** — Claude Code, Codex CLI on the app-server transport (its approval cards show the diff; off shows file names only, [#963](https://github.com/littlebearapps/untether/issues/963)), and Antigravity CLI once [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) is installed on the host ([#1090](https://github.com/littlebearapps/untether/issues/1090)), where it only changes [Ask me](interactive-approval.md#antigravity-ask-me)'s approval cards. Hidden for other engines.
 - **🔐 Telegram approvals** — Antigravity CLI only, from the home page or Permission mode: whether Untether's agy plugin is installed and loaded for the chat's project, the host commands to install or remove it, and a **Re-check** button. Read-only: the plugin is installed on the host, never from Telegram.
-- **Follow-up** — Claude Code, and Antigravity CLI with Untether's agy plugin ([#775](https://github.com/littlebearapps/untether/issues/775), [#981](https://github.com/littlebearapps/untether/issues/981)). `queue` (default) or `steer` for messages sent while a run is working; see [steer follow-ups](steer-follow-ups.md). Hidden on the home page for other engines, unless the chat has its own setting (from a bare `/steer` or `/queue`, say): then it's shown so you can clear it, and the page says that runs there always queue ([#1721](https://github.com/littlebearapps/untether/issues/1721)).
+- **Follow-up** — Claude Code, Codex CLI on the app-server transport ([#1730](https://github.com/littlebearapps/untether/issues/1730)), and Antigravity CLI with Untether's agy plugin ([#775](https://github.com/littlebearapps/untether/issues/775), [#981](https://github.com/littlebearapps/untether/issues/981)). `queue` (default) or `steer` for messages sent while a run is working; see [steer follow-ups](steer-follow-ups.md). Hidden on the home page for other engines, unless the chat has its own setting (from a bare `/steer` or `/queue`, say): then it's shown so you can clear it, and the page says that runs there always queue ([#1721](https://github.com/littlebearapps/untether/issues/1721)).
 - **Reasoning** — Claude Code, Codex (the levels the chat's model lists, with Codex's own descriptions, [#846](https://github.com/littlebearapps/untether/issues/846)) Antigravity CLI (where the page is called **Effort** and shows only the levels the chat's model accepts), Pi (called **Thinking**, passed as `--thinking`) and OpenCode (a model variant, passed as `--variant`). Hidden for Gemini and Amp.
 - **Web search** — Codex CLI only ([#423](https://github.com/littlebearapps/untether/issues/423)). **Codex default** leaves it to your Codex config (normally cached search from an OpenAI index, with no live browsing); **Live** lets Codex search the live web; **Off** turns off Codex's built-in web search (ChatGPT apps connected to your account can still reach the web). Works on both Codex transports. Hidden when Codex says its model provider can't search, and a managed Codex policy can rule out Live or Off. A resumed session may keep the search tool it already used.
 - **Engine & model** — always visible. Engine and model are merged into a single page. Shows the current engine and model override; to set a model, use `/model set <name>`.
@@ -124,6 +126,7 @@ When you switch engines via the Engine & model page, the home page automatically
 | Web search | Codex default, Live, Off (Codex) | Yes (chat prefs) |
 | Cost & usage | API cost, subscription usage, budget, stop at limit | Yes (chat prefs) |
 | Resume line | off, on | Yes (chat prefs) |
+| Info line | off, on | Yes (chat prefs) |
 | Listen | all, mentions | Yes (chat prefs) |
 | Follow-up | queue, steer | Yes (chat prefs) |
 | Budget | off, on | Yes (chat prefs) |
@@ -188,6 +191,12 @@ The Cost & Usage sub-page merges cost display and budget controls into a unified
 Each toggle uses the `[✓ Label: on] [Label: off] [Clear]` compact pattern (labels distinguish the four toggles). Clear removes the per-chat override and falls back to the global config.
 
 For historical cost data across sessions, use the [`/stats`](../reference/commands-and-directives.md) command.
+
+### Info line page
+
+`🏷 Info line` hides or shows the `🏷 dir: my-project @main | sonnet 4.6 · plan` line under Untether's messages, for every engine ([#243](https://github.com/littlebearapps/untether/issues/243)). Unset, it follows `[footer] show_info_line` (on by default). The resume line and warnings aren't affected.
+
+With it off, a reply can't read the project or branch from an old message. If that message shows a resume line, the reply goes back to its session's project, until Untether restarts; otherwise it runs in the project the chat or topic is set to. A session that is still open keeps the old setting for answers it sends on its own (such as after a background task) until your next message. Leave it on if you switch projects inside one chat. Details: [Context resolution](../reference/context-resolution.md#context-footer-dir).
 
 ### About page
 

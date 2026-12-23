@@ -245,6 +245,9 @@ def _expected() -> dict[tuple[str, str], frozenset[str]]:
         table[("rl", engine)] = frozenset(
             {_u("conversation-modes", "resume-lines-in-chat-mode")}
         )
+        table[("il", engine)] = frozenset(
+            {_u("context-resolution", "context-footer-dir")}
+        )
         table[("tg", engine)] = frozenset({_u("webhooks-and-cron")})
         table[("fu", engine)] = frozenset({_u("steer-follow-ups")})
         # Claude-only pages render an "only available for …" notice elsewhere.

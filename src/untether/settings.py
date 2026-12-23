@@ -484,6 +484,7 @@ class FooterSettings(BaseModel):
 
     show_api_cost: bool = True
     show_subscription_usage: bool = False
+    show_info_line: bool = True  # #243: the 🏷 line (project, model, mode)
 
 
 class PreambleSettings(BaseModel):

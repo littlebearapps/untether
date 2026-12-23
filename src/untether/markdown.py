@@ -783,6 +783,8 @@ class MarkdownFormatter:
             info_parts.append(state.meta_line)
         if info_parts:
             lines.append("\N{LABEL} " + " | ".join(info_parts))
+        if state.warning_line:
+            lines.append(f"\u26a0\ufe0f {state.warning_line}")
         if state.resume_line:
             lines.append("")  # blank line for visual separation
             lines.append(f"\u21a9\ufe0f {state.resume_line}")
