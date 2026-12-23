@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock
 
 import anyio
@@ -1454,7 +1455,7 @@ async def _tap_cancel(cfg, *, message_id: int = 42) -> bool:
 async def test_1738_double_tap_on_approve_does_not_cancel(
     monkeypatch, control_registries, clock
 ) -> None:
-    from untether.telegram.commands.cancel import _ANSWER_GUARD_S, ANSWERED_TOAST
+    from untether.telegram.commands.cancel import _TAP_GUARD_S, JUST_TAPPED_TOAST
 
     cfg, _transport, stdin = _originator_setup(
         monkeypatch, control_registries, enabled=False, originator=None
@@ -1465,10 +1466,10 @@ async def test_1738_double_tap_on_approve_does_not_cancel(
     assert stdin.send.await_count == 1
     clock.now += 0.5
     assert not await _tap_cancel(cfg)
-    assert bot.callback_calls[-1]["text"] == ANSWERED_TOAST
+    assert bot.callback_calls[-1]["text"] == JUST_TAPPED_TOAST
 
     # The ignored tap doesn't extend the wait: a deliberate one works.
-    clock.now += _ANSWER_GUARD_S - 0.5
+    clock.now += _TAP_GUARD_S - 0.5
     assert await _tap_cancel(cfg)
     assert bot.callback_calls[-1]["text"] == "cancelling..."
 
@@ -1508,6 +1509,59 @@ async def test_1738_every_answer_button_guards_its_own_card(
     await _dispatch_control(cfg, data, "cb-1")
 
     assert cancelled == [not guarded, True]  # another card is never held
+
+
+@pytest.mark.anyio
+async def test_1738_tap_under_a_plan_outline_guards_its_progress_card(
+    monkeypatch, control_registries, clock
+) -> None:
+    """The outline is a reply to the run's progress card and is deleted once
+    answered, so the card moves up under the finger."""
+    from untether.telegram.api_schemas import decode_update
+    from untether.telegram.parsing import parse_incoming_update
+
+    cfg, _transport, stdin = _originator_setup(
+        monkeypatch, control_registries, enabled=False, originator=None
+    )
+    tap = parse_incoming_update(
+        decode_update(
+            json.dumps(
+                {
+                    "update_id": 1,
+                    "callback_query": {
+                        "id": "cb-1",
+                        "from": {"id": 1},
+                        "data": "claude_control:approve:req-orig",
+                        "message": {
+                            "message_id": 44,
+                            "chat": {"id": 123, "type": "private"},
+                            "reply_to_message": {"message_id": 42},
+                        },
+                    },
+                }
+            )
+        ),
+        chat_id=123,
+    )
+    assert isinstance(tap, TelegramCallbackQuery)
+    command_id, args_text = _parse_callback_data(tap.data or "")
+    await _dispatch_callback(
+        cfg,
+        tap,
+        command_id,
+        args_text,
+        None,
+        {},
+        AsyncMock(),
+        None,
+        False,
+        None,
+        tap.callback_query_id,
+    )
+
+    assert stdin.send.await_count == 1
+    assert not await _tap_cancel(cfg, message_id=42)
+    assert await _tap_cancel(cfg, message_id=43)  # another run's card
 
 
 @pytest.mark.anyio
@@ -1553,11 +1607,11 @@ async def test_1738_typed_cancel_is_never_held(
     assert task.cancel_requested.is_set()
 
 
-def test_1738_answered_cards_are_forgotten(clock) -> None:
+def test_1738_tapped_cards_are_forgotten(clock) -> None:
     from untether.telegram.commands import cancel as cancel_mod
 
     for message_id in range(500):
-        cancel_mod.note_card_answered(123, message_id)
-    clock.now += cancel_mod._ANSWER_GUARD_S
-    cancel_mod.note_card_answered(123, 1)
-    assert list(cancel_mod._RECENT_ANSWERS) == [(123, 1)]
+        cancel_mod.note_card_tapped(123, message_id)
+    clock.now += cancel_mod._TAP_GUARD_S
+    cancel_mod.note_card_tapped(123, 1)
+    assert list(cancel_mod._RECENT_TAPS) == [(123, 1)]
