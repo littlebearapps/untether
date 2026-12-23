@@ -463,6 +463,39 @@ def _load_footer_settings():
         return FooterSettings()
 
 
+def _show_info_line() -> bool:
+    """#243: whether this run's cards carry the 🏷 line: the chat's override,
+    else ``[footer] show_info_line``."""
+    from .runners.run_options import get_run_options
+
+    run_options = get_run_options()
+    if run_options is not None and run_options.show_info_line is not None:
+        return run_options.show_info_line
+    return _load_footer_settings().show_info_line
+
+
+def _card_snapshot(
+    tracker: ProgressTracker,
+    *,
+    resume_formatter: Callable[[ResumeToken], str] | None,
+    context_line: str | None,
+    meta_formatter: Callable[[dict[str, Any]], str | None] | None = format_meta_line,
+) -> ProgressState:
+    """What a run's progress, final, error or cancelled card shows. Only the
+    🏷 line's two parts can be hidden: a warning in its mode label gets a line
+    of its own, others are action rows or footer lines already."""
+    if _show_info_line():
+        return tracker.snapshot(
+            resume_formatter=resume_formatter,
+            context_line=context_line,
+            meta_formatter=meta_formatter,
+        )
+    return replace(
+        tracker.snapshot(resume_formatter=resume_formatter),
+        warning_line=(tracker.meta or {}).get("modeWarning"),
+    )
+
+
 def _load_watchdog_settings():
     """Load watchdog settings from config, returning None if unavailable."""
     try:
@@ -2306,7 +2339,10 @@ def _insert_into_chunk(
     resume line's ``code`` span) move by the inserted UTF-16 length. *code*
     (#1638) gets a ``code`` entity inside the inserted text."""
     text = msg.text
-    idx = text.index(_RESUME_LINE_MARKER) if _RESUME_LINE_MARKER in text else len(text)
+    # Only as the last line: an answer may contain the marker itself.
+    idx = text.rfind(_RESUME_LINE_MARKER)
+    if idx < 0 or "\n" in text[idx + len(_RESUME_LINE_MARKER) :]:
+        idx = len(text)
     extra = dict(msg.extra)
     added = _code_entity(insertion, code, _utf16_len(text[:idx]))
     entities = extra.get("entities")
@@ -2322,7 +2358,9 @@ def _insert_into_chunk(
                 if offset >= at:
                     entity["offset"] = offset + delta
                 elif offset + length > at:
-                    entity["length"] = length + delta
+                    # An answer ending in a code block: its entity covers the
+                    # newline after it, which must not grow over the footer.
+                    entity["length"] = at - offset
             shifted.append(entity)
         extra["entities"] = shifted
     if added:
@@ -2450,6 +2488,11 @@ def _insert_footer_line(
         and isinstance(followups[-1], RenderedMessage)
     )
     last = followups[-1] if has_followups else msg
+    if not _show_info_line() and not last.extra.get("has_footer"):
+        # #243: with no 🏷 line above it, the first footer line needs its own
+        # gap from the answer.
+        insertion = f"\n{insertion}"
+        last = RenderedMessage(text=last.text, extra={**last.extra, "has_footer": True})
     if _utf16_len(last.text) + _utf16_len(insertion) > _TELEGRAM_TEXT_LIMIT:
         logger.warning(
             "final.footer_overflow",
@@ -2461,6 +2504,7 @@ def _insert_footer_line(
             extra={
                 "entities": _code_entity(insertion.lstrip("\n"), code),
                 "reply_markup": msg.extra.get("reply_markup"),
+                "has_footer": True,
             },
         )
         return RenderedMessage(
@@ -5298,10 +5342,10 @@ class ProgressEdits:
             seq_at_render = self.event_seq
             now = self.clock()
             try:
-                state = self.tracker.snapshot(
+                state = _card_snapshot(
+                    self.tracker,
                     resume_formatter=self.resume_formatter,
                     context_line=self.context_line,
-                    meta_formatter=format_meta_line,
                 )
                 if (block := self._background_block()) is not None:
                     state = dataclasses.replace(state, background=block)
@@ -5985,9 +6029,11 @@ async def send_initial_progress(
 ) -> ProgressMessageState:
     last_rendered: RenderedMessage | None = None
 
-    state = tracker.snapshot(
+    state = _card_snapshot(
+        tracker,
         resume_formatter=resume_formatter,
         context_line=context_line,
+        meta_formatter=None,
     )
     initial_rendered = cfg.presenter.render_progress(
         state,
@@ -9304,12 +9350,12 @@ async def handle_message(
                 else turn.header
             )
 
-        state = t_tracker.snapshot(
+        state = _card_snapshot(
+            t_tracker,
             resume_formatter=runner.format_resume,
             context_line=context_line,
-            meta_formatter=format_meta_line,
         )
-        if turn is not None and run_ok is True:
+        if turn is not None and run_ok is True and _show_info_line():
             # #798: the #333 footer marker. The runner only emits it on the
             # run's first result, so a live follow-up / wake turn adds it
             # here — to the final's snapshot only: the turn's tracker (read
@@ -10093,10 +10139,10 @@ async def handle_message(
         # #890: a cancelled turn ends a run of capped repeats too.
         capped_wake_error.clear()
         state = _close_cancelled_actions(
-            ctx.tracker.snapshot(
+            _card_snapshot(
+                ctx.tracker,
                 resume_formatter=runner.format_resume,
                 context_line=context_line,
-                meta_formatter=format_meta_line,
             ),
             channel_id=incoming.channel_id,
         )
@@ -10644,10 +10690,10 @@ async def handle_message(
                 err_body = f"\N{ELECTRIC LIGHT BULB} {hint}\n\n```\n{err_body}\n```"
             else:
                 err_body = f"```\n{err_body}\n```"
-            state = progress_tracker.snapshot(
+            state = _card_snapshot(
+                progress_tracker,
                 resume_formatter=runner.format_resume,
                 context_line=context_line,
-                meta_formatter=format_meta_line,
             )
             final_rendered = effective_presenter.render_final(
                 state,
@@ -10738,10 +10784,10 @@ async def handle_message(
                 elapsed_s=elapsed,
             )
             state = _close_cancelled_actions(
-                progress_tracker.snapshot(
+                _card_snapshot(
+                    progress_tracker,
                     resume_formatter=runner.format_resume,
                     context_line=context_line,
-                    meta_formatter=format_meta_line,
                 ),
                 channel_id=incoming.channel_id,
             )

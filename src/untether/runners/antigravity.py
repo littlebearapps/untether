@@ -3439,6 +3439,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if state.effort:  # the level actually passed (phase 05)
             meta["effort"] = state.effort
         meta["permissionMode"] = state.mode_label
+        if state.precheck is not None and state.precheck.label_suffix:
+            # #243: a warning, so it shows with the 🏷 line hidden too.
+            meta["modeWarning"] = state.mode_label
         return meta
 
     def translate(

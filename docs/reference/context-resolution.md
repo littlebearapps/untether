@@ -123,6 +123,14 @@ When a run has project context, Untether appends a footer as part of the `🏷` 
 - Without branch: `dir: <project>`
 
 The `dir:` line is parsed from replies and takes precedence over new directives.
+With `[footer] show_info_line = false`, or **🏷 Info line** off in `/config`
+([#243](https://github.com/littlebearapps/untether/issues/243)), messages carry no
+`dir:` line, and Untether doesn't read one from the message you reply to: any `dir:`
+there may be text the agent wrote. If the message shows a resume line, the reply goes back
+to the project and branch that session last ran in, from Untether's own record. The record
+covers sessions run in the same chat and is kept in memory, so it is lost at a restart. In
+every other case the reply resolves like any other message in that chat or topic (steps 2
+onwards below), even if the message was sent while the line was on.
 For backwards compatibility, Untether also accepts the older `ctx:` format when parsing replies.
 
 When a message arrives in a chat whose `chat_id` matches `projects.<alias>.chat_id`,

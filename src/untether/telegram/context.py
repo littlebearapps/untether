@@ -17,6 +17,7 @@ __all__ = [
     "_parse_project_branch_args",
     "_usage_ctx_set",
     "_usage_topic",
+    "queued_context_line",
 ]
 
 
@@ -27,6 +28,29 @@ def _format_context(runtime: TransportRuntime, context: RunContext | None) -> st
     if context.branch:
         return f"{project} @{context.branch}"
     return project
+
+
+async def queued_context_line(
+    runtime: TransportRuntime,
+    *,
+    chat_id: int,
+    engine: str,
+    context: RunContext | None,
+) -> str | None:
+    """A queued card's 🏷 line, or None when the chat hides it (#243). The card
+    comes before the run, so there are no run options to read yet. Chat level
+    only: `/config` never stores this setting per topic."""
+    from ..runner_bridge import _load_footer_settings
+    from .chat_prefs import shared_prefs_store
+
+    show: bool | None = None
+    if runtime.config_path is not None:
+        prefs = shared_prefs_store(runtime.config_path)
+        override = await prefs.get_engine_override(chat_id, engine)
+        show = override.show_info_line if override is not None else None
+    if show is None:
+        show = _load_footer_settings().show_info_line
+    return runtime.format_context_line(context) if show else None
 
 
 def _usage_ctx_set(*, chat_project: str | None) -> str:

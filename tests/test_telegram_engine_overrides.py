@@ -622,3 +622,14 @@ def test_web_search_is_codex_only() -> None:
     from untether.telegram.engine_overrides import WEB_SEARCH_SUPPORTED_ENGINES
 
     assert frozenset({"codex"}) == WEB_SEARCH_SUPPORTED_ENGINES
+
+
+def test_243_merge_overrides_show_info_line_topic_wins() -> None:
+    chat = EngineOverrides(show_info_line=True)
+    topic = EngineOverrides(show_info_line=False)
+
+    merged = merge_overrides(topic, chat)
+    assert merged is not None and merged.show_info_line is False
+    # The only field set, so it alone must keep the override.
+    merged = merge_overrides(None, topic)
+    assert merged is not None and merged.show_info_line is False

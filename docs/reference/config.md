@@ -256,8 +256,19 @@ Controls what appears in the message footer after a run completes.
 |-----|------|---------|-------|
 | `show_api_cost` | bool | `true` | Show the API cost/tokens line (💰). |
 | `show_subscription_usage` | bool | `false` | Show 5h/weekly subscription usage (⚡). Claude Code and Antigravity. |
+| `show_info_line` | bool | `true` | Show the info line (🏷): project, branch, model and permission mode, on every progress, final, error and cancelled message ([#243](https://github.com/littlebearapps/untether/issues/243)). Per chat: `/config` → 🏷 Info line. |
 
 When `show_subscription_usage` is enabled, a compact line like `⚡ 5h: 45% (2h 15m) | 7d: 30% (4d 3h)` appears after every Claude Code run. Threshold-based warnings (≥70% of the 5-hour window) appear regardless of this setting; with it off they come from the `rate_limit_event` snapshot Claude Code streams during the run, so Untether doesn't read the Claude login token or call the usage endpoint ([#1150](https://github.com/littlebearapps/untether/issues/1150)). An Antigravity run gets a line per quota group (`⚡ Gemini Models 5h: 12% | wk: 3%`), built only from what your last `/usage` fetched in the past 15 minutes; a run never fetches the quota itself ([#979](https://github.com/littlebearapps/untether/issues/979)).
+
+!!! warning "What you lose with `show_info_line = false`"
+    Untether reads the `dir:` part of the 🏷 line back when you reply to one of its messages. With the line hidden, it never
+    takes a project or branch from the text of a message, including older ones. If the message shows a resume line, the reply
+    goes back to the project that session last ran in, as long as Untether hasn't restarted since. Otherwise it runs in the
+    project the chat or topic is set to. If you use one chat or topic per project, nothing changes. If you switch projects
+    inside one chat with `/<project>`, leave the line on. The resume line, the 🔒
+    and budget lines and other warnings still show, including Antigravity's note that agy allows files outside the project.
+    A cron or webhook run's id is no longer on its answer, but the notice that announces the run still names it. A session
+    that is still open keeps the old setting for answers it sends on its own until your next message.
 
 ## `preamble`
 

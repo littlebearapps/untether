@@ -14,6 +14,7 @@ from ...runner_bridge import (
 from ...scheduler import ThreadJob, ThreadScheduler
 from ...transport import MessageRef, message_kind
 from .. import arrival_order, first_start
+from ..context import queued_context_line
 from ..tap_guard import just_tapped
 from ..topics import _norm_thread, thread_filter_for, thread_scope_label
 from ..types import TelegramCallbackQuery, TelegramIncomingMessage
@@ -479,7 +480,12 @@ async def _edit_cancelled_message(
 ) -> None:
     tracker = ProgressTracker(engine=job.resume_token.engine)
     tracker.set_resume(job.resume_token)
-    context_line = cfg.runtime.format_context_line(job.context)
+    context_line = await queued_context_line(
+        cfg.runtime,
+        chat_id=job.chat_id,
+        engine=job.resume_token.engine,
+        context=job.context,
+    )
     state = tracker.snapshot(context_line=context_line)
     message = cfg.exec_cfg.presenter.render_progress(
         state,
