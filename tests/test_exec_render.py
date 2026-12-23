@@ -61,6 +61,18 @@ def test_render_event_cli_sample_events() -> None:
     ]
 
 
+
+def test_live_command_card_masks_secret_in_title_and_detail() -> None:
+    secret = "sk-ant-api03-" + "A" * 40
+    action = Action(
+        id="a-secret",
+        kind="command",
+        title=f"ANTHROPIC_API_KEY={secret} claude",
+        detail={"command": f"curl -H 'Authorization: Bearer {secret}'"},
+    )
+    assert secret not in format_action_line(action)
+    assert secret not in format_verbose_detail(action)
+
 def test_render_event_cli_handles_action_kinds() -> None:
     events: list[UntetherEvent] = [
         action_completed(
