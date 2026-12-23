@@ -11,7 +11,7 @@ from typing import Any, Literal
 from .model import Action, ActionEvent, StartedEvent, UntetherEvent
 from .progress import ProgressState, keyboard_actions
 from .transport import RenderedMessage
-from .utils.error_display import redact_url_secrets
+from .utils.error_display import  redact_error_secrets, redact_url_secrets
 from .utils.paths import relativize_path
 
 STATUS = {"running": "▸", "update": "↻", "done": "✓", "fail": "✗"}
@@ -368,7 +368,7 @@ def _format_action_line(
         line = f"{status} {title}"
         if elapsed_seconds is not None and elapsed_seconds > 60:
             elapsed_str = format_duration(elapsed_seconds)
-            detail = format_verbose_detail(action, width=_TAIL_DETAIL_WIDTH)
+            detail = redact_error_secrets(format_verbose_detail(action, width=_TAIL_DETAIL_WIDTH))
             if detail:
                 # Strip the ``→ `` prefix so the tail reads as
                 # ``▸ Bash · 3m 47s · npm run build`` rather than
