@@ -703,3 +703,51 @@ async def test_unreadable_question_denied_in_ask_me(harness: Harness) -> None:
     harness.gate.required = True
     out = await harness.call("PreToolUse", dict(bad, stepIdx=12))
     assert out == {"decision": "deny", "reason": gate_server.UNREADABLE_QUESTION_TEXT}
+
+
+@pytest.mark.anyio
+async def test_question_card_shows_extra_options_for_typed_answer(
+    harness: Harness,
+) -> None:
+    result: dict[str, Any] = {}
+
+    async def hook() -> None:
+        result["out"] = await harness.call(
+            "PreToolUse",
+            _ask_payload(options=["red", "green", "blue", "gold", "orange", "purple"]),
+        )
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(hook)
+        await _wait_for(lambda: any(isinstance(e, ActionEvent) for e in harness.events))
+        card = _card(harness)
+        assert "+2 more: orange, purple (type your answer)" in card.action.title
+        labels = [
+            row[0]["text"] for row in card.action.detail["inline_keyboard"]["buttons"]
+        ]
+        assert labels == ["red", "green", "blue", "gold", "Other (type reply)"]
+        assert (
+            await answer_ask_question(card.action.detail["request_id"], "purple")
+            is True
+        )
+    assert result["out"]["decision"] == "deny"
+    assert "purple" in result["out"]["reason"]
+
+
+def test_extra_question_options_are_bounded_and_counted() -> None:
+    from untether.interactive.questions import AskQuestionState, format_question_message
+
+    options = [f"option-{i}" for i in range(30)]
+    (question,) = gate_server.normalise_questions(
+        {"questions": [{"question": "Pick", "options": options}]}
+    )
+    assert len(question["options"]) == 4
+    assert len(question["more"]) == gate_server.MAX_EXTRA_OPTIONS_SHOWN
+    assert question["more_count"] == 26
+    title = format_question_message(
+        AskQuestionState(request_id="test", channel_id=CHAT, questions=[question])
+    )
+    assert "+26 more:" in title
+    assert "option-4" in title and "option-19" in title
+    assert "option-20" not in title
+    assert ", … (type your answer)" in title
