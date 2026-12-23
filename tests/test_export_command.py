@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import cast
 
 import pytest
 
+from untether.commands import CommandContext
 from untether.telegram.commands.export import (
     _SESSION_HISTORY,
     ExportCommand,
@@ -603,6 +605,84 @@ def _export_via_recorder(engine: str, started: list[tuple[str, dict | None]]) ->
         _record_export_event(factory.started(token, title=title, meta=meta), None)
     _, events, usage = _SESSION_HISTORY[(0, "sess-1410")]
     return _format_export_markdown("sess-1410", events, usage)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("engine", "compacted"),
+    [
+        ("codex", "🗜️ Context compacted"),
+        ("claude", "🗜️ Context compacted · 182k → 41k tokens (auto)"),
+    ],
+)
+async def test_1739_completed_compaction_is_visible_in_markdown(
+    engine: str, compacted: str
+) -> None:
+    import json
+
+    from untether.events import EventFactory
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+
+    _reset()
+    factory = EventFactory(engine=engine)
+    token = ResumeToken(engine=engine, value="sess-1739")
+    events = [
+        factory.started(token, title=engine),
+        factory.action_started(
+            action_id="compaction",
+            kind="note",
+            title="Compacting context…",
+            detail={"compaction": True},
+        ),
+        factory.action_completed(
+            action_id="note", kind="note", title="Thinking fixture", ok=True
+        ),
+        factory.action_completed(
+            action_id="compaction", kind="note", title=compacted, ok=True
+        ),
+        factory.action_completed(
+            action_id="compaction",
+            kind="note",
+            title=compacted,
+            ok=True,
+            detail={"compaction": True, "internal": "non-exported fixture metadata"},
+        ),
+        factory.action_completed(
+            action_id="failed-compaction",
+            kind="note",
+            title="Failed compaction fixture",
+            ok=False,
+            detail={"compaction": True},
+        ),
+        factory.completed_ok(answer="Finished.", resume=token),
+    ]
+    for event in events:
+        _record_export_event(event, token, channel_id=CHAT_A)
+
+    command = ExportCommand()
+    md = await command.handle(cast(CommandContext, _Ctx418()))
+    raw = await command.handle(cast(CommandContext, _Ctx418(args_text="json")))
+    assert md is not None and md.attachment is not None
+    assert raw is not None and raw.attachment is not None
+
+    text = md.attachment.content.decode()
+    assert text.count(f"- ✓ {compacted}") == 1
+    assert text.index(compacted) < text.index("Finished.")
+    assert "Thinking fixture" not in text
+    assert "Compacting context…" not in text
+    assert "Failed compaction fixture" not in text
+    assert "non-exported fixture metadata" not in text
+
+    payload = json.loads(raw.attachment.content)
+    assert len(payload["events"]) == len(events)
+    assert "detail" not in payload["events"][1]["action"]
+    assert payload["events"][2]["action"]["title"] == "Thinking fixture"
+    assert "detail" not in payload["events"][3]["action"]
+    assert payload["events"][4]["action"]["title"] == compacted
+    assert payload["events"][4]["action"]["detail"] == {"compaction": True}
+    assert "detail" not in payload["events"][5]["action"]
+    assert "non-exported fixture metadata" not in raw.attachment.content.decode()
 
 
 def test_export_model_from_meta_not_title() -> None:
