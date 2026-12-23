@@ -8,6 +8,8 @@
 
 ### fixes
 
+- **fix(export):** Markdown `/export` shows completed context compaction rows, as the progress card does. Thinking notes and in-progress compaction rows stay out of Markdown [#1739](https://github.com/littlebearapps/untether/issues/1739)
+
 - **fix(codex, antigravity):** `/continue` sent while the chat's last session was still open no longer fails on Codex's app-server transport with "already has an active writer", or runs two Antigravity processes on one conversation. It now waits for the old process to exit first, usually under 3 seconds, and `/cancel` or `/new` can still drop it meanwhile [#1733](https://github.com/littlebearapps/untether/issues/1733)
 - **fix(claude, antigravity):** `/new` sent just after an answer now also stops a queued follow-up that had already been handed to the open session but hadn't started. It used to run anyway, tools included, and post its answer after the reset. The same goes for `/new` sent while a `/cancel` is still closing the session. Its card now shows the same 🗑️ notice as other dropped messages, and an answer that is already being sent is still delivered (after a `/cancel` too) [#1732](https://github.com/littlebearapps/untether/issues/1732)
 - **security(export):** `/export` (Markdown and JSON, every engine) now masks secrets on every action row. Only failed rows were masked, so the started row of the same command, and both rows of a command that succeeded, showed a key or token in full. A successful run's answer is still exported as the agent wrote it, because masking would break ordinary code and links in it, so check it before you share the file [#1715](https://github.com/littlebearapps/untether/issues/1715)
