@@ -235,9 +235,11 @@ async def _run_engine(
     run_options: EngineRunOptions | None = None,
     budget_bypass: bool = False,
     may_start: Callable[[], Awaitable[bool]] | None = None,
+    on_spawn: Callable[[bool], None] | None = None,
 ) -> None:
-    """``may_start`` (#1717): see ``handle_message``. Not passed on to a
-    budget refusal's Run anyway: that tap is a new decision."""
+    """``may_start`` (#1717) and ``on_spawn`` (#1568): see ``handle_message``.
+    Not passed on to a budget refusal's Run anyway: that tap is a new
+    decision."""
     reply = partial(
         send_plain,
         exec_cfg.transport,
@@ -411,6 +413,7 @@ async def _run_engine(
                     progress_ref=progress_ref,
                     outbox_since=outbox_since,
                     may_start=may_start,
+                    on_spawn=on_spawn,
                 )
         finally:
             reset_run_base_dir(run_base_token)

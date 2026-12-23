@@ -24,6 +24,7 @@ HTTP POST ─► aiohttp server (port 9876)
   ├─ rate_limit.allow_all(webhook_id, global)
   ├─ Parse payload (multipart form-data OR JSON)
   ├─ Event filter (optional)
+  ├─ Quiet hours / daily cap (agent_run) ─► 200 {"status":"quiet_hours"|"capped"}
   ├─ Return HTTP 202 ─► dispatcher scheduled fire-and-forget
   │    └─ render_prompt(template, payload) ─► prefixed prompt
   │    └─ dispatcher.dispatch_webhook(config, prompt)
@@ -68,7 +69,7 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 | Key | Type | Default | Notes |
 |-----|------|---------|-------|
 | `enabled` | bool | `false` | Master switch. When `false`, no server or cron loop starts. |
-| `default_timezone` | string\|null | `null` | Default IANA timezone for all crons (e.g. `"Australia/Melbourne"`). Per-cron `timezone` overrides this. Recurring Loop mode schedules use it too (not one-off ones). |
+| `default_timezone` | string\|null | `null` | Default IANA timezone for all crons (e.g. `"Australia/Melbourne"`), and for every trigger's [daily cap and quiet hours](#daily-run-cap-and-quiet-hours). A trigger's own `timezone` overrides this. Recurring Loop mode schedules use it too (not one-off ones). |
 | `allow_unauthenticated_webhooks` | bool | `false` | Opt-in to serve `auth = "none"` webhooks on a non-loopback `host` (see [Authentication](#authentication)). Local demos only. |
 | `webhook_defaults` | string | `"compat"` | `"strict"` gives every webhook the safe defaults in [Webhook safe defaults](#webhook-safe-defaults); `"compat"` keeps the 0.36.1 behaviour and warns about each webhook that strict would change. `"strict"` becomes the default in 0.37.0. Hot-reloads ([#1118](https://github.com/littlebearapps/untether/issues/1118)). |
 
@@ -154,12 +155,17 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 | `max_elapsed_s` | int\|null | `null` | (`agent_run` only) Wall-clock limit in seconds (at least 30), every engine. See [Run budgets](#run-budgets). |
 | `quiet_unless_output` | bool\|null | `null` | (`agent_run` only) Post nothing when the answer starts with `quiet_sentinel`. See [Quiet end](#quiet-end) ([#1220](https://github.com/littlebearapps/untether/issues/1220)). |
 | `quiet_sentinel` | string\|null | `"[quiet]"` when quiet is on | (`agent_run` only, needs `quiet_unless_output = true`) Up to 32 characters, one line. |
+| `timezone` | string\|null | `null` | (`agent_run` only) IANA timezone for `max_runs_per_day` and `quiet_hours`. Overrides `default_timezone` ([#1568](https://github.com/littlebearapps/untether/issues/1568)). |
+| `max_runs_per_day` | int\|null | `null` | (`agent_run` only) Most runs this webhook may start in a local day (at least 1). See [Daily run cap and quiet hours](#daily-run-cap-and-quiet-hours) ([#1568](https://github.com/littlebearapps/untether/issues/1568)). |
+| `quiet_hours` | string\|null | `null` | (`agent_run` only) Local window with no runs, e.g. `"21:00-07:00"`. Fires in it are skipped. See [Daily run cap and quiet hours](#daily-run-cap-and-quiet-hours). |
+| `quiet_hours_mode` | string\|null | `null` | (needs `quiet_hours`) Only `"skip"`, which is what unset does; `"defer"` is for crons. |
 | `allow_unsafe_permission_mode` | bool | `false` | Lets this webhook's own `permission_mode` be one that skips approvals, or (with an `engine` other than `claude`, `codex` or `antigravity` and no `permission_mode`) confirms a run on an engine with no safe mode for webhooks. Needs `engine` and one of those; anything else is an error ([#1118](https://github.com/littlebearapps/untether/issues/1118), [#1597](https://github.com/littlebearapps/untether/issues/1597)). |
 
 Webhook IDs and paths must each be unique across all configured webhooks. Run
 options (`permission_mode`, `model`, `reasoning`, `allowed_tools`, `env`,
 `agent`, `max_turns`, `max_budget_usd`, `max_elapsed_s`, `quiet_unless_output`,
-`quiet_sentinel`, `allow_unsafe_permission_mode`) on a `file_write`, `http_forward` or
+`quiet_sentinel`, `allow_unsafe_permission_mode`, `timezone`,
+`max_runs_per_day`, `quiet_hours`) on a `file_write`, `http_forward` or
 `notify_only` webhook make that entry invalid, since nothing would use them.
 
 ### `[[triggers.crons]]`
@@ -184,7 +190,7 @@ options (`permission_mode`, `model`, `reasoning`, `allowed_tools`, `env`,
 | `chat_id` | int\|null | `null` | Telegram chat to post in. Falls back to the transport's default `chat_id` — even when `project` is set; a project's bound chat is not used ([Chat routing](#chat-routing)). |
 | `prompt` | string\|null | (required if no `prompt_template`) | Static prompt sent to the engine. |
 | `prompt_template` | string\|null | `null` | Template prompt with `{{field}}` substitution (used with fetch data). |
-| `timezone` | string\|null | `null` | IANA timezone name (e.g. `"Australia/Melbourne"`). Overrides `default_timezone`. |
+| `timezone` | string\|null | `null` | IANA timezone name (e.g. `"Australia/Melbourne"`) for the schedule, the daily cap and quiet hours. Overrides `default_timezone`. |
 | `fetch` | object\|null | `null` | Pre-fetch step configuration (see [Data-fetch crons](#data-fetch-crons)). |
 | `run_once` | bool | `false` | Fire once then auto-disable — after the first dispatch, even if its fetch aborted. If the `⏰ Scheduled:` message can't be posted (after the 5 s + 30 s send retries), nothing runs and the one-shot is **not** consumed: it is retried once a minute for up to 15 minutes (`triggers.cron.run_once_pending` / `run_once_retry`), then given up and consumed with an error-level `triggers.cron.run_once_lost` log line ([#893](https://github.com/littlebearapps/untether/issues/893)). The pending state persists to `run_once_pending.json` (sibling of `untether.toml`): after a restart the retries resume on the first tick, or the one-shot is given up at once if its window has passed. A master pause during the window still allows one retry after resume before it is given up. A one-shot refused by the daily cost budget's **Stop at limit** is not consumed either: nothing is posted or run, any pending send retry is dropped, and it fires at its next schedule match (`triggers.cron.run_once_refused`, [#896](https://github.com/littlebearapps/untether/issues/896)). The cron stays in the TOML for history, but its fired state persists to `run_once_fired.json` (sibling of `untether.toml`) so it is filtered out on every subsequent config reload and restart until you remove it from the TOML entirely. Removing the cron from the TOML cleans its fired-state entry on the next reload; turning `[triggers]` off, or an edit that briefly makes the entry invalid (skipped), keeps it, so neither re-arms a spent one-shot ([#1279](https://github.com/littlebearapps/untether/issues/1279)). |
 | `permission_mode` | string\|null | `null` | Per-cron permission-mode override, validated for **Claude**: one of `default` (alias `manual`), `plan`, `plan-auto`, `auto`, `acceptEdits`, `dontAsk`, `bypassPermissions`; and for **Antigravity**: `workspace`, `plan`, `ask` or `full` (the only way a cron gets Ask me or Full access). Wins over the chat's `/planmode` and the engine config default for this cron's run only. Set it on every Claude cron that should act unattended — requests that would wait for a tap are denied ([#835](https://github.com/littlebearapps/untether/issues/835)). See [Cron permission modes](#cron-permission-modes). |
@@ -197,6 +203,9 @@ options (`permission_mode`, `model`, `reasoning`, `allowed_tools`, `env`,
 | `max_elapsed_s` | int\|null | `null` | Wall-clock limit in seconds (at least 30), every engine. See [Run budgets](#run-budgets). |
 | `quiet_unless_output` | bool\|null | `null` | Post nothing when the answer starts with `quiet_sentinel`. See [Quiet end](#quiet-end) ([#1220](https://github.com/littlebearapps/untether/issues/1220)). |
 | `quiet_sentinel` | string\|null | `"[quiet]"` when quiet is on | (needs `quiet_unless_output = true`) Up to 32 characters, one line. |
+| `max_runs_per_day` | int\|null | `null` | Most runs this cron may start in a local day (at least 1). See [Daily run cap and quiet hours](#daily-run-cap-and-quiet-hours) ([#1568](https://github.com/littlebearapps/untether/issues/1568)). |
+| `quiet_hours` | string\|null | `null` | Local window with no runs, e.g. `"21:00-07:00"`. See [Daily run cap and quiet hours](#daily-run-cap-and-quiet-hours). |
+| `quiet_hours_mode` | string\|null | `null` | (needs `quiet_hours`) `"skip"` (what unset does) drops fires in the window; `"defer"` runs once when it ends. |
 | `reasoning` | string\|null | `null` | ([#743](https://github.com/littlebearapps/untether/issues/743)) Effort / reasoning level for this cron's run only. With `engine` set it must be one of that engine's levels (Claude `low`, `medium`, `high`, `xhigh`, `max`; Codex `low`…`persistent`; Antigravity `low`…`max`; Pi `off`, `minimal`…`max`; OpenCode takes its provider's variant name; an engine without reasoning support is an error); without `engine`, one of `low`…`max`, and a level the resolved engine doesn't allow is ignored with a note in the run. So is a level the engine has but the run's model lacks (Codex `persistent`, say): models aren't checked at config load. Normalised to lower case. |
 
 Either `prompt` or `prompt_template` is required. Cron IDs must be unique across all configured crons.
@@ -262,6 +271,94 @@ prompt = "Check the inbox and draft replies."
   background work, the line waits: if the time limit then stops that work it
   records `max_elapsed`, otherwise the answer's own outcome. A reply to the run uses the chat's own settings, without
   these limits.
+
+### Daily run cap and quiet hours
+
+A cron or an `agent_run` webhook can limit how many runs it starts in a day and
+when it may start them ([#1568](https://github.com/littlebearapps/untether/issues/1568)). Both keys are off by default, and work with every engine:
+
+```toml
+[[triggers.webhooks]]
+id = "ci-failures"
+path = "/hooks/ci"
+secret_env = "CI_HOOK_SECRET"
+project = "myapp"
+timezone = "Australia/Melbourne"
+max_runs_per_day = 10
+quiet_hours = "21:00-07:00"
+prompt_template = "CI failed: {{summary}}"
+
+[[triggers.crons]]
+id = "inbox-watch"
+schedule = "*/30 * * * *"
+project = "myapp"
+timezone = "Australia/Melbourne"
+quiet_hours = "21:00-07:00"
+quiet_hours_mode = "defer"   # crons only; the default is "skip"
+prompt = "Check the inbox and draft replies."
+```
+
+**Zone.** The day and the window follow the wall clock in the trigger's
+`timezone`, then `[triggers] default_timezone`, then the host's local time, so
+a daylight-saving change moves neither midnight nor `21:00`. In a container the
+host's local time is usually UTC: a trigger with `quiet_hours` and no zone at
+all logs WARNING `triggers.quiet_hours.no_timezone` at each config load.
+
+**`quiet_hours`** is `HH:MM-HH:MM` on a 24-hour clock with leading zeros. It
+may run past midnight; the end minute is outside the window; the start and end
+can't be the same. Any other form skips the entry with a notice. A fire inside
+the window doesn't run and doesn't use up the daily cap.
+
+- `quiet_hours_mode = "skip"` (the default): the fire is dropped.
+- `quiet_hours_mode = "defer"` (crons only): however many times the cron was due
+  in the window, it runs **once** at the window's end. Its `fetch` step runs
+  then, so the agent sees current data. Untether keeps only a "run owed" flag,
+  never a prompt. The flag survives a restart, waits while triggers are paused
+  or Untether is down or restarting, and counts towards the cap of the day the
+  run happens on. If that day's cap is already used up, or the cron stops
+  deferring before the window ends, the owed run is dropped. It is also dropped
+  if the daily cost budget or Claude's usage limit refuses it at the window's
+  end; a `run_once` cron then waits for its next schedule match.
+- A webhook can only skip: holding one would mean storing its payload, so
+  `"defer"` on a webhook is a config error.
+
+**`max_runs_per_day`** counts runs the trigger started since local midnight.
+Over the cap, fires are skipped until the next local midnight, and the first
+skipped one posts a single silent notice to the admin DMs (`allowed_user_ids`,
+or the default `chat_id` if none are set), never to the trigger's own chat. A
+restart doesn't repeat it.
+
+- A run counts when it starts, and is handed back when nothing ran: refused by
+  the daily cost budget or Claude's usage limit, an announcement that couldn't
+  be posted, a fetch that failed or came back empty, a restart in progress, an
+  engine or project folder that isn't available, too little free RAM, too many
+  runs at once, or a `/cancel` before the engine started. While a run is still being
+  announced it holds its place, so another fire at the cap is skipped even if
+  that place is handed back a moment later.
+- A run that starts and then fails still counts, and so do runs Untether
+  retries by itself (once). A reply to the run, `/at` and loops never count.
+- Crons and webhooks have no "run now" command, so there are no manual runs to
+  count. A `curl` to the webhook is a normal fire.
+
+**Webhooks** get HTTP `200` with `{"status":"capped"}` or
+`{"status":"quiet_hours"}` (not `429`, which would make most senders retry). The
+check comes last, after authentication, the rate limit, the body and the event
+filter, so a request with a wrong secret still gets `401` and learns nothing
+about the count. A file in a multipart upload has already been saved by then.
+
+**`run_once`** crons aren't used up by a skip: a one-shot fires at its next
+schedule match, or at the window's end with `"defer"`. For a one-shot with a
+fixed date, use `"defer"`: its next match may be a year away.
+
+Counts are kept in `triggers_caps.json` next to `untether.toml` (`0600`),
+written only once a trigger uses these keys. They survive restarts and config
+reloads; a changed cap applies to the runs already counted that day. Removing a
+trigger from the config forgets its count; an entry skipped as invalid keeps
+it. A damaged file logs `triggers.caps.load_failed` and starts from zero.
+Skipped fires log INFO `triggers.run_skipped` (`trigger`, `outcome`,
+`deferred`, `notice_sent`) and are in the [run journal](#run-journal). Every
+skipped fire writes a journal line, so a storm of events can push older lines
+out of the rotated journal.
 
 ### Quiet end
 
@@ -686,6 +783,9 @@ timezone = "Europe/London"
 prompt = "Check London status."
 # Per-cron timezone overrides default — fires at 9:00 AM GMT/BST
 ```
+
+A webhook's `timezone` sets the day for `max_runs_per_day` and the clock for
+`quiet_hours`; nothing else on a webhook uses it.
 
 Timezones use [IANA names](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones)
 and handle DST transitions automatically via Python's `zoneinfo` module. Invalid
@@ -1142,10 +1242,12 @@ the prompt or the answer:
 | `cancelled` | the run was cancelled or its turn interrupted |
 | `max_turns` / `max_budget` | Claude stopped at the trigger's `max_turns` / `max_budget_usd` ([Run budgets](#run-budgets)) |
 | `max_elapsed` | the trigger's `max_elapsed_s` stopped the run |
-| `refused` | the daily cost budget's **Stop at limit** refused it; nothing ran |
+| `refused` | the daily cost budget's **Stop at limit** or a Claude usage limit refused it; nothing ran |
 | `announce_failed` | the `⏰ Scheduled:` / `⚡ Trigger:` message couldn't be posted, so nothing ran (a `run_once` cron's retries each add a line) |
 | `fetch_aborted` | the cron's fetch step failed with `on_failure = "abort"` |
 | `skipped_empty` | the fetch returned nothing and `skip_if_empty` is on; nothing ran |
+| `capped` | the trigger had already started `max_runs_per_day` runs that day; nothing ran (`ok` is `false`) ([#1568](https://github.com/littlebearapps/untether/issues/1568)) |
+| `quiet_hours` | the fire fell in the trigger's `quiet_hours` and was skipped, or held until the window's end with `quiet_hours_mode = "defer"` (`ok` is `true`) |
 
 The throttle fields count Claude's rate-limit waits (`rejected` is true when
 Anthropic refused a request outright) and API retries during that run, so a
@@ -1163,8 +1265,8 @@ tail -n 20 ~/.untether/triggers_runs.jsonl | jq -c '{trigger_id, outcome, cost_u
 
 `/config` → **⏰ Triggers** (`config:tg`) lists every cron and webhook configured for the current chat ([#271](https://github.com/littlebearapps/untether/issues/271) Tier 2):
 
-- **Crons**: id, human-readable `describe_cron(schedule, timezone)`, project, engine, `model=` / `effort=` / `mode=` when set, `turns=` / `budget=$` / `limit=Ns` / `quiet` when set ([#1412](https://github.com/littlebearapps/untether/issues/1412)), last-fired relative time
-- **Webhooks**: id, path, auth scheme, project, engine, `model=` / `effort=` / `mode=` when set ([#1122](https://github.com/littlebearapps/untether/issues/1122)), `turns=` / `budget=$` / `limit=Ns` / `quiet` when set ([#1412](https://github.com/littlebearapps/untether/issues/1412)), last-fired
+- **Crons**: id, human-readable `describe_cron(schedule, timezone)`, project, engine, `model=` / `effort=` / `mode=` when set, `turns=` / `budget=$` / `limit=Ns` / `quiet` when set ([#1412](https://github.com/littlebearapps/untether/issues/1412)), today's `runs=3/10` and `quiet 21:00–07:00` when set ([#1568](https://github.com/littlebearapps/untether/issues/1568)), last-fired relative time
+- **Webhooks**: id, path, auth scheme, project, engine, `model=` / `effort=` / `mode=` when set ([#1122](https://github.com/littlebearapps/untether/issues/1122)), `turns=` / `budget=$` / `limit=Ns` / `quiet` when set ([#1412](https://github.com/littlebearapps/untether/issues/1412)), today's `runs=3/10` and `quiet 21:00–07:00` when set ([#1568](https://github.com/littlebearapps/untether/issues/1568)), last-fired
 
 The engine column shows the trigger's own `engine` setting, not the engine it
 resolves to. The page also shows the status (active or paused) and total cron
@@ -1357,6 +1459,7 @@ within seconds, and active runs are not interrupted.
 | Change cron fetch config | Next cron fire |
 | Change cron timezone | Next minute tick |
 | Change `default_timezone` | Next minute tick |
+| Change `max_runs_per_day` or `quiet_hours` | Next fire; the day's count is kept ([#1568](https://github.com/littlebearapps/untether/issues/1568)) |
 | Cron `permission_mode` | Next cron fire (the [audit warnings](#cron-permission-modes) are re-run on reload) |
 | `triggers.enabled` (on to off) | Immediately: all crons and webhooks are cleared (webhook paths return 404); the server stays bound until restart |
 | `triggers.server.exposed` | Immediately: turning it on drops any `auth = "none"` route ([#1119](https://github.com/littlebearapps/untether/issues/1119)). Turning it off only lets such a route back after a restart; either change logs `config.reload.restart_required key=triggers.server` ([#1585](https://github.com/littlebearapps/untether/issues/1585)) |
@@ -1413,6 +1516,7 @@ The `triggers.manager.updated` log line lists added/removed crons and webhooks a
 | `src/untether/triggers/ssrf.py` | SSRF protection for outbound HTTP requests. Blocks private/reserved IP ranges, validates URL schemes and DNS resolution. Shared with voice transcription. |
 | `src/untether/triggers/describe.py` | `describe_cron()`: human-friendly schedule text for `/ping` and `/config`. |
 | `src/untether/triggers/history.py` | Last-fired timestamps (`triggers_history.json`), keyed `cron:<id>` / `webhook:<id>` (a 0.36.1 bare-id key is still read); entries for triggers removed from the config are pruned at startup and on reload ([#1123](https://github.com/littlebearapps/untether/issues/1123)). |
+| `src/untether/triggers/caps.py` | `gate()`: the daily cap and quiet-hours check shared by crons and webhooks, and its counts (`triggers_caps.json`, [#1568](https://github.com/littlebearapps/untether/issues/1568)). |
 | `src/untether/triggers/journal.py` | Run journal (`triggers_runs.jsonl`, [#1123](https://github.com/littlebearapps/untether/issues/1123)). |
 | `src/untether/triggers/run_once_state.py` | Fired `run_once` cron ids (`run_once_fired.json`) and one-shots pending a send retry (`run_once_pending.json`). |
 | `src/untether/permission_audit.py` | Config-time Claude permission-mode audit for crons (`auto_semantics_changed`, `unattended_approval_risk`, `permission_mode_invalid`) and the trigger security audit (`trigger.cron.inherits_bypass`, `trigger.webhook.no_project`, `trigger.webhook.preapproved_tools`, [#1142](https://github.com/littlebearapps/untether/issues/1142)). |

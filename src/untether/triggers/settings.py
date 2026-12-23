@@ -298,6 +298,60 @@ class TriggerRunOptions(BaseModel):
         return self
 
 
+# #1568: "21:00-07:00", zero-padded so the times compare as text.
+_QUIET_HOURS_RE = re.compile(
+    r"((?:[01][0-9]|2[0-3]):[0-5][0-9])-((?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
+class TriggerLimits(TriggerRunOptions):
+    """When and how often a cron or webhook may start a run (#1568).
+
+    Checked before dispatch by ``caps.gate``; never part of the run itself.
+    """
+
+    # Zone of the schedule (crons), the cap's midnight and the quiet hours;
+    # unset falls back to ``[triggers] default_timezone``, then host local.
+    timezone: NonEmptyStr | None = None
+    max_runs_per_day: StrictInt | None = Field(default=None, ge=1)
+    quiet_hours: NonEmptyStr | None = None
+    # None = "skip". Kept unset so a mode without a window can be refused.
+    quiet_hours_mode: Literal["skip", "defer"] | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, v: str | None) -> str | None:
+        if v is not None:
+            try:
+                ZoneInfo(v)
+            except (ZoneInfoNotFoundError, KeyError):
+                raise ValueError(
+                    f"unknown timezone {v!r}; use IANA names like 'Australia/Melbourne'"
+                ) from None
+        return v
+
+    @field_validator("quiet_hours")
+    @classmethod
+    def _validate_quiet_hours(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        match = _QUIET_HOURS_RE.fullmatch(v)
+        if match is None:
+            raise ValueError(
+                f"invalid quiet_hours {v!r}: use 24-hour HH:MM-HH:MM, "
+                "e.g. '21:00-07:00'"
+            )
+        if match[1] == match[2]:
+            raise ValueError(f"invalid quiet_hours {v!r}: start and end are the same")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_quiet_hours_mode(self) -> Self:
+        if self.quiet_hours_mode is not None and self.quiet_hours is None:
+            raise ValueError("quiet_hours_mode needs quiet_hours")
+        return self
+
+
 # #1118: modes a webhook runs in only with `allow_unsafe_permission_mode =
 # true` (they skip every approval, and a webhook's prompt is built from its
 # request payload). Codex `auto` (Full auto) uses the user's own sandbox
@@ -324,7 +378,7 @@ def _no_safe_mode(engine: str | None) -> bool:
     return engine is not None and engine not in SAFE_MODE_WEBHOOK_ENGINES
 
 
-class WebhookConfig(TriggerRunOptions):
+class WebhookConfig(TriggerLimits):
     """Configuration for a single webhook endpoint."""
 
     # #1117: never echo raw input (secrets, auth headers) into errors.
@@ -423,6 +477,9 @@ class WebhookConfig(TriggerRunOptions):
                 "max_turns",  # #1125
                 "max_budget_usd",
                 "max_elapsed_s",
+                "timezone",  # #1568
+                "max_runs_per_day",
+                "quiet_hours",
             )
             if getattr(self, name) is not None
         ]
@@ -438,6 +495,12 @@ class WebhookConfig(TriggerRunOptions):
                     f"{', '.join(set_options)} only applies when action='agent_run'"
                 )
             return self
+        if self.quiet_hours_mode == "defer":
+            # #1568: a held webhook run would mean keeping its payload prompt.
+            raise ValueError(
+                'quiet_hours_mode = "defer" is for crons only; a webhook in '
+                "quiet hours is always skipped"
+            )
         mode = self.permission_mode
         if mode is not None:
             if self.engine is None:
@@ -571,7 +634,7 @@ class CronFetchConfig(BaseModel):
         return self
 
 
-class CronConfig(TriggerRunOptions):
+class CronConfig(TriggerLimits):
     """Configuration for a scheduled cron trigger."""
 
     # #1117: never echo raw input (secrets, auth headers) into errors.
@@ -585,21 +648,8 @@ class CronConfig(TriggerRunOptions):
     chat_id: StrictInt | None = None
     prompt: NonEmptyStr | None = None
     prompt_template: NonEmptyStr | None = None
-    timezone: NonEmptyStr | None = None
     fetch: CronFetchConfig | None = None
     run_once: bool = False
-
-    @field_validator("timezone")
-    @classmethod
-    def _validate_timezone(cls, v: str | None) -> str | None:
-        if v is not None:
-            try:
-                ZoneInfo(v)
-            except (ZoneInfoNotFoundError, KeyError):
-                raise ValueError(
-                    f"unknown timezone {v!r}; use IANA names like 'Australia/Melbourne'"
-                ) from None
-        return v
 
     @field_validator("schedule")
     @classmethod
@@ -800,6 +850,8 @@ class ParsedTriggerConfig(NamedTuple):
     # #1279: every cron id written in the TOML, valid or skipped, so a
     # skipped run_once entry keeps its fired state.
     cron_ids: frozenset[str] = frozenset()
+    # #1568: the same for webhooks, so a skipped entry keeps its day's count.
+    webhook_ids: frozenset[str] = frozenset()
 
 
 def format_trigger_error(exc: BaseException) -> str:
@@ -872,14 +924,19 @@ def parse_trigger_config_isolated(raw: dict[str, Any]) -> ParsedTriggerConfig:
                 continue
             valid.append(parsed)
         data[key] = valid
-    raw_crons = raw.get("crons")
-    cron_ids = frozenset(
-        entry["id"].strip()
-        for entry in (raw_crons if isinstance(raw_crons, list) else ())
-        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
-    )
     return ParsedTriggerConfig(
-        TriggersSettings.model_validate(data), tuple(invalid), cron_ids
+        TriggersSettings.model_validate(data),
+        tuple(invalid),
+        _written_ids(raw.get("crons")),
+        _written_ids(raw.get("webhooks")),
+    )
+
+
+def _written_ids(entries: object) -> frozenset[str]:
+    return frozenset(
+        entry["id"].strip()
+        for entry in (entries if isinstance(entries, list) else ())
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
     )
 
 
@@ -935,6 +992,26 @@ def warn_short_webhook_secrets(settings: TriggersSettings) -> list[str]:
             ),
         )
     return short
+
+
+def warn_quiet_hours_without_timezone(settings: TriggersSettings) -> None:
+    """#1568: ``quiet_hours`` with no zone means the host's local time, which
+    in a container is usually UTC. Logged per trigger, per config load."""
+    if settings.default_timezone is not None:
+        return
+    for trigger in (*settings.crons, *settings.webhooks):
+        if trigger.quiet_hours is None or trigger.timezone is not None:
+            continue
+        logger.warning(
+            "triggers.quiet_hours.no_timezone",
+            kind="cron" if isinstance(trigger, CronConfig) else "webhook",
+            trigger_id=trigger.id,
+            quiet_hours=trigger.quiet_hours,
+            hint=(
+                "These quiet hours follow the host's local time. Set timezone "
+                "on the trigger or [triggers] default_timezone."
+            ),
+        )
 
 
 class TriggerChatFallback(NamedTuple):

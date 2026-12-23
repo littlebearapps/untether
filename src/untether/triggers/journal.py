@@ -71,7 +71,8 @@ def record_run(
     """Append one line for a cron/webhook run; a no-op for any other run.
 
     ``outcome``: ``ok``, ``error``, ``cancelled`` (a run that started), or
-    ``refused`` / ``announce_failed`` / ``fetch_aborted`` (nothing ran).
+    ``refused`` / ``announce_failed`` / ``fetch_aborted`` / ``skipped_empty``
+    / ``capped`` / ``quiet_hours`` (nothing ran).
     ``usage`` is the result's usage dict: ``num_turns``, the per-run
     ``total_cost_usd`` and Claude's per-result ``throttle`` delta are read.
     ``quiet`` / ``quiet_line`` (#1220): the run ended quietly, and the

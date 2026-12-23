@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import anyio
 
+from .. import shutdown
 from ..logging import get_logger
+from . import caps
 from .cron_expr import CronExpressionError, parse_cron_expression
 from .dispatcher import DISPATCH_REFUSED, TriggerDispatcher
 from .manager import TriggerManager
@@ -111,6 +114,10 @@ async def run_cron_scheduler(
             except Exception:
                 logger.exception("triggers.cron.match_failed", cron_id=cron.id)
                 continue
+            owed = caps.owed_run_due(cron, local_now)
+            if owed and shutdown.is_shutting_down():
+                continue  # #1568: the drain refuses new runs; keep it owed
+            kwargs: dict[str, Any] = {}
             retry_since = (
                 manager.run_once_pending_since(cron.id) if cron.run_once else None
             )
@@ -135,8 +142,11 @@ async def run_cron_scheduler(
                 # Single attempt: the in-dispatch 5 s + 30 s backoff already
                 # ran on the first fire, and repeating it every tick would
                 # stall the scheduler loop past other crons' minutes.
-                dispatched = await dispatcher.dispatch_cron(cron, retry_delays=())
-            elif matched:
+                kwargs["retry_delays"] = ()
+            elif matched or owed:
+                # #1568: a run deferred by quiet hours is released by the
+                # first tick after the window; a match in that same minute is
+                # the same run.
                 key = (
                     local_now.year,
                     local_now.month,
@@ -147,9 +157,30 @@ async def run_cron_scheduler(
                 if last_fired.get(cron.id) == key:
                     continue  # already fired this minute
                 last_fired[cron.id] = key
-                logger.info("triggers.cron.firing", cron_id=cron.id)
-                dispatched = await dispatcher.dispatch_cron(cron)
             else:
+                continue
+            # #1568: quiet hours and the daily cap. A one-shot they stop is not
+            # consumed: it fires at its next match, or at the window's end
+            # when deferred, so any #893 retry is dropped.
+            gate = caps.gate(cron, local_now)
+            if gate.outcome != "run":
+                manager.clear_run_once_pending(cron.id)
+                dispatcher.skip(cron, gate, default_timezone)
+                continue
+            if retry_since is None:
+                logger.info("triggers.cron.firing", cron_id=cron.id)
+            if gate.slot is not None:
+                kwargs["slot"] = gate.slot
+            try:
+                dispatched = await dispatcher.dispatch_cron(cron, **kwargs)
+            except anyio.get_cancelled_exc_class():
+                caps.refund(gate.slot, cancelled=True)
+                raise
+            finally:
+                caps.refund(gate.slot)
+            if owed and shutdown.is_shutting_down():
+                # The drain began during the dispatch, so ``run_job`` is about
+                # to refuse it and the run stays owed: nothing has fired.
                 continue
             if dispatched == DISPATCH_REFUSED:
                 # #896: the daily cost budget refused it before anything ran
@@ -198,6 +229,7 @@ async def run_cron_scheduler(
             # the next config reload or restart.
             if cron.run_once:
                 manager.remove_cron(cron.id)
+                caps.forget_owed(gate.slot)
 
         # Sleep until next minute boundary (+ small buffer).
         utc_now = datetime.datetime.now(datetime.UTC)

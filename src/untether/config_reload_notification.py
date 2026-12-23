@@ -453,6 +453,18 @@ def format_strict_webhook_changes_notice(
     )
 
 
+def format_trigger_cap_notice(source: str, limit: int, timezone: str | None) -> str:
+    """#1568: a trigger's first skipped fire of the day. ``source`` is
+    ``cron:<id>`` / ``webhook:<id>``."""
+    noun = "run" if limit == 1 else "runs"
+    return (
+        f"⏸️ {_id_text(source)} reached its daily limit of {limit} {noun}. "
+        "It won't run again until midnight "
+        f"({_user_text(timezone or 'host time')}). To change this, edit "
+        "`max_runs_per_day` in `untether.toml`."
+    )
+
+
 def format_config_permissions_notice(fixes: Mapping[str, str]) -> str:
     """#1219: the config (or a backup) holding a secret, or (#1595) the state
     files beside it, are readable by other local users. ``fixes`` is

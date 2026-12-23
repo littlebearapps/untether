@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Final, Literal
 from uuid import uuid4
 
@@ -13,13 +14,17 @@ from anyio.abc import TaskGroup
 from ..context import RunContext
 from ..logging import get_logger
 from ..transport import RenderedMessage, SendOptions, Transport
-from . import journal
+from . import caps, journal
 from .settings import CronConfig, WebhookConfig
 
 logger = get_logger(__name__)
 
 # Type alias matching the run_job() closure signature in loop.py.
 RunJobFn = Callable[..., Awaitable[None]]
+
+# #1568: ``(trigger_source, max_runs_per_day, timezone)``: tell the admin DMs
+# that a trigger reached its daily cap.
+CapNoticeFn = Callable[[str, int, str | None], Coroutine[Any, Any, None]]
 
 # #896: ``(chat_id, context, engine_override) -> refused``. True means the
 # daily cost budget's "Stop at limit" refuses the run and the chat has been
@@ -108,6 +113,62 @@ class TriggerDispatcher:
     default_chat_id: int
     task_group: TaskGroup
     budget_check: BudgetCheckFn | None = None
+    cap_notice: CapNoticeFn | None = None
+
+    def skip(
+        self,
+        trigger: CronConfig | WebhookConfig,
+        gate: caps.Gate,
+        default_timezone: str | None,
+    ) -> None:
+        """#1568: record a fire that ``caps.gate`` stopped, and send the day's
+        one cap notice. Nothing is posted to the trigger's chat."""
+        context = build_run_context(trigger)
+        logger.info(
+            "triggers.run_skipped",
+            trigger=context.trigger_source,
+            outcome=gate.outcome,
+            deferred=gate.outcome == "quiet_hours"
+            and trigger.quiet_hours_mode == "defer",
+            notice_sent=gate.notify,
+        )
+        journal.record_run(
+            context,
+            outcome=gate.outcome,
+            ok=gate.outcome == "quiet_hours",
+            engine=trigger.engine,
+        )
+        if gate.notify and self.cap_notice is not None:
+            self.task_group.start_soon(
+                self.cap_notice,
+                context.trigger_source,
+                trigger.max_runs_per_day,
+                trigger.timezone or default_timezone,
+            )
+
+    async def _run_counted(self, slot: caps.RunSlot, *args: Any) -> None:
+        """#1568: ``run_job`` for a run with a slot. It can still end before
+        any engine starts (a restart drain, the daily budget, an unavailable
+        engine or project folder, a RAM or concurrency guard, /cancel while on
+        hold, an error); the slot is then handed back."""
+        launched = False
+
+        def on_spawn(spawned: bool) -> None:
+            nonlocal launched
+            launched = spawned
+            if not spawned:
+                # A guard or /cancel decided; only a drain leaves it owed.
+                slot.owed = False
+
+        cancelled = False
+        try:
+            await self.run_job(*args, on_spawn=on_spawn)
+        except anyio.get_cancelled_exc_class():
+            cancelled = True
+            raise
+        finally:
+            if not launched:
+                caps.refund(slot, cancelled=cancelled, by_run=True)
 
     async def _budget_refused(
         self, chat_id: int, context: RunContext, engine_override: str | None
@@ -127,9 +188,15 @@ class TriggerDispatcher:
             return False
 
     async def dispatch_webhook(
-        self, webhook: WebhookConfig, prompt: str, *, strict: bool = False
+        self,
+        webhook: WebhookConfig,
+        prompt: str,
+        *,
+        strict: bool = False,
+        slot: caps.RunSlot | None = None,
     ) -> None:
-        """``strict``: ``[triggers] webhook_defaults = "strict"`` (#1118)."""
+        """``strict``: ``[triggers] webhook_defaults = "strict"`` (#1118).
+        ``slot`` (#1568): the caller refunds it unless ``run_job`` was started."""
         chat_id = webhook.chat_id or self.default_chat_id
         context = build_run_context(webhook, strict=strict)
         engine_override = webhook.engine
@@ -141,7 +208,9 @@ class TriggerDispatcher:
                 context, outcome="refused", ok=False, engine=engine_override
             )
             return
-        if not await self._dispatch(chat_id, label, prompt, context, engine_override):
+        if not await self._dispatch(
+            chat_id, label, prompt, context, engine_override, slot=slot
+        ):
             # #1123: the announce never landed, so nothing ran; recording it
             # would show a phantom "last fired" on the /config:tg page.
             return
@@ -155,6 +224,7 @@ class TriggerDispatcher:
         cron: CronConfig,
         *,
         retry_delays: tuple[float, ...] | None = None,
+        slot: caps.RunSlot | None = None,
     ) -> DispatchResult:
         """Dispatch *cron*; return ``False`` only when nothing ran.
 
@@ -167,6 +237,7 @@ class TriggerDispatcher:
         started run, or a fetch ``on_failure = "abort"`` that the user was
         notified about — returns ``True``. ``retry_delays`` overrides
         :data:`SEND_RETRY_DELAYS` (the scheduler's retry ticks pass ``()``).
+        ``slot`` (#1568): the caller refunds it unless ``run_job`` was started.
         """
         chat_id = cron.chat_id or self.default_chat_id
         context = build_run_context(cron)
@@ -210,6 +281,7 @@ class TriggerDispatcher:
             context,
             engine_override,
             retry_delays=retry_delays,
+            slot=slot,
         )
 
     async def _fetch_and_render(self, cron: CronConfig) -> Any:
@@ -274,6 +346,7 @@ class TriggerDispatcher:
         engine_override: str | None,
         *,
         retry_delays: tuple[float, ...] | None = None,
+        slot: caps.RunSlot | None = None,
     ) -> bool:
         """Announce and start the run; ``False`` if the announce never landed.
 
@@ -318,8 +391,11 @@ class TriggerDispatcher:
             engine=engine_override,
         )
 
+        run_job = self.run_job
+        if slot is not None:
+            run_job = partial(self._run_counted, slot)
         self.task_group.start_soon(
-            self.run_job,
+            run_job,
             chat_id,
             notify_ref.message_id,
             prompt,
@@ -332,6 +408,8 @@ class TriggerDispatcher:
             engine_override,
             None,  # progress_ref
         )
+        if slot is not None:
+            slot.handed_over = True  # ``_run_counted`` refunds it from here
         return True
 
     async def dispatch_action(

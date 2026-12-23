@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import ipaddress
 import json
 
@@ -11,6 +12,7 @@ from aiohttp import streams, web
 from aiohttp.multipart import MultipartReader
 
 from ..logging import get_logger
+from . import caps
 from .actions import (
     _resolve_file_path,
     _write_atomic,
@@ -18,6 +20,7 @@ from .actions import (
     _WriteRefused,
 )
 from .auth import verify_auth
+from .cron import _resolve_now
 from .dispatcher import TriggerDispatcher
 from .manager import TriggerManager
 from .rate_limit import TokenBucketLimiter
@@ -43,6 +46,10 @@ _SHARED_PEERS = frozenset({_LOOPBACK_PEER, _UNKNOWN_PEER})
 
 # RFC 6052 well-known NAT64 prefix: the IPv4 sender is the low 32 bits.
 _NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
 
 
 def _client_address(request: web.Request) -> str:
@@ -367,6 +374,11 @@ def build_webhook_app(
             return manager.strict_webhooks
         return settings.webhook_defaults == "strict"
 
+    def _default_timezone() -> str | None:
+        if manager is not None:
+            return manager.default_timezone
+        return settings.default_timezone
+
     def _webhook_count() -> int:
         if manager is not None:
             return manager.webhook_count
@@ -595,9 +607,22 @@ def build_webhook_app(
             prompt = render_prompt(webhook.prompt_template, payload)
             strict = _strict_webhooks()
 
+            # #1568: last, so only an authenticated request that would run
+            # reaches the counter. Nothing awaits between here and the task.
+            # 200, not 429: a retrying sender would feed the storm.
+            default_tz = _default_timezone()
+            gate = caps.gate(
+                webhook, _resolve_now(_utc_now(), webhook.timezone, default_tz)
+            )
+            if gate.outcome != "run":
+                dispatcher.skip(webhook, gate, default_tz)
+                return web.json_response({"status": gate.outcome})
+
             async def _run_agent() -> None:
                 try:
-                    await dispatcher.dispatch_webhook(webhook, prompt, strict=strict)
+                    await dispatcher.dispatch_webhook(
+                        webhook, prompt, strict=strict, slot=gate.slot
+                    )
                 except Exception:
                     logger.exception(
                         "triggers.webhook.dispatch_failed",
@@ -607,6 +632,8 @@ def build_webhook_app(
             task = asyncio.create_task(_run_agent())
             _dispatch_tasks.add(task)
             task.add_done_callback(_dispatch_tasks.discard)
+            # A callback, so a cancelled dispatch hands its slot back too.
+            task.add_done_callback(lambda _: caps.refund(gate.slot))
             return web.Response(status=202, text="accepted")
 
         # Non-agent actions.

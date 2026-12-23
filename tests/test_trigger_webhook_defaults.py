@@ -487,7 +487,9 @@ async def test_server_passes_strict_from_the_manager() -> None:
     seen: list[bool] = []
 
     class _Dispatcher:
-        async def dispatch_webhook(self, wh: Any, prompt: str, *, strict: bool) -> None:
+        async def dispatch_webhook(
+            self, wh: Any, prompt: str, *, strict: bool, **kw: Any
+        ) -> None:
             seen.append(strict)
 
     settings = _parse([_hook(project="app")]).settings

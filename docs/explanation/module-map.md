@@ -136,6 +136,7 @@ This page is a high-level map of Untether’s internal modules: what they do and
 | `triggers/actions.py`, `triggers/fetch.py` | Non-agent webhook actions (`file_write`, `http_forward`, `notify_only`) and cron `fetch` steps. |
 | `triggers/auth.py`, `triggers/ssrf.py` | Webhook authentication and the SSRF guard for outbound trigger requests. |
 | `triggers/rate_limit.py`, `triggers/templating.py` | Token-bucket rate limiting for webhooks and prompt templating from webhook payloads. |
+| `triggers/caps.py` | The per-trigger daily run cap and quiet-hours check, with its counts in `triggers_caps.json` ([#1568](https://github.com/littlebearapps/untether/issues/1568)). |
 | `triggers/journal.py` | The run journal: one JSON line per cron or webhook run in `triggers_runs.jsonl` (owner-only, never the prompt or answer) ([#1123](https://github.com/littlebearapps/untether/issues/1123)). |
 | `triggers/run_once_state.py` | Persists fired and pending `run_once` crons (`run_once_fired.json`, `run_once_pending.json`) so one-shots never re-fire and a failed announce is retried. |
 
