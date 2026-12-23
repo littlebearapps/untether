@@ -1455,7 +1455,8 @@ async def _tap_cancel(cfg, *, message_id: int = 42) -> bool:
 async def test_1738_double_tap_on_approve_does_not_cancel(
     monkeypatch, control_registries, clock
 ) -> None:
-    from untether.telegram.commands.cancel import _TAP_GUARD_S, JUST_TAPPED_TOAST
+    from untether.telegram.commands.cancel import JUST_TAPPED_TOAST
+    from untether.telegram.tap_guard import TAP_GUARD_S
 
     cfg, _transport, stdin = _originator_setup(
         monkeypatch, control_registries, enabled=False, originator=None
@@ -1469,7 +1470,7 @@ async def test_1738_double_tap_on_approve_does_not_cancel(
     assert bot.callback_calls[-1]["text"] == JUST_TAPPED_TOAST
 
     # The ignored tap doesn't extend the wait: a deliberate one works.
-    clock.now += _TAP_GUARD_S - 0.5
+    clock.now += TAP_GUARD_S - 0.5
     assert await _tap_cancel(cfg)
     assert bot.callback_calls[-1]["text"] == "cancelling..."
 
@@ -1590,6 +1591,7 @@ async def test_1738_typed_cancel_is_never_held(
         monkeypatch, control_registries, enabled=False, originator=None
     )
     await _dispatch_control(cfg, "claude_control:approve:req-orig", "cb-1")
+    await _SlowTelegram(clock, delay=3.0).edit(_CANCEL_ONLY)
     # The ignored button tap doesn't use up /cancel's own dedup claim either.
     assert not await _tap_cancel(cfg)
 
@@ -1608,10 +1610,126 @@ async def test_1738_typed_cancel_is_never_held(
 
 
 def test_1738_tapped_cards_are_forgotten(clock) -> None:
-    from untether.telegram.commands import cancel as cancel_mod
+    from untether.telegram import tap_guard
 
     for message_id in range(500):
-        cancel_mod.note_card_tapped(123, message_id)
-    clock.now += cancel_mod._TAP_GUARD_S
-    cancel_mod.note_card_tapped(123, 1)
-    assert list(cancel_mod._RECENT_TAPS) == [(123, 1)]
+        tap_guard.note_card_tapped(123, message_id, "ia:deny:r")
+    clock.now += tap_guard._FORGET_S
+    tap_guard.note_card_tapped(123, 1, "ia:deny:r")
+    assert list(tap_guard._RECENT_TAPS) == [(123, 1)]
+
+
+# The edit that takes the answered buttons away is paced in a group, so it
+# lands seconds after the tap: the hold starts again when it does.
+
+_APPROVE = "claude_control:approve:req-orig"
+_CANCEL_ROW = [{"text": "cancel", "callback_data": "untether:cancel"}]
+_CANCEL_ONLY = {"inline_keyboard": [_CANCEL_ROW]}
+
+
+class _SlowTelegram:
+    """The real outbox client over a bot whose edits and deletes land
+    ``delay`` seconds after they are queued."""
+
+    def __init__(self, clock: _Clock, *, delay: float, ok: bool = True) -> None:
+        from tests.test_telegram_queue import FakeBot as QueueBot
+        from untether.telegram.client import TelegramClient
+
+        class _Bot(QueueBot):
+            async def edit_message_text(self, *args, **kwargs):
+                clock.now += delay
+                result = await super().edit_message_text(*args, **kwargs)
+                return result if ok else None
+
+            async def delete_message(self, *args, **kwargs):
+                clock.now += delay
+                return ok and await super().delete_message(*args, **kwargs)
+
+        self.client = TelegramClient(
+            client=_Bot(), private_chat_rps=0.0, group_chat_rps=0.0
+        )
+
+    async def edit(self, markup, message_id: int = 42) -> None:
+        await self.client.edit_message_text(
+            123, message_id, "card", reply_markup=markup
+        )
+
+
+async def _approve(monkeypatch, control_registries):
+    cfg, _transport, stdin = _originator_setup(
+        monkeypatch, control_registries, enabled=False, originator=None
+    )
+    await _dispatch_control(cfg, _APPROVE, "cb-1")
+    assert stdin.send.await_count == 1
+    return cfg
+
+
+@pytest.mark.anyio
+async def test_1738_hold_starts_again_when_the_buttons_go(
+    monkeypatch, control_registries, clock
+) -> None:
+    cfg = await _approve(monkeypatch, control_registries)
+    telegram = _SlowTelegram(clock, delay=3.0)
+    await telegram.edit(_CANCEL_ONLY)
+
+    clock.now += 0.3
+    assert not await _tap_cancel(cfg)
+    # A later progress edit doesn't renew it.
+    await _SlowTelegram(clock, delay=0.2).edit(_CANCEL_ONLY)
+    clock.now += 2.0  # 2.5 s after the buttons went
+    assert await _tap_cancel(cfg)
+
+
+@pytest.mark.anyio
+async def test_1738_cancel_works_while_the_old_buttons_still_show(
+    monkeypatch, control_registries, clock
+) -> None:
+    cfg = await _approve(monkeypatch, control_registries)
+    # A repaint that still has the tapped button isn't the one that counts.
+    still = {
+        "inline_keyboard": [[{"text": "A", "callback_data": _APPROVE}], _CANCEL_ROW]
+    }
+    await _SlowTelegram(clock, delay=2.5).edit(still)
+    assert await _tap_cancel(cfg)
+
+
+@pytest.mark.anyio
+async def test_1738_failed_edit_leaves_no_hold(
+    monkeypatch, control_registries, clock
+) -> None:
+    from untether.telegram import tap_guard
+
+    cfg = await _approve(monkeypatch, control_registries)
+    await _SlowTelegram(clock, delay=3.0, ok=False).edit(_CANCEL_ONLY)
+    assert await _tap_cancel(cfg)
+    # Nor does an edit that only gets through much later.
+    clock.now += tap_guard._FORGET_S
+    tap_guard.note_buttons_sent(123, 42, _CANCEL_ONLY)
+    assert await _tap_cancel(cfg)
+
+
+@pytest.mark.anyio
+async def test_1738_late_tap_does_not_wait_for_the_next_edit(
+    monkeypatch, control_registries, clock
+) -> None:
+    """A tap on buttons that had already gone (a slow phone)."""
+    cfg = await _approve(monkeypatch, control_registries)
+    await _SlowTelegram(clock, delay=1.0).edit(_CANCEL_ONLY)
+    await _dispatch_control(cfg, _APPROVE, "cb-2")
+    clock.now += 10
+    await _SlowTelegram(clock, delay=0.1).edit(_CANCEL_ONLY)
+    assert await _tap_cancel(cfg)
+
+
+@pytest.mark.anyio
+async def test_1738_outline_going_away_holds_its_progress_card(clock) -> None:
+    from untether.telegram import tap_guard
+
+    cfg = make_cfg(FakeTransport())
+    tap_guard.note_card_tapped(123, 44, _APPROVE, card_id=42)
+    await _SlowTelegram(clock, delay=3.0).client.delete_message(123, 44)
+    clock.now += 0.3
+    assert not await _tap_cancel(cfg, message_id=42)
+    assert await _tap_cancel(cfg, message_id=43)
+    clock.now += 2.2
+    assert await _tap_cancel(cfg, message_id=42)

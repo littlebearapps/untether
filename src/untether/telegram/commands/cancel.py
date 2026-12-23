@@ -14,6 +14,7 @@ from ...runner_bridge import (
 from ...scheduler import ThreadJob, ThreadScheduler
 from ...transport import MessageRef, message_kind
 from .. import arrival_order, first_start
+from ..tap_guard import just_tapped
 from ..topics import _norm_thread, thread_filter_for, thread_scope_label
 from ..types import TelegramCallbackQuery, TelegramIncomingMessage
 from .reply import make_reply
@@ -58,28 +59,9 @@ def _claim_cancel(chat_id: int, message_id: int) -> bool:
     return True
 
 
-# #1738: answering a card shrinks its keyboard to the cancel button, which can
-# land where Approve was, so the second of two quick taps cancelled the run.
-# Any tap on an answer button counts, also one that turns out to answer nothing.
-_TAP_GUARD_S = 2.0
-_RECENT_TAPS: dict[tuple[int, int], float] = {}
 JUST_TAPPED_TOAST = (
     "not cancelled: another button was just tapped. Tap cancel again to stop the run."
 )
-
-
-def note_card_tapped(chat_id: int, message_id: int) -> None:
-    """Hold this card's cancel *button* (never a typed ``/cancel``) briefly.
-    Side-effect: GCs expired entries."""
-    now = time.monotonic()
-    for k in [k for k, t in _RECENT_TAPS.items() if now - t >= _TAP_GUARD_S]:
-        _RECENT_TAPS.pop(k, None)
-    _RECENT_TAPS[(chat_id, message_id)] = now
-
-
-def _just_tapped(chat_id: int, message_id: int) -> bool:
-    tapped = _RECENT_TAPS.get((chat_id, message_id))
-    return tapped is not None and time.monotonic() - tapped < _TAP_GUARD_S
 
 
 def _drop_first_start_waiters(chat_id: int, task: RunningTask) -> int:
@@ -409,7 +391,7 @@ async def handle_callback_cancel(
             text="nothing is currently running for that message.",
         )
         return
-    if _just_tapped(query.chat_id, query.message_id):
+    if just_tapped(query.chat_id, query.message_id):
         logger.info(
             "cancel.ignored_after_tap",
             chat_id=query.chat_id,

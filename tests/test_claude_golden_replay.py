@@ -99,6 +99,7 @@ from untether.settings import (
     WatchdogSettings,
 )
 from untether.telegram import steer as steer_mod
+from untether.telegram import tap_guard as tap_guard_mod
 from untether.telegram.bridge import TelegramPresenter
 from untether.telegram.commands import cancel as cancel_mod
 from untether.telegram.commands import claude_control as claude_control_mod
@@ -647,7 +648,8 @@ _PROCESS_STATE: tuple[tuple[Any, tuple[str, ...]], ...] = (
         ),
     ),
     (steer_mod, ("_NOTICED",)),
-    (cancel_mod, ("_RECENT_CANCELS", "_RECENT_TAPS")),
+    (cancel_mod, ("_RECENT_CANCELS",)),
+    (tap_guard_mod, ("_RECENT_TAPS",)),
     (export_mod, ("_SESSION_HISTORY",)),
     (background_status_mod, ("_COUNT_SOURCES",)),
 )

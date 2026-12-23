@@ -130,7 +130,8 @@ def _clear_cancel_dedup() -> None:
     Auto-clearing per-test keeps the tests independent. The dedup
     behaviour itself is exercised by ``tests/test_cancel_dedup.py``.
     """
-    from untether.telegram.commands.cancel import _RECENT_CANCELS, _RECENT_TAPS
+    from untether.telegram.commands.cancel import _RECENT_CANCELS
+    from untether.telegram.tap_guard import _RECENT_TAPS
 
     _RECENT_CANCELS.clear()
     _RECENT_TAPS.clear()  # #1738

@@ -18,8 +18,8 @@ from ...transport import MessageRef, RenderedMessage, SendOptions
 from ...utils.error_display import user_safe_error
 from ..chat_prefs import ChatPrefsNotSaved
 from ..files import split_command_args
+from ..tap_guard import note_card_tapped
 from ..types import TelegramCallbackQuery, TelegramIncomingMessage
-from .cancel import note_card_tapped
 from .executor import _TelegramCommandExecutor
 
 if TYPE_CHECKING:
@@ -557,12 +557,13 @@ async def _dispatch_callback(
         # #1738: every approval, question and plan button, on every engine,
         # whatever the tap turns out to do. Before the first await, so the
         # next tap can't get in ahead of it.
-        note_card_tapped(msg.chat_id, msg.message_id)
-        # A plan outline is deleted once answered, so the progress card it
-        # replies to can move up under the finger.
-        card = ((msg.raw or {}).get("message") or {}).get("reply_to_message")
-        if card:
-            note_card_tapped(msg.chat_id, card["message_id"])
+        outlined = ((msg.raw or {}).get("message") or {}).get("reply_to_message")
+        note_card_tapped(
+            msg.chat_id,
+            msg.message_id,
+            msg.data,
+            card_id=outlined["message_id"] if outlined else None,
+        )
 
     allowlist = cfg.runtime.allowlist
     chat_id = msg.chat_id

@@ -631,7 +631,9 @@ answered anything, because the keyboard shrinks to it where Approve was: a cance
 in that time gets a toast and stops nothing (INFO `cancel.ignored_after_tap`). The
 message it replies to is held too: a plan outline replies to its run's progress card
 and is deleted once answered, which moves the card under the finger. A typed `/cancel` is never held
-([#1738](https://github.com/littlebearapps/untether/issues/1738)).
+([#1738](https://github.com/littlebearapps/untether/issues/1738)). Group edits are paced,
+so the 2 seconds start again when the edit or delete that removes the tapped button lands
+(`telegram/tap_guard.py`, called from `TelegramClient`); a cancel tap between the two works.
 
 With `approval_originator_only = true` (opt-in, hot-reloads), `_dispatch_callback`
 also refuses a `claude_control:`, `ia:`, `aq:` or `agy_plan:` (Antigravity plan
