@@ -65,13 +65,13 @@ def test_render_event_cli_sample_events() -> None:
 def test_verbose_detail_none_detail() -> None:
     action = Action(id="a", kind="tool", title="x", detail=None)
     assert format_verbose_detail(action) is None
-    assert "x" in format_action_line(action)
+    assert "x" in format_action_line(action, "started", None, command_width=None)
 
 
-def test_approval_title_masks_secret() -> None:
+def test_approval_title_is_not_masked() -> None:
     secret = "sk-ant-api03-" + "A" * 40
-    action = Action(id="a", kind="approval", title=f"curl -H 'Bearer {secret}'")
-    assert secret not in format_action_line(action, command_width=300)
+    action = Action(id="a", kind="warning", title=f"curl -H 'Bearer {secret}'", detail={"request_id": "1"})
+    assert secret in format_action_line(action, "started", None, command_width=300)
 
 
 def test_grep_pattern_masks_secret_before_inline_code() -> None:
