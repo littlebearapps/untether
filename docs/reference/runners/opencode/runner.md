@@ -53,6 +53,16 @@ Model IDs **must** use OpenCode's `provider/model` format (e.g. `openai/gpt-5.5`
 the top-level `"model"` from `~/.config/opencode/opencode.json` and passes that
 instead (it also labels the `🏷` footer).
 
+`/config` → ⚙️ Engine & model → **Choose model** lists the models OpenCode offers
+([#512](https://github.com/littlebearapps/untether/issues/512)). The source is
+native: `opencode models`, with no session and no model call, run with the runner's own
+command, filtered env, RAM guard and 1.x check, in the chat's project folder (OpenCode's
+config can add providers per project). It takes about 3 s and is stopped after 20 s. A list
+is kept for 5 minutes per folder and a failure for 30 s; ↻ Refresh reuses a list younger than
+15 s, since anyone in the chat can tap it. Lines that aren't a usable
+`provider/model` id are dropped. A button carries a fingerprint of its list and an index;
+if the list is gone, older than 15 minutes or different, the tap is refused.
+
 `[opencode]` has no `extra_args` or permission-mode setting: OpenCode runs
 non-interactively, and approvals, plan mode, AskUserQuestion, live sessions and
 steer are Claude Code features (Codex's app-server transport and Antigravity CLI
