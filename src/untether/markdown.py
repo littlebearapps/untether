@@ -183,7 +183,7 @@ def action_suffix(action: Action) -> str:
 
 
 def format_file_change_title(action: Action, *, command_width: int | None) -> str:
-    title = redact_error_secrets(str(action.title or ""))
+    title = str(action.title or "")
     detail = action.detail or {}
 
     changes = detail.get("changes")
@@ -455,7 +455,7 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
     if action.kind == "command":
         cmd = inp.get("command", "") if isinstance(inp, dict) else str(inp)
         if cmd:
-            return shorten(cmd, 200)
+            return shorten(redact_error_secrets(cmd), 200)
         return None
 
     # Read: show file path + result size
@@ -806,7 +806,7 @@ class MarkdownFormatter:
             lines.append(line)
             if self.verbosity == "verbose":
                 action = action_state.action
-                detail_line = format_verbose_detail(action, width=_VERBOSE_DETAIL_WIDTH)
+                detail_line = redact_error_secrets(format_verbose_detail(action, width=_VERBOSE_DETAIL_WIDTH))
                 if detail_line:
                     fitted = _fit_detail(action, detail_line, _VERBOSE_DETAIL_WIDTH - 2)
                     lines.append(f"  {fitted}")
