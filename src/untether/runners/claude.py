@@ -5218,6 +5218,8 @@ _CONTEXT_WINDOWS_LOADED = False
 # Seeded so known models show % ctx from the first step after a restart;
 # learned windows still win, so a changed window corrects itself.
 _KNOWN_CONTEXT_WINDOWS: dict[str, int] = {
+    "claude-opus-5-6": 1_000_000,
+    "claude-sonnet-5-6": 1_000_000,
     "claude-opus-5-5": 1_000_000,
     "claude-sonnet-5-5": 1_000_000,
     "claude-fable-5-1": 1_000_000,

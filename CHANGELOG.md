@@ -11,6 +11,7 @@
 
 ### fixes
 
+- **fix(claude):** the first run on Opus 5.6 or Sonnet 5.6 now shows `N% ctx` in the progress header, instead of only after an answer has finished [#1748](https://github.com/littlebearapps/untether/issues/1748)
 - **fix(codex):** show Follow-up in `/config` for app-server chats before an override is set [#1730](https://github.com/littlebearapps/untether/issues/1730)
 
 - **fix(codex, antigravity):** `/continue` sent while the chat's last session was still open no longer fails on Codex's app-server transport with "already has an active writer", or runs two Antigravity processes on one conversation. It now waits for the old process to exit first, usually under 3 seconds, and `/cancel` or `/new` can still drop it meanwhile [#1733](https://github.com/littlebearapps/untether/issues/1733)
