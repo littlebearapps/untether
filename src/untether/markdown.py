@@ -183,7 +183,7 @@ def action_suffix(action: Action) -> str:
 
 
 def format_file_change_title(action: Action, *, command_width: int | None) -> str:
-    title = str(action.title or "")
+    title = redact_error_secrets(str(action.title or ""))
     detail = action.detail or {}
 
     changes = detail.get("changes")
@@ -242,7 +242,7 @@ _WEB_SEARCH_PREFIX: dict[str, str] = {
 
 
 def format_action_title(action: Action, *, command_width: int | None) -> str:
-    title = str(action.title or "")
+    title = redact_error_secrets(str(action.title or ""))
     kind = action.kind
     if kind == "command":
         # #871: a fence longer than any backtick in the command, so an inner
