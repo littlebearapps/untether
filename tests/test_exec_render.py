@@ -71,6 +71,7 @@ def test_live_command_card_masks_secret_in_title_and_detail() -> None:
         detail={"command": f"curl -H 'Authorization: Bearer {secret}'"},
     )
     assert secret not in format_action_line(action)
+    assert "[REDACTED]" in format_action_line(action)
     assert secret not in format_verbose_detail(action)
 
 def test_render_event_cli_handles_action_kinds() -> None:
