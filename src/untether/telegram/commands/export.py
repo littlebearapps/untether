@@ -231,8 +231,9 @@ def _format_export_markdown(
             elif kind == "tool":
                 lines.append(f"- {symbol} 🔧 {title}")
             elif kind == "note":
-                # Skip thinking blocks for brevity
-                continue
+                # Skip thinking blocks for brevity; keep compactions (#1739)
+                if action.get("compaction") is True:
+                    lines.append(f"- {symbol} {title}")
             elif kind == "warning":
                 # #987: a title that already leads with ⚠️ (Codex warnings)
                 # isn't given a second one.
