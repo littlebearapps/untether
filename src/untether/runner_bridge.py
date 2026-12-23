@@ -2152,13 +2152,22 @@ def _record_export_event(
         elif isinstance(evt, ActionEvent):
             event_dict["phase"] = evt.phase
             event_dict["ok"] = evt.ok
-            event_dict["action"] = {
+            action: dict[str, object] = {
                 "id": evt.action.id,
                 "kind": evt.action.kind,
                 # #1516, #1715: an export file travels further than the card,
                 # so secrets are masked on every row, whatever its outcome.
                 "title": redact_error_secrets(evt.action.title),
             }
+            if (
+                evt.action.kind == "note"
+                and evt.phase == "completed"
+                and evt.ok is True
+                and (evt.action.detail or {}).get("compaction") is True
+            ):
+                # Preserve the display marker, not the runner's other details.
+                action["detail"] = {"compaction": True}
+            event_dict["action"] = action
         elif isinstance(evt, CompletedEvent):
             event_dict["ok"] = evt.ok
             event_dict["answer"] = _export_answer(evt.answer, ok=evt.ok)
