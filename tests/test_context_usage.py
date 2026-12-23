@@ -449,6 +449,8 @@ def _windows_file(tmp_path: Path) -> Path:
 
 def test_seed_table_contents() -> None:
     assert KNOWN_WINDOWS == {
+        "claude-opus-5-6": 1_000_000,
+        "claude-sonnet-5-6": 1_000_000,
         "claude-opus-5-5": 1_000_000,
         "claude-sonnet-5-5": 1_000_000,
         "claude-fable-5-1": 1_000_000,
@@ -461,11 +463,13 @@ def test_seed_table_contents() -> None:
 
 
 @pytest.mark.usefixtures("seeded")
-def test_seeded_model_has_pct_on_first_assistant_frame() -> None:
-    opus = "claude-opus-5-5"
-    state = _state(opus)
+@pytest.mark.parametrize(
+    "model", ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5"]
+)
+def test_seeded_model_has_pct_on_first_assistant_frame(model: str) -> None:
+    state = _state(model)
     assert claude_mod._CONTEXT_WINDOWS == {}
-    assert _pcts(_translate(state, _assistant(_usage(250_000), model=opus))) == [25]
+    assert _pcts(_translate(state, _assistant(_usage(250_000), model=model))) == [25]
 
 
 @pytest.mark.usefixtures("seeded")
