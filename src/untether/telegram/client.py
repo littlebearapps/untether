@@ -223,7 +223,11 @@ class TelegramClient:
                 report_unknown()
 
         if replace_message_id is not None:
-            await self._outbox.drop_pending(key=("edit", chat_id, replace_message_id))
+            # #1642: like the queueing itself (``TelegramOutbox.enqueue``).
+            with anyio.CancelScope(shield=current_message_kind() == "final"):
+                await self._outbox.drop_pending(
+                    key=("edit", chat_id, replace_message_id)
+                )
         result = await self.enqueue_op(
             key=(
                 ("send", chat_id, replace_message_id)
