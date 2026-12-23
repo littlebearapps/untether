@@ -848,16 +848,32 @@ async def test_684_harness_cancel_strips_keyboard(
     assert _unanswerable(logs) == []
 
 
+@pytest.mark.parametrize("slow", ["reader", "bridge"])
 async def test_845_cancel_with_pending_approval_sends_native_interrupt(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, slow: str
 ) -> None:
     """#845: /cancel while an approval is pending writes the CLI's native
     ``interrupt``; the CLI withdraws the request (keyboard stripped) and ends
     the turn with ``aborted_tools``, and the idle session then closes its
-    stdin — no signal, rendered ``cancelled``."""
+    stdin — no signal, rendered ``cancelled``.
+
+    #1441: the reader (errored first result) and the bridge (``/cancel``)
+    both close it, in either order; the reason is the user's cancel."""
     from structlog.testing import capture_logs
 
     _fast_684(monkeypatch)
+    real_close = claude_mod.close_live_session
+    closers: list[str] = []
+
+    async def close(session_id: str, reason: str, **kwargs: Any) -> bool:
+        closer = "bridge" if kwargs.get("notice") else "reader"
+        if closer == slow:
+            await anyio.sleep(0.3)
+        won = await real_close(session_id, reason, **kwargs)
+        closers.append(f"{closer}:{won}")
+        return won
+
+    monkeypatch.setattr(claude_mod, "close_live_session", close)
     with capture_logs() as logs:
         transport = await _drive_684("control_interrupt", cancel_after=1.0)
     events = [e.get("event") for e in logs]
@@ -875,7 +891,8 @@ async def test_845_cancel_with_pending_approval_sends_native_interrupt(
     (closed,) = [
         e for e in logs if e.get("event") == "claude.live_session.stdin_closed"
     ]
-    assert closed["reason"] == "error"
+    assert closers[0] == ("bridge:True" if slow == "reader" else "reader:True")
+    assert closed["reason"] == "cancel"
     exited = [
         e for e in logs if e.get("event") == "claude.live_session.lifecycle_exited"
     ]
