@@ -67,6 +67,8 @@ class ProgressState:
     resume_line: str | None
     context_line: str | None
     meta_line: str | None = None
+    # #243: what the hidden 🏷 line would have warned about.
+    warning_line: str | None = None
     # #777: pre-result background-task block (markdown), set by the bridge.
     background: str | None = None
     # #819: context-window use in percent, from ``telemetry`` ActionEvents.

@@ -181,6 +181,20 @@ class TestResolveEngineRunOptions:
         assert result is not None and result.web_search is False
 
     @pytest.mark.anyio
+    async def test_243_info_line_reaches_the_run_options(self) -> None:
+        prefs = FakeChatPrefs(
+            overrides={(100, "pi"): EngineOverrides(show_info_line=False)}
+        )
+        result = await _resolve_engine_run_options(
+            chat_id=100,
+            thread_id=None,
+            engine="pi",
+            chat_prefs=prefs,
+            topic_store=None,
+        )
+        assert result is not None and result.show_info_line is False
+
+    @pytest.mark.anyio
     async def test_topic_override_only(self) -> None:
         topic = FakeTopicStore(
             overrides={(100, 5, "claude"): EngineOverrides(model="sonnet-4")}

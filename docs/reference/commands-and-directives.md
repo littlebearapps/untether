@@ -28,7 +28,7 @@ When a run has project context, Untether appends a footer line as part of the `ð
 - With branch: `dir: <project> @<branch>`
 - Without branch: `dir: <project>`
 
-This line is parsed from replies and takes precedence over new directives. For backwards compatibility, Untether also accepts the older `ctx:` format when parsing replies.
+This line is parsed from replies and takes precedence over new directives. If you hide the info line, replies use the project Untether remembers for the session in the resume line, else the chat's or topic's own (see [Context resolution](context-resolution.md#context-footer-dir)). For backwards compatibility, Untether also accepts the older `ctx:` format when parsing replies.
 
 ## Telegram in-chat commands
 

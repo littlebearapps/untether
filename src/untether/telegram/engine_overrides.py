@@ -140,6 +140,7 @@ class EngineOverrides(msgspec.Struct, forbid_unknown_fields=False):
     show_api_cost: bool | None = None
     show_subscription_usage: bool | None = None
     show_resume_line: bool | None = None
+    show_info_line: bool | None = None
     budget_enabled: bool | None = None
     budget_auto_cancel: bool | None = None
     loop_enabled: bool | None = None
@@ -217,6 +218,7 @@ def normalize_overrides(overrides: EngineOverrides | None) -> EngineOverrides | 
     show_api_cost = overrides.show_api_cost
     show_subscription_usage = overrides.show_subscription_usage
     show_resume_line = overrides.show_resume_line
+    show_info_line = overrides.show_info_line
     budget_enabled = overrides.budget_enabled
     budget_auto_cancel = overrides.budget_auto_cancel
     loop_enabled = overrides.loop_enabled
@@ -230,6 +232,7 @@ def normalize_overrides(overrides: EngineOverrides | None) -> EngineOverrides | 
         and show_api_cost is None
         and show_subscription_usage is None
         and show_resume_line is None
+        and show_info_line is None
         and budget_enabled is None
         and budget_auto_cancel is None
         and loop_enabled is None
@@ -245,6 +248,7 @@ def normalize_overrides(overrides: EngineOverrides | None) -> EngineOverrides | 
         show_api_cost=show_api_cost,
         show_subscription_usage=show_subscription_usage,
         show_resume_line=show_resume_line,
+        show_info_line=show_info_line,
         budget_enabled=budget_enabled,
         budget_auto_cancel=budget_auto_cancel,
         loop_enabled=loop_enabled,
@@ -300,6 +304,11 @@ def merge_overrides(
         show_resume_line = topic.show_resume_line
     elif chat is not None:
         show_resume_line = chat.show_resume_line
+    show_info_line = None
+    if topic is not None and topic.show_info_line is not None:
+        show_info_line = topic.show_info_line
+    elif chat is not None:
+        show_info_line = chat.show_info_line
     budget_enabled = None
     if topic is not None and topic.budget_enabled is not None:
         budget_enabled = topic.budget_enabled
@@ -330,6 +339,7 @@ def merge_overrides(
             show_api_cost=show_api_cost,
             show_subscription_usage=show_subscription_usage,
             show_resume_line=show_resume_line,
+            show_info_line=show_info_line,
             budget_enabled=budget_enabled,
             budget_auto_cancel=budget_auto_cancel,
             loop_enabled=loop_enabled,

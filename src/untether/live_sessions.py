@@ -31,6 +31,9 @@ from typing import Any, Protocol
 
 import anyio
 
+from .context import RunContext
+from .utils.paths import get_run_context
+
 __all__ = [
     "LiveSessionBackend",
     "LiveSessionView",
@@ -554,7 +557,11 @@ _STEER_ONLY: dict[str, tuple[str, str]] = {
 # evicted or never-run session reads as unowned; a live session outlives
 # 4096 newer ones only in theory.
 _SESSION_OWNER_CAP = 4096
-_SESSION_OWNER: OrderedDict[tuple[str, str], tuple[int, int | None]] = OrderedDict()
+# The third item is the run's project and branch, for a reply where the 🏷 line
+# is hidden (#243).
+_SESSION_OWNER: OrderedDict[
+    tuple[str, str], tuple[int, int | None, RunContext | None]
+] = OrderedDict()
 # Chats whose thread id is a topic (forum supergroups, private chats), as
 # ``telegram.topics.thread_filter_for`` decides. Elsewhere it is a reply-chain
 # root and ownership is per chat.
@@ -570,7 +577,7 @@ def record_session_owner(
 ) -> None:
     """A run in ``chat_id`` / ``thread_id`` reported ``session_id``."""
     key = (engine, session_id)
-    _SESSION_OWNER[key] = (chat_id, thread_id)
+    _SESSION_OWNER[key] = (chat_id, thread_id, get_run_context())
     _SESSION_OWNER.move_to_end(key)
     while len(_SESSION_OWNER) > _SESSION_OWNER_CAP:
         _SESSION_OWNER.popitem(last=False)
@@ -588,10 +595,19 @@ def session_owned_elsewhere(
     owner = _SESSION_OWNER.get((engine, session_id))
     if owner is None:
         return False
-    owner_chat, owner_thread = owner
+    owner_chat, owner_thread, _ = owner
     if owner_chat != chat_id:
         return True
     return chat_id in _THREAD_SCOPED_CHATS and _topic(owner_thread) != _topic(thread_id)
+
+
+def session_run_context(
+    engine: str, session_id: str, chat_id: int
+) -> RunContext | None:
+    """#243: where ``session_id`` last ran, if that was in this chat. None
+    after a restart, or once evicted."""
+    owner = _SESSION_OWNER.get((engine, session_id))
+    return owner[2] if owner is not None and owner[0] == chat_id else None
 
 
 def steer_backend(engine: str | None) -> Any:

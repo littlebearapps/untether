@@ -359,8 +359,10 @@ def _no_opencode_version_probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[None
 
     monkeypatch.setattr(opencode_runner, "_probe_opencode_version", lambda path: None)
     opencode_runner._VERSION_CACHE.clear()
+    opencode_runner.reset_models_cache()  # #512
     yield
     opencode_runner._VERSION_CACHE.clear()
+    opencode_runner.reset_models_cache()
 
 
 @pytest.fixture(autouse=True)
