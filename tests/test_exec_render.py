@@ -62,13 +62,38 @@ def test_render_event_cli_sample_events() -> None:
 
 
 
+def test_verbose_detail_none_detail() -> None:
+    action = Action(id="a", kind="tool", title="x", detail=None)
+    assert format_verbose_detail(action) is None
+    assert "x" in format_action_line(action)
+
+
+def test_approval_title_masks_secret() -> None:
+    secret = "sk-ant-api03-" + "A" * 40
+    action = Action(id="a", kind="approval", title=f"curl -H 'Bearer {secret}'")
+    assert secret not in format_action_line(action, command_width=300)
+
+
+def test_grep_pattern_masks_secret_before_inline_code() -> None:
+    secret = "sk-ant-api03-" + "B" * 40
+    action = Action(
+        id="a",
+        kind="tool",
+        title="grep",
+        detail={"name": "Grep", "input": {"pattern": f"`{secret}`"}},
+    )
+    detail = format_verbose_detail(action)
+    assert detail is not None
+    assert secret not in detail
+
+
 def test_live_command_card_masks_secret_in_title_and_detail() -> None:
     secret = "sk-ant-api03-" + "A" * 40
     action = Action(
         id="a-secret",
         kind="command",
         title=f"ANTHROPIC_API_KEY={secret} claude",
-        detail={"command": f"curl -H 'Authorization: Bearer {secret}'"},
+        detail={"name": "Bash", "input": {"command": f"curl -H 'Authorization: Bearer {secret}'"}},
     )
     assert secret not in format_action_line(action)
     assert "[REDACTED]" in format_action_line(action)
