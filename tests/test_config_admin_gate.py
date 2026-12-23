@@ -64,6 +64,9 @@ def _explicit_mutating() -> list[str]:
     ]
     for page in sorted(_DYNAMIC_ACTION_PAGES):
         out.extend(f"{page}:{sample}" for sample in _DYNAMIC_SAMPLES[page])
+    # #512: OpenCode's model picker. A pick changes the model; anything that
+    # only looks like a view is a change too.
+    out.extend(("md:s0a1b2c3d.12", "md:v", "md:v1.", "md:v1.2.3", "md:v0:s1"))
     return out
 
 
@@ -75,6 +78,8 @@ OPEN = [
     *sorted(_PAGES),
     *(f"{page}:" for page in sorted(_PAGES)),
     *(f"{p}:{a}" for p, acts in sorted(_OPEN_ACTIONS.items()) for a in sorted(acts)),
+    "md:v0",
+    "md:v12.3",
 ]
 
 
