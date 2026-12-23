@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 from ...context import RunContext
+from ...directives import DirectiveError
 from ...logging import get_logger
 from ...markdown import MarkdownParts
 from ...runner_bridge import (
@@ -13,7 +14,7 @@ from ...runner_bridge import (
 from ...scheduler import ThreadJob, ThreadScheduler
 from ...transport import MessageRef, RenderedMessage, SendOptions
 from ...transport_runtime import TransportRuntime
-from ...utils.error_display import error_reply
+from ...utils.error_display import DIRECTIVE_NEXT_STEP, error_reply
 from ..chat_prefs import ChatPrefsStore
 from ..chat_sessions import ChatSessionStore
 from ..context import (
@@ -258,12 +259,16 @@ async def _handle_ctx_command(
         snapshot = await store.get_thread(*tkey)
         bound = snapshot.context if snapshot is not None else None
         ambient = _merge_topic_context(chat_project=chat_project, bound=bound)
-        resolved = cfg.runtime.resolve_message(
-            text="",
-            reply_text=msg.routing_reply_text,
-            chat_id=msg.chat_id,
-            ambient_context=ambient,
-        )
+        try:
+            resolved = cfg.runtime.resolve_message(
+                text="",
+                reply_text=msg.routing_reply_text,
+                chat_id=msg.chat_id,
+                ambient_context=ambient,
+            )
+        except DirectiveError as exc:
+            await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
+            return
         text = _format_ctx_status(
             cfg=cfg,
             runtime=cfg.runtime,
@@ -387,12 +392,16 @@ async def _handle_chat_ctx_command(
     action = tokens[0].lower() if tokens else "show"
     if action in {"show", ""}:
         bound = await chat_prefs.get_context(msg.chat_id)
-        resolved = cfg.runtime.resolve_message(
-            text="",
-            reply_text=msg.routing_reply_text,
-            chat_id=msg.chat_id,
-            ambient_context=bound,
-        )
+        try:
+            resolved = cfg.runtime.resolve_message(
+                text="",
+                reply_text=msg.routing_reply_text,
+                chat_id=msg.chat_id,
+                ambient_context=bound,
+            )
+        except DirectiveError as exc:
+            await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
+            return
         source = resolved.context_source
         if bound is not None and resolved.context_source == "ambient":
             source = "bound"
