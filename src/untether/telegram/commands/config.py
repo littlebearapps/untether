@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import html
 import re
 import time
@@ -3255,10 +3256,11 @@ async def _page_about(ctx: CommandContext, action: str | None = None) -> None:
 _TRIGGER_LIST_CAP = 10
 
 
-def _trigger_run_option_segs(trigger: Any) -> str:
+def _trigger_run_option_segs(trigger: Any, default_tz: str | None = None) -> str:
     """``model=`` / ``effort=`` / ``mode=`` segments for a cron or webhook row,
-    then the run budgets (#1125) and quiet end (#1220), only for the options
-    it sets (#743, #1122, #1412). Free-form, so escaped."""
+    then the run budgets (#1125), quiet end (#1220), today's runs and quiet
+    hours (#1568), only for the options it sets (#743, #1122, #1412).
+    Free-form, so escaped."""
     segs = ""
     if trigger.model:
         model = html.escape(_truncate_field(redact_url_secrets(trigger.model)))
@@ -3275,6 +3277,16 @@ def _trigger_run_option_segs(trigger: Any) -> str:
         segs += f"limit=<i>{trigger.max_elapsed_s}s</i> · "
     if trigger.quiet_unless_output:
         segs += "<i>quiet</i> · "
+    if trigger.max_runs_per_day is not None:
+        from ...triggers.caps import runs_today
+        from ...triggers.cron import _resolve_now
+
+        now = _resolve_now(
+            datetime.datetime.now(datetime.UTC), trigger.timezone, default_tz
+        )
+        segs += f"runs=<i>{runs_today(trigger, now)}/{trigger.max_runs_per_day}</i> · "
+    if trigger.quiet_hours is not None:
+        segs += f"quiet <i>{trigger.quiet_hours.replace('-', '–')}</i> · "
     return segs
 
 
@@ -3423,7 +3435,7 @@ async def _page_triggers(ctx: CommandContext, action: str | None = None) -> None
                         f"<code>{cron.id}</code> · {schedule_text} · "
                         f"proj=<i>{_truncate_field(cron.project)}</i> · "
                         f"eng=<i>{_truncate_field(cron.engine)}</i> · "
-                        f"{_trigger_run_option_segs(cron)}"
+                        f"{_trigger_run_option_segs(cron, default_tz)}"
                         f"last <i>{last}</i>"
                     )
                 overflow = len(chat_crons) - _TRIGGER_LIST_CAP
@@ -3441,7 +3453,7 @@ async def _page_triggers(ctx: CommandContext, action: str | None = None) -> None
                         f"auth=<i>{wh.auth}</i> · "
                         f"proj=<i>{_truncate_field(wh.project)}</i> · "
                         f"eng=<i>{_truncate_field(wh.engine)}</i> · "
-                        f"{_trigger_run_option_segs(wh)}"
+                        f"{_trigger_run_option_segs(wh, default_tz)}"
                         f"last <i>{last}</i>"
                     )
                 overflow = len(chat_webhooks) - _TRIGGER_LIST_CAP

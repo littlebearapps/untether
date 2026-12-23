@@ -517,6 +517,43 @@ engine: when it runs out, Untether stops the run and posts
 journal records `max_turns`, `max_budget` or `max_elapsed`. Details:
 [Run budgets](../reference/triggers/triggers.md#run-budgets).
 
+## Cap a trigger's runs per day and set quiet hours
+
+A burst of events, or a watcher with a bug, can start an agent dozens of times
+overnight. Two keys on any cron or `agent_run` webhook stop that
+([#1568](https://github.com/littlebearapps/untether/issues/1568)):
+
+```toml
+[[triggers.webhooks]]
+id = "ci-failures"
+path = "/hooks/ci"
+secret_env = "CI_HOOK_SECRET"
+project = "myapp"
+chat_id = -1001234567890
+timezone = "Australia/Melbourne"
+max_runs_per_day = 10
+quiet_hours = "21:00-07:00"
+prompt_template = "CI failed: {{summary}}"
+```
+
+- After 10 runs, more events are skipped until midnight in Melbourne. You get
+  one silent message a day about it in your DMs with the bot, not in the
+  project's chat.
+- Between 21:00 and 07:00 nothing runs. The sender still gets a `200`, so it
+  doesn't retry.
+
+A cron can catch up in the morning instead: add `quiet_hours_mode = "defer"`,
+and however often it was due overnight, it runs once at 07:00. Webhooks can't
+defer, because Untether never stores a webhook's payload.
+
+Set `timezone` on the trigger, or `default_timezone` for all of them. Without
+either, the host's clock is used, which is often UTC, and quiet hours log a
+warning.
+
+**⏰ Triggers** in `/config` shows today's count and the window, such as
+`runs=3/10 · quiet 21:00–07:00`. Details:
+[Daily run cap and quiet hours](../reference/triggers/triggers.md#daily-run-cap-and-quiet-hours).
+
 ## Stay quiet when there's nothing to report
 
 A watch cron can end without a message when the agent finds nothing

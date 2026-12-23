@@ -621,9 +621,23 @@ async def _notify_reload_applied(
     )
 
 
+async def _notify_trigger_cap(
+    cfg: TelegramBridgeConfig, source: str, limit: int, timezone: str | None
+) -> None:
+    """#1568: a trigger reached its ``max_runs_per_day``. Silent, like the
+    daily budget's skip notice."""
+    from ..config_reload_notification import format_trigger_cap_notice
+
+    await _notify_trigger_config_problem(
+        cfg, format_trigger_cap_notice(source, limit, timezone), notify=False
+    )
+
+
 async def _notify_trigger_config_problem(
     cfg: TelegramBridgeConfig,
     text: str,
+    *,
+    notify: bool = True,
 ) -> None:
     """#1117: post a trigger config problem (skipped entries, or a whole
     ``[triggers]`` block that failed) to the admin DMs (#1248): the
@@ -649,7 +663,7 @@ async def _notify_trigger_config_problem(
             sent = await cfg.exec_cfg.transport.send(
                 channel_id=chat_id,
                 message=RenderedMessage(text=rendered, extra={"entities": entities}),
-                options=SendOptions(notify=True, thread_id=thread_id),
+                options=SendOptions(notify=notify, thread_id=thread_id),
             )
             if sent is not None:
                 sent_count += 1
@@ -2571,11 +2585,13 @@ async def run_main_loop(
             )
             from ..cost_tracker import init_daily_cost
             from ..session_stats import init_stats
+            from ..triggers.caps import init_caps
             from ..triggers.history import init_history
             from ..triggers.journal import init_journal
 
             init_stats(config_path)
             init_history(config_path)
+            init_caps(config_path)  # #1568
             init_journal(config_path)  # #1123
             init_daily_cost(config_path)  # #898
         if cfg.session_mode == "chat":
@@ -2838,10 +2854,12 @@ async def run_main_loop(
                         )
                 elif trigger_manager is not None or triggers_enabled_now:
                     try:
+                        from ..triggers.caps import prune_caps
                         from ..triggers.history import prune_history
                         from ..triggers.settings import (
                             log_invalid_triggers,
                             parse_trigger_config_isolated,
+                            warn_quiet_hours_without_timezone,
                             warn_short_webhook_secrets,
                             warn_strict_webhook_changes,
                             warn_trigger_chat_fallbacks,
@@ -2862,6 +2880,9 @@ async def run_main_loop(
                                 parsed_triggers.cron_ids,
                                 [wh.id for wh in new_settings.webhooks],
                             )
+                            prune_caps(
+                                parsed_triggers.cron_ids, parsed_triggers.webhook_ids
+                            )
                             state.trigger_block_error_notified = None
                             log_invalid_triggers(
                                 parsed_triggers.invalid, phase="reload"
@@ -2879,6 +2900,7 @@ async def run_main_loop(
                                 ),
                             )
                             warn_short_webhook_secrets(new_settings)
+                            warn_quiet_hours_without_timezone(new_settings)
                             await _notify_strict_webhook_changes(
                                 cfg,
                                 warn_strict_webhook_changes(
@@ -3168,7 +3190,9 @@ async def run_main_loop(
                 progress_ref: MessageRef | None = None,
                 on_session_saved: Callable[[], None] | None = None,
                 superseded: Callable[[], bool] | None = None,
+                on_spawn: Callable[[bool], None] | None = None,
             ) -> None:
+                """``on_spawn`` (#1568): see ``handle_message``."""
                 # #1717: ``superseded`` — a /new has reached this chat/thread
                 # since the message arrived (default: since now).
                 if superseded is None:
@@ -3283,6 +3307,7 @@ async def run_main_loop(
                     progress_ref=progress_ref,
                     run_options=run_options,
                     may_start=may_start,
+                    on_spawn=on_spawn,
                 )
 
             async def trigger_budget_refused(
@@ -3473,6 +3498,7 @@ async def run_main_loop(
                     format_trigger_error,
                     log_invalid_triggers,
                     parse_trigger_config_isolated,
+                    warn_quiet_hours_without_timezone,
                     warn_short_webhook_secrets,
                     warn_strict_webhook_changes,
                     warn_trigger_chat_fallbacks,
@@ -3485,6 +3511,7 @@ async def run_main_loop(
                     log_invalid_triggers(parsed_triggers.invalid, phase="startup")
                     state.trigger_invalid_notified = set(parsed_triggers.invalid)
                     warn_short_webhook_secrets(trigger_settings)
+                    warn_quiet_hours_without_timezone(trigger_settings)
                     # #1118: compat webhooks that strict defaults would change.
                     tg.start_soon(
                         partial(
@@ -3525,12 +3552,14 @@ async def run_main_loop(
                         keep_fired=parsed_triggers.cron_ids,
                     )
                     # #1123: forget last-fired entries of removed triggers.
+                    from ..triggers.caps import prune_caps
                     from ..triggers.history import prune_history
 
                     prune_history(
                         parsed_triggers.cron_ids,
                         [wh.id for wh in trigger_settings.webhooks],
                     )
+                    prune_caps(parsed_triggers.cron_ids, parsed_triggers.webhook_ids)
                     # rc4 (#271): expose trigger_manager to commands via cfg so
                     # /ping and /config can render per-chat trigger indicators.
                     cfg.trigger_manager = trigger_manager
@@ -3561,6 +3590,7 @@ async def run_main_loop(
                         default_chat_id=cfg.chat_id,
                         task_group=tg,
                         budget_check=trigger_budget_refused,
+                        cap_notice=partial(_notify_trigger_cap, cfg),
                     )
                     # Always start the cron scheduler — it idles when the
                     # cron list is empty and picks up new crons on reload.

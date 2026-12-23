@@ -6202,9 +6202,11 @@ async def run_runner_with_cancel(
     on_started: Callable[[ResumeToken], None] | None = None,
     on_delivered: Callable[[CompletedEvent, RunOutcome], Awaitable[None]] | None = None,
     run_since: float | None = None,
+    on_spawn: Callable[[bool], None] | None = None,
 ) -> RunOutcome:
     """``run_since``: wall-clock dispatch time (``outbox_since``); a trigger's
-    time limit counts from it across recovery re-entries (#1412)."""
+    time limit counts from it across recovery re-entries (#1412).
+    ``on_spawn``: see ``handle_message``."""
     outcome = RunOutcome()
     if running_task is not None and running_task.cancel_requested.is_set():
         # #1082: /cancel (or /new) arrived while the run was starting — its
@@ -6218,7 +6220,11 @@ async def run_runner_with_cancel(
         )
         outcome.cancelled = True
         outcome.resume = resume_token
+        if on_spawn is not None:
+            on_spawn(False)
         return outcome
+    if on_spawn is not None:
+        on_spawn(True)
     start_time = time.monotonic()
     runner_finished = anyio.Event()
     # #510: this run's own stream + pid. The runner instance is shared
@@ -8051,10 +8057,15 @@ async def handle_message(
     quarantine_store: QuarantineStore | None = None,
     outbox_since: float | None = None,
     may_start: Callable[[], Awaitable[bool]] | None = None,
+    on_spawn: Callable[[bool], None] | None = None,
     _auto_continued_count: int = 0,
     _empty_resent_count: int = 0,
     _stream_idle_retried_count: int = 0,
 ) -> None:
+    """``on_spawn`` (#1568) is called with True as the engine is launched, and
+    with False if a pre-spawn guard then refused or /cancel came first, so a
+    caller whose last call wasn't True knows nothing ran. The recovery
+    re-entries don't pass it on: by then a run has happened."""
     # #924: wall-clock start of this executor dispatch (same clock as the
     # filesystem). Only outbox entries that changed since then are sent; the
     # recovery re-entries below inherit it. Taken here when the caller (tests,
@@ -10547,7 +10558,14 @@ async def handle_message(
                 on_started=_subscribe_live_notices,
                 on_delivered=_after_run_delivered,
                 run_since=run_outbox_since,  # #1412
+                on_spawn=on_spawn,
             )
+            if (
+                on_spawn is not None
+                and outcome.completed is not None
+                and prespawn_blocked_reason(outcome.completed.usage) is not None
+            ):
+                on_spawn(False)
         except Exception as exc:
             error = exc
             logger.exception(

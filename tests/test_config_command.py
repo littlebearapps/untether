@@ -5710,6 +5710,66 @@ class TestTriggersPagePerChat:
             "turns=<i>5</i> · budget=<i>$0.50</i> · limit=<i>600s</i> · <i>quiet</i>"
             in row
         )
+        assert "runs=" not in row
+
+    @pytest.mark.anyio
+    async def test_trigger_row_shows_runs_today_and_quiet_hours(self, tmp_path):
+        """#1568: a cron in its own zone, a webhook in default_timezone."""
+        from datetime import UTC, datetime
+        from zoneinfo import ZoneInfo
+
+        from untether.triggers import caps
+        from untether.triggers.manager import TriggerManager
+        from untether.triggers.settings import parse_trigger_config
+
+        limits = {"max_runs_per_day": 10, "quiet_hours": "21:00-07:00"}
+        cfg = parse_trigger_config(
+            {
+                "enabled": True,
+                "default_timezone": "Pacific/Kiritimati",
+                "crons": [
+                    {
+                        "id": "nightly",
+                        "schedule": "0 3 * * *",
+                        "prompt": "x",
+                        "chat_id": 123,
+                        "timezone": "Pacific/Pago_Pago",
+                        "max_runs_per_day": 10,
+                    }
+                ],
+                "webhooks": [
+                    {
+                        "id": "hook",
+                        "path": "/h",
+                        "auth": "none",
+                        "prompt_template": "x",
+                        "chat_id": 123,
+                        **limits,
+                    }
+                ],
+            }
+        )
+        # The two zones are 25 hours apart, so never on the same date.
+        now = datetime.now(UTC)
+        caps.reset_caps()
+        try:
+            for trigger, zone in (
+                (cfg.crons[0], "Pacific/Pago_Pago"),
+                (cfg.webhooks[0], "Pacific/Kiritimati"),
+            ):
+                day = now.astimezone(ZoneInfo(zone)).replace(hour=12)
+                for _ in range(3):
+                    caps.gate(trigger, day)
+            ctx = _make_ctx(args_text="tg", text="config:tg", chat_id=123)
+            ctx.trigger_manager = TriggerManager(cfg)
+            await ConfigCommand().handle(ctx)
+        finally:
+            caps.reset_caps()
+        lines = _last_edit_msg(ctx).text.splitlines()
+        (cron,) = [line for line in lines if "nightly" in line]
+        (hook,) = [line for line in lines if ">hook<" in line]
+        assert "runs=<i>3/10</i> · last" in cron
+        assert "runs=<i>3/10</i> · quiet <i>21:00–07:00</i> · last" in hook
 
     @pytest.mark.anyio
     async def test_filters_to_current_chat(self, tmp_path):

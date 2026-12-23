@@ -186,6 +186,7 @@ STATE_FILE_NAMES = frozenset(
         "telegram_chat_prefs_state.json",
         "telegram_chat_sessions_state.json",
         "telegram_topics_state.json",
+        "triggers_caps.json",
         "triggers_history.json",
     }
 )
