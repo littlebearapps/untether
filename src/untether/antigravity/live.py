@@ -175,13 +175,12 @@ def entry(session_id: str) -> WarmEntry | None:
 
 
 def accepting(e: WarmEntry | None) -> bool:
+    """A follow-up can be handed over; :func:`is_idle` decides when it is
+    written. True during the first turn too (#1737): the scheduler offers a
+    message once, then holds it until the process has exited."""
     proc = None if e is None else e.state.warm_proc
     return (
-        e is not None
-        and not e.closing
-        and proc is not None
-        and proc.returncode is None
-        and e.state.warm_turns > 0
+        e is not None and not e.closing and proc is not None and proc.returncode is None
     )
 
 

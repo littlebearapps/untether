@@ -836,7 +836,8 @@ check>`):
 background map, footer tokens from that turn's own `agent_response` steps); `step_index` keeps counting. A
 follow-up is written only between turns and after the turn's planted-config re-scan
 (`antigravity.live_session.written`, then `antigravity.live_session.injected` from the bridge). A line written
-mid-turn would only be queued by agy, so Untether never does that; a steer still goes through the gate.
+mid-turn would only be queued by agy, so Untether never does that; a steer still goes through the gate. A message
+queued during any turn, the first included (#1737), is written as soon as that turn and its re-scan are done.
 
 **Closing.** Each close ends stdin and waits for exit code 0 (SIGTERM after a grace,
 `antigravity.live_session.close_escalated`); the log pair is `antigravity.live_session.closing reason=<r>` and
