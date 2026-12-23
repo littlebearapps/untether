@@ -6,6 +6,8 @@ voice.py (#200), dispatch.py (#201), and auth.py (#199).
 
 from __future__ import annotations
 
+import pytest
+
 from untether.utils.error_display import user_safe_error
 
 
@@ -94,3 +96,36 @@ def test_strips_inline_token_assignment() -> None:
     out = user_safe_error(msg, fallback="x")
     assert "ABCDEF123456" not in out
     assert "[secret]" in out
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "Invalid `codex.extra_args` in /home/alice/.untether/untether.toml;"
+            " see docs/how-to/security.md#engine-cli-flags-extra_args.",
+            "Invalid `codex.extra_args` in [path];"
+            " see docs/how-to/security.md#engine-cli-flags-extra_args.",
+        ),
+        (
+            "see docs/reference/runners/claude/runner.md.",
+            "see docs/reference/runners/claude/runner.md.",
+        ),
+        # Everything else is masked as before #1740.
+        ("open /home/alice/a.txt", "open [path]"),
+        ("open '/home/alice/a.txt'", "open '[path]'"),
+        ("open (/home/alice/a.txt)", "open ([path])"),
+        ("--dir=/home/alice/a", "--dir=[path]"),
+        ("PATH=/usr/local/bin:/home/alice/bin", "PATH=[path]:[path]"),
+        ("/home/alice/docs/how-to/a.md", "[path]"),
+        ("~/docs/how-to/a.md", "~[path]"),
+        ("cwd/home/alice/a", "cwd[path]"),
+        ("docs/how-to/a.md/home/alice/a", "docs[path]"),
+        ("docs/how-to/../../home/alice/a.md", "docs[path]"),
+        ("docs/private/alice/a.md", "docs[path]"),
+        ("../../home/alice/a", "..[path]"),
+        ("src/untether/telegram/loop.py", "src[path]"),
+    ],
+)
+def test_1740_only_our_own_docs_paths_are_kept(text: str, expected: str) -> None:
+    assert user_safe_error(text, fallback="x") == expected

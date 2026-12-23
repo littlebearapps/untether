@@ -21,7 +21,13 @@ from ..logging import URL_USERINFO_RE, redact_secrets
 # Match POSIX-style absolute paths with at least two components after the
 # leading slash, e.g. ``/home/nathan/foo`` or ``/var/log/bar``. Matches are
 # replaced with ``[path]``.
-_ABS_PATH_RE = re.compile(r"(/[\w./-]{3,}/[\w.-]+)")
+# #1740: only the docs pages our own messages point to are kept (group 1);
+# any other relative path is masked too, since it could hide an absolute one.
+_ABS_PATH_RE = re.compile(
+    r"((?<![\w./-])docs/(?:explanation|faq|how-to|reference|tutorials)/"
+    r"(?:[\w-]+/)*[\w-]+\.md(?![\w/-]))"
+    r"|/[\w./-]{3,}/[\w.-]+"
+)
 
 # Match URLs. Replaced with ``[url]``. Lifted from runner._URL_RE.
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+")
@@ -56,7 +62,7 @@ def user_safe_error(
     # path segment (``https://host/a/b`` → ``https:[path]``).
     text = _URL_RE.sub("[url]", text)
     text = redact_secrets(text, marker=_SECRET_MARKER)
-    text = _ABS_PATH_RE.sub("[path]", text)
+    text = _ABS_PATH_RE.sub(lambda m: m[1] or "[path]", text)
     text = text.strip()
     if not text:
         return fallback
