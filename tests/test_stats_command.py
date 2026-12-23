@@ -384,9 +384,14 @@ async def test_stats_claude_auth_line_unchanged(
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("output", "expected"),
-    [("Not logged in", "❌ not logged in"), ("Logged in using ChatGPT", "✅ logged in using chatgpt")],
+    [
+        ("Not logged in", "❌ not logged in"),
+        ("Logged in using ChatGPT", "✅ logged in using chatgpt"),
+    ],
 )
-async def test_codex_auth_status_distinguishes_not_logged_in(monkeypatch, output, expected):
+async def test_codex_auth_status_distinguishes_not_logged_in(
+    monkeypatch, output, expected
+):
     from untether.telegram.commands import stats
     from untether.utils import antigravity_quota
 
