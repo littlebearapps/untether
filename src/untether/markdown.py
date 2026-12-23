@@ -227,7 +227,7 @@ def format_file_change_title(action: Action, *, command_width: int | None) -> st
         and not (fallback.startswith("`") and fallback.endswith("`"))
         and (was_relativized or os.sep in fallback or "/" in fallback)
     ):
-        return f"files: {inline_code(_shorten_path(fallback, command_width))}"
+        return f"files: {inline_code(_shorten_path(redact_error_secrets(fallback), command_width))}"
     if fallback.startswith("`") and fallback.endswith("`"):
         return f"files: {fallback}"  # already a span: never cut inside it
     return f"files: {shorten(fallback, command_width)}"
@@ -368,7 +368,7 @@ def _format_action_line(
         line = f"{status} {title}"
         if elapsed_seconds is not None and elapsed_seconds > 60:
             elapsed_str = format_duration(elapsed_seconds)
-            detail = redact_error_secrets(format_verbose_detail(action, width=_TAIL_DETAIL_WIDTH))
+            detail = _redact_detail(format_verbose_detail(action, width=_TAIL_DETAIL_WIDTH))
             if detail:
                 # Strip the ``→ `` prefix so the tail reads as
                 # ``▸ Bash · 3m 47s · npm run build`` rather than
@@ -436,8 +436,9 @@ def _fit_detail(action: Action, detail: str, width: int) -> str:
     return shorten(detail, width)
 
 
-def format_verbose_detail(action: Action, *, width: int | None = None) -> str | None:
-    """Extract a compact detail line from action.detail for verbose mode.
+def _redact_detail(detail: str | None) -> str | None:    return redact_error_secrets(detail) if detail else None 
+    
+    def format_verbose_detail(action: Action, *, width: int | None = None) -> str | None:  # """Extract a compact detail line.
 
     Returns a single line like ``"→ src/settings.py (4821 chars)"`` or None
     if no meaningful detail is available. Commands are returned raw (callers
@@ -471,7 +472,7 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
     if name in ("Edit", "edit"):
         path = inp.get("file_path", "")
         if path:
-            old = inline_code(str(inp.get("old_string", "")), 40)
+            old = inline_code(redact_error_secrets(str(inp.get("old_string", ""))), 40)
             if not old:
                 return f"→ {relativize_path(path)}"
             # "→ " + path + " " + span + "→…" must fit span_width.
@@ -490,7 +491,7 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
     if name in ("Grep", "grep", "Glob", "glob"):
         pattern = inp.get("pattern", "")
         if pattern:
-            return f"→ {inline_code(str(pattern), min(60, max(8, span_width - 8)))}"
+            return f"→ {inline_code(redact_error_secrets(str(pattern)), min(60, max(8, span_width - 8)))}"
         return None
 
     # Task/subagent: show description
