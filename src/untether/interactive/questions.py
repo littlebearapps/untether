@@ -353,6 +353,9 @@ def format_question_message(
         header = f"\n+{count} more: "
         suffix = " (type your answer)"
         if "more_count" in q:
+            if total > 1:
+                # Only Other routes a typed reply to the current question.
+                suffix = " (tap Other, then type your answer)"
             # The Telegram continuation path sends this whole card directly.
             # Reserve space for the notice before including the option labels.
             limit = 3500

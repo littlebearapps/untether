@@ -768,10 +768,12 @@ def test_extra_options_fit_long_multi_question_html_card() -> None:
     card = format_question_message(flow, escape_html=True)
     assert len(card.encode("utf-16-le")) // 2 <= 3500
     assert card.startswith("❓ Question 2 of 2: ")
-    assert "+16 more:" in card and "(type your answer)" in card
+    hint = "(tap Other, then type your answer)"
+    assert "+16 more:" in card and card.endswith(hint)
+    assert format_question_message(flow).endswith(hint)
 
     question["question"] = "<&😀" * 2000
     card = format_question_message(flow, escape_html=True)
     assert len(card.encode("utf-16-le")) // 2 <= 3500
     assert "&lt;" in card and "&amp;" in card
-    assert "(type your answer)" in card
+    assert card.endswith(hint)
