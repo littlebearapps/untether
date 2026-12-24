@@ -25,7 +25,7 @@ for unit in untether untether-dev untether-demo untether-dev-hf untether-dev-ws;
   systemctl --user is-active "$unit.service" >/dev/null 2>&1 || continue
   echo "=== $unit ==="
   journalctl --user -u "$unit" --since "${HOURS}h ago" --output=cat \
-    | grep -E '\[(warning|error|critical) *\]' | head -200
+    | grep -E '\[(warning|error|critical) *\]|"level": *"(warning|error|critical)"' | head -200
 done
 ```
 
@@ -45,7 +45,7 @@ for how the issue watcher reads it).
 for host in nsd channelo sl; do
   echo "=== $host ==="
   ssh "$host" "journalctl --user -u untether --since '${HOURS}h ago' --output=cat \
-    | grep -E '\[(warning|error|critical) *\]'" 2>/dev/null \
+    | grep -E '\[(warning|error|critical) *\]|\"level\": *\"(warning|error|critical)\"'" 2>/dev/null \
     | head -200 || echo "(host unreachable)"
 done
 ```
@@ -59,6 +59,7 @@ debugging.
 
 Untether logs structlog's console format: `<timestamp> [warning  ] <event.name> [<logger>] key=value …`.
 The event name has no `event=` prefix, so grep the bare name (`grep -F 'subprocess.liveness_stall'`).
+A `*` below means any ending: grep the part before it (`grep -F 'voice.transcribe.'`).
 An "absent" result only counts if the same window has log lines at all: check that a common event
 (`session.summary`) or the plain line count is non-zero first.
 

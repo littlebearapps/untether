@@ -75,6 +75,8 @@ OpenCode supports logging in with Anthropic for your Claude subscription or with
 npm install -g @earendil-works/pi-coding-agent
 ```
 
+Pi needs Node.js 22.19 or newer. If you installed it earlier as `@mariozechner/pi-coding-agent`, uninstall that package first: both provide the `pi` command, so npm can refuse to install the new one.
+
 Pi can authenticate via a provider login or use API billing. You can log in with Anthropic (Claude subscription), OpenAI (ChatGPT subscription), GitHub Copilot, Google Cloud Code Assist (Gemini CLI), or Antigravity (Gemini 3, Claude, GPT-OSS), or choose API billing instead.
 
 ### Antigravity CLI

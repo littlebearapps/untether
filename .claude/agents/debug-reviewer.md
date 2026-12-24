@@ -38,8 +38,8 @@ Given a Debug Report / fix diff / batch-PR body, check:
    cost) are **not** co-batched.
 6. **Redaction** — no tokens/keys/env/chat-content/fleet identifiers leaked into
    the report/PR.
-7. **Authority** — targets `dev`; never master/tag/release; the fix is not
-   hand-closed (Nathan closes on live verification).
+7. **Authority** — targets `dev`; never master/tag/release; the issue is
+   not closed before the fix is merged and live-verified.
 
 ## Output
 

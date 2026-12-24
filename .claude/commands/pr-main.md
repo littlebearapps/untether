@@ -146,7 +146,7 @@ rejects anything chained). CI red → STOP and report; don't open the release PR
 Skip in `--dry-run`, and when `git merge-base --is-ancestor origin/master origin/dev`
 succeeds. Otherwise follow `.claude/rules/release-discipline.md` → "Sync master into
 dev before a release PR": first its check that nothing on `master` is missing from
-`dev` (no match → STOP and report), then the `git merge -s ours origin/master` branch
+`dev` (anything missing → STOP and report), then the `git merge -s ours origin/master` branch
 and its PR to `dev`. Claude only squash-merges, so Nathan lands it from GitHub
 ("Create a merge commit"). **STOP** until he has; then `git fetch`, repeat the
 ancestor check, and go on to M-6 only once it succeeds.

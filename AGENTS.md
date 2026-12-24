@@ -86,7 +86,7 @@ uv run pytest tests/test_claude_control.py -x --no-cov  # one file (the coverage
 
 - Work on `feature/*` / `fix/*` / `docs/*` branches → PR to `dev` (publishes an rc to TestPyPI). `master` always matches the latest PyPI release.
 - Never push to `master`/`main`, create `v*` tags or create GitHub releases — merging the `dev`→`master` PR is the release, and only Nathan approves it.
-- Test local changes on the dev bot (`untether-dev.service`, `@untether_dev_bot`), never staging (`untether.service`, which runs a PyPI/TestPyPI wheel). Never restart Untether from inside an active Untether session — config hot-reloads, and the restart drain drops the final message.
+- Test local changes on the dev bot (`untether-dev.service`, `@untether_dev_bot`), never staging (`untether.service`, which runs a PyPI/TestPyPI wheel). Never restart the Untether service that hosts your session — config hot-reloads, and the restart drain drops the final message.
 - Every bug fix or significant change needs a GitHub issue, linked from `CHANGELOG.md` under the current `## vX.Y.Z (unreleased)` heading.
 
 ## Before committing

@@ -104,7 +104,7 @@ For window = `$HOURS` (default 24), in parallel:
 for unit in untether untether-dev untether-demo untether-dev-hf untether-dev-ws; do
   systemctl --user is-active "$unit.service" >/dev/null 2>&1 || continue
   journalctl --user -u "$unit" --since "${HOURS}h ago" --output=cat \
-    | grep -E '\[(warning|error|critical) *\]' \
+    | grep -E '\[(warning|error|critical) *\]|"level": *"(warning|error|critical)"' \
     > "/tmp/debug-sweep-${unit}-$$.log" || true
 done
 ```
@@ -113,7 +113,7 @@ done
 ```bash
 for host in nsd channelo sl; do
   ssh "$host" "journalctl --user -u untether --since '${HOURS}h ago' --output=cat \
-    | grep -E '\[(warning|error|critical) *\]'" \
+    | grep -E '\[(warning|error|critical) *\]|\"level\": *\"(warning|error|critical)\"'" \
     > "/tmp/debug-sweep-${host}-$$.log" 2>/dev/null || true
 done
 ```
@@ -311,8 +311,8 @@ posting (default: print only, do not post).
   for the curated exceptions list.
 - **Never auto-file in sweep mode.** Print recommendations only. The watcher
   daemon and `/monitor` cover auto-filing.
-- **Never auto-close in targeted mode.** Apply `needs-verification`; the close
-  is a future automation step.
+- **Never close an unverified fix.** Apply `needs-verification`; Step 8 closes the
+  issue once the fix is merged and live-verified (`.claude/rules/release-discipline.md`).
 - **Never push to master.** Never merge PRs to master. Never tag. Hooks block
   these — do not attempt workarounds.
 - **Never restart staging to test changes.** Use `untether-dev.service`.

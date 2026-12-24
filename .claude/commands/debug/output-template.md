@@ -97,7 +97,7 @@ and the implication for this specific issue>
 #### Untether Verification Spec vocabulary
 
 - `journalctl:<event.name>` — absence/count of a specific structlog event in journalctl
-- `journalctl:[error` — error-level lines in journalctl
+- `journalctl:[error` — error-level lines in journalctl (`"level": "error"` where `TAKOPI_LOG_FORMAT=json`)
 - `gh_issues:label=<label>` — count of issues with a label
 - `pytest:tests/test_<X>.py::test_<Y>` — specific pytest passes
 - `attestation:integration-test-pass-${VERSION}.json` — marker exists for VERSION

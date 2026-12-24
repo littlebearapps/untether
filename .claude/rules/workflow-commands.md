@@ -56,8 +56,8 @@ pushing on. Record the redirect in the run summary.
    scripts, and never work around a block or a declined prompt. See `.claude/rules/release-discipline.md`.
 
 3. **Dev/staging separation.** Never restart `untether.service` (staging) to test
-   code — always `untether-dev.service`. Respect hot-reload: never
-   `systemctl restart` from inside an active session (the restart drain drops the
+   code — always `untether-dev.service`. Never restart the Untether service that
+   hosts this session: config hot-reloads, and the restart drain drops the
    final message — see `feedback_agent_self_restart_pattern`). See
    `.claude/rules/dev-workflow.md`.
 

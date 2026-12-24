@@ -424,10 +424,10 @@ scripts/healthcheck.sh --dev   # no --version: it checks the `untether` on PATH,
 git tag -d vX.Y.Z
 git push origin :refs/tags/vX.Y.Z
 
-# Fix the issue (through a PR), then re-tag the fixed master commit
-git tag vX.Y.Z
-git push origin vX.Y.Z
 ```
+
+Then fix the issue through `dev` and a second release PR. That merge makes `auto-tag-on-master.yml` create the tag again and dispatch
+`release.yml`, so watch that run and don't re-tag by hand. Use the manual override above only if the auto-tag run fails.
 
 ### Bad release (already on PyPI)
 

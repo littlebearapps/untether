@@ -107,8 +107,8 @@ Rules:
   non-directive token.
 - At most one engine directive, one project directive, and one `@branch` are
   allowed (duplicates are errors).
-- A name that could be a Telegram username (only letters, digits and `_`, such as
-  `@develop` or `@alice`) is read as a mention unless the branch already exists or you
+- A name that could be a Telegram username (4–32 letters, digits or `_`, starting with a
+  letter, such as `@develop` or `@alice`) is read as a mention unless the branch already exists or you
   put `/<project>` first (`/myproj @develop`). A leading mention, such as the
   `@untether_bot` that addresses the bot in a `/listen mentions` group, is dropped from
   the prompt ([#1278](https://github.com/littlebearapps/untether/issues/1278),

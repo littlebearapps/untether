@@ -98,8 +98,9 @@ opening one, run `git fetch origin && git merge-base --is-ancestor origin/master
 
 1. **Check nothing on `master` is missing from `dev`** — an "ours" merge silently discards anything that is. The tree of
    `master` should already exist in dev's history:
-   `git log --format='%T %h %s' origin/dev | grep "^$(git log -1 --format=%T origin/master)"`. No match → stop, compare
-   `git log origin/dev..origin/master`, and port what's missing to `dev` first.
+   `git log --format='%T %h %s' origin/dev | grep "^$(git log -1 --format=%T origin/master)"`. No match → stop and
+   compare `git log origin/dev..origin/master` with `dev`. Port anything missing first. A ported fix never matches by
+   tree, so go on once every change on `master` is confirmed in `dev`.
 2. On a new branch from `origin/dev`, run `git merge -s ours origin/master`, then open a PR to `dev`.
 3. It must land as a **merge commit**; a squash drops the `master` parent and fixes nothing. Claude only squash-merges,
    so Nathan lands it from GitHub ("Create a merge commit"). Precedent:

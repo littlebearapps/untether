@@ -104,7 +104,7 @@ versions to PyPI. Third-party actions are pinned to SHAs.
 - **NEVER restart `untether.service` (staging) to test local code** — it runs a PyPI/TestPyPI wheel. Restart it only after
   `scripts/staging.sh install X.Y.ZrcN` or `pipx upgrade untether`.
 - **ALWAYS test via `untether-dev` / `@untether_dev_bot`.** Never test against staging.
-- Never `systemctl restart` Untether from inside an active Untether session — config hot-reloads, and the restart drain drops
+- Never `systemctl restart` the Untether service that hosts your session — config hot-reloads, and the restart drain drops
   the final message.
 
 ## Release guard (CRITICAL)

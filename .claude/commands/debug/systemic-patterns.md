@@ -35,7 +35,7 @@ For each pattern:
 - **Posture**: regression-watch — new fields added to `TelegramBridgeConfig` must be added to `update_from()`.
 
 ### 5. Restart-required config key edited silently
-- **Sig**: `config.reload.restart_required` log line emitted but service was not restarted; user-visible behaviour is stale
+- **Sig**: `config.reload.restart_required`, or `config.reload.transport_config_changed` with `restart_required=True`, emitted but service was not restarted; user-visible behaviour is stale
 - **Class**: config-hot-reload
 - **Canonical**: `RESTART_REQUIRED_FIELDS` on `TelegramTransportSettings` (`settings.py`); `_notify_reload_applied` (`telegram/loop.py`) sends the one restart notice to project chats + admin DMs (#318 follow-up; #1030 folded the separate `_notify_restart_required` send into it, and a hot-reload-only notice goes to admin DMs + busy chats only)
 - **Posture**: regression-watch — broadcast must reach the user.

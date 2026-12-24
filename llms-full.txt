@@ -217,6 +217,8 @@ OpenCode supports logging in with Anthropic for your Claude subscription or with
 npm install -g @earendil-works/pi-coding-agent
 ```
 
+Pi needs Node.js 22.19 or newer. If you installed it earlier as `@mariozechner/pi-coding-agent`, uninstall that package first: both provide the `pi` command, so npm can refuse to install the new one.
+
 Pi can authenticate via a provider login or use API billing. You can log in with Anthropic (Claude subscription), OpenAI (ChatGPT subscription), GitHub Copilot, Google Cloud Code Assist (Gemini CLI), or Antigravity (Gemini 3, Claude, GPT-OSS), or choose API billing instead.
 
 ### Antigravity CLI
@@ -2998,6 +3000,13 @@ systemctl --user restart untether
     npm update -g @sourcegraph/amp     # deprecated, unsupported
     ```
 
+    Pi has moved to a new npm package. If you installed it as `@mariozechner/pi-coding-agent`, which npm now marks as deprecated, `npm update` won't move you across. Switch once (the new package needs Node.js 22.19 or newer):
+
+    ```sh
+    npm uninstall -g @mariozechner/pi-coding-agent
+    npm install -g @earendil-works/pi-coding-agent
+    ```
+
 ## Upgrading to v0.36.1
 
 Most installs need no config change. The exceptions are a webhook or cron trigger that targets a secret-style file name, a Claude webhook that relied on `bypassPermissions`, and a `model` value that looks like a flag; all are covered below. Two behaviour changes are worth reading before you upgrade a shared group or a host that runs Antigravity on a schedule: settings in a group now need an admin, and scheduled Antigravity runs can be held once.
@@ -3194,6 +3203,7 @@ npm uninstall -g @anthropic-ai/claude-code
 npm uninstall -g @openai/codex
 npm uninstall -g opencode-ai
 npm uninstall -g @earendil-works/pi-coding-agent
+npm uninstall -g @mariozechner/pi-coding-agent   # Pi's old package name, if you installed that one
 npm uninstall -g @google/gemini-cli   # deprecated engine
 npm uninstall -g @sourcegraph/amp     # deprecated engine
 ```

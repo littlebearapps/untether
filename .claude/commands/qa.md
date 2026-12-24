@@ -2,7 +2,7 @@
 description: Untether's validation stage — answer "is this validated enough for its risk?" Classify the target + risk, pick the lightest sufficient depth (QA-0..QA-5), run local checks, and (opt-in) orchestrate the integration-test tiers against the allowlisted @untether_dev_bot. Files capped findings, routes repair to /debug→/fix, writes the attestation marker on green. Defaults to plan/dry-run. Never fixes, merges, tags, releases, or rolls the fleet.
 argument-hint: "<target> (dry-run tier plan) | <target> --run (drive dev bot) | --level QA-N | --retest #NN | [--help]"
 disable-model-invocation: true
-allowed-tools: Read Glob Grep Skill ToolSearch Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(python3 scripts/validate_release.py:*) Bash(scripts/run-integration-tests.sh:*) Bash(journalctl:*) Bash(systemctl --user is-active:*) Bash(systemctl --user status:*) Bash(systemctl --user restart untether-dev) Bash(ps:*) Bash(pgrep:*) Bash(kill -TERM:*) Bash(git log:*) Bash(git diff:*) Bash(git rev-parse:*) Bash(git status:*) Bash(git -C /home/nathan/untether rev-parse:*) Bash(git -C /home/nathan/untether status:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(gh issue create:*) Bash(gh issue comment:*) Bash(gh issue edit:*) Bash(gh label list:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(sort:*) Bash(uniq:*) Bash(awk:*) Bash(sed:*) Bash(ls:*) Bash(cat:*) mcp__telegram__send_message mcp__telegram__get_history mcp__telegram__get_messages mcp__telegram__list_inline_buttons mcp__telegram__press_inline_button mcp__telegram__reply_to_message mcp__telegram__send_voice mcp__telegram__send_file mcp__telegram__get_me
+allowed-tools: Read Glob Grep Skill ToolSearch Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(python3 scripts/validate_release.py:*) Bash(scripts/run-integration-tests.sh:*) Bash(journalctl:*) Bash(systemctl --user is-active:*) Bash(systemctl --user status:*) Bash(systemctl --user show:*) Bash(systemctl --user restart untether-dev) Bash(ps:*) Bash(pgrep:*) Bash(kill -TERM:*) Bash(git log:*) Bash(git diff:*) Bash(git rev-parse:*) Bash(git status:*) Bash(git -C /home/nathan/untether rev-parse:*) Bash(git -C /home/nathan/untether status:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(gh issue create:*) Bash(gh issue comment:*) Bash(gh issue edit:*) Bash(gh label list:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(sort:*) Bash(uniq:*) Bash(awk:*) Bash(sed:*) Bash(ls:*) Bash(cat:*) mcp__telegram__send_message mcp__telegram__get_history mcp__telegram__get_messages mcp__telegram__list_inline_buttons mcp__telegram__press_inline_button mcp__telegram__reply_to_message mcp__telegram__send_voice mcp__telegram__send_file mcp__telegram__get_me
 ---
 
 You are handling `/qa`. `/qa` is Untether's **validation** stage — it answers one
@@ -101,7 +101,8 @@ chosen level + tiers.
 
 ### Q-2. Run the local checks (always safe)
 
-Run the level's local checks first — these never touch the bot:
+Run the level's local checks first — these never touch the bot. For QA-3+, run them on the commit Q-4 will
+drive (the results must describe one commit), and name it in the Q-7 report:
 
 ```bash
 uv run pytest tests/test_<area>.py -x      # QA-1+
@@ -133,6 +134,7 @@ Under `--run` (and, under Untether-mode, an explicit text confirmation):
   grep untether-dev.service /proc/self/cgroup   # must print nothing (dev bot doesn't host this session)
   systemctl --user restart untether-dev
   systemctl --user is-active untether-dev       # must print active
+  systemctl --user show untether-dev -p ActiveEnterTimestamp   # note it; update the note if a tier restarts the bot
   ```
 
   Any check fails → STOP and report; never switch or clean that checkout yourself.
@@ -157,7 +159,8 @@ for a tap. Route repair to `/debug`→`/fix`.
 On a green release-gating tier run, write the marker via the script (never by
 hand), binding the commit the dev bot ran (`<QA_SHA>` from Q-4). First repeat the
 two git checks from Q-4: if HEAD is no longer `<QA_SHA>`, or there are uncommitted
-source changes, write no marker; re-run the tiers on the new commit.
+source changes, write no marker; re-run the tiers on the new commit. The same applies if
+`ActiveEnterTimestamp` isn't the one you noted: someone else restarted the bot mid-run.
 
 ```bash
 scripts/run-integration-tests.sh <VERSION> --manual \
