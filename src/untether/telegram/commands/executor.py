@@ -9,6 +9,7 @@ from typing import cast
 
 import anyio
 
+from ...antigravity import config_hold
 from ...commands import CommandExecutor, RunMode, RunRequest, RunResult
 from ...config import ConfigError
 from ...context import RunContext
@@ -422,6 +423,7 @@ async def _run_engine(
             reset_run_sender_id(run_sender_token)
             reset_run_trigger_source(run_trigger_token)
             reset_run_context(run_context_token)
+            config_hold.run_ended(cwd)
     except Exception as exc:
         logger.exception(
             "handle.worker_failed",

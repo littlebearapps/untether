@@ -38,7 +38,7 @@ from ..settings import TelegramTransportSettings
 from ..transport import MessageRef, RenderedMessage, SendOptions, message_kind
 from ..transport_runtime import ResolvedMessage
 from ..utils.error_display import DIRECTIVE_NEXT_STEP, error_reply
-from . import arrival_order, first_start, settings_barrier
+from . import arrival_order, first_start, held_jobs, settings_barrier
 from .approval_originator import note_message_sender
 from .bridge import CANCEL_CALLBACK_DATA, TelegramBridgeConfig, send_plain
 from .budget_notice import handle_budget_run_callback, is_run_anyway_callback
@@ -2005,6 +2005,7 @@ class ResumeResolver:
         reply_quote_text: str | None = None,
         reply_reference_text: str | None = None,
         superseded: Callable[[], bool] | None = None,
+        received_at: float | None = None,
     ) -> ResumeDecision:
         if resume_token is not None:
             return ResumeDecision(
@@ -2027,7 +2028,11 @@ class ResumeResolver:
                     send_with_resume,
                     self._cfg,
                     # #1717: a /new while the queued card is sent drops it.
-                    partial(self._enqueue_resume, superseded=superseded)
+                    partial(
+                        self._enqueue_resume,
+                        superseded=superseded,
+                        received_at=received_at,
+                    )
                     if superseded is not None
                     else self._enqueue_resume,
                     running_task,
@@ -3432,6 +3437,8 @@ async def run_main_loop(
                     options_for=_job_run_options,
                     cwd_for=_job_run_cwd,
                 ),
+                hold_job=partial(held_jobs.hold_for_job, cwd_for=_job_run_cwd),
+                show_held=partial(held_jobs.show_held, cfg),
             )
             # #965 plan-auto: the bridge queues an auto-approved plan's run.
             from ..utils import antigravity_plan
@@ -3881,6 +3888,7 @@ async def run_main_loop(
                     reply_quote_text=reply_quote_text,
                     reply_reference_text=reply_reference_text,
                     superseded=superseded,
+                    received_at=msg.received_at,
                 )
                 if resume_decision.handled_by_running_task:
                     return
@@ -4036,6 +4044,7 @@ async def run_main_loop(
                     chat_session_key,
                     progress_ref,
                     superseded,
+                    msg.received_at,
                 )
                 arrival_order.done(ticket)
 
@@ -4995,6 +5004,8 @@ async def run_main_loop(
                             state.running_tasks,
                             scheduler,
                         )
+                    elif update.data == held_jobs.RUN_HELD_CALLBACK_DATA:
+                        tg.start_soon(held_jobs.handle_run_held, cfg, update, scheduler)
                     elif is_run_anyway_callback(update.data):
                         # #896: one-shot "Run anyway" past the daily budget.
                         tg.start_soon(handle_budget_run_callback, cfg, update)

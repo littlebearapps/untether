@@ -1232,6 +1232,9 @@ class _RunPrecheck:
     # #1044 (Workspace only): why the check before the run gave no usable
     # ``toolPermission``; None when it gave one (``config.tool_permission``).
     permission_unknown: str | None = None
+    # What the re-scan found in agy's own config: None = unchanged, [] = it
+    # couldn't tell although the check before the run could.
+    agy_changed: list[str] | None = None
 
 
 # Set by ``run_impl`` right before it delegates to the base ``run_impl``,
@@ -1870,6 +1873,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # #1045: the ⚠️ rows shown on the progress message, for the final
         # (a warm process: for the turn's own end, #977).
         warnings: list[str] = []
+        rescanned = False  # since the last turn started
         try:
             # Explicit parent ref: zero-arg super() breaks in @dataclass(slots=True).
             async with contextlib.aclosing(
@@ -1881,18 +1885,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     )
                     if isinstance(evt, TurnEvent) and evt.phase == "started":
                         warnings = []
+                        rescanned = False
                     if turn_end and precheck is not None and precheck.scan is not None:
-                        # Off the event loop: the re-scan is bounded but blocking.
-                        rows: list[UntetherEvent] | None = None
-                        with anyio.move_on_after(antigravity_scan.SCAN_TIMEOUT_S):
-                            rows = await anyio.to_thread.run_sync(
-                                self._config_change_rows,
-                                precheck,
-                                abandon_on_cancel=True,
-                            )
-                        if rows is None:
-                            self._revoke_trust(precheck, "recheck_failed")
-                            rows = [_recheck_warning("the check timed out")]
+                        rows = await self._rescan(precheck, decision)
+                        rescanned = True
                         for row in rows:
                             _note_warning(warnings, row)
                             yield row
@@ -1926,6 +1922,45 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # The process has exited: the conversation is free (#977-3).
                 with anyio.CancelScope(shield=True), anyio.move_on_after(5):
                     await agy_live.ended(state, died=state.warm_exit_idle)
+            if (
+                not rescanned
+                and precheck is not None
+                and precheck.scan is not None
+                and decision.mode in _NO_BYPASS_MODES
+            ):
+                # Cancelled mid-turn: no final to carry a ⚠️ row, but a
+                # queued message still runs next.
+                with anyio.CancelScope(shield=True):
+                    await self._rescan(precheck, decision)
+
+    async def _rescan(
+        self, pre: _RunPrecheck, decision: ModeDecision
+    ) -> list[UntetherEvent]:
+        """The planted-config re-scan after a turn: its ⚠️ rows. A change to
+        agy's own set in Workspace or Plan first also holds the queued
+        messages (``antigravity/config_hold.py``)."""
+        rows: list[UntetherEvent] | None = None
+        # Off the event loop: bounded but blocking.
+        with anyio.move_on_after(antigravity_scan.SCAN_TIMEOUT_S):
+            rows = await anyio.to_thread.run_sync(
+                self._config_change_rows, pre, abandon_on_cancel=True
+            )
+        if rows is None:
+            self._revoke_trust(pre, "recheck_failed")
+            rows = [_recheck_warning("the check timed out")]
+            if pre.scan_problem is None:
+                pre.agy_changed = []
+        if (
+            pre.agy_changed is not None
+            and pre.cwd is not None
+            and decision.mode in _NO_BYPASS_MODES
+        ):
+            from ..antigravity import config_hold
+
+            await anyio.to_thread.run_sync(
+                config_hold.note_change, pre.cwd, pre.agy_changed
+            )
+        return rows
 
     def _warm_eligibility(
         self, prompt: str, decision: ModeDecision, pre: _RunPrecheck | None
@@ -4972,6 +5007,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             problem = after.unchecked_reason
         elif after is not None and after.cross_truncated:
             problem = antigravity_scan.TOO_MANY
+        if pre.scan_problem is None and (
+            after is None or after.unchecked_reason is not None
+        ):
+            pre.agy_changed = []
         out: list[UntetherEvent] = []
         if problem is not None:
             # #1032: an unfinished re-check can't rule a change out.
@@ -4992,6 +5031,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 set=set_name,
                 permission_mode=pre.effective_mode,
             )
+            if set_name == "agy":
+                pre.agy_changed = paths
             revoked = set_name == "agy" and self._revoke_trust(
                 pre, "changed_during_run"
             )

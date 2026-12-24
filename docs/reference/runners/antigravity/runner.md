@@ -626,6 +626,14 @@ for this, as a tripwire and not a sandbox:
   Claude Code's own worktrees under `.claude/worktrees/` are left out: each is a separate checkout with its own
   config, and walking them used to run the check out of time on every run
   ([#1051](https://github.com/littlebearapps/untether/issues/1051)).
+- **Queued messages after a change.** When agy's own config changed during a Workspace or Plan first run (or the
+  check after the run couldn't finish although the one before it did), messages Untether received before that run's
+  final wait instead of starting: `⏸ Held: agy's config changed during the last run (…). Check it first. Then tap Run
+  anyway to start the held messages, or send a new message: it runs after them.` **Run anyway** on any held card
+  starts that session's queue, in order. **cancel** drops one message and `/new` drops them all. A run stopped with
+  `/cancel` is checked too. It works the same with live sessions on or off, and when nothing changed a queued
+  message starts at once. Full access and Ask me never hold: Full access already has a shell, and Ask me refuses
+  changed config itself. The hold is kept in memory, like the queue (`antigravity/config_hold.py`).
 
 What is tracked ([#1043](https://github.com/littlebearapps/untether/issues/1043)):
 
@@ -1282,7 +1290,8 @@ See the [config reference](../../config.md#antigravity). Unknown keys are ignore
 `antigravity.session.started` (`agy_version`, `resumed`), `antigravity.run.timing`, `antigravity.denied_actions`,
 `antigravity.auth.required` / `.killed`, `antigravity.account.blocked`, `antigravity.quota.exhausted`,
 `antigravity.credits.low`, `antigravity.conversation.missing`, `antigravity.permission_mode.mismatch`,
-`antigravity.workspace_config_present` / `_changed` / `.unattended_refused`, `antigravity.config_check.fetched` /
+`antigravity.workspace_config_present` / `_changed` / `.unattended_refused`, `scheduler.jobs_held` (`count`; queued
+messages waiting after a change), `held_jobs.run_anyway` (`started`), `antigravity.config_check.fetched` /
 `.failed`, `antigravity.effort.dropped`, `antigravity.tos_notice.shown`, `antigravity.version.unsupported`,
 `antigravity.argv.invalid_value`, `antigravity.continue.resolved` / `.refused` (`reason`) / `.lookup_failed`,
 `antigravity.workspace_agent.installed` / `.unavailable`, `antigravity.plan.detected` / `.card` / `.no_artifact` /
