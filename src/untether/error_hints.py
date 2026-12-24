@@ -231,6 +231,11 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "/usage shows each quota group and when it resets.",
     ),
     (
+        # #1752: agy's own wording, when it comes as a result error.
+        "quota reached",
+        "/usage shows each quota group and when it resets.",
+    ),
+    (
         "ai credits balance is too low",
         "/usage shows each quota group and when it resets.",
     ),
@@ -680,6 +685,10 @@ def _needs_effort_hint(error_message: str) -> str:
 CODEX_ERROR_INFO_HINTS: dict[str, str] = {
     "usageLimitExceeded": "Codex usage limit reached. Your session is saved"
     " \N{EM DASH} wait for the limit to reset, then resume.",
+    # #1752 (0.179.0): an admin's limit, so there may be no reset to wait for.
+    "gatewaySpendLimitExceeded": "Your organisation's spend limit for Codex has"
+    " been reached. Your session is saved \N{EM DASH} ask your admin to raise the"
+    " limit, then resume.",
     "rateLimitExceeded": "Codex is rate limiting requests. Your session is saved"
     " \N{EM DASH} try again in a minute.",
     "serverOverloaded": "The Codex service is overloaded. This is temporary"

@@ -253,6 +253,13 @@ async def test_conversation_gone_killed_on_stderr_warning(
             "antigravity.quota.exhausted",
         ),
         (
+            # #1752: agy 1.5.32+; the phrase is in the 1.6.3 binary, the line
+            # around it is a guess.
+            "Third-party quota reached for claude-opus-5-6",
+            QUOTA_TEXT,
+            "antigravity.quota.exhausted",
+        ),
+        (
             "Error: Your AI credits balance is too low to continue.",
             CREDITS_TEXT,
             "antigravity.credits.low",
@@ -300,6 +307,9 @@ def test_kill_texts_are_distinct() -> None:
         assert not _RESUME_FAILURE_RE.search(text)
     assert "/usage" in (get_error_hint(QUOTA_TEXT) or "")
     assert "/usage" in (get_error_hint(CREDITS_TEXT) or "")
+    # #1752: the same news as a result error, not a stderr line.
+    for line in ("Third-party quota reached", "individual quota reached for x"):
+        assert "/usage" in (get_error_hint(line) or "")
 
 
 def test_unrelated_stderr_never_kills() -> None:
