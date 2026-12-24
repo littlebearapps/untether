@@ -737,15 +737,9 @@ class AppServerRunState(CodexRunState):
     # #1412 item 1: thread/status/changed activeFlags per thread (sub-agent
     # threads too), set while ``active``.
     waiting: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    # #964-3a turn state machine (plan §16 items 2-5). ``live_mode``: the
-    # process stays up after the first turn (964-3b decides when); later
-    # turns are TurnEvent segments. ``turn_open`` spans turn/started ..
-    # turn/completed of the main thread; ``completed_turns`` counts them.
-    # ``live_mode`` / ``turn_open`` / ``completed_turns`` are duck-typed by
-    # the bridge's live-session predicates.
-    live_mode: bool = False
-    turn_open: bool = False
-    completed_turns: int = 0
+    # #964-3a turn state machine (plan §16 items 2-5), on top of the base
+    # state's ``live_mode`` (964-3b decides when), ``turn_open`` and
+    # ``completed_turns``.
     turn_reason: str = "unknown"
     turn_command_uuid: str | None = None
     # The follow-up turn/start in flight (one at a time), and the request id

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import re
 import tomllib
@@ -9,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import anyio
 import msgspec
 
 from ..backends import EngineBackend, EngineConfig
@@ -20,6 +22,7 @@ from ..model import ActionPhase, EngineId, ResumeToken, UntetherEvent
 from ..runner import (
     _URL_RE,
     PRESPAWN_BLOCKED_KEY,
+    JsonlStreamState,
     JsonlSubprocessRunner,
     ResumeTokenMixin,
     Runner,
@@ -979,6 +982,15 @@ class CodexRunState:
     untrusted_note_sent: bool = False
     # #1360: the started event named a model (else one may follow later).
     model_shown: bool = False
+    # Duck-typed by the bridge's live-session predicates. ``live_mode``: the
+    # process works on after the run's first turn, and later turns are
+    # TurnEvent segments. ``turn_open`` spans a turn; ``completed_turns``
+    # counts the finished ones.
+    live_mode: bool = False
+    turn_open: bool = False
+    completed_turns: int = 0
+    # #1746: exec's usage summed over this process's turns.
+    usage_total: dict[str, int] = field(default_factory=dict)
 
 
 class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
@@ -1233,9 +1245,121 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         out["unattended"] = raw
         return out
 
+    async def _iter_jsonl_events(
+        self,
+        *,
+        stdout: Any,
+        stream: JsonlStreamState,
+        state: Any,
+        resume: ResumeToken | None,
+        logger: Any,
+        pid: int,
+    ) -> AsyncIterator[UntetherEvent]:
+        """#1746: while a goal is active ``codex exec`` (0.178.0 and later)
+        starts more turns by itself, so read to EOF, not to the first
+        ``turn.completed``; a later turn is a TurnEvent segment. The #505
+        guard is the base watchdog's post-exit drain (``followup_turns``).
+
+        Lines are read ahead of the consumer: it pauses while an answer is
+        delivered, and Codex can finish the goal and exit meanwhile, after
+        which the drain closes stdout."""
+        stream.followup_turns = True
+        send, receive = anyio.create_memory_object_stream[bytes | Exception](math.inf)
+
+        async def read_ahead() -> None:
+            async with send:
+                try:
+                    async for raw_line in self.iter_json_lines(stdout):
+                        send.send_nowait(raw_line)
+                except Exception as exc:  # noqa: BLE001 — raised in the consumer
+                    send.send_nowait(exc)
+            stream.stdout_eof = True
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(read_ahead)
+            async with receive:
+                async for raw_line in receive:
+                    if isinstance(raw_line, Exception):
+                        raise raw_line
+                    for evt in self._handle_jsonl_line(
+                        raw_line=raw_line,
+                        stream=stream,
+                        state=state,
+                        resume=resume,
+                        logger=logger,
+                        pid=pid,
+                    ):
+                        if state.live_mode:
+                            # Published only once a goal turn exists: a run of
+                            # one turn looks to the bridge as it always has.
+                            stream.engine_state = state
+                        yield evt
+        if state.live_mode and state.turn_open:
+            yield self._goal_turn_completed(
+                state,
+                ok=False,
+                error=f"{self.process_label} exited before the turn finished",
+            )
+
+    def _goal_turn_completed(
+        self,
+        state: CodexRunState,
+        *,
+        ok: bool,
+        error: str | None = None,
+        usage: dict[str, Any] | None = None,
+    ) -> UntetherEvent:
+        state.turn_open = False
+        state.completed_turns += 1
+        return state.factory.turn_completed(
+            turn=state.completed_turns,
+            ok=ok,
+            answer=state.final_answer or "",
+            error=error,
+            usage=usage,
+        )
+
+    def _translate_goal_turn(
+        self, data: codex_schema.ThreadEvent, state: CodexRunState
+    ) -> list[UntetherEvent] | None:
+        """#1746: the turn boundaries after the run's first turn, and
+        nothing between them; None = an event inside a turn."""
+        match data:
+            case codex_schema.TurnStarted():
+                state.live_mode = state.turn_open = True
+                state.final_answer = None
+                state.turn_agent_messages.clear()
+                turn = state.completed_turns + 1
+                logger.info("codex.exec.goal_turn_started", turn=turn)
+                return [state.factory.turn_started(turn=turn)]
+            case _ if not state.turn_open:
+                if isinstance(data, codex_schema.ItemCompleted) and isinstance(
+                    data.item, codex_schema.ErrorItem
+                ):
+                    # e.g. "Timed out waiting for the next goal turn to start."
+                    logger.warning(
+                        "codex.exec.warning_after_turn", message=data.item.message
+                    )
+                return []
+            case codex_schema.TurnCompleted(usage=usage):
+                return [
+                    self._goal_turn_completed(
+                        state, ok=True, usage=self._exec_usage(state, usage)
+                    )
+                ]
+            case codex_schema.TurnFailed(error=error):
+                return [self._goal_turn_completed(state, ok=False, error=error.message)]
+        return None
+
     def _exec_usage(
-        self, state: CodexRunState, usage: dict[str, Any] | None
+        self, state: CodexRunState, turn_usage: codex_schema.Usage
     ) -> dict[str, Any] | None:
+        # #1746: the process's first turn reports the thread's total and each
+        # later one only its own use, so their sum is the total that
+        # ``usage_scope`` promises.
+        for key, value in msgspec.to_builtins(turn_usage).items():
+            state.usage_total[key] = state.usage_total.get(key, 0) + (value or 0)
+        usage: dict[str, Any] | None = dict(state.usage_total)
         safe = self._permission_mode() == CODEX_SAFE_PERMISSION_MODE
         usage = self._read_only_unattended(usage, "safe" if safe else None)
         return self._untrusted_usage(state, usage)
@@ -1287,6 +1411,10 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         found_session: ResumeToken | None,
     ) -> list[UntetherEvent]:
         factory = state.factory
+        if state.completed_turns:
+            goal_events = self._translate_goal_turn(data, state)
+            if goal_events is not None:
+                return goal_events
         match data:
             case codex_schema.StreamError(message=message):
                 reconnect = _parse_reconnect_message(message)
@@ -1306,6 +1434,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 return [self.note_event(message, state=state, ok=False)]
             case codex_schema.TurnFailed(error=error):
                 resume_for_completed = found_session or resume
+                state.completed_turns += 1
                 return [
                     *self._untrusted_note(state),
                     *self._late_model_meta(state, found_session),
@@ -1330,13 +1459,14 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 ]
             case codex_schema.TurnCompleted(usage=usage):
                 resume_for_completed = found_session or resume
+                state.completed_turns += 1
                 return [
                     *self._untrusted_note(state),
                     *self._late_model_meta(state, found_session),
                     factory.completed_ok(
                         answer=state.final_answer or "",
                         resume=resume_for_completed,
-                        usage=self._exec_usage(state, msgspec.to_builtins(usage)),
+                        usage=self._exec_usage(state, usage),
                     ),
                 ]
             case codex_schema.ItemCompleted(

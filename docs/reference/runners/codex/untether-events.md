@@ -80,7 +80,7 @@ Emitted once at end-of-run with the **final answer** (from `agent_message`) and 
 }
 ```
 
-The runner forwards `turn.completed.usage` unchanged: all five fields, as the thread's running total. The bridge then rewrites the five flat fields to **this run's delta** using the per-thread ledger in `session_costs.json`, and adds `thread_total_usage` (the running total) and `token_delta_source` ([#419](https://github.com/littlebearapps/untether/issues/419); details in the [cheatsheet](exec-json-cheatsheet.md)). `/usage` in a Codex chat shows Codex's plan quota (both transports, [#966](https://github.com/littlebearapps/untether/issues/966)), then the token totals of the chat's last Codex session, with cached input and reasoning output shown as subsets ([#417](https://github.com/littlebearapps/untether/issues/417)).
+The runner forwards all five fields of `turn.completed.usage` as the thread's running total: unchanged for the process's first turn, summed over its turns for a goal's later ones ([#1746](https://github.com/littlebearapps/untether/issues/1746)). The bridge then rewrites the five flat fields to **this run's delta** using the per-thread ledger in `session_costs.json`, and adds `thread_total_usage` (the running total) and `token_delta_source` ([#419](https://github.com/littlebearapps/untether/issues/419); details in the [cheatsheet](exec-json-cheatsheet.md)). `/usage` in a Codex chat shows Codex's plan quota (both transports, [#966](https://github.com/littlebearapps/untether/issues/966)), then the token totals of the chat's last Codex session, with cached input and reasoning output shown as subsets ([#417](https://github.com/littlebearapps/untether/issues/417)).
 
 How the three events are used:
 
@@ -104,7 +104,7 @@ From the bridge/runner point of view:
 6. Runner must (per Untether’s concurrency invariant) **acquire the per-thread lock as soon as the new thread token is known**, before emitting `started`. 
 7. Runner translates subsequent Codex JSONL lines into `action` events for progress rendering.
 8. Runner captures the final answer from `item.completed` where `item.type="agent_message"`. 
-9. Runner emits exactly one `completed` event when the run ends (`turn.completed` or failure), including the captured final answer.
+9. Runner emits exactly one `completed` event, on the first `turn.completed` or failure, including the captured final answer. It reads on until Codex exits: while a goal is active Codex starts more turns, and each is a `TurnEvent` segment delivered as its own message ([#1746](https://github.com/littlebearapps/untether/issues/1746)).
 
 ---
 
@@ -167,6 +167,8 @@ Codex includes usage:
   * `usage = usage` (optional)
 
 This line is what marks the run as succeeded.
+
+While a goal is active, Codex starts another turn in the same process ([#1746](https://github.com/littlebearapps/untether/issues/1746)). From then on `turn.started` → `TurnEvent(started, reason="unknown")`, the turn's items → `action` as usual, and `turn.completed` / `turn.failed` (or the process exiting mid-turn) → `TurnEvent(completed)`. Lines between turns are dropped.
 
 ---
 
@@ -461,7 +463,7 @@ This design preserves the Untether ordering/serialisation principles: `started` 
 The answer text arrives in `agent_message`, but `completed` is emitted at the **turn boundary** (`turn.completed` / `turn.failed`), because:
 
 * only `turn.completed` carries the usage,
-* items can still follow an `agent_message`, and `completed` must be the run's last event.
+* items can still follow an `agent_message`, and after `completed` only a goal's `TurnEvent` segments may come.
 
 ---
 

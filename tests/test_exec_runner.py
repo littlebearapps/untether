@@ -1214,7 +1214,7 @@ async def test_base_iter_jsonl_breaks_on_did_emit_completed() -> None:
     import anyio
     import structlog
 
-    from untether.runner import JsonlStreamState
+    from untether.runner import JsonlStreamState, JsonlSubprocessRunner
 
     runner = CodexRunner(codex_cmd="codex", extra_args=[])
     state = runner.new_state("hi", ResumeToken(engine=CODEX_ENGINE, value="sid"))
@@ -1240,7 +1240,9 @@ async def test_base_iter_jsonl_breaks_on_did_emit_completed() -> None:
     with anyio.fail_after(2.0):
         events: list[UntetherEvent] = [
             evt
-            async for evt in runner._iter_jsonl_events(
+            # The base method: CodexRunner's own reads on for goal turns (#1746).
+            async for evt in JsonlSubprocessRunner._iter_jsonl_events(
+                runner,
                 stdout=None,
                 stream=stream,
                 state=state,

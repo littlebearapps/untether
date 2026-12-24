@@ -49,6 +49,13 @@ in the next run's total). Verified on 0.157.1 (#419 step-0 capture,
 `tests/fixtures/codex_0157_resume_usage.jsonl`): three runs on one thread
 reported input `10656 → 21328 → 32017`.
 
+**Goals: several turns in one process ([#1746](https://github.com/littlebearapps/untether/issues/1746)).** Since 0.178.0
+(openai/codex#66928) `codex exec` keeps starting turns while the thread has an active goal, which Codex
+can set itself. Each turn has its own `turn.started` and `turn.completed`; the process exits when the goal ends, a
+turn fails, or no turn starts within 30 s (then an `error` item says so and the exit code is 1). Only the first
+turn's `usage` is the thread's total; each later one is that turn's own use (0.179.0: input `36177`, then `35742`).
+Goal state itself never appears in the JSONL.
+
 Example (0.157.1):
 ```json
 {"type":"turn.completed","usage":{"input_tokens":24763,"cached_input_tokens":24448,"cache_write_input_tokens":0,"output_tokens":122,"reasoning_output_tokens":64}}
@@ -373,7 +380,8 @@ machine-only metadata.
   truncate it, and rely on `command_execution.status` + `exit_code` instead.
 - `mcp_tool_call.result.content` can be large and tool-specific; consider showing
   only high-level status unless you know the tool’s schema.
-- `usage` fields (`turn.completed.usage.*`) are the thread's running total —
+- `usage` fields (`turn.completed.usage.*`) are the thread's running total on
+  a process's first turn (later goal turns: that turn's own use) —
   subtract the previous run's total for per-run figures (Untether does, #419).
 
 ### Success and failure signals

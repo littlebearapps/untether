@@ -723,6 +723,10 @@ class JsonlStreamState:
     # #776 / #505: set when the post-exit drain had to close stdout because a
     # grandchild still held the inherited fd.
     stdout_held_after_exit: bool = False
+    # #1746: stdout is fully read although the run's reader is still busy (it
+    # pauses while an answer is delivered), so nothing holds the fd. Only a
+    # runner that reads ahead of its consumer (Codex exec) sets it.
+    stdout_eof: bool = False
     event_count: int = 0
     recent_events: deque[tuple[float, str]] = field(
         default_factory=lambda: deque(maxlen=10)
@@ -2032,7 +2036,7 @@ class JsonlSubprocessRunner(BaseRunner):
             # grandchild holding the inherited stdout fd can't block it.
             with anyio.move_on_after(self._POST_EXIT_DRAIN_SECONDS):
                 await reader_done.wait()
-            if reader_done.is_set():
+            if reader_done.is_set() or stream.stdout_eof:
                 return
             stream.stdout_held_after_exit = True
             logger.warning("subprocess.stdout_held_after_exit", pid=pid)

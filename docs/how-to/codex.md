@@ -188,7 +188,8 @@ project; the next message then resumes the same thread. If Codex exits unexpecte
 - **Turn it off.** `[watchdog] live_sessions = false` turns live sessions off for every engine; `transport = "exec"`
   turns them off for Codex.
 
-On exec, every message is its own `codex exec` run and follow-ups queue.
+On exec, every message is its own `codex exec` run and follow-ups queue. If Codex is working towards a goal, it keeps
+starting turns by itself until the goal is done: each turn's answer arrives as its own message, and `/cancel` stops it.
 
 ## Context and compaction
 
