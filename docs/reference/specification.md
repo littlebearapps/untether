@@ -172,7 +172,7 @@ Optional:
 
 #### 4.3.4 `turn` (live sessions)
 
-A runner that keeps its engine process live after the run's `completed` event (Claude Code in control-channel mode) brackets each later turn with `turn` events. A run is still exactly one `started → action* → completed`; each later turn is a `turn(phase="started") → action* → turn(phase="completed")` segment.
+A runner that keeps its engine process live after the run's `completed` event (Claude Code in control-channel mode, Codex on app-server, Antigravity with `[antigravity] live_sessions = true`) brackets each later turn with `turn` events. A run is still exactly one `started → action* → completed`; each later turn is a `turn(phase="started") → action* → turn(phase="completed")` segment.
 
 Required:
 

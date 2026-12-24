@@ -8,10 +8,9 @@ paths:
 
 `docs/faq/faq.md` is the user-facing FAQ for Untether. It backs the
 marketing-site **FAQPage Schema.org** pipeline shipped in
-[`littlebearapps/littlebearapps.com`](https://github.com/littlebearapps/littlebearapps.com)
-on `feature/help-seo-geo-items-1-4`. Once the docs-sync mapping (`scripts/docs-sync.config.ts`)
-under the `untether` entry references `docs/faq` with `category: faq`,
-the marketing site emits `<script type="application/ld+json">` `FAQPage`
+[`littlebearapps/littlebearapps.com`](https://github.com/littlebearapps/littlebearapps.com).
+The docs-sync mapping there (`scripts/docs-sync.config.ts`, `untether` entry)
+maps `docs/faq` to `category: faq`, so the marketing site emits `<script type="application/ld+json">` `FAQPage`
 JSON-LD on every deploy — unlocking AI-citation surface (ChatGPT,
 Perplexity, Google AI Overviews) and SERP rich-snippet eligibility for
 the Untether help articles.
@@ -109,8 +108,9 @@ workflow:
 3. Commit the FAQ touch-up alongside the release commits in the same
    feature branch (don't fragment into a separate PR unless the FAQ
    change is substantial).
-4. The marketing-site sync runs nightly and on demand — no manual
-   trigger needed once the file is updated.
+4. The marketing-site sync reads `master`, daily and on each stable
+   release, so an edit merged to `dev` goes live with the next stable
+   release — no manual trigger needed.
 
 ## After changes
 

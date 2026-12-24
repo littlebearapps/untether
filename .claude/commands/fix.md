@@ -22,8 +22,8 @@ cross-cutting rules. In particular for `/fix`:
   push/merge to `master`, never tag, never `gh release create`, never
   `--no-verify`. The GitHub branch ruleset + CODEOWNERS is the real gate.
 - **Dev/staging separation.** Verify fixes on `untether-dev.service`; never
-  restart `untether.service` (staging). Never `systemctl restart` from inside
-  this session (hot-reload drain drops the final message).
+  restart `untether.service` (staging). Restart `untether-dev` to load the fix,
+  unless it hosts this session (the drain drops the final message).
 - **Confirm-gated + idempotent.** Surface each drafted PR body / issue comment
   and wait for a tap; de-dupe against open **and** closed issues; a re-invoked
   `/fix` must not double-open a PR or double-comment.
@@ -102,7 +102,7 @@ Count the actionable list **N**:
   `queued-next-run` via a one-line issue comment (idempotent — skip if the
   marker comment already exists). Report the deferred set.
 - **N > 15** → **STOP**. Do not code. Run a diagnosis-only pass
-  (`pal debug` / `superpowers:systematic-debugging`) over the *cluster* to find
+  (`superpowers:systematic-debugging`, or a read-only Codex second opinion) over the *cluster* to find
   a shared root cause; file or annotate **ONE** issue with the cluster analysis;
   zero code changes. A list this long usually means a systemic root, not 15
   independent bugs.
@@ -140,8 +140,9 @@ For each ranked issue (respecting F-3/F-4), follow the debug bundle:
    fresh `untether-dev` logs; run the integration tier the change scope requires.
 
 Then open **ONE PR to `dev`** per branch (F-4) and apply `needs-verification` +
-post the Debug Report comment on each issue. **Never close** — Nathan closes with
-a live-verification comment.
+post the Debug Report comment on each issue. Leave it open: it closes only once the
+fix is merged and live-verified, with the evidence in a comment
+(`.claude/rules/release-discipline.md`).
 
 ### F-6. Hand-off product — the batch-PR body shape
 
@@ -151,7 +152,7 @@ section:
 ```
 | Issue | Root cause | Fix | Live verification |
 |-------|-----------|-----|-------------------|
-| #NN   | …         | …   | journalctl:event=… absent / tier N pass |
+| #NN   | …         | …   | journalctl:<event.name> absent / tier N pass |
 
 ## Tests
 - uv run pytest — <N> passed, <M>% coverage
@@ -171,7 +172,6 @@ what was deferred (`queued-next-run`), and the hand-off:
 - `/debug` — if an issue needs deeper investigation first.
 - `/qa` — validate a risk-bearing fix before merge (drives the dev-bot tiers).
 - `/plan` — an "issue" that's really net-new capability.
-- `/kaizen` — capture a process learning from the sweep.
 - `/handover` — if the sweep is paused mid-flight.
 
 ## Hard rules / anti-patterns
@@ -180,7 +180,8 @@ what was deferred (`queued-next-run`), and the hand-off:
   `--no-verify` / hook-skip.
 - No `git add -A` — stage explicit paths only.
 - No restarting staging (`untether.service`) to verify a fix — use `untether-dev`.
-- No closing an unverified fix (`needs-verification` + Nathan's close only).
+- No closing an unverified fix (leave `needs-verification` on; close per
+  `.claude/rules/release-discipline.md`).
 - No co-batching independent high-risk state machines (F-4).
 - No fixing beyond the issue's scope — a discovered adjacent bug gets its own
   issue, not a silent ride-along.

@@ -2,7 +2,7 @@
 description: Release-prep for a stable version — confirm dev is green + ahead of master, bump pyproject.toml to X.Y.Z + uv lock, collapse the rc CHANGELOG sections into one dated release entry, run validate_release.py clean, final FAQ pass, confirm the attestation marker exists, then open ONE dev→master PR and STOP. `--merge` (only after Nathan explicitly approves the release) merges it through the ask-gated guard (→ auto-tag → PyPI) and verifies the publish. Never tags or creates releases by hand.
 argument-hint: "<X.Y.Z> (prepare + open dev→master PR) | <X.Y.Z> --merge (after Nathan's go) | <X.Y.Z> --dry-run | --rc-summary | [--help]"
 disable-model-invocation: true
-allowed-tools: Read Glob Grep Edit Write Skill ToolSearch Bash(git status:*) Bash(git branch:*) Bash(git rev-parse:*) Bash(git symbolic-ref:*) Bash(git log:*) Bash(git diff:*) Bash(git fetch:*) Bash(git checkout:*) Bash(git add:*) Bash(git commit:*) Bash(git push:*) Bash(gh pr create:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(gh pr checks:*) Bash(gh run list:*) Bash(gh run view:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(uv lock:*) Bash(python3 scripts/validate_release.py:*) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(ls:*) Bash(cat:*)
+allowed-tools: Read Glob Grep Edit Write Skill ToolSearch Bash(git status:*) Bash(git branch:*) Bash(git rev-parse:*) Bash(git symbolic-ref:*) Bash(git log:*) Bash(git diff:*) Bash(git fetch:*) Bash(git checkout:*) Bash(git merge-base:*) Bash(git merge -s ours origin/master:*) Bash(git add:*) Bash(git commit:*) Bash(git push:*) Bash(gh pr create:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(gh pr checks:*) Bash(gh run list:*) Bash(gh run view:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(uv lock:*) Bash(python3 scripts/validate_release.py:*) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(ls:*) Bash(cat:*)
 ---
 
 You are handling `/pr-main`. `/pr-main` prepares a **stable release** and opens
@@ -141,9 +141,19 @@ with `gh pr merge <n> --squash` on its own line (the guard allows `dev` PRs and
 rejects anything chained). CI red → STOP and report; don't open the release PR.
 `git fetch` afterwards so `origin/dev` carries the bump.
 
+### M-5c. Sync `master` into `dev` (only when needed)
+
+Skip in `--dry-run`, and when `git merge-base --is-ancestor origin/master origin/dev`
+succeeds. Otherwise follow `.claude/rules/release-discipline.md` → "Sync master into
+dev before a release PR": first its check that nothing on `master` is missing from
+`dev` (no match → STOP and report), then the `git merge -s ours origin/master` branch
+and its PR to `dev`. Claude only squash-merges, so Nathan lands it from GitHub
+("Create a merge commit"). **STOP** until he has; then `git fetch`, repeat the
+ancestor check, and go on to M-6 only once it succeeds.
+
 ### M-6. Open ONE `dev`→`master` PR, then STOP
 
-Once the M-5b PR is merged, draft the release PR body:
+Once the M-5b PR is merged and M-5c's ancestor check passes, draft the release PR body:
 
 ```
 Release vX.Y.Z

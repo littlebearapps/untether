@@ -69,7 +69,7 @@ grep -ciE 'TODO|\[placeholder\]|TBD' docs/faq/faq.md   # 0
 ### X-4. Report + hand-off
 
 Brief report: which docs were reconciled and why. If any code change surfaced →
-route to `/pr-dev`. If the drift implies a durable process gap → `/kaizen`.
+route to `/pr-dev`.
 
 ## Anti-patterns
 

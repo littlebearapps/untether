@@ -42,7 +42,6 @@ Notes:
   versions saved was shared by every session started within about 65 s; those short tokens still resume, through
   Pi's own prefix lookup), derived from the session
   header line (`{"type":"session", ...}`) emitted to stdout in `--mode json`.
-  This requires **pi-coding-agent >= 0.45.1**.
 * If the path contains spaces, the runner will quote it.
 
 ### Non-interactive runs
@@ -117,14 +116,14 @@ When resuming, `<session.jsonl>` is replaced by the resume token extracted from 
 
 Pi 0.78.0 (`resolveSessionPath`) treats a `--session` value containing `/` or `\`, or ending in `.jsonl`, as a session **file**: it opens it, or creates it, relative to the run's cwd. Anything else is a session id or id prefix, looked up among existing sessions (never written). So Untether accepts only ([#1064](https://github.com/littlebearapps/untether/issues/1064), `check_pi_resume`):
 
-- a session id in Pi's own grammar (`[A-Za-z0-9]`, then `[A-Za-z0-9._-]`, ending alphanumeric) — what Untether saves after a run (the id's first segment) and what a resume line normally carries;
+- a session id in Pi's own grammar (`[A-Za-z0-9]`, then `[A-Za-z0-9._-]`, ending alphanumeric) — what Untether saves after a run (the full id) and what a resume line normally carries;
 - an absolute or `~/` path to a `.jsonl` file whose real path (symlinks resolved) is inside `<PI_CODING_AGENT_DIR or ~/.pi/agent>/sessions/` or `PI_CODING_AGENT_SESSION_DIR` — what Untether hands a new run.
 
 Everything else (`/tmp/x.jsonl`, a relative path, a URL) is refused before spawning with the plain invalid-session message, and the chat's saved session is kept. A custom `sessionDir` in Pi's own `settings.json` isn't read: a session file there resumes by id, not by path. The subprocess gets an allowlisted environment (plus `NO_COLOR=1` and `CI=1`), not Untether's full environment.
 
 #### Event translation
 
-Pi JSONL output is `AgentSessionEvent` (from `@mariozechner/pi-agent-core`).
+Pi JSONL output is `AgentSessionEvent` (from `@earendil-works/pi-agent-core`).
 The runner should translate:
 
 * `tool_execution_start` -> `action` (phase: started)
@@ -157,10 +156,14 @@ session restarts at 0.
 Install the CLI globally:
 
 ```text
-npm install -g @mariozechner/pi-coding-agent
+npm install -g @earendil-works/pi-coding-agent
 ```
 
-Minimum supported pi version: **0.45.1**.
+The package needs Node.js 22.19 or newer. It replaces `@mariozechner/pi-coding-agent`, which npm marks as deprecated and which stops at
+0.73.1 ([#1301](https://github.com/littlebearapps/untether/issues/1301)); uninstall that one first if you have it.
+
+Untether doesn't check Pi's version. The package starts at 0.74.0; use **0.80.5** or newer, the first with
+`agent_settled`. With an older Pi a run completes when the process exits.
 
 Auth is stored under `~/.pi/agent/auth.json`. Run `pi` once interactively to
 set up credentials before using Untether.

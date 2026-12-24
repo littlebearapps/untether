@@ -24,7 +24,7 @@ Step-by-step release workflow for Untether. Covers the full lifecycle from issue
 | `pyproject.toml` | Package version (`version = "X.Y.Z"`) |
 | `CHANGELOG.md` | Release notes with issue links |
 | `uv.lock` | Locked dependency versions |
-| `.github/workflows/release.yml` | Tag-triggered PyPI publish (OIDC trusted publishing; no reviewer gate — the release merge is the approval, see Phase 7) |
+| `.github/workflows/release.yml` | PyPI publish for a `v*` tag, dispatched by `auto-tag-on-master.yml` (OIDC trusted publishing; no reviewer gate — the release merge is the approval, see Phase 7) |
 | `.github/workflows/ci.yml` | PR/push CI (format, lint, ty, pytest, build, install-test, lockfile, pip-audit, bandit, docs, testpypi-publish, release-validation) |
 | `.github/workflows/prerelease-deps.yml` | Weekly pre-release dependency testing (informational) |
 | `scripts/validate_release.py` | Automated changelog/version validation (runs in CI on version-bump PRs) |
@@ -37,11 +37,11 @@ Step-by-step release workflow for Untether. Covers the full lifecycle from issue
 
 ```
 1. Issue audit  →  2. Version decision  →  3. Changelog  →  4. Validate  →
-5. Integration test  →  5.5. Attestation marker  →  6. Staging (lba-1) +
-fleet rollout  →  7. Tag & publish
+5. Integration test  →  5.5. Attestation marker  →  6. rc fleet rollout  →
+7. Merge to master (auto tag + PyPI)  →  stable fleet rollout
 ```
 
-Work happens on `feature/*` / `fix/*` branches → PR → `dev` (rc → TestPyPI) → PR `dev`→`master`. The PyPI release pipeline (`release.yml`) triggers on the `v*` tag that `auto-tag-on-master.yml` creates when a stable version is merged to `master` (by Nathan, or by Claude via `/pr-main X.Y.Z --merge` after his explicit approval).
+Work happens on `feature/*` / `fix/*` branches → PR → `dev` (rc → TestPyPI) → PR `dev`→`master`. The PyPI release pipeline (`release.yml`) runs on the `v*` tag that `auto-tag-on-master.yml` creates (and dispatches it for) when a stable version is merged to `master` (by Nathan, or by Claude via `/pr-main X.Y.Z --merge` after his explicit approval).
 
 **Phase 5.5 (attestation)** is the gate that makes the fleet rollout safe.
 Without it, `scripts/fleet-rollout.sh` refuses to upgrade production hosts.
@@ -53,10 +53,13 @@ lba-1 staging, nsd, channelo, sl, mac — instead of staging on lba-1 alone.
 Find commits since the last release that lack GitHub issues.
 
 ```bash
-# Find the last release tag
-LAST_TAG=$(git describe --tags --abbrev=0)
+# Find the last release tag (from master: release PRs are squash-merged, so on dev
+# `git describe` finds an older tag until master is synced back, see Phase 7)
+git fetch origin --tags
+LAST_TAG=$(git describe --tags --abbrev=0 origin/master)
 
-# List commits since last tag
+# List commits since last tag (before that sync it also lists commits already shipped;
+# start after dev's `chore(release): X.Y.Z` commit for that release)
 git log --oneline "$LAST_TAG"..HEAD
 
 # List open issues
@@ -70,11 +73,12 @@ direnv exec . gh issue list --state closed --limit 20
 
 1. Create an issue with: title, description, impact, affected files
 2. Label it: `bug`, `enhancement`, or `documentation`
-3. If already fixed, close immediately with a comment referencing the commit/PR
+3. If already fixed and live-verified, close with the evidence and the commit/PR in a comment; otherwise add
+   `needs-verification` and leave it open (`.claude/rules/release-discipline.md`)
 
 ```bash
 direnv exec . gh issue create --title "..." --label "bug" --body "..."
-direnv exec . gh issue close N --comment "Fixed in <commit-or-PR>"
+direnv exec . gh issue close N --comment "Fixed in <commit-or-PR>. Live check: <evidence>"
 ```
 
 ## Phase 2: Version decision
@@ -88,7 +92,7 @@ Analyse commits since the last tag and determine the version bump:
 | **Major** (x.0.0) | Breaking changes to config format, runner protocol, or public API | Remove `untether.bridge`, change TOML schema |
 
 **Decision rule (pre-1.0, `0.x`)**: if ANY entry is `### breaking` or adds features → **minor**. Otherwise → patch. Exception: the already-planned
-v0.36.x milestones (v0.36.3, v0.36.4) keep patch numbers (Nathan, 2026-12-11). A
+v0.36.x milestones (v0.36.3, v0.36.4, v0.36.5) keep patch numbers (Nathan, 2026-12-11). A
 breaking line never ships as a patch — anyone pinned to `~=0.35` would get it. Example: the 0.35.5rc1–rc20 line carried
 six `### breaking` entries, so it shipped as **v0.36.0** and its rcs continued as `0.36.0rcN`
 ([#947](https://github.com/littlebearapps/untether/issues/947)). If the version changes mid-line, rename the
@@ -160,16 +164,8 @@ uv run ruff format --check src/ tests/
 # Lockfile sync
 uv lock --check
 
-# Verify version matches changelog
-python3 -c "
-import tomllib, re
-with open('pyproject.toml', 'rb') as f:
-    v = tomllib.load(f)['project']['version']
-with open('CHANGELOG.md') as f:
-    first_heading = re.search(r'## v([\d.]+)', f.read()).group(1)
-assert v == first_heading, f'Version mismatch: pyproject.toml={v}, CHANGELOG={first_heading}'
-print(f'Version {v} matches changelog ✓')
-"
+# Version, changelog and announcement (skips rc versions)
+python3 scripts/validate_release.py
 ```
 
 ### Checklist
@@ -182,6 +178,9 @@ print(f'Version {v} matches changelog ✓')
 - [ ] Format clean: `uv run ruff format --check src/ tests/`
 - [ ] Lockfile synced: `uv lock --check`
 - [ ] Release validation: `python3 scripts/validate_release.py`
+- [ ] Stable only: announcement written, `.github/release-announcements/vX.Y.Z.md` (`release.yml` refuses to build without it)
+- [ ] FAQ touch-up check: `docs/faq/faq.md` against the new CHANGELOG entries
+- [ ] Stable only: master is synced into `dev` (Phase 7)
 - [ ] No uncommitted changes: `git status`
 
 ## Phase 5: Integration testing (MANDATORY)
@@ -310,15 +309,14 @@ scripts/fleet-rollout.sh X.Y.Zrc1 --only mac         # one host
 
 ### Promote to release
 
-When the rc cycle is stable, bump to the final version (no rc suffix), follow the same flow:
+When the rc cycle is stable, bump to the final version (no rc suffix) and attest it. **Don't roll the fleet yet**: stable versions install from PyPI, which has the version only after Phase 7.
 
 ```bash
 # Bump pyproject.toml to X.Y.Z, date the `(unreleased)` CHANGELOG heading (/pr-main does both), then:
 scripts/run-integration-tests.sh X.Y.Z --manual --notes "Final cut; rc cycle stable"
-scripts/fleet-rollout.sh X.Y.Z                       # all 5 hosts parallel
 ```
 
-Then proceed to Phase 7 (Tag and publish).
+Then proceed to Phase 7. The stable rollout (`scripts/fleet-rollout.sh X.Y.Z`) is its last step, once PyPI has the version and Nathan says so.
 
 ### Rollback
 
@@ -336,13 +334,17 @@ systemctl --user restart untether
 
 - rc versions are **NOT** git-tagged (avoids triggering `release.yml`)
 - rc versions get no changelog heading of their own (`validate_release.py` skips them); their entries accumulate under the line's `## vX.Y.Z (unreleased)` heading, dated at the release merge
-- Commit message: rc batch PRs squash-merge as `rcN: <summary> — X.Y.ZrcN (#issues…)`; a bare bump is `chore(release): X.Y.ZrcN`
+- Commit message: rc batch PRs squash-merge as `fix: X.Y.ZrcN sweep (#issues…)`; a bare bump is `chore(release): X.Y.ZrcN`
 - Attestation marker is **per-version** — `0.36.0rc1` → `0.36.0rc2` each get their own
 - Partial fleet failures are reported but NOT auto-rolled-back; operator decides
 
 ## Phase 7: Merge to master (single-gate release)
 
 The release flow uses a single approval gate: **Nathan's explicit approval of the release**. Once a PR with a stable version (e.g. `0.35.2`, no rc/a/b/dev suffix) is squash-merged to master, everything else is automatic.
+
+### Before the release PR: sync master into `dev`
+
+A release squash leaves a commit on `master` that `dev` doesn't have, so the next release PR can conflict. If `git fetch origin && git merge-base --is-ancestor origin/master origin/dev` fails, follow `.claude/rules/release-discipline.md` → "Sync master into dev before a release PR": check first that nothing on `master` is missing from `dev` (an "ours" merge silently discards it), then open a PR to `dev` made with `git merge -s ours origin/master`. It must land as a merge commit. Claude only squash-merges, so Nathan lands it from GitHub ("Create a merge commit"). Precedent: [#1561](https://github.com/littlebearapps/untether/pull/1561).
 
 ### Claude Code's role
 
@@ -359,9 +361,10 @@ The release flow uses a single approval gate: **Nathan's explicit approval of th
 That's it. No tag creation, no PyPI environment approval. The git tag and PyPI publish happen automatically:
 
 1. **`auto-tag-on-master.yml`** fires on the master push, reads `pyproject.toml`, and pushes a `vX.Y.Z` tag (skips pre-release versions like `0.35.2rc1`)
-2. **`release.yml`** fires on the tag push:
+   and then dispatches `release.yml` itself: the workflow's own tag push doesn't trigger it ([#376](https://github.com/littlebearapps/untether/issues/376))
+2. **`release.yml`** runs on that tag (if it never ran, check the dispatch step of the auto-tag run first):
    - Validates the tag matches `pyproject.toml` version
-   - Runs the full pytest suite (Python 3.12/3.13/3.14)
+   - Runs the full pytest suite on Python 3.14 only (`ci.yml` covers 3.12–3.14)
    - Builds wheel + sdist via `uv build`, validates with `twine check` and `check-wheel-contents`
    - Publishes to PyPI via OIDC trusted publishing (no manual approval — the PR merge was the approval)
    - Creates a GitHub Release with auto-generated notes and uploads the dist artifacts
@@ -409,7 +412,7 @@ untether --version
 
 # Health check (after service restart)
 scripts/healthcheck.sh --version X.Y.Z
-scripts/healthcheck.sh --dev --version X.Y.Z
+scripts/healthcheck.sh --dev   # no --version: it checks the `untether` on PATH, not the dev venv
 ```
 
 ## Rollback procedures
@@ -421,22 +424,15 @@ scripts/healthcheck.sh --dev --version X.Y.Z
 git tag -d vX.Y.Z
 git push origin :refs/tags/vX.Y.Z
 
-# Fix the issue, re-tag
+# Fix the issue (through a PR), then re-tag the fixed master commit
 git tag vX.Y.Z
-git push origin master --tags
+git push origin vX.Y.Z
 ```
 
 ### Bad release (already on PyPI)
 
-```bash
-# Yank the release (hides from default install, but still accessible by version)
-# Requires PyPI API token with yank permissions
-pip install twine
-twine yank untether X.Y.Z
-
-# Cut a patch release with the fix
-# Bump to vX.Y.(Z+1), fix the issue, follow the full release workflow
-```
+1. **Nathan-only:** yank the release in the PyPI web UI (`twine` has no yank command). It is hidden from default installs but still installable by exact version.
+2. Cut a patch release with the fix: bump to vX.Y.(Z+1) and follow the full release workflow.
 
 **Never re-upload the same version to PyPI** — PyPI rejects duplicate version numbers even after yanking.
 
@@ -452,8 +448,8 @@ git push origin master
 
 | Failure | Cause | Fix |
 |---------|-------|-----|
-| `release.yml` fails at version check | Tag doesn't match `pyproject.toml` version | Delete tag, fix version, re-tag |
-| `release.yml` fails at pytest | Tests pass locally but fail in CI | Check Python version matrix (3.12/3.13/3.14), platform differences |
+| `release.yml` fails at version check | Tag doesn't match `pyproject.toml` version | Nathan-only: delete the tag, fix the version, re-tag (Rollback procedures) |
+| `release.yml` fails at pytest | Tests pass locally but fail in CI | Reproduce on Python 3.14, the only version that job uses; check platform differences |
 | `uv lock --check` fails | `pyproject.toml` changed without running `uv lock` | Run `uv lock` and commit `uv.lock` |
 | Changelog missing issue links | Issue not created before release | Create issue retroactively, amend changelog in next release |
 | PyPI publish fails with 403 | Trusted publisher not configured for this repo | Check PyPI project settings → Publishing → Trusted Publishers |

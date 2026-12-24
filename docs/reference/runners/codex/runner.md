@@ -5,7 +5,8 @@ Untether runs Codex over one of two transports, chosen per install by `transport
 
 - **`exec`** (the default): one `codex exec --json` per message. See [untether-events.md](untether-events.md) and
   [exec-json-cheatsheet.md](exec-json-cheatsheet.md).
-- **`app-server`** (opt-in): one private `codex app-server --listen stdio://` per message, spoken to over JSON-RPC
+- **`app-server`** (opt-in): one private `codex app-server --listen stdio://` per chat session (per message for cron and
+  webhook runs, or with `[watchdog] live_sessions = false`), spoken to over JSON-RPC
   (stable-tier methods, `experimentalApi: false`). It counts as native despite the CLI's Experimental label
   (Nathan, 2026-11-18, DEC-1); `experimentalApi` is used only by plan-mode runs and the one run that takes a thread
   out of plan mode ([below](#plan-mode-and-questions-965)). See

@@ -7,6 +7,12 @@ paths:
   - "src/untether/interactive/**"
   - "src/untether/live_followup.py"
   - "src/untether/loop_scheduler.py"
+  - "src/untether/live_sessions.py"
+  - "src/untether/orphan_approvals.py"
+  - "src/untether/utils/codex_plugin_jobs.py"
+  - "src/untether/runners/codex_approvals.py"
+  - "src/untether/runners/codex_app_server.py"
+  - "src/untether/antigravity/gate_server.py"
 ---
 
 # Control Channel Rules (Claude runner)
@@ -15,8 +21,9 @@ Invariants only. Mechanism detail (registry table, claim flow, async-hook hold, 
 live-session close sequence): `.claude/skills/claude-stream-json/control-channel-internals.md` and `docs/reference/runners/claude/runner.md`.
 Read those before changing any of these areas.
 
-## PTY + registries
-- Stdin is a PTY (`pty.openpty()`, `tty.setraw(master)`); **always close the master FD in `finally`** — leaks break later runs.
+## Stdin + registries
+- Control-channel stdin is a pipe, kept open for responses. Only the legacy `-p` path (no permission mode) uses a PTY:
+  **always close its master FD in `finally`** — leaks break later runs.
 - Register session registries on the first `system.init`; clean **all** of them (incl. outline/approval state) in `run_impl`'s `finally`.
 - Every stdin write goes through `_locked_send` (per-pipe `anyio.Lock`) — several tasks write concurrently.
 - The request/claim/question registries live in `src/untether/interactive/` (#960, engine-neutral); `runners.claude`
@@ -92,6 +99,6 @@ Read those before changing any of these areas.
 
 ## After changes
 ```bash
-uv run pytest tests/test_claude_control.py tests/test_ask_user_question.py tests/test_diff_preview.py -x
+uv run pytest tests/test_claude_control.py tests/test_ask_user_question.py tests/test_diff_preview.py -x --no-cov
 ```
 Before release: integration tests C1–C6, T8, S9 via `@untether_dev_bot` (`docs/reference/integration-testing.md`).

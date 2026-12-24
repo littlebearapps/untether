@@ -80,7 +80,7 @@ Emitted once at end-of-run with the **final answer** (from `agent_message`) and 
 }
 ```
 
-The runner forwards `turn.completed.usage` unchanged: all five fields, as the thread's running total. The bridge then rewrites the five flat fields to **this run's delta** using the per-thread ledger in `session_costs.json`, and adds `thread_total_usage` (the running total) and `token_delta_source` ([#419](https://github.com/littlebearapps/untether/issues/419); details in the [cheatsheet](exec-json-cheatsheet.md)). `/usage` in a Codex chat shows the token totals of the chat's last Codex session, with cached input and reasoning output shown as subsets ([#417](https://github.com/littlebearapps/untether/issues/417)). Codex has no subscription-quota data.
+The runner forwards `turn.completed.usage` unchanged: all five fields, as the thread's running total. The bridge then rewrites the five flat fields to **this run's delta** using the per-thread ledger in `session_costs.json`, and adds `thread_total_usage` (the running total) and `token_delta_source` ([#419](https://github.com/littlebearapps/untether/issues/419); details in the [cheatsheet](exec-json-cheatsheet.md)). `/usage` in a Codex chat shows Codex's plan quota (both transports, [#966](https://github.com/littlebearapps/untether/issues/966)), then the token totals of the chat's last Codex session, with cached input and reasoning output shown as subsets ([#417](https://github.com/littlebearapps/untether/issues/417)).
 
 How the three events are used:
 
@@ -474,7 +474,9 @@ same on both transports. Transport choice, permissions and the native-vs-custom 
 
 Handshake: `initialize` (`experimentalApi: false`, or `true` for plan mode, #965; deltas opted out) → `config/read` (Full auto only, for the trust
 check) → `thread/start`, `thread/resume` or `thread/list` (`/continue`) → `turn/start {threadId, input, effort?,
-turnTrigger: "untether"}`. Stdin closes after `turn/completed` and Codex exits by itself.
+turnTrigger: "untether"}`. An attended run then stays open for follow-ups
+([live sessions](runner.md#live-sessions-steer-and-compact-964)); on a cron or webhook run, or with
+`[watchdog] live_sessions = false`, stdin closes after `turn/completed` and Codex exits by itself.
 
 | App-server message | Untether |
 |---|---|

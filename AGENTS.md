@@ -3,7 +3,7 @@
 Telegram bridge for AI coding agents. Control Claude Code, Codex, OpenCode, Pi, and Antigravity CLI (v0.36.1+, engine id `antigravity`, never `gemini`) from your phone (Gemini CLI and Amp are deprecated and unsupported — when a sweep breaks them, xfail/skip the test rather than fixing the runner) or any device — agents run on your machine in the background while you're away from the terminal. Features interactive permissions, voice input, cost tracking, and live progress streaming.
 
 Engine parity roadmap: v0.36.1 Antigravity (#558) and v0.36.2 Codex app-server (#1112) shipped; v0.36.3 is the security release; OpenCode ACP (#971–#974) and Antigravity ACP (#1481) follow in v0.36.4.
-Codex app-server is not a new engine: it stays the `codex` id, opt-in per install with `[engines.codex] transport = "app-server"` (exec is the default).
+Codex app-server is not a new engine: it stays the `codex` id, opt-in per install with `transport = "app-server"` under `[engines.codex]` or `[codex]`, never both (exec is the default).
 OpenCode support means the 1.x CLI (npm `opencode-ai`); 2.x (`@opencode/cli`) is refused before spawning (#970).
 Website: https://untether.cc · Help centre (user docs, synced flat from `docs/` on `master`): `https://littlebearapps.com/help/untether/<file-stem>/`
 
@@ -56,8 +56,8 @@ Runner instances are shared across chats: bridge code reads the per-run `RunStre
 ## Testing
 
 ```sh
-uv run pytest                    # all tests
-uv run pytest tests/test_*.py -x # specific file
+uv run pytest                                           # all tests
+uv run pytest tests/test_claude_control.py -x --no-cov  # one file (the coverage gate fails partial runs)
 ```
 
 - Use stub subprocess runners with fake CLI scripts

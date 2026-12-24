@@ -113,12 +113,12 @@ CodeQL runs in its own workflow (`codeql.yml`).
 - **Patterns:** Stub subprocess runners with fake CLI scripts, mock transport with `FakeTransport` dataclass
 - **Key test files:** `test_claude_control.py`, `test_callback_dispatch.py`, `test_cost_tracker.py` (current counts per file are in the [test catalogue](../reference/test-catalog.md))
 
-Run specific test files:
+Run specific test files. Pass `--no-cov`, or the 80% coverage threshold fails a partial run even when every test passes:
 
 ```bash
-uv run pytest tests/test_claude_control.py -x    # stop on first failure
-uv run pytest tests/test_export_command.py -v     # verbose output
-uv run pytest -k "test_approve"                   # run tests matching pattern
+uv run pytest tests/test_claude_control.py -x --no-cov    # stop on first failure
+uv run pytest tests/test_export_command.py -v --no-cov    # verbose output
+uv run pytest -k "test_approve" --no-cov                  # run tests matching pattern
 ```
 
 ## Promoting to production

@@ -53,7 +53,7 @@ A failed **resumed** run keeps the chat's saved session unless the error names t
 ### CLI invocation (exec transport)
 
 ```bash
-codex [extra_args…] [--profile P] [--model MODEL] [-c model_reasoning_effort=LEVEL] \
+codex [extra_args…] [--profile P] [--model=MODEL] [-c model_reasoning_effort=LEVEL] \
   [-c web_search="live"|"disabled"] exec --json --skip-git-repo-check --color=never \
   [--sandbox read-only] [resume <thread_id> | resume --last] -
 ```
@@ -102,7 +102,9 @@ Multiple `agent_message` items may appear. Selection:
 [codex]
 transport = "exec"        # or "app-server" (#962); exec is the default
 profile = "Codex"         # Codex profile name (exec only; refused on app-server)
-extra_args = []           # additional CLI flags (app-server accepts only -c/--enable/--disable/--strict-config)
+# additional CLI flags (app-server accepts only -c/--enable/--disable/--strict-config). Unset means this value;
+# setting your own list replaces it, so keep `notify=[]` or Codex's notify hook runs again
+extra_args = ["-c", "notify=[]"]
 ```
 
 ---
@@ -255,11 +257,13 @@ extra_args = []
 
 ## Adding a new engine
 
-To add a new engine runner:
+To add a new engine runner (first check what the engine ships natively: `.claude/rules/runner-development.md` → "Native-first"):
 
 1. Create `src/untether/runners/myengine.py`
 2. Define schemas in `src/untether/schemas/myengine.py`
-3. Implement `MyEngineRunner(JsonlSubprocessRunner)` with required template methods
+3. Implement `MyEngineRunner(JsonlSubprocessRunner)` with required template methods. `env()` returns the whole child
+   env from `filtered_env()`, never None; model and resume values go through `utils/engine_argv.py` (#1034); add the
+   CLI's "session not found" wording to `_RESUME_FAILURE_RE`
 4. Export `BACKEND = EngineBackend(id="myengine", build_runner=..., cli_cmd="myengine")`
 5. Register in `pyproject.toml` entry points:
    ```toml

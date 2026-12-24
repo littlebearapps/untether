@@ -72,21 +72,25 @@ class MyRunner(JsonlSubprocessRunner):
         """Data to send on stdin. Default: prompt.encode()."""
 
     def env(self, *, state) -> dict[str, str] | None:
-        """Extra environment variables for the subprocess."""
+        """The child's WHOLE environment, not extras. Build it with
+        utils/env_policy.filtered_env(); None inherits Untether's own env,
+        secrets included (#198/#1241)."""
 
     def decode_jsonl(self, *, line: bytes) -> Any | None:
         """Custom JSON decoder. Default: json.loads."""
 ```
 
-## Event model (3 events)
+## Event model
 
 Every run emits exactly this sequence:
 
 ```
 StartedEvent       — emitted once when session ID is known
-ActionEvent(s)     — zero or more, with phase: started → completed
-CompletedEvent     — emitted exactly once, always last
+ActionEvent(s)     — zero or more, with phase: started → (updated) → completed
+CompletedEvent     — emitted exactly once, ends the run
 ```
+
+Live sessions only: each later turn in the same process is a `TurnEvent(started) → ActionEvent* → TurnEvent(completed)` segment after it (#776).
 
 ### StartedEvent
 ```python
@@ -98,7 +102,7 @@ StartedEvent(engine="codex", resume=ResumeToken(engine="codex", value="thread_12
 ActionEvent(
     engine="codex",
     action=Action(id="item_5", kind="command", title="ls -la", detail={...}),
-    phase="started",  # or "completed"
+    phase="started",  # or "updated" / "completed"
     ok=True,          # only on completed phase
 )
 ```
@@ -142,11 +146,12 @@ Locking rules:
 ## Process lifecycle (`run_impl`)
 
 ```
+0. _check_prespawn_ram_guard(...)      → first statement: RAM / max_concurrent_engine_runs gate before ANY
+                                          spawn (#350/#589; every spawn site incl. ClaudeRunner, pinned by #838)
+   _invalid_argv_refusal(resume)       → refuse a model / resume value the CLI could read as a flag (#1034)
 1. new_state(prompt, resume)           → create per-run state
 2. build_args(prompt, resume, state)   → construct CLI command
 3. stdin_payload(prompt, resume, state) → optional stdin data
-   _check_prespawn_ram_guard(...)      → RAM / max_concurrent_engine_runs gate before ANY spawn
-                                          (#350/#589; every spawn site incl. ClaudeRunner, pinned by #838)
 4. manage_subprocess(cmd, ...)         → spawn with PIPE for stdin/stdout/stderr
    publish_run_stream(stream, pid)     → create JsonlStreamState, publish stream + PID
                                           together to the per-run RunStreamHandle (#510)

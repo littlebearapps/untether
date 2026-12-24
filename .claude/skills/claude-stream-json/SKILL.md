@@ -61,8 +61,8 @@ claude --output-format stream-json --input-format stream-json --verbose \
 
 ### Common flags
 
-- `--resume <session_id>` / `--continue` (`/continue`): resume a previous session
-- `--model <name>`: model override (sonnet, opus, haiku)
+- `--resume=<session_id>` / `--continue` (`/continue`): resume a previous session
+- `--model=<name>`: model override (sonnet, opus, haiku). Resume, model, agent and fallback values are validated and joined to their flag (`utils/engine_argv.py`, #1034): the CLI reads a separate dash-leading value as another flag
 - `--effort <level>`: reasoning override
 - `--fallback-model=<models>` when `[engines.claude] fallback_model` is set (then the same flag in `extra_args` is refused) (#1124)
 - `--allowedTools "<rules>"`: pre-approve tools at stage 5 — not sent in prompting modes unless set explicitly (#749); in `auto` the implicit default is trimmed to `Read` (`claude_implicit_allowed_tools`, #1577) because a CLI that can't honour `auto` runs `default` with the allow rules loaded
@@ -116,7 +116,7 @@ Content blocks in `message.content[]`:
   `-p` mode) lines after `result` are dropped
 
 Fields NOT in Untether's `StreamResultMessage` schema (silently ignored by msgspec):
-- `error`, `permission_denials`, `modelUsage`
+- `error`, `permission_denials`
 
 ### `rate_limit_event` (#790)
 
@@ -165,7 +165,7 @@ Full shapes and decision tables: `docs/reference/runners/claude/stream-json-chea
 | `WebFetch` | `web_search` | URL from input |
 | `TodoWrite`, `TodoRead` | `note` | "update todos" |
 | `AskUserQuestion` | `note` | "ask user" |
-| `Task`, `Agent` | `tool` | tool name |
+| `Task`, `Agent` | `subagent` | `input.description` or `input.prompt` |
 | `KillShell` | `command` | tool name |
 | (other) | `tool` | tool name |
 
@@ -232,8 +232,11 @@ Decided per control request in `ClaudeRunner` (mechanism: `control-channel-inter
 - Housekeeping request types (`_AUTO_APPROVE_TYPES`: initialize, hook_callback, mcp_message, rewind_files,
   interrupt) are auto-approved without looking at the payload — except `hook_callback`s whose `callback_id` is in
   `_LOOP_HOOK_IDS` (Untether's own scheduling hooks, #925), answered by `_loop_hook_decision_safe()`
-- `can_use_tool` in an autonomous mode (`plan`, `plan-auto`, `auto`, `dontAsk`, `bypassPermissions`): auto-approved
-  unless the tool is in `_TOOLS_REQUIRING_APPROVAL = {"ExitPlanMode", "AskUserQuestion"}` or diff preview routes it
+- `can_use_tool` in an autonomous mode (`plan`, `plan-auto`, `auto`, `dontAsk`, `bypassPermissions`): approved **only**
+  when `_autonomous_ask_reason` clears it (#882). It fails closed: in `auto`, `dontAsk` and `bypassPermissions` every
+  request that reaches Untether gets a card. Never add a default-approve branch (`.claude/rules/control-channel.md`)
+- `requires_user_interaction` requests are denied with a terminal note in every mode, never given a one-tap Approve
+  (#882); `_TOOLS_REQUIRING_APPROVAL = {"ExitPlanMode", "AskUserQuestion"}` have their own cards and are excluded first
 - `can_use_tool` in a prompting mode (`default`/`manual`/`acceptEdits`, `state.prompting_mode`): every tool goes to
   Telegram (#749)
 - Unattended cron/webhook runs never wait for a tap: would-wait requests are denied (`_unattended_deny`, #835)

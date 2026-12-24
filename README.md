@@ -79,7 +79,7 @@ Every command is listed in the [commands reference](https://littlebearapps.com/h
 | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | `npm i -g @anthropic-ai/claude-code` | Complex refactors, architecture, long context — and the fullest set of interactive features |
 | [Codex](https://github.com/openai/codex) | `npm i -g @openai/codex` | Fast edits, shell commands, quick fixes; approval cards, plan mode and live sessions on the opt-in app-server transport³ |
 | [OpenCode](https://opencode.ai) | `npm i -g opencode-ai@1` | 75+ providers via Models.dev, local models (**1.x only** — 2.x is refused before it starts) |
-| [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) | `npm i -g @mariozechner/pi-coding-agent` | Multi-provider auth, conversational |
+| [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) | `npm i -g @earendil-works/pi-coding-agent` | Multi-provider auth, conversational |
 | [Antigravity CLI](https://antigravity.google)⁴ | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | Google's Gemini models, per-model effort, quota groups and credits in `/usage` (agy 1.3.1+) |
 
 Use your existing Claude or ChatGPT subscription — no extra API keys needed unless you want API billing (for Antigravity CLI in a shared bot, use a Gemini API key; see the note below). Switch engines per message (`/codex …`) or per chat (`/agent set claude`) — see [switch engines](https://littlebearapps.com/help/untether/switch-engines/).

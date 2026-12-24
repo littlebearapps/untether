@@ -512,7 +512,6 @@ Limits:
 - A project that defines its own agents runs plan turns on agy's default agent, as Workspace does.
 - "Stops by itself" is the model following agy's plan-mode instructions; agy doesn't enforce it beyond its normal
   permission checks, which block project writes in a plan run.
-- No question buttons while planning: the no-shell agent has no `ask_question` tool.
 
 ### The Workspace agent
 

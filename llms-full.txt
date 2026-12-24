@@ -214,7 +214,7 @@ OpenCode supports logging in with Anthropic for your Claude subscription or with
 ### Pi
 
 ```sh
-npm install -g @mariozechner/pi-coding-agent
+npm install -g @earendil-works/pi-coding-agent
 ```
 
 Pi can authenticate via a provider login or use API billing. You can log in with Anthropic (Claude subscription), OpenAI (ChatGPT subscription), GitHub Copilot, Google Cloud Code Assist (Gemini CLI), or Antigravity (Gemini 3, Claude, GPT-OSS), or choose API billing instead.
@@ -470,7 +470,7 @@ untether runs these engines on your computer. switch anytime with /agent.
   codex        ✓ installed
   gemini       ✗ not found    npm install -g @google/gemini-cli
   opencode     ✗ not found    npm install -g opencode-ai@1
-  pi           ✗ not found    npm install -g @mariozechner/pi-coding-agent
+  pi           ✗ not found    npm install -g @earendil-works/pi-coding-agent
 
 ? choose default engine:
  ❯ claude
@@ -2992,7 +2992,7 @@ systemctl --user restart untether
     npm update -g @anthropic-ai/claude-code
     npm update -g @openai/codex
     npm install -g opencode-ai@1   # OpenCode: stay on the 1.x CLI (2.x isn't supported yet)
-    npm update -g @mariozechner/pi-coding-agent
+    npm update -g @earendil-works/pi-coding-agent
     agy update                         # Antigravity CLI (it also updates itself)
     npm update -g @google/gemini-cli   # deprecated, unsupported
     npm update -g @sourcegraph/amp     # deprecated, unsupported
@@ -3193,7 +3193,7 @@ If you no longer need the agent CLIs that Untether wrapped:
 npm uninstall -g @anthropic-ai/claude-code
 npm uninstall -g @openai/codex
 npm uninstall -g opencode-ai
-npm uninstall -g @mariozechner/pi-coding-agent
+npm uninstall -g @earendil-works/pi-coding-agent
 npm uninstall -g @google/gemini-cli   # deprecated engine
 npm uninstall -g @sourcegraph/amp     # deprecated engine
 ```
@@ -7165,7 +7165,7 @@ npm install -g @anthropic-ai/claude-code
 npm install -g opencode-ai@1
 
 # Pi
-npm install -g @mariozechner/pi-coding-agent
+npm install -g @earendil-works/pi-coding-agent
 
 # Antigravity CLI (agy 1.3.1 or newer)
 curl -fsSL https://antigravity.google/cli/install.sh | bash
@@ -17549,7 +17549,7 @@ Everything else (`/tmp/x.jsonl`, a relative path, a URL) is refused before spawn
 
 #### Event translation
 
-Pi JSONL output is `AgentSessionEvent` (from `@mariozechner/pi-agent-core`).
+Pi JSONL output is `AgentSessionEvent` (from `@earendil-works/pi-agent-core`).
 The runner should translate:
 
 * `tool_execution_start` -> `action` (phase: started)
@@ -17571,7 +17571,7 @@ for the full mapping.
 Install the CLI globally:
 
 ```text
-npm install -g @mariozechner/pi-coding-agent
+npm install -g @earendil-works/pi-coding-agent
 ```
 
 Minimum supported pi version: **0.45.1**.
@@ -17597,7 +17597,7 @@ set up credentials before using Untether.
 
 `pi --print --mode json` writes **one JSON object per line** (JSONL) with a
 required `type` field. These are `AgentSessionEvent` objects from
-`@mariozechner/pi-agent-core`.
+`@earendil-works/pi-agent-core`.
 
 ## Top-level event lines
 

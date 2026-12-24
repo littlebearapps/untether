@@ -25,7 +25,7 @@ for unit in untether untether-dev untether-demo untether-dev-hf untether-dev-ws;
   systemctl --user is-active "$unit.service" >/dev/null 2>&1 || continue
   echo "=== $unit ==="
   journalctl --user -u "$unit" --since "${HOURS}h ago" --output=cat \
-    | grep -E 'level=(error|warning)|"level":\s*"(error|warning)"' | head -200
+    | grep -E '\[(warning|error|critical) *\]' | head -200
 done
 ```
 
@@ -45,7 +45,7 @@ for how the issue watcher reads it).
 for host in nsd channelo sl; do
   echo "=== $host ==="
   ssh "$host" "journalctl --user -u untether --since '${HOURS}h ago' --output=cat \
-    | grep -E 'level=(error|warning)|\"level\":\\s*\"(error|warning)\"'" 2>/dev/null \
+    | grep -E '\[(warning|error|critical) *\]'" 2>/dev/null \
     | head -200 || echo "(host unreachable)"
 done
 ```
@@ -55,53 +55,57 @@ unreachable" in the report. The `mac` host uses OpenSSH only (Tailscale ACL
 forbids `tag:server → user-owned`); ensure `ssh mac` works from lba-1 before
 debugging.
 
-## 2c. structlog JSON event signatures
+## 2c. structlog event signatures
 
-Untether emits structlog JSON in journalctl. Key event names worth grepping:
+Untether logs structlog's console format: `<timestamp> [warning  ] <event.name> [<logger>] key=value …`.
+The event name has no `event=` prefix, so grep the bare name (`grep -F 'subprocess.liveness_stall'`).
+An "absent" result only counts if the same window has log lines at all: check that a common event
+(`session.summary`) or the plain line count is non-zero first.
+
+Key event names worth grepping:
 
 | Event signature | What it means | Class hint |
 |---|---|---|
-| `event=session.summary` | Completion event with cost/turns/peak_idle/tool counts | runner-subprocess |
-| `event=runner.completed` | Runner finished a run (success or fail) | runner-subprocess |
-| `event=handle.incoming` | New turn started for a chat | runner-subprocess |
-| `event=handle.worker_failed` | Run handler crashed | runner-subprocess |
-| `event=handle.runner_failed` | Runner errored before completion | runner-subprocess |
-| `event=subprocess.create.failed` | Couldn't spawn the engine CLI | runner-subprocess |
-| `event=subprocess.died_without_completion` | Process exited but no `CompletedEvent` | runner-subprocess |
-| `event=subprocess.liveness_stall` | No output for `tool_timeout` seconds | stall-liveness-watchdog |
-| `event=subprocess.liveness_kill` | Watchdog killed silent-but-alive subprocess | stall-liveness-watchdog |
-| `event=stall_warning` / `stall_detected` | Progressive stall warning fired | stall-liveness-watchdog |
-| `event=auto_continue` | Runner auto-resumed after silent exit | auto-continue |
-| `event=control_request` / `control_response` | Approval flow events | control-channel |
-| `event=control_response.write_failed` | Couldn't write response to stdin (FD leak?) | control-channel |
-| `event=ask_question.extraction_failed` | AskUserQuestion parsing failed | control-channel |
-| `event=callback.parse_failed` | Inline-keyboard callback couldn't be parsed | telegram-transport |
-| `event=cost_budget` | Cost alert (per-run or daily) | cost-budget |
-| `event=file_transfer.denied` | Deny-glob blocked an outbox file | outbox-delivery |
-| `event=outbox.*` | Outbox scan / send / cleanup events | outbox-delivery |
-| `event=voice_transcription` | Voice message processing | telegram-transport |
-| `event=config.reload` | Hot-reload fired | config-hot-reload |
-| `event=config.read.toml_error` | TOML parse error on reload | config-hot-reload |
-| `event=trigger.fired` | Cron or webhook started a run | trigger-cron-webhook |
-| `event=catalog_staleness.detected` | MCP catalog drift detected (#365) | runner-subprocess (claude only) |
-| `event=catalog.refresh_sent` / `catalog.refresh_failed` | MCP catalog refresh attempt (#365) | runner-subprocess (claude only) |
-| `event=session.registry.cleanup_failed` | Session-registry cleanup error | session-resume-lock |
-| `event=subprocess.create.failed` | Couldn't spawn engine | runner-subprocess |
-| `event=browse.path_escape_attempted` | `/browse` path-traversal block | telegram-transport |
-| `event=auth.timeout` | Engine auth timeout | runner-subprocess |
-| `event=model.override.failed` / `reasoning.override.failed` | Per-chat override apply failed | config-hot-reload |
-| `event=cancel.requested` | User-initiated cancel | at-scheduler-cancel-restart |
+| `session.summary` | Completion event with cost/turns/`peak_idle_seconds`/tool counts | runner-subprocess |
+| `runner.completed` | Runner finished a run (success or fail) | runner-subprocess |
+| `handle.incoming` | New turn started for a chat | runner-subprocess |
+| `handle.worker_failed` | Run handler crashed | runner-subprocess |
+| `handle.runner_failed` | Runner errored before completion | runner-subprocess |
+| `subprocess.create.failed` | Couldn't spawn the engine CLI | runner-subprocess |
+| `subprocess.died_without_completion` | Process exited but no `CompletedEvent` | runner-subprocess |
+| `subprocess.liveness_stall` | No output for `tool_timeout` seconds | stall-liveness-watchdog |
+| `subprocess.liveness_kill` | Watchdog killed silent-but-alive subprocess | stall-liveness-watchdog |
+| `progress_edits.stall_detected` | Progressive stall warning fired | stall-liveness-watchdog |
+| `session.auto_continue` | Runner auto-resumed after silent exit | auto-continue |
+| `control_request.*` / `control_response.*` | Approval flow events | control-channel |
+| `control_response.write_failed` | Couldn't write response to stdin (FD leak?) | control-channel |
+| `ask_question.extraction_failed` | AskUserQuestion parsing failed | control-channel |
+| `callback.parse_failed` | Inline-keyboard callback couldn't be parsed | telegram-transport |
+| `cost_budget.alert` / `cost_budget.exceeded` | Cost alert (per-run or daily) | cost-budget |
+| `file_transfer.denied` | Deny-glob blocked an outbox file | outbox-delivery |
+| `outbox.*` | Outbox scan / send / cleanup events | outbox-delivery |
+| `voice.transcribe.*` | Voice message processing | telegram-transport |
+| `config.reload.*` | Hot-reload fired | config-hot-reload |
+| `config.read.toml_error` | TOML parse error on reload | config-hot-reload |
+| `triggers.cron.firing` / `triggers.dispatch.starting` | Cron fired / cron or webhook run started | trigger-cron-webhook |
+| `catalog_staleness.detected` | MCP catalog drift detected (#365) | runner-subprocess (claude only) |
+| `catalog.refresh_sent` / `catalog.refresh_failed` | MCP catalog refresh attempt (#365) | runner-subprocess (claude only) |
+| `session.registry.cleanup_failed` | Session-registry cleanup error | session-resume-lock |
+| `browse.path_escape_attempted` | `/browse` path-traversal block | telegram-transport |
+| `auth.timeout` | Engine auth timeout | runner-subprocess |
+| `model.override.failed` / `reasoning.override.failed` | Per-chat override apply failed | config-hot-reload |
+| `cancel.requested` | User-initiated cancel | at-scheduler-cancel-restart |
 
 Quote 2-5 matching lines verbatim in the Debug Report. Truncate at 200 chars.
 
 ## 2d. structlog field extraction
 
-For any matching line, pull these fields when present (JSON or `key=value`):
+For any matching line, pull these fields when present (`key=value`):
 `engine`, `session_id`, `chat_id`, `thread_id`, `tool_name`, `proc_returncode`,
-`peak_idle`, `last_event_type`, `request_id`, `event_count`, `version`,
+`peak_idle_seconds`, `last_event_type`, `request_id`, `event_count`, `version`,
 `host`, `permission_mode`, `model`.
 
-`peak_idle` excessive + `last_event_type=user` is the auto-continue trigger
+`peak_idle_seconds` excessive + `last_event_type=user` is the auto-continue trigger
 signature. `last_event_type=result` with `proc_returncode!=0` is a hard error.
 Since 0.35.5rc12 (#787) a live session's between-turn hold is reported as
 `peak_live_idle_seconds`, not `peak_idle_seconds` — a long live-idle hold is
@@ -290,5 +294,5 @@ secrets. Bounds:
 
 If the investigation is genuinely blocked or handed off before a conclusion,
 capture resumable stop-state rather than losing context — see `/handover`
-(Loop L9; state-derived, not memory-derived). Routine completion needs no
+(Loop L7; state-derived, not memory-derived). Routine completion needs no
 handover.

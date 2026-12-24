@@ -24,8 +24,9 @@ points:
   `master`, never `git tag`, never `gh release create`, never `--no-verify`.
   The ruleset blocks direct `master` pushes; the local guard (#915/#917) gates
   `master` merges — never work around a block.
-- **Dev/staging separation.** Never `systemctl restart` staging or dev from
-  inside this session (hot-reload drain drops the final message).
+- **Dev/staging separation.** Never restart staging (`untether.service`) or
+  whichever Untether service hosts this session (the drain drops the final
+  message). Restarting `untether-dev` on the commit under test belongs to `/qa`.
 - **Confirm-gated + idempotent.** Surface the drafted PR body and wait for a tap;
   de-dupe against an existing open PR for this branch; a re-invoked `/pr-dev` must
   not double-open or double-merge.
@@ -113,7 +114,7 @@ Stage **explicit paths** (never `git add -A`), commit with a conventional messag
 ```
 | Issue | Root cause | Fix | Live verification |
 |-------|-----------|-----|-------------------|
-| #NN   | …         | …   | pending /qa tier N / journalctl:event=… absent |
+| #NN   | …         | …   | pending /qa tier N / journalctl:<event.name> absent |
 
 ## Tests
 - uv run pytest — <N> passed, <M>% coverage
@@ -152,7 +153,7 @@ URL and the hand-off:
 - No blanket e2e on a docs-only change.
 - No auto-merge without `--merge` + confirm; no merge to a base other than `dev`.
 - No co-batching independent high-risk state machines (D-5).
-- No restarting staging/dev to "verify" from inside this session.
+- No restarting staging, or the service hosting this session, to "verify".
 
 `--help` prints the sub-command table, then stops.
 

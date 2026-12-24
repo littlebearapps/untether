@@ -6,6 +6,7 @@ import pytest
 
 from untether.model import ActionEvent, CompletedEvent, ResumeToken, StartedEvent
 from untether.runners.pi import (
+    BACKEND,
     ENGINE,
     PiRunner,
     PiStreamState,
@@ -27,6 +28,11 @@ def _load_fixture(name: str) -> list[pi_schema.PiEvent]:
             raise AssertionError(f"{name} contained unparseable line: {line}") from exc
         events.append(decoded)
     return events
+
+
+def test_install_cmd_names_the_current_package() -> None:
+    """#1301: npm deprecated `@mariozechner/pi-coding-agent`."""
+    assert BACKEND.install_cmd == "npm install -g @earendil-works/pi-coding-agent"
 
 
 def test_pi_resume_format_and_extract(tmp_path: Path) -> None:

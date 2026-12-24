@@ -15,6 +15,8 @@ User input: `$ARGUMENTS`
 
 This command is project-scoped to Untether (there is no global `/debug` command).
 
+Load `.claude/rules/workflow-commands.md` (routing + cross-cutting rules) first.
+
 ## Companion files (canonical references)
 
 | File | Step covered | Purpose |
@@ -23,7 +25,7 @@ This command is project-scoped to Untether (there is no global `/debug` command)
 | `.claude/commands/debug/step-classify.md` | Step 1 | 15 Untether issue classes + diagnostic hints |
 | `.claude/commands/debug/step-evidence.md` | Step 2 | Data-source catalogue (journalctl, structlog, fleet SSH, MCP, state files) |
 | `.claude/commands/debug/step-research.md` | Step 3 | Docs, closed issues, upstream engine repos, library docs |
-| `.claude/commands/debug/systemic-patterns.md` | Step 4 | ~20 known Untether patterns + memory-aware exceptions |
+| `.claude/commands/debug/systemic-patterns.md` | Step 4 | Known Untether patterns + memory-aware exceptions |
 | `.claude/commands/debug/step-fix.md` | Step 7 | Implementation checklist (tests, lint, format, changelog, branch model) |
 | `.claude/commands/debug/step-verify.md` | Step 8 | Post-fix verification (dev restart, integration tests, attestation, fleet rollout) |
 | `.claude/commands/debug/output-template.md` | output | Debug-report-comment and triage-report templates |
@@ -102,7 +104,7 @@ For window = `$HOURS` (default 24), in parallel:
 for unit in untether untether-dev untether-demo untether-dev-hf untether-dev-ws; do
   systemctl --user is-active "$unit.service" >/dev/null 2>&1 || continue
   journalctl --user -u "$unit" --since "${HOURS}h ago" --output=cat \
-    | grep -E 'level=(error|warning)|"level":\s*"(error|warning)"' \
+    | grep -E '\[(warning|error|critical) *\]' \
     > "/tmp/debug-sweep-${unit}-$$.log" || true
 done
 ```
@@ -111,7 +113,7 @@ done
 ```bash
 for host in nsd channelo sl; do
   ssh "$host" "journalctl --user -u untether --since '${HOURS}h ago' --output=cat \
-    | grep -E 'level=(error|warning)|\"level\":\\s*\"(error|warning)\"'" \
+    | grep -E '\[(warning|error|critical) *\]'" \
     > "/tmp/debug-sweep-${host}-$$.log" 2>/dev/null || true
 done
 ```
@@ -181,9 +183,9 @@ source listed for the classified type. Specifically:
 
 - **journalctl** for the affected service (lba-1) and across the fleet
   (nsd, channelo, sl, mac) if the issue is fleet-wide. Filter by event signature
-  (e.g. `event=subprocess.liveness_stall`) and time window.
+  (e.g. `subprocess.liveness_stall`) and time window.
 - **structlog field extraction** — pull `engine`, `session_id`, `chat_id`,
-  `proc_returncode`, `peak_idle`, `tool_name` etc. from matching lines.
+  `proc_returncode`, `peak_idle_seconds`, `tool_name` etc. from matching lines.
 - **state files** — `active_progress.json`, `last_update_id.json`,
   `seen.json`, attestation marker files.
 - **Telegram chat history** for the 7 dev engine chats (5 supported + 2 deprecated) if the issue is
@@ -254,7 +256,7 @@ Before proposing a fix:
    debug directly on staging.
 5. **Draft the Verification Spec block** (see template in
    `.claude/commands/debug/output-template.md` — adapted from Scout's 12-hint
-   vocabulary but trimmed to Untether sources: `journalctl:event=<sig>`,
+   vocabulary but trimmed to Untether sources: `journalctl:<event.name>`,
    `gh_issues:label=<lbl>`, `pytest:tests/test_<X>.py::test_<Y>`,
    `attestation:integration-test-pass-${VERSION}.json`,
    `telegram_chat:<chat_id>`, `proc_diag:<field>`).
@@ -265,7 +267,7 @@ Read `.claude/commands/debug/step-fix.md` for the full checklist. Summary:
 1. Minimal code change in a `fix/<issue-N>-<slug>` branch.
 2. `uv run pytest tests/test_<area>.py -x` (targeted) → `uv run pytest` (full).
 3. `uv run ruff check src/` + `uv run ruff format src/ tests/`.
-4. CHANGELOG entry under the correct rc/version section with `[#N](https://github.com/littlebearapps/untether/issues/N)` link.
+4. CHANGELOG entry under the current `## vX.Y.Z (unreleased)` heading (rcs never get their own) with `[#N](https://github.com/littlebearapps/untether/issues/N)` link.
 5. Push feature branch. PR to `dev` (never to `master`).
 6. **Apply `needs-verification` label**; comment the Debug Report + Verification Spec on the issue; do **not** close.
 

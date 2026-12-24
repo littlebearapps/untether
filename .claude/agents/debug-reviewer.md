@@ -23,7 +23,7 @@ a change.
 Given a Debug Report / fix diff / batch-PR body, check:
 
 1. **Hypothesis is evidence-backed** — cause→effect is tied to a real signature
-   (a structlog `event=…`, a `file:line`, a repro), not a plausible guess. Prior
+   (a structlog event name, a `file:line`, a repro), not a plausible guess. Prior
    confidence stated; a pre-mortem present if it was <80%.
 2. **Root cause, not symptom** — the fix addresses the cause. Cross-check
    `.claude/commands/debug/systemic-patterns.md`: is this actually **by-design**

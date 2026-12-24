@@ -75,12 +75,12 @@ test: add cost tracker budget alert tests
 
 ```sh
 uv run pytest                           # run all tests
-uv run pytest tests/test_claude_control.py -x   # run specific test file
-uv run pytest -k "test_cost"            # run tests matching pattern
+uv run pytest tests/test_claude_control.py -x --no-cov   # run specific test file
+uv run pytest -k "test_cost" --no-cov   # run tests matching pattern
 uv run pytest --cov                     # run with coverage report
 ```
 
-**Coverage threshold**: 80% (enforced in `pyproject.toml`). New features should include tests.
+**Coverage threshold**: 80% (enforced in `pyproject.toml`). It applies to every run, so pass `--no-cov` when you run only some tests. New features should include tests.
 
 Key test patterns:
 

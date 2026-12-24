@@ -6,6 +6,13 @@ paths:
   - "src/untether/schemas/**"
   - "src/untether/antigravity/**"
   - "src/untether/utils/antigravity_*.py"
+  - "src/untether/events.py"
+  - "src/untether/model.py"
+  - "src/untether/live_sessions.py"
+  - "src/untether/session_quarantine.py"
+  - "src/untether/session_costs.py"
+  - "src/untether/utils/env_policy.py"
+  - "src/untether/utils/error_display.py"
   - "docs/reference/runners/**"
 ---
 
@@ -154,7 +161,7 @@ Do NOT construct `StartedEvent`, `ActionEvent`, `CompletedEvent` dataclasses dir
 
 ## RunContext trigger_source (#271)
 
-`RunContext` has a `trigger_source: str | None` field. Dispatchers set it to `"cron:<id>"` or `"webhook:<id>"`; `runner_bridge.handle_message` seeds `progress_tracker.meta["trigger"] = "<icon> <source>"`. Engine `StartedEvent.meta` merges over (not replaces) the trigger key via `ProgressTracker.note_event`. Runners themselves should NOT set `meta["trigger"]`; that's reserved for dispatchers.
+`RunContext` has a `trigger_source: str | None` field. Dispatchers set it to `"cron:<id>"`, `"webhook:<id>"`, `"at:<token>"` or `"loop:<token>"`; only cron and webhook runs are unattended, so ask `unattended_trigger(context)` (`context.py`), never `trigger_source is not None`. `runner_bridge.handle_message` seeds `progress_tracker.meta["trigger"] = "<icon> <source>"`. Engine `StartedEvent.meta` merges over (not replaces) the trigger key via `ProgressTracker.note_event`. Runners themselves should NOT set `meta["trigger"]`; that's reserved for dispatchers.
 
 ## Session locking
 
@@ -246,8 +253,8 @@ Reference: `docs/reference/runners/antigravity/`; protocol notes in the
 ## After changes
 
 ```bash
-uv run pytest tests/test_*_runner.py tests/test_claude_control.py -x
-uv run pytest tests/test_antigravity_*.py -x   # Antigravity changes (runner, gate, argv, scan)
+uv run pytest tests/test_*_runner.py tests/test_claude_control.py -x --no-cov
+uv run pytest tests/test_antigravity_*.py -x --no-cov   # Antigravity changes (runner, gate, argv, scan)
 ```
 
 If this change will be released, also run integration tests U1-U4, U6, U7 (all 5 supported engines) via `@untether_dev_bot`. See `docs/reference/integration-testing.md` — the "Changed area" table maps runner changes to required tests.

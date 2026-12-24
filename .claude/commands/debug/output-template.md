@@ -96,8 +96,8 @@ and the implication for this specific issue>
 
 #### Untether Verification Spec vocabulary
 
-- `journalctl:event=<event_name>` — absence/count of a specific structlog event in journalctl
-- `journalctl:level=error` — error-level lines in journalctl
+- `journalctl:<event.name>` — absence/count of a specific structlog event in journalctl
+- `journalctl:[error` — error-level lines in journalctl
 - `gh_issues:label=<label>` — count of issues with a label
 - `pytest:tests/test_<X>.py::test_<Y>` — specific pytest passes
 - `attestation:integration-test-pass-${VERSION}.json` — marker exists for VERSION
@@ -130,14 +130,13 @@ Open issues scanned: <count> | Log lines scanned: <approx count>
 |---|---|---|---|---|---|---|---|
 | 1 | critical | runner-subprocess | #N (name) | #547 | lba-1, mac | 12 | <one-liner> |
 | 2 | major | telegram-transport | novel | #555 | nsd | 4 | <one-liner> |
-| 3 | major | stall-liveness-watchdog | #7 (cron+plan-mode, by-design) | — | lba-1 | 8 | by-design — see systemic-patterns.md §7 |
 ... (cap at 25 rows)
 
 ## Candidates without an open issue (max 10)
 
 For each: signature, count, host(s), class, recommended action.
 
-1. `event=catalog_staleness.detected` (8× lba-1) — class: runner-subprocess (claude). Recommended: `/debug --issue <closest>` or `gh issue create` with body referencing MEMORY.md `project_*_upstream_bug.md` if applicable.
+1. `catalog_staleness.detected` (8× lba-1) — class: runner-subprocess (claude). Recommended: `/debug --issue <closest>` or `gh issue create` with body referencing MEMORY.md `project_*_upstream_bug.md` if applicable.
 2. ...
 
 ## By-design / suppressed (informational)

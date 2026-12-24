@@ -37,8 +37,9 @@ surface gaps; you **author nothing** and you **never drive the bot**.
    `engine:*`), Untether bugs distinguished from upstream engine quirks.
 5. **Attestation.** The marker was written **only on green**, via
    `scripts/run-integration-tests.sh` (not by hand), and binds commit SHA +
-   dev-bot identity + tiers + outcome + actor + timestamp. Writing it did **not**
-   invoke rollout.
+   dev-bot identity + tiers + outcome + actor + timestamp. That SHA is the commit the
+   dev bot ran, with no uncommitted source changes. Writing it did **not** invoke
+   rollout.
 6. **No authority escalation.** The run did not fix code, merge, tag, release, or
    roll the fleet.
 

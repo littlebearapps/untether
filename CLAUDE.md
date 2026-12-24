@@ -40,7 +40,7 @@ Telegram <-> TelegramPresenter <-> RunnerBridge <-> Runner (claude/codex/opencod
 - **TelegramPresenter** (`src/untether/telegram/bridge.py`) — progress, inline keyboards, answers
 - **Commands** (`src/untether/telegram/commands/`) — command/callback handlers
 - **Schemas** (`src/untether/schemas/`) — msgspec structs for JSONL; **Triggers** (`src/untether/triggers/`) — cron/webhooks
-- Config: `untether.toml` (with `watch_config = true` most sections hot-reload — off by default; `bot_token`, `chat_id`, `session_mode`, `topics`, `message_overflow` need a restart, as does turning `[triggers] enabled` on)
+- Config: `untether.toml` (with `watch_config = true` most sections hot-reload — off by default; `bot_token`, `chat_id`, `session_mode`, `topics`, `message_overflow` need a restart, as do turning `[triggers] enabled` on and a few others: `docs/reference/config.md` → "Hot-reload vs restart-required")
 
 ## Engine work is native-first (CRITICAL)
 
@@ -68,10 +68,11 @@ runner.** Security and doc-accuracy fixes still apply. Both are excluded from ev
   (#977, off by default: Workspace and Full access chat runs keep a warm process). Every value that reaches `agy`'s argv goes through
   `utils/antigravity_argv.py` (`--flag=value` only). Detail: the `antigravity-cli` skill.
 - **Codex app-server** (v0.36.2, #1112) is not a new engine: it stays the `codex` id, chosen per install by
-  `[engines.codex] transport = "exec" | "app-server"` (#962). Exec is the default; app-server adds approval cards and
-  tiers, plan mode, questions, steer, live sessions, native `/compact`, context % and cancel via `turn/interrupt`, and
-  runs read-only in projects Codex doesn't trust. App-server counts as native despite the CLI's Experimental label;
-  use `experimentalApi` fields only for plan mode (#965). See the exception in `.claude/rules/runner-development.md`.
+  `transport = "exec" | "app-server"` under `[engines.codex]` or `[codex]`, never both: the flat table is then ignored
+  (#962). Exec is the default; app-server adds approval cards and tiers, plan mode, questions,
+  steer, live sessions, native `/compact`, context % and cancel via `turn/interrupt`, and runs read-only in projects
+  Codex doesn't trust. App-server counts as native despite the CLI's Experimental label; use `experimentalApi`
+  fields only for plan mode (#965). See the exception in `.claude/rules/runner-development.md`.
 - Engine parity roadmap: v0.36.1 Antigravity (#558) and v0.36.2 Codex app-server (#1112) shipped; v0.36.3 is the
   security release; OpenCode ACP (#971–#974) and Antigravity ACP (#1481) follow in v0.36.4.
 - OpenCode support means the 1.x CLI (npm `opencode-ai`); 2.x (`@opencode/cli`) is refused before spawning (#970).
@@ -80,7 +81,7 @@ runner.** Security and doc-accuracy fixes still apply. Both are excluded from ev
 
 ```bash
 uv run pytest                                  # all tests (80% coverage gate)
-uv run pytest tests/test_claude_control.py -x  # one file
+uv run pytest tests/test_claude_control.py -x --no-cov  # one file (the coverage gate fails partial runs)
 uv run ruff format src/ tests/ && uv run ruff check src/ tests/   # CI checks formatting too
 uv lock --check                                # lockfile in sync
 python3 scripts/validate_release.py            # changelog/version validation
@@ -103,7 +104,7 @@ versions to PyPI. Third-party actions are pinned to SHAs.
 - **NEVER restart `untether.service` (staging) to test local code** — it runs a PyPI/TestPyPI wheel. Restart it only after
   `scripts/staging.sh install X.Y.ZrcN` or `pipx upgrade untether`.
 - **ALWAYS test via `untether-dev` / `@untether_dev_bot`.** Never test against staging.
-- Never `systemctl restart` Untether from inside an active Untether session — config hot-reloads, and the 120 s drain drops
+- Never `systemctl restart` Untether from inside an active Untether session — config hot-reloads, and the restart drain drops
   the final message.
 
 ## Release guard (CRITICAL)
@@ -139,7 +140,7 @@ versions to PyPI. Third-party actions are pinned to SHAs.
 
 Pre-1.0, a line with new features, a new engine or any `### breaking` entry ships as a **minor**; a fixes-only line is a
 patch (Nathan, 2026-12-11; precedent: the 0.35.5rc1–rc20 line shipped as **v0.36.0**, [#947](https://github.com/littlebearapps/untether/issues/947)).
-The v0.36.x line keeps patch numbers for milestones already planned (v0.36.3, v0.36.4); the rule applies from v0.37.0.
+The v0.36.x line keeps patch numbers for milestones already planned (v0.36.3, v0.36.4, v0.36.5); the rule applies from v0.37.0.
 
 **NEVER skip integration testing or the attestation gate.** Every bug fix / significant change needs a GitHub issue
 (labels `bug`/`enhancement`/`documentation`, `severity:*`, `priority: *`), linked from CHANGELOG as

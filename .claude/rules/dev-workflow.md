@@ -17,7 +17,8 @@ active session") lives in `CLAUDE.md`. Full workflow: `docs/reference/dev-instan
 ```bash
 scripts/staging.sh install X.Y.ZrcN && systemctl --user restart untether   # TestPyPI rc
 scripts/staging.sh reset && systemctl --user restart untether              # PyPI stable (or: pipx upgrade untether)
-scripts/staging.sh rollback && systemctl --user restart untether           # roll back
+scripts/staging.sh rollback && systemctl --user restart untether           # rc → latest PyPI stable only
+scripts/fleet-rollback.sh <known-good> --only lba-1                        # bad stable → an older version (restarts it too)
 ```
 
 `release-guard.sh` lets the `staging.sh install` line through and asks before any other non-dev Untether restart

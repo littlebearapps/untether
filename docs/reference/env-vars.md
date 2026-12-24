@@ -80,6 +80,7 @@ directory, written owner-only by systemd).
 | Variable | Description |
 |----------|-------------|
 | `PI_CODING_AGENT_DIR` | Override Pi agent session directory base path (default `~/.pi/agent`). |
+| `PI_CODING_AGENT_SESSION_DIR` | A second folder Pi keeps session files in. Untether reads it only to accept a `.jsonl` session file there when resuming; add it to `env_extra_allow` if Pi itself needs it. |
 | `GEMINI_API_KEY` | Antigravity CLI's API-key sign-in. Only used when agy's settings file also sets `"modelProvider": "gemini"`; `GOOGLE_API_KEY` is ignored by agy. `GOOGLE_GEMINI_BASE_URL` optionally overrides the endpoint. |
 | `AGY_ADC_AUTH` | Set to `true` for Antigravity CLI's Gemini Enterprise / Google Cloud sign-in (Application Default Credentials), with `GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_CLOUD_LOCATION`. |
 | `DBUS_SESSION_BUS_ADDRESS` | Lets Antigravity CLI reach a Linux desktop keyring holding a Google account sign-in, and Codex its keyring credential store. Passed to agy and Codex only. |
@@ -101,6 +102,7 @@ These variables are set (or removed) automatically by Untether in the engine sub
 | `CLAUDE_CODE_DISABLE_CRON` | Claude runner | Set to `1` (overriding any inherited value) when Untether resumes a session that may still hold a Claude Code scheduled task created by an earlier version (0.35.4, or 0.35.5rc19 and earlier), a `-p` chat or `[loop] own_schedule = false`, for up to 30 days (the CLI's resurrect window from 2.1.330, [#1376](https://github.com/littlebearapps/untether/issues/1376)), so the CLI can't restart that task. Logged as `claude.cron_suppressed` ([#926](https://github.com/littlebearapps/untether/issues/926)). Not set otherwise. |
 | `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_ENTRYPOINT` | Claude runner | **Removed** from the Claude subprocess environment when Untether inherits them (for example, when it is started from a Claude Code session's shell), so Claude Code treats the run as its own session and picks its own entrypoint ([#1124](https://github.com/littlebearapps/untether/issues/1124)). |
 | `ANTHROPIC_API_KEY` | Claude runner | **Removed** from the Claude subprocess environment unless `[claude] use_api_billing = true`, so Claude Code uses its subscription login. |
+| `UNTETHER_AGY_GATE`, `UNTETHER_AGY_GATE_SOCK`, `UNTETHER_AGY_GATE_TOKEN`, `UNTETHER_AGY_GATE_PY`, `UNTETHER_AGY_GATE_DEADLINE_S` | Antigravity runner | Connect Untether's agy plugin to the run (its marker, socket, one-run token, Python interpreter and answer deadline). Set for agy only, and only on a run that uses the plugin; any inherited value is removed first ([#980](https://github.com/littlebearapps/untether/issues/980)). Not set by hand. |
 | `NO_COLOR`, `CI` | Pi runner | Default to `1` so Pi's output carries no ANSI codes. A value already in Untether's environment wins. |
 
 !!! note "Not a security concern"
