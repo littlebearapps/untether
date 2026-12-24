@@ -83,7 +83,12 @@ async def drain_stderr(
     can never stop the drain."""
     try:
         async for line in iter_bytes_lines(stream):
-            text = line.decode("utf-8", errors="replace")
+            if isinstance(line, LongLine):
+                # A credential cut in half no longer looks like one, so
+                # redaction would miss it: keep none of the text.
+                text = f"[{line.size} bytes on one line, too long to read]"
+            else:
+                text = line.decode("utf-8", errors="replace")
             log_pipeline(
                 logger,
                 "subprocess.stderr",
