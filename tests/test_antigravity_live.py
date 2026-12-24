@@ -889,6 +889,36 @@ async def test_idle_process_that_dies_gives_the_died_notice(
 
 
 @pytest.mark.anyio
+async def test_refused_model_is_a_failed_start_not_a_crash_1770(
+    project: Path,  # noqa: F811
+    warm: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """agy answers an unknown model with an error result before its init line
+    and exits 1. A slow delivery of that error (a busy group) isn't a child
+    holding stdout either."""
+    monkeypatch.setenv(
+        "UNTETHER_FAKE_AGY_SCRIPT", str(FIXTURES / "invalid_model.script")
+    )
+    monkeypatch.setattr(AntigravityRunner, "_POST_EXIT_DRAIN_SECONDS", 0.2)
+    monkeypatch.setattr(AntigravityRunner, "_WATCHDOG_POLL_SECONDS", 0.05)
+    runner = _runner()
+    ends: list[CompletedEvent] = []
+    with structlog.testing.capture_logs() as logs, anyio.fail_after(20):
+        async for evt in runner.run("ONE", None):
+            if isinstance(evt, CompletedEvent):
+                ends.append(evt)
+                await anyio.sleep(1)
+    (done,) = ends
+    assert done.ok is False
+    (closed,) = _ev(logs, "antigravity.live_session.closed")
+    assert closed["reason"] == "start_failed" and closed["log_level"] == "info"
+    assert not _ev(logs, "antigravity.live_session.died_unexpectedly")
+    assert not _ev(logs, "subprocess.stdout_held_after_exit")
+    assert agy_live._ENTRIES == []
+
+
+@pytest.mark.anyio
 async def test_steers_not_run_are_reported_at_each_turn_end(tmp_path: Path) -> None:
     """977-2 only logged them at the next turn's start; now each warm turn's
     end hands their uuids to the listener (the bridge's "send it again"),

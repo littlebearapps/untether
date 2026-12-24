@@ -3131,15 +3131,26 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             tg.start_soon(agy_live.lifecycle, state)
             try:
                 async for raw_line in self.iter_json_lines(stdout):
-                    for evt in self._handle_jsonl_line(
+                    events = self._handle_jsonl_line(
                         raw_line=raw_line,
                         stream=stream,
                         state=state,
                         resume=resume,
                         logger=logger,
                         pid=pid,
-                    ):
+                    )
+                    # #1770: agy refused to start (an unknown model): an
+                    # error result, no init, exit 1. No session to keep.
+                    failed_start = state.t_init is None and any(
+                        isinstance(evt, CompletedEvent) and not evt.ok for evt in events
+                    )
+                    if failed_start:
+                        stream.followup_turns = False
+                        await self.close_warm(state, "start_failed")
+                    for evt in events:
                         yield evt
+                    if failed_start:
+                        break
             finally:
                 tg.cancel_scope.cancel()
         # Idle at EOF with no close asked for: agy died (#1001 notice).
