@@ -36,7 +36,7 @@ format. Built on [#766](https://github.com/littlebearapps/untether/pull/766) by
 
 | | |
 |---|---|
-| Tested against | agy **1.6.2** (fixtures captured on 1.3.1 to 1.3.5; the drift probes, gated tier included, pass on 1.6.2 (2026-12-23, [#1742](https://github.com/littlebearapps/untether/issues/1742)); file-tool names since 1.5, [#1272](https://github.com/littlebearapps/untether/issues/1272)) |
+| Tested against | agy **1.6.4** (fixtures captured on 1.3.1 to 1.3.5; the drift probes, gated tier included, pass on 1.6.4 (2026-12-24, [#1769](https://github.com/littlebearapps/untether/issues/1769)); file-tool names since 1.5, [#1272](https://github.com/littlebearapps/untether/issues/1272)) |
 | Minimum | agy **1.3.1**. An older agy is refused before anything starts: `🛑 Antigravity CLI <version> is older than 1.3.1, which this Untether version needs. Run agy update on the host, then retry.` |
 | Tested platform | Linux x86_64 with a file-stored sign-in token. macOS, Linux hosts with a desktop keyring, and ARM64 are untested |
 
@@ -1029,7 +1029,7 @@ publishes for that model:
 through; every other run keeps `--disable-slash-commands`.
 
 **Versions.** agy compacts headlessly from 1.3.5 to 1.5.18 (the last version seen doing it). From 1.5.25 on
-(checked on 1.5.25, 1.5.27, 1.6.1 and 1.6.2, the latest on 2026-12-23) agy's print mode no longer offers `/compact`, so
+(checked on 1.5.25, 1.5.27, 1.6.1, 1.6.2 and 1.6.4, the latest on 2026-12-24) agy's print mode no longer offers `/compact`, so
 Untether refuses it before starting anything (below, [#1472](https://github.com/littlebearapps/untether/issues/1472),
 [#1690](https://github.com/littlebearapps/untether/issues/1690)). 1.5.19 to 1.5.24 weren't checked; the `/help` probe
 decides for them. On those versions you can still compact natively:
@@ -1063,7 +1063,7 @@ unchanged.
   /new for a fresh conversation.` A failed result is an
   ordinary error.
 - **agy without a headless `/compact`** ([#1472](https://github.com/littlebearapps/untether/issues/1472)). agy
-  1.5.25 and later (1.6.2 included) hand `/compact` to the model as an ordinary prompt. So on an agy newer than
+  1.5.25 and later (1.6.4 included) hand `/compact` to the model as an ordinary prompt. So on an agy newer than
   1.5.18 (the last one seen compacting headlessly) Untether first asks agy which commands it answers in print mode (a zero-token
   `agy -p /help`, 10 second limit, remembered per agy binary) and sends `/compact` only if `compact` is listed.
   Otherwise nothing starts: `Compaction isn't available: this Antigravity CLI version doesn't offer /compact to
@@ -1219,7 +1219,7 @@ Turn the block off with `[progress] show_background_tasks = false`.
 
 The record required by `.claude/rules/runner-development.md` → "Native-first". Checked 2026-10-11 against agy 1.3.3
 (`--help`, `agy changelog`, the docs at antigravity.google, and live probes in a scratch repo under `$HOME`); later
-rows give their own version and date (latest: agy 1.6.2, 2026-12-23).
+rows give their own version and date (latest: agy 1.6.4, 2026-12-24).
 
 | Untether feature | Native route used | What was checked and ruled out |
 |---|---|---|
@@ -1253,6 +1253,7 @@ rows give their own version and date (latest: agy 1.6.2, 2026-12-23).
 | agy 1.5.25 (self-updated 2026-12-05, [#1476](https://github.com/littlebearapps/untether/issues/1476)) | — (gate hook command changed, plugin version 3) | `PreToolUse` hooks fail open on execution errors (row above). Every earlier install reads as "not current": Ask me refuses until `untether agy-gate install` is run again. Checked 2026-12-06 |
 | agy 1.6.1 subagents can't ask questions ([#1698](https://github.com/littlebearapps/untether/issues/1698)) | — (agy's change; nothing to intercept) | A subagent's tools were `read_file, write_file, edit_file, run_command, manage_task, search_web, schedule, define_subagent, invoke_subagent, manage_subagents, send_message, run_workflow, swarm`, with no `ask_question` (two live runs on 1.6.1, 2026-12-21; the list is the child's own report). It had the tool on 1.5.x (AG-58b passed). The gate still answers a subagent's question if a later agy brings it back. The full review of 1.5.19 to 1.6.2 is the next row |
 | agy 1.5.19 to 1.6.2 ([#1742](https://github.com/littlebearapps/untether/issues/1742)) | — (no change needed) | `agy changelog` read for every release in the range; the CLI drift suite, gated tier included, is green on 1.6.2 and `PROBED_CLI_VERSION` is 1.6.2. The breaking entries already had their own fixes: unknown `--conversation` ids error (1.5.20), hooks fail open and headless `/compact` is gone (1.5.25), subagents can't ask (1.6.0). Others that touch Untether: `accept-edits` no longer skips agy's own protection of `.env`, `.git`, `.vscode` and `~/.gemini` (1.5.24), so a Workspace run can refuse more; a hook `deny` now also holds for tools without a static permission (1.5.27); a hook that exits 0 without a `decision` means "allow, with agy's normal checks" (1.5.30), and Untether's hook always prints one when it decides. The Workspace agent on 1.6.2 named `read_file`, `write_file`, `edit_file`, `ask_question` and `manage_task` as its tools (its own report), so there is still no list or search tool. Checked 2026-12-23 |
+| agy 1.6.3 and 1.6.4 ([#1769](https://github.com/littlebearapps/untether/issues/1769)) | — (no change needed) | `agy changelog` read for both; the CLI drift suite, gated tier included, is green on 1.6.4 and `PROBED_CLI_VERSION` is 1.6.4. `--dangerously-skip-permissions` can no longer win a startup race against a Gemini Enterprise admin's controls (1.6.3): only a host with such a policy sees a difference, and there Full access and Ask me may now be refused more, never less. 1.6.4 also shows an `ask_question` that a `PreToolUse` hook allowed (it used to hang); Untether's gate answers that tool itself, so nothing changes. `run_command` now always accepts `NotificationTimeoutSeconds`; a plain command on 1.6.4 didn't send it, and an Ask me card that has it shows it as an extra argument. Subagents nest 5 deep instead of 10, and headless runs can be hidden from `/resume` in agy's terminal (`showHeadlessSessions`, shown by default); `--conversation <id>` still opens them. Not tried: a host with an admin policy. Checked 2026-12-24 |
 | Keeping the run's token from the commands agy runs (security review 3 L1) | — (**gap**) | agy 1.3.4 has no flag or setting to drop variables from a tool's environment (`--help`, `--sandbox` only restricts the terminal). Probed 2026-10-13: a `run_command` is a direct child of agy and sees the `UNTETHER_AGY_GATE*` variables, exactly as a hook does. Untether instead checks the connecting process (below agy's pid, the hook's exact command line); the residual is in [Security](../../../how-to/security.md#antigravity-telegram-questions-and-steer) |
 | Search arguments as flags (security review 3 M4) | Native: agy 1.3.4 runs `git grep --untracked --no-recurse-submodules --fixed-strings -l -- <Query> <Includes…>` in a git repo and searches itself elsewhere; `find_by_name` searches itself. A `Query` of `--pre=<script>`, an `Includes` of `--pre=…`, a `Pattern` / `Excludes` of `--exec=…` ran nothing | Untether still refuses the safe list to any `grep_search` / `find_by_name` value starting with `-` (another version or backend could read it as a flag). Probed 2026-10-13, agy 1.3.4 (argv-logging `git` / `rg` / `find` shims on `PATH`; the Workspace agent — the default agent offers neither tool to the model in print mode) |
 | Installing the gate's hooks | `agy plugin validate` / `install` / `uninstall` (R3-1) | A hand-dropped folder is loaded but not listed by `agy plugin list` and can't be enabled or disabled (P-H0) |

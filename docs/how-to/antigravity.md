@@ -19,7 +19,7 @@ flags and sessions, and a Gemini CLI setup doesn't carry over.
 | Permission modes | Workspace (default), Plan first, Ask me, Full access. Full access applies only when you choose it (in `/config`, `[antigravity] permission_mode` or a cron's own setting) |
 | Approval buttons (Ask me), question buttons, `/steer` | Yes, with [Untether's agy plugin](#telegram-questions-and-steer) installed on the host |
 | `/usage` | agy's quota groups and AI credits, at no token cost |
-| `/compact` | agy 1.3.5 to 1.5.18 only: agy's own compaction of the chat's conversation. From agy 1.5.25 on (1.6.2 included) agy doesn't offer it headless, so Untether says so and starts nothing ([what to do instead](#compact-the-conversation)). No other agy slash command is passed through |
+| `/compact` | agy 1.3.5 to 1.5.18 only: agy's own compaction of the chat's conversation. From agy 1.5.25 on (1.6.4 included) agy doesn't offer it headless, so Untether says so and starts nothing ([what to do instead](#compact-the-conversation)). No other agy slash command is passed through |
 | Cost | Tokens only, no dollar figure, so `[cost_budget]` never trips |
 | Live sessions | Opt-in (`live_sessions = true`, off by default): Workspace and Full access chats keep agy running between messages. See [Live sessions](#live-sessions) |
 
@@ -27,7 +27,7 @@ flags and sessions, and a Gemini CLI setup doesn't carry over.
 
 You need:
 
-- **agy 1.3.1 or newer** on the machine that runs Untether (tested on 1.6.2). An older agy is refused before
+- **agy 1.3.1 or newer** on the machine that runs Untether (tested on 1.6.4). An older agy is refused before
   anything starts. agy updates itself; `agy update` forces it.
 - **agy signed in** on that machine. Untether never signs in for you.
 - **A project** for the chat. Antigravity edits files where it runs, so Untether won't run it in a chat with no
@@ -390,7 +390,7 @@ still reaches the model as text) and answers
 so there is no token figure: the `~N% ctx` on your next message shows the drop. `/compact <message>` compacts and
 then answers the message, under a `🗜️ Context compacted.` line.
 
-- agy 1.5.25 and later (checked up to 1.6.2) don't offer `/compact` headless. Untether checks first, at no token
+- agy 1.5.25 and later (checked up to 1.6.4) don't offer `/compact` headless. Untether checks first, at no token
   cost, and if it isn't offered replies `Compaction isn't available: …`, starts nothing and keeps the conversation.
   What you can do instead, all native to agy:
   - nothing: agy still compacts long conversations on its own, and each compaction is counted in the status line

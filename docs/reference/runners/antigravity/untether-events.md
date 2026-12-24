@@ -74,7 +74,7 @@ These yield a single `CompletedEvent(ok=False)` and keep the chat's saved sessio
 | `unsupported_version` | agy is older than 1.3.1 |
 | `continue_unresolved` | `/continue` found no conversation for this exact project directory, its latest one has also been run from another folder, or agy's record of recent conversations couldn't be read ([#1039](https://github.com/littlebearapps/untether/issues/1039)) |
 | `compact_no_conversation` | `/compact` in a chat with no Antigravity conversation yet (or after `/new`): nothing to compact ([#1114](https://github.com/littlebearapps/untether/issues/1114)) |
-| `compact_unavailable` | `/compact` on an agy newer than 1.5.18 whose `-p /help` doesn't list `compact` (agy 1.5.25 and later, 1.6.2 included, hand it to the model; [#1690](https://github.com/littlebearapps/untether/issues/1690)): `Compaction isn't available: …`, a plain reply ([#1472](https://github.com/littlebearapps/untether/issues/1472)) |
+| `compact_unavailable` | `/compact` on an agy newer than 1.5.18 whose `-p /help` doesn't list `compact` (agy 1.5.25 and later, 1.6.4 included, hand it to the model; [#1690](https://github.com/littlebearapps/untether/issues/1690)): `Compaction isn't available: …`, a plain reply ([#1472](https://github.com/littlebearapps/untether/issues/1472)) |
 | `config_changed` | Unattended run, and the project's agy config differs from what an attended run last showed |
 | `config_unchecked` | Unattended run, and that config couldn't be checked |
 | `agy_always_proceed` | Workspace run, and agy's own settings report a `toolPermission` other than `request-review` / `strict` |

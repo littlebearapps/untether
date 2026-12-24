@@ -537,8 +537,8 @@ _AGY_ENV_EXTRAS: tuple[str, ...] = (
 
 _MIN_AGY_VERSION: tuple[int, ...] = (1, 3, 1)
 # The newest agy the fixtures and drift notes were checked against (#1091,
-# #1156, #1160, #1209, #1272, #977, #1742).
-PROBED_CLI_VERSION = "1.6.2"
+# #1156, #1160, #1209, #1272, #977, #1742, #1769).
+PROBED_CLI_VERSION = "1.6.4"
 # #1472: the last agy seen compacting on a headless ``/compact`` (0.36.2rc6);
 # 1.5.25 hands it to the model instead.
 _LAST_HEADLESS_COMPACT_VERSION: tuple[int, ...] = (1, 5, 18)
