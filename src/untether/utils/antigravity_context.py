@@ -7,9 +7,10 @@ window, and ``/context`` is refused in print mode. See the register in
 reports a window in the stream.
 
 The figures are the input limits on Google's own model pages, read
-2026-10-12. They are the **published** windows: no Google page states the
-window Antigravity itself applies, and agy compacts on its own schedule, so
-a percentage of these can read low.
+2026-10-12. For every model agy 1.6.4 lists they match the
+``context_window_size`` its terminal UI gives a status-line script (read
+2026-12-24, #1749; not available in print mode). agy compacts on its own
+schedule, so a percentage of these can read low.
 """
 
 from __future__ import annotations
@@ -40,6 +41,11 @@ AGY_CONTEXT_WINDOWS: dict[str, int] = {
     "gemini-4-neon": _GEMINI_WINDOW,
     "gemini-4-carbon": _GEMINI_WINDOW,
     "gemini-4-hydrogen": _GEMINI_WINDOW,
+    # #1749: agy 1.6.4's own ``context_window_size``. Google's Antigravity
+    # models page says "up to 512K" for Helium and Neon; agy's figure wins.
+    "gemini-helium": _GEMINI_WINDOW,
+    "gemini-pro-orchestrator": _GEMINI_WINDOW,
+    "gemini-pro-orchestrator-neon": _GEMINI_WINDOW,
 }
 
 # agy's ids can carry the effort as a suffix (``gemini-3.8-flash-low``).

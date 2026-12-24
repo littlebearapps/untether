@@ -120,6 +120,11 @@ def _init(model: str | None) -> str:
         ("gemini-4-carbon-medium", 1_048_576),
         ("gemini-4-hydrogen-low", 1_048_576),
         ("gemini-4-hydrogen", 1_048_576),
+        # #1749: agy 1.6.4 reports these itself (its status-line JSON).
+        ("gemini-helium", 1_048_576),
+        ("gemini-helium-xhigh", 1_048_576),
+        ("gemini-pro-orchestrator", 1_048_576),
+        ("gemini-pro-orchestrator-neon", 1_048_576),
     ],
 )
 def test_seeded_windows_by_agy_model_id(model: str, window: int) -> None:
@@ -138,6 +143,9 @@ def test_seed_holds_only_the_verified_models() -> None:
         "gemini-4-neon",
         "gemini-4-carbon",
         "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-neon",
     }
 
 
@@ -149,7 +157,7 @@ def test_seed_holds_only_the_verified_models() -> None:
         "gemini-4.0-flash",
         # Not in agy 1.5.25's list, and its window isn't on Google's pages.
         "gemini-4-argon-high",
-        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-carbon",
         "gemini-3.8-flash-preview",
         "gemini-3.1-pro-preview",
         "claude-opus-4-6",
