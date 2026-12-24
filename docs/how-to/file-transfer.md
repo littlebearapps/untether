@@ -123,7 +123,7 @@ Outbox delivery is enabled by default when file transfer is enabled:
     outbox_dir = ".untether-outbox"  # relative to project root
     outbox_max_files = 10            # max files per run (1–50)
     outbox_cleanup = true            # delete sent files after delivery
-    outbox_stale_policy = "archive"  # "send" = also send older leftovers (old behaviour)
+    outbox_stale_policy = "archive"  # only for runs without their own folder, see below
     ```
 
 All `outbox_*` settings hot-reload with `watch_config = true` — they're read again for every delivery. Turning `files.enabled` on for the first time still needs a restart.
@@ -142,10 +142,12 @@ Files written straight into `.untether-outbox/` (or another run's folder) are no
 
 If you set your own `[preamble] text`, each mention of your `outbox_dir` in it (`.untether-outbox` unless you changed it) is replaced with the run's folder. A run whose preamble doesn't name a folder — the preamble turned off, a custom text that doesn't mention the outbox, or a turn that skips the preamble such as a Codex plan turn — delivers the flat `.untether-outbox/` as before, without the isolation between runs; it never sends, zips or archives another run's `run-*` folder.
 
+`outbox_stale_policy` only matters for those flat runs, because a run's own folder starts empty ([#1772](https://github.com/littlebearapps/untether/issues/1772)). Files already in `.untether-outbox/` when a flat run starts are moved once to `.untether-outbox/.skipped/` and listed in a `📎 N older files were already in …` notice (`"archive"`, the default), or sent with its answer (`"send"`).
+
 When the run finishes successfully, Untether:
 
 1. Scans the run's folder for files (flat scan, no subdirectories)
-2. Keeps only the files written or copied into it **during this run** (#924) — judged by the later of the file's modification and status-change times, so `mv` and `cp -p` still count. Anything older is moved once to the folder's `.skipped/` and listed in a single `📎 N older files were already in …` notice instead of being sent
+2. Keeps only the files written or copied into it **during this run** (#924) — judged by the later of the file's modification and status-change times, so `mv` and `cp -p` still count
 3. Validates each file against deny globs, size limits, and path traversal rules
 4. Sends valid files as Telegram documents with `📎 filename (size)` captions. Every file arrives as the original file, whatever its type: a `.webp` image is no longer turned into a sticker, so you can open it full-size and save it
 5. Cleans up — deletes sent files and removes the run's folder once it's empty (and `.untether-outbox/` once no run folder is left)
@@ -153,7 +155,7 @@ When the run finishes successfully, Untether:
 Files are sent in alphabetical order, one at a time, immediately after the agent's text response. In a live Claude session, "this run" starts when the session started, so a background task's file that a later wake turn reports is still delivered.
 
 !!! tip "Getting older files back"
-    Files Untether moves aside go to a `.skipped/` folder inside that run's folder; the notice names it, and `/file get <that path>` sends them as one zip. To have an agent re-send an older file, ask it to copy the file into the outbox again.
+    Files Untether moves aside (over the file count, for example) go to a `.skipped/` folder inside that run's folder; the notice names it, and `/file get <that path>` sends them as one zip. To have an agent re-send an older file, ask it to copy the file into the outbox again.
 
 ### Security
 
@@ -165,7 +167,7 @@ Outbox delivery reuses the same security rules as `/file get`:
 - **Read once** — each file is read once through a descriptor that refuses links, pipes and anything over the size cap, so a file swapped after the scan is skipped (`changed after the scan`) rather than read; bidi and control characters in a file name show as `�` in the caption, document name and notice ([#1593](https://github.com/littlebearapps/untether/issues/1593))
 - **Outbox location** — `outbox_dir` must be a relative path without `..`; an outbox that resolves outside the project (for example a symlinked `.untether-outbox`) is never scanned or archived (#924)
 - **Empty files** — zero-byte files are skipped too
-- **Older files** — files left in the outbox by earlier sessions (or by agents running outside Untether) are never attached to an unrelated answer; they're moved to the run folder's `.skipped/` with one notice (#924). Set `outbox_stale_policy = "send"` to restore the old send-everything behaviour
+- **Older files** — files left in the outbox by earlier sessions (or by agents running outside Untether) are never attached to an unrelated answer (#924). They stay where they are; only a run without its own folder moves or sends them (`outbox_stale_policy`, above)
 - **File count** — capped at `outbox_max_files` per delivery (default 10); extra files are listed in a notice and moved to the run folder's `.skipped/` rather than being sent with a later run
 - **One folder per run** — concurrent runs on one project (another chat, a topic, a cron or webhook) each deliver only their own folder ([#1594](https://github.com/littlebearapps/untether/issues/1594)). A failed run's folder is left in place (`/file get` it if you need the files) until it's a week old: when a run ends, run folders not modified for 7 days are removed, `.skipped/` archives included (only with `outbox_cleanup = true`)
 - **Auto-cleanup** — sent files are deleted after delivery by default, preventing sensitive data accumulation

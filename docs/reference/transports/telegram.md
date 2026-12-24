@@ -520,9 +520,11 @@ deny_globs = [
   the preamble, [#1594](https://github.com/littlebearapps/untether/issues/1594);
   up to `outbox_max_files` = 10) are sent as documents. Symlinks, deny-globbed and oversized files are skipped and, with
   `outbox_notify_skipped = true` (default), reported in the chat. Only entries
-  written or copied in during the run are sent (#924); older leftovers and
-  files over the cap are moved to the run folder's `.skipped/` with one notice
-  (`outbox_stale_policy = "send"` restores the old behaviour).
+  written or copied in during the run are sent (#924); files over the cap are
+  moved to the run folder's `.skipped/` with one notice. A run whose preamble
+  names no folder delivers the flat `outbox_dir`; there, older files are moved
+  to its `.skipped/`, or sent with `outbox_stale_policy = "send"`
+  ([#1772](https://github.com/littlebearapps/untether/issues/1772)).
   `outbox_deliver_directories = "zip"` bundles a directory's deliverable
   members into one `.zip`, never following symlinks and pruning deny-globbed
   subdirectories. Outbox files, `/file get` and command attachments are sent

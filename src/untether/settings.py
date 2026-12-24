@@ -136,6 +136,8 @@ class TelegramFilesSettings(_SettingsModel):
     # run (``max(mtime, ctime)`` ≥ the run's start, 5 s grace). "archive"
     # (default) moves older leftovers once to ``<outbox>/.skipped/`` with one
     # notice; "send" is the legacy deliver-everything behaviour (kill switch).
+    # Since #1594 a run's own folder starts empty, so this only matters for a
+    # run that delivers the flat outbox (its preamble names no folder, #1772).
     # Hot-reloads (read per delivery); not in RESTART_REQUIRED_FIELDS.
     outbox_stale_policy: Literal["archive", "send"] = "archive"
 
