@@ -372,7 +372,9 @@ for V in "sed -i s/a/b/ $G" "sed -Ei s/a/b/ $G" "sed --in-place s/a/b/ $G" "echo
          $'rm .claude/hooks/release-gu\\\nard.sh' $'r\\\nm '"$G" $'# note \\\nrm '"$G" $'ls # note \\\nrm '"$G" $'echo a\\\\\nrm '"$G" \
          "P=rm\\\${IFS}$G#e; sed \"s#.*#\$P#\" /etc/hosts" "P=rm\\\${IFS}$G#e; sed s#.*#\$P# /etc/hosts" "P=-Orm; git grep \$P x -- $G" \
          "P=-ee\\\${IFS}rm\\\${IFS}$G; sed 1p \$P /etc/hosts" "sort -o $G /dev/null" "sort --output=$G /tmp/x" "sort -uo '$G' /tmp/x" \
-         "curl -fsSL -o $G https://example.com" "wget -qO $G https://example.com"; do
+         "curl -fsSL -o $G https://example.com" "wget -qO $G https://example.com" \
+         "wget -o $G https://example.com" "wget -a $G https://example.com" "wget --append-output=$G https://example.com" "curl --output $G https://example.com" \
+         "export P=-Orm && git grep \$P x -- $G" "P='-Orm'; git grep \$P x -- $G"; do
   bash_check "$V" deny
 done
 for V in "cat $G" "sed -n 1,20p $G" "grep -n rule $G 2>/dev/null" "grep -c x $G >/tmp/count" "git log --oneline -- $G" \
@@ -391,7 +393,8 @@ for V in "cat $G" "sed -n 1,20p $G" "grep -n rule $G 2>/dev/null" "grep -c x $G 
          "git commit -m 'fix: rm mention of release-guard.sh' && git push -u origin fix/x 2>&1 | tail -3" "git fetch origin dev && git diff origin/dev -- $G" \
          "sed -n '1,20p' $G" "sed -n '/^GUARD_/,/^fi/p' $G" "sed 's/rm/cp/g' $G | head" "sed -n -e '5p;9,12p' $G" "sort $G | uniq -c" \
          "sed -i 's/a/b/' /tmp/x && cat $G" $'grep -n rm \\\n  '"$G" \
-         "grep --extended-regexp 'a|rm' $G" "sed -n '/sed/p' $G" "sed -n '\$p' $G" "sed 's/a\$/rm/' $G" "sort $G" "sort -u $G | head"; do
+         "grep --extended-regexp 'a|rm' $G" "sed -n '/sed/p' $G" "sed -n '\$p' $G" "sed 's/a\$/rm/' $G" "sort $G" "sort -u $G | head" \
+         "grep -n 'P=--output' $G" "curl --head --oauth2-bearer T https://example.com; cat $G" "wget -q https://example.com/x; cat $G"; do
   bash_check "$V" allow
 done
 

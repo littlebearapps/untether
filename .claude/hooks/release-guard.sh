@@ -555,7 +555,7 @@ fi
 # aren't a guard. Anything else (a shell, an interpreter, any wrapper, a command
 # substitution) fails closed, whatever its quoted text says.
 GUARD_DIR_VERBS='(?<![\w-])(?:rm|rmdir|mv|chmod|chown|shred|truncate)(?![\w-])|\bgit\s(?:.*\s)?(?:checkout|restore)(?![\w-])|\bfind\s.*\s-delete\b'
-GUARD_VERBS="${GUARD_DIR_VERBS}"'|(?<![\w-])(?:cp|install|dd|tee|unlink|ln|rsync|touch|sponge|patch|n?vim?|nano|emacs|ed)(?![\w-])|\bsed\s(?:.*\s)?(?:-[a-zA-Z]*i|--in-place)|awk\s(?:.*\s)?-i\s*inplace|\bgit\s(?:.*\s)?apply(?![\w-])|(?<![\w-])uniq\s+(?:-\S+\s+)*[^\s;&|>-][^\s;&|]*\s+[^\s;&|>-]|(?<![\w-])(?:(?:sort|curl)\s(?:[^;&|]*\s)?(?:-[a-zA-Z]*o|--o)|wget\s(?:[^;&|]*\s)?(?:-[a-zA-Z]*O|--output-d))'
+GUARD_VERBS="${GUARD_DIR_VERBS}"'|(?<![\w-])(?:cp|install|dd|tee|unlink|ln|rsync|touch|sponge|patch|n?vim?|nano|emacs|ed)(?![\w-])|\bsed\s(?:.*\s)?(?:-[a-zA-Z]*i|--in-place)|awk\s(?:.*\s)?-i\s*inplace|\bgit\s(?:.*\s)?apply(?![\w-])|(?<![\w-])uniq\s+(?:-\S+\s+)*[^\s;&|>-][^\s;&|]*\s+[^\s;&|>-]|(?<![\w-])(?:sort\s(?:[^;&|]*\s)?(?:-[a-zA-Z]*o|--o)|curl\s(?:[^;&|]*\s)?(?:-[a-zA-Z#]*o|--o(?!a))|wget\s(?:[^;&|]*\s)?(?:-[a-zA-OQ-Z]*[Oao]|--(?:output-|append-)))'
 GUARD_CODE='(?<![\w-])(?:python[\d.]*|node|deno|bun|ruby|perl|php)(?![\w-])|>'
 GUARD_LEAD='^\s*(?:(?:do|then|else|if|elif|while|until|!|time|[({])\s+|[({])*(?:direnv\s+exec\s+\.\s+)?'
 GUARD_GIT='git\s+(?:(?:-C\s+[^\s-]\S*|--no-pager)\s+)*'
@@ -563,6 +563,7 @@ GUARD_NET_OPT='(?:-[ufpqv]+|--(?:set-upstream|force|force-with-lease|prune|tags|
 GUARD_READER="${GUARD_LEAD}(?:\$|#|done\\b|fi\\b|esac\\b|[)}]|\\w+=[^\\s\"]*\\s*\$|uniq(?:\\s+-[a-zA-Z]+)*\\s*(?:\$|\\d?>)|(?:/usr)?(?:/bin/)?(?:[ef]?grep|rg|cat|head|tail|wc|ls|diff|cmp|stat|file|sha256sum|md5sum|jq|tr|cut|echo|printf|cd|pwd|true|false|test|\\[|sleep|date|basename|dirname|realpath)(?=\\s|\$)|${GUARD_GIT}(?:log|diff|show|status|blame|grep|add|commit|branch|rev-parse|ls-files)(?=\\s|\$)|${GUARD_GIT}(?:push|fetch)(?:\\s+(?:${GUARD_NET_OPT}|\\d?>\\S*|(?!\\S*::)[\\w.][\\w./:@+-]*))*\\s*\$|gh\\s+(?:issue|pr)\\s+(?:create|comment|view|list|edit|checks|diff|close|reopen)(?=\\s|\$))"
 GUARD_WRITER="${GUARD_LEAD}(?:(?:/usr)?(?:/bin/)?(?:rm|rmdir|mv|cp|mkdir|touch|tee|chmod|ln|sed)(?=\\s|\$)|${GUARD_GIT}(?:checkout|switch|restore|apply)(?=\\s|\$))"
 # Options that make a reader run a program or write a file; git takes them shortened.
+GUARD_ASSIGN="${GUARD_LEAD}(?:(?:export|declare|typeset|local|readonly|env)\\s+(?:-\\S+\\s+)*)?(?:\\w+=\\S*\\s+)*\\w+="
 GUARD_READER_OPT='(?:--(?:pre(?!t)|hostname-bin|outp|ext(?!e)|textc|open-)|-[a-zEFHILPW]*O)'
 # sed programs that only print, delete or substitute (no e, w, r or script file),
 # with nothing in them for the shell to expand.
@@ -596,9 +597,11 @@ if [ "$GUARD_NAMED" = true ] || ours_in "$GUARD_RAW" "$GUARD_DIR_RE" || ours_in 
   GUARD_HIT=false
   GUARD_UNKNOWN=false
   if grep -qP -- '\$\(|`|[<>]\(' <<< "$GUARD_TEXT"; then GUARD_UNKNOWN=true; fi
-  # A quoted option is blanked in GUARD_TEXT, and a variable can hold one, so look for it in the raw text.
-  if [ "$GUARD_NAMED" = true ] && grep -qP -- "[\"'\\\\=]${GUARD_READER_OPT}" <<< "$GUARD_RAW"; then GUARD_HIT=true; fi
+  # A quoted option is blanked in GUARD_TEXT, so look for it in the raw text.
+  if [ "$GUARD_NAMED" = true ] && grep -qP -- "[\"'\\\\]${GUARD_READER_OPT}" <<< "$GUARD_RAW"; then GUARD_HIT=true; fi
   while IFS= read -r SEG; do
+    # A variable can hold one too.
+    if [ "$GUARD_NAMED" = true ] && grep -qP -- "${GUARD_ASSIGN}${GUARD_READER_OPT}" <<< "$SEG"; then GUARD_HIT=true; fi
     if grep -qP -- "$GUARD_READER" <<< "$SEG"; then
       if grep -qP -- "\\s${GUARD_READER_OPT}" <<< "$SEG" && { [ "$GUARD_NAMED" = true ] || ours_in "$SEG" "$GUARD_DIR_RE"; }; then GUARD_HIT=true; fi
     elif grep -qP -- "$GUARD_WRITER" <<< "$SEG"; then
