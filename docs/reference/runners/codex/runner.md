@@ -225,7 +225,9 @@ App-server only; exec is unchanged. Kill switches: `[watchdog] live_sessions = f
   registry entry is the run's own state in `_RUNS_BY_THREAD`. A follow-up (queue mode, or a steer while idle) goes in as
   a new `turn/start` carrying only `threadId`, `input` and `clientUserMessageId` (never a sandbox), and is delivered as
   a follow-up turn with its own progress message and final (`codex.live_session.injected`,
-  `turn_started reason=followup`). A turn Codex starts by itself is `reason=unknown`. Writable tiers re-read
+  `turn_started reason=followup`). A turn Codex starts by itself (a goal) is `reason=unknown`: headed
+  "🔔 Codex continued" and sent as a reply to the turn before it (`detail.origin_turn`,
+  [#1791](https://github.com/littlebearapps/untether/issues/1791)). Writable tiers re-read
   `config/read` before each follow-up and close on a trust, sandbox or model change (`trust_changed`).
 - **Closing.** See the idle-close row below. Every close logs `codex.live_session.stdin_closed reason=…` then
   `codex.live_session.closed quarantined=False`; the next message resumes the thread (`thread/resume`). A process that

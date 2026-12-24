@@ -269,6 +269,7 @@ async def test_both_answers_reach_the_chat(tmp_path: Path) -> None:
     assert len(finals) == 2 and "ONE" in finals[0] and "TWO" in finals[1]
     # Each final shows its own turn's tokens, not the thread's running total.
     assert "36.2k/20" in finals[0] and "35.7k/30" in finals[1]
+    assert "Codex continued" in finals[1]  # #1791
     second = next(c for c in transport.send_calls if "TWO" in c["message"].text)
     assert second["options"].reply_to.message_id == 10
     assert second["options"].notify is True

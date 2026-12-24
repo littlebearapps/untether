@@ -2805,6 +2805,11 @@ class CodexAppServerRunner(CodexRunner):
                 turn=state.completed_turns + 1,
                 reason=reason,  # type: ignore[arg-type]
                 command_uuid=command_uuid,
+                # #1791: Codex's own turn (a goal) goes on from the turn before
+                # it, so it replies to that turn's message.
+                detail={"origin_turn": state.completed_turns}
+                if reason == "unknown"
+                else None,
                 started_ago_s=started_ago_s,
             )
         ]

@@ -7120,7 +7120,6 @@ _TURN_HEADERS: dict[str, str] = {
     # #812: an asyncRewake hook's findings (e.g. security-guidance's commit
     # review). Always pushed, never folded (D-4 — see FOLDABLE_REASONS).
     "hook_rewake": "\N{HOOK} Hook feedback",
-    "unknown": "\N{BELL} Claude continued",
 }
 # Reasons whose final is pushed (the user is waiting for it); Monitor ticks
 # can be many per minute, so they arrive silently (#776 D-6).
@@ -7405,7 +7404,9 @@ def _turn_header(evt: TurnEvent) -> str | None:
 def _turn_title(evt: TurnEvent) -> str | None:
     if evt.reason == "followup":
         return None
-    base = _TURN_HEADERS.get(evt.reason, _TURN_HEADERS["unknown"])
+    base = _TURN_HEADERS.get(
+        evt.reason, f"\N{BELL} {evt.engine.capitalize()} continued"
+    )
     tasks = [t for t in (evt.detail or {}).get("tasks", []) if isinstance(t, str)]
     if evt.reason == "hook_rewake":
         hook_event = (evt.detail or {}).get("hook_event")
