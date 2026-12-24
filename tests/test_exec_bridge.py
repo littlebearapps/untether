@@ -8019,6 +8019,55 @@ async def test_1801_auto_continue_sends_each_file_once_and_keeps_it_if_asked(
 
 
 @pytest.mark.anyio
+async def test_1801_empty_resume_does_not_resend_a_live_turns_files(
+    tmp_path, quarantine_store
+) -> None:
+    """A live run sends its files as soon as its turn ends. If that turn was
+    an empty resume, the automatic retry knows they were already sent."""
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from untether.runner import JsonlStreamState, publish_run_stream
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    class _LiveEmptyThenAnswerRunner(_EmptyThenAnswerRunner):
+        async def run(self, prompt, resume):
+            if not self.calls:
+                stream = JsonlStreamState(expected_session=None)
+                stream.engine_state = SimpleNamespace(live_mode=True)
+                publish_run_stream(stream, None)
+            async for evt in super().run(prompt, resume):
+                yield evt
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    for name in ("a.md", "b.md"):
+        (outbox / name).write_text(name, encoding="utf-8")
+    send_file = AsyncMock()
+    runner = _LiveEmptyThenAnswerRunner()
+    cfg = _outbox_cfg(
+        FakeTransport(), send_file, outbox_cleanup=False, outbox_max_files=1
+    )
+    token = set_run_base_dir(tmp_path)
+    try:
+        with anyio.fail_after(10):
+            await handle_message(
+                cfg,
+                runner=runner,
+                incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+                resume_token=ResumeToken(engine=CODEX_ENGINE, value="sess-596"),
+                outbox_since=time.time() - 60,
+            )
+    finally:
+        reset_run_base_dir(token)
+
+    assert len(runner.calls) == 2
+    # b.md was over the first delivery's limit, so the retry still sends it.
+    assert [c.args[2] for c in send_file.call_args_list] == ["a.md", "b.md"]
+
+
+@pytest.mark.anyio
 async def test_924_live_turn_uses_run_since_not_turn_start(
     tmp_path, monkeypatch
 ) -> None:
