@@ -177,7 +177,9 @@ App-server only. Checked against codex-cli 0.171.0 (schema, source, and the toke
   before it, because the item it was for is unknown. Recorded changes last until their item completes (newest 32), not
   until the main turn ends, since a sub-agent can outlive it. An item recorded with no changes keeps its card only when
   the request has a `grantRoot` to show.
-- **Buttons.** ✅ Approve = `accept`, 🔁 Allow for session = `acceptForSession`, 📌 Always allow `<prefix>` / `<host>`
+- **Buttons.** ✅ Approve = `accept`, 🔁 Allow for session = `acceptForSession` (Codex keeps it in memory for each
+  file path, command or host until its process ends; a file card's button names the file or the number of files,
+  [#1763](https://github.com/littlebearapps/untether/issues/1763)), 📌 Always allow `<prefix>` / `<host>`
   (saved on this host) = `acceptWithExecpolicyAmendment` / `applyNetworkPolicyAmendment` (Codex writes
   `$CODEX_HOME/rules/default.rules`), ❌ Deny = `decline` (always offered, D2), 🛑 Stop = `cancel` (the turn ends and
   the final says to tell Codex what to do differently). Which buttons show comes from `availableDecisions` when Codex
