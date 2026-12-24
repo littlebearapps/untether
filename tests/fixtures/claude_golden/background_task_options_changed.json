@@ -618,6 +618,10 @@
    "step": "emit:result/success",
    "telegram": [
     {
+     "id": 3,
+     "op": "delete"
+    },
+    {
      "chat": 123,
      "entities": [
       "code@124+32"
@@ -719,13 +723,7 @@
      "golden-session-1": "<removed>"
     }
    },
-   "step": "do:exit rc=0",
-   "telegram": [
-    {
-     "id": 3,
-     "op": "delete"
-    }
-   ]
+   "step": "do:exit rc=0"
   },
   {
    "step": "end"

@@ -621,6 +621,10 @@
    "step": "emit:result/success",
    "telegram": [
     {
+     "id": 3,
+     "op": "delete"
+    },
+    {
      "chat": 123,
      "entities": [
       "code@124+32"
@@ -780,10 +784,6 @@
    ],
    "step": "do:exit rc=0",
    "telegram": [
-    {
-     "id": 3,
-     "op": "delete"
-    },
     {
      "id": 5,
      "op": "edit",

@@ -166,7 +166,7 @@ When several requests are waiting, answering one moves the buttons on to the nex
 
 ## Ephemeral cleanup
 
-Approval-related messages (notifications, button messages) are automatically deleted when the run finishes, keeping your chat clean.
+Approval-related messages (notifications, button messages) are automatically deleted when the run finishes, keeping your chat clean. In a live session each turn's go at its own final answer, and the notes on a background agent's request go within about a minute of your answer ([#1794](https://github.com/littlebearapps/untether/issues/1794)).
 
 ## Auto-approve configuration
 

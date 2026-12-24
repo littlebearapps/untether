@@ -779,6 +779,10 @@
      "text": "working · claude · <t> · step 3\n\n✓ tool: ExitPlanMode\n✓ Permission resolved\n✓ files: update /work/project/parser.py\n\n🏷 claude-golden-1 · plan · ✓ turn complete\n\n↩️ claude --resume golden-session-1"
     },
     {
+     "id": 3,
+     "op": "delete"
+    },
+    {
      "chat": 123,
      "entities": [
       "underline@50+4",
@@ -1008,13 +1012,7 @@
      "golden-session-1": "<removed>"
     }
    },
-   "step": "do:exit rc=0",
-   "telegram": [
-    {
-     "id": 3,
-     "op": "delete"
-    }
-   ]
+   "step": "do:exit rc=0"
   },
   {
    "step": "end"

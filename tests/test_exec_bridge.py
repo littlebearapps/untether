@@ -5,6 +5,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -14567,6 +14568,57 @@ async def _900_drive(
 
 
 @pytest.mark.anyio
+async def test_1794_first_turns_notes_go_at_its_final() -> None:
+    """A live session's first turn cleans up at its final, as later turns do,
+    not when the session closes; and never inside the event pull (#1468)."""
+    note = MessageRef(channel_id=123, message_id=9003)
+    held = anyio.Event()
+
+    class _Transport(FakeTransport):
+        async def delete(self, *, ref: MessageRef) -> bool:
+            if ref == note:
+                await held.wait()  # chat pacing
+            return await super().delete(ref=ref)
+
+    transport = _Transport()
+    resumed = anyio.Event()
+
+    class _LiveRunner(_LiveErrorThenAnswerRunner):
+        async def run(self, prompt, resume):
+            async for evt in super().run(prompt, resume):
+                if isinstance(evt, CompletedEvent):
+                    evt = replace(evt, ok=True, answer="FIRST", error=None)
+                    card = transport.send_calls[0]["ref"]
+                    register_ephemeral_message(123, card.message_id, note)
+                yield evt
+
+    runner = _LiveRunner(hang=anyio.Event())
+    runner.after_result = resumed.set
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=False
+    )
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+
+            async def _run() -> None:
+                await handle_message(
+                    cfg,
+                    runner=runner,
+                    incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+                    resume_token=None,
+                )
+
+            tg.start_soon(_run)
+            await resumed.wait()  # with the delete still held
+            assert note not in transport.delete_calls
+            held.set()
+            while note not in transport.delete_calls:
+                await anyio.sleep(0.01)
+            assert not runner.hang.is_set()  # the session is still open
+            runner.hang.set()
+
+
+@pytest.mark.anyio
 async def test_900_live_error_result_is_delivered_early_and_once() -> None:
     runner = _LiveErrorThenAnswerRunner(hang=anyio.Event())
     transport, early, logs = await _900_drive(runner)
@@ -15979,6 +16031,50 @@ async def test_929_cancel_completion_retires_immediately() -> None:
     await edits._flush_orphans()
     assert sent["ref"] in transport.delete_calls
     assert edits.orphan_approvals.request_ids() == frozenset()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("late", [False, True])
+async def test_1794_notes_under_an_answered_card_are_deleted(late: bool) -> None:
+    """The "✅ Approved" note goes once its card has, also when it is sent
+    only after that; a card still waiting keeps its notes."""
+    edits, transport, _, holder = _edits_929(snaps=[_snap_919("r-1")])
+    await edits.on_event(_kb_action_929())
+    await edits._flush_orphans()
+    (sent,) = _surface_sends_929(transport)
+    note = MessageRef(channel_id=123, message_id=9001)
+    if not late:
+        register_ephemeral_message(123, sent["ref"].message_id, note)
+        await edits._sync_orphan_approvals()
+        assert note not in transport.delete_calls
+    holder["snaps"] = []
+    await edits._sync_orphan_approvals()
+    assert sent["ref"] in transport.delete_calls
+    if late:
+        register_ephemeral_message(123, sent["ref"].message_id, note)
+        await edits._sync_orphan_approvals()  # the next heartbeat
+    assert transport.delete_calls.count(note) == 1
+
+
+@pytest.mark.anyio
+async def test_1794_outline_note_stays_while_the_plan_buttons_edit_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from untether.telegram.commands import claude_control
+
+    note = MessageRef(channel_id=123, message_id=9002)
+    monkeypatch.setitem(claude_control._DISCUSS_FEEDBACK_REFS, "s", note)
+    edits, transport, _, holder = _edits_929(snaps=[_snap_919("r-1")])
+    await edits.on_event(_kb_action_929())
+    await edits._flush_orphans()
+    (sent,) = _surface_sends_929(transport)
+    register_ephemeral_message(123, sent["ref"].message_id, note)
+    holder["snaps"] = []
+    await edits._sync_orphan_approvals()
+    assert sent["ref"] in transport.delete_calls
+    assert note not in transport.delete_calls
+    await edits.delete_ephemeral()  # the run is over
+    assert transport.delete_calls.count(note) == 1
 
 
 @pytest.mark.anyio

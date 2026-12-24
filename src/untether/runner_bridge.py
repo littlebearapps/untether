@@ -4928,6 +4928,7 @@ class ProgressEdits:
         try:
             await self.orphan_approvals.flush()
             self._feed_orphan_completions()
+            await self._delete_card_notes()
         except Exception:  # noqa: BLE001 - never break the render loop
             logger.debug("progress_edits.orphan_flush_failed", exc_info=True)
 
@@ -4943,6 +4944,8 @@ class ProgressEdits:
         else:
             await self.orphan_approvals.sync({s.request_id for s in snaps})
         self._feed_orphan_completions()
+        # A note is often sent after its card has gone: catch up here.
+        await self._delete_card_notes()
 
     def _ask_question_text(self, request_id: str | None) -> str | None:
         """#919: the outstanding question of a pending AskUserQuestion.
@@ -6066,6 +6069,35 @@ class ProgressEdits:
             if tracker is self.tracker and action_id in (None, asked_by):
                 await close_question_messages(rid, QUESTION_CLOSED)
 
+    async def _delete_card_notes(self, *, run_end: bool = False) -> None:
+        if self.orphan_approvals is not None:
+            for card in self.orphan_approvals.gone_card_ids():
+                await self.delete_notes(card, run_end=run_end)
+
+    async def delete_notes(self, anchor: MessageId, *, run_end: bool = False) -> None:
+        """Delete the notes button taps left under one message ("✅ Approved
+        permission request"). Until ``run_end``, "📋 Asked Claude Code to
+        outline the plan" stays while the plan's own buttons still edit it."""
+        from .telegram.commands.claude_control import _DISCUSS_FEEDBACK_REFS
+
+        key = (self.channel_id, anchor)
+        _EPHEMERAL_MSGS_TS.pop(key, None)  # #203: keep ts map in sync
+        for ref in _EPHEMERAL_MSGS.pop(key, []):
+            if not run_end and ref in _DISCUSS_FEEDBACK_REFS.values():
+                register_ephemeral_message(self.channel_id, anchor, ref)
+                continue
+            try:
+                with message_kind("ephemeral"):
+                    await self.transport.delete(ref=ref)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "ephemeral.delete.failed",
+                    chat_id=self.channel_id,
+                    message_id=ref.message_id,
+                    error=str(exc),
+                    error_type=exc.__class__.__name__,
+                )
+
     async def delete_ephemeral(self) -> None:
         """Delete any tracked ephemeral notification messages."""
         await self._close_question_messages()
@@ -6093,6 +6125,7 @@ class ProgressEdits:
         if self.run_level and self.orphan_approvals is not None:
             try:
                 await self.orphan_approvals.aclose("run_end")
+                await self._delete_card_notes(run_end=True)
             except Exception:  # noqa: BLE001
                 logger.debug("progress_edits.orphan_close_failed", exc_info=True)
         # Safety-net: delete any outline messages not already cleaned up
@@ -6121,21 +6154,7 @@ class ProgressEdits:
         self._outline_refs.clear()
         # Drain messages registered by callback handlers (e.g. approve/deny feedback).
         if self.progress_ref is not None:
-            key = (self.channel_id, self.progress_ref.message_id)
-            refs = _EPHEMERAL_MSGS.pop(key, [])
-            _EPHEMERAL_MSGS_TS.pop(key, None)  # #203: keep ts map in sync
-            for ref in refs:
-                try:
-                    with message_kind("ephemeral"):
-                        await self.transport.delete(ref=ref)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "ephemeral.delete.failed",
-                        chat_id=self.channel_id,
-                        message_id=ref.message_id,
-                        error=str(exc),
-                        error_type=exc.__class__.__name__,
-                    )
+            await self.delete_notes(self.progress_ref.message_id, run_end=True)
         # Note: unregister_progress() is called AFTER send_result_message()
         # in handle_message(), not here, to avoid an orphan window.
 
@@ -10179,6 +10198,10 @@ async def handle_message(
         if not _is_live_run():
             await _budget_stop_close()  # #896
             return
+        # #1794: the session may stay open for hours; off the event pull (#1468).
+        tg = turn_task_group["tg"]
+        if tg is not None:
+            tg.start_soon(_delete_first_turn_notes)
         # #991: the listener first — it never waits on Telegram, so a slow
         # file send below can't keep the session's notices gated.
         sid = completed.resume or run_outcome.resume
@@ -10276,6 +10299,11 @@ async def handle_message(
         # /cancel can't leave the turn's approval push or feedback behind.
         with anyio.move_on_after(60, shield=True):
             await turn_edits.delete_ephemeral()
+
+    async def _delete_first_turn_notes() -> None:
+        if edits.progress_ref is not None:
+            with anyio.move_on_after(60, shield=True):
+                await edits.delete_notes(edits.progress_ref.message_id)
 
     async def _discard_turn_progress(ctx: _TurnCtx) -> None:
         """#1015: delete a turn's progress message that no final will

@@ -36,6 +36,7 @@ from .interactive.preview import reason_line
 from .logging import get_logger
 from .markdown import HARD_BREAK, fit_request, hard_breaks
 from .transport import (
+    MessageId,
     MessageRef,
     RenderedMessage,
     SendOptions,
@@ -180,6 +181,7 @@ class OrphanApprovalSurface:
         self._lock = anyio.Lock()
         self._retired_actions: list[tuple[str, str]] = []
         self._closed = False
+        self._card_ids: list[MessageId] = []
         self.sent_total = 0
 
     # ── state queries (sync, no I/O) ────────────────────────────────────
@@ -208,6 +210,12 @@ class OrphanApprovalSurface:
             if entry.ref is not None and entry.retire_reason is None:
                 found |= _callbacks_of(entry.buttons)
         return frozenset(found)
+
+    def gone_card_ids(self) -> list[MessageId]:
+        """#1794: cards already answered, withdrawn or re-posted; the notes
+        that taps left under them can go too."""
+        shown = {e.ref.message_id for e in self._entries.values() if e.ref is not None}
+        return [card for card in self._card_ids if card not in shown]
 
     def drain_retired_actions(self) -> list[tuple[str, str]]:
         """``(action_id, reason)`` of retired entries since the last call, so
@@ -407,6 +415,7 @@ class OrphanApprovalSurface:
             # Keep the previous copy (and the queued state) for the next tick.
             return
         entry.ref = ref
+        self._card_ids.append(ref.message_id)
         entry.needs_send = False
         entry.sent_at = now
         if entry.first_sent_at is None:

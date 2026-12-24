@@ -619,6 +619,10 @@
    "step": "emit:result/success",
    "telegram": [
     {
+     "id": 3,
+     "op": "delete"
+    },
+    {
      "chat": 123,
      "entities": [
       "code@151+32"
@@ -894,16 +898,16 @@
    "step": "do:exit rc=0",
    "telegram": [
     {
-     "id": 3,
-     "op": "delete"
-    },
-    {
      "id": 5,
      "op": "edit",
      "text": "⏹️ background tasks ended · 1 stopped (Untether restarting)\n⏹️ sweep stopped · <t>"
     },
     {
      "id": 6,
+     "op": "delete"
+    },
+    {
+     "id": 7,
      "op": "delete"
     },
     {
