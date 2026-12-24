@@ -203,6 +203,9 @@ directory, `/` or the bot's own directory:
 > Antigravity needs a project — bind this chat with /ctx set … or a [projects.*] entry. It won't run in the bot's
 > own directory, because it can edit files there.
 
+A cron or webhook uses only its own `project`, never the chat's, so its refusal says to add `project = "…"` to it
+([#1786](https://github.com/littlebearapps/untether/issues/1786)).
+
 ## Permission modes
 
 Headless agy can't stop mid-run to ask by itself (Ask me does it through [Untether's agy gate](#untethers-agy-gate)),

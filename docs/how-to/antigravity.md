@@ -31,7 +31,7 @@ You need:
   anything starts. agy updates itself; `agy update` forces it.
 - **agy signed in** on that machine. Untether never signs in for you.
 - **A project** for the chat. Antigravity edits files where it runs, so Untether won't run it in a chat with no
-  project bound.
+  project bound. A cron or webhook needs its own `project = "…"`, even when its chat has one.
 - **Optional: Untether's agy plugin**, for approval buttons (Ask me), question buttons and `/steer`. Install it on
   the host with `untether agy-gate install` once agy is signed in; see
   [Telegram questions and steer](#telegram-questions-and-steer).

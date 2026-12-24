@@ -478,6 +478,32 @@ def test_audit_webhook_without_project() -> None:
     ]
 
 
+def test_audit_antigravity_trigger_without_project_1786() -> None:
+    """agy refuses to run without a project, so say so when the config loads."""
+    risks = _audit(
+        _triggers(
+            crons=[
+                _cron("bare", engine="antigravity"),
+                _cron("scoped", engine="antigravity", project="myapp"),
+                _cron("claude", engine="claude"),
+                _cron("spent", engine="antigravity", run_once=True),
+            ],
+            webhooks=[_hook("hook", engine="antigravity")],
+        ),
+        defaults=TriggerEngineDefaults(claude_mode="default"),
+        spent=("spent",),
+    )
+    assert [r.trigger for r in _events(risks, "trigger.cron.no_project")] == [
+        "cron:bare"
+    ]
+    with capture_logs() as logs:
+        log_trigger_permission_risks(risks, warned=set(), reason="startup")
+    notes = {e["event"]: e["note"] for e in logs if e["event"].endswith(".no_project")}
+    assert set(notes) == {"trigger.cron.no_project", "trigger.webhook.no_project"}
+    for note in notes.values():
+        assert "every run is refused" in note and "chat's own project" in note
+
+
 def test_audit_webhook_non_prompting_mode_with_preapproved_tools() -> None:
     risks = _audit(
         _triggers(webhooks=[_hook(project="myapp")]),

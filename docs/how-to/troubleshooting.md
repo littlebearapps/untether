@@ -340,6 +340,8 @@ agy's settings file tells it to approve tools without asking, which would make "
 
 Antigravity edits files where it runs, so it is refused in a chat with no project. Bind one with `/ctx set <project>`, or use a chat or topic routed to a project.
 
+A cron or webhook never uses its chat's project: add `project = "…"` to the trigger itself in `untether.toml`. Untether also logs a warning about it when the config loads (`trigger.cron.no_project`, `trigger.webhook.no_project`).
+
 ## Progress stuck on "starting"
 
 **Symptoms:** The progress message shows "starting" but never updates.

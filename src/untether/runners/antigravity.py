@@ -176,6 +176,12 @@ NO_PROJECT_TEXT = (
     "[projects.*] entry. It won't run in the bot's own directory, because it "
     "can edit files there."
 )
+# #1786: a cron or webhook uses its own ``project``, never the chat's.
+TRIGGER_NO_PROJECT_TEXT = (
+    'Antigravity needs a project. Add project = "…" to this {kind} in '
+    "untether.toml; the chat's own project isn't used. It won't run in the "
+    "bot's own directory, because it can edit files there."
+)
 NO_PROJECT_BLOCK = "no_project"
 # /continue (#1039): agy's own ``--continue`` also resumes a parent or child
 # directory's conversation, so Untether looks this directory up itself
@@ -2023,8 +2029,14 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             reason=reason,
             base=str(base) if base is not None else None,
         )
+        options = get_run_options()
+        trigger = (options.unattended_trigger if options is not None else None) or ""
+        kind = trigger.partition(":")[0]
+        error = NO_PROJECT_TEXT
+        if base is None and kind in {"cron", "webhook"}:
+            error = TRIGGER_NO_PROJECT_TEXT.format(kind=kind)
         return EventFactory(ENGINE).completed_error(
-            error=NO_PROJECT_TEXT,
+            error=error,
             resume=resume,
             usage={PRESPAWN_BLOCKED_KEY: NO_PROJECT_BLOCK},
         )
