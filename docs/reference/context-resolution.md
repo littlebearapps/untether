@@ -125,6 +125,7 @@ When a run has project context, Untether appends a footer as part of the `🏷` 
 
 The `dir:` line is parsed from replies and takes precedence over new directives.
 With `[footer] show_info_line = false`, or **🏷 Info line** off in `/config`
+for the engine that wrote the message (it is saved per engine)
 ([#243](https://github.com/littlebearapps/untether/issues/243)), messages carry no
 `dir:` line, and Untether doesn't read one from the message you reply to: any `dir:`
 there may be text the agent wrote. If the message shows a resume line, the reply goes back

@@ -194,7 +194,7 @@ For historical cost data across sessions, use the [`/stats`](../reference/comman
 
 ### Info line page
 
-`🏷 Info line` hides or shows the `🏷 dir: my-project @main | sonnet 4.6 · plan` line under Untether's messages, for every engine ([#243](https://github.com/littlebearapps/untether/issues/243)). Unset, it follows `[footer] show_info_line` (on by default). The resume line and warnings aren't affected.
+`🏷 Info line` hides or shows the `🏷 dir: my-project @main | sonnet 4.6 · plan` line under Untether's messages ([#243](https://github.com/littlebearapps/untether/issues/243)). It applies to this chat's current engine only: a `/<engine>` message for another engine keeps that engine's own setting ([#1768](https://github.com/littlebearapps/untether/issues/1768)). Unset, it follows `[footer] show_info_line` (on by default), which covers every chat and engine. The resume line and warnings aren't affected.
 
 With it off, a reply can't read the project or branch from an old message. If that message shows a resume line, the reply goes back to its session's project, until Untether restarts; otherwise it runs in the project the chat or topic is set to. A session that is still open keeps the old setting for answers it sends on its own (such as after a background task) until your next message. Leave it on if you switch projects inside one chat. Details: [Context resolution](../reference/context-resolution.md#context-footer-dir).
 

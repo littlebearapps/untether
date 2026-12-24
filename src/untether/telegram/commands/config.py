@@ -3443,6 +3443,10 @@ async def _page_info_line(ctx: CommandContext, action: str | None = None) -> Non
         "",
         "Shows the project, branch, model and permission mode under each message.",
         "",
+        f"This sets it for this chat's runs on <b>{current_engine}</b> only. For "
+        "every engine, use <code>[footer] show_info_line</code> in "
+        "<code>untether.toml</code>.",
+        "",
         "⚠️ With it off, a reply can't read the project or branch from an old "
         "message. If that message shows a resume line, the reply goes back to "
         "its session's project until Untether restarts. Otherwise it runs in "
