@@ -4175,12 +4175,9 @@ async def run_main_loop(
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return
                 if pending.is_voice_transcribed:
-                    resolved = ResolvedMessage(
-                        prompt=f"(voice transcribed) {resolved.prompt}",
-                        resume_token=resolved.resume_token,
-                        engine_override=resolved.engine_override,
-                        context=resolved.context,
-                        context_source=resolved.context_source,
+                    # replace(), so leaves_chat_context comes along (#1755).
+                    resolved = replace(
+                        resolved, prompt=f"(voice transcribed) {resolved.prompt}"
                     )
 
                 prompt_text = resolved.prompt
@@ -4525,12 +4522,7 @@ async def run_main_loop(
                         value="",
                         is_continue=True,
                     )
-                    resolved = ResolvedMessage(
-                        prompt=resolved.prompt,
-                        resume_token=continue_token,
-                        engine_override=resolved.engine_override,
-                        context=resolved.context,
-                    )
+                    resolved = replace(resolved, resume_token=continue_token)
                     await dispatch_prompt_run(
                         msg=msg,
                         prompt_text=resolved.prompt,

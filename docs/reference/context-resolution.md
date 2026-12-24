@@ -212,8 +212,10 @@ message continues when it carries no resume line.
   chat's own context (its `/ctx` binding, else its project, else `default_project`): a
   message whose `/<project>` or `@branch` directive, or replied-to `dir:` line, picks
   another project or branch starts a fresh session there and leaves the stored one as it
-  was ([#1269](https://github.com/littlebearapps/untether/issues/1269)). Reply to that
-  run's final to carry on in it.
+  was ([#1269](https://github.com/littlebearapps/untether/issues/1269)). The same goes for a
+  voice message, and `/continue` into another project or branch also leaves the stored session
+  alone ([#1755](https://github.com/littlebearapps/untether/issues/1755)). Reply to that run's
+  final to carry on in it.
 - **`session_mode = "stateless"`** (default): without topics, each message starts a new session
   unless it carries or replies to a resume line.
 

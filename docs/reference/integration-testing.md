@@ -2363,3 +2363,12 @@ Temporary crons and webhooks on `untether-dev`, `[triggers] default_timezone` se
 | R363-1568d defer | Cron `* * * * *`, `quiet_hours` ending about 4 minutes from now, `quiet_hours_mode = "defer"`, `run_once = true`; restart `untether-dev` inside the window | Nothing runs in the window (`deferred=True`, `"owed": true` in `triggers_caps.json`); one run in the window's end minute, then `triggers.cron.run_once_completed`. Repeat with a long run active and the restart sent just before the window ends: nothing is announced during the drain, one run after it |
 | R363-1568e slot handed back | Webhook `max_runs_per_day = 1` with a `chat_id` the bot can't post in; `curl` it twice, about 40 s apart (after the send retries) | Both `202`, journal `announce_failed` twice, never `capped`; `runs` is `0` in `triggers_caps.json` |
 | R363-1568f config errors | Reload with a webhook `quiet_hours_mode = "defer"`, a cron `quiet_hours = "9-17"`, and a cron with `quiet_hours` and no zone (`default_timezone` unset) | The first two are skipped with a notice naming the fix; the third loads with WARNING `triggers.quiet_hours.no_timezone` |
+
+## 0.36.3rc8 scenarios
+
+### Core and transport
+
+| ID | Steps | Pass |
+|---|---|---|
+| R363-1756 command with a bad directive ([#1756](https://github.com/littlebearapps/untether/issues/1756)) | Ask the agent to answer with the line `dir: nosuch`; reply to that answer with `/continue`, then with `/ctx`. Then send `/continue /codex /codex hi`, and a normal prompt | Three error replies (`unknown project 'nosuch' in ctx line`, twice, then `multiple engine directives`), the normal prompt is answered, and the service's PID hasn't changed |
+| R363-1755 voice prompt for another project ([#1755](https://github.com/littlebearapps/untether/issues/1755)) | Chat session mode: a prompt in the chat's own project, then a voice message sent as a reply to a final from another project (or one transcribed as `/<project> …`), then a normal prompt. Again with `/continue /<project> hi` instead of the voice message | `session.chat_context_left` for the voice message and the `/continue`; the last prompt resumes the chat's own session (same `session_id` as the first) |
