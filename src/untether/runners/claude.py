@@ -131,6 +131,7 @@ from ..utils import engine_argv
 from ..utils.codex_plugin_jobs import session_plugin_job_labels, session_plugin_jobs
 from ..utils.env_audit import audit_proc_env
 from ..utils.env_policy import apply_run_env
+from ..utils.error_display import redact_error_secrets
 from ..utils.json_state import atomic_write_json
 from ..utils.paths import (
     get_run_base_dir,
@@ -4010,6 +4011,7 @@ def _translate_informational(
             model=m.group(1).strip() if m else None,
         )
     first_line = (content or "").splitlines()[0].strip() if content else ""
+    first_line = redact_error_secrets(first_line)  # #1774: before the cut
     if len(first_line) > _INFORMATIONAL_MAX_CHARS:
         first_line = first_line[: _INFORMATIONAL_MAX_CHARS - 1] + "…"
     rendered = level in _INFORMATIONAL_ROW_LEVELS and bool(first_line)
@@ -5617,7 +5619,7 @@ def _translate_compaction_status(
         error = event.compact_error if isinstance(event.compact_error, str) else None
         title = f"{_COMPACTION_ROW} Compaction failed"
         if error and error.strip():
-            snippet = " ".join(error.split())
+            snippet = " ".join(redact_error_secrets(error).split())  # #1774
             if len(snippet) > _COMPACTION_ERROR_CHARS:
                 snippet = snippet[: _COMPACTION_ERROR_CHARS - 1] + "…"
             title += f" · {snippet}"
@@ -7284,7 +7286,9 @@ def _register_task(
     if event.tool_use_id is not None:
         task.tool_use_id = event.tool_use_id
     if event.description is not None:
-        task.description = event.description
+        # #1774: masked where it enters, so every label, notice and log line
+        # that cuts it short does so after masking.
+        task.description = redact_error_secrets(event.description)
     if event.subagent_type is not None:
         task.subagent_type = event.subagent_type
     if event.is_backgrounded is not None:
@@ -7388,7 +7392,8 @@ def _apply_task_event(
                 task = ClaudeTask(
                     task_id=task_id,
                     task_type=entry.get("task_type"),
-                    description=entry.get("description"),
+                    description=redact_error_secrets(entry.get("description") or "")
+                    or None,
                     is_backgrounded=True,
                 )
                 state.tasks[task_id] = task
@@ -8770,7 +8775,7 @@ def _absorb_injected(
     label = "steer" if steer_text is not None else "follow-up"
     title = f"\N{RIGHTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16} {label} received"
     if steer_text:
-        snippet = " ".join(steer_text.split())
+        snippet = " ".join(redact_error_secrets(steer_text).split())  # #1774
         if len(snippet) > _STEER_SNIPPET_CHARS:
             snippet = snippet[: _STEER_SNIPPET_CHARS - 1] + "…"
         title = f"{title}: {snippet}"
@@ -9004,7 +9009,7 @@ def translate_claude_event(
                     if task is not None and task.description:
                         # Prefer the registered top-level description (#785).
                         label = task.description
-                    label = label or "background task"
+                    label = redact_error_secrets(label or "") or "background task"
                     if task is not None:
                         label = _finish_label(task, label)
                     state.turn_notifications.append(label)

@@ -23,7 +23,7 @@ import httpx
 
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...logging import get_logger
-from ...utils.error_display import user_safe_error
+from ...utils.error_display import redact_error_secrets, user_safe_error
 
 if TYPE_CHECKING:
     from ...runners.antigravity import AntigravityRunner
@@ -277,7 +277,7 @@ def _format_debug_section() -> str:
             lines.append(f"• cache: last success {wall}")
 
     if stats.last_error_kind:
-        msg = stats.last_error_message or "(no message)"
+        msg = redact_error_secrets(stats.last_error_message or "(no message)")
         # Truncate long messages so the debug block stays compact.
         if len(msg) > 120:
             msg = msg[:117] + "…"

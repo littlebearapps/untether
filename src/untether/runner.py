@@ -596,11 +596,12 @@ def _stderr_excerpt(lines: list[str] | None, max_chars: int = 300) -> str | None
     """First ~max_chars of captured stderr, sanitised for user display."""
     if not lines:
         return None
-    text = "\n".join(lines)
+    # #1599: stderr can echo ``--api-key <value>`` or an env dump. Masked
+    # before the cut (#1774), which could leave part of a key unrecognised.
+    text = redact_error_secrets("\n".join(lines))
     if len(text) > max_chars:
         text = text[:max_chars] + "…"
-    # #1599: stderr can echo ``--api-key <value>`` or an env dump.
-    return _sanitise_stderr(redact_error_secrets(text))
+    return _sanitise_stderr(text)
 
 
 def _session_label(
