@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -9,14 +10,57 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 
 from ..logging import log_pipeline
 
-_MAX_LINE_BYTES = 10 * 1024 * 1024  # 10 MB — generous for any legitimate JSONL event
+_MAX_LINE_BYTES = 10 * 1024 * 1024  # 10 MB — generous for most JSONL events
+_LONG_LINE_HEAD_BYTES = 4096
+
+_HEAD_TYPE_RE = re.compile(rb'\s*\{\s*"type"\s*:\s*"([A-Za-z0-9_./-]+)"')
+
+
+class LongLine(bytes):
+    """The first bytes of a line over ``_MAX_LINE_BYTES``, whose rest was read
+    and dropped (#907). Not valid JSON: only the leading keys can be read."""
+
+    size: int
+
+    @property
+    def event_type(self) -> str | None:
+        """The event's ``type``, when it is the line's first key."""
+        match = _HEAD_TYPE_RE.match(self)
+        return match.group(1).decode() if match else None
+
+
+class LineReader(BufferedByteReceiveStream):
+    """Newline-delimited reads in bounded memory: a line over the limit comes
+    back as a ``LongLine`` and the next read starts at the line after it. A
+    cancelled read loses nothing, also in the middle of a long line."""
+
+    _head: bytes | None = None
+    _dropped: int = 0
+
+    async def receive_line(self) -> bytes:
+        while True:
+            try:
+                line = await self.receive_until(b"\n", _MAX_LINE_BYTES)
+            except anyio.DelimiterNotFound:
+                # No newline anywhere in the buffer: all of it is this line.
+                part = await self.receive(len(self.buffer))
+                if self._head is None:
+                    self._head = part[:_LONG_LINE_HEAD_BYTES]
+                self._dropped += len(part)
+                continue
+            if self._head is None:
+                return line
+            long_line = LongLine(self._head)
+            long_line.size = self._dropped + len(line)
+            self._head, self._dropped = None, 0
+            return long_line
 
 
 async def iter_bytes_lines(stream: ByteReceiveStream) -> AsyncIterator[bytes]:
-    buffered = BufferedByteReceiveStream(stream)
+    reader = LineReader(stream)
     while True:
         try:
-            line = await buffered.receive_until(b"\n", _MAX_LINE_BYTES)
+            line = await reader.receive_line()
         except (anyio.IncompleteRead, anyio.ClosedResourceError):
             return
         yield line

@@ -32,7 +32,7 @@ from .model import (
 from .utils.env_policy import apply_run_env
 from .utils.error_display import redact_error_secrets
 from .utils.paths import get_run_base_dir, get_run_context
-from .utils.streams import drain_stderr, iter_bytes_lines
+from .utils.streams import LongLine, drain_stderr, iter_bytes_lines
 from .utils.subprocess import (
     kill_process,
     log_process_exit,
@@ -1038,7 +1038,13 @@ class JsonlSubprocessRunner(BaseRunner):
         stream: Any,
     ) -> AsyncIterator[bytes]:
         async for raw_line in iter_bytes_lines(stream):
-            yield raw_line.rstrip(b"\n")
+            yield raw_line
+
+    def long_line_events(self, line: LongLine, *, state: Any) -> list[UntetherEvent]:
+        """#907: stand-in events for a JSONL line too long to read. Only its
+        first bytes are left, enough for ``line.event_type``."""
+        message = f"Skipped an event from {self.tag()} that was too long to read"
+        return [self.note_event(message, state=state)]
 
     def decode_error_events(
         self,
@@ -1366,16 +1372,29 @@ class JsonlSubprocessRunner(BaseRunner):
         stream.event_count += 1
         stream.jsonl_seq += 1
         seq = stream.jsonl_seq
-        events = self._decode_jsonl_events(
-            raw_line=raw_line,
-            line=line,
-            jsonl_seq=seq,
-            state=state,
-            resume=resume,
-            found_session=stream.found_session,
-            logger=logger,
-            pid=pid,
-        )
+        if isinstance(raw_line, LongLine):
+            logger.warning(
+                "runner.jsonl.line_too_long",
+                engine=self.engine,
+                pid=pid,
+                jsonl_seq=seq,
+                event_type=raw_line.event_type,
+                bytes=raw_line.size,
+            )
+            events = self.long_line_events(raw_line, state=state)
+            # The timeline below still sees which event it was.
+            line = json.dumps({"type": raw_line.event_type or "unknown"}).encode()
+        else:
+            events = self._decode_jsonl_events(
+                raw_line=raw_line,
+                line=line,
+                jsonl_seq=seq,
+                state=state,
+                resume=resume,
+                found_session=stream.found_session,
+                logger=logger,
+                pid=pid,
+            )
         # #631 (W5-diag): mirror Claude's background-task observation onto
         # the generic stream state. `_register_background_handle` only sees
         # the engine-specific `state` (ClaudeStreamState), not this

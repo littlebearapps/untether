@@ -20,6 +20,7 @@ from untether.runners.codex_rpc import (
     ServerRequest,
     retry_delay,
 )
+from untether.utils.streams import LongLine
 
 pytestmark = pytest.mark.anyio
 
@@ -370,3 +371,52 @@ def test_retry_delay_is_bounded_and_increasing() -> None:
     assert no_jitter == sorted(no_jitter) and no_jitter[0] < no_jitter[2]
     assert max(retry_delay(a, jitter=lambda: 1.0) for a in range(20)) <= 5.0
     assert retry_delay(0) > 0
+
+
+# --- lines too long to read (#907) -------------------------------------------
+
+
+def _long(head: str) -> LongLine:
+    line = LongLine(head.encode())
+    line.size = 11_000_000
+    return line
+
+
+async def test_907_long_response_becomes_an_error() -> None:
+    peer = CodexRpcPeer(Sink().send)
+    rid = await peer.submit("thread/resume")
+    msg = await peer.feed(_long(f'{{"id": {rid}, "result": {{"thread": {{"id'))
+    assert isinstance(msg, Response)
+    assert msg.method == "thread/resume"
+    assert msg.error is not None
+    assert msg.error.message == "message too long to read"
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        '{"id":"r1","method":"item/fileChange/requestApproval","params":{"x":"',
+        '{"method":"item/fileChange/requestApproval","id":"r1","params":{"x":"',
+    ],
+)
+async def test_907_long_server_request_is_refused_not_shown(head: str) -> None:
+    sink = Sink()
+    seen: list[str] = []
+    peer = CodexRpcPeer(
+        sink.send, on_server_request=lambda m, _p: seen.append(m) or DEFER
+    )
+    assert await peer.feed(_long(head)) is None
+    assert sink.messages[0]["id"] == "r1"
+    assert sink.messages[0]["error"]["code"] == INTERNAL_ERROR
+    assert seen == [] and not peer.deferred
+
+
+@pytest.mark.parametrize("head", ['{"method":"item/completed","params":{', "garbage"])
+async def test_907_long_notification_is_dropped(head: str) -> None:
+    sink = Sink()
+    peer = CodexRpcPeer(sink.send)
+    with capture_logs() as logs:
+        assert await peer.feed(_long(head)) is None
+    assert sink.messages == []
+    (event,) = [e for e in logs if e["event"] == "codex.rpc.line_too_long"]
+    assert event["bytes"] == 11_000_000

@@ -29,7 +29,6 @@ from typing import Any
 
 import anyio
 import msgspec
-from anyio.streams.buffered import BufferedByteReceiveStream
 
 from .. import __version__
 from ..events import EventFactory
@@ -70,7 +69,7 @@ from ..utils.antigravity_argv import COMPACT_COMMAND, native_compact_prompt
 from ..utils.antigravity_context import context_pct
 from ..utils.error_display import redact_url_secrets
 from ..utils.paths import get_run_base_dir, get_run_channel_id, relativize_path
-from ..utils.streams import _MAX_LINE_BYTES
+from ..utils.streams import LineReader
 from ..utils.subprocess import kill_process, terminate_process
 from . import codex_approvals as approvals
 from . import codex_reads
@@ -681,7 +680,7 @@ class AppServerRunState(CodexRunState):
     config_model: str | None = None
     proc: Any = None
     peer: CodexRpcPeer | None = None
-    reader: BufferedByteReceiveStream | None = None
+    reader: LineReader | None = None
     # The message the current line decoded to (read by translate()).
     inbound: Response | Notification | None = None
     # Writes translate() asks for: (kind, method, params), flushed after it.
@@ -1118,7 +1117,7 @@ class CodexAppServerRunner(CodexRunner):
     ) -> AsyncIterator[UntetherEvent]:
         # One buffered reader on the run state, so a later reader (cancel,
         # 962-4) never loses bytes this one buffered.
-        state.reader = BufferedByteReceiveStream(stdout)
+        state.reader = LineReader(stdout)
         peer: CodexRpcPeer = state.peer
         # #964-3a: a live run keeps reading after its first turn.
         stream.followup_turns = state.live_mode
@@ -1143,7 +1142,7 @@ class CodexAppServerRunner(CodexRunner):
                         if state.live_mode
                         else None
                     ):
-                        line = await state.reader.receive_until(b"\n", _MAX_LINE_BYTES)
+                        line = await state.reader.receive_line()
                 except (anyio.IncompleteRead, anyio.ClosedResourceError):
                     break
                 if state.live_mode and time.monotonic() >= next_tick:
@@ -1159,7 +1158,7 @@ class CodexAppServerRunner(CodexRunner):
                         state.pending_rows and state.thread_id is not None
                     ):
                         for evt in self._handle_jsonl_line(
-                            raw_line=line,
+                            raw_line=bytes(line),  # the peer handled a LongLine
                             stream=stream,
                             state=state,
                             resume=resume,
@@ -1356,7 +1355,7 @@ class CodexAppServerRunner(CodexRunner):
     async def _read_message(state: AppServerRunState) -> Any:
         """One message through the run's buffered reader (a part-read line
         is never lost) and its peer."""
-        line = await state.reader.receive_until(b"\n", _MAX_LINE_BYTES)
+        line = await state.reader.receive_line()
         return await state.peer.feed(line)
 
     @staticmethod

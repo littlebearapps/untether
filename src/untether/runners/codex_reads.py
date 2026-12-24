@@ -27,13 +27,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import anyio
-from anyio.streams.buffered import BufferedByteReceiveStream
 
 from .. import __version__
 from ..logging import get_logger
 from ..utils.env_policy import apply_run_env
 from ..utils.error_display import redact_url_secrets
-from ..utils.streams import _MAX_LINE_BYTES
+from ..utils.streams import LineReader
 from ..utils.subprocess import manage_subprocess
 from .codex_rpc import (
     CodexRpcClosed,
@@ -164,7 +163,7 @@ async def app_server_read(
                 cwd=tmp_dir,
             ) as proc:
                 peer = CodexRpcPeer(proc.stdin.send)
-                reader = BufferedByteReceiveStream(proc.stdout)
+                reader = LineReader(proc.stdout)
                 await peer.submit(
                     "initialize",
                     {
@@ -181,7 +180,7 @@ async def app_server_read(
                 )
                 waiting: dict[Any, str] = {}
                 while True:
-                    line = await reader.receive_until(b"\n", _MAX_LINE_BYTES)
+                    line = await reader.receive_line()
                     msg = await peer.feed(line)
                     if not isinstance(msg, Response):
                         continue  # notifications and answered server requests

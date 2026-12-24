@@ -139,7 +139,7 @@ from ..utils.paths import (
     get_run_thread_id,
 )
 from ..utils.proc_diag import CliScan, hook_clock
-from ..utils.streams import drain_stderr
+from ..utils.streams import LongLine, drain_stderr
 from ..utils.subprocess import (
     log_process_exit,
     manage_subprocess,
@@ -179,6 +179,9 @@ _format_diff_preview = format_diff_preview
 ENGINE: EngineId = "claude"
 DEFAULT_ALLOWED_TOOLS = ["Bash", "Read", "Edit", "Write"]
 
+_LONG_CONTROL_REQUEST_RE = re.compile(
+    rb'\s*\{\s*"type"\s*:\s*"control_request"\s*,\s*"request_id"\s*:\s*"([^"\\]+)"'
+)
 _RESUME_RE = re.compile(
     r"(?im)^\s*`?claude\s+(?:--resume|-r)\s+(?P<token>[^`\s]+)`?\s*$"
 )
@@ -11123,6 +11126,22 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state: ClaudeStreamState,
     ) -> list[UntetherEvent]:
         return []
+
+    def long_line_events(
+        self, line: LongLine, *, state: ClaudeStreamState
+    ) -> list[UntetherEvent]:
+        # #907: never leave the CLI waiting for an answer to a request
+        # Untether couldn't read. Deny it, as nobody can review it.
+        request = _LONG_CONTROL_REQUEST_RE.match(line)
+        if request is not None:
+            state.auto_deny_queue.append(
+                (
+                    request.group(1).decode(),
+                    "Untether: this request was too long to read, so it was denied.",
+                )
+            )
+        # Explicit parent: zero-arg super() breaks in a slots dataclass (< 3.14).
+        return JsonlSubprocessRunner.long_line_events(self, line, state=state)
 
     async def _iter_jsonl_events(
         self,

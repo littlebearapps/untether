@@ -257,6 +257,18 @@ async def test_early_exit_is_exited(tmp_path: Path, supported: list[str]) -> Non
 
 
 @pytest.mark.anyio
+async def test_907_answer_too_long_to_read_is_an_error_not_a_crash(
+    tmp_path: Path, supported: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("untether.utils.streams._MAX_LINE_BYTES", 100_000)
+    big = {"result": {"x": "y" * 400_000}}
+    fake = Fake(tmp_path, override={"account/rateLimits/read": big})
+    with anyio.fail_after(15), pytest.raises(reads.CodexReadError) as exc:
+        await reads.get_usage(fake.runner())
+    assert exc.value.kind == "error"
+
+
+@pytest.mark.anyio
 async def test_unsupported_gate_never_spawns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

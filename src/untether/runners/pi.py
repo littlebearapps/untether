@@ -39,6 +39,7 @@ from ..schemas import pi as pi_schema
 from ..utils import engine_argv
 from ..utils.error_display import redact_error_secrets
 from ..utils.paths import get_run_base_dir
+from ..utils.streams import LongLine
 from .run_options import get_run_options
 from .tool_actions import tool_kind_and_title
 
@@ -753,6 +754,20 @@ class PiRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             error=error,
             state=state,
         )
+
+    def long_line_events(
+        self, line: LongLine, *, state: PiStreamState
+    ) -> list[UntetherEvent]:
+        # #907: agent_end repeats every message of the run, images included.
+        # Each came in its own message_end, so the outcome is already known.
+        if line.event_type == "agent_end":
+            state.agent_ended = True
+            return []
+        # The only others Untether reads that can be long; the rest
+        # (turn_end, message_start, …) repeat them.
+        if line.event_type in ("message_end", "tool_execution_end"):
+            return super().long_line_events(line, state=state)
+        return []
 
     def process_error_events(
         self,

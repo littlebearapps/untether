@@ -776,6 +776,56 @@ async def test_run_exhausted_retry_still_reports_error(tmp_path: Path) -> None:
     assert completed[0].error == "503 overloaded"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("settled", [True, False])
+async def test_907_agent_end_too_long_to_read_keeps_the_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settled: bool
+) -> None:
+    """agent_end repeats the whole run on one line, images included. The
+    answer already came in its own message_end."""
+    monkeypatch.setattr("untether.utils.streams._MAX_LINE_BYTES", 100_000)
+    lines = _retry_stream(will_retry=True, settled=settled)
+    image = "A" * 400_000
+    turn_end = f'{{"type":"turn_end","message":{{}},"toolResults":["{image}"]}}'
+    end = next(i for i in reversed(range(len(lines))) if "agent_end" in lines[i])
+    lines[end] = lines[end].replace('"messages":[', f'"messages":["{image}",')
+    lines.insert(end, turn_end)
+    script = _fake_pi(tmp_path, lines)
+    events = await _run_fake_pi(tmp_path, script)
+
+    completed = [e for e in events if isinstance(e, CompletedEvent)]
+    assert completed == [events[-1]]
+    assert completed[0].ok is True
+    assert completed[0].answer == "Retried answer"
+    titles = [e.action.title for e in events if isinstance(e, ActionEvent)]
+    assert not [t for t in titles if "too long" in t]
+
+
+@pytest.mark.anyio
+async def test_907_agent_end_too_long_after_a_failed_run_still_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("untether.utils.streams._MAX_LINE_BYTES", 100_000)
+    script = _fake_pi(
+        tmp_path,
+        [
+            '{"type":"session","version":3,"id":"s1","cwd":"/tmp"}',
+            '{"type":"agent_start"}',
+            f'{{"type":"tool_execution_end","toolCallId":"t","result":"{"A" * 400_000}"}}',
+            f'{{"type":"message_end","message":{_ERR_ASSISTANT}}}',
+            f'{{"type":"agent_end","messages":["{"A" * 400_000}"]}}',
+            '{"type":"agent_settled","aborted":false}',
+        ],
+    )
+    events = await _run_fake_pi(tmp_path, script)
+
+    assert events[-1].ok is False
+    assert events[-1].error == "503 overloaded"
+    assert [e.action.title for e in events if isinstance(e, ActionEvent)] == [
+        "Skipped an event from pi that was too long to read"
+    ]
+
+
 # ---------------------------------------------------------------------------
 # #1385 — Pi 1.5.2 events Untether doesn't render must not warn
 # ---------------------------------------------------------------------------

@@ -19,6 +19,7 @@ locked). Never leave one unanswered while the turn runs, or it blocks.
 from __future__ import annotations
 
 import random
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,11 +28,17 @@ import anyio
 import msgspec
 
 from ..logging import get_logger
+from ..utils.streams import LongLine
 
 logger = get_logger(__name__)
 
 type RequestId = int | str
 type Handler = Callable[[dict[str, Any]], Any]
+
+# The keys before ``params`` / ``result`` in a line too long to read (#907).
+_LONG_LINE_KEYS_RE = re.compile(
+    rb'\s*\{(?:\s*"(?:jsonrpc|id|method)"\s*:\s*(?:"[^"\\]*"|-?\d+)\s*,)+'
+)
 
 METHOD_NOT_FOUND = -32601
 INTERNAL_ERROR = -32603
@@ -230,6 +237,8 @@ class CodexRpcPeer:
         or a server request the peer already answered)."""
         if not line.strip():
             return None
+        if isinstance(line, LongLine):
+            return await self._long_line(line)
         try:
             message = msgspec.json.decode(line)
         except msgspec.DecodeError:
@@ -248,6 +257,26 @@ class CodexRpcPeer:
             params = message.get("params")
             return Notification(method, params if isinstance(params, dict) else {})
         logger.warning("codex.rpc.bad_line", length=len(line))
+        return None
+
+    async def _long_line(self, line: LongLine) -> Response | None:
+        """#907: a line too long to read. A response becomes an error and a
+        server request is refused, so neither side waits for it forever; a
+        notification is dropped."""
+        match = _LONG_LINE_KEYS_RE.match(line)
+        keys = msgspec.json.decode(match.group()[:-1] + b"}") if match else {}
+        logger.warning(
+            "codex.rpc.line_too_long",
+            method=keys.get("method"),
+            id=keys.get("id"),
+            bytes=line.size,
+        )
+        if "id" not in keys:
+            return None
+        error = {"code": INTERNAL_ERROR, "message": "message too long to read"}
+        if "method" not in keys:
+            return self._response({"id": keys["id"], "error": error})
+        await self._write({"id": keys["id"], "error": error})
         return None
 
     def _response(self, message: dict[str, Any]) -> Response | None:

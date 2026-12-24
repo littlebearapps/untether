@@ -127,6 +127,12 @@ while it retries (#1255). `agent_end.willRetry` (Pi ≥ 0.75.4) isn't used: it
 doesn't cover overflow recovery or queued messages, and its presence doesn't
 mean the build sends `agent_settled` (0.75.4–0.80.3 have one but not the other).
 
+`agent_end` repeats every message of the run on one line, images included, so
+a run that reads a few images can push it over Untether's 10 MB line limit. The
+line is then dropped, but still counts as the end marker: the outcome is the
+last assistant `message_end`'s
+([#907](https://github.com/littlebearapps/untether/issues/907)).
+
 Mapping (at completion, from the last `agent_end` / assistant `message_end`):
 - Emit a single `completed` event:
   - `ok = true` unless the last assistant message has `stopReason` `error` or `aborted`
