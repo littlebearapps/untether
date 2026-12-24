@@ -777,3 +777,54 @@ def test_extra_options_fit_long_multi_question_html_card() -> None:
     assert len(card.encode("utf-16-le")) // 2 <= 3500
     assert "&lt;" in card and "&amp;" in card
     assert card.endswith(hint)
+
+
+@pytest.mark.anyio
+async def test_other_keeps_the_earlier_answers_of_a_question_series(
+    harness: Harness,
+) -> None:
+    """#1729: the card's hint, followed through the real tap handler and the
+    main loop's typed-reply route."""
+    from dataclasses import replace
+
+    from tests.test_ask_user_question import _make_command_ctx
+    from tests.test_telegram_bridge import _388_loop_cfg, _388_msg
+    from untether.runners.mock import Return, ScriptRunner
+    from untether.telegram.commands.ask_question import AskQuestionCommand
+    from untether.telegram.loop import run_main_loop
+
+    payload = _ask_payload()
+    payload["toolCall"]["args"]["questions"] = [
+        {"question": "Size?", "options": ["small", "large"]},
+        {"question": "Colour?", "options": [f"colour-{i}" for i in range(6)]},
+    ]
+    result: dict[str, Any] = {}
+
+    async def hook() -> None:
+        result["out"] = await harness.call("PreToolUse", payload)
+
+    async def tap(args: str) -> None:
+        ctx = _make_command_ctx(args, channel_id=CHAT)
+        await AskQuestionCommand().handle(ctx)
+        if ctx.executor.edit.await_args is not None:
+            result["card"] = ctx.executor.edit.await_args.args[1].text
+
+    runner = ScriptRunner([Return(answer="ok")], engine="codex")
+    cfg, _transport = _388_loop_cfg(runner, originator_only=False)
+
+    async def poller(_cfg: Any) -> AsyncIterator[Any]:
+        yield replace(_388_msg("colour-5", 2), chat_id=CHAT)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(hook)
+        await _wait_for(lambda: any(isinstance(e, ActionEvent) for e in harness.events))
+        rid = _card(harness).action.detail["request_id"]
+        await tap(f"opt:1:{rid}")
+        assert result["card"].endswith(
+            "+2 more: colour-4, colour-5 (tap Other, then type your answer)"
+        )
+        await tap(f"other:{rid}")
+        await run_main_loop(replace(cfg, chat_id=CHAT), poller)
+    reason = result["out"]["reason"]
+    assert "large" in reason and "colour-5" in reason
+    assert runner.calls == []
