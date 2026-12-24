@@ -637,7 +637,6 @@ def test_opencode_passes_variant_joined(variant: str, resume: bool) -> None:
     args = _reasoning_args("opencode", variant, resume=resume)
     assert f"--variant={variant}" in args
     assert "--thinking" not in args  # only shows thinking blocks
-    assert args.index(f"--variant={variant}") < args.index("--")
 
 
 @pytest.mark.parametrize("engine", ["pi", "opencode"])

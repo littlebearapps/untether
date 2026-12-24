@@ -777,17 +777,10 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     "--variant", engine_argv.check_reasoning(run_options.reasoning)
                 )
             )
-        args.extend(["--", prompt])
+        # #1781: the prompt goes on stdin (base ``stdin_payload``). Linux caps
+        # one argument at 128 KiB, and OpenCode puts quotes around an argument
+        # with spaces.
         return args
-
-    def stdin_payload(
-        self,
-        prompt: str,
-        resume: ResumeToken | None,
-        *,
-        state: Any,
-    ) -> bytes | None:
-        return None
 
     def new_state(self, prompt: str, resume: ResumeToken | None) -> OpenCodeStreamState:
         run_options = get_run_options()

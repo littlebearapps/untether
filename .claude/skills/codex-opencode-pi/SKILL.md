@@ -124,7 +124,7 @@ extra_args = ["-c", "notify=[]"]
 ### CLI invocation
 
 ```bash
-opencode run --format json [--session=SESSION_ID | --continue] [--model=MODEL] [--variant=LEVEL] -- <prompt>
+opencode run --format json [--session=SESSION_ID | --continue] [--model=MODEL] [--variant=LEVEL] < <prompt>
 ```
 
 - Prompt as positional arg after `--`; flag values use the joined `--flag=value` form (#1034: yargs reads a
@@ -197,7 +197,7 @@ model = "anthropic/claude-sonnet-5-5"   # must be OpenCode's provider/model form
 
 ```bash
 pi [extra_args…] --print --mode json [--provider PROVIDER] [--model MODEL] \
-  [--thinking LEVEL] (--session TOKEN | --continue) <prompt>
+  [--thinking LEVEL] (--session TOKEN | --continue) < <prompt>
 ```
 
 - Prompt as positional arg (prefixed with space if starts with `-`)

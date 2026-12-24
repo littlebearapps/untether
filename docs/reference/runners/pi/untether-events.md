@@ -13,7 +13,7 @@ The goal is to make Pi feel identical to the Codex/Claude Code runners from the 
 Pi CLI emits **one JSON object per line** (JSONL) when invoked with:
 
 ```
-pi [extra_args] --print --mode json [--provider <p>] [--model <m>] (--session <path-or-id> | --continue) <prompt>
+pi [extra_args] --print --mode json [--provider <p>] [--model <m>] (--session <path-or-id> | --continue) < <prompt>
 ```
 
 A new run passes a fresh session file path under the session dir; a resumed run
@@ -22,8 +22,8 @@ passes the resume token; `/continue` passes `--continue`.
 Notes:
 - `--print` is required for non-interactive runs.
 - `--mode json` outputs all agent events (no TUI banners).
-- Pi does not support `-- <prompt>`; prompts starting with `-` must be
-  prefixed (Untether does this automatically).
+- The prompt is written to stdin (#1781), so a prompt starting with `-` or `@`
+  is only text.
 
 ---
 

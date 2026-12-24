@@ -115,6 +115,7 @@ A model id or session id that could be read as a command-line flag is refused be
 
 | Pattern | Hint | Engines |
 |---------|------|---------|
+| `argument list too long` | The message is too long to start this engine. Split it up, or put the text in a project file and ask the engine to read it ([#1781](https://github.com/littlebearapps/untether/issues/1781)). | AMP, Gemini (Pi and OpenCode take prompts of any size since v0.36.3) |
 | `context_length_exceeded` | Session context is too long. Start a fresh session with `/new`. | Claude, Codex, OpenCode |
 | `max_tokens` | Token limit exceeded. Start a fresh session with `/new`. | Claude, Codex, OpenCode |
 | `context window` | Session context is too long. Start a fresh session with `/new`. | Claude, Codex, OpenCode |

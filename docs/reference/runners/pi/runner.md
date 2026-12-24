@@ -48,7 +48,9 @@ Notes:
 
 Use `--print` and `--mode json` for headless JSONL output.
 
-Pi does not accept `-- <prompt>` to protect prompts starting with `-`. Untether prefixes a leading space if the prompt begins with `-` so it is not parsed as a flag.
+The prompt goes on stdin, which Pi documents as "prepend its contents to the first prompt" ([#1781](https://github.com/littlebearapps/untether/issues/1781)). As an argument it was
+limited to 128 KiB, and Pi read a leading `-` as a flag and a leading `@` as a file to attach. A NUL character is
+removed first; Pi trims blank space at either end.
 
 ---
 
@@ -105,7 +107,7 @@ Expose a module-level `BACKEND = EngineBackend(...)`.
 The runner should launch Pi in headless JSON mode:
 
 ```text
-pi [extra_args] --print --mode json [--provider <provider>] [--model <model>] [--thinking <level>] --session <session.jsonl> <prompt>
+pi [extra_args] --print --mode json [--provider <provider>] [--model <model>] [--thinking <level>] --session <session.jsonl> < <prompt>
 ```
 
 `--thinking` carries the chat's `/reasoning` level ([#1519](https://github.com/littlebearapps/untether/issues/1519)): Pi 1.7.0 accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and Untether offers exactly those. It is passed on new, resumed and `/continue` runs (Pi applies an explicit `--thinking` to a resumed session too). A model id with a `:<level>` suffix (`sonnet:high`) still works, but Pi gives an explicit `--thinking` precedence over the suffix, so a `/reasoning` level wins; clear it with `/reasoning clear` to use the suffix. The level also appears in the footer.

@@ -657,17 +657,10 @@ class PiRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             args.append("--continue")
         else:
             args.extend(["--session", self.check_resume_value(state.resume.value)])
-        args.append(self.sanitize_prompt(prompt))
+        # #1781: the prompt goes on stdin (base ``stdin_payload``). Linux caps
+        # one argument at 128 KiB, and Pi reads a leading ``-`` or ``@`` in
+        # argv as a flag or a file.
         return args
-
-    def stdin_payload(
-        self,
-        prompt: str,
-        resume: ResumeToken | None,
-        *,
-        state: PiStreamState,
-    ) -> bytes | None:
-        return None
 
     def env(self, *, state: PiStreamState) -> dict[str, str] | None:
         # #198: allowlist filter — Pi subprocess no longer inherits the

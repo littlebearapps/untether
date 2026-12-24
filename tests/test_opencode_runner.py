@@ -570,8 +570,6 @@ def test_build_args_new_session() -> None:
         "--format",
         "json",
         "--model=claude-sonnet",
-        "--",
-        "hello world",
     ]
 
 
@@ -585,15 +583,13 @@ def test_build_args_with_resume() -> None:
         "--format",
         "json",
         "--session=ses_abc123",
-        "--",
-        "continue",
     ]
 
 
-def test_stdin_payload_returns_none() -> None:
+def test_prompt_goes_on_stdin_1781() -> None:
     runner = OpenCodeRunner(opencode_cmd="opencode")
-    payload = runner.stdin_payload("prompt", None, state=OpenCodeStreamState())
-    assert payload is None
+    payload = runner.stdin_payload('say "hi"', None, state=OpenCodeStreamState())
+    assert payload == b'say "hi"'
 
 
 @pytest.mark.anyio
