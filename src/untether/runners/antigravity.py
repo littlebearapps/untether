@@ -1946,12 +1946,19 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 pre.agy_changed = []
         if (
             pre.agy_changed is not None
+            and pre.scan is not None
             and pre.cwd is not None
             and decision.mode in _NO_BYPASS_MODES
         ):
             from ..antigravity import config_hold
 
-            root = await anyio.to_thread.run_sync(config_hold.root_of, pre.cwd)
+            # The run may have moved the root (a new .git), so look again; on a
+            # disk that hangs, the root from before the run has to do.
+            root = str(pre.scan.root)
+            with anyio.move_on_after(antigravity_scan.SCAN_TIMEOUT_S):
+                root = await anyio.to_thread.run_sync(
+                    config_hold.root_of, pre.cwd, abandon_on_cancel=True
+                )
             config_hold.note_change(root, pre.agy_changed)
         return rows
 

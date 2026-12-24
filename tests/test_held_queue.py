@@ -8,6 +8,7 @@ queued message starts exactly as before.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -288,6 +289,40 @@ async def test_a_config_that_can_no_longer_be_checked_holds(chat: Any) -> None:
 
     await chat.drive(script, mode="workspace", warm=chat.warm)
     assert chat.starts == ["ONE"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_a_stuck_root_lookup_neither_blocks_the_run_nor_loses_the_hold(
+    chat: Any, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    """The disk hangs just after the re-scan found the change."""
+    release = threading.Event()
+    calls: list[Path] = []
+    root_of = config_hold.root_of
+
+    def stuck_once(cwd: Path) -> str:
+        calls.append(cwd)
+        if len(calls) == 1:
+            release.wait(20)
+        return root_of(cwd)
+
+    monkeypatch.setattr(config_hold, "root_of", stuck_once)
+    monkeypatch.setattr(scan, "SCAN_TIMEOUT_S", 1.0)
+
+    async def script():
+        chat.plant()
+        if cancel:
+            yield chat.msg("/cancel", 12)
+        else:
+            chat.go()
+        await chat.held()
+
+    try:
+        await chat.drive(script, mode="workspace", warm=chat.warm)
+    finally:
+        release.set()
+    assert chat.starts == ["ONE"]
+    assert len(calls) > 1
 
 
 @pytest.mark.parametrize(

@@ -630,12 +630,14 @@ for this, as a tripwire and not a sandbox:
   check after the run couldn't finish although the one before it did), messages Untether received before that run's
   final wait instead of starting: `⏸ Held: agy's config changed during a run (…). Check it first. Then tap Run
   anyway to start the held messages, or send a new message: it runs after them.` **Run anyway** on any held card
-  starts that session's queue, in order. It covers only what its card shows: if the config has changed again since,
-  the queue is held again and the card lists every change so far. The files named first are hooks, MCP servers and
+  starts that session's queue, in order. It covers only what its card shows: if a later Workspace or
+  Plan first run in the project has found another change since, the queue is held again and the card lists every change
+  so far. Tapping it doesn't check the files again, so an edit made outside a run isn't listed. The files named first are hooks, MCP servers and
   plugins. If Untether can't look up the project while a change is waiting, it holds the message and says so. **cancel** drops one message and `/new` drops them all. A run stopped with
   `/cancel` is checked too. It works the same with live sessions on or off, and when nothing changed a queued
-  message starts at once. Full access and Ask me never hold: Full access already has a shell, and Ask me refuses
-  changed config itself. The hold is kept in memory, like the queue (`antigravity/config_hold.py`).
+  message starts at once. Full access and Ask me runs never cause a hold (Full access already has a shell, and Ask me
+  refuses changed config itself), but a message queued in either mode waits too when a Workspace or Plan first run in
+  the same project caused one. The hold is kept in memory, like the queue (`antigravity/config_hold.py`).
 
 What is tracked ([#1043](https://github.com/littlebearapps/untether/issues/1043)):
 
