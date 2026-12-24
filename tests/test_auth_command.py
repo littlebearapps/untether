@@ -490,3 +490,31 @@ async def test_1655_login_status_exit_code(monkeypatch, rc, expected) -> None:
         auth_mod.asyncio, "create_subprocess_exec", _async_value(_Proc())
     )
     assert await auth_mod._codex_logged_in({}) is expected
+
+
+@pytest.mark.anyio
+async def test_device_code_message_uses_html_parse_mode(monkeypatch, tmp_path) -> None:
+    from untether.telegram.commands import auth as auth_mod
+    from untether.transport import RenderedMessage
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(auth_mod, "_codex_logged_in", _async_value(False))
+    monkeypatch.setattr(auth_mod.shutil, "which", lambda _cli: "/usr/bin/codex")
+
+    async def fake_spawn(*_args, **_kwargs):
+        import asyncio
+
+        proc = _LoginProc(tmp_path / "auth.json", 1, None, "ok")
+        proc.stdout = asyncio.StreamReader()
+        proc.stdout.feed_data(b"https://example.test/device?a=1&b=2\nABCD-12345\n")
+        proc.stdout.feed_eof()
+        return proc
+
+    monkeypatch.setattr(auth_mod.asyncio, "create_subprocess_exec", fake_spawn)
+    ctx = _auth_ctx("private", 7)
+    await AuthCommand().handle(ctx)
+    messages = [m for m in ctx.executor.sent if isinstance(m, RenderedMessage)]
+    assert len(messages) == 1
+    assert messages[0].extra["parse_mode"] == "HTML"
+    assert "<code>ABCD-12345</code>" in messages[0].text
+    assert "https://example.test/device?a=1&amp;b=2" in messages[0].text

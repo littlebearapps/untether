@@ -261,11 +261,12 @@ def test_prepend_exitplanmode_plan_handles_none_final_answer() -> None:
 # ── capability-driven preamble (#558, 08 §11, D23) ──────────────────────────
 
 # sha256 of ``_apply_preamble("fix the bug")`` at 4d6b5c7e (before the
-# split), per ask-questions toggle. Claude's text must never move.
+# split), per ask-questions toggle. Claude's text must never move by accident;
+# #1772 dropped "older leftovers are moved aside" (34 characters).
 _CLAUDE_SNAPSHOT = {
-    None: (3356, "e4a9c6527ea152844888e8bbf73f33487602f167936b3e5c81490249e0658a48"),
-    True: (3356, "e4a9c6527ea152844888e8bbf73f33487602f167936b3e5c81490249e0658a48"),
-    False: (3346, "ac5f9eec3c255a2113b536aec88df19a571fdc201e151641ae82a162fc2a208b"),
+    None: (3322, "d47e24acf09fef8f831092e5c859a407ad471396393a087d9b0cb626cc1d2cf6"),
+    True: (3322, "d47e24acf09fef8f831092e5c859a407ad471396393a087d9b0cb626cc1d2cf6"),
+    False: (3312, "c8b0ecf13dfcce15318be900a82ede76f393df81ee06830f1de00b3f11c7d979"),
 }
 _REPLY_CLARIFICATION = (
     "If you need clarification, say so in your final reply — the user will"
@@ -304,9 +305,9 @@ def test_default_preamble_constant_byte_identical() -> None:
 
     from untether.runner_bridge import _CLAUDE_PLAN_MODE_BLOCK
 
-    assert len(_DEFAULT_PREAMBLE) == 3200
+    assert len(_DEFAULT_PREAMBLE) == 3166
     assert hashlib.sha256(_DEFAULT_PREAMBLE.encode()).hexdigest() == (
-        "4b0a5c2560b7328635534b3d6bfe77522ea92d3770d037e1d096a7d07c907fd5"
+        "b9c1ee45ded4a6f822e3611f2597d7d39dd5b3bb11808cf1fa20610e8b1774fa"
     )
     assert _CLAUDE_PLAN_MODE_BLOCK in _DEFAULT_PREAMBLE
     assert _CLAUDE_PLAN_MODE_BLOCK.startswith("Plan-mode requirements")
@@ -393,7 +394,7 @@ def test_preamble_applied_log_len_per_engine() -> None:
         _preamble_for("claude")
         _preamble_for("antigravity")
     lens = [e["preamble_len"] for e in logs if e["event"] == "preamble.applied"]
-    assert lens[0] == 3338  # 08 exit gate: Claude's is the same as before
+    assert lens[0] == 3304  # 08 exit gate: Claude's is the same as before
     assert lens[1] < lens[0]
 
 

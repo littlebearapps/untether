@@ -163,7 +163,7 @@ This page is a high-level map of Untether’s internal modules: what they do and
 | `utils/usage_cache.py` | Short-lived cache for the Claude subscription-usage fetch behind `/usage` and the opt-in usage footer (the default near-limit warning reads the run's `rate_limit_event` instead, [#1150](https://github.com/littlebearapps/untether/issues/1150)). |
 | `utils/error_display.py`, `utils/json_state.py` | User-facing error sanitisation, incl. `redact_url_secrets` for engine error cards ([#1151](https://github.com/littlebearapps/untether/issues/1151)); atomic JSON writes for state files. |
 | `utils/paths.py` | Path/command relativisation helpers, and the per-run context variables (base directory, thread, sender, trigger source). |
-| `utils/streams.py` | Async stream helpers (`iter_bytes_lines`, stderr draining). |
+| `utils/streams.py` | Async stream helpers: the line reader every engine uses (`LineReader`, `iter_bytes_lines`), which skips a line over 10 MB and carries on at the next (#907), and stderr draining. |
 | `utils/subprocess.py` | Subprocess management helpers (terminate/kill best-effort). |
 | `utils/proc_diag.py` | Process diagnostics for stall analysis (CPU, RSS, TCP, FDs, children). |
 

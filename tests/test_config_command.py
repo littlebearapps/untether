@@ -5252,6 +5252,9 @@ class TestInfoLine243:
         await ConfigCommand().handle(ctx)
         page = _last_edit_msg(ctx)
         assert "a reply can't read the project or branch from an old" in page.text
+        # #1768: the choice is saved per engine; the page has to say so.
+        assert f"on <b>{engine}</b> only" in page.text
+        assert "[footer] show_info_line" in page.text
         assert "✓ On" in _buttons_labels(page)
 
     @pytest.mark.anyio

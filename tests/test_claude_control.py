@@ -12,7 +12,9 @@ import pytest
 from structlog.testing import capture_logs
 
 from untether.events import EventFactory
+from untether.logging import get_logger
 from untether.model import ActionEvent, ResumeToken
+from untether.runner import JsonlStreamState
 from untether.runners.claude import (
     _ACTIVE_RUNNERS,
     _DISCUSS_APPROVED,
@@ -652,6 +654,50 @@ async def test_1306_drains_without_stdin_write_nothing() -> None:
     assert "control_response.hook_callback_failed" in events
     assert "catalog.refresh_failed" in events
     assert not state.auto_approve_queue and not state.pending_catalog_refresh_ids
+
+
+@pytest.mark.anyio
+async def test_907_control_request_too_long_to_read_is_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The CLI waits for an answer to every request: one Untether can't read
+    is denied."""
+    monkeypatch.setattr("untether.utils.streams._MAX_LINE_BYTES", 1000)
+    runner = ClaudeRunner(claude_cmd="claude")
+    state = ClaudeStreamState()
+    stream = JsonlStreamState(expected_session=None)
+    stdin = AsyncMock()
+    send, stdout = anyio.create_memory_object_stream[bytes](8)
+    request = {
+        "type": "control_request",
+        "request_id": "req-long",
+        "request": {"subtype": "can_use_tool", "input": {"content": "x" * 5000}},
+    }
+    data = json.dumps(request).encode()
+    for chunk in (data[:3000], data[3000:] + b"\n"):
+        send.send_nowait(chunk)
+    send.close()
+    events = [
+        evt
+        async for evt in runner._iter_jsonl_events(
+            stdout=stdout,
+            stream=stream,
+            state=state,
+            resume=None,
+            logger=get_logger(),
+            pid=1,
+            session_stdin=stdin,
+        )
+    ]
+    assert [e.action.title for e in events] == [
+        "Skipped an event from claude that was too long to read"
+    ]
+    (call,) = stdin.send.await_args_list
+    response = json.loads(call.args[0])["response"]
+    assert response["request_id"] == "req-long"
+    assert response["response"]["behavior"] == "deny"
+    # Control traffic never counts as the last stream event (#502).
+    assert stream.last_event_type is None
 
 
 @pytest.mark.anyio
@@ -2589,7 +2635,10 @@ def _exit_plan_request(request_id: str = "req-383") -> claude_schema.StreamJsonM
     )
 
 
-_CARRY_OUT = "Approving lets Claude carry out this plan without further prompts."
+_CARRY_OUT = (
+    "Approving lets Claude carry out this plan."
+    " It still asks before some steps, such as writing outside the project."
+)
 _RESUMES = (
     " Plan mode resumes when this reply ends,"
     " or after the background agents it starts have finished."

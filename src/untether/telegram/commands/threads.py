@@ -10,6 +10,7 @@ import anyio
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...logging import get_logger
 from ...transport import RenderedMessage
+from ...utils.error_display import redact_error_secrets
 
 logger = get_logger(__name__)
 
@@ -127,7 +128,9 @@ def _format_thread_list(
 
     for thread in threads[:_MAX_THREADS]:
         thread_id = thread.get("id", "")
-        title = thread.get("title") or thread.get("name") or thread_id
+        title = redact_error_secrets(
+            thread.get("title") or thread.get("name") or thread_id
+        )
         # Truncate long titles
         if len(title) > 40:
             title = title[:37] + "..."
@@ -146,7 +149,7 @@ def _format_thread_list(
 
 def _format_thread_detail(thread_id: str, info: dict) -> tuple[str, list[list[dict]]]:
     """Format a single thread's details with action buttons."""
-    title = info.get("title") or info.get("name") or thread_id
+    title = redact_error_secrets(info.get("title") or info.get("name") or thread_id)
     lines = [
         f"<b>{title}</b>",
         f"<code>{thread_id}</code>",

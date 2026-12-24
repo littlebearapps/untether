@@ -102,6 +102,34 @@ async def test_ctx_command_requires_topic(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_topic_ctx_show_reports_stale_ctx_line(tmp_path: Path) -> None:
+    """#1756: replying to a removed project's `dir:` line must not raise."""
+    transport = FakeTransport()
+    cfg = replace(
+        make_cfg(transport),
+        topics=TelegramTopicsSettings(enabled=True, scope="all"),
+    )
+    store = TopicStateStore(tmp_path / "topics.json")
+    msg = replace(
+        _msg("/ctx", thread_id=7, is_topic_message=True),
+        reply_to_text="done\n\ndir: gone",
+        reply_to_is_self=True,
+    )
+
+    await _handle_ctx_command(
+        cfg,
+        msg,
+        args_text="",
+        store=store,
+        resolved_scope="all",
+        scope_chat_ids=frozenset({msg.chat_id}),
+    )
+
+    text = transport.send_calls[-1]["message"].text
+    assert "unknown project 'gone' in ctx line" in text
+
+
+@pytest.mark.anyio
 async def test_chat_ctx_command_sets_binding(tmp_path: Path) -> None:
     transport = FakeTransport()
     runtime, state_path = _runtime(tmp_path)

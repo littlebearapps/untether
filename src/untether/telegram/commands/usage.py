@@ -23,7 +23,7 @@ import httpx
 
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...logging import get_logger
-from ...utils.error_display import user_safe_error
+from ...utils.error_display import redact_error_secrets, user_safe_error
 
 if TYPE_CHECKING:
     from ...runners.antigravity import AntigravityRunner
@@ -277,7 +277,7 @@ def _format_debug_section() -> str:
             lines.append(f"• cache: last success {wall}")
 
     if stats.last_error_kind:
-        msg = stats.last_error_message or "(no message)"
+        msg = redact_error_secrets(stats.last_error_message or "(no message)")
         # Truncate long messages so the debug block stays compact.
         if len(msg) > 120:
             msg = msg[:117] + "…"
@@ -590,7 +590,11 @@ def _codex_quota_lines(usage: CodexUsage) -> list[str]:
             " ChatGPT plan quota to show."
         ]
     lines: list[str] = []
-    if usage.allowed is False:
+    if usage.on_credits:
+        lines.append(
+            "💳 Your plan's included usage is used up, so Codex is now using credits."
+        )
+    elif usage.allowed is False:
         reached = _CODEX_REACHED.get(usage.reached_type or "")
         why = f" ({reached})" if reached else ""
         lines.append(f"🛑 Codex is blocking new turns until the limit resets{why}.")

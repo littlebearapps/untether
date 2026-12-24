@@ -36,6 +36,7 @@ from ..utils.env_policy import (
     log_dropped_once,
     log_user_extensions_once,
 )
+from ..utils.error_display import redact_error_secrets
 from ..utils.paths import get_run_base_dir, relativize_command, relativize_path
 from .extra_args_guard import (
     SECURITY_DOC_REF,
@@ -259,7 +260,7 @@ def _clap_argv_error_line(stderr_lines: list[str] | None) -> str | None:
     for line in stderr_lines or ():
         stripped = line.strip()
         if stripped.startswith(_CLAP_ARGV_ERROR_PREFIXES):
-            return stripped[:200]
+            return redact_error_secrets(stripped)[:200]  # #1774
     return None
 
 

@@ -80,6 +80,7 @@ from ..interactive.questions import (
 )
 from ..logging import get_logger
 from ..model import UntetherEvent
+from ..utils.error_display import redact_error_secrets
 from ..utils.paths import get_run_channel_id
 from . import gate_hook, gate_plugin, gate_policy
 
@@ -362,7 +363,7 @@ def _answer_title(decision: Decision) -> str:
         shown = "; ".join(decision.answers.values())
     else:
         return "❓ question closed without an answer"
-    shown = " ".join(shown.split())
+    shown = " ".join(redact_error_secrets(shown).split())  # #1774
     if len(shown) > 80:
         shown = shown[:79] + "…"
     return f"❓ answered: {shown}"

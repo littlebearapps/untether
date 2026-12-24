@@ -1061,9 +1061,8 @@ _PREAMBLE_TAIL = (
     "  - To send files to the user, write them to `.untether-outbox/`\n"
     "  - Example: `mkdir -p .untether-outbox && cp docs/plan.md .untether-outbox/`\n"
     "  - Files are delivered as Telegram documents when the run completes\n"
-    "  - Only files written or copied into it during this run are sent — "
-    "older leftovers are moved aside. To resend an older file, copy it in "
-    "again.\n"
+    "  - Only files written or copied into it during this run are sent. "
+    "To resend an older file, copy it in again.\n"
     "  - The user can also request any project file with `/file get <path>`\n"
     "  ### Next Steps\n"
     "  - [Remaining work, if any]\n"
@@ -5312,7 +5311,8 @@ class ProgressEdits:
         line only, no ``kind:`` prefix and no ``(status)`` suffix. The raw
         :meth:`_last_action_summary` form stays for log fields."""
         for action_state in reversed(list(self.tracker._actions.values())):
-            return _trim_line(action_state.action.title or "", 80) or None
+            title = redact_error_secrets(action_state.action.title or "")  # #1774
+            return _trim_line(title, 80) or None
         return None
 
     async def _run_loop(self, bg_tg: anyio.abc.TaskGroup) -> None:
@@ -8107,6 +8107,7 @@ async def handle_message(
     _auto_continued_count: int = 0,
     _empty_resent_count: int = 0,
     _stream_idle_retried_count: int = 0,
+    _outbox_sent: frozenset[tuple[str, int, int]] = frozenset(),
 ) -> None:
     """``on_spawn`` (#1568) is called with True as the engine is launched, and
     with False if a pre-spawn guard then refused or /cancel came first, so a
@@ -8117,7 +8118,9 @@ async def handle_message(
     # recovery re-entries below inherit it. Taken here when the caller (tests,
     # API users) didn't supply one.
     run_outbox_since = outbox_since if outbox_since is not None else time.time()
-    outbox_seen: set[tuple[str, int, int]] = set()
+    # #1801: a recovery re-entry reads the same folder, so it starts with what
+    # was sent before it. Files over the limit aren't carried: it may send them.
+    outbox_seen: set[tuple[str, int, int]] = set(_outbox_sent)
     from .telegram.outbox_delivery import run_outbox_subdir
 
     # #1594: this dispatch's own outbox folder, so concurrent runs on one
@@ -8164,6 +8167,12 @@ async def handle_message(
         channel_id=incoming.channel_id,
         user_msg_id=incoming.message_id,
         resume=resume_token.value if resume_token else None,
+        text_len=len(incoming.text),
+    )
+    # #205 / #1782: a message may carry credentials or personal details.
+    logger.debug(
+        "handle.incoming_text",
+        user_msg_id=incoming.message_id,
         text=incoming.text,
     )
 
@@ -8666,6 +8675,10 @@ async def handle_message(
         journal_state["written"] = True
         from .triggers.journal import record_run
 
+        # #1553: cancelled, time-limited and failed runs pass no model of their own.
+        fields.setdefault(
+            "model", _model_log_fields(progress_tracker.meta).get("model")
+        )
         record_run(context, outcome=outcome, ok=ok, engine=runner.engine, **fields)
 
     # #596: set by _deliver_final when an empty-result no-op resume is detected
@@ -9670,6 +9683,12 @@ async def handle_message(
         )
         return True
 
+    def _note_outbox_sent(result: Any) -> None:
+        """#1801: what any recovery re-entry must not send again."""
+        nonlocal _outbox_sent
+        names = {f.rel_path.name for f in result.sent}
+        _outbox_sent |= {k for k in outbox_seen if k[0] in names}
+
     async def _deliver_outbox_now(reply_to_msg_id: MessageId) -> None:
         """Deliver ``.untether-outbox/`` right after a live turn's final —
         a live run's generator only returns when the session closes, which
@@ -9704,6 +9723,7 @@ async def handle_message(
                 archive_before=archive_before,
                 seen=outbox_seen,
             )
+            _note_outbox_sent(result)
         except Exception:  # noqa: BLE001
             logger.warning("outbox.delivery_failed", exc_info=True)
             return
@@ -10906,6 +10926,7 @@ async def handle_message(
                 quarantine_store=_qstore,
                 # #924: the dispatch's outbox cutoff survives the re-entry.
                 outbox_since=run_outbox_since,
+                _outbox_sent=_outbox_sent,
                 may_start=may_start,
                 # Carry ALL recovery counters so an alternating empty-resume ↔
                 # auto-continue ↔ stream-idle-retry chain can't reset another
@@ -10996,7 +11017,7 @@ async def handle_message(
                             deny_globs=_oc.deny_globs,
                             max_download_bytes=_oc.max_download_bytes,
                             max_files=_oc.outbox_max_files,
-                            cleanup=True,  # subprocess 2 starts fresh
+                            cleanup=_oc.outbox_cleanup,
                             deliver_directories=getattr(
                                 _oc, "outbox_deliver_directories", "off"
                             ),
@@ -11004,6 +11025,7 @@ async def handle_message(
                             archive_before=_archive_before,
                             seen=outbox_seen,
                         )
+                        _note_outbox_sent(result)
                         logger.info(
                             "outbox.delivered_pre_auto_continue",
                             sent=len(result.sent),
@@ -11070,6 +11092,7 @@ async def handle_message(
                 quarantine_store=_qstore,
                 # #924: files subprocess 1 wrote stay fresh for subprocess 2.
                 outbox_since=run_outbox_since,
+                _outbox_sent=_outbox_sent,
                 may_start=may_start,
                 _auto_continued_count=_auto_continued_count + 1,
                 # Carry the other recovery guards so they can't be reset by an
@@ -11157,6 +11180,7 @@ async def handle_message(
                 clock=clock,
                 quarantine_store=_qstore,
                 outbox_since=run_outbox_since,  # #924
+                _outbox_sent=_outbox_sent,
                 may_start=may_start,
                 # Carry the other recovery counters so an alternating chain
                 # can't reset another guard and loop.

@@ -169,6 +169,12 @@ App-server only. Checked against codex-cli 0.171.0 (schema, source, and the toke
   parse is only an extra "Codex reads it as" line. File cards take the diff from the `fileChange` item
   (`item/started`, refreshed by `item/fileChange/patchUpdated`), cached by item id from any thread before the
   sub-agent filter; P-B saw `item/started` about 5 ms before the request. Diff preview off shows the paths only.
+  The request itself carries no change, so one with nothing recorded is declined with a ⚠️ row instead of a card
+  (`codex.app_server.approval_unreviewable`, [#907](https://github.com/littlebearapps/untether/issues/907)). That
+  happens when either notification was over Untether's 10 MB line limit: it is dropped, and so is every change recorded
+  before it, because the item it was for is unknown. Recorded changes last until their item completes (newest 32), not
+  until the main turn ends, since a sub-agent can outlive it. An item recorded with no changes keeps its card only when
+  the request has a `grantRoot` to show.
 - **Buttons.** ✅ Approve = `accept`, 🔁 Allow for session = `acceptForSession`, 📌 Always allow `<prefix>` / `<host>`
   (saved on this host) = `acceptWithExecpolicyAmendment` / `applyNetworkPolicyAmendment` (Codex writes
   `$CODEX_HOME/rules/default.rules`), ❌ Deny = `decline` (always offered, D2), 🛑 Stop = `cancel` (the turn ends and

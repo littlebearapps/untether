@@ -29,7 +29,7 @@ A bare "retry" isn't a next step: say who retries and how. `tests/test_error_nex
 
 **Australian English** (cancelled, recognise, behaviour).
 
-**Never leak secrets.** An engine error shown on a card has URL userinfo and query values masked, and credential-shaped tokens (`sk-…`, `Bearer …`, `api_key=…`, bot tokens…) replaced with `[secret]` (`utils/error_display.redact_error_secrets`, which runs the pattern set it shares with the log redactor, `logging.redact_secrets`, #1599). Command replies quote an error only through `user_safe_error` (paths, URLs and secrets removed, length capped) or, when the user must fix a path (a project or `@branch` error), `redact_error_secrets` (secrets masked, paths kept), and `agy` text only through `redact_agy_text`.
+**Never leak secrets.** An engine error shown on a card has URL userinfo and query values masked, and credential-shaped tokens (`sk-…`, `Bearer …`, `api_key=…`, bot tokens…) replaced with `[secret]` (`utils/error_display.redact_error_secrets`, which runs the pattern set it shares with the log redactor, `logging.redact_secrets`, #1599). Command replies quote an error only through `user_safe_error` (paths, URLs and secrets removed, length capped) or, when the user must fix a path (a project or `@branch` error), `redact_error_secrets` (secrets masked, paths kept), and `agy` text only through `redact_agy_text`. Every tool row on a progress card goes through `redact_error_secrets` in `markdown.py`, before it is shortened (mask before any cut: half a key matches no pattern), except an approval that is still waiting ([#1774](https://github.com/littlebearapps/untether/issues/1774)).
 
 ## Engine end-of-life and CLI flag drift
 
@@ -115,6 +115,7 @@ A model id or session id that could be read as a command-line flag is refused be
 
 | Pattern | Hint | Engines |
 |---------|------|---------|
+| `argument list too long` | The message is too long to start this engine. Split it up, or put the text in a project file and ask the engine to read it ([#1781](https://github.com/littlebearapps/untether/issues/1781)). | AMP, Gemini (Pi and OpenCode take prompts of any size since v0.36.3) |
 | `context_length_exceeded` | Session context is too long. Start a fresh session with `/new`. | Claude, Codex, OpenCode |
 | `max_tokens` | Token limit exceeded. Start a fresh session with `/new`. | Claude, Codex, OpenCode |
 | `context window` | Session context is too long. Start a fresh session with `/new`. | Claude, Codex, OpenCode |

@@ -48,7 +48,9 @@ Notes:
 
 Use `--print` and `--mode json` for headless JSONL output.
 
-Pi does not accept `-- <prompt>` to protect prompts starting with `-`. Untether prefixes a leading space if the prompt begins with `-` so it is not parsed as a flag.
+The prompt goes on stdin, which Pi documents as "prepend its contents to the first prompt" ([#1781](https://github.com/littlebearapps/untether/issues/1781)). As an argument it was
+limited to 128 KiB, and Pi read a leading `-` as a flag and a leading `@` as a file to attach. A NUL character is
+removed first; Pi trims blank space at either end.
 
 ---
 
@@ -89,8 +91,11 @@ Notes:
 * A `/config` or `/model` override replaces `pi.model` for that chat.
 * Session files are stored under Pi's default session dir:
   `~/.pi/agent/sessions/--<cwd>--` (with path separators replaced by `-`), or
-  under `$PI_CODING_AGENT_DIR/sessions/` when that variable is set.
-* The Pi runner explicitly creates the session dir with `0o700` (rwx------) and chmods any pre-existing dir to the same mode ([#207](https://github.com/littlebearapps/untether/issues/207)) so other users on a shared host can't read Pi session JSONL.
+  under `$PI_CODING_AGENT_DIR/sessions/` when that variable is set. With
+  `PI_CODING_AGENT_SESSION_DIR` set, they go directly in that folder: Pi 1.10.0
+  looks a session id up there and nowhere else. Both variables are passed to
+  the child ([#1300](https://github.com/littlebearapps/untether/issues/1300)).
+* The Pi runner explicitly creates the session dir with `0o700` (rwx------) and chmods any pre-existing dir to the same mode ([#207](https://github.com/littlebearapps/untether/issues/207)) so other users on a shared host can't read Pi session JSONL. An existing `PI_CODING_AGENT_SESSION_DIR` folder keeps the permissions you gave it.
 
 ---
 
@@ -105,7 +110,7 @@ Expose a module-level `BACKEND = EngineBackend(...)`.
 The runner should launch Pi in headless JSON mode:
 
 ```text
-pi [extra_args] --print --mode json [--provider <provider>] [--model <model>] [--thinking <level>] --session <session.jsonl> <prompt>
+pi [extra_args] --print --mode json [--provider <provider>] [--model <model>] [--thinking <level>] --session <session.jsonl> < <prompt>
 ```
 
 `--thinking` carries the chat's `/reasoning` level ([#1519](https://github.com/littlebearapps/untether/issues/1519)): Pi 1.7.0 accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and Untether offers exactly those. It is passed on new, resumed and `/continue` runs (Pi applies an explicit `--thinking` to a resumed session too). A model id with a `:<level>` suffix (`sonnet:high`) still works, but Pi gives an explicit `--thinking` precedence over the suffix, so a `/reasoning` level wins; clear it with `/reasoning clear` to use the suffix. The level also appears in the footer.
@@ -119,7 +124,7 @@ Pi 0.78.0 (`resolveSessionPath`) treats a `--session` value containing `/` or `\
 - a session id in Pi's own grammar (`[A-Za-z0-9]`, then `[A-Za-z0-9._-]`, ending alphanumeric) — what Untether saves after a run (the full id) and what a resume line normally carries;
 - an absolute or `~/` path to a `.jsonl` file whose real path (symlinks resolved) is inside `<PI_CODING_AGENT_DIR or ~/.pi/agent>/sessions/` or `PI_CODING_AGENT_SESSION_DIR` — what Untether hands a new run.
 
-Everything else (`/tmp/x.jsonl`, a relative path, a URL) is refused before spawning with the plain invalid-session message, and the chat's saved session is kept. A custom `sessionDir` in Pi's own `settings.json` isn't read: a session file there resumes by id, not by path. The subprocess gets an allowlisted environment (plus `NO_COLOR=1` and `CI=1`), not Untether's full environment.
+Everything else (`/tmp/x.jsonl`, a relative path, a URL) is refused before spawning with the plain invalid-session message, and the chat's saved session is kept. A custom `sessionDir` in Pi's own `settings.json` isn't read: a session file there resumes by id, not by path. The subprocess gets an allowlisted environment (plus the two folder variables above, `NO_COLOR=1` and `CI=1`), not Untether's full environment.
 
 #### Event translation
 

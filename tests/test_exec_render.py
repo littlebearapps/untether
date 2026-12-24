@@ -25,7 +25,7 @@ from untether.markdown import (
     starts_with_pictograph,
 )
 from untether.model import Action, ActionEvent, ResumeToken, StartedEvent, UntetherEvent
-from untether.progress import ProgressTracker
+from untether.progress import ProgressTracker, close_open_actions
 from untether.telegram.render import render_markdown
 from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
@@ -789,3 +789,139 @@ def test_871_codex_command_with_backtick_renders_one_line() -> None:
     text, entities = _render_lines(lines)
     assert len(text.splitlines()) == 2
     assert 'echo "a `b` c"' in _code_texts(text, entities)
+
+
+# --- #1774: keys in a command are masked on every live card --------------------
+# First tests from PR #1776 by dantebo3010.
+
+_KEY = "sk-ant-api03-" + "A" * 40
+
+
+def _card(
+    *events: UntetherEvent,
+    verbosity: str = "compact",
+    now: float | None = None,
+    cancelled: bool = False,
+) -> str:
+    tracker = ProgressTracker(engine="opencode", clock=lambda: 1.0)
+    for evt in events:
+        tracker.note_event(evt)
+    state = tracker.snapshot()
+    if cancelled:
+        state = close_open_actions(state)
+    formatter = MarkdownFormatter(verbosity=verbosity)  # type: ignore[arg-type]
+    return assemble_markdown_parts(
+        formatter.render_progress_parts(state, elapsed_s=1.0, now=now)
+    )
+
+
+@pytest.mark.parametrize("verbosity", ["compact", "verbose"])
+@pytest.mark.parametrize("case", ["running", "tail", "done", "failed", "cancelled"])
+@pytest.mark.parametrize(
+    ("kind", "title", "detail"),
+    [
+        (
+            "command",
+            f"echo `X_API_KEY={_KEY}` && ls",
+            {
+                "name": "Bash",
+                "input": {"command": f"curl -H 'Authorization: Bearer {_KEY}' x"},
+            },
+        ),
+        (
+            "tool",
+            f"grep: `token={_KEY}`",
+            {"name": "Grep", "input": {"pattern": f"token={_KEY}"}},
+        ),
+        ("tool", f"fetch {_KEY}", {"name": "fetch", "args": {"q": f"a {_KEY}"}}),
+        ("tool", "BashOutput", {"name": "BashOutput", "result_preview": f"k\n{_KEY}"}),
+        (
+            "web_search",
+            f"what is {_KEY}",
+            {"name": "WebSearch", "input": {"query": _KEY}},
+        ),
+        ("subagent", f"use {_KEY}", {"name": "Task", "input": {"description": _KEY}}),
+        (
+            "file_change",
+            f"/x/{_KEY}/a.py",
+            {"name": "Edit", "input": {"file_path": f"/x/{_KEY}", "old_string": _KEY}},
+        ),
+        ("file_change", "a.py", {"changes": [{"path": f"/x/{_KEY}/a.py"}]}),
+        ("note", f"thinking about {_KEY}\nand more", {}),
+        ("warning", f"pi failed: {_KEY}", {}),
+    ],
+)
+def test_1774_no_card_shows_a_key(
+    case: str, verbosity: str, kind: str, title: str, detail: dict
+) -> None:
+    events = [action_started("a", kind, title, detail=detail)]
+    if case in ("done", "failed"):
+        ok = case == "done"
+        exit_code = {"exit_code": 0 if ok else 1}
+        events.append(
+            action_completed("a", kind, title, ok=ok, detail={**detail, **exit_code})
+        )
+    text = _card(
+        *events,
+        verbosity=verbosity,
+        now=200.0 if case == "tail" else None,
+        cancelled=case == "cancelled",
+    )
+    assert "sk-ant" not in text
+    assert "AAAA" not in text
+    if title != "BashOutput":
+        assert "[secret]" in text
+    # Every code span is closed: what follows the rows isn't swallowed.
+    plain, entities = render_markdown(text + "\n\nEND")
+    if kind != "command":  # a command's own backticks show inside its span
+        assert "`" not in plain
+    assert plain.rstrip().endswith("END")
+    assert not [
+        e
+        for e in entities
+        if e["type"] in ("code", "pre")
+        and "END" in plain[e["offset"] : e["offset"] + e["length"]]
+    ]
+
+
+def test_1774_a_long_command_is_masked_before_it_is_cut() -> None:
+    """The cut must not leave the start of a key that no longer looks like one."""
+    title = "x" * 286 + f" {_KEY}"
+    line = format_action_line(
+        Action(id="a", kind="command", title=title), "started", None, command_width=300
+    )
+    assert "sk-" not in line
+
+
+def test_1774_masking_inside_a_fence_keeps_the_fence() -> None:
+    title = f"diff:\n```diff\n-token={_KEY}\n+token=x\n```\nafter"
+    line = format_action_line(
+        Action(id="a", kind="warning", title=title),
+        "completed",
+        True,
+        command_width=300,
+    )
+    assert line == "✓ diff:\n```diff\n-token=[secret]\n+token=[secret]\n```\nafter"
+
+
+def test_1774_a_waiting_approval_shows_what_runs_then_is_masked() -> None:
+    """The user must see what they approve; once answered, the row is history."""
+    title = f"Permission Request - Bash `curl -H 'x: {_KEY}'`"
+    waiting = action_started(
+        "a",
+        "warning",
+        title,
+        detail={"request_id": "r", "inline_keyboard": {"buttons": [[]]}},
+    )
+    assert _KEY in _card(waiting)
+    answered = action_completed("a", "warning", title, ok=True, detail={})
+    assert _KEY not in _card(waiting, answered)
+    assert _KEY not in _card(waiting, cancelled=True)
+
+
+def test_1774_no_detail_stays_none() -> None:
+    action = Action(id="a", kind="tool", title="x")
+    assert format_verbose_detail(action) is None
+    assert format_action_line(action, "started", None, command_width=None) == (
+        "▸ tool: x"
+    )

@@ -1249,6 +1249,10 @@ the prompt or the answer:
 | `capped` | the trigger had already started `max_runs_per_day` runs that day; nothing ran (`ok` is `false`) ([#1568](https://github.com/littlebearapps/untether/issues/1568)) |
 | `quiet_hours` | the fire fell in the trigger's `quiet_hours` and was skipped, or held until the window's end with `quiet_hours_mode = "defer"` (`ok` is `true`) |
 
+`model` is the model the engine reported or, if the run stopped before that,
+the one Untether asked for; `null` means neither
+([#1553](https://github.com/littlebearapps/untether/issues/1553)).
+
 The throttle fields count Claude's rate-limit waits (`rejected` is true when
 Anthropic refused a request outright) and API retries during that run, so a
 run that ended `ok` after being throttled is visible. Other engines report

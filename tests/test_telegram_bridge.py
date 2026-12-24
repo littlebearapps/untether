@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -29,6 +30,7 @@ from untether.runners.mock import Return, ScriptRunner, Sleep, Wait
 from untether.scheduler import ThreadScheduler
 from untether.settings import TelegramFilesSettings, TelegramTopicsSettings
 from untether.telegram.api_models import Chat, File, ForumTopic, Message, Update, User
+from untether.telegram.api_schemas import decode_update
 from untether.telegram.bridge import (
     TelegramBridgeConfig,
     TelegramPresenter,
@@ -49,6 +51,7 @@ from untether.telegram.commands.model import _handle_model_command
 from untether.telegram.commands.reasoning import _handle_reasoning_command
 from untether.telegram.commands.topics import _handle_topic_command
 from untether.telegram.engine_overrides import EngineOverrides
+from untether.telegram.parsing import parse_incoming_update
 from untether.telegram.render import MAX_BODY_CHARS
 from untether.telegram.reply_context import REPLY_CONTEXT_MAX_CHARS
 from untether.telegram.topic_state import TopicStateStore, resolve_state_path
@@ -4190,6 +4193,160 @@ async def test_1588_project_directive_binds_topic_only_for_admin(
     assert (bound == RunContext(project="other", branch=None)) is binds
 
 
+def _1753_raw_update(update_id: int, chat: dict[str, Any], **payload: Any) -> Any:
+    """What getUpdates returns, through the real decoder and parser."""
+    sender = {"id": 123, "is_bot": False, "first_name": "N"}
+    data = payload.pop("tap", None)
+    message = {"message_id": 100 + update_id, "date": 1, "chat": chat, **payload}
+    raw = (
+        {"message": {**message, "from": sender}}
+        if data is None
+        else {
+            "callback_query": {
+                "id": f"cb{update_id}",
+                "from": sender,
+                "chat_instance": "1",
+                "message": message,
+                "data": data,
+            }
+        }
+    )
+    decoded = decode_update(json.dumps({"update_id": update_id, **raw}))
+    return parse_incoming_update(decoded, chat_ids={chat["id"]})
+
+
+def _1753_cfg(tmp_path: Path, chat_id: int, scope: str) -> TelegramBridgeConfig:
+    """The group's project is ``alpha``; ``beta`` is for a topic to bind."""
+    for alias in ("alpha", "beta"):
+        (tmp_path / alias / f"{alias}-dir").mkdir(parents=True)
+    projects = ProjectsConfig(
+        projects={
+            alias: ProjectConfig(
+                alias=alias,
+                path=tmp_path / alias,
+                worktrees_dir=Path(".worktrees"),
+                chat_id=chat_id if alias == "alpha" else None,
+            )
+            for alias in ("alpha", "beta")
+        },
+        default_project=None,
+        chat_map={chat_id: "alpha"},
+    )
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    return replace(
+        make_cfg(FakeTransport(), runner),
+        runtime=TransportRuntime(
+            router=_make_router(runner),
+            projects=projects,
+            config_path=tmp_path / "untether.toml",
+        ),
+        topics=TelegramTopicsSettings(enabled=True, scope=cast(Any, scope)),
+    )
+
+
+@pytest.mark.anyio
+async def test_1753_browse_tap_in_a_topic_uses_the_topics_project(
+    tmp_path: Path,
+) -> None:
+    chat = {"id": -100, "type": "supergroup", "is_forum": True}
+    topic = {"message_thread_id": 77, "is_topic_message": True}
+    cfg = _1753_cfg(tmp_path, -100, "projects")
+    transport = cast(FakeTransport, cfg.exec_cfg.transport)
+    store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    await store.set_context(-100, 77, RunContext(project="beta", branch=None))
+
+    (tmp_path / "beta" / "beta-dir" / "inside.txt").write_text("x")
+
+    def buttons() -> dict[str, str]:
+        calls = [*transport.send_calls, *transport.edit_calls]
+        return {
+            button["text"]: button["callback_data"]
+            for call in calls
+            for row in call["message"]
+            .extra.get("reply_markup", {})
+            .get("inline_keyboard", [])
+            for button in row
+        }
+
+    def data_of(name: str) -> str | None:
+        return next((d for t, d in buttons().items() if name in t), None)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _1753_raw_update(1, chat, text="/browse", **topic)
+        with anyio.fail_after(10):
+            while data_of("beta-dir") is None:
+                await anyio.sleep(0.01)
+        yield _1753_raw_update(2, chat, tap=data_of("beta-dir"), **topic)
+
+    with anyio.fail_after(30):
+        await run_main_loop(cfg, poller)
+
+    texts = [call["message"].text for call in transport.send_calls]
+    assert data_of("inside.txt") is not None, texts
+    # The answer goes to the topic, not to General.
+    assert transport.send_calls[-1]["options"].thread_id == 77
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("scope", "extra", "is_forum", "thread_id", "stateful"),
+    [
+        (
+            "projects",
+            {"message_thread_id": 77, "is_topic_message": True},
+            True,
+            77,
+            True,
+        ),
+        # #1330: a forum outside the topics scope keeps no topic session.
+        ("main", {"message_thread_id": 77, "is_topic_message": True}, True, 77, False),
+        # General, and a reply thread in a group without topics (its id is the
+        # first message of the thread, not a topic).
+        ("projects", {}, True, None, False),
+        ("projects", {"message_thread_id": 77}, False, None, False),
+    ],
+)
+async def test_1753_1330_callback_topic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    extra: dict[str, Any],
+    is_forum: bool,
+    thread_id: int | None,
+    stateful: bool,
+) -> None:
+    """A tap's topic id reaches the command, and a run it starts is the
+    topic's session only where a message would find it again."""
+    cfg = _1753_cfg(tmp_path, -100, scope)
+    seen: list[tuple[int | None, bool]] = []
+
+    async def record(
+        cfg, msg, command_id, args_text, cb_thread, tasks, sched, known, mode, *a, **kw
+    ) -> None:
+        seen.append((cb_thread, mode))
+        await known(ResumeToken(engine=CODEX_ENGINE, value="tapped"), anyio.Event())
+
+    monkeypatch.setattr(telegram_loop, "dispatch_callback", record)
+    if not is_forum:
+
+        async def no_check(_cfg: TelegramBridgeConfig) -> None:
+            return None
+
+        monkeypatch.setattr(telegram_loop, "_validate_topics_setup", no_check)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        chat = {"id": -100, "type": "supergroup", "is_forum": is_forum}
+        yield _1753_raw_update(1, chat, tap="browse:d:1", **extra)
+
+    with anyio.fail_after(30):
+        await run_main_loop(cfg, poller)
+
+    assert seen == [(thread_id, stateful)]
+    store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    stored = await store.get_session_resume(-100, 77, CODEX_ENGINE)
+    assert (stored is not None) is stateful
+
+
 @pytest.mark.anyio
 async def test_run_main_loop_auto_resumes_topic_default_engine(
     tmp_path: Path,
@@ -4382,14 +4539,25 @@ async def test_run_main_loop_auto_resumes_chat_sessions(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("voice", [False, True])
 @pytest.mark.parametrize(
     ("text", "leaves"), [("/other list the files", True), ("/proj hi", False)]
 )
 async def test_1269_project_directive_never_resumes_the_chats_session(
-    tmp_path: Path, text: str, leaves: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    leaves: bool,
+    voice: bool,
 ) -> None:
     """#1269: in chat session mode, `/<other-project> …` starts fresh in that
-    project and leaves the chat's own stored session as it was."""
+    project and leaves the chat's own stored session as it was. #1755: the
+    same when the prompt was a voice message."""
+
+    async def _fake_transcribe(**_kwargs):
+        return text
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", _fake_transcribe)
     state_path = tmp_path / "untether.toml"
     store = ChatSessionStore(resolve_sessions_path(state_path))
     saved = ResumeToken(engine=CODEX_ENGINE, value="proj-session")
@@ -4424,6 +4592,7 @@ async def test_1269_project_directive_never_resumes_the_chats_session(
         forward_coalesce_s=FAST_FORWARD_COALESCE_S,
         media_group_debounce_s=FAST_MEDIA_GROUP_DEBOUNCE_S,
         session_mode="chat",
+        voice_transcription=True,
     )
 
     async def poller(_cfg: TelegramBridgeConfig):
@@ -4431,7 +4600,70 @@ async def test_1269_project_directive_never_resumes_the_chats_session(
             transport="telegram",
             chat_id=123,
             message_id=1,
-            text=text,
+            text="" if voice else text,
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+            voice=TelegramVoice(
+                file_id="v", mime_type="audio/ogg", file_size=1, duration=1, raw={}
+            )
+            if voice
+            else None,
+        )
+
+    await run_main_loop(cfg, poller)
+
+    prompt, resume = runner.calls[0]
+    assert ("(voice transcribed)" in prompt) is voice
+    stored = await ChatSessionStore(
+        resolve_sessions_path(state_path)
+    ).get_session_resume(123, None, CODEX_ENGINE)
+    if leaves:
+        assert resume is None
+        assert stored == saved
+    else:
+        assert resume == saved
+
+
+@pytest.mark.anyio
+async def test_1755_continue_in_another_project_keeps_the_chats_session(
+    tmp_path: Path,
+) -> None:
+    """`/continue /<other-project>` carries on there; the chat's own stored
+    session stays."""
+    state_path = tmp_path / "untether.toml"
+    store = ChatSessionStore(resolve_sessions_path(state_path))
+    saved = ResumeToken(engine=CODEX_ENGINE, value="proj-session")
+    await store.set_session_resume(123, None, saved)
+    runner = ScriptRunner(
+        [Return(answer="ok")], engine=CODEX_ENGINE, resume_value="other-session"
+    )
+    projects = ProjectsConfig(
+        projects={
+            alias: ProjectConfig(
+                alias=alias, path=tmp_path / alias, worktrees_dir=Path(".worktrees")
+            )
+            for alias in ("proj", "other")
+        },
+        default_project="proj",
+    )
+    for alias in ("proj", "other"):
+        (tmp_path / alias).mkdir()
+    cfg = replace(
+        make_cfg(FakeTransport(), runner),
+        runtime=TransportRuntime(
+            router=_make_router(runner), projects=projects, config_path=state_path
+        ),
+        session_mode="chat",
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text="/continue /other list the files",
             reply_to_message_id=None,
             reply_to_text=None,
             sender_id=123,
@@ -4441,14 +4673,11 @@ async def test_1269_project_directive_never_resumes_the_chats_session(
     await run_main_loop(cfg, poller)
 
     _prompt, resume = runner.calls[0]
+    assert resume is not None and resume.is_continue
     stored = await ChatSessionStore(
         resolve_sessions_path(state_path)
     ).get_session_resume(123, None, CODEX_ENGINE)
-    if leaves:
-        assert resume is None
-        assert stored == saved
-    else:
-        assert resume == saved
+    assert stored == saved
 
 
 @pytest.mark.anyio
@@ -6071,6 +6300,63 @@ async def test_run_main_loop_hides_resume_line_without_context(
     assert transport.send_calls
     final_text = transport.send_calls[-1]["message"].text
     assert resume_value not in final_text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("command", "reply_to_text", "error"),
+    [
+        ("/continue /codex /codex", None, "multiple engine directives"),
+        ("/continue", "done\n\ndir: gone", "unknown project 'gone' in ctx line"),
+        ("/ctx", "done\n\ndir: gone", "unknown project 'gone' in ctx line"),
+    ],
+)
+async def test_run_main_loop_command_directive_error_keeps_polling(
+    command: str, reply_to_text: str | None, error: str, tmp_path: Path
+) -> None:
+    """#1756: an unresolvable directive in a command must not stop the bot."""
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = make_cfg(transport, runner)
+    # /ctx keeps its binding beside the config file.
+    cfg = replace(
+        cfg,
+        runtime=TransportRuntime(
+            router=_make_router(runner),
+            projects=_empty_projects(),
+            config_path=tmp_path / "untether.toml",
+        ),
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text=command,
+            reply_to_message_id=20 if reply_to_text else None,
+            reply_to_text=reply_to_text,
+            reply_to_is_bot=bool(reply_to_text),
+            reply_to_sender_id=1 if reply_to_text else None,  # FakeBot.get_me().id
+            sender_id=123,
+            chat_type="private",
+        )
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=2,
+            text="hello",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+        )
+
+    await run_main_loop(cfg, poller)
+
+    assert any(error in call["message"].text for call in transport.send_calls)
+    assert len(runner.calls) == 1  # the command itself started nothing
+    assert runner.calls[0][0].endswith("hello")
 
 
 @pytest.mark.anyio

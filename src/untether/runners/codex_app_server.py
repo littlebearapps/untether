@@ -29,7 +29,6 @@ from typing import Any
 
 import anyio
 import msgspec
-from anyio.streams.buffered import BufferedByteReceiveStream
 
 from .. import __version__
 from ..events import EventFactory
@@ -70,7 +69,7 @@ from ..utils.antigravity_argv import COMPACT_COMMAND, native_compact_prompt
 from ..utils.antigravity_context import context_pct
 from ..utils.error_display import redact_url_secrets
 from ..utils.paths import get_run_base_dir, get_run_channel_id, relativize_path
-from ..utils.streams import _MAX_LINE_BYTES
+from ..utils.streams import LineReader
 from ..utils.subprocess import kill_process, terminate_process
 from . import codex_approvals as approvals
 from . import codex_reads
@@ -419,6 +418,11 @@ _UNTRUSTED_CONFIG_WARNING_PREFIX = (
 _APPROVAL_DECLINED_NOTE = (
     f"{_WARNING} Codex asked for approval before the run started; declined"
 )
+_CHANGE_NOT_SHOWN_NOTE = (
+    f"{_WARNING} Codex asked to edit files, but Untether couldn't show the"
+    " change (it may be too large); declined"
+)
+_MAX_FILE_CHANGES = 32  # open fileChange items kept for their cards
 _STOPPED_BY_CARD = (
     "\N{OCTAGONAL SIGN} Stopped: tell Codex what to do differently in your"
     " next message."
@@ -681,7 +685,7 @@ class AppServerRunState(CodexRunState):
     config_model: str | None = None
     proc: Any = None
     peer: CodexRpcPeer | None = None
-    reader: BufferedByteReceiveStream | None = None
+    reader: LineReader | None = None
     # The message the current line decoded to (read by translate()).
     inbound: Response | Notification | None = None
     # Writes translate() asks for: (kind, method, params), flushed after it.
@@ -1076,6 +1080,7 @@ class CodexAppServerRunner(CodexRunner):
             on_server_request=lambda method, _params: self._on_server_request(
                 state, method
             ),
+            on_dropped=lambda method: self._on_dropped(state, method),
         )
         try:
             await state.peer.submit(
@@ -1118,7 +1123,7 @@ class CodexAppServerRunner(CodexRunner):
     ) -> AsyncIterator[UntetherEvent]:
         # One buffered reader on the run state, so a later reader (cancel,
         # 962-4) never loses bytes this one buffered.
-        state.reader = BufferedByteReceiveStream(stdout)
+        state.reader = LineReader(stdout)
         peer: CodexRpcPeer = state.peer
         # #964-3a: a live run keeps reading after its first turn.
         stream.followup_turns = state.live_mode
@@ -1143,7 +1148,7 @@ class CodexAppServerRunner(CodexRunner):
                         if state.live_mode
                         else None
                     ):
-                        line = await state.reader.receive_until(b"\n", _MAX_LINE_BYTES)
+                        line = await state.reader.receive_line()
                 except (anyio.IncompleteRead, anyio.ClosedResourceError):
                     break
                 if state.live_mode and time.monotonic() >= next_tick:
@@ -1159,7 +1164,7 @@ class CodexAppServerRunner(CodexRunner):
                         state.pending_rows and state.thread_id is not None
                     ):
                         for evt in self._handle_jsonl_line(
-                            raw_line=line,
+                            raw_line=bytes(line),  # the peer handled a LongLine
                             stream=stream,
                             state=state,
                             resume=resume,
@@ -1356,7 +1361,7 @@ class CodexAppServerRunner(CodexRunner):
     async def _read_message(state: AppServerRunState) -> Any:
         """One message through the run's buffered reader (a part-read line
         is never lost) and its peer."""
-        line = await state.reader.receive_until(b"\n", _MAX_LINE_BYTES)
+        line = await state.reader.receive_line()
         return await state.peer.feed(line)
 
     @staticmethod
@@ -1608,6 +1613,21 @@ class CodexAppServerRunner(CodexRunner):
             )
         )
 
+    @staticmethod
+    def _on_dropped(state: AppServerRunState, method: str | None) -> None:
+        """#907: the peer dropped a notification too long to read. Which item
+        it was for is unknown, so any recorded change may be out of date."""
+        if method in (None, "item/started", "item/fileChange/patchUpdated"):
+            state.file_changes.clear()
+
+    @staticmethod
+    def _can_show(changes: list[Any] | None, grant_root: str | None) -> bool:
+        """#907: whether a file card has something to review. The request
+        itself never carries the change, only its item id."""
+        if not changes:
+            return changes is not None and bool(grant_root)
+        return all(isinstance(c, dict) and c.get("path") for c in changes)
+
     def _approval_card(
         self, msg: ServerRequest, state: AppServerRunState
     ) -> list[UntetherEvent]:
@@ -1620,12 +1640,30 @@ class CodexAppServerRunner(CodexRunner):
             decline = DECLINE_HANDLERS[msg.method](msg.params)
             state.outbox.append(("reply", msg.id, decline))  # type: ignore[arg-type]
             return []
-        request_id = approvals.new_request_id()
         file_changes = (
             state.file_changes.get(params.item_id)
             if isinstance(params, cas.FileChangeApprovalParams)
             else None
         )
+        if isinstance(params, cas.FileChangeApprovalParams) and not self._can_show(
+            file_changes, params.grant_root
+        ):
+            # #907: never offer Approve for a change the card can't show.
+            logger.warning("codex.app_server.approval_unreviewable", method=msg.method)
+            decline = DECLINE_HANDLERS[msg.method](msg.params)
+            state.outbox.append(("reply", msg.id, decline))  # type: ignore[arg-type]
+            state.server_requests += 1
+            return [
+                state.factory.action_completed(
+                    action_id=f"codex.server_request.{state.server_requests}",
+                    kind="warning",
+                    title=_CHANGE_NOT_SHOWN_NOTE,
+                    detail={"method": msg.method},
+                    ok=True,
+                    level="warning",
+                )
+            ]
+        request_id = approvals.new_request_id()
         card = approvals.build_card(
             request_id,
             msg.method,
@@ -1867,17 +1905,19 @@ class CodexAppServerRunner(CodexRunner):
         thread (a sub-agent's request arrives on this connection too). P-B
         (0.171.0): ``item/started`` comes ~5 ms before the request."""
         if isinstance(params, cas.PatchUpdatedParams):
-            state.file_changes[params.item_id] = list(params.changes)
-            return
-        item = params.item if isinstance(params, cas.ItemParams) else {}
-        item_id = item.get("id")
-        if item.get("type") != "fileChange" or not isinstance(item_id, str):
-            return
-        if method == "item/completed":
-            state.file_changes.pop(item_id, None)
+            item_id, changes = params.item_id, list(params.changes)
         else:
-            changes = item.get("changes")
-            state.file_changes[item_id] = changes if isinstance(changes, list) else []
+            item = params.item if isinstance(params, cas.ItemParams) else {}
+            item_id, changes = item.get("id"), item.get("changes")
+            if item.get("type") != "fileChange" or not isinstance(item_id, str):
+                return
+        state.file_changes.pop(item_id, None)
+        if method != "item/completed" and isinstance(changes, list):
+            state.file_changes[item_id] = changes
+            # Not cleared per turn: a sub-agent's item can outlive the main
+            # turn (#907). An evicted one is declined, never shown empty.
+            if len(state.file_changes) > _MAX_FILE_CHANGES:
+                del state.file_changes[next(iter(state.file_changes))]
 
     def _warning_rows(
         self, state: AppServerRunState, method: str, text: str
@@ -2988,7 +3028,6 @@ class CodexAppServerRunner(CodexRunner):
             return []
         state.saw_result = True  # sub-agent turns are filtered out upstream
         cards = self._retire_cards(state, turn.id)  # #963: none keep buttons
-        state.file_changes.clear()  # §16 item 5: per turn, bounded
         state.live_wakeups.clear()
         if state.live_mode and state.completed_turns:
             return [*cards, *self._later_turn_completed(turn, state)]

@@ -32,7 +32,7 @@ from .model import (
 from .utils.env_policy import apply_run_env
 from .utils.error_display import redact_error_secrets
 from .utils.paths import get_run_base_dir, get_run_context
-from .utils.streams import drain_stderr, iter_bytes_lines
+from .utils.streams import LongLine, drain_stderr, iter_bytes_lines
 from .utils.subprocess import (
     kill_process,
     log_process_exit,
@@ -592,15 +592,20 @@ def _sanitise_stderr(text: str) -> str:
     return text
 
 
+# #1781: how long a run without a final waits for the rest of stderr.
+_STDERR_DRAIN_GRACE_S = 0.5
+
+
 def _stderr_excerpt(lines: list[str] | None, max_chars: int = 300) -> str | None:
     """First ~max_chars of captured stderr, sanitised for user display."""
     if not lines:
         return None
-    text = "\n".join(lines)
+    # #1599: stderr can echo ``--api-key <value>`` or an env dump. Masked
+    # before the cut (#1774), which could leave part of a key unrecognised.
+    text = redact_error_secrets("\n".join(lines))
     if len(text) > max_chars:
         text = text[:max_chars] + "…"
-    # #1599: stderr can echo ``--api-key <value>`` or an env dump.
-    return _sanitise_stderr(redact_error_secrets(text))
+    return _sanitise_stderr(text)
 
 
 def _session_label(
@@ -1013,6 +1018,14 @@ class JsonlSubprocessRunner(BaseRunner):
             return f" {prompt}"
         return prompt
 
+    @staticmethod
+    def _logged_args(args: list[str], prompt: str) -> list[str]:
+        """#1782: argv for the log. A runner that passes the prompt in argv
+        puts it last (bare or as ``--flag=<prompt>``); it never reaches INFO."""
+        if prompt and args and args[-1].endswith(prompt):
+            return [*args[:-1], args[-1].removesuffix(prompt) + "<prompt redacted>"]
+        return args
+
     def decode_jsonl(self, *, line: bytes) -> Any | None:
         text = line.decode("utf-8", errors="replace")
         try:
@@ -1038,7 +1051,13 @@ class JsonlSubprocessRunner(BaseRunner):
         stream: Any,
     ) -> AsyncIterator[bytes]:
         async for raw_line in iter_bytes_lines(stream):
-            yield raw_line.rstrip(b"\n")
+            yield raw_line
+
+    def long_line_events(self, line: LongLine, *, state: Any) -> list[UntetherEvent]:
+        """#907: stand-in events for a JSONL line too long to read. Only its
+        first bytes are left, enough for ``line.event_type``."""
+        message = f"Skipped an event from {self.tag()} that was too long to read"
+        return [self.note_event(message, state=state)]
 
     def decode_error_events(
         self,
@@ -1185,8 +1204,14 @@ class JsonlSubprocessRunner(BaseRunner):
         # and talk to the process (Codex app-server, #962).
         if payload is not None:
             assert proc.stdin is not None
-            await proc.stdin.send(payload)
-            await proc.stdin.aclose()
+            try:
+                await proc.stdin.send(payload)
+                await proc.stdin.aclose()
+            except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                # #1781: the CLI quit before reading its prompt (a bad flag or
+                # model). Its own output and exit code say why: read on.
+                logger.warning("subprocess.stdin.closed_early", pid=proc.pid)
+                return
             logger.info(
                 "subprocess.stdin.send",
                 pid=proc.pid,
@@ -1366,16 +1391,29 @@ class JsonlSubprocessRunner(BaseRunner):
         stream.event_count += 1
         stream.jsonl_seq += 1
         seq = stream.jsonl_seq
-        events = self._decode_jsonl_events(
-            raw_line=raw_line,
-            line=line,
-            jsonl_seq=seq,
-            state=state,
-            resume=resume,
-            found_session=stream.found_session,
-            logger=logger,
-            pid=pid,
-        )
+        if isinstance(raw_line, LongLine):
+            logger.warning(
+                "runner.jsonl.line_too_long",
+                engine=self.engine,
+                pid=pid,
+                jsonl_seq=seq,
+                event_type=raw_line.event_type,
+                bytes=raw_line.size,
+            )
+            events = self.long_line_events(raw_line, state=state)
+            # The timeline below still sees which event it was.
+            line = json.dumps({"type": raw_line.event_type or "unknown"}).encode()
+        else:
+            events = self._decode_jsonl_events(
+                raw_line=raw_line,
+                line=line,
+                jsonl_seq=seq,
+                state=state,
+                resume=resume,
+                found_session=stream.found_session,
+                logger=logger,
+                pid=pid,
+            )
         # #631 (W5-diag): mirror Claude's background-task observation onto
         # the generic stream state. `_register_background_handle` only sees
         # the engine-specific `state` (ClaudeStreamState), not this
@@ -2042,12 +2080,15 @@ class JsonlSubprocessRunner(BaseRunner):
             yield refusal
             return
 
+        # #1781: no CLI argument can hold a NUL, and it carries no meaning.
+        prompt = prompt.replace("\0", "")
         state = self.new_state(prompt, resume)
         self.start_run(prompt, resume, state=state)
 
         tag = self.tag()
         logger = self.get_logger()
         cmd = [self.command(), *self.build_args(prompt, resume, state=state)]
+        logged_args = self._logged_args(cmd[1:], prompt)
         payload = self.stdin_payload(prompt, resume, state=state)
         # #1120: after env() so agy's own gate-key handling runs first.
         env = apply_run_env(self.env(state=state), get_run_context())
@@ -2056,7 +2097,7 @@ class JsonlSubprocessRunner(BaseRunner):
             engine=self.engine,
             resume=resume.value if resume else None,
             prompt_len=len(prompt),
-            args=cmd[1:],
+            args=logged_args,
         )
         # #205: prompt content may carry credentials/PII; keep at DEBUG so it
         # only surfaces with explicit operator opt-in.
@@ -2108,7 +2149,7 @@ class JsonlSubprocessRunner(BaseRunner):
             logger.info(
                 "subprocess.spawn",
                 cmd=cmd[0] if cmd else None,
-                args=cmd[1:],
+                args=logged_args,
                 pid=proc.pid,
             )
 
@@ -2128,8 +2169,9 @@ class JsonlSubprocessRunner(BaseRunner):
             )
 
             reader_done = anyio.Event()
+            stderr_drained = anyio.Event()
 
-            async with anyio.create_task_group() as tg:
+            async def drain() -> None:
                 # #558 phase 03: only a runner that overrides
                 # ``on_stderr_line`` gets a hooked drain; every other engine
                 # keeps the exact four-argument call.
@@ -2137,22 +2179,15 @@ class JsonlSubprocessRunner(BaseRunner):
                     type(self).on_stderr_line
                     is not JsonlSubprocessRunner.on_stderr_line
                 ):
-                    tg.start_soon(
-                        self._drain_stderr_hooked,
-                        proc,
-                        state,
-                        logger,
-                        tag,
-                        stream.stderr_capture,
+                    await self._drain_stderr_hooked(
+                        proc, state, logger, tag, stream.stderr_capture
                     )
                 else:
-                    tg.start_soon(
-                        drain_stderr,
-                        proc.stderr,
-                        logger,
-                        tag,
-                        stream.stderr_capture,
-                    )
+                    await drain_stderr(proc.stderr, logger, tag, stream.stderr_capture)
+                stderr_drained.set()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(drain)
                 tg.start_soon(
                     self._subprocess_watchdog,
                     proc,
@@ -2177,6 +2212,11 @@ class JsonlSubprocessRunner(BaseRunner):
                     async for evt in jsonl_events:
                         yield evt
                 reader_done.set()
+                if not stream.did_emit_completed:
+                    # #1781: a CLI that quit at once may have left its error
+                    # unread; bounded, as a child can hold stderr open (#502).
+                    with anyio.move_on_after(_STDERR_DRAIN_GRACE_S):
+                        await stderr_drained.wait()
                 # #502 — Close our read end of stderr so drain_stderr
                 # exits even when a child (e.g. an MCP server) inherited
                 # the stderr fd and is keeping it open. Without this the

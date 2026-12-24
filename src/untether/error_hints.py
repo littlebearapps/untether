@@ -346,6 +346,12 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         " Check your model or configuration, then try again.",
     ),
     # --- Context length ---
+    # #1781: AMP and Gemini still pass the prompt as an argument.
+    (
+        "argument list too long",
+        "The message is too long to start this engine. Split it up, or put the"
+        " text in a project file and ask the engine to read it.",
+    ),
     (
         "context_length_exceeded",
         "Session context is too long. Start a fresh session with /new.",

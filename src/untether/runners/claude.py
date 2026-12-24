@@ -131,6 +131,7 @@ from ..utils import engine_argv
 from ..utils.codex_plugin_jobs import session_plugin_job_labels, session_plugin_jobs
 from ..utils.env_audit import audit_proc_env
 from ..utils.env_policy import apply_run_env
+from ..utils.error_display import redact_error_secrets
 from ..utils.json_state import atomic_write_json
 from ..utils.paths import (
     get_run_base_dir,
@@ -139,7 +140,7 @@ from ..utils.paths import (
     get_run_thread_id,
 )
 from ..utils.proc_diag import CliScan, hook_clock
-from ..utils.streams import drain_stderr
+from ..utils.streams import LongLine, drain_stderr
 from ..utils.subprocess import (
     log_process_exit,
     manage_subprocess,
@@ -179,6 +180,9 @@ _format_diff_preview = format_diff_preview
 ENGINE: EngineId = "claude"
 DEFAULT_ALLOWED_TOOLS = ["Bash", "Read", "Edit", "Write"]
 
+_LONG_CONTROL_REQUEST_RE = re.compile(
+    rb'\s*\{\s*"type"\s*:\s*"control_request"\s*,\s*"request_id"\s*:\s*"([^"\\]+)"'
+)
 _RESUME_RE = re.compile(
     r"(?im)^\s*`?claude\s+(?:--resume|-r)\s+(?P<token>[^`\s]+)`?\s*$"
 )
@@ -4007,6 +4011,7 @@ def _translate_informational(
             model=m.group(1).strip() if m else None,
         )
     first_line = (content or "").splitlines()[0].strip() if content else ""
+    first_line = redact_error_secrets(first_line)  # #1774: before the cut
     if len(first_line) > _INFORMATIONAL_MAX_CHARS:
         first_line = first_line[: _INFORMATIONAL_MAX_CHARS - 1] + "…"
     rendered = level in _INFORMATIONAL_ROW_LEVELS and bool(first_line)
@@ -4796,7 +4801,8 @@ def _hooks_outstanding(state: ClaudeStreamState) -> list[PendingHook]:
 
 _PLAN_APPROVE_BUTTON = "✅ Approve Plan"
 _PLAN_CAPTION_CARRY_OUT = (
-    "Approving lets Claude carry out this plan without further prompts."
+    "Approving lets Claude carry out this plan."
+    " It still asks before some steps, such as writing outside the project."
 )
 # #383 C4: worded to stay true under the agent deferral — plan mode comes
 # back after the background agents the approved reply starts have finished.
@@ -5218,6 +5224,8 @@ _CONTEXT_WINDOWS_LOADED = False
 # Seeded so known models show % ctx from the first step after a restart;
 # learned windows still win, so a changed window corrects itself.
 _KNOWN_CONTEXT_WINDOWS: dict[str, int] = {
+    "claude-opus-5-6": 1_000_000,
+    "claude-sonnet-5-6": 1_000_000,
     "claude-opus-5-5": 1_000_000,
     "claude-sonnet-5-5": 1_000_000,
     "claude-fable-5-1": 1_000_000,
@@ -5611,7 +5619,7 @@ def _translate_compaction_status(
         error = event.compact_error if isinstance(event.compact_error, str) else None
         title = f"{_COMPACTION_ROW} Compaction failed"
         if error and error.strip():
-            snippet = " ".join(error.split())
+            snippet = " ".join(redact_error_secrets(error).split())  # #1774
             if len(snippet) > _COMPACTION_ERROR_CHARS:
                 snippet = snippet[: _COMPACTION_ERROR_CHARS - 1] + "…"
             title += f" · {snippet}"
@@ -7278,7 +7286,9 @@ def _register_task(
     if event.tool_use_id is not None:
         task.tool_use_id = event.tool_use_id
     if event.description is not None:
-        task.description = event.description
+        # #1774: masked where it enters, so every label, notice and log line
+        # that cuts it short does so after masking.
+        task.description = redact_error_secrets(event.description)
     if event.subagent_type is not None:
         task.subagent_type = event.subagent_type
     if event.is_backgrounded is not None:
@@ -7382,7 +7392,8 @@ def _apply_task_event(
                 task = ClaudeTask(
                     task_id=task_id,
                     task_type=entry.get("task_type"),
-                    description=entry.get("description"),
+                    description=redact_error_secrets(entry.get("description") or "")
+                    or None,
                     is_backgrounded=True,
                 )
                 state.tasks[task_id] = task
@@ -8764,7 +8775,7 @@ def _absorb_injected(
     label = "steer" if steer_text is not None else "follow-up"
     title = f"\N{RIGHTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16} {label} received"
     if steer_text:
-        snippet = " ".join(steer_text.split())
+        snippet = " ".join(redact_error_secrets(steer_text).split())  # #1774
         if len(snippet) > _STEER_SNIPPET_CHARS:
             snippet = snippet[: _STEER_SNIPPET_CHARS - 1] + "…"
         title = f"{title}: {snippet}"
@@ -8998,7 +9009,7 @@ def translate_claude_event(
                     if task is not None and task.description:
                         # Prefer the registered top-level description (#785).
                         label = task.description
-                    label = label or "background task"
+                    label = redact_error_secrets(label or "") or "background task"
                     if task is not None:
                         label = _finish_label(task, label)
                     state.turn_notifications.append(label)
@@ -11120,6 +11131,22 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state: ClaudeStreamState,
     ) -> list[UntetherEvent]:
         return []
+
+    def long_line_events(
+        self, line: LongLine, *, state: ClaudeStreamState
+    ) -> list[UntetherEvent]:
+        # #907: never leave the CLI waiting for an answer to a request
+        # Untether couldn't read. Deny it, as nobody can review it.
+        request = _LONG_CONTROL_REQUEST_RE.match(line)
+        if request is not None:
+            state.auto_deny_queue.append(
+                (
+                    request.group(1).decode(),
+                    "Untether: this request was too long to read, so it was denied.",
+                )
+            )
+        # Explicit parent: zero-arg super() breaks in a slots dataclass (< 3.14).
+        return JsonlSubprocessRunner.long_line_events(self, line, state=state)
 
     async def _iter_jsonl_events(
         self,

@@ -257,6 +257,18 @@ async def test_early_exit_is_exited(tmp_path: Path, supported: list[str]) -> Non
 
 
 @pytest.mark.anyio
+async def test_907_answer_too_long_to_read_is_an_error_not_a_crash(
+    tmp_path: Path, supported: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("untether.utils.streams._MAX_LINE_BYTES", 100_000)
+    big = {"result": {"x": "y" * 400_000}}
+    fake = Fake(tmp_path, override={"account/rateLimits/read": big})
+    with anyio.fail_after(15), pytest.raises(reads.CodexReadError) as exc:
+        await reads.get_usage(fake.runner())
+    assert exc.value.kind == "error"
+
+
+@pytest.mark.anyio
 async def test_unsupported_gate_never_spawns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -391,6 +403,58 @@ def test_multi_bucket_and_single_bucket_fallback() -> None:
     ).build()
     assert [b.name for b in single.buckets] == ["codex"]
     assert single.allowed is None
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "on_credits"),
+    [
+        ({}, False),  # no credit fields at all
+        ({"credits": {"hasCredits": False, "unlimited": False}}, False),
+        ({"credits": {"hasCredits": True, "unlimited": False}}, True),
+        ({"credits": {"hasCredits": False, "unlimited": True}}, True),
+        # A workspace cap stops turns whatever the balance says.
+        (
+            {
+                "credits": {"hasCredits": True, "unlimited": False},
+                "spendControlReached": True,
+            },
+            False,
+        ),
+        (
+            {
+                "credits": {"hasCredits": True, "unlimited": False},
+                "rateLimitReachedType": "workspace_member_usage_limit_reached",
+            },
+            False,
+        ),
+    ],
+)
+def test_1780_footer_says_credits_or_limit_reached(
+    snapshot: dict[str, Any], on_credits: bool
+) -> None:
+    bucket = {
+        "limitId": "codex",
+        "primary": {
+            "usedPercent": 100,
+            "windowDurationMins": 10080,
+            "resetsAt": 1000 + 2 * 86400 + 21 * 3600,
+        },
+        "rateLimitReachedType": "rate_limit_reached",
+        **snapshot,
+    }
+    raw = reads.parse_usage(
+        {"account": {"type": "chatgpt", "planType": "pro"}}, _limits(codex=bucket)
+    )
+    usage = raw.build()
+    assert usage.on_credits is on_credits
+    assert reads.format_usage_footer(usage, always_show=False, now=1000) == [
+        "💳 Codex is using credits — plan usage resets in 2d 21h"
+        if on_credits
+        else "🛑 Codex usage limit reached — resets in 2d 21h"
+    ]
+    # Included usage still allowed: credits on the account change nothing.
+    raw.allowed = True
+    assert raw.build().on_credits is False
 
 
 @pytest.mark.anyio

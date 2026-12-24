@@ -4,14 +4,15 @@ import os
 import re
 import textwrap
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
 from .model import Action, ActionEvent, StartedEvent, UntetherEvent
 from .progress import ProgressState, keyboard_actions
 from .transport import RenderedMessage
-from .utils.error_display import redact_url_secrets
+from .utils.error_display import redact_error_secrets, redact_url_secrets
 from .utils.paths import relativize_path
 
 STATUS = {"running": "▸", "update": "↻", "done": "✓", "fail": "✗"}
@@ -104,6 +105,28 @@ def backtick_fence(text: str, *, minimum: int = 1) -> str:
     """A backtick fence longer than any backtick run in *text* (#855, #871)."""
     longest = max((len(m) for m in _BACKTICK_RUN_RE.findall(text)), default=0)
     return "`" * max(minimum, longest + 1)
+
+
+# #1774: every row is masked again on each repaint, and a heredoc can be long.
+_mask = lru_cache(maxsize=128)(redact_error_secrets)
+
+
+def _mask_title(action: Action) -> Action:
+    """#1774: *action* with the credentials in its title masked, as /export
+    does (#1715). Done on the whole title, before anything shortens it: a key
+    cut short no longer looks like one."""
+    title = str(action.title or "")
+    masked = _mask(title)
+    if masked == title:
+        return action
+    if action.kind != "command" and _BACKTICK_RUN_RE.findall(
+        masked
+    ) != _BACKTICK_RUN_RE.findall(title):
+        # The masked value ran over the end of a code span (``KEY=x`` in
+        # backticks): drop the backticks rather than leave a span open. A
+        # command is raw text here and gets its own fence later.
+        masked = masked.replace("`", "")
+    return replace(action, title=masked)
 
 
 def visible_controls(text: str) -> str:
@@ -217,6 +240,7 @@ def format_file_change_title(action: Action, *, command_width: int | None) -> st
                 kind = getattr(raw, "kind", None)
             if not isinstance(path, str) or not path:
                 continue
+            path = _mask(path)
             verb = kind if isinstance(kind, str) and kind else "update"
             rendered.append(
                 f"{verb} {format_changed_file_path(path, width=path_width)}"
@@ -373,6 +397,10 @@ def _format_action_line(
     ``→ <detail>`` second line below (slight redundancy is fine; verbose
     users opted in).
     """
+    # #1774: a request still waiting for an answer is shown as it is, because
+    # the user must see what they approve.
+    if phase == "completed" or not (action.detail or {}).get("inline_keyboard"):
+        action = _mask_title(action)
     if phase != "completed":
         status = STATUS["update"] if phase == "updated" else STATUS["running"]
         title = format_action_title(action, command_width=command_width)
@@ -453,7 +481,8 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
     Returns a single line like ``"→ src/settings.py (4821 chars)"`` or None
     if no meaningful detail is available. Commands are returned raw (callers
     fence them); Edit/Grep/Glob details carry a code span sized to *width*
-    (default 120), so callers must not shorten them again (#871).
+    (default 120), so callers must not shorten them again (#871). Every value
+    is masked before it is shortened or fenced (#1774).
     """
     span_width = width if width is not None else _VERBOSE_DETAIL_WIDTH
     detail = action.detail or {}
@@ -466,7 +495,7 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
     if action.kind == "command":
         cmd = inp.get("command", "") if isinstance(inp, dict) else str(inp)
         if cmd:
-            return shorten(cmd, 200)
+            return shorten(_mask(str(cmd)), 200)
         return None
 
     # Read: show file path + result size
@@ -475,47 +504,50 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
         if path:
             result_len = detail.get("result_len")
             suffix = f" ({result_len} chars)" if result_len else ""
-            return f"→ {relativize_path(path)}{suffix}"
+            return f"→ {_mask(relativize_path(path))}{suffix}"
         return None
 
     # Edit: show file path + brief old text
     if name in ("Edit", "edit"):
         path = inp.get("file_path", "")
         if path:
-            old = inline_code(str(inp.get("old_string", "")), 40)
+            path = _mask(relativize_path(path))
+            old = inline_code(_mask(str(inp.get("old_string", ""))), 40)
             if not old:
-                return f"→ {relativize_path(path)}"
+                return f"→ {path}"
             # "→ " + path + " " + span + "→…" must fit span_width.
             budget = max(8, span_width - len(old) - 5)
-            return f"→ {_shorten_path(relativize_path(path), budget)} {old}→…"
+            return f"→ {_shorten_path(path, budget)} {old}→…"
         return None
 
     # Write: show file path
     if name in ("Write", "write"):
         path = inp.get("file_path", "")
         if path:
-            return f"→ {relativize_path(path)}"
+            return f"→ {_mask(relativize_path(path))}"
         return None
 
     # Grep/Glob: show pattern
     if name in ("Grep", "grep", "Glob", "glob"):
         pattern = inp.get("pattern", "")
         if pattern:
-            return f"→ {inline_code(str(pattern), min(60, max(8, span_width - 8)))}"
+            return (
+                f"→ {inline_code(_mask(str(pattern)), min(60, max(8, span_width - 8)))}"
+            )
         return None
 
     # Task/subagent: show description
     if name in ("Task",):
         desc = inp.get("description", "")
         if desc:
-            return f"→ {shorten(desc, 80)}"
+            return f"→ {shorten(_mask(str(desc)), 80)}"
         return None
 
     # WebSearch: show query
     if name in ("WebSearch",):
         query = inp.get("query", "")
         if query:
-            return f'→ "{shorten(query, 80)}"'
+            return f'→ "{shorten(_mask(str(query)), 80)}"'
         return None
 
     # #481: BashOutput — Claude Code's mechanism for polling backgrounded
@@ -529,7 +561,7 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
         if isinstance(preview, str) and preview.strip():
             last = preview.rstrip().splitlines()[-1]
             if last:
-                return f"→ {shorten(last, 120)}"
+                return f"→ {shorten(_mask(last), 120)}"
         bash_id = inp.get("bash_id", "")
         if isinstance(bash_id, str) and bash_id:
             return f"→ bash:{bash_id[-8:]}"
@@ -561,7 +593,7 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
             return None
         timer = format_countdown(countdown_s)
         if isinstance(reason, str) and reason.strip():
-            return f'→ fires in {timer} · "{shorten(reason, 60)}"'
+            return f'→ fires in {timer} · "{shorten(_mask(reason), 60)}"'
         return f"→ fires in {timer}"
 
     # #481: Monitor — render countdown from heartbeat-mutated countdown_s.
@@ -575,12 +607,12 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
     server = detail.get("server", "")
     tool = detail.get("tool", name)
     if server:
-        return f"→ {server}:{tool}"
+        return f"→ {_mask(str(server))}:{_mask(str(tool))}"
 
     # Fallback: show first short string arg
     for v in inp.values():
         if isinstance(v, str) and v and len(v) < 200:
-            return f"→ {shorten(v, 80)}"
+            return f"→ {shorten(_mask(v), 80)}"
     return None
 
 

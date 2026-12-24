@@ -37,7 +37,7 @@ from ..interactive.registry import _REQUEST_TO_INPUT, Decision
 from ..logging import get_logger
 from ..markdown import inline_code
 from ..schemas import codex_app_server as cas
-from ..utils.error_display import redact_url_secrets
+from ..utils.error_display import redact_error_secrets, redact_url_secrets
 from ..utils.paths import relativize_path
 from .codex_rpc import CodexRpcClosed, CodexRpcPeer, CodexRpcWriteTimeout
 
@@ -372,7 +372,8 @@ def build_card(
         command = redact_url_secrets(params.command or "")
         summary = redact_url_secrets(_command_actions(params))
         net = params.network_approval_context or {}
-        label = _code(summary or command)
+        # Only for the row left once it is answered, so masked (#1774).
+        label = _code(redact_error_secrets(summary or command))
         if params.network_approval_context is not None:
             host = str(net.get("host") or "?")
             protocol = net.get("protocol")
@@ -412,7 +413,7 @@ def build_card(
         body.extend(lines)
         label = next(
             (
-                _code(relativize_path(str(c.get("path"))))
+                _code(redact_error_secrets(relativize_path(str(c.get("path")))))
                 for c in file_changes or ()
                 if isinstance(c, dict) and c.get("path")
             ),
@@ -530,9 +531,9 @@ def review_action_text(action: Any) -> str:
         return "an action"
     kind = action.get("type")
     if kind == "command" and isinstance(action.get("command"), str):
-        return _code(redact_url_secrets(action["command"]))
+        return _code(redact_error_secrets(action["command"]))
     if kind == "execve" and isinstance(action.get("argv"), list):
-        return _code(redact_url_secrets(" ".join(map(str, action["argv"]))))
+        return _code(redact_error_secrets(" ".join(map(str, action["argv"]))))
     if kind == "applyPatch" and isinstance(action.get("files"), list):
         count = len(action["files"])
         return f"an edit to {count} file{'s' if count != 1 else ''}"
@@ -561,7 +562,7 @@ def review_row(phase: str, params: dict[str, Any]) -> tuple[str, str, bool, bool
     title = f"{_SHIELD} {verb} {what}"
     rationale = review.get("rationale")
     if not ok and isinstance(rationale, str) and rationale:
-        title += f": {escape_markdown(_short(redact_url_secrets(rationale), 200))}"
+        title += f": {escape_markdown(_short(redact_error_secrets(rationale), 200))}"
     return row_id, title, ok, warn
 
 

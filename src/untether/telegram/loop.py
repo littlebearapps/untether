@@ -4175,12 +4175,9 @@ async def run_main_loop(
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return
                 if pending.is_voice_transcribed:
-                    resolved = ResolvedMessage(
-                        prompt=f"(voice transcribed) {resolved.prompt}",
-                        resume_token=resolved.resume_token,
-                        engine_override=resolved.engine_override,
-                        context=resolved.context,
-                        context_source=resolved.context_source,
+                    # replace(), so leaves_chat_context comes along (#1755).
+                    resolved = replace(
+                        resolved, prompt=f"(voice transcribed) {resolved.prompt}"
                     )
 
                 prompt_text = resolved.prompt
@@ -4331,20 +4328,23 @@ async def run_main_loop(
                     )
                 return chat_project, ambient_context
 
-            async def callback_ambient_context(
+            def callback_topic_key(
                 chat_id: int, thread_id: int | None
-            ) -> RunContext | None:
+            ) -> tuple[int, int] | None:
                 # Same topic-key rule as a message (`_topic_key`).
-                topic_key = (
-                    (chat_id, thread_id)
-                    if state.topic_store is not None
+                if (
+                    state.topic_store is not None
                     and thread_id is not None
-                    and cfg.topics.enabled
                     and _topics_chat_allowed(
                         cfg, chat_id, scope_chat_ids=state.topics_chat_ids
                     )
-                    else None
-                )
+                ):
+                    return (chat_id, thread_id)
+                return None
+
+            async def callback_ambient_context(
+                chat_id: int, topic_key: tuple[int, int] | None
+            ) -> RunContext | None:
                 _, ambient_context = await resolve_ambient_context(chat_id, topic_key)
                 return ambient_context
 
@@ -4504,12 +4504,16 @@ async def run_main_loop(
 
                 if command_id == "continue":
                     prompt_text = args_text.strip() if args_text else ""
-                    resolved = cfg.runtime.resolve_message(
-                        text=prompt_text,
-                        reply_text=msg.routing_reply_text,
-                        ambient_context=ambient_context,
-                        chat_id=chat_id,
-                    )
+                    try:
+                        resolved = cfg.runtime.resolve_message(
+                            text=prompt_text,
+                            reply_text=msg.routing_reply_text,
+                            ambient_context=ambient_context,
+                            chat_id=chat_id,
+                        )
+                    except DirectiveError as exc:
+                        await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
+                        return
                     engine_resolution = await resolve_engine_defaults(
                         explicit_engine=resolved.engine_override,
                         context=resolved.context,
@@ -4521,12 +4525,7 @@ async def run_main_loop(
                         value="",
                         is_continue=True,
                     )
-                    resolved = ResolvedMessage(
-                        prompt=resolved.prompt,
-                        resume_token=continue_token,
-                        engine_override=resolved.engine_override,
-                        context=resolved.context,
-                    )
+                    resolved = replace(resolved, resume_token=continue_token)
                     await dispatch_prompt_run(
                         msg=msg,
                         prompt_text=resolved.prompt,
@@ -5005,20 +5004,16 @@ async def run_main_loop(
                         if cb_command_id not in state.command_ids:
                             refresh_commands()
                         if cb_command_id in state.command_ids:
-                            # Extract thread_id from raw callback data
-                            cb_thread_id: int | None = None
-                            if update.raw and isinstance(
-                                update.raw.get("message"), dict
-                            ):
-                                cb_thread_id = update.raw["message"].get(
-                                    "message_thread_id"
-                                )
-                            # Compute stateful mode for callback
-                            cb_topic_key = (
-                                (update.chat_id, cb_thread_id)
-                                if state.topic_store is not None
-                                and cb_thread_id is not None
+                            # #1753: the topic the button is in, if any.
+                            cb_message = (update.raw or {}).get("message") or {}
+                            cb_thread_id: int | None = (
+                                cb_message.get("message_thread_id")
+                                if cb_message.get("is_topic_message")
                                 else None
+                            )
+                            # #1330: only where a message would use it too.
+                            cb_topic_key = callback_topic_key(
+                                update.chat_id, cb_thread_id
                             )
                             cb_stateful_mode = cb_topic_key is not None
                             # #1265: a settings tap (/config pages) holds the
@@ -5037,7 +5032,7 @@ async def run_main_loop(
                                     ambient_context_resolver=partial(
                                         callback_ambient_context,
                                         update.chat_id,
-                                        cb_thread_id,
+                                        cb_topic_key,
                                     ),
                                 ),
                                 cfg,

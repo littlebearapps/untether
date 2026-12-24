@@ -124,10 +124,10 @@ extra_args = ["-c", "notify=[]"]
 ### CLI invocation
 
 ```bash
-opencode run --format json [--session=SESSION_ID | --continue] [--model=MODEL] [--variant=LEVEL] -- <prompt>
+opencode run --format json [--session=SESSION_ID | --continue] [--model=MODEL] [--variant=LEVEL] < <prompt>
 ```
 
-- Prompt as positional arg after `--`; flag values use the joined `--flag=value` form (#1034: yargs reads a
+- Prompt on stdin, never in argv (#1781); flag values use the joined `--flag=value` form (#1034: yargs reads a
   dash-leading separate token as another flag)
 - Resume: `--session=ses_XXX`
 - `/reasoning` → `--variant` (names depend on the provider; common ones are suggested, any other passes through;
@@ -197,14 +197,14 @@ model = "anthropic/claude-sonnet-5-5"   # must be OpenCode's provider/model form
 
 ```bash
 pi [extra_args…] --print --mode json [--provider PROVIDER] [--model MODEL] \
-  [--thinking LEVEL] (--session TOKEN | --continue) <prompt>
+  [--thinking LEVEL] (--session TOKEN | --continue) < <prompt>
 ```
 
-- Prompt as positional arg (prefixed with space if starts with `-`)
+- Prompt on stdin, never in argv (#1781)
 - `/reasoning` → `--thinking` (Pi's own levels, `off` to `max`); an explicit `--thinking` beats a `--model id:<level>`
   suffix (#1519)
 - Resume: `--session <token>` (full session id, an older short prefix, or a session-file path); `/continue` passes `--continue`
-- Minimum version: 0.45.1 per the Pi reference docs; the minimum and package name are under review in #1301
+- Package `@earendil-works/pi-coding-agent` (starts at 0.74.0). Untether checks no version; use 0.80.5 or newer, the first with `agent_settled` (#1301)
 - Environment: `NO_COLOR=1`, `CI=1` (set by runner)
 
 ### JSONL events

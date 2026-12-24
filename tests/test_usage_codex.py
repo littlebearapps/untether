@@ -117,7 +117,6 @@ async def test_blocked_and_multi_bucket(monkeypatch: pytest.MonkeyPatch) -> None
             ),
             reads.Bucket("<Sol>", (reads.Window("7d", 40, None),)),
         ),
-        unlimited=True,
     )
     text = await _reply(monkeypatch, usage)
     assert "· &lt;team&gt; plan" in text
@@ -126,8 +125,39 @@ async def test_blocked_and_multi_bucket(monkeypatch: pytest.MonkeyPatch) -> None
         in text
     )
     assert "<b>codex</b>" in text and "<b>&lt;Sol&gt;</b>" in text
-    assert "Credits: unlimited" in text
+    assert "Credits" not in text
     assert "resets available" not in text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("credits", "line"),
+    [
+        ({"has_credits": True, "credits_balance": "49930.57"}, "Credits: 49,930.57"),
+        ({"unlimited": True}, "Credits: unlimited"),
+    ],
+)
+async def test_1780_included_usage_gone_but_on_credits(
+    monkeypatch: pytest.MonkeyPatch, credits: dict[str, Any], line: str
+) -> None:
+    usage = reads.CodexUsage(
+        auth_kind="chatgpt",
+        plan="pro",
+        allowed=False,
+        buckets=(
+            reads.Bucket(
+                "codex", (reads.Window("7d", 100, None),), "rate_limit_reached"
+            ),
+        ),
+        **credits,
+    )
+    text = await _reply(monkeypatch, usage)
+    assert (
+        "💳 Your plan's included usage is used up, so Codex is now using credits."
+        in text
+    )
+    assert "🛑" not in text and "blocking" not in text
+    assert line in text
 
 
 @pytest.mark.anyio

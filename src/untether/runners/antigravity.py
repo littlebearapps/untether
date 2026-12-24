@@ -95,6 +95,7 @@ from ..utils.antigravity_state import (
     SeenConfigStore,
     TrustStore,
 )
+from ..utils.error_display import redact_error_secrets
 from ..utils.paths import (
     get_run_base_dir,
     get_run_channel_id,
@@ -4541,7 +4542,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 state.factory.action_updated(
                     action_id=action.id,
                     kind=action.kind,
-                    title=f"⏳ background: {action.title}"[:_BACKGROUND_TITLE_CHARS],
+                    # #1774: masked first, a key cut in half isn't recognised.
+                    title=redact_error_secrets(f"⏳ background: {action.title}")[
+                        :_BACKGROUND_TITLE_CHARS
+                    ],
                     detail=action.detail,
                 )
             )

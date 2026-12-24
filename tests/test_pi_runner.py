@@ -322,6 +322,80 @@ def test_session_path_tightens_existing_dir_perms(tmp_path: Path) -> None:
     assert (session_root.stat().st_mode & 0o777) == 0o700
 
 
+def test_1300_child_gets_pi_folder_variables(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Untether reads both, so Pi must see the same folders."""
+    from structlog.testing import capture_logs
+
+    from untether.utils.env_policy import _reset_log_latch_for_tests
+
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "agent"))
+    monkeypatch.setenv("PI_CODING_AGENT_SESSION_DIR", str(tmp_path / "s"))
+    monkeypatch.setenv("ZZ_CANARY_SECRET", "leak-value")
+    runner = PiRunner(extra_args=[], model=None, provider=None)
+    state = runner.new_state("prompt", ResumeToken(engine=ENGINE, value="abc"))
+    _reset_log_latch_for_tests()
+    try:
+        with capture_logs() as logs:
+            env = runner.env(state=state)
+            runner.env(state=state)
+    finally:
+        _reset_log_latch_for_tests()
+
+    assert env is not None
+    assert env["PI_CODING_AGENT_DIR"] == str(tmp_path / "agent")
+    assert env["PI_CODING_AGENT_SESSION_DIR"] == str(tmp_path / "s")
+    assert "ZZ_CANARY_SECRET" not in env
+    dropped = [r for r in logs if r.get("event") == "env_policy.dropped"]
+    assert len(dropped) == 1
+    assert dropped[0]["engine"] == "pi"
+    assert "ZZ_CANARY_SECRET" in dropped[0]["names"]
+    assert "leak-value" not in repr(dropped)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_1300_new_session_goes_where_pi_looks_ids_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, relative: bool
+) -> None:
+    """With a custom session folder Pi searches only that folder, not its
+    per-project subfolders, so a new session's file must be directly in it."""
+    project = tmp_path / "project"
+    custom = project / "sessions" if relative else tmp_path / "sessions"
+    custom.mkdir(parents=True)
+    custom.chmod(0o755)
+    monkeypatch.setenv(
+        "PI_CODING_AGENT_SESSION_DIR", "sessions" if relative else str(custom)
+    )
+    runner = PiRunner(extra_args=[], model=None, provider=None)
+    with patch("untether.runners.pi.get_run_base_dir", return_value=project):
+        session_path = runner._new_session_path()
+        assert runner.check_resume_value(session_path) == session_path
+
+    assert Path(session_path).parent == custom
+    # The user's own folder keeps its permissions.
+    assert (custom.stat().st_mode & 0o777) == 0o755
+
+
+@pytest.mark.anyio
+async def test_1300_model_label_and_login_check_follow_the_agent_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from untether.telegram.commands import stats
+    from untether.telegram.engine_overrides import get_engine_default_model
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+    (tmp_path / "settings.json").write_text('{"defaultModel": "from-agent-dir"}')
+    (tmp_path / "auth.json").write_text('{"a": {"type": "x"}, "b": {"type": "x"}}')
+    monkeypatch.setattr(
+        stats.shutil, "which", lambda cmd: "/bin/pi" if cmd == "pi" else None
+    )
+
+    assert get_engine_default_model("pi") == "from-agent-dir"
+    assert any("2 provider(s)" in line for line in await stats.get_auth_status())
+
+
 def test_session_path_sanitizes_windows_separators() -> None:
     cwd = PureWindowsPath("C:\\foo\\bar")
     session_dir = _default_session_dir(cwd)
@@ -774,6 +848,92 @@ async def test_run_exhausted_retry_still_reports_error(tmp_path: Path) -> None:
     assert len(completed) == 1
     assert completed[0].ok is False
     assert completed[0].error == "503 overloaded"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("settled", [True, False])
+async def test_907_agent_end_too_long_to_read_keeps_the_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settled: bool
+) -> None:
+    """agent_end repeats the whole run on one line, images included. The
+    answer already came in its own message_end."""
+    monkeypatch.setattr("untether.utils.streams._MAX_LINE_BYTES", 100_000)
+    lines = _retry_stream(will_retry=True, settled=settled)
+    image = "A" * 400_000
+    turn_end = f'{{"type":"turn_end","message":{{}},"toolResults":["{image}"]}}'
+    end = next(i for i in reversed(range(len(lines))) if "agent_end" in lines[i])
+    lines[end] = lines[end].replace('"messages":[', f'"messages":["{image}",')
+    lines.insert(end, turn_end)
+    script = _fake_pi(tmp_path, lines)
+    events = await _run_fake_pi(tmp_path, script)
+
+    completed = [e for e in events if isinstance(e, CompletedEvent)]
+    assert completed == [events[-1]]
+    assert completed[0].ok is True
+    assert completed[0].answer == "Retried answer"
+    titles = [e.action.title for e in events if isinstance(e, ActionEvent)]
+    assert not [t for t in titles if "too long" in t]
+
+
+@pytest.mark.anyio
+async def test_907_agent_end_too_long_after_a_failed_run_still_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("untether.utils.streams._MAX_LINE_BYTES", 100_000)
+    script = _fake_pi(
+        tmp_path,
+        [
+            '{"type":"session","version":3,"id":"s1","cwd":"/tmp"}',
+            '{"type":"agent_start"}',
+            f'{{"type":"tool_execution_end","toolCallId":"t","result":"{"A" * 400_000}"}}',
+            f'{{"type":"message_end","message":{_ERR_ASSISTANT}}}',
+            f'{{"type":"agent_end","messages":["{"A" * 400_000}"]}}',
+            '{"type":"agent_settled","aborted":false}',
+        ],
+    )
+    events = await _run_fake_pi(tmp_path, script)
+
+    assert events[-1].ok is False
+    assert events[-1].error == "503 overloaded"
+    assert [e.action.title for e in events if isinstance(e, ActionEvent)] == [
+        "Skipped an event from pi that was too long to read"
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("retried", [False, True])
+@pytest.mark.parametrize("role_first", [True, False])
+async def test_907_answer_too_long_to_read_is_not_reported_as_an_earlier_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retried: bool, role_first: bool
+) -> None:
+    """Only the latest assistant message counts, so when it was skipped the
+    run can't finish well with the text of the one before."""
+    monkeypatch.setattr("untether.utils.streams._MAX_LINE_BYTES", 100_000)
+    long_text = "A" * 400_000
+    fields = [
+        '"role":"assistant"',
+        f'"content":[{{"type":"text","text":"{long_text}"}}]',
+    ]
+    message = "{" + ",".join(fields if role_first else fields[::-1]) + "}"
+    earlier = '{"role":"assistant","content":[{"type":"text","text":"Looking"}]}'
+    script = _fake_pi(
+        tmp_path,
+        [
+            '{"type":"session","version":3,"id":"s1","cwd":"/tmp"}',
+            '{"type":"agent_start"}',
+            f'{{"type":"message_end","message":{earlier}}}',
+            f'{{"type":"message_end","message":{message}}}',
+            *([f'{{"type":"message_end","message":{_OK_ASSISTANT}}}'] * retried),
+            f'{{"type":"agent_end","messages":[{message}]}}',
+            '{"type":"agent_settled","aborted":false}',
+        ],
+    )
+    events = await _run_fake_pi(tmp_path, script)
+
+    assert events[-1].ok is retried
+    assert events[-1].error == (
+        None if retried else "Pi's last message was too long to read"
+    )
 
 
 # ---------------------------------------------------------------------------

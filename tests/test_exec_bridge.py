@@ -265,6 +265,28 @@ async def test_final_notify_sends_loud_final_message() -> None:
 
 
 @pytest.mark.anyio
+async def test_1782_message_text_is_logged_at_debug_only() -> None:
+    with structlog.testing.capture_logs() as logs:
+        await handle_message(
+            ExecBridgeConfig(
+                transport=FakeTransport(),
+                presenter=MarkdownPresenter(),
+                final_notify=True,
+            ),
+            runner=_return_runner(answer="ok"),
+            incoming=IncomingMessage(
+                channel_id=123, message_id=10, text="call 0400 000 000"
+            ),
+            resume_token=None,
+        )
+    (incoming,) = [e for e in logs if e["event"] == "handle.incoming"]
+    assert incoming["text_len"] == len("call 0400 000 000")
+    assert "0400" not in str([e for e in logs if e["log_level"] != "debug"])
+    (text,) = [e for e in logs if e["event"] == "handle.incoming_text"]
+    assert (text["log_level"], text["text"]) == ("debug", "call 0400 000 000")
+
+
+@pytest.mark.anyio
 async def test_823_progress_and_final_calls_carry_message_kind() -> None:
     """#823: the transport calls name their surface, so a failed edit's
     ``telegram.http_error`` / ``benign_rejection`` line says which it was."""
@@ -7954,6 +7976,98 @@ async def test_924_auto_continue_threads_outbox_since(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cleanup", [True, False])
+async def test_1801_auto_continue_sends_each_file_once_and_keeps_it_if_asked(
+    tmp_path, progress_store, quarantine_store, cleanup: bool
+) -> None:
+    """The delivery before an auto-continue honours ``outbox_cleanup``, and the
+    resumed run, which reads the same folder, doesn't send the files again."""
+    import time
+    from unittest.mock import AsyncMock
+
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    for name in ("a.md", "b.md"):
+        (outbox / name).write_text(name, encoding="utf-8")
+    send_file = AsyncMock()
+    runner = _810ToolResultThenAnswerRunner()
+    cfg = _outbox_cfg(
+        FakeTransport(), send_file, outbox_cleanup=cleanup, outbox_max_files=1
+    )
+    token = set_run_base_dir(tmp_path)
+    try:
+        with anyio.fail_after(10):
+            await handle_message(
+                cfg,
+                runner=runner,
+                incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+                resume_token=None,
+                outbox_since=time.time() - 60,
+            )
+    finally:
+        reset_run_base_dir(token)
+
+    assert len(runner.calls) == 2
+    # The limit is per delivery: b.md, still there, goes with the second one.
+    assert [c.args[2] for c in send_file.call_args_list] == (
+        ["a.md"] if cleanup else ["a.md", "b.md"]
+    )
+    assert (outbox / "a.md").exists() is not cleanup
+    assert (outbox / "b.md").exists() is not cleanup
+
+
+@pytest.mark.anyio
+async def test_1801_empty_resume_does_not_resend_a_live_turns_files(
+    tmp_path, quarantine_store
+) -> None:
+    """A live run sends its files as soon as its turn ends. If that turn was
+    an empty resume, the automatic retry knows they were already sent."""
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from untether.runner import JsonlStreamState, publish_run_stream
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    class _LiveEmptyThenAnswerRunner(_EmptyThenAnswerRunner):
+        async def run(self, prompt, resume):
+            if not self.calls:
+                stream = JsonlStreamState(expected_session=None)
+                stream.engine_state = SimpleNamespace(live_mode=True)
+                publish_run_stream(stream, None)
+            async for evt in super().run(prompt, resume):
+                yield evt
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    for name in ("a.md", "b.md"):
+        (outbox / name).write_text(name, encoding="utf-8")
+    send_file = AsyncMock()
+    runner = _LiveEmptyThenAnswerRunner()
+    cfg = _outbox_cfg(
+        FakeTransport(), send_file, outbox_cleanup=False, outbox_max_files=1
+    )
+    token = set_run_base_dir(tmp_path)
+    try:
+        with anyio.fail_after(10):
+            await handle_message(
+                cfg,
+                runner=runner,
+                incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+                resume_token=ResumeToken(engine=CODEX_ENGINE, value="sess-596"),
+                outbox_since=time.time() - 60,
+            )
+    finally:
+        reset_run_base_dir(token)
+
+    assert len(runner.calls) == 2
+    # b.md was over the first delivery's limit, so the retry still sends it.
+    assert [c.args[2] for c in send_file.call_args_list] == ["a.md", "b.md"]
+
+
+@pytest.mark.anyio
 async def test_924_live_turn_uses_run_since_not_turn_start(
     tmp_path, monkeypatch
 ) -> None:
@@ -14887,6 +15001,21 @@ def test_919_last_action_display_strips_and_truncates() -> None:
     disp = edits._last_action_display()
     assert disp is not None and len(disp) == 80 and disp.endswith("…")
     assert not disp.startswith("note:")
+
+
+def test_1774_last_action_display_masks_a_key() -> None:
+    from untether.model import Action, ActionEvent
+
+    edits = _make_edits(FakeTransport(), _KeyboardPresenter())
+    title = "x" * 60 + " sk-ant-api03-" + "A" * 40
+    edits.tracker.note_event(
+        ActionEvent(
+            engine="pi",
+            action=Action(id="a1", kind="command", title=title),
+            phase="started",
+        )
+    )
+    assert edits._last_action_display() == "x" * 60 + " [secret]"
 
 
 @pytest.mark.anyio

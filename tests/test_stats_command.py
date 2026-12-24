@@ -379,3 +379,26 @@ async def test_stats_claude_auth_line_unchanged(
         "<b>claude</b>: \u2705 claude.ai",
         "<b>antigravity</b>: \u2139\ufe0f set to use Google sign-in",
     ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("Not logged in", "❌ not logged in"),
+        ("Logged in using ChatGPT", "✅ logged in using chatgpt"),
+    ],
+)
+async def test_codex_auth_status_distinguishes_not_logged_in(
+    monkeypatch, output, expected
+):
+    from untether.telegram.commands import stats
+    from untether.utils import antigravity_quota
+
+    async def fake_check(cli, _args):
+        return output if cli == "codex" else None
+
+    monkeypatch.setattr(stats, "_check_engine_auth", fake_check)
+    monkeypatch.setattr(stats.shutil, "which", lambda _cli: None)
+    monkeypatch.setattr(antigravity_quota, "peek_auth_route", lambda: None)
+    assert await stats.get_auth_status() == [f"<b>codex</b>: {expected}"]

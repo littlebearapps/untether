@@ -857,8 +857,7 @@ class TestOpenCodeBuildArgs:
         assert "run" in args
         assert "--format" in args
         assert "json" in args
-        assert "--" in args
-        assert args[-1] == "hello"
+        assert "hello" not in args  # #1781: on stdin
 
     def test_resume(self) -> None:
         runner = self._runner()
@@ -1136,8 +1135,6 @@ class TestPiBuildArgs:
         assert "--print" in args
         assert "--mode" in args
         assert "json" in args
-        # prompt is the last arg
-        assert args[-1] == "hello"
 
     def test_session_path(self) -> None:
         runner = self._runner()
@@ -1185,12 +1182,14 @@ class TestPiBuildArgs:
         idx = args.index("--provider")
         assert args[idx + 1] == "openrouter"
 
-    def test_prompt_sanitise_leading_dash(self) -> None:
-        runner = self._runner()
-        state = runner.new_state("-dangerous", None)
-        args = runner.build_args("-dangerous", None, state=state)
-        # Should prepend space to avoid flag parsing
-        assert args[-1] == " -dangerous"
+    def test_1781_prompt_goes_on_stdin(self) -> None:
+        # In argv Pi would read these as a flag and a file to attach.
+        for prompt in ("-dangerous", "@notes.md"):
+            runner = self._runner()
+            state = runner.new_state(prompt, None)
+            args = runner.build_args(prompt, None, state=state)
+            assert not any(prompt in a for a in args)
+            assert runner.stdin_payload(prompt, None, state=state) == prompt.encode()
 
 
 # ---------------------------------------------------------------------------

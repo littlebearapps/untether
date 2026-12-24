@@ -16,6 +16,7 @@ from pathlib import Path
 
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...logging import get_logger
+from ...transport import RenderedMessage
 from ...utils.env_policy import apply_run_env
 from .overrides import AdminGate
 
@@ -276,13 +277,18 @@ class AuthCommand:
                         # Send device code message with security warning
                         if url and code:
                             await ctx.executor.send(
-                                f"\U0001f517 Open this link and sign in:\n"
-                                f"{url}\n\n"
-                                f"\U0001f511 Enter this one-time code:\n"
-                                f"<code>{code}</code>\n\n"
-                                f"\u26a0\ufe0f <b>Security:</b> Device codes are a "
-                                f"common phishing target. Never share this code "
-                                f"with anyone. It expires in 15 minutes.",
+                                RenderedMessage(
+                                    text=(
+                                        f"\U0001f517 Open this link and sign in:\n"
+                                        f"{html.escape(url, quote=False)}\n\n"
+                                        f"\U0001f511 Enter this one-time code:\n"
+                                        f"<code>{html.escape(code, quote=False)}</code>\n\n"
+                                        f"\u26a0\ufe0f <b>Security:</b> Device codes are a "
+                                        f"common phishing target. Never share this code "
+                                        f"with anyone. It expires in 15 minutes."
+                                    ),
+                                    extra={"parse_mode": "HTML"},
+                                )
                             )
 
                 rc = await proc.wait()

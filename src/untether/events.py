@@ -18,6 +18,7 @@ from .model import (
     TurnEvent,
     TurnReason,
 )
+from .utils.error_display import redact_error_secrets
 
 logger = get_logger(__name__)
 
@@ -149,7 +150,7 @@ class EventFactory:
         into the running turn (Antigravity #981, Codex #964). The bridge drops
         the message's reply anchor on ``absorbed_command_uuid``: its answer
         is this turn's answer."""
-        snippet = " ".join(text.split())
+        snippet = " ".join(redact_error_secrets(text).split())  # #1774
         if len(snippet) > STEER_SNIPPET_CHARS:
             snippet = snippet[: STEER_SNIPPET_CHARS - 1] + "…"
         title = f"\N{RIGHTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16} steer received: {snippet}"

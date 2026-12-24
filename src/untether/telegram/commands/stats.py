@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import shutil
 import time
@@ -157,9 +158,10 @@ async def get_auth_status() -> list[str]:
         from .auth import strip_ansi
 
         clean = strip_ansi(raw).strip()
-        if "logged in" in clean.lower():
+        normalized = clean.lower()
+        if "logged in" in normalized and "not logged in" not in normalized:
             # e.g. "Logged in using ChatGPT"
-            lines.append(f"<b>codex</b>: \u2705 {clean.lower()}")
+            lines.append(f"<b>codex</b>: \u2705 {html.escape(normalized, quote=False)}")
         else:
             lines.append("<b>codex</b>: \u274c not logged in")
     elif shutil.which("codex"):
@@ -186,7 +188,9 @@ async def get_auth_status() -> list[str]:
             lines.append("<b>opencode</b>: \u274c no credentials")
 
     # Pi — check auth file
-    pi_auth = Path.home() / ".pi" / "agent" / "auth.json"
+    from ...runners.pi import pi_agent_dir
+
+    pi_auth = pi_agent_dir() / "auth.json"
     if shutil.which("pi"):
         if pi_auth.exists():
             try:

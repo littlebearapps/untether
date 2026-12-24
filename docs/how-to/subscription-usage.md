@@ -74,11 +74,11 @@ Since v0.36.2, `/usage` in a Codex chat asks Codex for your ChatGPT plan quota. 
     Session `019dc356…` · 3 runs<br>
     **Session total:** 168k in (142k cached) · 1.6k out
 
-- Every limit Codex reports gets its own line (your plan may have a 5-hour window, a weekly one or both). When Codex itself says it is blocking new turns, `/usage` starts with `🛑 Codex is blocking new turns until the limit resets`.
+- Every limit Codex reports gets its own line (your plan may have a 5-hour window, a weekly one or both). When your plan's included usage is used up, `/usage` says so first: `💳 Your plan's included usage is used up, so Codex is now using credits.` if the account has credits (Codex keeps running and spends them), or `🛑 Codex is blocking new turns until the limit resets` if it has none or a workspace cap stops it.
 - **Plan quota vs credits.** The bars are your plan's included usage; *Credits* is any extra credit balance on the account. *Rate-limit resets available* is how many free resets you hold. Untether only shows the count; use a reset from Codex itself.
 - **No dollars.** On ChatGPT plans Codex reports no dollar cost per session, so Codex has no `💰` line and `[cost_budget]` limits don't trip for it.
 - **Not signed in, or an API key.** `/usage` says `Codex isn't signed in on this host. Run /auth codex, then try again.` when Codex is logged out, and that there's no ChatGPT plan quota to show when Codex runs on an API key, Amazon Bedrock or Google Cloud.
-- **Footer.** With the footer switch on (or a window past 70%), a Codex final shows `⚡ 7d: 8%`, `⚠️` from 90%, and `🛑 Codex usage limit reached — resets in …` when Codex blocks turns. The footer only shows what Untether already read: from `/usage`, from Codex's own updates during an app-server run, or from a background read on the first Codex run (then at most hourly). It never makes a final wait. When a run hits the limit, the error hint also says when the limit resets.
+- **Footer.** With the footer switch on (or a window past 70%), a Codex final shows `⚡ 7d: 8%`, `⚠️` from 90%, `💳 Codex is using credits — plan usage resets in …` when the plan's usage is used up and Codex is drawing on credits, and `🛑 Codex usage limit reached — resets in …` when there are no credits to use. The footer only shows what Untether already read: from `/usage`, from Codex's own updates during an app-server run, or from a background read on the first Codex run (then at most hourly). It never makes a final wait. When a run hits the limit, the error hint also says when the limit resets.
 - `/usage debug` adds the cache age, the last error, the Codex version and the login type.
 
 ## Combine with API cost

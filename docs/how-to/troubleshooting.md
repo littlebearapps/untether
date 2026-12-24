@@ -560,6 +560,12 @@ When the watchdog actually closes stdin, Untether also sends one (and only one) 
 
 Since v0.36.2, when sending the final answer certainly failed (the connection was refused, or Telegram returned a 5xx error), the progress message shows that notice for now, and Untether keeps the answer and sends it again once Telegram answers, or after a restart, in place of the notice ([#1207](https://github.com/littlebearapps/untether/issues/1207)). After 5 attempts or 24 hours it gives up and the notice stays. A timeout or a refusal is never re-sent, because the reply might already have arrived: then the card reads `⚠️ Telegram didn't confirm that the reply arrived …`. Either way, reply to the message to ask for the answer again. Logs: `final.pending_saved`, `final.redelivered`, `final.redelivery_abandoned`.
 
+## "Skipped an event from … that was too long to read"
+
+**Symptoms:** a ⚠️ row on the progress card. The run carries on.
+
+The engine sent a single event of more than 10 MB, usually a tool result with large images or a big PDF in it. The engine itself still has the content; only Untether skipped it, so that step may keep its running mark. If the engine sent its whole answer that way, ask it to repeat the answer. The log has the event's type and size: `runner.jsonl.line_too_long` ([#907](https://github.com/littlebearapps/untether/issues/907)).
+
 ## Messages too long or truncated
 
 **Symptoms:** The bot's response is cut off or split across multiple messages.

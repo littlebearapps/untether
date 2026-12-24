@@ -49,7 +49,13 @@ def _normalize_project_path(value: str, *, config_path: Path) -> Path:
     return path
 
 
-class TelegramTopicsSettings(BaseModel):
+class _SettingsModel(BaseModel):
+    # #1796: pydantic quotes the input in its errors, and for a missing field
+    # that is the whole table, bot token included.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+
+class TelegramTopicsSettings(_SettingsModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     enabled: bool = False
@@ -91,7 +97,7 @@ DEFAULT_DENY_GLOBS: tuple[str, ...] = (
 )
 
 
-class TelegramFilesSettings(BaseModel):
+class TelegramFilesSettings(_SettingsModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     max_upload_bytes: ClassVar[int] = 20 * 1024 * 1024
@@ -130,6 +136,8 @@ class TelegramFilesSettings(BaseModel):
     # run (``max(mtime, ctime)`` ≥ the run's start, 5 s grace). "archive"
     # (default) moves older leftovers once to ``<outbox>/.skipped/`` with one
     # notice; "send" is the legacy deliver-everything behaviour (kill switch).
+    # Since #1594 a run's own folder starts empty, so this only matters for a
+    # run that delivers the flat outbox (its preamble names no folder, #1772).
     # Hot-reloads (read per delivery); not in RESTART_REQUIRED_FIELDS.
     outbox_stale_policy: Literal["archive", "send"] = "archive"
 
@@ -152,7 +160,7 @@ class TelegramFilesSettings(BaseModel):
         return value
 
 
-class TelegramTransportSettings(BaseModel):
+class TelegramTransportSettings(_SettingsModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     # #318: fields in this set require a process restart to take effect.
@@ -407,19 +415,19 @@ class TelegramTransportSettings(BaseModel):
         return self
 
 
-class TransportsSettings(BaseModel):
+class TransportsSettings(_SettingsModel):
     telegram: TelegramTransportSettings
 
     model_config = ConfigDict(extra="allow")
 
 
-class PluginsSettings(BaseModel):
+class PluginsSettings(_SettingsModel):
     enabled: list[NonEmptyStr] = Field(default_factory=list)
 
     model_config = ConfigDict(extra="allow", str_strip_whitespace=True)
 
 
-class ProjectSettings(BaseModel):
+class ProjectSettings(_SettingsModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     path: NonEmptyStr
@@ -429,7 +437,7 @@ class ProjectSettings(BaseModel):
     chat_id: StrictInt | None = None
 
 
-class CostBudgetSettings(BaseModel):
+class CostBudgetSettings(_SettingsModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     enabled: bool = False
@@ -449,7 +457,7 @@ class CostBudgetSettings(BaseModel):
     notify_run_outlier: bool = True
 
 
-class LoopSettings(BaseModel):
+class LoopSettings(_SettingsModel):
     """Untether-side ownership of Claude Code's scheduling tools
     (CronCreate, ScheduleWakeup): in Loop-mode chats Untether runs /loop
     schedules itself, with the caps below, and fires long wake-ups after
@@ -479,7 +487,7 @@ class LoopSettings(BaseModel):
     own_schedule: bool = True
 
 
-class FooterSettings(BaseModel):
+class FooterSettings(_SettingsModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     show_api_cost: bool = True
@@ -487,14 +495,14 @@ class FooterSettings(BaseModel):
     show_info_line: bool = True  # #243: the 🏷 line (project, model, mode)
 
 
-class PreambleSettings(BaseModel):
+class PreambleSettings(_SettingsModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     enabled: bool = True
     text: str | None = None
 
 
-class AutoContinueSettings(BaseModel):
+class AutoContinueSettings(_SettingsModel):
     """Mitigate Claude Code bug #34142/#30333: session exits after receiving
     tool results without letting Claude process them.  When detected, Untether
     auto-resumes the session so the user doesn't have to manually continue."""
@@ -545,7 +553,7 @@ class AutoContinueSettings(BaseModel):
     session_handoff_bg_timeout_s: float = Field(default=600.0, ge=0.0, le=1800.0)
 
 
-class WatchdogSettings(BaseModel):
+class WatchdogSettings(_SettingsModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     liveness_timeout: float = Field(default=600.0, ge=60, le=3600)
@@ -767,7 +775,7 @@ class WatchdogSettings(BaseModel):
         return self
 
 
-class ProgressSettings(BaseModel):
+class ProgressSettings(_SettingsModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     verbosity: Literal["compact", "verbose"] = "compact"
@@ -798,7 +806,7 @@ class ProgressSettings(BaseModel):
 _ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 
 
-class SecuritySettings(BaseModel):
+class SecuritySettings(_SettingsModel):
     """Runtime security knobs (#361, #409).
 
     ``env_audit`` enables a one-shot ``/proc/<pid>/environ`` sample on
@@ -831,7 +839,7 @@ class SecuritySettings(BaseModel):
         already cover families (``VAULT_*`` is configured as ``"VAULT_"``).
         """
         cleaned: list[str] = []
-        for entry in v:
+        for number, entry in enumerate(v, 1):
             if not isinstance(entry, str):
                 raise ValueError(
                     f"env allowlist entries must be strings (got {type(entry).__name__})"
@@ -841,8 +849,10 @@ class SecuritySettings(BaseModel):
                 raise ValueError("env allowlist entries must not be empty")
             if not _ENV_NAME_RE.match(stripped):
                 raise ValueError(
-                    f"invalid env name {entry!r} — must match [A-Z_][A-Z0-9_]* "
-                    "(uppercase letters, digits, underscores; cannot start with a digit)"
+                    # #1796: not quoted, as a pasted KEY=value may hold a secret.
+                    f"invalid env name in entry {number} — must match "
+                    "[A-Z_][A-Z0-9_]* (uppercase letters, digits, underscores; "
+                    "cannot start with a digit; no value)"
                 )
             cleaned.append(stripped)
         return cleaned
@@ -857,6 +867,7 @@ class UntetherSettings(BaseSettings):
         env_prefix="UNTETHER__",
         env_nested_delimiter="__",
         str_strip_whitespace=True,
+        hide_input_in_errors=True,  # #1796
     )
 
     watch_config: bool = False
