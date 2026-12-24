@@ -188,7 +188,9 @@ async def get_auth_status() -> list[str]:
             lines.append("<b>opencode</b>: \u274c no credentials")
 
     # Pi — check auth file
-    pi_auth = Path.home() / ".pi" / "agent" / "auth.json"
+    from ...runners.pi import pi_agent_dir
+
+    pi_auth = pi_agent_dir() / "auth.json"
     if shutil.which("pi"):
         if pi_auth.exists():
             try:

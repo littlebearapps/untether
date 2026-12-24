@@ -91,8 +91,11 @@ Notes:
 * A `/config` or `/model` override replaces `pi.model` for that chat.
 * Session files are stored under Pi's default session dir:
   `~/.pi/agent/sessions/--<cwd>--` (with path separators replaced by `-`), or
-  under `$PI_CODING_AGENT_DIR/sessions/` when that variable is set.
-* The Pi runner explicitly creates the session dir with `0o700` (rwx------) and chmods any pre-existing dir to the same mode ([#207](https://github.com/littlebearapps/untether/issues/207)) so other users on a shared host can't read Pi session JSONL.
+  under `$PI_CODING_AGENT_DIR/sessions/` when that variable is set. With
+  `PI_CODING_AGENT_SESSION_DIR` set, they go directly in that folder: Pi 1.10.0
+  looks a session id up there and nowhere else. Both variables are passed to
+  the child ([#1300](https://github.com/littlebearapps/untether/issues/1300)).
+* The Pi runner explicitly creates the session dir with `0o700` (rwx------) and chmods any pre-existing dir to the same mode ([#207](https://github.com/littlebearapps/untether/issues/207)) so other users on a shared host can't read Pi session JSONL. An existing `PI_CODING_AGENT_SESSION_DIR` folder keeps the permissions you gave it.
 
 ---
 
@@ -121,7 +124,7 @@ Pi 0.78.0 (`resolveSessionPath`) treats a `--session` value containing `/` or `\
 - a session id in Pi's own grammar (`[A-Za-z0-9]`, then `[A-Za-z0-9._-]`, ending alphanumeric) — what Untether saves after a run (the full id) and what a resume line normally carries;
 - an absolute or `~/` path to a `.jsonl` file whose real path (symlinks resolved) is inside `<PI_CODING_AGENT_DIR or ~/.pi/agent>/sessions/` or `PI_CODING_AGENT_SESSION_DIR` — what Untether hands a new run.
 
-Everything else (`/tmp/x.jsonl`, a relative path, a URL) is refused before spawning with the plain invalid-session message, and the chat's saved session is kept. A custom `sessionDir` in Pi's own `settings.json` isn't read: a session file there resumes by id, not by path. The subprocess gets an allowlisted environment (plus `NO_COLOR=1` and `CI=1`), not Untether's full environment.
+Everything else (`/tmp/x.jsonl`, a relative path, a URL) is refused before spawning with the plain invalid-session message, and the chat's saved session is kept. A custom `sessionDir` in Pi's own `settings.json` isn't read: a session file there resumes by id, not by path. The subprocess gets an allowlisted environment (plus the two folder variables above, `NO_COLOR=1` and `CI=1`), not Untether's full environment.
 
 #### Event translation
 

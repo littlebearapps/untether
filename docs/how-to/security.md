@@ -145,7 +145,7 @@ If a new engine or MCP genuinely needs a variable that isn't allowlisted (sympto
 
 2. **For names that benefit every Untether user**: add to `_EXACT_ALLOW` / `_PREFIX_ALLOW` in `src/untether/utils/env_policy.py` and submit a PR. `BWS_ACCESS_TOKEN` (Bitwarden Secrets Manager) was promoted into the built-in defaults in v0.35.3 by exactly this path.
 
-Antigravity gets the same allowlist plus four names only it needs (`DBUS_SESSION_BUS_ADDRESS` for a desktop keyring, `AGY_ADC_AUTH`, `GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_GEMINI_BASE_URL`), and honours `env_extra_allow`. Proxy variables such as `HTTPS_PROXY` aren't allowlisted: add them with `env_extra_allow` if agy needs a proxy.
+Antigravity gets the same allowlist plus four names only it needs (`DBUS_SESSION_BUS_ADDRESS` for a desktop keyring, `AGY_ADC_AUTH`, `GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_GEMINI_BASE_URL`), and honours `env_extra_allow`. Proxy variables such as `HTTPS_PROXY` aren't allowlisted: add them with `env_extra_allow` if agy needs a proxy. Pi gets the allowlist, your extras, `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` ([#1300](https://github.com/littlebearapps/untether/issues/1300)).
 
 Since v0.36.2, Codex and OpenCode ([#1241](https://github.com/littlebearapps/untether/issues/1241)) and the deprecated Gemini CLI and AMP engines ([#1354](https://github.com/littlebearapps/untether/issues/1354)) get the same allowlist and your `[security]` extras, plus a few names of their own:
 

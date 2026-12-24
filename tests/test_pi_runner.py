@@ -322,6 +322,80 @@ def test_session_path_tightens_existing_dir_perms(tmp_path: Path) -> None:
     assert (session_root.stat().st_mode & 0o777) == 0o700
 
 
+def test_1300_child_gets_pi_folder_variables(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Untether reads both, so Pi must see the same folders."""
+    from structlog.testing import capture_logs
+
+    from untether.utils.env_policy import _reset_log_latch_for_tests
+
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "agent"))
+    monkeypatch.setenv("PI_CODING_AGENT_SESSION_DIR", str(tmp_path / "s"))
+    monkeypatch.setenv("ZZ_CANARY_SECRET", "leak-value")
+    runner = PiRunner(extra_args=[], model=None, provider=None)
+    state = runner.new_state("prompt", ResumeToken(engine=ENGINE, value="abc"))
+    _reset_log_latch_for_tests()
+    try:
+        with capture_logs() as logs:
+            env = runner.env(state=state)
+            runner.env(state=state)
+    finally:
+        _reset_log_latch_for_tests()
+
+    assert env is not None
+    assert env["PI_CODING_AGENT_DIR"] == str(tmp_path / "agent")
+    assert env["PI_CODING_AGENT_SESSION_DIR"] == str(tmp_path / "s")
+    assert "ZZ_CANARY_SECRET" not in env
+    dropped = [r for r in logs if r.get("event") == "env_policy.dropped"]
+    assert len(dropped) == 1
+    assert dropped[0]["engine"] == "pi"
+    assert "ZZ_CANARY_SECRET" in dropped[0]["names"]
+    assert "leak-value" not in repr(dropped)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_1300_new_session_goes_where_pi_looks_ids_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, relative: bool
+) -> None:
+    """With a custom session folder Pi searches only that folder, not its
+    per-project subfolders, so a new session's file must be directly in it."""
+    project = tmp_path / "project"
+    custom = project / "sessions" if relative else tmp_path / "sessions"
+    custom.mkdir(parents=True)
+    custom.chmod(0o755)
+    monkeypatch.setenv(
+        "PI_CODING_AGENT_SESSION_DIR", "sessions" if relative else str(custom)
+    )
+    runner = PiRunner(extra_args=[], model=None, provider=None)
+    with patch("untether.runners.pi.get_run_base_dir", return_value=project):
+        session_path = runner._new_session_path()
+        assert runner.check_resume_value(session_path) == session_path
+
+    assert Path(session_path).parent == custom
+    # The user's own folder keeps its permissions.
+    assert (custom.stat().st_mode & 0o777) == 0o755
+
+
+@pytest.mark.anyio
+async def test_1300_model_label_and_login_check_follow_the_agent_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from untether.telegram.commands import stats
+    from untether.telegram.engine_overrides import get_engine_default_model
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+    (tmp_path / "settings.json").write_text('{"defaultModel": "from-agent-dir"}')
+    (tmp_path / "auth.json").write_text('{"a": {"type": "x"}, "b": {"type": "x"}}')
+    monkeypatch.setattr(
+        stats.shutil, "which", lambda cmd: "/bin/pi" if cmd == "pi" else None
+    )
+
+    assert get_engine_default_model("pi") == "from-agent-dir"
+    assert any("2 provider(s)" in line for line in await stats.get_auth_status())
+
+
 def test_session_path_sanitizes_windows_separators() -> None:
     cwd = PureWindowsPath("C:\\foo\\bar")
     session_dir = _default_session_dir(cwd)

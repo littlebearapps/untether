@@ -54,6 +54,11 @@ _RESUME_RE = re.compile(r"(?im)^\s*`?pi\s+--session\s+(?P<token>.+?)`?\s*$")
 # id (or a prefix of one) up among existing sessions and never writes a file.
 _PI_SESSION_ID_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 
+# #1300: Pi's own folder variables. This module reads both, so the child must
+# get them too, or the two look for sessions in different folders.
+_AGENT_DIR_ENV = "PI_CODING_AGENT_DIR"
+_SESSION_DIR_ENV = "PI_CODING_AGENT_SESSION_DIR"
+
 
 def _load_env_extras() -> tuple[tuple[str, ...], tuple[str, ...]]:
     """#409: read [security] env_extra_allow / env_extra_prefix_allow.
@@ -123,13 +128,12 @@ def _pi_treats_as_path(value: str) -> bool:
 
 def _pi_session_roots() -> tuple[str, ...]:
     """Real paths of the directories Pi keeps session files in: the
-    ``sessions`` directory under ``PI_CODING_AGENT_DIR`` (the base
-    ``_default_session_dir`` writes new sessions into) and, when set,
+    ``sessions`` directory under ``PI_CODING_AGENT_DIR`` and, when set,
     ``PI_CODING_AGENT_SESSION_DIR``."""
-    roots = [_pi_agent_dir() / "sessions"]
-    env_session_dir = os.environ.get("PI_CODING_AGENT_SESSION_DIR")
-    if env_session_dir:
-        roots.append(Path(env_session_dir).expanduser())
+    roots = [pi_agent_dir() / "sessions"]
+    custom = _custom_session_dir(get_run_base_dir() or Path.cwd())
+    if custom is not None:
+        roots.append(custom)
     return tuple(os.path.realpath(root) for root in roots)
 
 
@@ -667,11 +671,19 @@ class PiRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # parent's full environment. See `utils/env_policy.py` for the
         # canonical list + extension notes. #409: thread per-deployment
         # extras from [security] env_extra_allow / env_extra_prefix_allow.
-        from ..utils.env_policy import filtered_env, log_user_extensions_once
+        from ..utils.env_policy import (
+            filtered_env,
+            log_dropped_once,
+            log_user_extensions_once,
+        )
 
         extra_exact, extra_prefix = _load_env_extras()
         log_user_extensions_once(extra_exact, extra_prefix)
-        env = filtered_env(extra_allow=extra_exact, extra_prefix=extra_prefix)
+        env = filtered_env(
+            extra_allow=(*extra_exact, _AGENT_DIR_ENV, _SESSION_DIR_ENV),
+            extra_prefix=extra_prefix,
+        )
+        log_dropped_once(ENGINE, os.environ, env)
         env.setdefault("NO_COLOR", "1")
         env.setdefault("CI", "1")
         return env
@@ -857,8 +869,10 @@ class PiRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # shared hosts. mkdir's mode arg is ignored for existing dirs, so
         # chmod the directory after to also tighten any pre-existing one.
         session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with contextlib.suppress(OSError):
-            session_dir.chmod(0o700)
+        # A folder the user chose keeps the permissions they gave it (#1300).
+        if not os.environ.get(_SESSION_DIR_ENV):
+            with contextlib.suppress(OSError):
+                session_dir.chmod(0o700)
         timestamp = datetime.now(UTC).isoformat()
         safe_timestamp = timestamp.replace(":", "-").replace(".", "-")
         token = uuid4().hex
@@ -875,13 +889,25 @@ class PiRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         return f'"{escaped}"'
 
 
-def _pi_agent_dir() -> Path:
-    agent_dir = os.environ.get("PI_CODING_AGENT_DIR")
+def pi_agent_dir() -> Path:
+    """Pi's config folder: where its login, settings and sessions live."""
+    agent_dir = os.environ.get(_AGENT_DIR_ENV)
     return Path(agent_dir).expanduser() if agent_dir else Path.home() / ".pi" / "agent"
 
 
+def _custom_session_dir(cwd: PurePath) -> Path | None:
+    """``PI_CODING_AGENT_SESSION_DIR``; like Pi, relative to the run's cwd."""
+    custom = os.environ.get(_SESSION_DIR_ENV)
+    return Path(cwd, Path(custom).expanduser()) if custom else None
+
+
 def _default_session_dir(cwd: PurePath) -> Path:
-    base = _pi_agent_dir()
+    # #1300: with a custom folder Pi keeps sessions directly in it, and
+    # ``--session <id>`` searches nowhere else (pi 1.10.0 ``findById``).
+    custom = _custom_session_dir(cwd)
+    if custom is not None:
+        return custom
+    base = pi_agent_dir()
     cwd_str = str(cwd).lstrip("/\\")
     safe_path_part = cwd_str.translate(str.maketrans({"/": "-", "\\": "-", ":": "-"}))
     safe_path = f"--{safe_path_part}--"

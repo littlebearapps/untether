@@ -79,8 +79,8 @@ directory, written owner-only by systemd).
 
 | Variable | Description |
 |----------|-------------|
-| `PI_CODING_AGENT_DIR` | Override Pi agent session directory base path (default `~/.pi/agent`). |
-| `PI_CODING_AGENT_SESSION_DIR` | A second folder Pi keeps session files in. Untether reads it only to accept a `.jsonl` session file there when resuming; add it to `env_extra_allow` if Pi itself needs it. |
+| `PI_CODING_AGENT_DIR` | Pi's config folder: login, settings and sessions (default `~/.pi/agent`). Untether uses it and, since v0.36.3, passes it to Pi ([#1300](https://github.com/littlebearapps/untether/issues/1300)). |
+| `PI_CODING_AGENT_SESSION_DIR` | The folder Pi keeps its sessions in, in place of the one above. Since v0.36.3 Untether starts new sessions there and passes the variable to Pi ([#1300](https://github.com/littlebearapps/untether/issues/1300)). Pi looks up a session id in this folder only, so after you set or change it, sessions saved elsewhere can't be resumed by id. |
 | `GEMINI_API_KEY` | Antigravity CLI's API-key sign-in. Only used when agy's settings file also sets `"modelProvider": "gemini"`; `GOOGLE_API_KEY` is ignored by agy. `GOOGLE_GEMINI_BASE_URL` optionally overrides the endpoint. |
 | `AGY_ADC_AUTH` | Set to `true` for Antigravity CLI's Gemini Enterprise / Google Cloud sign-in (Application Default Credentials), with `GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_CLOUD_LOCATION`. |
 | `DBUS_SESSION_BUS_ADDRESS` | Lets Antigravity CLI reach a Linux desktop keyring holding a Google account sign-in, and Codex its keyring credential store. Passed to agy and Codex only. |
@@ -117,13 +117,15 @@ As of v0.35.2, arbitrary process env vars are **not** forwarded to Claude/Pi sub
 
 The Antigravity runner uses the same allowlist and your `[security]` extras, plus four names passed to agy only: `DBUS_SESSION_BUS_ADDRESS`, `AGY_ADC_AUTH`, `GOOGLE_CLOUD_QUOTA_PROJECT` and `GOOGLE_GEMINI_BASE_URL` ([#558](https://github.com/littlebearapps/untether/issues/558)). Proxy variables (`HTTPS_PROXY`, `NO_PROXY`) are not on the list; add them with `env_extra_allow` if agy needs them.
 
+The Pi runner adds `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` to the allowlist and your `[security]` extras ([#1300](https://github.com/littlebearapps/untether/issues/1300)).
+
 The Codex and OpenCode runners also use the allowlist and your `[security]` extras ([#1241](https://github.com/littlebearapps/untether/issues/1241)), plus:
 
 - **Both:** proxy and CA-certificate names (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` in upper and lower case; `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `BUNDLE_SSL_CA_CERT`, `npm_config_cafile`; `NODE_EXTRA_CA_CERTS` already passes by the `NODE_` prefix).
 - **Codex:** prefix `CODEX_` (`CODEX_HOME`, `CODEX_API_KEY`, `CODEX_CA_CERTIFICATE`, …), `RUST_LOG`, `DBUS_SESSION_BUS_ADDRESS`, `OPENAI_FEDERATION_RULE_ID`, `OPENAI_IDENTITY_TOKEN_FILE`, `OPENAI_WORKLOAD_IDENTITY_CONTEXT`.
 - **OpenCode:** prefix `OPENCODE_`; **every name ending in `_API_KEY`** (so an unrelated `STRIPE_API_KEY` in Untether's environment reaches OpenCode too); and a dated snapshot of the other provider names OpenCode 1.19.6 knows (taken 2026-11-18 from its models.dev catalogue and provider loaders: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_PROFILE`, `AWS_BEARER_TOKEN_BEDROCK`, `GOOGLE_VERTEX_PROJECT`, `GOOGLE_VERTEX_LOCATION`, `HF_TOKEN`, `DATABRICKS_TOKEN`, `GITLAB_TOKEN`, `AICORE_SERVICE_KEY` and about 30 more; the full list is `_OPENCODE_PROVIDER_ENV` in `src/untether/runners/opencode.py`).
 
-On the first Codex or OpenCode run after a start, Untether logs `env_policy.dropped engine=<engine> names=[…]` (names only, never values) so you can see what to add to `env_extra_allow`.
+On the first Codex, OpenCode or Pi run after a start, Untether logs `env_policy.dropped engine=<engine> names=[…]` (names only, never values) so you can see what to add to `env_extra_allow`.
 
 The Claude runner always execs under `env -i KEY=VAL …`, so the resolved environment is exactly the allowlist ([#361](https://github.com/littlebearapps/untether/issues/361)). When `[security] env_audit = true` (default — see [config reference](config.md#security)), Untether also samples `/proc/<pid>/environ` once at session start and logs `claude.env_audit.leaked_var` for any non-allowlisted name it finds.
 

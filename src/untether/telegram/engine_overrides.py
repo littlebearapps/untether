@@ -459,7 +459,9 @@ def get_engine_default_model(engine: str) -> str | None:
             return None
         return None
     if engine == "pi":
-        settings_path = Path.home() / ".pi" / "agent" / "settings.json"
+        from ..runners.pi import pi_agent_dir
+
+        settings_path = pi_agent_dir() / "settings.json"
         try:
             data = json.loads(settings_path.read_text())
             provider = data.get("defaultProvider")
