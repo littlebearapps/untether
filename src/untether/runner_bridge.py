@@ -8108,7 +8108,7 @@ async def handle_message(
     _auto_continued_count: int = 0,
     _empty_resent_count: int = 0,
     _stream_idle_retried_count: int = 0,
-    _outbox_seen: set[tuple[str, int, int]] | None = None,
+    _outbox_sent: frozenset[tuple[str, int, int]] = frozenset(),
 ) -> None:
     """``on_spawn`` (#1568) is called with True as the engine is launched, and
     with False if a pre-spawn guard then refused or /cancel came first, so a
@@ -8119,9 +8119,9 @@ async def handle_message(
     # recovery re-entries below inherit it. Taken here when the caller (tests,
     # API users) didn't supply one.
     run_outbox_since = outbox_since if outbox_since is not None else time.time()
-    outbox_seen: set[tuple[str, int, int]] = (
-        _outbox_seen if _outbox_seen is not None else set()
-    )
+    # #1801: a recovery re-entry reads the same folder, so it starts with what
+    # was sent before it. Files over the limit aren't carried: it may send them.
+    outbox_seen: set[tuple[str, int, int]] = set(_outbox_sent)
     from .telegram.outbox_delivery import run_outbox_subdir
 
     # #1594: this dispatch's own outbox folder, so concurrent runs on one
@@ -10922,6 +10922,7 @@ async def handle_message(
                 quarantine_store=_qstore,
                 # #924: the dispatch's outbox cutoff survives the re-entry.
                 outbox_since=run_outbox_since,
+                _outbox_sent=_outbox_sent,
                 may_start=may_start,
                 # Carry ALL recovery counters so an alternating empty-resume ↔
                 # auto-continue ↔ stream-idle-retry chain can't reset another
@@ -11020,6 +11021,8 @@ async def handle_message(
                             archive_before=_archive_before,
                             seen=outbox_seen,
                         )
+                        sent_names = {f.rel_path.name for f in result.sent}
+                        _outbox_sent |= {k for k in outbox_seen if k[0] in sent_names}
                         logger.info(
                             "outbox.delivered_pre_auto_continue",
                             sent=len(result.sent),
@@ -11084,11 +11087,9 @@ async def handle_message(
                 # #631 (T6): thread the resolved store through so an
                 # injected/singleton store survives this recursive re-entry.
                 quarantine_store=_qstore,
-                # #924: files subprocess 1 wrote stay fresh for subprocess 2,
-                # so with ``outbox_cleanup = false`` it must know which of
-                # them were sent above.
+                # #924: files subprocess 1 wrote stay fresh for subprocess 2.
                 outbox_since=run_outbox_since,
-                _outbox_seen=outbox_seen,
+                _outbox_sent=_outbox_sent,
                 may_start=may_start,
                 _auto_continued_count=_auto_continued_count + 1,
                 # Carry the other recovery guards so they can't be reset by an
@@ -11176,6 +11177,7 @@ async def handle_message(
                 clock=clock,
                 quarantine_store=_qstore,
                 outbox_since=run_outbox_since,  # #924
+                _outbox_sent=_outbox_sent,
                 may_start=may_start,
                 # Carry the other recovery counters so an alternating chain
                 # can't reset another guard and loop.

@@ -8010,7 +8010,10 @@ async def test_1801_auto_continue_sends_each_file_once_and_keeps_it_if_asked(
         reset_run_base_dir(token)
 
     assert len(runner.calls) == 2
-    assert send_file.call_count == 1
+    # The limit is per delivery: b.md, still there, goes with the second one.
+    assert [c.args[2] for c in send_file.call_args_list] == (
+        ["a.md"] if cleanup else ["a.md", "b.md"]
+    )
     assert (outbox / "a.md").exists() is not cleanup
     assert (outbox / "b.md").exists() is not cleanup
 
