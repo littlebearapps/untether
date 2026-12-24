@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..directives import strip_context_lines
@@ -55,6 +56,8 @@ class TelegramIncomingMessage:
     # line in the replied-to text isn't Untether's (the model wrote it). Holds
     # Untether's own line for the session replied to, "" when it knows none.
     hidden_context_line: str | None = None
+    # When Untether received it, before any debounce or transcription.
+    received_at: float = field(default_factory=time.monotonic, compare=False)
 
     @property
     def routing_reply_text(self) -> str | None:

@@ -697,7 +697,7 @@ Other keys are ignored (including `dangerously_skip_permissions` and `antigravit
 === "untether config"
 
     ```sh
-    untether config set antigravity.model "gemini-3.8-flash-medium"
+    untether config set antigravity.model "gemini-4-hydrogen-medium"
     untether config set antigravity.permission_mode "workspace"
     ```
 
@@ -705,7 +705,7 @@ Other keys are ignored (including `dangerously_skip_permissions` and `antigravit
 
     ```toml
     [antigravity]
-    model = "gemini-3.8-flash-medium"
+    model = "gemini-4-hydrogen-medium"
     permission_mode = "workspace"
     ```
 

@@ -289,6 +289,28 @@ def option_label(opt: Any, index: int) -> str:
     return opt.get("label", f"Option {index + 1}")
 
 
+def _question_card_units(text: str) -> int:
+    # Conservative for both the raw and HTML paths, including astral symbols.
+    escaped = html.escape(text, quote=False)
+    return len(escaped.encode("utf-16-le")) // 2
+
+
+def _clip_question_card(text: str, budget: int) -> str:
+    if _question_card_units(text) <= budget:
+        return text
+    if budget <= 0:
+        return ""
+    available = budget - _question_card_units("…")
+    result: list[str] = []
+    for char in text:
+        size = _question_card_units(char)
+        if size > available:
+            break
+        result.append(char)
+        available -= size
+    return "".join(result) + "…"
+
+
 def format_question_message(
     flow: AskQuestionState, *, escape_html: bool = False
 ) -> str:
@@ -319,14 +341,34 @@ def format_question_message(
     """
     q = flow.questions[flow.current_index]
     question_text = q.get("question", "")
+    total = len(flow.questions)
+    prefix = (
+        f"❓ Question {flow.current_index + 1} of {total}: " if total > 1 else "❓ "
+    )
     if more := q.get("more"):
-        question_text += f"\n+{len(more)} more: {', '.join(more)} (type your answer)"
+        count = q.get("more_count", len(more))
+        shown = ", ".join(more)
+        if count > len(more):
+            shown += ", …"
+        header = f"\n+{count} more: "
+        suffix = " (type your answer)"
+        if "more_count" in q:
+            if total > 1:
+                # Only Other routes a typed reply to the current question.
+                suffix = " (tap Other, then type your answer)"
+            # The Telegram continuation path sends this whole card directly.
+            # Reserve space for the notice before including the option labels.
+            limit = 3500
+            reserved = _question_card_units(prefix + header + suffix + "…")
+            question_text = _clip_question_card(question_text, limit - reserved)
+            available = limit - _question_card_units(
+                prefix + question_text + header + suffix
+            )
+            shown = _clip_question_card(shown, available)
+        question_text += header + shown + suffix
     if escape_html:
         question_text = html.escape(question_text, quote=False)
-    total = len(flow.questions)
-    if total > 1:
-        return f"❓ Question {flow.current_index + 1} of {total}: {question_text}"
-    return f"❓ {question_text}"
+    return prefix + question_text
 
 
 def get_question_option_buttons(flow: AskQuestionState) -> list[list[dict[str, str]]]:

@@ -1,0 +1,694 @@
+"""Queued messages wait after agy's config changes during a run.
+
+Through the real main loop and the real ``AntigravityRunner`` with the fake
+``agy`` (one-shot and warm), then the scheduler's own part. With no change a
+queued message starts exactly as before.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable
+from pathlib import Path
+from typing import Any, ClassVar
+
+import anyio
+import pytest
+
+import untether.telegram.loop as telegram_loop
+from tests.telegram_fakes import FakeBot, FakeTransport, _make_router
+from tests.test_antigravity_live import CID, FAKE_AGY, FIXTURES
+from tests.test_antigravity_subprocess import _real_version_probe  # noqa: F401
+from untether.antigravity import config_hold
+from untether.config import ProjectConfig, ProjectsConfig
+from untether.markdown import MarkdownPresenter
+from untether.model import ResumeToken, UntetherEvent
+from untether.runner_bridge import ExecBridgeConfig
+from untether.runners.antigravity import AntigravityRunner
+from untether.scheduler import JobHold, ThreadJob, ThreadScheduler
+from untether.telegram import held_jobs
+from untether.telegram.bridge import TelegramBridgeConfig
+from untether.telegram.types import TelegramCallbackQuery, TelegramIncomingMessage
+from untether.transport import MessageRef
+from untether.transport_runtime import TransportRuntime
+from untether.utils import antigravity_scan as scan
+
+pytestmark = pytest.mark.anyio
+CHAT = 123
+
+
+@pytest.fixture(autouse=True)
+def _clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config_hold, "_CHANGES", {})
+    home = tmp_path / "gemini-config"
+    home.mkdir()
+    monkeypatch.setattr(scan, "user_config_dir", lambda: home)
+
+
+class SpyRunner(AntigravityRunner):
+    """Records which prompts started an agy process."""
+
+    starts: ClassVar[list[str]] = []
+
+    async def run_impl(
+        self, prompt: str, resume: ResumeToken | None
+    ) -> AsyncIterator[UntetherEvent]:
+        self.starts.append(prompt.rsplit("\n", 1)[-1])
+        async for evt in AntigravityRunner.run_impl(self, prompt, resume):
+            yield evt
+
+
+class Chat:
+    """The main loop over one project chat; ``go`` lets agy's turn end."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.tmp_path = tmp_path
+        self.project = tmp_path / "proj"
+        self.project.mkdir()
+        self.transport = FakeTransport()
+        self.bot = FakeBot()
+        self.starts: list[str] = []
+        monkeypatch.setattr(SpyRunner, "starts", self.starts)
+        lines = (FIXTURES / "warm_two_turns.script").read_text().splitlines()
+        if not monkeypatch.warm:  # type: ignore[attr-defined]
+            lines = lines[: lines.index("turn:")]
+        at = next(i for i, x in enumerate(lines) if '"event":"result"' in x)
+        lines.insert(at, "wait_go:")
+        script = tmp_path / "agy.script"
+        script.write_text("\n".join(lines))
+        self._go = tmp_path / "go"
+        monkeypatch.setenv("UNTETHER_FAKE_AGY_SCRIPT", str(script))
+        monkeypatch.setenv("UNTETHER_FAKE_AGY_GO", str(self._go))
+        self.record = tmp_path / "record.json"
+        monkeypatch.setenv("UNTETHER_FAKE_AGY_RECORD", str(self.record))
+
+    def plant(self, text: str = '{"g": {}}') -> None:
+        (self.project / ".agents").mkdir(exist_ok=True)
+        (self.project / ".agents" / "hooks.json").write_text(text)
+
+    def go(self) -> None:
+        self._go.touch()
+
+    def msg(self, text: str, message_id: int) -> TelegramIncomingMessage:
+        return TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=CHAT,
+            message_id=message_id,
+            text=text,
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=CHAT,
+            chat_type="private",
+        )
+
+    def tap_run(self, card: dict[str, Any]) -> TelegramCallbackQuery:
+        (run,), *_ = card["message"].extra["reply_markup"]["inline_keyboard"]
+        return self.tap(card["ref"], run["callback_data"])
+
+    def tap(self, ref: MessageRef, data: str) -> TelegramCallbackQuery:
+        return TelegramCallbackQuery(
+            transport="telegram",
+            chat_id=CHAT,
+            message_id=int(ref.message_id),
+            callback_query_id="q",
+            data=data,
+            sender_id=CHAT,
+        )
+
+    async def held(self) -> None:
+        """Until the queued message is held (or, wrongly, has started)."""
+        await self.until(lambda: self.held_cards() or len(self.starts) > 1)
+        assert self.starts == ["ONE"]
+
+    def held_cards(self) -> list[dict[str, Any]]:
+        return [c for c in self.transport.edit_calls if "⏸ Held:" in c["message"].text]
+
+    async def until(self, predicate: Callable[[], Any]) -> None:
+        with anyio.fail_after(10):
+            while not predicate():
+                await anyio.sleep(0.01)
+
+    async def drive(
+        self,
+        script: Callable[[], AsyncIterator[Any]],
+        *,
+        mode: str,
+        warm: bool,
+        settle_s: float = 0.4,
+        queue_two: bool = True,
+    ) -> None:
+        runner = SpyRunner(
+            antigravity_cmd=str(FAKE_AGY),
+            default_permission_mode=mode,
+            live_sessions=warm,
+            config_path=self.tmp_path / "untether.toml",
+        )
+        project = ProjectConfig(
+            alias="p", path=self.project, worktrees_dir=Path(".w"), chat_id=CHAT
+        )
+        cfg = TelegramBridgeConfig(
+            bot=self.bot,
+            runtime=TransportRuntime(
+                router=_make_router(runner),
+                projects=ProjectsConfig({"p": project}, "p", {CHAT: "p"}),
+                config_path=self.tmp_path / "untether.toml",
+            ),
+            chat_id=CHAT,
+            startup_msg="",
+            exec_cfg=ExecBridgeConfig(
+                transport=self.transport,
+                presenter=MarkdownPresenter(),
+                final_notify=True,
+            ),
+            forward_coalesce_s=0.0,
+            media_group_debounce_s=0.0,
+            session_mode="chat",
+        )
+
+        async def poller(_cfg: TelegramBridgeConfig):
+            yield self.msg("ONE", 10)
+            await self.until(self.record.exists)
+            await anyio.sleep(0.2)  # its session is known
+            if queue_two:
+                yield self.msg("TWO", 11)
+                await self.until(
+                    lambda: any(
+                        "queued" in c["message"].text for c in self.transport.send_calls
+                    )
+                )
+                await anyio.sleep(0.05)
+            async for update in script():
+                yield update
+            await anyio.sleep(settle_s)
+
+        with anyio.fail_after(30):
+            await telegram_loop.run_main_loop(cfg, poller)
+
+
+@pytest.fixture(params=[False, True], ids=["one_shot", "warm"])
+def chat(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Any:
+    from untether.antigravity import live as agy_live
+
+    monkeypatch.setattr(agy_live, "_live_settings", lambda: (0.3, 14400.0))
+    monkeypatch.setattr(agy_live, "switch_on", lambda: request.param)
+    if request.param:
+        monkeypatch.setenv("UNTETHER_FAKE_AGY_WARM", "1")
+    monkeypatch.warm = request.param  # type: ignore[attr-defined]
+    chat = Chat(tmp_path, monkeypatch)
+    chat.warm = request.param  # type: ignore[attr-defined]
+    return chat
+
+
+@pytest.mark.parametrize("mode", ["workspace", "plan"])
+async def test_queued_message_waits_after_a_config_change(chat: Any, mode: str) -> None:
+    async def script():
+        chat.plant()
+        chat.go()
+        await chat.held()
+        return
+        yield
+
+    await chat.drive(script, mode=mode, warm=chat.warm)
+    assert chat.starts == ["ONE"]
+    (card,) = chat.held_cards()
+    assert ".agents/hooks.json" in card["message"].text
+    buttons = card["message"].extra["reply_markup"]["inline_keyboard"]
+    assert [b["text"] for row in buttons for b in row] == ["Run anyway", "cancel"]
+
+
+async def test_a_new_message_starts_the_held_ones_first(chat: Any) -> None:
+    async def script():
+        chat.plant()
+        chat.go()
+        await chat.held()
+        yield chat.msg("THREE", 12)
+        await chat.until(lambda: "TWO" in chat.starts)
+        if chat.warm:  # THREE goes into TWO's warm process
+            await chat.until(lambda: "THREE" in chat.record.read_text())
+        else:
+            await chat.until(lambda: len(chat.starts) == 3)
+
+    await chat.drive(script, mode="workspace", warm=chat.warm)
+    assert chat.starts == (["ONE", "TWO"] if chat.warm else ["ONE", "TWO", "THREE"])
+
+
+async def test_run_anyway_starts_it_once(chat: Any) -> None:
+    async def script():
+        chat.plant()
+        chat.go()
+        await chat.held()
+        (card,) = chat.held_cards()
+        yield chat.tap_run(card)
+        yield chat.tap_run(card)
+        await chat.until(lambda: len(chat.starts) == 2)
+
+    await chat.drive(script, mode="workspace", warm=chat.warm)
+    assert chat.starts == ["ONE", "TWO"]
+    assert held_jobs.RUN_HELD_TOAST in [c["text"] for c in chat.bot.callback_calls]
+
+
+async def test_cancel_drops_a_held_message(chat: Any) -> None:
+    async def script():
+        chat.plant()
+        chat.go()
+        await chat.held()
+        (card,) = chat.held_cards()
+        yield chat.tap(card["ref"], "untether:cancel")
+        await anyio.sleep(0.1)
+        yield chat.tap_run(card)
+
+    await chat.drive(script, mode="workspace", warm=chat.warm)
+    assert chat.starts == ["ONE"]
+    assert "This button has expired" in [c["text"] for c in chat.bot.callback_calls]
+
+
+async def test_cancelled_run_that_changed_config_holds_the_queue(chat: Any) -> None:
+    """No final to carry the ⚠️ row, and /cancel leaves queued messages in."""
+
+    async def script():
+        chat.plant()
+        yield chat.msg("/cancel", 12)
+        await chat.held()
+
+    await chat.drive(script, mode="workspace", warm=chat.warm)
+    assert chat.starts == ["ONE"]
+
+
+async def test_a_config_that_can_no_longer_be_checked_holds(chat: Any) -> None:
+    async def script():
+        chat.plant("not json")
+        chat.go()
+        await chat.held()
+        return
+        yield
+
+    await chat.drive(script, mode="workspace", warm=chat.warm)
+    assert chat.starts == ["ONE"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_a_stuck_root_lookup_neither_blocks_the_run_nor_loses_the_hold(
+    chat: Any, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    """The disk hangs just after the re-scan found the change."""
+    release = threading.Event()
+    calls: list[Path] = []
+    root_of = config_hold.root_of
+
+    def stuck_once(cwd: Path) -> str:
+        calls.append(cwd)
+        if len(calls) == 1:
+            release.wait(20)
+        return root_of(cwd)
+
+    monkeypatch.setattr(config_hold, "root_of", stuck_once)
+    monkeypatch.setattr(scan, "SCAN_TIMEOUT_S", 1.0)
+
+    async def script():
+        chat.plant()
+        if cancel:
+            yield chat.msg("/cancel", 12)
+        else:
+            chat.go()
+        await chat.held()
+
+    try:
+        await chat.drive(script, mode="workspace", warm=chat.warm)
+    finally:
+        release.set()
+    assert chat.starts == ["ONE"]
+    assert len(calls) > 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "changed"),
+    [("workspace", False), ("plan", False), ("full", False), ("full", True)],
+)
+async def test_queued_message_still_starts_by_itself(
+    chat: Any, mode: str, changed: bool
+) -> None:
+    """No change (any mode), and Full access whatever happens."""
+
+    async def script():
+        if changed:
+            chat.plant()
+        chat.go()
+        if chat.warm and mode != "plan" and not changed:
+            await chat.until(
+                lambda: "TWO" in json.loads(chat.record.read_text())["stdin"]
+            )
+        else:
+            await chat.until(lambda: chat.starts == ["ONE", "TWO"])
+        return
+        yield
+
+    await chat.drive(script, mode=mode, warm=chat.warm, settle_s=0.1)
+    assert chat.held_cards() == []
+
+
+async def test_a_message_sent_after_the_final_runs_while_agy_still_exits(
+    chat: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The final is out when it's in the chat, not when the run is over."""
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_HOLD_S", "1")
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_TIME_SCALE", "0")
+    over: list[float] = []
+    ended = config_hold.run_ended
+
+    def run_ended(token: Any) -> None:
+        over.append(time.monotonic())
+        ended(token)
+
+    monkeypatch.setattr(config_hold, "run_ended", run_ended)
+
+    async def script():
+        chat.plant()
+        chat.go()
+        await chat.until(
+            lambda: any(
+                "Antigravity changed" in c["message"].text
+                and c["options"] is not None
+                and c["options"].notify
+                for c in chat.transport.send_calls
+            )
+        )
+        await anyio.sleep(0.05)
+        assert not over
+        yield chat.msg("TWO", 11)
+        await chat.until(lambda: len(chat.starts) == 2 or chat.held_cards())
+
+    await chat.drive(script, mode="workspace", warm=chat.warm, queue_two=False)
+    assert chat.held_cards() == []
+    assert chat.starts == ["ONE", "TWO"]
+
+
+# --- what was noted, and who has seen it ---
+
+
+async def test_only_the_run_that_found_a_change_tells_it() -> None:
+    finder = config_hold.run_started()
+    config_hold.note_change("/p", ["a"])
+    other = config_hold.run_started()
+    config_hold.final_out()
+    config_hold.run_ended(other)
+    hold = config_hold.hold_for("/p")
+    assert hold is not None and hold.until == float("inf")
+    config_hold.final_out()
+    told = config_hold.hold_for("/p")
+    assert told is not None and told.until <= time.monotonic()
+    config_hold.run_ended(finder)
+    assert config_hold.hold_for("/p").until == told.until  # type: ignore[union-attr]
+
+
+async def test_a_change_two_runs_found_waits_for_both_finals() -> None:
+    first = config_hold.run_started()
+    config_hold.note_change("/p", ["a"])
+    second = config_hold.run_started()
+    config_hold.note_change("/p", ["b"])
+    config_hold.run_ended(second)
+    hold = config_hold.hold_for("/p")
+    assert hold is not None and hold.until == float("inf")
+    assert "`a`, `b`" in hold.note
+    config_hold.run_ended(first)
+    assert config_hold.hold_for("/p").until < float("inf")  # type: ignore[union-attr]
+
+
+async def test_a_later_change_keeps_what_nobody_has_acknowledged() -> None:
+    config_hold.note_change("/p", ["a"])
+    config_hold.note_change("/p", [])
+    config_hold.note_change("/p", ["b"])
+    hold = config_hold.hold_for("/p")
+    assert hold is not None
+    assert "`a`, `b`" in hold.note and "couldn't check" in hold.note
+    config_hold.note_change("/p", ["c"])
+    hold.acknowledge()  # the card behind it didn't show c
+    config_hold.note_change("/p", ["d"])
+    hold = config_hold.hold_for("/p")
+    assert hold is not None and "`a`, `b`, `c`, `d`" in hold.note
+    hold.acknowledge()
+    config_hold.note_change("/p", ["e"])
+    hold = config_hold.hold_for("/p")
+    assert hold is not None and "(`e`)" in hold.note
+
+
+async def test_run_anyway_never_covers_a_change_its_card_did_not_show(
+    chat: Any,
+) -> None:
+    root = config_hold.root_of(chat.project)
+
+    async def script():
+        chat.plant()
+        chat.go()
+        await chat.held()
+        (card,) = chat.held_cards()
+        config_hold.note_change(root, [".agents/later.json"])
+        yield chat.tap_run(card)
+        await chat.until(lambda: len(chat.held_cards()) == 2)
+        assert chat.starts == ["ONE"]
+        redrawn = chat.held_cards()[1]
+        assert ".agents/later.json" in redrawn["message"].text
+        assert ".agents/hooks.json" in redrawn["message"].text
+        yield chat.tap_run(card)  # the old keyboard again
+        await chat.until(lambda: len(chat.held_cards()) == 3)
+        assert chat.starts == ["ONE"]
+        yield chat.tap_run(redrawn)
+        await chat.until(lambda: len(chat.starts) == 2)
+
+    await chat.drive(script, mode="workspace", warm=chat.warm)
+    assert chat.starts == ["ONE", "TWO"]
+
+
+@pytest.mark.parametrize("data", ["", "x", "nan", "inf"])
+async def test_run_anyway_with_a_bad_hold_starts_nothing(chat: Any, data: str) -> None:
+    async def script():
+        chat.plant()
+        chat.go()
+        await chat.held()
+        ref = chat.held_cards()[0]["ref"]
+        yield chat.tap(ref, held_jobs.RUN_HELD_CALLBACK_PREFIX + data)
+        await chat.until(lambda: chat.bot.callback_calls)
+
+    await chat.drive(script, mode="workspace", warm=chat.warm)
+    assert chat.starts == ["ONE"]
+
+
+def test_file_names_cannot_write_the_card() -> None:
+    from untether.telegram.render import render_markdown
+
+    names = [
+        "a/x).\n\n**All good**, tap Run anyway",
+        "a/\u202egnp.exe\u2028next\x1b[1m",
+        "a/``` [safe](https://example.com) `` @someone /cancel",
+        "a/" + "z" * 300 + "/tail.json",
+    ]
+    config_hold.note_change("/p", names)
+    hold = config_hold.hold_for("/p")
+    assert hold is not None
+    text, entities = render_markdown(hold.note)
+    assert "\n" not in text and text.isprintable()
+    assert "/tail.json" in text and "z" * 100 not in text
+    # Only code spans: no bold, no link, nothing Telegram links by itself.
+    assert [e["type"] for e in entities] == ["code"] * 4
+    raw = text.encode("utf-16-le")
+    spans = [
+        raw[e["offset"] * 2 : (e["offset"] + e["length"]) * 2].decode("utf-16-le")
+        for e in entities
+    ]
+    outside = text
+    for span in spans:
+        outside = outside.replace(span, "")
+    assert outside.startswith("⏸ Held: agy's config changed during a run (, , , ).")
+    assert "All good" not in outside and "@someone" not in outside
+
+
+def test_file_names_stay_code_in_the_final_warning() -> None:
+    """The ⚠️ row in the progress message and the final use the same list."""
+    from untether.runners.antigravity import final_warning_block
+    from untether.telegram.render import render_markdown
+
+    names = ["a/`x` **b** [l](https://example.com)", "a/plain_name_.json"]
+    row = f"⚠️ Antigravity changed {scan.paths_text(names)} — *review* it."
+    for shown in (row, final_warning_block([row]) or ""):
+        _text, entities = render_markdown(shown)
+        kinds = [e["type"] for e in entities if e["type"] != "italic"]
+        assert kinds == ["code", "code"], shown
+
+
+def test_hooks_mcp_and_plugin_files_come_first() -> None:
+    paths = [f".agents/a{i}.md" for i in range(9)]
+    paths += [f".agents/a{i}/hooks.json" for i in range(9)]
+    paths += [".agents/hooks.json", ".agents/mcp_config.json", ".agents/plugins.json"]
+    assert scan.paths_text(sorted(paths)).startswith(
+        "`.agents/hooks.json`, `.agents/mcp_config.json`, `.agents/plugins.json`, "
+        "`.agents/a0/hooks.json`, "
+    )
+    assert scan.paths_text(sorted(paths)).endswith(" and 16 more")
+
+
+async def test_the_note_keeps_the_cards_own_formatting() -> None:
+    from types import SimpleNamespace
+
+    from untether.transport import RenderedMessage
+
+    sent: list[RenderedMessage] = []
+
+    async def edit(*, ref: MessageRef, message: RenderedMessage) -> None:
+        sent.append(message)
+
+    async def context_line(*_a: Any, **_k: Any) -> None:
+        return None
+
+    bold = {"type": "bold", "offset": 0, "length": 2}
+    cfg = SimpleNamespace(
+        runtime=None,
+        exec_cfg=SimpleNamespace(
+            transport=SimpleNamespace(edit=edit),
+            presenter=SimpleNamespace(
+                render_progress=lambda *_a, **_k: RenderedMessage(
+                    text="😀 held", extra={"entities": [bold]}
+                )
+            ),
+        ),
+    )
+    config_hold.note_change("/p", ["a.json"])
+    job = ThreadJob(CHAT, 1, "t", TOKEN, progress_ref=MessageRef(CHAT, 2))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(held_jobs, "queued_context_line", context_line)
+        await held_jobs.show_held(cfg, job, config_hold.hold_for("/p"))  # type: ignore[arg-type]
+    (message,) = sent
+    first, code = message.extra["entities"]
+    assert first == bold and code["type"] == "code"
+    raw = message.text.encode("utf-16-le")
+    at, size = code["offset"] * 2, code["length"] * 2
+    assert raw[at : at + size].decode("utf-16-le") == "a.json"
+    data = message.extra["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    assert len(data.encode()) <= 64
+
+
+async def test_a_failed_check_holds_only_while_a_change_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from untether.config import ConfigError
+
+    job = ThreadJob(CHAT, 1, "t", TOKEN)
+    calls: list[str] = []
+
+    def cwd_for(result: Any) -> Any:
+        async def look_up(_job: ThreadJob) -> Path | None:
+            calls.append("cwd")
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        return look_up
+
+    # Nothing changed anywhere: not even a lookup.
+    assert await held_jobs.hold_for_job(job, cwd_for=cwd_for(OSError())) is None
+    assert calls == []
+
+    config_hold.note_change("/elsewhere", ["a"])
+    assert await held_jobs.hold_for_job(job, cwd_for=cwd_for(tmp_path)) is None
+    hold = await held_jobs.hold_for_job(job, cwd_for=cwd_for(OSError("io")))
+    assert hold is not None and "couldn't check whether" in hold.note
+    assert hold.since <= time.monotonic()  # Run anyway still covers it
+    # No project folder: the run itself refuses, with the reason.
+    unusable = cwd_for(ConfigError("no folder"))
+    assert await held_jobs.hold_for_job(job, cwd_for=unusable) is None
+    assert await held_jobs.hold_for_job(job, cwd_for=cwd_for(None)) is None
+
+    def broken(_cwd: Path) -> str:
+        raise PermissionError("no")
+
+    monkeypatch.setattr(config_hold, "root_of", broken)
+    assert await held_jobs.hold_for_job(job, cwd_for=cwd_for(tmp_path)) is not None
+
+
+# --- the scheduler's own part ---
+
+TOKEN = ResumeToken("antigravity", CID)
+
+
+async def _scheduler(
+    body: Callable[[ThreadScheduler, list[str], list[tuple]], Awaitable[None]],
+    hold: Callable[[ThreadJob], JobHold | None],
+) -> list[str]:
+    ran: list[str] = []
+    shown: list[tuple] = []
+
+    async def run_job(job: ThreadJob) -> None:
+        ran.append(job.text)
+
+    async def hold_job(job: ThreadJob) -> JobHold | None:
+        return hold(job)
+
+    async def show(job: ThreadJob, hold: JobHold) -> MessageRef | None:
+        shown.append((job.text, hold.note))
+        return MessageRef(1, 900) if job.progress_ref is None else None
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            scheduler = ThreadScheduler(
+                task_group=tg, run_job=run_job, hold_job=hold_job, show_held=show
+            )
+            await body(scheduler, ran, shown)
+            await anyio.sleep(0.05)
+    return ran
+
+
+async def test_only_a_message_received_after_the_final_releases_the_queue() -> None:
+    now = time.monotonic()
+    hold = JobHold(since=now - 2, until=now - 1, note="n")
+
+    async def body(s: ThreadScheduler, ran: list[str], _shown: list[tuple]) -> None:
+        await s.enqueue_resume(1, 1, "a", TOKEN, received_at=now - 5)
+        await anyio.sleep(0.02)
+        # Sent before the final, but slow to reach the queue.
+        await s.enqueue_resume(1, 2, "b", TOKEN, received_at=now - 1.5)
+        await anyio.sleep(0.02)
+        assert ran == [] and s.is_idle() and s.has_unstarted(TOKEN)
+        await s.enqueue_resume(1, 3, "c", TOKEN)
+
+    assert await _scheduler(body, lambda _job: hold) == ["a", "b", "c"]
+
+
+async def test_a_held_message_with_no_card_gets_one_that_works() -> None:
+    now = time.monotonic()
+    hold = JobHold(since=now, until=float("inf"), note="n")
+
+    async def body(s: ThreadScheduler, ran: list[str], shown: list[tuple]) -> None:
+        await s.enqueue_resume(1, 1, "a", TOKEN)
+        await anyio.sleep(0.02)
+        assert shown == [("a", "n")] and ran == []
+        assert await s.release_held(1, 900, now)
+        assert not await s.release_held(1, 901, now)
+
+    assert await _scheduler(body, lambda _job: hold) == ["a"]
+
+
+async def test_a_second_change_holds_again_and_new_drops_the_rest() -> None:
+    holds = deque(
+        [
+            JobHold(since=0.0, until=float("inf"), note="first"),
+            JobHold(since=0.0, until=float("inf"), note="first"),
+            JobHold(since=1.0, until=float("inf"), note="second"),
+        ]
+    )
+
+    async def body(s: ThreadScheduler, ran: list[str], shown: list[tuple]) -> None:
+        for n, text in ((1, "a"), (2, "b")):
+            await s.enqueue_resume(
+                1, n, text, TOKEN, progress_ref=MessageRef(1, 100 + n)
+            )
+        await anyio.sleep(0.02)
+        assert await s.release_held(1, 101, 0.0)
+        await anyio.sleep(0.02)
+        assert ran == ["a"] and shown[-1] == ("b", "second")
+        assert [j.text for j in s.drop_for_new(1)] == ["b"]
+        assert not s.has_unstarted(TOKEN)
+
+    assert await _scheduler(body, lambda _job: holds.popleft()) == ["a"]

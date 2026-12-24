@@ -255,9 +255,10 @@ def main(argv: list[str]) -> int:
         script_path = str(_FIXTURES / f"{name}.script")
     lines = Path(script_path).read_text(encoding="utf-8").splitlines()
     if os.environ.get("UNTETHER_FAKE_AGY_WARM"):
-        return _warm(argv, lines)
-    _record(argv, sys.stdin.read())
-    rc = _play(lines)
+        rc = _warm(argv, lines)
+    else:
+        _record(argv, sys.stdin.read())
+        rc = _play(lines)
     hold = float(os.environ.get("UNTETHER_FAKE_AGY_HOLD_S", "0") or 0)
     if hold > 0:
         time.sleep(hold)

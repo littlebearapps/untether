@@ -138,7 +138,8 @@ URL and the hand-off:
 
 - `/qa` — drive the required tiers against the dev bot before merge.
 - `/pr-dev --merge` — squash-merge to `dev` (→ TestPyPI) once approved
-  (confirm-gated; base = `dev` only).
+  (confirm-gated; base = `dev` only) **and** every CodeRabbit finding is fixed or
+  ruled out (`release-discipline.md` → "CodeRabbit before a merge to dev").
 - `/pr-main` — when `dev` is ready to cut a stable release.
 - `/handover` — if delivery is paused.
 
@@ -152,6 +153,7 @@ URL and the hand-off:
 - No `git add -A` — explicit paths only.
 - No blanket e2e on a docs-only change.
 - No auto-merge without `--merge` + confirm; no merge to a base other than `dev`.
+- No merge with an open CodeRabbit finding, or before it has reviewed the latest commit (exceptions: `release-discipline.md`).
 - No co-batching independent high-risk state machines (D-5).
 - No restarting staging, or the service hosting this session, to "verify".
 

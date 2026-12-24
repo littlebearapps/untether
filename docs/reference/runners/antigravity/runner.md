@@ -626,6 +626,18 @@ for this, as a tripwire and not a sandbox:
   Claude Code's own worktrees under `.claude/worktrees/` are left out: each is a separate checkout with its own
   config, and walking them used to run the check out of time on every run
   ([#1051](https://github.com/littlebearapps/untether/issues/1051)).
+- **Queued messages after a change.** When agy's own config changed during a Workspace or Plan first run (or the
+  check after the run couldn't finish although the one before it did), messages Untether received before that run's
+  final wait instead of starting: `⏸ Held: agy's config changed during a run (…). Check it first. Then tap Run
+  anyway to start the held messages, or send a new message: it runs after them.` **Run anyway** on any held card
+  starts that session's queue, in order. It covers only what its card shows: if a later Workspace or
+  Plan first run in the project has found another change since, the queue is held again and the card lists every change
+  so far. Tapping it doesn't check the files again, so an edit made outside a run isn't listed. The files named first are hooks, MCP servers and
+  plugins. If Untether can't look up the project while a change is waiting, it holds the message and says so. **cancel** drops one message and `/new` drops them all. A run stopped with
+  `/cancel` is checked too. It works the same with live sessions on or off, and when nothing changed a queued
+  message starts at once. Full access and Ask me runs never cause a hold (Full access already has a shell, and Ask me
+  refuses changed config itself), but a message queued in either mode waits too when a Workspace or Plan first run in
+  the same project caused one. The hold is kept in memory, like the queue (`antigravity/config_hold.py`).
 
 What is tracked ([#1043](https://github.com/littlebearapps/untether/issues/1043)):
 
@@ -1113,7 +1125,7 @@ exit code and a short redacted `result_error` and stderr excerpt
   an error and the hint `That effort level isn't available for this Antigravity model — pick another in /config →
   Effort, or use a model id without an effort suffix.`
 - A model id that already names its effort (ending `-low`, `-medium`, `-high` …) is passed without `--effort`.
-- The footer shows model · effort · mode, for example `🏷 gemini-3.8-flash · high · workspace`.
+- The footer shows model · effort · mode, for example `🏷 gemini-4-hydrogen · high · workspace`.
 
 Run `agy models` on the host for the model list. Untether never reads agy's settings file to guess a default.
 
@@ -1268,7 +1280,7 @@ lets `--agent` change on a resume.
 
 ```toml
 [antigravity]
-model = "gemini-3.8-flash"     # optional; passed as --model=<id>
+model = "gemini-4-hydrogen"    # optional; passed as --model=<id>
 cmd = "~/.local/bin/agy"       # optional; default: agy on PATH, then ~/.local/bin/agy
 permission_mode = "workspace"  # workspace (default) | ask | plan | full
 approval_timeout_s = 900       # optional; Ask me's approval wait, 60-3000 s, never longer than the plugin's
@@ -1282,7 +1294,8 @@ See the [config reference](../../config.md#antigravity). Unknown keys are ignore
 `antigravity.session.started` (`agy_version`, `resumed`), `antigravity.run.timing`, `antigravity.denied_actions`,
 `antigravity.auth.required` / `.killed`, `antigravity.account.blocked`, `antigravity.quota.exhausted`,
 `antigravity.credits.low`, `antigravity.conversation.missing`, `antigravity.permission_mode.mismatch`,
-`antigravity.workspace_config_present` / `_changed` / `.unattended_refused`, `antigravity.config_check.fetched` /
+`antigravity.workspace_config_present` / `_changed` / `.unattended_refused`, `scheduler.jobs_held` (`count`; queued
+messages waiting after a change), `held_jobs.run_anyway` (`started`), `antigravity.config_check.fetched` /
 `.failed`, `antigravity.effort.dropped`, `antigravity.tos_notice.shown`, `antigravity.version.unsupported`,
 `antigravity.argv.invalid_value`, `antigravity.continue.resolved` / `.refused` (`reason`) / `.lookup_failed`,
 `antigravity.workspace_agent.installed` / `.unavailable`, `antigravity.plan.detected` / `.card` / `.no_artifact` /

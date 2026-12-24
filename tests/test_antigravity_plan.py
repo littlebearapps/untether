@@ -1353,6 +1353,19 @@ async def test_planmode_antigravity_refuses_claude_only_modes(
     assert "isn't available for Antigravity" in text
 
 
+@pytest.mark.anyio
+async def test_planmode_antigravity_usage_lists_only_its_options_1787(
+    tmp_path: Path,
+) -> None:
+    text, stored = await _planmode(tmp_path, "ask")
+    assert stored is None
+    assert "auto" not in text  # Claude Code's `auto` and `plan-auto`
+    for option in ("on", "off", "show", "clear"):
+        assert f"`/planmode {option}`" in text
+    assert "Ask me or Full access" in text
+    assert "/config → Permission mode" in text
+
+
 def test_conftest_isolates_the_brain_folder() -> None:
     # The autouse fixture points it away from the host's ~/.gemini.
     real = Path(os.path.expanduser("~")) / ".gemini"

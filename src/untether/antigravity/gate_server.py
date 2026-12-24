@@ -95,6 +95,8 @@ STALE_SOCKET_S = 60.0
 # A question's options as Telegram shows them (as for Claude, claude.py).
 MAX_OPTIONS = 4
 MAX_OPTION_CHARS = 60
+# Keep card text bounded even when a hook sends a very large option list.
+MAX_EXTRA_OPTIONS_SHOWN = 16
 MAX_QUESTIONS = 8
 # Spoofed-card brake (13 §5): at most this many question cards per minute.
 MAX_CARDS_PER_MINUTE = 20
@@ -305,7 +307,8 @@ def _option_text(opt: Any) -> str | None:
 def normalise_questions(args: Any) -> list[dict[str, Any]]:
     """agy's ``ask_question`` args → the registry's flow shape:
     ``{"question", "options": [{"label"}], "multiSelect"}``. Options are
-    plain strings in agy (E3); at most four are kept, each ≤ 60 chars."""
+    plain strings in agy (E3); four become buttons and extra labels are shown
+    as bounded text for typed replies, each ≤ 60 chars."""
     raw = args.get("questions") if isinstance(args, dict) else None
     if not isinstance(raw, list):
         single = args.get("question") if isinstance(args, dict) else None
@@ -327,13 +330,24 @@ def normalise_questions(args: Any) -> list[dict[str, Any]]:
             if isinstance(options, list)
             else []
         )
-        out.append(
-            {
-                "question": question.strip(),
-                "options": [{"label": text} for text in labels],
-                "multiSelect": item.get("is_multi_select") is True,
-            }
-        )
+        extra_labels: list[str] = []
+        extra_count = 0
+        if isinstance(options, list):
+            for option in options[MAX_OPTIONS:]:
+                text = _option_text(option)
+                if text is not None:
+                    extra_count += 1
+                    if len(extra_labels) < MAX_EXTRA_OPTIONS_SHOWN:
+                        extra_labels.append(text)
+        entry: dict[str, Any] = {
+            "question": question.strip(),
+            "options": [{"label": text} for text in labels],
+            "multiSelect": item.get("is_multi_select") is True,
+        }
+        if extra_labels:
+            entry["more"] = extra_labels
+            entry["more_count"] = extra_count
+        out.append(entry)
     return out
 
 

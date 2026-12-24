@@ -832,7 +832,7 @@ def gate_foreign_message(
     text = (
         "Ask me isn't available in this project: agy loads hooks, plugins, "
         "agents or MCP servers here that Untether doesn't manage "
-        f"({_paths_text(paths)}), and they run their own commands without "
+        f"({antigravity_scan.paths_text(paths)}), and they run their own commands without "
         "asking in Telegram. " + _ASK_ELSEWHERE
     )
     if offer:
@@ -1083,16 +1083,10 @@ def _plan_denial_text(labels: list[str]) -> str:
     )
 
 
-def _paths_text(paths: list[str], limit: int = 5) -> str:
-    shown = ", ".join(paths[:limit])
-    more = len(paths) - limit
-    return f"{shown} and {more} more" if more > 0 else shown
-
-
 def config_changed_message(paths: list[str]) -> str:
     return (
         "agy's workspace config changed since someone last ran Antigravity in "
-        f"this chat's project ({_paths_text(paths)}), so this scheduled run is "
+        f"this chat's project ({antigravity_scan.paths_text(paths)}), so this scheduled run is "
         "held. The next message someone sends in the chat will run with the "
         "changed config and show what changed in a ⚠️ row; the schedule runs "
         "again after that. Check those files first if you didn't change them."
@@ -1232,6 +1226,9 @@ class _RunPrecheck:
     # #1044 (Workspace only): why the check before the run gave no usable
     # ``toolPermission``; None when it gave one (``config.tool_permission``).
     permission_unknown: str | None = None
+    # What the re-scan found in agy's own config: None = unchanged, [] = it
+    # couldn't tell although the check before the run could.
+    agy_changed: list[str] | None = None
 
 
 # Set by ``run_impl`` right before it delegates to the base ``run_impl``,
@@ -1870,6 +1867,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # #1045: the ⚠️ rows shown on the progress message, for the final
         # (a warm process: for the turn's own end, #977).
         warnings: list[str] = []
+        rescanned = False  # since the last turn started
         try:
             # Explicit parent ref: zero-arg super() breaks in @dataclass(slots=True).
             async with contextlib.aclosing(
@@ -1881,18 +1879,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     )
                     if isinstance(evt, TurnEvent) and evt.phase == "started":
                         warnings = []
+                        rescanned = False
                     if turn_end and precheck is not None and precheck.scan is not None:
-                        # Off the event loop: the re-scan is bounded but blocking.
-                        rows: list[UntetherEvent] | None = None
-                        with anyio.move_on_after(antigravity_scan.SCAN_TIMEOUT_S):
-                            rows = await anyio.to_thread.run_sync(
-                                self._config_change_rows,
-                                precheck,
-                                abandon_on_cancel=True,
-                            )
-                        if rows is None:
-                            self._revoke_trust(precheck, "recheck_failed")
-                            rows = [_recheck_warning("the check timed out")]
+                        rows = await self._rescan(precheck, decision)
+                        rescanned = True
                         for row in rows:
                             _note_warning(warnings, row)
                             yield row
@@ -1926,6 +1916,51 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # The process has exited: the conversation is free (#977-3).
                 with anyio.CancelScope(shield=True), anyio.move_on_after(5):
                     await agy_live.ended(state, died=state.warm_exit_idle)
+            if (
+                not rescanned
+                and precheck is not None
+                and precheck.scan is not None
+                and decision.mode in _NO_BYPASS_MODES
+            ):
+                # Cancelled mid-turn: no final to carry a ⚠️ row, but a
+                # queued message still runs next.
+                with anyio.CancelScope(shield=True):
+                    await self._rescan(precheck, decision)
+
+    async def _rescan(
+        self, pre: _RunPrecheck, decision: ModeDecision
+    ) -> list[UntetherEvent]:
+        """The planted-config re-scan after a turn: its ⚠️ rows. A change to
+        agy's own set in Workspace or Plan first also holds the queued
+        messages (``antigravity/config_hold.py``)."""
+        rows: list[UntetherEvent] | None = None
+        # Off the event loop: bounded but blocking.
+        with anyio.move_on_after(antigravity_scan.SCAN_TIMEOUT_S):
+            rows = await anyio.to_thread.run_sync(
+                self._config_change_rows, pre, abandon_on_cancel=True
+            )
+        if rows is None:
+            self._revoke_trust(pre, "recheck_failed")
+            rows = [_recheck_warning("the check timed out")]
+            if pre.scan_problem is None:
+                pre.agy_changed = []
+        if (
+            pre.agy_changed is not None
+            and pre.scan is not None
+            and pre.cwd is not None
+            and decision.mode in _NO_BYPASS_MODES
+        ):
+            from ..antigravity import config_hold
+
+            # The run may have moved the root (a new .git), so look again; on a
+            # disk that hangs, the root from before the run has to do.
+            root = str(pre.scan.root)
+            with anyio.move_on_after(antigravity_scan.SCAN_TIMEOUT_S):
+                root = await anyio.to_thread.run_sync(
+                    config_hold.root_of, pre.cwd, abandon_on_cancel=True
+                )
+            config_hold.note_change(root, pre.agy_changed)
+        return rows
 
     def _warm_eligibility(
         self, prompt: str, decision: ModeDecision, pre: _RunPrecheck | None
@@ -3775,7 +3810,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         state,
                         "antigravity.config.present",
                         "⚠️ This project has agy hooks, plugins or MCP servers "
-                        f"that Untether doesn't manage ({_paths_text(paths)}). "
+                        f"that Untether doesn't manage ({antigravity_scan.paths_text(paths)}). "
                         "They run their own commands in every mode, including "
                         "Workspace. Review them if you didn't add them.",
                         {"paths": paths},
@@ -4972,6 +5007,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             problem = after.unchecked_reason
         elif after is not None and after.cross_truncated:
             problem = antigravity_scan.TOO_MANY
+        if pre.scan_problem is None and (
+            after is None or after.unchecked_reason is not None
+        ):
+            pre.agy_changed = []
         out: list[UntetherEvent] = []
         if problem is not None:
             # #1032: an unfinished re-check can't rule a change out.
@@ -4992,6 +5031,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 set=set_name,
                 permission_mode=pre.effective_mode,
             )
+            if set_name == "agy":
+                pre.agy_changed = paths
             revoked = set_name == "agy" and self._revoke_trust(
                 pre, "changed_during_run"
             )
@@ -4999,7 +5040,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 _warning_event(
                     factory,
                     f"antigravity.config.changed.{set_name}",
-                    f"⚠️ Antigravity changed {_paths_text(paths)} — agy (or "
+                    f"⚠️ Antigravity changed {antigravity_scan.paths_text(paths)} — agy (or "
                     "another engine) will load it on the next run. Review it "
                     "before sending another message."
                     + (
@@ -5351,19 +5392,18 @@ def _note_warning(titles: list[str], evt: UntetherEvent) -> None:
         titles.append(title)
 
 
-# #1083: an Untether command a row names as code (`untether agy-gate status`).
-_UNTETHER_COMMAND_SPAN = re.compile(r"`(untether [^`\n]+)`")
+# #1083: a command (`untether agy-gate status`) or path a row writes as code.
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)")
 
 
-def _escape_keeping_commands(line: str) -> str:
-    """Escaped, except the ``untether …`` commands a row writes as code,
-    which stay code spans (as in the progress row and the 🔐 page) rather
-    than showing their backticks."""
+def _escape_keeping_code(line: str) -> str:
+    """Escaped, except a row's code spans, which stay as in the progress row
+    and the 🔐 page rather than showing their backticks."""
     out: list[str] = []
     pos = 0
-    for match in _UNTETHER_COMMAND_SPAN.finditer(line):
+    for match in _CODE_SPAN.finditer(line):
         out.append(escape_markdown(line[pos : match.start()]))
-        out.append(inline_code(match.group(1)))
+        out.append(match.group())
         pos = match.end()
     out.append(escape_markdown(line[pos:]))
     return "".join(out)
@@ -5374,7 +5414,7 @@ def final_warning_block(titles: list[str]) -> str | None:
     lines = list(dict.fromkeys(t for t in titles if t))
     if not lines:
         return None
-    return HARD_BREAK.join(_escape_keeping_commands(line) for line in lines)
+    return HARD_BREAK.join(_escape_keeping_code(line) for line in lines)
 
 
 def _with_warning_block[E: (CompletedEvent, TurnEvent)](evt: E, titles: list[str]) -> E:

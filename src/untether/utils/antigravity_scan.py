@@ -124,6 +124,7 @@ from pathlib import Path
 from typing import Any
 
 from ..logging import get_logger
+from ..markdown import _shorten_path, inline_code
 
 logger = get_logger(__name__)
 
@@ -284,6 +285,25 @@ def changed_paths(
     return sorted(
         p for p in before.keys() | after.keys() if before.get(p) != after.get(p)
     )
+
+
+def paths_text(paths: list[str], limit: int = 5) -> str:
+    """*paths* for a message: hooks, MCP and plugin files first, so that a
+    cut list can't leave them out for others. Each is a code span, so a file
+    name can't add lines, markup or reordered text of its own."""
+
+    def rank(path: str) -> tuple[bool, int, str]:
+        name = _fold(path.rsplit("/", 1)[-1])
+        return name not in _REFERENCE_MANIFESTS, path.count("/"), path
+
+    shown = ", ".join(
+        inline_code(
+            _shorten_path("".join(c if c.isprintable() else "\ufffd" for c in p), 80)
+        )
+        for p in sorted(paths, key=rank)[:limit]
+    )
+    more = len(paths) - limit
+    return f"{shown} and {more} more" if more > 0 else shown
 
 
 def _fold(name: str) -> str:
