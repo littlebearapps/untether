@@ -253,7 +253,7 @@ SEG_TAIL='(?:\$\([^()]*(?:\([^()]*\)[^()]*)*\)|`[^`]*`|[^;&|])*'
 # `ssh host '…'`, `xargs`, `bash <<EOF`) runs that string, so its quotes are
 # treated as command separators and nothing is blanked. Computed for every
 # command: the settings-file and restart checks below use it too (#940).
-if printf '%s' "$COMMAND" | grep -qP -- "${CMD_POS}(?:(?:ba|z|da|k)?sh\\s+(?:-\\w+\\s+)*-\\w*c\\b|(?:ba|z|da|k)?sh\\b[^;&|]*<<|eval\\b|ssh(?![\\w-])|su\\s[^;&|]*-c\\b|xargs\\b|watch\\b|parallel\\b)"; then
+if printf '%s' "$COMMAND" | grep -qP -- "${CMD_POS}(?:[\\w./~-]*/)?(?:(?:ba|z|da|k)?sh\\s+(?:-\\w+\\s+)*-\\w*c\\b|(?:ba|z|da|k)?sh\\b[^;&|]*<<|eval\\b|ssh(?![\\w-])|su\\s[^;&|]*-c\\b|xargs\\b|watch\\b|parallel\\b)"; then
   STRUCT_COMMAND=$(printf '%s' "$COMMAND" | tr "\"'" ';;')
 else
   STRUCT_COMMAND=$(printf '%s' "$COMMAND" | struct_command)
@@ -429,7 +429,16 @@ fi
 MERGE_RE='^[[:space:]]*gh[[:space:]]+pr[[:space:]]+merge[[:space:]]+[0-9]+([[:space:]]+(--squash|--merge|--rebase|--admin|--auto|-s|-m|-r))*[[:space:]]*$'
 HOOK_CWD=$(echo "$INPUT" | jq -r '.cwd // ""' 2>/dev/null || echo "")
 
-if printf '%s' "$ORIG_COMMAND" | grep -qP '\bgh\b' && printf '%s' "$ORIG_COMMAND" | grep -qP '\bpr\b' && \
+# One simple gh lookup or comment, nothing chained or substituted, can't merge
+# whatever its quoted text or --json fields say.
+GH_HARMLESS=false
+if [[ "$STRUCT_COMMAND" != *$'\n'* ]] && \
+   printf '%s' "$STRUCT_COMMAND" | grep -qP '^\s*(?:direnv\s+exec\s+[\w./~-]+\s+)?gh\s+(?:pr\s+(?:view|list|checks|diff|status|create|comment)|issue\s+(?:view|list|create|comment|edit|close)|search\s+[a-z]+|run\s+(?:view|list))(?![\w-])[^;&|<>()$`]*$'; then
+  GH_HARMLESS=true
+fi
+
+if [ "$GH_HARMLESS" = false ] && \
+   printf '%s' "$ORIG_COMMAND" | grep -qP '\bgh\b' && printf '%s' "$ORIG_COMMAND" | grep -qP '\bpr\b' && \
    printf '%s' "$ORIG_COMMAND" | grep -qPi '\bmerge\b'; then
   ORIGIN=$(git -C "${HOOK_CWD:-.}" remote get-url origin 2>/dev/null || echo "")
   if [[ ! "$ORIG_COMMAND" =~ $MERGE_RE ]]; then
@@ -479,12 +488,6 @@ fi
 
 # ── Self-protection ──────────────────────────────────────────────
 
-if echo "$COMMAND" | grep -qF 'release-guard' && \
-   echo "$COMMAND" | grep -qPi '\b(rm|mv|cp|install|dd|tee|chmod|chown|unlink|truncate|shred|ln)\b|>\s'; then
-  BLOCKED=true
-  REASON="Cannot modify release guard files via shell."
-fi
-
 # The project .claude/settings.json registers these hooks. The user-level
 # ~/.claude/settings.json is not covered here (only disableAllHooks is).
 # Only a write counts (#940), not a mention or a read: STRUCT_COMMAND has quoted
@@ -492,8 +495,9 @@ fi
 # position in the same simple command as the path. An absolute path outside
 # this repo (an engine test project's .claude) isn't ours; a relative, ~ or
 # $VAR path is, since the command may cd anywhere.
-ours_in() {  # true if $1 names this repo's .claude/settings.json or hooks.json
-  local T
+ours_in() {  # true if $1 names this repo's .claude/settings.json or hooks.json (or the path regex in $2)
+  local T RE='\.claude/(?:settings|hooks)\.json'
+  [ -n "${2:-}" ] && RE=$2
   while IFS= read -r T; do
     case "$T" in
       '') ;;
@@ -502,10 +506,20 @@ ours_in() {  # true if $1 names this repo's .claude/settings.json or hooks.json
           [[ "$(realpath -m -- "$T")" == "$(realpath -m -- "$CLAUDE_PROJECT_DIR")"/* ]] && return 0 ;;
       *) return 0 ;;
     esac
-  done < <(printf '%s\n' "$1" | sed -E "s#(~|\\\$HOME|\\\$\\{HOME\\}|${HOME})/\\.claude/settings#USER_SETTINGS#g" | grep -oP -- "[^\\s<>;&|()',]*\\.claude/(?:settings|hooks)\\.json" || true)
+  done < <(printf '%s\n' "$1" | sed -E "s#(~|\\\$HOME|\\\$\\{HOME\\}|${HOME})/\\.claude(/|\\s|\$)#USER_CLAUDE\\2#g" | grep -oP -- "[^\\s<>;&|()',]*${RE}" || true)
   return 1
 }
-SETTINGS_REASON="Cannot modify .claude/settings.json (the hook registration) via shell commands. For another project's .claude files, use an absolute path."
+# True if $1 names a guard script. Any path counts, as in release-guard-protect.sh;
+# tests/test-release-guard.sh isn't one. Read with and without quotes and
+# backslashes: the shell drops them from `release-guard"".sh`. No pipe into
+# grep -q: it can quit early, and pipefail would turn that match into a miss.
+guard_in() {
+  local PLAIN
+  PLAIN=$(printf '%s\n' "$1" | tr -d "\"'\\\\")
+  grep -qP -- '(?<![\w-])(?:release-guard[\w-]*|help-faq-protect)(?:\.(?:s|[*?\[{])|[*?\[{])' <<< "$1"$'\n'"$PLAIN"
+}
+GUARD_DIR_RE='\.claude(?:/\*?|/hooks(?:/(?:[^\s/<>;&|()]*[*?\[{][^\s<>;&|()]*)?)?)?(?=[\s;&|)"'"'"']|$)'
+SETTINGS_REASON="Cannot modify .claude/settings.json (the hook registration) or the guard scripts in .claude/hooks via shell commands. For another project's .claude files, use an absolute path."
 # The restart and settings checks also step over `if`/`elif`/`while`/`until` and
 # `env` options (`env -i`), so those forms fail closed (#940 security review).
 HOOK_POS="${CMD_POS}(?:(?:if|elif|while|until|env(?:\\s+-\\S+)*|sudo|time|nohup|nice|command|exec|builtin|!)\\s+)*"
@@ -530,9 +544,90 @@ fi
 # arguments from stdin, so either one in command position plus the file named
 # anywhere in the raw command counts.
 if printf '%s' "$STRUCT_COMMAND" | grep -qP -- "${HOOK_POS}(?:uv\\s+run\\s+(?:-\\S+\\s+)*)?(?:[\\w./~-]*/)?(?:python[\\d.]*|node|deno|bun|ruby|perl|php|awk|gawk|xargs)\\b" && \
-   ours_in "$COMMAND"; then
+   { ours_in "$COMMAND" || guard_in "$COMMAND"; }; then
   BLOCKED=true
   REASON="$SETTINGS_REASON"
+fi
+
+# The guard scripts, and the directories holding them. A command that names one
+# and could write anything passes only if the hook understands every simple
+# command in it: a reader, or a plain write whose targets are readable and
+# aren't a guard. Anything else (a shell, an interpreter, any wrapper, a command
+# substitution) fails closed, whatever its quoted text says.
+GUARD_DIR_VERBS='(?<![\w-])(?:rm|rmdir|mv|chmod|chown|shred|truncate)(?![\w-])|\bgit\s(?:.*\s)?(?:checkout|restore)(?![\w-])|\bfind\s.*\s-delete\b'
+GUARD_VERBS="${GUARD_DIR_VERBS}"'|(?<![\w-])(?:cp|install|dd|tee|unlink|ln|rsync|touch|sponge|patch|n?vim?|nano|emacs|ed)(?![\w-])|\bsed\s(?:.*\s)?(?:-[a-zA-Z]*i|--in-place)|awk\s(?:.*\s)?-i\s*inplace|\bgit\s(?:.*\s)?apply(?![\w-])|(?<![\w-])uniq\s+(?:-\S+\s+)*[^\s;&|>-][^\s;&|]*\s+[^\s;&|>-]|(?<![\w-])(?:sort\s(?:[^;&|]*\s)?(?:-[a-zA-Z]*o|--o)|curl\s(?:[^;&|]*\s)?(?:-[a-zA-Z#]*o|--o(?!a))|wget\s(?:[^;&|]*\s)?(?:-[a-zA-OQ-Z]*[Oao]|--(?:output-|append-)))'
+GUARD_CODE='(?<![\w-])(?:python[\d.]*|node|deno|bun|ruby|perl|php)(?![\w-])|>'
+GUARD_LEAD='^\s*(?:(?:do|then|else|if|elif|while|until|!|time|[({])\s+|[({])*(?:direnv\s+exec\s+\.\s+)?'
+GUARD_GIT='git\s+(?:(?:-C\s+[^\s-]\S*|--no-pager)\s+)*'
+GUARD_NET_OPT='(?:-[ufpqv]+|--(?:set-upstream|force|force-with-lease|prune|tags|no-tags|all|quiet|verbose|dry-run|delete|no-verify|depth=\d+)(?=\s|$))'
+GUARD_READER="${GUARD_LEAD}(?:\$|#|done\\b|fi\\b|esac\\b|[)}]|\\w+=[^\\s\"]*\\s*\$|uniq(?:\\s+-[a-zA-Z]+)*\\s*(?:\$|\\d?>)|(?:/usr)?(?:/bin/)?(?:[ef]?grep|rg|cat|head|tail|wc|ls|diff|cmp|stat|file|sha256sum|md5sum|jq|tr|cut|echo|printf|cd|pwd|true|false|test|\\[|sleep|date|basename|dirname|realpath)(?=\\s|\$)|${GUARD_GIT}(?:log|diff|show|status|blame|grep|add|commit|branch|rev-parse|ls-files)(?=\\s|\$)|${GUARD_GIT}(?:push|fetch)(?:\\s+(?:${GUARD_NET_OPT}|\\d?>\\S*|(?!\\S*::)[\\w.][\\w./:@+-]*))*\\s*\$|gh\\s+(?:issue|pr)\\s+(?:create|comment|view|list|edit|checks|diff|close|reopen)(?=\\s|\$))"
+GUARD_WRITER="${GUARD_LEAD}(?:(?:/usr)?(?:/bin/)?(?:rm|rmdir|mv|cp|mkdir|touch|tee|chmod|ln|sed)(?=\\s|\$)|${GUARD_GIT}(?:checkout|switch|restore|apply)(?=\\s|\$))"
+# Options that make a reader run a program or write a file; git takes them shortened.
+GUARD_ASSIGN="${GUARD_LEAD}(?:(?:export|declare|typeset|local|readonly|env)\\s+(?:-\\S+\\s+)*)?(?:\\w+=\\S*\\s+)*\\w+="
+GUARD_READER_OPT='(?:--(?:pre(?!t)|hostname-bin|outp|ext(?!e)|textc|open-)|-[a-zEFHILPW]*O)'
+# sed programs that only print, delete or substitute (no e, w, r or script file),
+# with nothing in them for the shell to expand.
+SED_ADDR='(?:\d+|\$|/(?:\\[^/\n]|[^\\/\n;`'"'"'"])*/)'
+SED_CMD="(?:${SED_ADDR}(?:,[+~]?${SED_ADDR})?\\s*!?\\s*)?(?:[pdq=]|s([/|#,@])(?:(?:\\\\[^/|#,@\\n]|(?!\\g{-1})[^\\\\\\n;\`'\"])*\\g{-1}){2}[gpI\\d]*)"
+SED_PROG="${SED_CMD}(?:\\s*;\\s*${SED_CMD})*"
+SED_WORD='(?<![\w.-])sed(?![\w.-])'
+SED_SAFE="${SED_WORD}(?:\\s+(?:-[nErsuz]+|-[nErsuz]*i[\\w.]*|--in-place))*(?:\\s+-[nErsuz]*e)?\\s+(?:'${SED_PROG}'|\"(?![^\"]*\\\$[\\w{(@*#?!\$-])${SED_PROG}\"|(?!\\S*[\$\\\\{])${SED_PROG})(?=[\\s;&|)]|\$)"
+# One program, then plain operands: a later option could carry a second program.
+SED_SHAPE='(?:\s+-\S+)*\s+[^\s\\-][^\s\\]*(?:\s+[^\s"$\\-][^\s"$\\]*)*\s*$'
+SED_HEAD="${GUARD_LEAD}(?:/usr)?(?:/bin/)?sed(?=\\s|\$)"
+sed_safe() {  # no sed in the raw command outside a safe call, and $1 has the plain shape
+  grep -qP -- "${SED_SAFE}(*SKIP)(*FAIL)|${SED_WORD}" <<< "$GUARD_RAW"
+  # Exit 2 (a matcher error) is not "no match".
+  [ $? -eq 1 ] && grep -qP -- "${SED_HEAD}${SED_SHAPE}" <<< "$1"
+}
+# A target the hook can't place: a variable, blanked quotes, a relative glob or dot.
+GUARD_VAGUE='\$|""|\s(?![/~])\S*[*?\[{]|\s\.{1,2}(?:/\s|\s|$)'
+# `.claude/./hooks` and `.claude//hooks` are `.claude/hooks`.
+guard_norm() { sed -E ':a; s#/(\./|/)#/#g; ta' <<< "$1"; }
+# The shell drops a backslash-newline, even inside a word. Not in a comment, nor
+# after an escaped backslash: there the next line is a command of its own.
+guard_join() { sed -E ':a; /(^|[[:space:];&|()])#/b; /(^|[^\\])(\\\\)*\\$/{ $!{ N; s/\\\n//; ta } }' <<< "$1"; }
+GUARD_RAW=$(guard_norm "${COMMAND//$'\\\n'/}" | sed -E 's/[0-9]*>&[0-9-]//g; s#[0-9&]*>>?[[:space:]]*/dev/null##g')
+GUARD_TEXT=$(guard_norm "$(guard_join "$STRUCT_COMMAND")" | sed -E 's/[0-9]*>&[0-9-]//g; s/&>/>/g')
+GUARD_PLAIN=$(tr -d "\"'\\\\" <<< "$GUARD_RAW")
+GUARD_NAMED=false
+GUARD_WRITES=$GUARD_DIR_VERBS
+if guard_in "$GUARD_RAW"; then GUARD_NAMED=true; GUARD_WRITES="${GUARD_VERBS}|${GUARD_CODE}"; fi
+if [ "$GUARD_NAMED" = true ] || ours_in "$GUARD_RAW" "$GUARD_DIR_RE" || ours_in "$GUARD_PLAIN" "$GUARD_DIR_RE"; then
+  GUARD_HIT=false
+  GUARD_UNKNOWN=false
+  if grep -qP -- '\$\(|`|[<>]\(' <<< "$GUARD_TEXT"; then GUARD_UNKNOWN=true; fi
+  # A quoted option is blanked in GUARD_TEXT, so look for it in the raw text.
+  if [ "$GUARD_NAMED" = true ] && grep -qP -- "[\"'\\\\]${GUARD_READER_OPT}" <<< "$GUARD_RAW"; then GUARD_HIT=true; fi
+  while IFS= read -r SEG; do
+    # A variable can hold one too.
+    if [ "$GUARD_NAMED" = true ] && grep -qP -- "${GUARD_ASSIGN}${GUARD_READER_OPT}" <<< "$SEG"; then GUARD_HIT=true; fi
+    if grep -qP -- "$GUARD_READER" <<< "$SEG"; then
+      if grep -qP -- "\\s${GUARD_READER_OPT}" <<< "$SEG" && { [ "$GUARD_NAMED" = true ] || ours_in "$SEG" "$GUARD_DIR_RE"; }; then GUARD_HIT=true; fi
+    elif grep -qP -- "$GUARD_WRITER" <<< "$SEG"; then
+      if grep -qP -- "$SED_HEAD" <<< "$SEG"; then
+        if ! sed_safe "$SEG"; then
+          GUARD_UNKNOWN=true
+          [ "$GUARD_NAMED" = false ] || GUARD_HIT=true
+        elif ! grep -qP -- '\s-(?:-in-place|\w*i)' <<< "$SEG"; then
+          continue
+        fi
+      fi
+      grep -qP -- "$GUARD_WRITES" <<< "$SEG" || continue
+      if guard_in "$SEG" || { ours_in "$SEG" "$GUARD_DIR_RE" && grep -qP -- "$GUARD_DIR_VERBS" <<< "$SEG"; } || \
+         grep -qP -- "$GUARD_VAGUE" <<< "$SEG"; then GUARD_HIT=true; fi
+    else
+      GUARD_UNKNOWN=true
+    fi
+  done < <(tr ';&|' '\n\n\n' <<< "$GUARD_TEXT")
+  if [ "$GUARD_UNKNOWN" = true ] && grep -qP -- "$GUARD_WRITES" <<< "$GUARD_PLAIN"; then GUARD_HIT=true; fi
+  # A redirect into a guard script, or into a target the hook can't read.
+  GUARD_REDIR=$(grep -oP -- '>>?\|?\s*\K\S+' <<< "$GUARD_TEXT" || true)
+  if [ -n "$GUARD_REDIR" ] && { guard_in "$GUARD_REDIR" || grep -qP -- "$GUARD_VAGUE" <<< " $GUARD_REDIR"; }; then GUARD_HIT=true; fi
+  if [ "$GUARD_HIT" = true ]; then
+    BLOCKED=true
+    REASON="$SETTINGS_REASON"
+  fi
 fi
 
 if echo "$COMMAND" | grep -qF 'disableAllHooks' && \
