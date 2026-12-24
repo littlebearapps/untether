@@ -555,20 +555,37 @@ fi
 # aren't a guard. Anything else (a shell, an interpreter, any wrapper, a command
 # substitution) fails closed, whatever its quoted text says.
 GUARD_DIR_VERBS='(?<![\w-])(?:rm|rmdir|mv|chmod|chown|shred|truncate)(?![\w-])|\bgit\s(?:.*\s)?(?:checkout|restore)(?![\w-])|\bfind\s.*\s-delete\b'
-GUARD_VERBS="${GUARD_DIR_VERBS}"'|(?<![\w-])(?:cp|install|dd|tee|unlink|ln|rsync|touch|sponge|patch|n?vim?|nano|emacs|ed)(?![\w-])|\bsed\s(?:.*\s)?(?:-[a-zA-Z]*i|--in-place)|awk\s(?:.*\s)?-i\s*inplace|\bgit\s(?:.*\s)?apply(?![\w-])'
+GUARD_VERBS="${GUARD_DIR_VERBS}"'|(?<![\w-])(?:cp|install|dd|tee|unlink|ln|rsync|touch|sponge|patch|n?vim?|nano|emacs|ed)(?![\w-])|\bsed\s(?:.*\s)?(?:-[a-zA-Z]*i|--in-place)|awk\s(?:.*\s)?-i\s*inplace|\bgit\s(?:.*\s)?apply(?![\w-])|(?<![\w-])uniq\s+(?:-\S+\s+)*[^\s;&|>-][^\s;&|]*\s+[^\s;&|>-]'
 GUARD_CODE='(?<![\w-])(?:python[\d.]*|node|deno|bun|ruby|perl|php)(?![\w-])|>'
 GUARD_LEAD='^\s*(?:(?:do|then|else|if|elif|while|until|!|time|[({])\s+|[({])*(?:direnv\s+exec\s+\.\s+)?'
 GUARD_GIT='git\s+(?:(?:-C\s+[^\s-]\S*|--no-pager)\s+)*'
-GUARD_READER="${GUARD_LEAD}(?:\$|#|done\\b|fi\\b|esac\\b|[)}]|\\w+=\\S*\\s*\$|(?:/usr)?(?:/bin/)?(?:[ef]?grep|rg|cat|head|tail|wc|ls|diff|cmp|stat|file|sha256sum|md5sum|jq|tr|cut|uniq|echo|printf|cd|pwd|true|false|test|\\[|sleep|date|basename|dirname|realpath)(?=\\s|\$)|${GUARD_GIT}(?:log|diff|show|status|blame|grep|add|commit|push|fetch|branch|rev-parse|ls-files)(?=\\s|\$)|gh\\s+(?:issue|pr)\\s+(?:create|comment|view|list|edit|checks|diff|close|reopen)(?=\\s|\$))"
+GUARD_NET_OPT='(?:-[ufpqv]+|--(?:set-upstream|force|force-with-lease|prune|tags|no-tags|all|quiet|verbose|dry-run|delete|no-verify|depth=\d+)(?=\s|$))'
+GUARD_READER="${GUARD_LEAD}(?:\$|#|done\\b|fi\\b|esac\\b|[)}]|\\w+=[^\\s\"]*\\s*\$|uniq(?:\\s+-[a-zA-Z]+)*\\s*(?:\$|\\d?>)|(?:/usr)?(?:/bin/)?(?:[ef]?grep|rg|cat|head|tail|wc|ls|diff|cmp|stat|file|sha256sum|md5sum|jq|tr|cut|echo|printf|cd|pwd|true|false|test|\\[|sleep|date|basename|dirname|realpath)(?=\\s|\$)|${GUARD_GIT}(?:log|diff|show|status|blame|grep|add|commit|branch|rev-parse|ls-files)(?=\\s|\$)|${GUARD_GIT}(?:push|fetch)(?:\\s+(?:${GUARD_NET_OPT}|\\d?>\\S*|(?!\\S*::)[\\w.][\\w./:@+-]*))*\\s*\$|gh\\s+(?:issue|pr)\\s+(?:create|comment|view|list|edit|checks|diff|close|reopen)(?=\\s|\$))"
 GUARD_WRITER="${GUARD_LEAD}(?:(?:/usr)?(?:/bin/)?(?:rm|rmdir|mv|cp|mkdir|touch|tee|chmod|ln|sed)(?=\\s|\$)|${GUARD_GIT}(?:checkout|switch|restore|apply)(?=\\s|\$))"
-# Options that make a reader run a program or write a file.
-GUARD_READER_OPT='\s(?:--pre|--output|--ext-diff|--textconv|--open-files-in-pager|-O)'
+# Options that make a reader run a program or write a file; git takes them shortened.
+GUARD_READER_OPT='(?:--(?:pre(?!t)|hostname-bin|outp|ext|textc|open-)|-[a-zEFHILPW]*O)'
+# sed programs that only print, delete or substitute (no e, w, r or script file).
+SED_ADDR='(?:\d+|\$|/(?:\\[^/\n]|[^\\/\n;`'"'"'"])*/)'
+SED_CMD="(?:${SED_ADDR}(?:,[+~]?${SED_ADDR})?\\s*!?\\s*)?(?:[pdq=]|s([/|#,@])(?:(?:\\\\[^/|#,@\\n]|(?!\\g{-1})[^\\\\\\n;\`'\"])*\\g{-1}){2}[gpI\\d]*)"
+SED_PROG="${SED_CMD}(?:\\s*;\\s*${SED_CMD})*"
+SED_WORD='(?<![\w.-])sed(?![\w.-])'
+SED_SAFE="${SED_WORD}(?:\\s+(?:-[nErsuz]+|-[nErsuz]*i[\\w.]*|--in-place))*(?:\\s+-[nErsuz]*e)?\\s+(?:'${SED_PROG}'|\"${SED_PROG}\"|${SED_PROG})(?=[\\s;&|)]|\$)"
+# One program, then plain operands: a later option could carry a second program.
+SED_SHAPE='(?:\s+-\S+)*\s+[^\s-]\S*(?:\s+[^\s"\\-]\S*)*\s*$'
+SED_HEAD="${GUARD_LEAD}(?:/usr)?(?:/bin/)?sed(?=\\s|\$)"
+sed_safe() {  # every sed in the raw command has a safe program, and $1 has the plain shape
+  [ "$(grep -oP -- "$SED_WORD" <<< "$GUARD_RAW" | wc -l)" = "$(grep -oP -- "$SED_SAFE" <<< "$GUARD_RAW" | wc -l)" ] && \
+    grep -qP -- "${SED_HEAD}${SED_SHAPE}" <<< "$1"
+}
 # A target the hook can't place: a variable, blanked quotes, a relative glob or dot.
 GUARD_VAGUE='\$|""|\s(?![/~])\S*[*?\[{]|\s\.{1,2}(?:/\s|\s|$)'
 # `.claude/./hooks` and `.claude//hooks` are `.claude/hooks`.
 guard_norm() { sed -E ':a; s#/(\./|/)#/#g; ta' <<< "$1"; }
-GUARD_RAW=$(guard_norm "${COMMAND//$'\\\n'/ }" | sed -E 's/[0-9]*>&[0-9-]//g; s#[0-9&]*>>?[[:space:]]*/dev/null##g')
-GUARD_TEXT=$(guard_norm "${STRUCT_COMMAND//$'\\\n'/ }" | sed -E 's/[0-9]*>&[0-9-]//g; s/&>/>/g')
+# The shell drops a backslash-newline, even inside a word. Not in a comment, nor
+# after an escaped backslash: there the next line is a command of its own.
+guard_join() { sed -E ':a; /(^|[[:space:];&|()])#/b; /(^|[^\\])(\\\\)*\\$/{ $!{ N; s/\\\n//; ta } }' <<< "$1"; }
+GUARD_RAW=$(guard_norm "${COMMAND//$'\\\n'/}" | sed -E 's/[0-9]*>&[0-9-]//g; s#[0-9&]*>>?[[:space:]]*/dev/null##g')
+GUARD_TEXT=$(guard_norm "$(guard_join "$STRUCT_COMMAND")" | sed -E 's/[0-9]*>&[0-9-]//g; s/&>/>/g')
 GUARD_PLAIN=$(tr -d "\"'\\\\" <<< "$GUARD_RAW")
 GUARD_NAMED=false
 GUARD_WRITES=$GUARD_DIR_VERBS
@@ -577,10 +594,20 @@ if [ "$GUARD_NAMED" = true ] || ours_in "$GUARD_RAW" "$GUARD_DIR_RE" || ours_in 
   GUARD_HIT=false
   GUARD_UNKNOWN=false
   if grep -qP -- '\$\(|`|[<>]\(' <<< "$GUARD_TEXT"; then GUARD_UNKNOWN=true; fi
+  # A quoted option is blanked in GUARD_TEXT, so look for it in the raw text.
+  if [ "$GUARD_NAMED" = true ] && grep -qP -- "[\"'\\\\]${GUARD_READER_OPT}" <<< "$GUARD_RAW"; then GUARD_HIT=true; fi
   while IFS= read -r SEG; do
     if grep -qP -- "$GUARD_READER" <<< "$SEG"; then
-      if grep -qP -- "$GUARD_READER_OPT" <<< "$SEG" && { [ "$GUARD_NAMED" = true ] || ours_in "$SEG" "$GUARD_DIR_RE"; }; then GUARD_HIT=true; fi
+      if grep -qP -- "\\s${GUARD_READER_OPT}" <<< "$SEG" && { [ "$GUARD_NAMED" = true ] || ours_in "$SEG" "$GUARD_DIR_RE"; }; then GUARD_HIT=true; fi
     elif grep -qP -- "$GUARD_WRITER" <<< "$SEG"; then
+      if grep -qP -- "$SED_HEAD" <<< "$SEG"; then
+        if ! sed_safe "$SEG"; then
+          GUARD_UNKNOWN=true
+          [ "$GUARD_NAMED" = false ] || GUARD_HIT=true
+        elif ! grep -qP -- '\s-(?:-in-place|\w*i)' <<< "$SEG"; then
+          continue
+        fi
+      fi
       grep -qP -- "$GUARD_WRITES" <<< "$SEG" || continue
       if guard_in "$SEG" || { ours_in "$SEG" "$GUARD_DIR_RE" && grep -qP -- "$GUARD_DIR_VERBS" <<< "$SEG"; } || \
          grep -qP -- "$GUARD_VAGUE" <<< "$SEG"; then GUARD_HIT=true; fi

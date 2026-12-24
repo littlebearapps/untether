@@ -364,7 +364,12 @@ for V in "sed -i s/a/b/ $G" "sed -Ei s/a/b/ $G" "sed --in-place s/a/b/ $G" "echo
          "rm -rf .claude/./hooks" "rm -rf .claude//hooks" "rm -rf .claude/././/hooks" "cd .claude/hooks && rm *" "cd .claude && rm -rf hooks/*" \
          "rm .claude/hooks/release-guard.*" "cd .claude/hooks && rm release-guard-m*" "cd .claude/hooks && rm *guard.sh" \
          "rg --pre rm x $G" "git log --output=$G" "git grep -O rm -- $G" "bash -c 'grep -n touch $G'" \
-         "flock /tmp/l bash -c 'grep -n \"touch x\" $G'" "ssh lba-1 'grep -c rm $G'" $'cat <<\'EOF\' | bash\ngrep -n touch '"$G"$'\nEOF'; do
+         "flock /tmp/l bash -c 'grep -n \"touch x\" $G'" "ssh lba-1 'grep -c rm $G'" $'cat <<\'EOF\' | bash\ngrep -n touch '"$G"$'\nEOF' \
+         "git fetch --upload-pack='rm $G' ." "git push --receive-pack='rm $G' ." "git push --exec 'rm $G' ." "git fetch 'ext::rm $G'" \
+         "git grep '-Orm -f' -- $G" "git grep -nOrm x -- $G" "git diff --ext 'rm $G'" "GIT_EDITOR='rm $G'; git commit" "uniq /tmp/x $G" \
+         "sed -n 'e rm $G' /etc/hosts" "sed -n 'w $G' /etc/hosts" "sed 's/x/rm $G/e' /tmp/x" "sed -n 1p -e 'e rm $G' /tmp/x" \
+         "sed -n 1p '-e' 'e rm $G' /tmp/x" "sed -f /tmp/s $G" "echo 'sed 1p '; sed 'e rm $G' /tmp/x" "sed -n '1p;e rm $G' /tmp/x" \
+         $'rm .claude/hooks/release-gu\\\nard.sh' $'r\\\nm '"$G" $'# note \\\nrm '"$G" $'ls # note \\\nrm '"$G" $'echo a\\\\\nrm '"$G"; do
   bash_check "$V" deny
 done
 for V in "cat $G" "sed -n 1,20p $G" "grep -n rule $G 2>/dev/null" "grep -c x $G >/tmp/count" "git log --oneline -- $G" \
@@ -379,7 +384,10 @@ for V in "cat $G" "sed -n 1,20p $G" "grep -n rule $G 2>/dev/null" "grep -c x $G 
          'rg -n "rm" .claude/hooks/release-guard.sh' 'git log -S "touch" -- .claude/hooks/release-guard.sh' \
          'git grep "rm" -- .claude/hooks/release-guard.sh' "rm -f /tmp/*.log && ls .claude/hooks" "rm .claude/rules/old.md" \
          $'flock /tmp/l bash <<\'EOF\'\nrm /tmp/x\nEOF' \
-         $'cat <<\'EOF\' >/tmp/notes.md\nnever rm '"$G"$'\nEOF' "git commit -m 'fix: run bash, rm release-guard.sh'"; do
+         $'cat <<\'EOF\' >/tmp/notes.md\nnever rm '"$G"$'\nEOF' "git commit -m 'fix: run bash, rm release-guard.sh'" \
+         "git commit -m 'fix: rm mention of release-guard.sh' && git push -u origin fix/x 2>&1 | tail -3" "git fetch origin dev && git diff origin/dev -- $G" \
+         "sed -n '1,20p' $G" "sed -n '/^GUARD_/,/^fi/p' $G" "sed 's/rm/cp/g' $G | head" "sed -n -e '5p;9,12p' $G" "sort $G | uniq -c" \
+         "sed -i 's/a/b/' /tmp/x && cat $G" $'grep -n rm \\\n  '"$G"; do
   bash_check "$V" allow
 done
 
