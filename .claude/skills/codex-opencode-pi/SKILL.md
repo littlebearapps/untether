@@ -204,7 +204,7 @@ pi [extra_args…] --print --mode json [--provider PROVIDER] [--model MODEL] \
 - `/reasoning` → `--thinking` (Pi's own levels, `off` to `max`); an explicit `--thinking` beats a `--model id:<level>`
   suffix (#1519)
 - Resume: `--session <token>` (full session id, an older short prefix, or a session-file path); `/continue` passes `--continue`
-- Minimum version: 0.45.1 per the Pi reference docs; the minimum and package name are under review in #1301
+- Package `@earendil-works/pi-coding-agent` (starts at 0.74.0). Untether checks no version; use 0.80.5 or newer, the first with `agent_settled` (#1301)
 - Environment: `NO_COLOR=1`, `CI=1` (set by runner)
 
 ### JSONL events
