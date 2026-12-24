@@ -108,12 +108,23 @@ async def test_stderr_drain_reads_past_a_long_line(
 ) -> None:
     monkeypatch.setattr(streams, "_MAX_LINE_BYTES", 50)
     send, receive = anyio.create_memory_object_stream[bytes](8)
-    for chunk in (b"x" * 60, b"x\n", b"real error\n"):
+    # Cut before its "@", a login no longer looks like one to the redaction.
+    for chunk in (b"https://user:hunter2" + b"x" * 60, b"@host/\n", b"real error\n"):
         send.send_nowait(chunk)
     send.close()
     capture: list[str] = []
-    await drain_stderr(receive, get_logger(), "test", capture)  # type: ignore[arg-type]
-    assert capture == ["x" * 60, "real error"]
+    hooked: list[str] = []
+    with capture_logs() as logs:
+        await drain_stderr(
+            receive,  # type: ignore[arg-type]
+            get_logger(),
+            "test",
+            capture,
+            on_line=hooked.append,
+        )
+    assert capture == ["[86 bytes on one line, too long to read]", "real error"]
+    assert hooked == capture
+    assert "hunter2" not in str(logs)
 
 
 class _Runner(JsonlSubprocessRunner):
