@@ -900,6 +900,39 @@ async def test_907_agent_end_too_long_after_a_failed_run_still_fails(
     ]
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("retried", [False, True])
+async def test_907_answer_too_long_to_read_is_not_reported_as_an_earlier_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retried: bool
+) -> None:
+    """Only the latest assistant message counts, so when it was skipped the
+    run can't finish well with the text of the one before."""
+    monkeypatch.setattr("untether.utils.streams._MAX_LINE_BYTES", 100_000)
+    long_text = "A" * 400_000
+    message = (
+        f'{{"role":"assistant","content":[{{"type":"text","text":"{long_text}"}}]}}'
+    )
+    earlier = '{"role":"assistant","content":[{"type":"text","text":"Looking"}]}'
+    script = _fake_pi(
+        tmp_path,
+        [
+            '{"type":"session","version":3,"id":"s1","cwd":"/tmp"}',
+            '{"type":"agent_start"}',
+            f'{{"type":"message_end","message":{earlier}}}',
+            f'{{"type":"message_end","message":{message}}}',
+            *([f'{{"type":"message_end","message":{_OK_ASSISTANT}}}'] * retried),
+            f'{{"type":"agent_end","messages":[{message}]}}',
+            '{"type":"agent_settled","aborted":false}',
+        ],
+    )
+    events = await _run_fake_pi(tmp_path, script)
+
+    assert events[-1].ok is retried
+    assert events[-1].error == (
+        None if retried else "Pi's last message was too long to read"
+    )
+
+
 # ---------------------------------------------------------------------------
 # #1385 — Pi 1.5.2 events Untether doesn't render must not warn
 # ---------------------------------------------------------------------------

@@ -142,7 +142,7 @@ Files written straight into `.untether-outbox/` (or another run's folder) are no
 
 If you set your own `[preamble] text`, each mention of your `outbox_dir` in it (`.untether-outbox` unless you changed it) is replaced with the run's folder. A run whose preamble doesn't name a folder — the preamble turned off, a custom text that doesn't mention the outbox, or a turn that skips the preamble such as a Codex plan turn — delivers the flat `.untether-outbox/` as before, without the isolation between runs; it never sends, zips or archives another run's `run-*` folder.
 
-`outbox_stale_policy` only matters for those flat runs, because a run's own folder starts empty ([#1772](https://github.com/littlebearapps/untether/issues/1772)). Files already in `.untether-outbox/` when a flat run starts are moved once to `.untether-outbox/.skipped/` and listed in a `📎 N older files were already in …` notice (`"archive"`, the default), or sent with its answer (`"send"`).
+`outbox_stale_policy` only matters for those flat runs, because a run's own folder starts empty ([#1772](https://github.com/littlebearapps/untether/issues/1772)). Files already in `.untether-outbox/` when a flat run starts are moved once to `.untether-outbox/.skipped/` and listed in a `📎 N older files were already in …` notice (`"archive"`, the default), or sent with its answer (`"send"`). Two kinds of file are treated differently: one written less than 5 seconds before the run starts counts as the run's own and is sent, and one left by another run that is still going stays where it is.
 
 When the run finishes successfully, Untether:
 
