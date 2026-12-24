@@ -1701,6 +1701,17 @@ def _apply_token_delta(
     }
 
 
+def _record_cancelled_tokens(
+    engine: str, resume: ResumeToken | None, stream: Any, *, resumed: bool
+) -> None:
+    """#1792: a cancelled turn has no completed event, so its share of a
+    running thread total would be counted as the next run's. The engine state
+    offers that total (duck-typed; Codex app-server only)."""
+    probe = getattr(getattr(stream, "engine_state", None), "unreported_usage", None)
+    if resume is not None and callable(probe):
+        _apply_token_delta(engine, resume.value, probe(), resumed=resumed)
+
+
 def _format_run_cost(
     usage: dict[str, Any] | None, *, thread_cumulative: bool = False
 ) -> str | None:
@@ -6661,6 +6672,14 @@ async def run_runner_with_cancel(
             raise non_cancelled[0] from eg
     finally:
         reset_run_stream_handle(stream_token)
+
+    if outcome.cancelled:
+        _record_cancelled_tokens(
+            runner.engine,
+            outcome.resume,
+            edits.stream,
+            resumed=resume_token is not None or outcome.completed is not None,
+        )
 
     # Session completion summary
     duration = time.monotonic() - start_time

@@ -713,6 +713,8 @@ class AppServerRunState(CodexRunState):
     # thread-cumulative ``total`` (exec's footer meaning, PLAN Q3);
     # ``context`` is (pct, used, window) from ``last``.
     tokens: cas.TokenUsageBreakdown | None = None
+    # #1792: ``tokens`` moved since the last completed event reported it.
+    tokens_unreported: bool = False
     context: tuple[int, int, int] | None = None
     ctx_emitted: tuple[int, int] | None = None
     compactions: int = 0
@@ -815,6 +817,13 @@ class AppServerRunState(CodexRunState):
     # bridge's ``_has_pending_approval``): Codex is waiting on the user.
     def awaiting_user_approval(self) -> bool:
         return bool(self.waiting)
+
+    # Duck-typed by the bridge for a cancelled run (#1792).
+    def unreported_usage(self) -> dict[str, int] | None:
+        """The thread's total, if no completed event has carried it yet."""
+        if self.tokens is None or not self.tokens_unreported:
+            return None
+        return {f: getattr(self.tokens, f) for f in codex_schema.CODEX_USAGE_FIELDS}
 
 
 @dataclass(slots=True)
@@ -1333,6 +1342,7 @@ class CodexAppServerRunner(CodexRunner):
                 )
                 while not ok:
                     msg = await self._read_message(state)
+                    self._note_late_usage(msg, state)
                     # An error answer ("no active turn") is ignored; the
                     # target's turn/completed (interrupted, or a finish that
                     # won the race) ends it. Another turn's never does.
@@ -1362,6 +1372,17 @@ class CodexAppServerRunner(CodexRunner):
             elapsed_s=round(time.monotonic() - started, 3),
             open_items_closed=closed,
         )
+
+    def _note_late_usage(self, msg: Any, state: AppServerRunState) -> None:
+        """#1792: a token update still unread when the run was cancelled."""
+        if (
+            isinstance(msg, Notification)
+            and msg.method == "thread/tokenUsage/updated"
+            and msg.params.get("threadId") == state.thread_id
+        ):
+            with contextlib.suppress(msgspec.ValidationError):
+                params = cas.decode_notification(msg.method, msg.params)
+                self._on_token_usage(params.token_usage, state=state)
 
     @staticmethod
     async def _read_message(state: AppServerRunState) -> Any:
@@ -1515,6 +1536,7 @@ class CodexAppServerRunner(CodexRunner):
         out: dict[str, Any] = {}
         if state.tokens is not None:
             out = {f: getattr(state.tokens, f) for f in codex_schema.CODEX_USAGE_FIELDS}
+            state.tokens_unreported = False
         if state.context is not None:
             pct, used, window = state.context
             out["context"] = {
@@ -2976,6 +2998,7 @@ class CodexAppServerRunner(CodexRunner):
         and kept for the footer. The telemetry action goes out only when
         (pct, window) changes."""
         state.tokens = usage.total
+        state.tokens_unreported = True
         window = usage.model_context_window
         if not window or window <= 0:
             return []

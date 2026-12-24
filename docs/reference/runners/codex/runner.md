@@ -58,7 +58,9 @@ once (`options_changed`) by the next message to it, which then resumes the threa
 **Context and compaction (#832, app-server only).** Each `thread/tokenUsage/updated` gives the header
 `N% ctx` = `last.totalTokens / modelContextWindow` of that update (half up, clamped to 100; native, so no `~`), sent
 only when it changes and never without a window. `total` is thread-cumulative and becomes the footer's five token
-keys (exec's meaning; the backend declares `usage_scope = {"tokens": "thread_cumulative"}`, #850). A
+keys (exec's meaning; the backend declares `usage_scope = {"tokens": "thread_cumulative"}`, #850). A cancelled turn has
+no final, so the bridge records its last `total` itself (`unreported_usage()`, logged as `usage.token_delta`); otherwise
+the next answer would count those tokens too ([#1792](https://github.com/littlebearapps/untether/issues/1792)). A
 `contextCompaction` item opens `🗜️ Compacting context…` and closes as `🗜️ Context compacted`; the count goes to
 `runner.completed compactions=N`. P8 (0.170.0) found that a compaction turn reports `last` as the compaction
 request's size with the breakdown zeroed, so the value after a compaction is that size until the next request
