@@ -55,13 +55,13 @@ When Claude Code tries to exit plan mode (ExitPlanMode), you see three buttons i
 - **❌ Deny** — block and ask Claude Code to explain
 - **📋 Pause & Outline Plan** — require a written plan first (on its own row)
 
-In a plan chat the request also says what approving does: *Approving lets Claude carry out this plan without further prompts. Plan mode resumes when this reply ends, or after the background agents it starts have finished.* In a chat where Claude Code switched to plan mode on its own (`/planmode off`), it reads *Approving ends planning; Claude still asks before each action.* When you approve after an outline (below), the confirmation reads `✅ Plan approved — Claude will carry it out now · plan mode resumes when it's done` (the second half only when plan mode will come back, as in a plan chat).
+In a plan chat the request also says what approving does: *Approving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.* In a chat where Claude Code switched to plan mode on its own (`/planmode off`), it reads *Approving ends planning; Claude still asks before each action.* When you approve after an outline (below), the confirmation reads `✅ Plan approved — Claude will carry it out now · plan mode resumes when it's done` (the second half only when plan mode will come back, as in a plan chat).
 
 <div markdown>
 
 !!! untether "Untether"
     ▸ Permission Request [CanUseTool] - tool: ExitPlanMode<br>
-    Approving lets Claude carry out this plan without further prompts. Plan mode resumes when this reply ends, or after the background agents it starts have finished.
+    Approving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.
 
 <div class="tg-buttons">
 <span class="tg-btn">✅ Approve Plan</span>

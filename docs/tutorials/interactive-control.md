@@ -104,7 +104,7 @@ This is useful when you want Claude Code to explain its reasoning before making 
 
 ## 7. Use "Pause & Outline Plan"
 
-In plan mode, when Claude Code has a plan and tries to exit plan mode (the move from planning to execution), you get **✅ Approve Plan**, **❌ Deny** and a third button — **📋 Pause & Outline Plan** — which is the most powerful. The message also says what approving does: Claude carries out the plan without further prompts, and plan mode resumes when that reply ends (or once any background agents it started have finished).
+In plan mode, when Claude Code has a plan and tries to exit plan mode (the move from planning to execution), you get **✅ Approve Plan**, **❌ Deny** and a third button — **📋 Pause & Outline Plan** — which is the most powerful. The message also says what approving does: Claude carries out the plan, still asking before some steps such as writing outside the project, and plan mode resumes when that reply ends (or once any background agents it started have finished).
 
 Tap it to require Claude Code to write a comprehensive plan as a visible message before doing anything. The plan must include:
 
@@ -274,7 +274,7 @@ Key concepts:
 - **Approval buttons** appear inline in Telegram when Claude Code needs permission — Approve, Deny, or Pause & Outline Plan; after an outline is written, you also get **Let's discuss** to talk about the plan
 - **Diff previews** show you exactly what will change before you approve
 - **"Pause & Outline Plan"** forces Claude Code to write a visible plan before executing
-- **Plan approvals are per reply** — approving a plan lets Claude Code carry it out without further prompts, then plan mode resumes for your next message
+- **Plan approvals are per reply** — approving a plan lets Claude Code carry it out, though it still asks before some steps, such as writing outside the project. Plan mode then resumes for your next message
 - **Outline formatting** — plans render as proper Telegram text with headings, bold, and lists; buttons appear on the last message; outline messages are cleaned up after you act on them
 - **AskUserQuestion** lets you answer Claude Code's questions with option buttons or a text reply
 - **Push notifications** ensure you don't miss approval requests, even from another app

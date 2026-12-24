@@ -4796,7 +4796,8 @@ def _hooks_outstanding(state: ClaudeStreamState) -> list[PendingHook]:
 
 _PLAN_APPROVE_BUTTON = "✅ Approve Plan"
 _PLAN_CAPTION_CARRY_OUT = (
-    "Approving lets Claude carry out this plan without further prompts."
+    "Approving lets Claude carry out this plan."
+    " It still asks before some steps, such as writing outside the project."
 )
 # #383 C4: worded to stay true under the agent deferral — plan mode comes
 # back after the background agents the approved reply starts have finished.
