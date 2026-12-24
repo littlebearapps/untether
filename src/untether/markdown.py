@@ -607,7 +607,7 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
     server = detail.get("server", "")
     tool = detail.get("tool", name)
     if server:
-        return f"→ {server}:{tool}"
+        return f"→ {_mask(str(server))}:{_mask(str(tool))}"
 
     # Fallback: show first short string arg
     for v in inp.values():
