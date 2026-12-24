@@ -29,10 +29,28 @@ deny() {
   exit 0
 }
 
-# ── merge_pull_request — allow dev, block master/main ────────────
+# ── Composio — reaches GitHub with Nathan's login, past every gh check ──
+# Its tools take a tool slug or an endpoint, so match the whole input as text.
 
 TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // ""' 2>/dev/null)
+if [[ "$TOOL_NAME" == *__COMPOSIO_* ]]; then
+  if echo "$INPUT" | jq -c '.tool_input // {}' | grep -qPi '\bgithub_(?!get_|list_|search_)\w*(merge|release|ref(erence)?s?|tag|pull_request|file|contents|commit|graphql)|/(pulls/\d+(?!\w)|merges|releases|git/(refs|tags)|contents/)|github\.com/graphql|\bgh\s+(pr|api|release|workflow|alias)\b|\bgit\s+push\b'; then
+    deny "🛑 RELEASE GUARD: GitHub pull request, release, ref and file operations through Composio are blocked here.\n\nUse gh instead, so the guard can check the request."
+  fi
+  echo '{}'
+  exit 0
+fi
+
+# ── merge_pull_request — allow dev, block master/main ────────────
+
 if [ "$TOOL_NAME" = "mcp__github__merge_pull_request" ]; then
+  # The base lookup below is always untether's, so another repo's PR number
+  # would be checked against the wrong PR.
+  MERGE_REPO=$(echo "$INPUT" | jq -r '[.tool_input.owner, .tool_input.repo] | map(select(. != null)) | join("/") | ascii_downcase' 2>/dev/null) || MERGE_REPO="(unreadable)"
+  case "$MERGE_REPO" in
+    '' | littlebearapps/untether) ;;
+    *) deny "🛑 RELEASE GUARD: Merging a PR in '${MERGE_REPO}' from an Untether session is blocked.\n\nMerge it from that repo's own checkout." ;;
+  esac
   PR_NUM=$(echo "$INPUT" | jq -r '.tool_input.pullNumber // .tool_input.pull_number // ""' 2>/dev/null)
   if [ -n "$PR_NUM" ] && [ "$PR_NUM" != "null" ]; then
     PR_BASE=$(gh pr view "$PR_NUM" --repo littlebearapps/untether --json baseRefName -q .baseRefName 2>/dev/null || echo "unknown")

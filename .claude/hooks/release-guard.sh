@@ -429,7 +429,16 @@ fi
 MERGE_RE='^[[:space:]]*gh[[:space:]]+pr[[:space:]]+merge[[:space:]]+[0-9]+([[:space:]]+(--squash|--merge|--rebase|--admin|--auto|-s|-m|-r))*[[:space:]]*$'
 HOOK_CWD=$(echo "$INPUT" | jq -r '.cwd // ""' 2>/dev/null || echo "")
 
-if printf '%s' "$ORIG_COMMAND" | grep -qP '\bgh\b' && printf '%s' "$ORIG_COMMAND" | grep -qP '\bpr\b' && \
+# One simple gh lookup or comment, nothing chained or substituted, can't merge
+# whatever its quoted text or --json fields say.
+GH_HARMLESS=false
+if [[ "$STRUCT_COMMAND" != *$'\n'* ]] && \
+   printf '%s' "$STRUCT_COMMAND" | grep -qP '^\s*(?:direnv\s+exec\s+[\w./~-]+\s+)?gh\s+(?:pr\s+(?:view|list|checks|diff|status|create|comment)|issue\s+(?:view|list|create|comment|edit|close)|search\s+[a-z]+|run\s+(?:view|list))(?![\w-])[^;&|<>()$`]*$'; then
+  GH_HARMLESS=true
+fi
+
+if [ "$GH_HARMLESS" = false ] && \
+   printf '%s' "$ORIG_COMMAND" | grep -qP '\bgh\b' && printf '%s' "$ORIG_COMMAND" | grep -qP '\bpr\b' && \
    printf '%s' "$ORIG_COMMAND" | grep -qPi '\bmerge\b'; then
   ORIGIN=$(git -C "${HOOK_CWD:-.}" remote get-url origin 2>/dev/null || echo "")
   if [[ ! "$ORIG_COMMAND" =~ $MERGE_RE ]]; then
@@ -479,12 +488,6 @@ fi
 
 # ── Self-protection ──────────────────────────────────────────────
 
-if echo "$COMMAND" | grep -qF 'release-guard' && \
-   echo "$COMMAND" | grep -qPi '\b(rm|mv|cp|install|dd|tee|chmod|chown|unlink|truncate|shred|ln)\b|>\s'; then
-  BLOCKED=true
-  REASON="Cannot modify release guard files via shell."
-fi
-
 # The project .claude/settings.json registers these hooks. The user-level
 # ~/.claude/settings.json is not covered here (only disableAllHooks is).
 # Only a write counts (#940), not a mention or a read: STRUCT_COMMAND has quoted
@@ -492,8 +495,9 @@ fi
 # position in the same simple command as the path. An absolute path outside
 # this repo (an engine test project's .claude) isn't ours; a relative, ~ or
 # $VAR path is, since the command may cd anywhere.
-ours_in() {  # true if $1 names this repo's .claude/settings.json or hooks.json
-  local T
+ours_in() {  # true if $1 names this repo's .claude/settings.json or hooks.json (or the path regex in $2)
+  local T RE='\.claude/(?:settings|hooks)\.json'
+  [ -n "${2:-}" ] && RE=$2
   while IFS= read -r T; do
     case "$T" in
       '') ;;
@@ -502,10 +506,16 @@ ours_in() {  # true if $1 names this repo's .claude/settings.json or hooks.json
           [[ "$(realpath -m -- "$T")" == "$(realpath -m -- "$CLAUDE_PROJECT_DIR")"/* ]] && return 0 ;;
       *) return 0 ;;
     esac
-  done < <(printf '%s\n' "$1" | sed -E "s#(~|\\\$HOME|\\\$\\{HOME\\}|${HOME})/\\.claude/settings#USER_SETTINGS#g" | grep -oP -- "[^\\s<>;&|()',]*\\.claude/(?:settings|hooks)\\.json" || true)
+  done < <(printf '%s\n' "$1" | sed -E "s#(~|\\\$HOME|\\\$\\{HOME\\}|${HOME})/\\.claude(/|\\s|\$)#USER_CLAUDE\\2#g" | grep -oP -- "[^\\s<>;&|()',]*${RE}" || true)
   return 1
 }
-SETTINGS_REASON="Cannot modify .claude/settings.json (the hook registration) via shell commands. For another project's .claude files, use an absolute path."
+# True if $1 names a guard script. Any path counts, as in release-guard-protect.sh;
+# tests/test-release-guard.sh isn't one.
+guard_in() {
+  printf '%s\n' "$1" | grep -qP -- '(?<![\w-])(?:release-guard[\w-]*|help-faq-protect)(?:\.sh|[*?\[{])'
+}
+GUARD_DIR_RE='\.claude(?:/\*?|/hooks(?:/(?:[^\s/<>;&|()]*[*?\[{][^\s<>;&|()]*)?)?)?(?=[\s;&|)"'"'"']|$)'
+SETTINGS_REASON="Cannot modify .claude/settings.json (the hook registration) or the guard scripts in .claude/hooks via shell commands. For another project's .claude files, use an absolute path."
 # The restart and settings checks also step over `if`/`elif`/`while`/`until` and
 # `env` options (`env -i`), so those forms fail closed (#940 security review).
 HOOK_POS="${CMD_POS}(?:(?:if|elif|while|until|env(?:\\s+-\\S+)*|sudo|time|nohup|nice|command|exec|builtin|!)\\s+)*"
@@ -530,9 +540,35 @@ fi
 # arguments from stdin, so either one in command position plus the file named
 # anywhere in the raw command counts.
 if printf '%s' "$STRUCT_COMMAND" | grep -qP -- "${HOOK_POS}(?:uv\\s+run\\s+(?:-\\S+\\s+)*)?(?:[\\w./~-]*/)?(?:python[\\d.]*|node|deno|bun|ruby|perl|php|awk|gawk|xargs)\\b" && \
-   ours_in "$COMMAND"; then
+   { ours_in "$COMMAND" || guard_in "$COMMAND"; }; then
   BLOCKED=true
   REASON="$SETTINGS_REASON"
+fi
+
+# The guard scripts, and the directories holding them. The verb may sit anywhere
+# in the simple command that names the script (`sudo -u x rm …`, `find … -exec rm`),
+# so an unknown wrapper fails closed; quoted text and other commands don't count.
+GUARD_DIR_VERBS='(?<![\w-])(?:rm|rmdir|mv|chmod|chown|shred|truncate)(?![\w-])|\bgit\s(?:.*\s)?(?:checkout|restore)(?![\w-])|\bfind\s.*\s-delete\b'
+GUARD_VERBS="${GUARD_DIR_VERBS}"'|(?<![\w-])(?:cp|install|dd|tee|unlink|ln|rsync|touch|sponge|patch|n?vim?|nano|emacs|ed)(?![\w-])|\bsed\s(?:.*\s)?(?:-[a-zA-Z]*i|--in-place)|awk\s(?:.*\s)?-i\s*inplace|\bgit\s(?:.*\s)?apply(?![\w-])'
+GUARD_NAMED=false
+if guard_in "$COMMAND"; then GUARD_NAMED=true; fi
+if [ "$GUARD_NAMED" = true ] || ours_in "$COMMAND" "$GUARD_DIR_RE"; then
+  while IFS= read -r SEG; do
+    if { guard_in "$SEG" || { [ "$GUARD_NAMED" = true ] && printf '%s' "$SEG" | grep -qP '\$|""'; }; } && \
+       printf '%s' "$SEG" | grep -qP -- "$GUARD_VERBS"; then
+      BLOCKED=true
+      REASON="$SETTINGS_REASON"
+    elif printf '%s' "$SEG" | grep -qP -- "$GUARD_DIR_VERBS" && ours_in "$SEG" "$GUARD_DIR_RE"; then
+      BLOCKED=true
+      REASON="$SETTINGS_REASON"
+    fi
+  done < <(printf '%s\n' "${STRUCT_COMMAND//$'\\\n'/ }" | tr ';&|' '\n\n\n')
+  # A redirect into a guard script, or into a target the hook can't read.
+  GUARD_REDIR=$(printf '%s' "$STRUCT_COMMAND" | grep -oP -- '>>?\|?\s*\K\S+' || true)
+  if [ "$GUARD_NAMED" = true ] && { guard_in "$GUARD_REDIR" || printf '%s' "$GUARD_REDIR" | grep -qP '\$|""'; }; then
+    BLOCKED=true
+    REASON="$SETTINGS_REASON"
+  fi
 fi
 
 if echo "$COMMAND" | grep -qF 'disableAllHooks' && \
