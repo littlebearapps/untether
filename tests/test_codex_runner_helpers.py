@@ -967,6 +967,109 @@ def test_late_model_meta_once_the_warm_up_landed() -> None:
     assert sum(isinstance(e, CompletedEvent) for e in out) == 1
 
 
+# --- #1747: the model of a resumed exec run ---------------------------------
+
+
+def _resumed(
+    runner: CodexRunner, *, cwd: str, model: str | None = None, last: bool = False
+) -> tuple[list[str], list[str | None]]:
+    """The argv of a resumed run, and every model its started events named
+    (the catalogue for /late lands mid-run)."""
+    from tests.test_codex_reads import seed_catalogue
+    from untether.model import ResumeToken
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    sid = "019b66fc-64c2-7a71-81cd-081c504cfeb2"
+    resume = ResumeToken(engine="codex", value="" if last else sid, is_continue=last)
+    found = ResumeToken(engine="codex", value=sid)
+    token = set_run_base_dir(Path(cwd))
+    try:
+        with apply_run_options(EngineRunOptions(model=model)):
+            state = runner.new_state("hi", resume)
+            args = runner.build_args("hi", resume, state=state)
+            out = runner.translate(
+                codex_schema.ThreadStarted(thread_id=sid),
+                state=state,
+                resume=resume,
+                found_session=None,
+            )
+            seed_catalogue("/late")
+            out += runner.translate(
+                codex_schema.TurnCompleted(usage=_usage()),
+                state=state,
+                resume=resume,
+                found_session=found,
+            )
+    finally:
+        reset_run_base_dir(token)
+    shown = [(e.meta or {}).get("model") for e in out if isinstance(e, StartedEvent)]
+    return args, shown
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_1747_resume_passes_the_config_model_and_the_footer_names_it(
+    last: bool,
+) -> None:
+    from tests.test_codex_reads import seed_catalogue
+
+    seed_catalogue("/proj")
+    runner = CodexRunner(codex_cmd="codex", extra_args=["-c", "notify=[]"])
+    args, shown = _resumed(runner, cwd="/proj", last=last)
+    # A root flag, before `exec`: `--model` is given once.
+    assert [a for a in args if "model" in a] == ["--model=gpt-6.1-sol"]
+    assert args.index("--model=gpt-6.1-sol") < args.index("exec")
+    assert shown == ["gpt-6.1-sol"]
+
+
+def test_1747_the_chats_model_still_wins_on_resume() -> None:
+    from tests.test_codex_reads import seed_catalogue
+
+    seed_catalogue("/proj")
+    runner = CodexRunner(codex_cmd="codex", extra_args=[])
+    args, shown = _resumed(runner, cwd="/proj", model="gpt-6-luna")
+    assert [a for a in args if "model" in a] == ["--model=gpt-6-luna"]
+    assert shown == ["gpt-6-luna"]
+
+
+def test_1747_unknown_config_model_is_never_named_on_resume() -> None:
+    """Codex keeps the thread's saved model then, so the config's model
+    landing mid-run says nothing about what ran."""
+    runner = CodexRunner(codex_cmd="codex", extra_args=[])
+    args, shown = _resumed(runner, cwd="/late")
+    assert not any("model" in a for a in args)
+    assert shown == [None]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--profile", "work"], ["-p", "work"], ["--model=mine"], ["-m", "mine"]],
+)
+def test_1747_a_profile_or_model_in_extra_args_is_left_alone(extra: list[str]) -> None:
+    """Codex refuses a second `--model`, and the read can't see either flag."""
+    from tests.test_codex_reads import seed_catalogue
+
+    seed_catalogue("/proj")
+    runner = CodexRunner(codex_cmd="codex", extra_args=extra)
+    args, shown = _resumed(runner, cwd="/proj")
+    assert args[: len(extra)] == extra and args[len(extra)] == "exec"
+    assert shown == [None]
+
+
+def test_1747_a_fresh_run_passes_no_model() -> None:
+    from tests.test_codex_reads import seed_catalogue
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    seed_catalogue("/proj")
+    runner = CodexRunner(codex_cmd="codex", extra_args=[])
+    token = set_run_base_dir(Path("/proj"))
+    try:
+        args = runner.build_args("hi", None, state=runner.new_state("hi", None))
+    finally:
+        reset_run_base_dir(token)
+    assert not any("model" in a for a in args)
+
+
 def test_codex_mini_latest_is_gone() -> None:
     import untether.runners.codex as codex_mod
     from untether.telegram.commands.config import _ENGINE_MODEL_HINTS

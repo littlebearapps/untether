@@ -982,6 +982,9 @@ class CodexRunState:
     untrusted_note_sent: bool = False
     # #1360: the started event named a model (else one may follow later).
     model_shown: bool = False
+    # #1747: a resumed run, and the model passed for it with no chat override.
+    resumed: bool = False
+    resume_model: str | None = None
     # Duck-typed by the bridge's live-session predicates. ``live_mode``: the
     # process works on after the run's first turn, and later turns are
     # TurnEvent segments. ``turn_open`` spans a turn; ``completed_turns``
@@ -1048,6 +1051,16 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     ) -> list[str]:
         run_options = get_run_options()
         args = [*self.extra_args]
+        if resume is not None and not (run_options and run_options.model):
+            # #1747: a resumed thread otherwise keeps its saved model (and
+            # reasoning level), such as one cleared with `/model clear`.
+            # shortcut: before the first read of this folder is cached the
+            # saved model stays, and the footer names none.
+            model = self._codex_config_model()
+            if model and engine_argv.model_problem(model) is None:
+                args.append(engine_argv.joined("--model", model))
+                if isinstance(state, CodexRunState):
+                    state.resume_model = model
         if run_options is not None:
             if run_options.model:
                 # #1034: validated + joined, never a separate value token.
@@ -1117,7 +1130,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         return None
 
     def new_state(self, prompt: str, resume: ResumeToken | None) -> CodexRunState:
-        return CodexRunState(factory=EventFactory(ENGINE))
+        return CodexRunState(factory=EventFactory(ENGINE), resumed=resume is not None)
 
     def _late_model_meta(
         self, state: CodexRunState, found_session: ResumeToken | None
@@ -1125,7 +1138,8 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         """#1360: the first run's warm-up read usually lands after
         ``thread.started``; a supplementary started event carries the model
         once it is known (3-event contract allows meta-only repeats)."""
-        if state.model_shown or found_session is None:
+        # #1747: the config's model may not be the one a resumed thread kept.
+        if state.model_shown or state.resumed or found_session is None:
             return []
         model = self._codex_config_model()
         if not model:
@@ -1140,9 +1154,16 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     def _codex_config_model(self) -> str | None:
         """#1360: the model Codex runs with no chat override, from the cached
         config/read + model/list for this run's cwd. Peek only."""
-        if "--profile" in self.extra_args:
-            # shortcut: a profile can name its own model, and the read has no
-            # --profile (DEC-19); show no model rather than a wrong one.
+        if any(
+            tok.flag in {"--model", "--profile"}
+            for tok in iter_option_tokens(
+                self.extra_args,
+                short_aliases=_CODEX_SHORT_ALIASES,
+                short_value_flags=_CODEX_SHORT_VALUE_FLAGS,
+            )
+        ):
+            # shortcut: the read can't apply these (a profile can name its own
+            # model, DEC-19); show no model rather than a wrong one.
             return None
         from . import codex_reads
 
@@ -1497,7 +1518,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         run_options = get_run_options()
         model = (run_options.model if run_options is not None else None) or self.model
         if model is None and isinstance(data, codex_schema.ThreadStarted):
-            model = self._codex_config_model()
+            model = state.resume_model if state.resumed else self._codex_config_model()
         if model:
             meta["model"] = str(model)
             if isinstance(data, codex_schema.ThreadStarted):

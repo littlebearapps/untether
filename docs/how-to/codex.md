@@ -205,6 +205,9 @@ Exec reports neither context use nor compactions, and `/compact` reaches the mod
 ## Models, reasoning and web search
 
 - **Model.** `/model set <id>` sets the chat's model; `/model clear` goes back to your Codex config's model.
+  With no model set, a resumed chat runs on that configured model too, even if the thread was started on another one.
+  On exec, the first message in a project after Untether starts may still use the thread's old model; its footer then
+  shows no model ([#1747](https://github.com/littlebearapps/untether/issues/1747)).
 - **Reasoning.** `/config` → **Reasoning** lists the levels the chat's model supports, with Codex's own description
   of each. Some models add `max` and `ultra` (Codex may start sub-agents), and GPT-6.3 Astra adds
   `persistent` (Codex keeps working on long tasks, so a run can go on for hours). See
