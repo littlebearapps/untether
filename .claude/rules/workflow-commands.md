@@ -8,7 +8,7 @@ paths:
 # Workflow Commands — routing + cross-cutting rules
 
 The thin shared slice for Untether's agentic loop commands (`/debug`, `/fix`,
-`/plan`, `/implement`, `/qa`, `/pr-dev`, `/pr-main`, `/kaizen`, `/kaizen-review`,
+`/plan`, `/implement`, `/qa`, `/pr-dev`, `/pr-main`,
 `/handover`, `/docs`). Every one of those command files cites this rule in its header. It
 does two jobs: **route** work to the right command, and load the **cross-cutting
 rules** every workflow command must obey.
@@ -30,7 +30,6 @@ bundle. See `docs/LOOPS.md` for the loop registry and
 | finalise a branch → **PR to `dev`** (→ TestPyPI) | `/pr-dev` |
 | prepare a **stable release** → open `dev`→`master` PR | `/pr-main` (stops at the open PR) |
 | **release** it → merge + verify PyPI, after Nathan's explicit go | `/pr-main X.Y.Z --merge` |
-| capture a **process learning** | `/kaizen` |
 | **pausing** mid-work | `/handover` |
 | docs drifted with **no code change** to deliver | `/docs` |
 
@@ -57,8 +56,8 @@ pushing on. Record the redirect in the run summary.
    scripts, and never work around a block or a declined prompt. See `.claude/rules/release-discipline.md`.
 
 3. **Dev/staging separation.** Never restart `untether.service` (staging) to test
-   code — always `untether-dev.service`. Respect hot-reload: never
-   `systemctl restart` from inside an active session (the 120s drain drops the
+   code — always `untether-dev.service`. Never restart the Untether service that
+   hosts this session: config hot-reloads, and the restart drain drops the
    final message — see `feedback_agent_self_restart_pattern`). See
    `.claude/rules/dev-workflow.md`.
 
@@ -93,8 +92,6 @@ pushing on. Record the redirect in the run summary.
 | `/qa` | no | no | no | no |
 | `/pr-dev` | no | to `dev` | to `dev` only (`--merge` + confirm) | no |
 | `/pr-main` | version bump + changelog + lock | opens `dev`→`master` PR | `--merge` only, after Nathan's go (guard asks) | via the merge (pipeline tags + publishes) |
-| `/kaizen` | no (one comment) | no | no | no |
-| `/kaizen-review` | no (propose-only) | no | no | no |
 | `/handover` | handover doc only | no | no | no |
 | `/docs` | docs only (outside a PR) | no | no | no |
 

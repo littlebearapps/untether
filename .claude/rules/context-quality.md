@@ -2,6 +2,9 @@
 paths:
   - "CLAUDE.md"
   - "AGENTS.md"
+  - "GEMINI.md"
+  - ".cursorrules"
+  - ".github/copilot-instructions.md"
   - "llms.txt"
   - ".claude/**"
   - "docs/reference/feature-catalog.md"

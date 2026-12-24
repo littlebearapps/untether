@@ -42,12 +42,8 @@ Production loops (defects)
   L5   /debug         8-step investigate (sweep / targeted) — fleet-aware          [available]
   L6   /fix           8-step act — sweep actionable defects → needs-verification   [available]
 
-Continuous improvement
-  L7   /kaizen        session-end capture → [kaizen] GitHub collector              [available]
-  L8   /kaizen-review weekly propose-only promotion                                [available]
-
 Continuity
-  L9   /handover      H0–H3 interruption stop-state (state-derived)                [available]
+  L7   /handover      H0–H3 interruption stop-state (state-derived)                [available]
 
 Support commands + conventions
   /docs            escape-hatch: reconcile docs OUTSIDE a PR (default = folded into /pr-dev) [available]
@@ -62,13 +58,14 @@ Automated (non-agentic — already live)
   A4   run-integration-tests.sh — writes the per-VERSION attestation marker
   A5   CI (format/ruff/ty/pytest 3.12-3.14/build/lockfile/install-test/pip-audit/bandit/codeql/docs)
   A6   release pipeline (auto-tag-on-master.yml → release.yml, OIDC → PyPI → GitHub Release → Discussions announcement) — OPERATOR gate
+  A7   upkeep workflows (dependabot-auto-merge.yml, prerelease-deps.yml, notify-website.yml)
 
 Intentionally NOT built
   /paid-run       — no billable CLI calls of Untether's own
   /dq-spot-check  — no warehouse / no DQ patterns
   /cost-watch     — cost lives in runtime budget config (cost_tracker.py + [cost_budget]), not a command
   /issue-triage   — covered by A1 + A2
-  /context-health — covered by the context-quality rule (the context-drift hook scripts in .claude/hooks/ are not registered)
+  /context-health — covered by the context-quality rule
 ```
 
 The delivery model is **three boundaries, not five stages** —
@@ -112,7 +109,7 @@ See `docs/plans/agentic-loops-and-commands/README.md` §7 for the diagram and ra
 - **Trigger:** "is this validated enough for its risk?" — before a merge, before a release, or a retest after `/fix`.
 - **Driver:** `/qa` implementing `docs/reference/integration-testing.md` (tier definitions + chat IDs + Telegram MCP tools).
 - **Output:** capped (≤5/run) findings routed to `/debug`→`/fix`; on a green release tier, the attestation marker `~/.untether-dev/integration-test-pass-<VERSION>.json`.
-- **Authority:** read + safe local tests + **bounded** live drive of the **allowlisted dev bot only** (defaults to plan/dry-run; `--run` to drive). Never fixes code, merges, tags, releases, or rolls the fleet. Fails closed if the target can't be proven to be the dev bot.
+- **Authority:** read + safe local tests + **bounded** live drive of the **allowlisted dev bot only** (defaults to plan/dry-run; `--run` restarts `untether-dev` on the target commit, then drives). Never fixes code, merges, tags, releases, or rolls the fleet. Fails closed if the target can't be proven to be the dev bot.
 
 ### L4a · `/pr-dev` — finalise → PR to `dev`  ·  Status: **available**
 
@@ -125,24 +122,10 @@ See `docs/plans/agentic-loops-and-commands/README.md` §7 for the diagram and ra
 
 - **Trigger:** `dev` is green + ahead of `master` and a stable `X.Y.Z` is decided.
 - **Driver:** `/pr-main`.
-- **Output:** stable version bump + `uv lock` + collapsed CHANGELOG + FAQ pass + the plain-English release announcement (`.github/release-announcements/vX.Y.Z.md`, [#1008](https://github.com/littlebearapps/untether/issues/1008)) + the opened `dev`→`master` PR (release body), then **STOP**.
+- **Output:** stable version bump + `uv lock` + collapsed CHANGELOG + FAQ pass + the plain-English release announcement (`.github/release-announcements/vX.Y.Z.md`, [#1008](https://github.com/littlebearapps/untether/issues/1008)) + a `master`→`dev` sync PR when one is needed (Nathan lands it) + the opened `dev`→`master` PR (release body), then **STOP**.
 - **Authority:** prepares and opens the release PR, then stops. `--merge` merges it only after Nathan explicitly approves that version; the guard checks head = `dev` + green CI and asks him to confirm (#917). Never tags or runs `gh release create` (the pipeline does); runs `fleet-rollout.sh` only once PyPI has the version and Nathan says so.
 
-### L7 · `/kaizen` — capture a process learning  ·  Status: **available**
-
-- **Trigger:** session end (self-invoked; a Stop-hook nudge is proposed to Nathan for wiring).
-- **Driver:** `/kaizen` + `.claude/rules/kaizen.md` (thin slice) + `docs/kaizen/README.md` (policy).
-- **Output:** 0–3 evidence-linked bullets appended to the permanent `[kaizen]` GitHub collector issue. **0 captures is valid.**
-- **Authority:** read-only except ONE `gh issue comment`. Never edits rules/hooks/code.
-
-### L8 · `/kaizen-review` — promote learnings  ·  Status: **available**
-
-- **Trigger:** weekly (human-gated); monthly `--monthly` health sample.
-- **Driver:** `/kaizen-review` (propose-only).
-- **Output:** approval packets → on Accept, a propose-only artefact (pytest/doc/rule draft + GH issue) and the source bullet struck.
-- **Authority:** propose only. Never auto-edits `.claude/rules/`, `.claude/settings.json`, `CLAUDE.md`, or code.
-
-### L9 · `/handover` — interruption stop-state  ·  Status: **available**
+### L7 · `/handover` — interruption stop-state  ·  Status: **available**
 
 - **Trigger:** work genuinely paused/blocked/moving between sessions.
 - **Driver:** `/handover` (state-derived).
@@ -203,6 +186,7 @@ installed at local scope only where a maintainer chooses — never a dependency 
 | A4 | `run-integration-tests.sh` — writes the per-VERSION attestation marker | `scripts/` |
 | A5 | CI — format / ruff / ty / pytest 3.12–3.14 / build / lockfile / install-test / pip-audit / bandit / codeql / docs | `.github/workflows/` |
 | A6 | Release pipeline — `auto-tag-on-master.yml` → `release.yml` (OIDC → PyPI → GitHub Release → `announce` job posts to Discussions → Announcements) | OPERATOR gate: the `dev`→`master` PR merge (Nathan, or `/pr-main X.Y.Z --merge` after his explicit go; the guard asks) |
+| A7 | Upkeep — `dependabot-auto-merge.yml` turns on auto-merge into `dev` for Dependabot patch/minor updates and comments on the rest; `prerelease-deps.yml` runs pytest weekly on pre-release dependencies (non-blocking); `notify-website.yml` is a manual catch-up that tells littlebearapps.com about a release | `.github/workflows/` |
 
 ---
 

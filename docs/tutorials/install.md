@@ -72,8 +72,10 @@ OpenCode supports logging in with Anthropic for your Claude subscription or with
 ### Pi
 
 ```sh
-npm install -g @mariozechner/pi-coding-agent
+npm install -g @earendil-works/pi-coding-agent
 ```
+
+Pi needs Node.js 22.19 or newer. If you installed it earlier as `@mariozechner/pi-coding-agent`, uninstall that package first: both provide the `pi` command, so npm can refuse to install the new one.
 
 Pi can authenticate via a provider login or use API billing. You can log in with Anthropic (Claude subscription), OpenAI (ChatGPT subscription), GitHub Copilot, Google Cloud Code Assist (Gemini CLI), or Antigravity (Gemini 3, Claude, GPT-OSS), or choose API billing instead.
 
@@ -328,7 +330,7 @@ untether runs these engines on your computer. switch anytime with /agent.
   codex        ✓ installed
   gemini       ✗ not found    npm install -g @google/gemini-cli
   opencode     ✗ not found    npm install -g opencode-ai@1
-  pi           ✗ not found    npm install -g @mariozechner/pi-coding-agent
+  pi           ✗ not found    npm install -g @earendil-works/pi-coding-agent
 
 ? choose default engine:
  ❯ claude

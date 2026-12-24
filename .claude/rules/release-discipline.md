@@ -6,7 +6,10 @@ paths:
   - "scripts/validate_release.py"
   - "scripts/fleet-*.sh"
   - "scripts/run-integration-tests.sh"
+  - "scripts/release_announcement.py"
+  - "scripts/staging.sh"
   - ".github/workflows/**"
+  - ".github/release-announcements/**"
 ---
 
 # Release & Issue Tracking Discipline
@@ -15,7 +18,9 @@ paths:
 
 1. Create a GitHub issue FIRST (or alongside the fix) with: description, impact, affected files
 2. Label it `bug` and reference the issue number in the commit message and CHANGELOG
-3. After merging the fix, close the issue with a comment referencing the PR/commit
+3. Close the issue only once the fix is merged **and** has passed a live check on `@untether_dev_bot` (or on the fleet,
+   for rc checks). Post the evidence and the PR/commit in a comment, then close it. Until then leave it open with
+   `needs-verification`. Never close an issue Nathan is holding, or one an open PR still references (Nathan, 2026-12-24)
 
 ## When bumping versions
 
@@ -34,7 +39,7 @@ paths:
 - **Major**: breaking changes to config, runner protocol, or public API
 - **Pre-1.0 (`0.x`)**: a line with new features, a new engine or any `### breaking` entry ships as the next **minor**;
   a fixes-only line is a patch (Nathan, 2026-12-11). The v0.36.x line keeps patch numbers for milestones already planned
-  (v0.36.3, v0.36.4); the rule applies from v0.37.0. A breaking line is never a patch — anyone pinned
+  (v0.36.3, v0.36.4, v0.36.5); the rule applies from v0.37.0. A breaking line is never a patch — anyone pinned
   to `~=0.35` must not get breaking changes. That is why the 0.35.5rc1–rc20 line shipped as **v0.36.0** (rcs continued as
   `0.36.0rcN`; [#947](https://github.com/littlebearapps/untether/issues/947)).
 
@@ -81,10 +86,25 @@ Pre-release versions (`X.Y.ZrcN`) are used for staging on `@hetz_lba1_bot` befor
 - rc versions live on the `dev` branch — merged via PR from feature branches
 - rc versions get no changelog heading of their own — `validate_release.py` skips them. Each fix is still logged as it lands, under the line's single `## vX.Y.Z (unreleased)` heading (newest at the top of each subsection), and that heading is dated at the `dev`→`master` release merge
 - rc versions are **NOT** tagged (`auto-tag-on-master.yml` skips pre-releases)
-- Commit message convention: rc batch PRs squash-merge as `rcN: <summary> — X.Y.ZrcN (#issues…)`; a bare version bump is `chore(release): X.Y.ZrcN`
+- Commit message convention: rc batch PRs squash-merge as `fix: X.Y.ZrcN sweep (#issues…)`; a bare version bump is `chore(release): X.Y.ZrcN`
 - Only stable releases (`X.Y.Z`) get tagged and changelog entries on `master`
 - **Single-gate release flow**: `dev` push → TestPyPI (auto); `master` push of a stable version → `auto-tag-on-master.yml` creates `vX.Y.Z` → `release.yml` publishes to PyPI via OIDC → GitHub Release → Discussions announcement (`announce` job). Nathan's explicit approval of the release is the only manual gate (he merges, or Claude via `/pr-main X.Y.Z --merge` and the guard asks him to confirm, #917) — no PyPI environment reviewer, no manual tag step. `release.yml` publishes only from a `v*` tag and refuses a commit that isn't on `master` (#1580); the `pypi` environment's `v*`-only deployment policy and the `refs/tags/v*` ruleset are required as well and apply once configured in GitHub.
 - See `docs/reference/dev-instance.md` for the full staging workflow.
+
+## Sync master into dev before a release PR
+
+A release squash leaves a commit on `master` that `dev` doesn't have, so the next `dev`→`master` PR can conflict. Before
+opening one, run `git fetch origin && git merge-base --is-ancestor origin/master origin/dev`. If it fails:
+
+1. **Check nothing on `master` is missing from `dev`** — an "ours" merge silently discards anything that is. The tree of
+   `master` should already exist in dev's history:
+   `git log --format='%T %h %s' origin/dev | grep "^$(git log -1 --format=%T origin/master)"`. No match → stop and
+   compare `git log origin/dev..origin/master` with `dev`. Port anything missing first. A ported fix never matches by
+   tree, so go on once every change on `master` is confirmed in `dev`.
+2. On a new branch from `origin/dev`, run `git merge -s ours origin/master`, then open a PR to `dev`.
+3. It must land as a **merge commit**; a squash drops the `master` parent and fixes nothing. Claude only squash-merges,
+   so Nathan lands it from GitHub ("Create a merge commit"). Precedent:
+   [#1561](https://github.com/littlebearapps/untether/pull/1561).
 
 ## Release guard
 
@@ -121,7 +141,7 @@ scripts/fleet-rollback.sh <known-good> --only mac     # revert one host to known
 
 Two automated systems file GitHub issues into this repo. Recognise them by label:
 
-- **`auto:error-report`** — the always-on `untether-issue-watcher` daemon (local on lba-1) creates these from production error log patterns
+- **`auto:error-report`** — the always-on `untether-issue-watcher` daemon (on all five fleet hosts) creates these from production error log patterns
 - **`auto:monitor-audit`** — the user-invoked `/monitor` command (`~/.claude/commands/monitor.md`, outside the repo) files these from a fixed-window audit of staging logs + chat behaviour and, on an rc, from its engine verification sweep on `@untether_dev_bot` (results in gitignored `docs/plans/<milestone>/rcN-verify/`); covers bugs (severity-tagged) and enhancements
 
 Before tagging a release, scan both:

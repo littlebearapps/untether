@@ -9,7 +9,8 @@ bar is high — a passing test suite is necessary but not sufficient.
 ## 1. Restart `untether-dev` and tail logs
 
 ```bash
-# NEVER restart untether.service (staging) here. Always untether-dev.
+# NEVER restart untether.service (staging) here. Always untether-dev, unless it
+# hosts this session (`grep untether-dev.service /proc/self/cgroup` prints a line).
 systemctl --user restart untether-dev
 journalctl --user -u untether-dev -f
 ```
@@ -127,14 +128,11 @@ git status .claude/settings.json .claude/hooks/ 2>/dev/null
 ## 7. Note `needs-verification` on the issue
 
 If the issue had `needs-verification` applied in Step 7, leave it. The label
-signals that a follow-up automation (when built) or a manual reviewer should
-close on PASS. Untether's auto-close cron is a planned enhancement; until
-then, `needs-verification` issues are reviewed by Nathan or the next
-person walking the open-issue list.
+signals that the fix still needs a live check.
 
 If the verification spec criteria are clearly met now (e.g. the targeted
-event has not surfaced in 24h post-fix on `untether-dev`), you may comment
-on the issue with a PASS note:
+event has not surfaced in 24h post-fix on `untether-dev`), comment on the issue
+with a PASS note:
 
 ```
 ## Verification PASS
@@ -145,8 +143,9 @@ on the issue with a PASS note:
 - Signature absence: <event sig> not seen in untether-dev journalctl since <ts>
 ```
 
-But still leave the issue open with `needs-verification` — closing is
-Nathan's decision until the auto-close automation lands.
+Then close it, if the fix is merged and Nathan isn't holding the issue
+(`.claude/rules/release-discipline.md`). Otherwise leave it open with
+`needs-verification`.
 
 ## What "verified" does NOT mean
 
@@ -165,5 +164,6 @@ and behaviour.
 ## After Step 8
 
 The issue is verified. The Debug Report (from `output-template.md`) was
-posted as a comment in Step 7. The `needs-verification` label is in place.
+posted as a comment in Step 7. The issue is closed with evidence, or still open with
+`needs-verification`.
 You're done with `/debug` on this issue.

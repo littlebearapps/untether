@@ -85,7 +85,8 @@ If you no longer need the agent CLIs that Untether wrapped:
 npm uninstall -g @anthropic-ai/claude-code
 npm uninstall -g @openai/codex
 npm uninstall -g opencode-ai
-npm uninstall -g @mariozechner/pi-coding-agent
+npm uninstall -g @earendil-works/pi-coding-agent
+npm uninstall -g @mariozechner/pi-coding-agent   # Pi's old package name, if you installed that one
 npm uninstall -g @google/gemini-cli   # deprecated engine
 npm uninstall -g @sourcegraph/amp     # deprecated engine
 ```

@@ -55,6 +55,7 @@ agy --input-format stream-json --output-format stream-json --print-timeout 0 [--
   model or conversation id that fails the check is refused pre-spawn (`prespawn_blocked=invalid_argument`).
 - `--disable-slash-commands` on every run except Plan first (it would make `--mode=plan` a no-op; a `/`-leading prompt
   is sent as `Task: /…` instead) and a native `/compact` run (#1114).
+- `--print-timeout` is `0` (no limit) unless the trigger sets `max_elapsed_s` (#1125).
 - A model id that already ends in an effort (`-low`, `-high` …) gets no `--effort`.
 - Filtered env: the engine allowlist plus `DBUS_SESSION_BUS_ADDRESS`, `AGY_ADC_AUTH`, `GOOGLE_CLOUD_QUOTA_PROJECT`,
   `GOOGLE_GEMINI_BASE_URL`; `NO_COLOR=1`. Gate env (`UNTETHER_AGY_GATE*`) only on gated runs, never on `-p` probes.

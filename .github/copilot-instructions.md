@@ -21,7 +21,7 @@ Website: https://untether.cc · Help centre (user docs, synced flat from `docs/`
 
 ## Architecture
 
-Runners (`src/untether/runners/`) manage engine subprocesses, emit events via the 3-event contract (StartedEvent → ActionEvent(s) → CompletedEvent; Claude live sessions may follow it with `TurnEvent` segments, never a second CompletedEvent). RunnerBridge connects runners to the TelegramPresenter which handles message rendering and inline keyboards.
+Runners (`src/untether/runners/`) manage engine subprocesses, emit events via the 3-event contract (StartedEvent → ActionEvent(s) → CompletedEvent; live sessions (Claude, Codex app-server, Antigravity) may follow it with `TurnEvent` segments, never a second CompletedEvent). RunnerBridge connects runners to the TelegramPresenter which handles message rendering and inline keyboards.
 
 All Telegram writes go through `TelegramOutbox` — never call Bot API directly.
 
@@ -43,4 +43,4 @@ Antigravity CLI (`agy`) is its own `antigravity` engine, never the deprecated `g
 
 ## Commands
 
-Key Telegram commands: `/cancel`, `/agent`, `/model`, `/planmode`, `/usage`, `/stats` (session statistics), `/auth` (Codex re-auth), `/export`, `/browse`, `/config`, `/steer` / `/queue` (Claude and Antigravity follow-ups), `/verbose`, `/restart`.
+Key Telegram commands: `/cancel`, `/agent`, `/model`, `/planmode`, `/usage`, `/stats` (session statistics), `/auth` (Codex re-auth), `/export`, `/browse`, `/config`, `/steer` / `/queue` (Claude, Codex app-server and Antigravity follow-ups), `/verbose`, `/restart`.

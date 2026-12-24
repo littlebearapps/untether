@@ -54,11 +54,11 @@ issue tracker before proposing a fix in Untether code:
 |---|---|---|
 | Claude Code | `anthropics/claude-code` | `gh search issues "repo:anthropics/claude-code <error fragment>" --limit 10` |
 | Codex CLI | `openai/codex` | `gh search issues "repo:openai/codex <error fragment>" --limit 10` |
-| OpenCode | `sst/opencode` | `gh search issues "repo:sst/opencode <error fragment>" --limit 10` |
-| Pi | `earendil-works/pi` (formerly `badlogic/pi-mono`; npm `@mariozechner/pi-coding-agent`) | `gh search issues "repo:earendil-works/pi <error fragment>" --limit 10` |
+| OpenCode | `anomalyco/opencode` (formerly `sst/opencode`) | `gh search issues "repo:anomalyco/opencode <error fragment>" --limit 10` |
+| Pi | `earendil-works/pi` (formerly `badlogic/pi-mono`; npm `@earendil-works/pi-coding-agent`) | `gh search issues "repo:earendil-works/pi <error fragment>" --limit 10` |
 | Antigravity CLI | `google-antigravity/antigravity-cli` | `gh search issues "repo:google-antigravity/antigravity-cli <error fragment>" --limit 10` |
 | Gemini CLI (deprecated) | `google-gemini/gemini-cli` | `gh search issues "repo:google-gemini/gemini-cli <error fragment>" --limit 10` |
-| AMP CLI (deprecated) | `sourcegraph/amp` | `gh search issues "repo:sourcegraph/amp <error fragment>" --limit 10` |
+| AMP CLI (deprecated) | — | no public repo found (`sourcegraph/amp` returns 404) |
 
 Known long-standing upstream issues already tracked in Untether memory:
 - **Claude Code `last_event_type=user` exit** — upstream bugs anthropics/claude-code#34142, #30333 (auto-continue is the Untether mitigation).
@@ -73,7 +73,7 @@ For library-specific issues:
 
 | Library | Used for | Search |
 |---|---|---|
-| `anyio` | Async runtime, task groups, cancellation | Context7 `mcp__context7__resolve-library-id` → `query-docs`; or `gh search issues "repo:agronholm/anyio <fragment>"` |
+| `anyio` | Async runtime, task groups, cancellation | Context7 `resolve-library-id` → `query-docs`; or `gh search issues "repo:agronholm/anyio <fragment>"` |
 | `msgspec` | JSONL parsing, msgspec.Struct schemas | Context7; `gh search issues "repo:jcrist/msgspec <fragment>"` |
 | `structlog` | Logging | `gh search issues "repo:hynek/structlog <fragment>"` |
 | `httpx` | Telegram Bot API HTTP client | `gh search issues "repo:encode/httpx <fragment>"` |
@@ -81,18 +81,18 @@ For library-specific issues:
 | `aiohttp` | Webhook server | `gh search issues "repo:aio-libs/aiohttp <fragment>"` |
 | `pydantic` / `pydantic-settings` | TOML config models | Context7 + GitHub issues |
 
-For Context7 (when available):
+For Context7 (when available; find the exact tool names with ToolSearch `context7`):
 ```
-mcp__context7__resolve-library-id(libraryName="anyio")
-mcp__context7__query-docs(libraryID="<id>", query="<question>")
+resolve-library-id(libraryName="anyio", query="<question>")
+query-docs(libraryId="<id>", query="<question>")
 ```
 
-## 3e. Web search (jina)
+## 3e. Web search (brave-search + firecrawl)
 
 For recent incidents, community workarounds, or unresolved upstream bugs:
 ```
-mcp__jina__search_web(query="<error message verbatim>", limit=10)
-mcp__jina__read_url(url="<top result>")
+mcp__brave-search__brave_web_search(query="<error message verbatim>")
+mcp__firecrawl__firecrawl_scrape(url="<top result>")
 ```
 
 Use sparingly — for Untether-internal bugs, the canonical sources above are
@@ -103,13 +103,8 @@ almost always sufficient.
 If a behaviour is reported on one host but not another, gather both sides:
 
 ```bash
-# Compare versions
-for host in lba-1 nsd channelo mac; do
-  case "$host" in
-    lba-1) pipx list --short | grep untether ;;
-    *) ssh "$host" "pipx list --short 2>/dev/null | grep untether" ;;
-  esac
-done
+# Compare versions (all 5 hosts, read-only)
+scripts/fleet-status.sh
 
 # Compare attestation markers
 ls ~/.untether-dev/integration-test-pass-*.json

@@ -94,8 +94,8 @@ Create `docs/plans/<slug>/`:
 
 **Exit-gate shape (Untether):** a phase's exit gate is *"the event/log signature
 this phase produces is actually emitted by a real code path, not a fixture"* —
-the read-model-wired-feed analogue. Name the concrete signature (an `event=…`
-structlog line, a passing `tests/test_<x>.py::test_<y>`, an attestation marker).
+the read-model-wired-feed analogue. Name the concrete signature (a structlog
+event name, a passing `tests/test_<x>.py::test_<y>`, an attestation marker).
 
 **Dropped from AT (do not add):** no `coverage.md` / quality-coverage inventory
 sweep — Untether has no DQ/coverage matrix. Use the reuse-map + whole-class grep

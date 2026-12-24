@@ -149,7 +149,7 @@ This reinstalls the last stable PyPI version.
 
 ## Test project directories
 
-Seven dev-bot test workspaces live under `test-projects/` in the repo (gitignored, not version-controlled):
+Seven dev-bot test workspaces live under `test-projects/` in the repo (gitignored, not version-controlled). The folder also holds `test-antigravity-2/`, `demo/`, and `hf-test-<engine>/` and `ws-test-<engine>/` workspaces for every engine except Antigravity. The seven:
 
 | Directory | Engine | Dev config route |
 |-----------|--------|-----------------|

@@ -51,6 +51,7 @@ These are checked first. The end-of-life patterns must outrank the generic `inva
 | `isn't signed in on this host` | Run `agy` once in a terminal on the host to sign in, then send your message again. On a server, the Gemini API key route (`modelProvider: "gemini"` + `GEMINI_API_KEY`) or Enterprise ADC (`AGY_ADC_AUTH=true`) avoids interactive sign-in. | Antigravity |
 | `access token could not be refreshed` | Run `codex login --device-auth` to re-authenticate. | Codex |
 | `log out and sign in again` | Run `codex login` to re-authenticate. | Codex |
+| `no api key found for` | Pi has no API key or sign-in for that model's provider on this host. Sign in there (run `pi`, then `/login`), or set the provider's key variable (such as `MISTRAL_API_KEY`) for the Untether service — or use `/model clear` to go back to Pi's default model ([#1687](https://github.com/littlebearapps/untether/issues/1687)). | Pi |
 | `anthropic_api_key` | Check that ANTHROPIC_API_KEY is set in your environment. | Claude, Pi |
 | `openai_api_key` | Check that OPENAI_API_KEY is set in your environment. | Codex, OpenCode |
 | `google_api_key` | Check that your Google API key is set in your environment. | Gemini |

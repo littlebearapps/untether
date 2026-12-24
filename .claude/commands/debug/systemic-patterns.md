@@ -35,7 +35,7 @@ For each pattern:
 - **Posture**: regression-watch — new fields added to `TelegramBridgeConfig` must be added to `update_from()`.
 
 ### 5. Restart-required config key edited silently
-- **Sig**: `restart_required=true` log line emitted but service was not restarted; user-visible behaviour is stale
+- **Sig**: `config.reload.restart_required`, or `config.reload.transport_config_changed` with `restart_required=True`, emitted but service was not restarted; user-visible behaviour is stale
 - **Class**: config-hot-reload
 - **Canonical**: `RESTART_REQUIRED_FIELDS` on `TelegramTransportSettings` (`settings.py`); `_notify_reload_applied` (`telegram/loop.py`) sends the one restart notice to project chats + admin DMs (#318 follow-up; #1030 folded the separate `_notify_restart_required` send into it, and a hot-reload-only notice goes to admin DMs + busy chats only)
 - **Posture**: regression-watch — broadcast must reach the user.
@@ -71,7 +71,7 @@ For each pattern:
 - **Posture**: regression-watch.
 
 ### 11. MCP catalog staleness on Claude runs (#365)
-- **Sig**: `event=catalog_staleness.detected` followed by Claude using a stale MCP catalog (missing servers, wrong status)
+- **Sig**: `catalog_staleness.detected` followed by Claude using a stale MCP catalog (missing servers, wrong status)
 - **Class**: runner-subprocess (claude only)
 - **Canonical**: #365 — opt-in `notify_catalog_refresh` (default off); detection-only by default
 - **Posture**: mitigation-exists — if user reports MCP issues, suggest enabling the proactive refresh.

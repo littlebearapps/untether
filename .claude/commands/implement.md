@@ -21,8 +21,8 @@ Load `.claude/rules/workflow-commands.md` (routing + cross-cutting rules). For
   (→ STOP + ask). Never takes defect work (→ `/fix`). Never runs paid work (N/A).
 - **Release-guard.** Commit to `feature/<slug>-phase-N` (branch off `dev`). Never
   master/tag/release. Never `--no-verify`.
-- **Dev/staging.** Verify on `untether-dev`; never restart staging. Never
-  `systemctl restart` from inside this session.
+- **Dev/staging.** Verify on `untether-dev`; never restart staging, or
+  whichever Untether service hosts this session.
 - **Refuse multi-phase.** One phase per invocation, always.
 
 ## Reuse (compose, don't re-describe)

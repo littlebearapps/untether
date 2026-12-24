@@ -56,14 +56,15 @@ Use the `Transport` protocol for test doubles — don't instantiate `TelegramCli
 @dataclass
 class FakeTransport:
     sent: list = field(default_factory=list)
-    async def send(self, channel_id, message, options=None): ...
-    async def edit(self, ref, message, wait=True): ...
-    async def delete(self, ref): ...
+    async def close(self): ...
+    async def send(self, *, channel_id, message, options=None): ...
+    async def edit(self, *, ref, message, wait=True): ...
+    async def delete(self, *, ref): ...
 ```
 
 ### Event ordering assertions
 
-Always verify the 3-event contract:
+Always verify the 3-event contract. For a simple one-shot run:
 ```python
 events = [evt async for evt in runner.run(prompt, resume)]
 assert isinstance(events[0], StartedEvent)
@@ -71,11 +72,15 @@ assert isinstance(events[-1], CompletedEvent)
 assert all(isinstance(e, ActionEvent) for e in events[1:-1])
 ```
 
+Two exceptions: a supplementary `StartedEvent` carrying new `meta` may appear mid-run (Pi), and a live session may add
+`TurnEvent` segments after the `CompletedEvent`. See `.claude/rules/runner-development.md` → "3-event contract".
+
 ## Coverage
 
 - Threshold: 80% (enforced by pytest config in `pyproject.toml`)
 - Run all: `uv run pytest`
-- Run specific: `uv run pytest tests/test_claude_control.py -x`
+- Run specific: `uv run pytest tests/test_claude_control.py -x --no-cov`. Without `--no-cov` a partial run exits 1 on the
+  coverage gate even when every test passes
 
 ## Integration testing (MANDATORY before releases)
 

@@ -40,12 +40,13 @@ merge-ready and surface gaps; you **author nothing**.
    Live verification`) + a `## Tests` section is present. `needs-verification`
    applied where tracked issues are fixed.
 6. **Staging discipline.** Explicit paths staged (no `git add -A`); no
-   `--no-verify`; no staging/dev restart from inside the session.
+   `--no-verify`; no restart of staging or of the service hosting the session.
 7. **/pr-main specifics.** Stable version (no rc suffix) that matches the
-   milestone and the CHANGELOG heading (pre-1.0: a line with `### breaking` is a
-   minor bump, never a patch); the `(unreleased)` section dated, its status
-   comment dropped; `uv lock` synced; attestation marker for the
-   version surfaced (SHA-bound) or its absence flagged.
+   milestone and the CHANGELOG heading (pre-1.0: a line with new features, a new
+   engine or `### breaking` is a minor bump, a fixes-only line a patch; applies from
+   v0.37.0, see `.claude/rules/release-discipline.md` → Semantic versioning); the
+   `(unreleased)` section dated, its status comment dropped; `uv lock` synced;
+   attestation marker for the version surfaced (SHA-bound) or its absence flagged.
 
 ## Output
 

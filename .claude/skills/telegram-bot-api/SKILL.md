@@ -36,18 +36,16 @@ Untether uses a **custom Telegram Bot API client** built on `httpx` (async) and 
 All calls go through `TelegramClient`; the HTTP layer is `HttpBotClient` (`client_api.py`), which wraps `httpx.AsyncClient`:
 
 ```python
-# Typical Bot API call (simplified; HttpBotClient._post)
-resp = await self._http.post(
-    f"{self._base_url}/bot{self._token}/{method}",
-    json=params,
-)
-data = msgspec.json.decode(resp.content, type=TelegramResponse)
+# Typical Bot API call (simplified; HttpBotClient._post_once → _parse_telegram_envelope → _decode_result)
+resp = await self._http_client.post(f"{self._base}/{method}", json=params)
+payload = resp.json()
+result = msgspec.convert(payload["result"], type=Message)
 ```
 
 - Base URL: `https://api.telegram.org`
 - Auth: bot token in the URL path (`/bot<token>/`)
-- All responses decoded with `msgspec.json.decode` into typed structs
-- Error handling: check `ok` field, raise on HTTP or Telegram errors
+- Results converted with `msgspec.convert` into typed structs
+- Error handling: HTTP and Telegram errors are logged and the call **returns `None`** — callers must check for it. Only a 429 raises (`TelegramRetryAfter`)
 
 ## Inline keyboards and callback queries
 
@@ -70,6 +68,7 @@ Permission requests and plan mode buttons use Telegram inline keyboards:
 - Must call `answerCallbackQuery` promptly to clear the spinner
 - Early answering: set `answer_early = True` on the backend to clear the spinner immediately with a toast
 - `approval_originator_only` (#388, opt-in): a `claude_control:` / `ia:` / `aq:` / `agy_plan:` tap from anyone but the run's originator gets `answerCallbackQuery` with "Only the person who started this run can answer this." and is dropped — checked before the early answer (`telegram/approval_originator.py`)
+- `approver_user_ids` (#1133, empty by default): when set, only those users may answer approvals, plan cards and questions, runs with no originator included
 
 ## Long polling (`getUpdates`)
 
@@ -92,7 +91,7 @@ All writes (send, edit, delete) go through `TelegramOutbox`:
 - **Single worker** processes one op at a time
 - **Keyed deduplication**: one pending op per key; new ops overwrite payload but preserve `queued_at`
 - **Priority scheduling**: `(priority, queued_at)` ordering
-  - send=0 (highest), delete=1, edit=2 (lowest)
+  - keyboard=-1 (highest: edits that change approval buttons, `message_kind("keyboard")` / `"review_card"`, #1411), send=0, delete=1, edit=2 (lowest)
 - **Coalescing**: rapid edits to the same message naturally coalesce (only latest payload runs)
 
 Key formats (include `chat_id` to avoid cross-chat collisions):
@@ -112,7 +111,7 @@ Key formats (include `chat_id` to avoid cross-chat collisions):
 
 `send_message(replace_message_id=...)`:
 1. Drops any pending edit for the progress message
-2. Enqueues the send at highest priority
+2. Enqueues the send at send priority
 3. On success, queues a delete for the old progress message without awaiting it (`wait=False`, #928) — a slow delete must not hold a final past its delivery bound
 
 ## Voice transcription

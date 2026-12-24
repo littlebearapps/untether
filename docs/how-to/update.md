@@ -33,10 +33,17 @@ systemctl --user restart untether
     npm update -g @anthropic-ai/claude-code
     npm update -g @openai/codex
     npm install -g opencode-ai@1   # OpenCode: stay on the 1.x CLI (2.x isn't supported yet)
-    npm update -g @mariozechner/pi-coding-agent
+    npm update -g @earendil-works/pi-coding-agent
     agy update                         # Antigravity CLI (it also updates itself)
     npm update -g @google/gemini-cli   # deprecated, unsupported
     npm update -g @sourcegraph/amp     # deprecated, unsupported
+    ```
+
+    Pi has moved to a new npm package. If you installed it as `@mariozechner/pi-coding-agent`, which npm now marks as deprecated, `npm update` won't move you across. Switch once (the new package needs Node.js 22.19 or newer):
+
+    ```sh
+    npm uninstall -g @mariozechner/pi-coding-agent
+    npm install -g @earendil-works/pi-coding-agent
     ```
 
 ## Upgrading to v0.36.3

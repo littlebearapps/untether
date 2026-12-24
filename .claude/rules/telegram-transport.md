@@ -1,6 +1,11 @@
 ---
 paths:
   - "src/untether/telegram/**"
+  - "src/untether/transport.py"
+  - "src/untether/scheduler.py"
+  - "src/untether/sdnotify.py"
+  - "src/untether/service_manager.py"
+  - "src/untether/settings.py"
 ---
 
 # Telegram Transport Rules

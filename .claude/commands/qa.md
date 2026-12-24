@@ -2,7 +2,7 @@
 description: Untether's validation stage — answer "is this validated enough for its risk?" Classify the target + risk, pick the lightest sufficient depth (QA-0..QA-5), run local checks, and (opt-in) orchestrate the integration-test tiers against the allowlisted @untether_dev_bot. Files capped findings, routes repair to /debug→/fix, writes the attestation marker on green. Defaults to plan/dry-run. Never fixes, merges, tags, releases, or rolls the fleet.
 argument-hint: "<target> (dry-run tier plan) | <target> --run (drive dev bot) | --level QA-N | --retest #NN | [--help]"
 disable-model-invocation: true
-allowed-tools: Read Glob Grep Skill ToolSearch Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(python3 scripts/validate_release.py:*) Bash(scripts/run-integration-tests.sh:*) Bash(journalctl:*) Bash(systemctl --user is-active:*) Bash(systemctl --user status:*) Bash(ps:*) Bash(pgrep:*) Bash(kill -TERM:*) Bash(git log:*) Bash(git diff:*) Bash(git rev-parse:*) Bash(git status:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(gh issue create:*) Bash(gh issue comment:*) Bash(gh issue edit:*) Bash(gh label list:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(sort:*) Bash(uniq:*) Bash(awk:*) Bash(sed:*) Bash(ls:*) Bash(cat:*) mcp__telegram__send_message mcp__telegram__get_history mcp__telegram__get_messages mcp__telegram__list_inline_buttons mcp__telegram__press_inline_button mcp__telegram__reply_to_message mcp__telegram__send_voice mcp__telegram__send_file mcp__telegram__get_me
+allowed-tools: Read Glob Grep Skill ToolSearch Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(python3 scripts/validate_release.py:*) Bash(scripts/run-integration-tests.sh:*) Bash(journalctl:*) Bash(systemctl --user is-active:*) Bash(systemctl --user status:*) Bash(systemctl --user show:*) Bash(systemctl --user restart untether-dev) Bash(ps:*) Bash(pgrep:*) Bash(kill -TERM:*) Bash(git log:*) Bash(git diff:*) Bash(git rev-parse:*) Bash(git status:*) Bash(git -C /home/nathan/untether rev-parse:*) Bash(git -C /home/nathan/untether status:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(gh issue create:*) Bash(gh issue comment:*) Bash(gh issue edit:*) Bash(gh label list:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(sort:*) Bash(uniq:*) Bash(awk:*) Bash(sed:*) Bash(ls:*) Bash(cat:*) mcp__telegram__send_message mcp__telegram__get_history mcp__telegram__get_messages mcp__telegram__list_inline_buttons mcp__telegram__press_inline_button mcp__telegram__reply_to_message mcp__telegram__send_voice mcp__telegram__send_file mcp__telegram__get_me
 ---
 
 You are handling `/qa`. `/qa` is Untether's **validation** stage — it answers one
@@ -28,7 +28,8 @@ re-litigates them. Key points for `/qa`:
   `/debug`→`/fix`.
 - **Dev/staging separation.** Drive `@untether_dev_bot` (`untether-dev.service`)
   **only**. Never `@hetz_lba1_bot` (staging), never a fleet/production target.
-  Never `systemctl restart` from inside this session.
+  Never restart staging (`untether.service`), or whichever Untether service hosts
+  this session. Restarting `untether-dev` to load the target commit is part of Q-4.
 - **Confirm-gated + idempotent.** Findings are confirm-gated (surface the drafted
   `gh issue create`, de-dupe open **and** closed first); a re-invoked `/qa` must
   not double-file or double-write the marker.
@@ -64,7 +65,7 @@ rules the command obeys:
 
 | Level | Target shape | Checks |
 |---|---|---|
-| **QA-0** | docs / command-docs | link/path/consistency checks (the concerns of the unwired context-drift hooks) — no code run |
+| **QA-0** | docs / command-docs | link/path/consistency checks (per `.claude/rules/context-quality.md`) — no code run |
 | **QA-1** | small code/config | `uv run pytest tests/test_<area>.py` + import/smoke + `ruff check` |
 | **QA-2** | feature/module exercisable safely | full `uv run pytest` + coverage + local dry-run + structlog inspection |
 | **QA-3** | multi-component / transport / lifecycle / hot-reload / watchdog | **integration tiers via Telegram MCP** + `journalctl` signature review + `ps`/FD/zombie checks |
@@ -100,7 +101,8 @@ chosen level + tiers.
 
 ### Q-2. Run the local checks (always safe)
 
-Run the level's local checks first — these never touch the bot:
+Run the level's local checks first — these never touch the bot. For QA-3+, run them on the commit Q-4 will
+drive (the results must describe one commit), and name it in the Q-7 report:
 
 ```bash
 uv run pytest tests/test_<area>.py -x      # QA-1+
@@ -123,13 +125,26 @@ This is the default output of `/qa <target>` — it touches nothing.
 
 Under `--run` (and, under Untether-mode, an explicit text confirmation):
 
+- **Load the target commit.** The dev bot runs the editable install in
+  `/home/nathan/untether` and only picks up code on a restart. Run each on its own:
+
+  ```bash
+  git -C /home/nathan/untether rev-parse HEAD      # must be the target commit; note it as <QA_SHA>
+  git -C /home/nathan/untether status --porcelain -- src pyproject.toml uv.lock   # must print nothing
+  grep untether-dev.service /proc/self/cgroup   # must print nothing (dev bot doesn't host this session)
+  systemctl --user restart untether-dev
+  systemctl --user is-active untether-dev       # must print active
+  systemctl --user show untether-dev -p ActiveEnterTimestamp   # note it; update the note if a tier restarts the bot
+  ```
+
+  Any check fails → STOP and report; never switch or clean that checkout yourself.
 - Re-assert the allowlist (Q-guardrail 2) — `get_me`, prove dev bot, fail closed
   otherwise.
 - Execute the planned script within the bounds (guardrail 3): tag every message
   `qa-<stamp>-<n>`, pace per-chat, cap volume/retries/runtime.
 - After each tier, read back via `get_history`, verify expected content, and
   capture command/response/timestamp as evidence.
-- Post-drive: `journalctl … | grep -E "WARNING|ERROR"` + zombie/FD sweep.
+- Post-drive: `journalctl … | grep -E '\[(warning|error|critical) *\]'` + zombie/FD sweep.
 
 ### Q-5. File capped findings (confirm-gated)
 
@@ -142,13 +157,15 @@ for a tap. Route repair to `/debug`→`/fix`.
 ### Q-6. Attestation marker (QA-4, on green only — SHA-bound)
 
 On a green release-gating tier run, write the marker via the script (never by
-hand), binding the exact commit SHA:
+hand), binding the commit the dev bot ran (`<QA_SHA>` from Q-4). First repeat the
+two git checks from Q-4: if HEAD is no longer `<QA_SHA>`, or there are uncommitted
+source changes, write no marker; re-run the tiers on the new commit. The same applies if
+`ActiveEnterTimestamp` isn't the one you noted: someone else restarted the bot mid-run.
 
 ```bash
-HEAD_SHA=$(git rev-parse HEAD)
 scripts/run-integration-tests.sh <VERSION> --manual \
   --tiers "<the tiers actually run>" \
-  --head-sha "${HEAD_SHA}" \
+  --head-sha "<QA_SHA>" \
   --notes "green on @untether_dev_bot; run-id qa-<stamp>"
 ```
 
@@ -178,8 +195,10 @@ the hand-off:
   (fail closed).
 - No unbounded message volume; no untagged test messages.
 - No fixing code, merging, tagging, releasing, or running `fleet-rollout.sh`.
-- No restarting staging (or dev) to "reset" state mid-run.
-- No hand-writing the attestation marker; no marker on a non-green run.
+- No restarting staging, and no restarting dev to "reset" state mid-run unless the
+  test row calls for it.
+- No hand-writing the attestation marker; no marker on a non-green run or
+  for a commit the dev bot didn't run.
 - No uncapped findings dump — ≤5/run, de-duped, real labels.
 
 `--help` prints the level table + guardrails, then stops.

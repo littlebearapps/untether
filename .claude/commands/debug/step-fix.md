@@ -31,7 +31,7 @@ PR squash-merged to `master` (by Nathan, or by `/pr-main --merge` on his
 explicit go) → auto-tag → release.yml publishes to PyPI. Nathan's approval IS
 the release gate.
 
-## The 7-step implementation checklist
+## The implementation checklist
 
 ### 1. Branch off `dev`
 
@@ -74,7 +74,7 @@ patterns. Coverage threshold is 80%.
 ### 4. Run full suite + lint + format
 
 ```bash
-uv run pytest               # full suite (~5.7k tests; count in docs/reference/test-catalog.md)
+uv run pytest               # full suite (test count in docs/reference/test-catalog.md)
 uv run ruff check src/ tests/      # lint
 uv run ruff format src/ tests/   # format — CI checks formatting
 ```
@@ -149,8 +149,8 @@ EOF
 )"
 ```
 
-Do **not** close the issue. Nathan or a follow-up automation closes after
-verification.
+Do **not** close the issue yet: it closes once the fix is merged and live-verified
+(`.claude/rules/release-discipline.md`).
 
 ## When to use `Co-Authored-By: Claude`
 
@@ -161,7 +161,7 @@ substantive change. Use the heredoc form:
 git commit -m "$(cat <<'EOF'
 fix: <message>
 
-Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
+Co-Authored-By: Claude <model> <noreply@anthropic.com>
 EOF
 )"
 ```

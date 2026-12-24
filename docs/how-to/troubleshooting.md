@@ -78,7 +78,7 @@ npm install -g @anthropic-ai/claude-code
 npm install -g opencode-ai@1
 
 # Pi
-npm install -g @mariozechner/pi-coding-agent
+npm install -g @earendil-works/pi-coding-agent
 
 # Antigravity CLI (agy 1.3.1 or newer)
 curl -fsSL https://antigravity.google/cli/install.sh | bash

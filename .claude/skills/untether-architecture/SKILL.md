@@ -258,9 +258,9 @@ Callback data format: `<prefix>:<action>:<id>` (max 64 bytes).
 - `claude_control:deny:<request_id>` — deny control request
 - `claude_control:discuss:<request_id>` — pause & outline plan
 - `claude_control:chat:<request_id>` — let's discuss (holds the request open)
-- `ia:<approve|deny|always>:<request_id>` — engine-neutral approval card (Antigravity's agy gate)
+- `ia:<approve|deny|always|session|stop>:<request_id>` — engine-neutral approval card (Antigravity's agy gate, Codex app-server; `session` / `stop` are Codex's)
 - synthetic post-outline buttons carry a `da:<session_id>` request id; AskUserQuestion options use `aq:opt:<i>:<request_id>` / `aq:other:<request_id>` (#1274)
-- opt-in `[transports.telegram] approval_originator_only` (#388): `claude_control:` / `ia:` / `aq:` / `agy_plan:` taps (and typed AskUserQuestion answers) are accepted only from the user whose message started the run; cron / webhook / `/at` / loop runs have no originator, so any allowed user may answer
+- opt-in `[transports.telegram] approval_originator_only` (#388): `claude_control:` / `ia:` / `aq:` / `agy_plan:` taps (and typed AskUserQuestion answers) are accepted only from the user whose message started the run; cron / webhook / `/at` / loop runs have no originator, so any allowed user may answer — unless `approver_user_ids` is set (#1133), when only those users may answer anything
 
 ## Running tasks
 
@@ -319,6 +319,7 @@ Both crons and webhooks feed into `TriggerDispatcher.dispatch_cron()`/`dispatch_
   Full access or Ask me only from their own `permission_mode` (otherwise Workspace); a gated cron denies every tool off the
   safe list, and a Plan first cron posts the plan with no card.
 - Per-trigger `permission_mode` / `model` / `reasoning` / `allowed_tools` (crons and webhooks alike, one builder: `dispatcher.build_run_context`, #1122) apply to that run only (`_apply_trigger_overrides`).
+- Per-trigger `max_runs_per_day` and `quiet_hours` are checked before dispatch (`triggers/caps.py`, #1568), so a trigger that didn't run may have been skipped on purpose.
 - Each trigger run gets a `run_id`; the engine sees `UNTETHER_RUN_ID` / `UNTETHER_TRIGGER` (#1120). A webhook whose announce failed is not recorded as fired (#1123).
 
 ### Loop mode (`loop_scheduler.py`)

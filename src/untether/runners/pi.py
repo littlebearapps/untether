@@ -933,5 +933,5 @@ BACKEND = EngineBackend(
     id="pi",
     build_runner=build_runner,
     cli_cmd="pi",
-    install_cmd="npm install -g @mariozechner/pi-coding-agent",
+    install_cmd="npm install -g @earendil-works/pi-coding-agent",
 )
