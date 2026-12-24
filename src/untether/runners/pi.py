@@ -48,10 +48,10 @@ logger = get_logger(__name__)
 ENGINE: EngineId = "pi"
 
 _RESUME_RE = re.compile(r"(?im)^\s*`?pi\s+--session\s+(?P<token>.+?)`?\s*$")
-# Pi's own message, in the first bytes of a line too long to read (#907).
-_LONG_ANSWER_RE = re.compile(
+# A message by someone else, in the first bytes of a line too long to read (#907).
+_LONG_NOT_ANSWER_RE = re.compile(
     rb'\s*\{\s*"type"\s*:\s*"message_end"\s*,\s*"message"\s*:\s*\{'
-    rb'\s*"role"\s*:\s*"assistant"'
+    rb'\s*"role"\s*:\s*"(?!assistant")'
 )
 
 # #1064: Pi's own session-id grammar (``assertValidSessionId`` in
@@ -773,9 +773,10 @@ class PiRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if line.event_type == "agent_end":
             state.agent_ended = True
             return []
-        if _LONG_ANSWER_RE.match(line):
-            # Pi's own message was the one skipped: an earlier answer must not
-            # pass for this one. A later message or a readable agent_end wins.
+        if line.event_type == "message_end" and not _LONG_NOT_ANSWER_RE.match(line):
+            # Pi's own message was the one skipped, as far as can be told: an
+            # earlier answer must not pass for it. A later message or a
+            # readable agent_end wins.
             state.last_assistant_error = "Pi's last message was too long to read"
         # The only others Untether reads that can be long; the rest
         # (turn_end, message_start, …) repeat them.
