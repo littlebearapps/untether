@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic import BaseModel
 
 from untether.config import ConfigError, read_config
 from untether.settings import (
@@ -1317,3 +1318,62 @@ def test_engine_config_flat_table_alongside_nested_engines(tmp_path: Path) -> No
     assert both.engine_config("antigravity", config_path=config_path) == {
         "cmd": "/nested/agy"
     }
+
+
+# #1796: fake token, split so no scanner takes it for a real one.
+_FAKE_TOKEN = "1234567890:" + "AAHnotARealToken" + "NotARealToken123456"
+
+
+def _settings_models() -> list[type[BaseModel]]:
+    found: list[type[BaseModel]] = []
+    todo: list[type] = [BaseModel]
+    while todo:
+        for sub in todo.pop().__subclasses__():
+            todo.append(sub)
+            if sub.__module__ in {"untether.settings", "untether.triggers.settings"}:
+                found.append(sub)
+    return found
+
+
+def test_1796_every_settings_model_hides_input_in_errors() -> None:
+    models = _settings_models()
+    assert {"UntetherSettings", "TelegramTransportSettings", "WebhookConfig"} <= {
+        model.__name__ for model in models
+    }
+    assert [
+        m.__name__ for m in models if not m.model_config.get("hide_input_in_errors")
+    ] == []
+
+
+@pytest.mark.parametrize("loader", ["strict", "cached", "data"])
+@pytest.mark.parametrize(
+    ("table", "names"),
+    [
+        (f'bot_token = "{_FAKE_TOKEN}"', "transports.telegram.chat_id"),
+        (f'bot_tokn = "{_FAKE_TOKEN}"\nchat_id = 1', "transports.telegram.bot_tokn"),
+        (f'bot_token = "x"\nchat_id = "{_FAKE_TOKEN}"', "transports.telegram.chat_id"),
+        (
+            f'bot_token = "{_FAKE_TOKEN}"\nchat_id = 1\nallow_any_user = false',
+            "transports.telegram",
+        ),
+    ],
+)
+def test_1796_validation_error_names_the_setting_not_the_token(
+    tmp_path: Path, loader: str, table: str, names: str
+) -> None:
+    if "allow_any_user" not in table:
+        table += "\nallowed_user_ids = [1]"
+    path = tmp_path / "untether.toml"
+    path.write_text(f"[transports.telegram]\n{table}\n", encoding="utf-8")
+    with pytest.raises(ConfigError) as excinfo:
+        if loader == "strict":
+            load_settings(path)
+        elif loader == "cached":
+            load_settings_if_exists(path)
+        else:
+            validate_settings_data(read_config(path), config_path=path)
+    message = str(excinfo.value)
+    assert names in message
+    assert not any(
+        _FAKE_TOKEN[i : i + 5] in message for i in range(len(_FAKE_TOKEN) - 4)
+    )
