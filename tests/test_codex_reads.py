@@ -393,6 +393,58 @@ def test_multi_bucket_and_single_bucket_fallback() -> None:
     assert single.allowed is None
 
 
+@pytest.mark.parametrize(
+    ("snapshot", "on_credits"),
+    [
+        ({}, False),  # no credit fields at all
+        ({"credits": {"hasCredits": False, "unlimited": False}}, False),
+        ({"credits": {"hasCredits": True, "unlimited": False}}, True),
+        ({"credits": {"hasCredits": False, "unlimited": True}}, True),
+        # A workspace cap stops turns whatever the balance says.
+        (
+            {
+                "credits": {"hasCredits": True, "unlimited": False},
+                "spendControlReached": True,
+            },
+            False,
+        ),
+        (
+            {
+                "credits": {"hasCredits": True, "unlimited": False},
+                "rateLimitReachedType": "workspace_member_usage_limit_reached",
+            },
+            False,
+        ),
+    ],
+)
+def test_1780_footer_says_credits_or_limit_reached(
+    snapshot: dict[str, Any], on_credits: bool
+) -> None:
+    bucket = {
+        "limitId": "codex",
+        "primary": {
+            "usedPercent": 100,
+            "windowDurationMins": 10080,
+            "resetsAt": 1000 + 2 * 86400 + 21 * 3600,
+        },
+        "rateLimitReachedType": "rate_limit_reached",
+        **snapshot,
+    }
+    raw = reads.parse_usage(
+        {"account": {"type": "chatgpt", "planType": "pro"}}, _limits(codex=bucket)
+    )
+    usage = raw.build()
+    assert usage.on_credits is on_credits
+    assert reads.format_usage_footer(usage, always_show=False, now=1000) == [
+        "💳 Codex is using credits — plan usage resets in 2d 21h"
+        if on_credits
+        else "🛑 Codex usage limit reached — resets in 2d 21h"
+    ]
+    # Included usage still allowed: credits on the account change nothing.
+    raw.allowed = True
+    assert raw.build().on_credits is False
+
+
 @pytest.mark.anyio
 async def test_push_merge_null_never_clears(
     tmp_path: Path, supported: list[str]

@@ -590,7 +590,11 @@ def _codex_quota_lines(usage: CodexUsage) -> list[str]:
             " ChatGPT plan quota to show."
         ]
     lines: list[str] = []
-    if usage.allowed is False:
+    if usage.on_credits:
+        lines.append(
+            "💳 Your plan's included usage is used up, so Codex is now using credits."
+        )
+    elif usage.allowed is False:
         reached = _CODEX_REACHED.get(usage.reached_type or "")
         why = f" ({reached})" if reached else ""
         lines.append(f"🛑 Codex is blocking new turns until the limit resets{why}.")

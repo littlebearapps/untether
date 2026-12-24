@@ -249,10 +249,24 @@ class CodexUsage:
     unlimited: bool = False
     credits_balance: str | None = None
     reset_credits: int | None = None
+    spend_capped: bool = False  # spendControlReached
 
     @property
     def reached_type(self) -> str | None:
         return next((b.reached_type for b in self.buckets if b.reached_type), None)
+
+    @property
+    def on_credits(self) -> bool:
+        """#1780: ``allowed`` covers the plan's *included* usage only. With it
+        used up, turns go on against credits unless a workspace cap stops them."""
+        return (
+            self.allowed is False
+            and (self.has_credits or self.unlimited)
+            and not self.spend_capped
+            and all(
+                b.reached_type in (None, "rate_limit_reached") for b in self.buckets
+            )
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,6 +391,9 @@ class _UsageRaw:
             unlimited=credits.get("unlimited") is True,
             credits_balance=_str(credits.get("balance")),
             reset_credits=self.reset_credits,
+            spend_capped=any(
+                s.get("spendControlReached") is True for s in self.snapshots.values()
+            ),
         )
 
 
@@ -831,14 +848,19 @@ def format_usage_footer(
 ) -> list[str]:
     """Plain-text footer lines from a cached read (never a fetch).
 
-    Blocked (``ordinaryUsageAllowed`` false) → one 🛑 line with the reset.
+    Included usage used up (``ordinaryUsageAllowed`` false) → one line with the
+    reset: 💳 while Codex runs on credits (#1780), else 🛑.
     *always_show* → a compact ``⚡ 7d: 8%`` line per bucket. Otherwise only
     buckets with a window at 70 % or more (⚠️ from 90 %)."""
     if usage.auth_kind not in (None, "chatgpt"):
         return []
     if usage.allowed is False:
         resets = limit_resets_at(usage)
-        reset = f" — resets in {time_until(resets, now)}" if resets else ""
+        left = time_until(resets, now) if resets else None
+        if usage.on_credits:
+            reset = f" — plan usage resets in {left}" if left else ""
+            return [f"\U0001f4b3 Codex is using credits{reset}"]
+        reset = f" — resets in {left}" if left else ""
         return [f"\U0001f6d1 Codex usage limit reached{reset}"]
     many = len(usage.buckets) > 1
     lines: list[str] = []
