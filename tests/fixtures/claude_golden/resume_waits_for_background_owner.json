@@ -10,11 +10,12 @@
  "steps": [
   {
    "logs": [
+    "debug handle.incoming_text +[logger_name,text,user_msg_id]",
     "debug progress.sent +[channel_id,logger_name,message_id]",
     "debug runner.start_prompt engine=\"claude\" +[logger_name,prompt_preview]",
     "debug transport.send_message +[channel_id,logger_name,rendered,reply_to_message_id]",
     "info claude.post_result_idle.task_started session_id=null +[logger_name,poll_interval_s,timeout_s]",
-    "info handle.incoming +[channel_id,logger_name,resume,text,user_msg_id]",
+    "info handle.incoming +[channel_id,logger_name,resume,text_len,user_msg_id]",
     "info preamble.applied source=\"default\" +[logger_name,preamble_len]",
     "info runner.start engine=\"claude\" +[args,logger_name,prompt_len,resume]",
     "info subprocess.spawn +[args,cmd,logger_name,pid,use_control_channel]",
@@ -678,7 +679,8 @@
   },
   {
    "logs": [
-    "info handle.incoming +[channel_id,logger_name,resume,text,user_msg_id]",
+    "debug handle.incoming_text +[logger_name,text,user_msg_id]",
+    "info handle.incoming +[channel_id,logger_name,resume,text_len,user_msg_id]",
     "info session.handoff_bg_extended engine=\"claude\" session_id=\"golden-session-1\" +[bg_timeout_s,live_bg_count,logger_name]",
     "info session.handoff_wait session_id=\"golden-session-1\" +[live_bg_count,logger_name,timeout_s]",
     "info session.handoff_wait session_id=\"golden-session-1\" +[live_bg_count,logger_name,timeout_s]",

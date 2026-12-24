@@ -1013,6 +1013,14 @@ class JsonlSubprocessRunner(BaseRunner):
             return f" {prompt}"
         return prompt
 
+    @staticmethod
+    def _logged_args(args: list[str], prompt: str) -> list[str]:
+        """#1782: argv for the log. A runner that passes the prompt in argv
+        puts it last (bare or as ``--flag=<prompt>``); it never reaches INFO."""
+        if prompt and args and args[-1].endswith(prompt):
+            return [*args[:-1], args[-1].removesuffix(prompt) + "<prompt redacted>"]
+        return args
+
     def decode_jsonl(self, *, line: bytes) -> Any | None:
         text = line.decode("utf-8", errors="replace")
         try:
@@ -2067,6 +2075,7 @@ class JsonlSubprocessRunner(BaseRunner):
         tag = self.tag()
         logger = self.get_logger()
         cmd = [self.command(), *self.build_args(prompt, resume, state=state)]
+        logged_args = self._logged_args(cmd[1:], prompt)
         payload = self.stdin_payload(prompt, resume, state=state)
         # #1120: after env() so agy's own gate-key handling runs first.
         env = apply_run_env(self.env(state=state), get_run_context())
@@ -2075,7 +2084,7 @@ class JsonlSubprocessRunner(BaseRunner):
             engine=self.engine,
             resume=resume.value if resume else None,
             prompt_len=len(prompt),
-            args=cmd[1:],
+            args=logged_args,
         )
         # #205: prompt content may carry credentials/PII; keep at DEBUG so it
         # only surfaces with explicit operator opt-in.
@@ -2127,7 +2136,7 @@ class JsonlSubprocessRunner(BaseRunner):
             logger.info(
                 "subprocess.spawn",
                 cmd=cmd[0] if cmd else None,
-                args=cmd[1:],
+                args=logged_args,
                 pid=proc.pid,
             )
 

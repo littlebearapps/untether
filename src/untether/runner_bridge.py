@@ -8164,6 +8164,12 @@ async def handle_message(
         channel_id=incoming.channel_id,
         user_msg_id=incoming.message_id,
         resume=resume_token.value if resume_token else None,
+        text_len=len(incoming.text),
+    )
+    # #205 / #1782: a message may carry credentials or personal details.
+    logger.debug(
+        "handle.incoming_text",
+        user_msg_id=incoming.message_id,
         text=incoming.text,
     )
 

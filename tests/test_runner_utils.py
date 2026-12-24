@@ -450,6 +450,33 @@ async def test_runner_start_log_has_no_prompt_content(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("prompt", ["my number is 0400 000 000", "-x 0400 000 000"])
+@pytest.mark.parametrize("form", ["{}", "--prompt={}"])
+async def test_1782_prompt_in_argv_stays_out_of_the_info_log(
+    prompt: str, form: str
+) -> None:
+    from structlog.testing import capture_logs
+
+    class _ArgvPromptRunner(_RunJsonlRunner):
+        def command(self) -> str:
+            return "true"
+
+        def build_args(self, prompt: str, resume: Any, *, state: Any) -> list[str]:
+            _ = resume, state
+            return ["--mode", "json", form.format(self.sanitize_prompt(prompt))]
+
+    with capture_logs() as logs:
+        _ = [evt async for evt in _ArgvPromptRunner().run_impl(prompt, None)]
+
+    by_name = {r["event"]: r for r in logs if r["log_level"] != "debug"}
+    for name in ("runner.start", "subprocess.spawn"):
+        args = by_name[name]["args"]
+        assert args[:2] == ["--mode", "json"]
+        assert args[2].endswith("<prompt redacted>")
+    assert "0400" not in str(list(by_name.values()))
+
+
+@pytest.mark.anyio
 async def test_jsonl_run_impl_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     class _FakeProc:
         def __init__(self) -> None:

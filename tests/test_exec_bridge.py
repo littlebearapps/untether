@@ -265,6 +265,28 @@ async def test_final_notify_sends_loud_final_message() -> None:
 
 
 @pytest.mark.anyio
+async def test_1782_message_text_is_logged_at_debug_only() -> None:
+    with structlog.testing.capture_logs() as logs:
+        await handle_message(
+            ExecBridgeConfig(
+                transport=FakeTransport(),
+                presenter=MarkdownPresenter(),
+                final_notify=True,
+            ),
+            runner=_return_runner(answer="ok"),
+            incoming=IncomingMessage(
+                channel_id=123, message_id=10, text="call 0400 000 000"
+            ),
+            resume_token=None,
+        )
+    (incoming,) = [e for e in logs if e["event"] == "handle.incoming"]
+    assert incoming["text_len"] == len("call 0400 000 000")
+    assert "0400" not in str([e for e in logs if e["log_level"] != "debug"])
+    (text,) = [e for e in logs if e["event"] == "handle.incoming_text"]
+    assert (text["log_level"], text["text"]) == ("debug", "call 0400 000 000")
+
+
+@pytest.mark.anyio
 async def test_823_progress_and_final_calls_carry_message_kind() -> None:
     """#823: the transport calls name their surface, so a failed edit's
     ``telegram.http_error`` / ``benign_rejection`` line says which it was."""
