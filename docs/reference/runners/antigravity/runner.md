@@ -1123,7 +1123,7 @@ exit code and a short redacted `result_error` and stderr excerpt
   an error and the hint `That effort level isn't available for this Antigravity model — pick another in /config →
   Effort, or use a model id without an effort suffix.`
 - A model id that already names its effort (ending `-low`, `-medium`, `-high` …) is passed without `--effort`.
-- The footer shows model · effort · mode, for example `🏷 gemini-3.8-flash · high · workspace`.
+- The footer shows model · effort · mode, for example `🏷 gemini-4-hydrogen · high · workspace`.
 
 Run `agy models` on the host for the model list. Untether never reads agy's settings file to guess a default.
 
@@ -1278,7 +1278,7 @@ lets `--agent` change on a resume.
 
 ```toml
 [antigravity]
-model = "gemini-3.8-flash"     # optional; passed as --model=<id>
+model = "gemini-4-hydrogen"    # optional; passed as --model=<id>
 cmd = "~/.local/bin/agy"       # optional; default: agy on PATH, then ~/.local/bin/agy
 permission_mode = "workspace"  # workspace (default) | ask | plan | full
 approval_timeout_s = 900       # optional; Ask me's approval wait, 60-3000 s, never longer than the plugin's

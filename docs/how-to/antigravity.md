@@ -356,8 +356,8 @@ without questions or steer, and scheduled agy runs are held.
 ## Models and effort
 
 - **Model.** `/model set <id>` sets the chat's model and `/model clear` goes back to agy's default. Run
-  `agy models` on the host for the list of ids (it lists each one with its level as a suffix). An id that ends in its effort (`gemini-3.8-flash-medium`) fixes
-  the level, and Untether passes no `--effort` with it. The same id without the suffix (`gemini-3.8-flash`) lets
+  `agy models` on the host for the list of ids (it lists each one with its level as a suffix). An id that ends in its effort (`gemini-4-hydrogen-medium`) fixes
+  the level, and Untether passes no `--effort` with it. The same id without the suffix (`gemini-4-hydrogen`) lets
   you pick the level in `/config` → **Effort**; with none picked, agy 1.3.4 and newer use the model's default
   level (agy 1.3.1 to 1.3.3 refuse to start, and the run stops with `That model needs an effort level`).
 - **Effort.** `/config` → **Effort** offers the levels agy lists for the chat's model, from Low up to Xhigh or Max
@@ -567,7 +567,7 @@ All five keys are optional.
 === "untether config"
 
     ```sh
-    untether config set antigravity.model "gemini-3.8-flash-medium"
+    untether config set antigravity.model "gemini-4-hydrogen-medium"
     untether config set antigravity.permission_mode "workspace"
     ```
 
@@ -575,7 +575,7 @@ All five keys are optional.
 
     ```toml
     [antigravity]
-    model = "gemini-3.8-flash-medium"  # passed to agy as the model; ids from `agy models`
+    model = "gemini-4-hydrogen-medium"  # passed to agy as the model; ids from `agy models`
     cmd = "~/.local/bin/agy"           # path to agy (default: agy on PATH, then ~/.local/bin/agy)
     permission_mode = "workspace"      # workspace (default) | ask | plan | full
     approval_timeout_s = 900           # Ask me: how long a card waits (60–3000 s)
