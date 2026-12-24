@@ -282,7 +282,9 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
 - **Leaving plan mode (D1).** Codex saves the mode on the thread (P7), so a plain `turn/start` after a plan turn plans
   again. `_PLAN_THREADS` (in memory) marks a thread once it has planned. The next non-plan run on it (the Approve run,
   or any message after `/planmode off`) opens an experimental connection once, sends `collaborationMode {mode:
-  "default"}` (`codex.app_server.plan_mode_reset`, then `thread_settings mode=default`) and unmarks it. A
+  "default"}` (`codex.app_server.plan_mode_reset`, then `thread_settings mode=default`) and unmarks it. Its
+  `reasoning_effort` outranks Codex's config, so with no level set in the chat it carries `config/read`'s
+  `model_reasoning_effort` ([#1790](https://github.com/littlebearapps/untether/issues/1790)); a plan turn sends null. A
   `thread/resume` with no `sandbox` keeps the thread's saved one (the plan turn's `read-only`). So where Full auto would
   omit it, the reset run names Codex's own default: `config/read`'s `sandbox_mode`, else `workspace-write` for a
   trusted project, else `read-only`. A live session on a stable connection can't switch the mode, so a marked thread

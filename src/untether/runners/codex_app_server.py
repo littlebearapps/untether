@@ -657,15 +657,20 @@ def _run_model() -> str | None:
     return None
 
 
+def _config_str(result: Any, key: str) -> str | None:
+    """``config.<key>`` from a config/read result, if it is a non-empty string."""
+    config = result.get("config") if isinstance(result, dict) else None
+    value = config.get(key) if isinstance(config, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
 def _config_model(result: Any) -> str | None:
     """``config.model`` from a config/read result (#1369).
 
     shortcut: with no model in Codex's config a resumed thread stays on its
     saved model (the modelNotFound hint says /new); model/list's
     ``isDefault`` would cover it at one more request."""
-    config = result.get("config") if isinstance(result, dict) else None
-    model = config.get("model") if isinstance(config, dict) else None
-    return model if isinstance(model, str) and model else None
+    return _config_str(result, "model")
 
 
 @dataclass(slots=True)
@@ -683,6 +688,8 @@ class AppServerRunState(CodexRunState):
     # #1369: Codex's configured model (config/read), sent on a resume with no
     # /model override, since a resumed thread otherwise keeps its saved model.
     config_model: str | None = None
+    # #1790: Codex's configured reasoning level (config/read), for the reset.
+    config_effort: str | None = None
     proc: Any = None
     peer: CodexRpcPeer | None = None
     reader: LineReader | None = None
@@ -927,11 +934,16 @@ def _collab_mode(state: AppServerRunState, mode: str) -> dict[str, Any]:
     is required; the effort goes here because the field takes precedence
     over ``turn/start.effort``; ``developer_instructions: None`` = Codex's
     own template for the mode."""
+    effort = state.effort
+    if effort is None and mode == "default":
+        # #1790: it outranks the config too, so null would run (and leave) the
+        # thread on the model's default. Null is right for a plan turn.
+        effort = state.config_effort
     return {
         "mode": mode,
         "settings": {
             "model": state.model,
-            "reasoning_effort": state.effort,
+            "reasoning_effort": effort,
             "developer_instructions": None,
         },
     }
@@ -2339,7 +2351,11 @@ class CodexAppServerRunner(CodexRunner):
                     experimental=state.experimental,
                 )
                 state.outbox.append(("notify", "initialized", {}))
-                if state.check_trust or (resume is not None and not _run_model()):
+                if (
+                    state.check_trust
+                    or state.reset
+                    or (resume is not None and not _run_model())
+                ):
                     state.outbox.append(("request", "config/read", {"cwd": state.cwd}))
                 else:
                     self._open_thread(state, resume)
@@ -2348,6 +2364,7 @@ class CodexAppServerRunner(CodexRunner):
                     self._decide_sandbox(state, msg.result, resume=resume is not None)
                     state.spawn_trust = _trust_view(state.cwd, msg.result)
                 state.config_model = _config_model(msg.result)
+                state.config_effort = _config_str(msg.result, "model_reasoning_effort")
                 self._open_thread(state, resume)
             case "thread/list":
                 listed = cas.decode_result("thread/list", msg.result)
