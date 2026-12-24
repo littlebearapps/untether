@@ -123,6 +123,7 @@ class CodexRpcPeer:
         *,
         handlers: dict[str, Handler] | None = None,
         on_server_request: Callable[[str, dict[str, Any]], Any] | None = None,
+        on_dropped: Callable[[str | None], None] | None = None,
         write_timeout: float = WRITE_TIMEOUT_S,
     ) -> None:
         self._send = send
@@ -130,6 +131,9 @@ class CodexRpcPeer:
         # Sees every server request first; returning DEFER keeps it open for
         # ``reply`` (#963). Anything else: the handler answers it now.
         self.on_server_request = on_server_request
+        # Told the method (None: unreadable) of a notification too long to
+        # read, so the runner knows its state may be incomplete (#907).
+        self.on_dropped = on_dropped
         self._write_timeout = write_timeout
         self._lock = anyio.Lock()
         self._next_id = 1
@@ -272,6 +276,8 @@ class CodexRpcPeer:
             bytes=line.size,
         )
         if "id" not in keys:
+            if self.on_dropped is not None:
+                self.on_dropped(keys.get("method"))
             return None
         error = {"code": INTERNAL_ERROR, "message": "message too long to read"}
         if "method" not in keys:

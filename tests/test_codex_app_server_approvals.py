@@ -18,13 +18,14 @@ import pytest
 from structlog.testing import capture_logs
 
 from tests.test_codex_app_server_runner import THREAD, Fake, _completed, _runner
+from tests.test_codex_app_server_turns import LiveRun, _live_runner
 from untether.interactive.registry import (
     ControlRequestStatus,
     Decision,
     classify_control_request,
     respond,
 )
-from untether.model import ActionEvent
+from untether.model import ActionEvent, CompletedEvent
 from untether.runners import codex_app_server as gate
 from untether.runners import codex_approvals as approvals
 from untether.runners.run_options import EngineRunOptions, apply_run_options
@@ -362,6 +363,129 @@ async def test_subagent_request_card_and_child_item_cached_without_a_row(
     assert not [
         e for e in events if isinstance(e, ActionEvent) and e.action.id == "child-fc"
     ]
+
+
+# --- #907: a file change too long to read is never offered for approval --------
+
+
+def _patch_updated(item_id: str, diff: str) -> dict:
+    return {
+        "method": "item/fileChange/patchUpdated",
+        "params": {
+            "threadId": THREAD,
+            "turnId": "turn-1",
+            "itemId": item_id,
+            "changes": [
+                {"path": "/tmp/repo/a.txt", "kind": {"type": "add"}, "diff": diff}
+            ],
+        },
+    }
+
+
+_LONG_DIFF = "x" * 400_000
+
+
+@pytest.fixture
+def _small_line_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("untether.utils.streams._MAX_LINE_BYTES", 100_000)
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("_small_line_limit")
+@pytest.mark.parametrize(
+    "before",
+    [
+        [_file_item("fc1", diff=_LONG_DIFF)],
+        # The card would have shown the older, smaller change.
+        [_file_item("fc1"), _patch_updated("fc1", _LONG_DIFF)],
+        # A sub-agent's change arrives on the same connection.
+        [_file_item("fc1", thread=SUB_THREAD, diff=_LONG_DIFF)],
+    ],
+)
+async def test_907_file_change_too_long_to_read_is_declined(
+    tmp_path: Path, project: Path, before: list[dict]
+) -> None:
+    fake = Fake(
+        tmp_path,
+        approvals=[
+            {"before": before, "request": _file_request(3, "fc1")},
+            # Still the same turn: nothing says which item was dropped.
+            {"before": [_file_item("fc2")], "request": _file_request(4, "fc2")},
+            # A command shows itself in full, so it still gets a card.
+            {"request": _command_request(5)},
+        ],
+    )
+    with capture_logs() as logs:
+        events = await _drive(fake, ["approve"])
+    for rid in (3, 4):
+        assert _replies(fake, rid) == [{"id": rid, "result": {"decision": "decline"}}]
+    assert _replies(fake, 5) == [{"id": 5, "result": {"decision": "accept"}}]
+    (card,) = _cards(events)
+    assert "curl" in card.action.title
+    rows = [
+        e
+        for e in events
+        if isinstance(e, ActionEvent) and e.action.title == gate._CHANGE_TOO_LARGE_NOTE
+    ]
+    assert len(rows) == 2 and len({r.action.id for r in rows}) == 2
+    names = [e["event"] for e in logs]
+    assert names.count("codex.app_server.approval_unreviewable") == 2
+    assert _completed(events).ok
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("_small_line_limit")
+async def test_907_other_long_events_leave_file_change_cards_alone(
+    tmp_path: Path, project: Path
+) -> None:
+    output = {
+        "method": "item/commandExecution/outputDelta",
+        "params": {"threadId": THREAD, "turnId": "turn-1", "delta": _LONG_DIFF},
+    }
+    fake = Fake(
+        tmp_path,
+        approvals=[
+            {
+                "before": [output, _file_item("fc1")],
+                "request": _file_request(3, "fc1"),
+            }
+        ],
+    )
+    events = await _drive(fake, ["approve"])
+    (card,) = _cards(events)
+    assert "+ hello" in card.action.title
+    assert _replies(fake, 3) == [{"id": 3, "result": {"decision": "accept"}}]
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("_small_line_limit")
+async def test_907_next_turn_shows_file_change_cards_again(
+    tmp_path: Path, project: Path
+) -> None:
+    fake = Fake(
+        tmp_path,
+        approvals=[
+            {
+                "before": [_file_item("fc1", diff=_LONG_DIFF)],
+                "request": _file_request(3, "fc1"),
+            }
+        ],
+        followup={
+            "items": [_file_item("fc2")["params"]["item"]],
+            "approval": _file_request(4, "fc2"),
+        },
+    )
+    run = LiveRun(_live_runner(fake))
+    with apply_run_options(ASK), anyio.fail_after(30):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run.consume)
+            await run.until(lambda e: isinstance(e, CompletedEvent))
+            assert _cards(run.events) == []
+            await gate.start_followup(run.state, "next", command_uuid="f1")
+            await run.until(lambda e: bool(_cards([e])))
+            await run.close()
+    (card,) = _cards(run.events)
+    assert "+ hello" in card.action.title
 
 
 def _state() -> Any:

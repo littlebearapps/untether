@@ -414,9 +414,11 @@ async def test_907_long_server_request_is_refused_not_shown(head: str) -> None:
 @pytest.mark.parametrize("head", ['{"method":"item/completed","params":{', "garbage"])
 async def test_907_long_notification_is_dropped(head: str) -> None:
     sink = Sink()
-    peer = CodexRpcPeer(sink.send)
+    dropped: list[str | None] = []
+    peer = CodexRpcPeer(sink.send, on_dropped=dropped.append)
     with capture_logs() as logs:
         assert await peer.feed(_long(head)) is None
     assert sink.messages == []
     (event,) = [e for e in logs if e["event"] == "codex.rpc.line_too_long"]
     assert event["bytes"] == 11_000_000
+    assert dropped == [None if head == "garbage" else "item/completed"]
