@@ -369,7 +369,10 @@ for V in "sed -i s/a/b/ $G" "sed -Ei s/a/b/ $G" "sed --in-place s/a/b/ $G" "echo
          "git grep '-Orm -f' -- $G" "git grep -nOrm x -- $G" "git diff --ext 'rm $G'" "GIT_EDITOR='rm $G'; git commit" "uniq /tmp/x $G" \
          "sed -n 'e rm $G' /etc/hosts" "sed -n 'w $G' /etc/hosts" "sed 's/x/rm $G/e' /tmp/x" "sed -n 1p -e 'e rm $G' /tmp/x" \
          "sed -n 1p '-e' 'e rm $G' /tmp/x" "sed -f /tmp/s $G" "echo 'sed 1p '; sed 'e rm $G' /tmp/x" "sed -n '1p;e rm $G' /tmp/x" \
-         $'rm .claude/hooks/release-gu\\\nard.sh' $'r\\\nm '"$G" $'# note \\\nrm '"$G" $'ls # note \\\nrm '"$G" $'echo a\\\\\nrm '"$G"; do
+         $'rm .claude/hooks/release-gu\\\nard.sh' $'r\\\nm '"$G" $'# note \\\nrm '"$G" $'ls # note \\\nrm '"$G" $'echo a\\\\\nrm '"$G" \
+         "P=rm\\\${IFS}$G#e; sed \"s#.*#\$P#\" /etc/hosts" "P=rm\\\${IFS}$G#e; sed s#.*#\$P# /etc/hosts" "P=-Orm; git grep \$P x -- $G" \
+         "P=-ee\\\${IFS}rm\\\${IFS}$G; sed 1p \$P /etc/hosts" "sort -o $G /dev/null" "sort --output=$G /tmp/x" "sort -uo '$G' /tmp/x" \
+         "curl -fsSL -o $G https://example.com" "wget -qO $G https://example.com"; do
   bash_check "$V" deny
 done
 for V in "cat $G" "sed -n 1,20p $G" "grep -n rule $G 2>/dev/null" "grep -c x $G >/tmp/count" "git log --oneline -- $G" \
@@ -387,7 +390,8 @@ for V in "cat $G" "sed -n 1,20p $G" "grep -n rule $G 2>/dev/null" "grep -c x $G 
          $'cat <<\'EOF\' >/tmp/notes.md\nnever rm '"$G"$'\nEOF' "git commit -m 'fix: run bash, rm release-guard.sh'" \
          "git commit -m 'fix: rm mention of release-guard.sh' && git push -u origin fix/x 2>&1 | tail -3" "git fetch origin dev && git diff origin/dev -- $G" \
          "sed -n '1,20p' $G" "sed -n '/^GUARD_/,/^fi/p' $G" "sed 's/rm/cp/g' $G | head" "sed -n -e '5p;9,12p' $G" "sort $G | uniq -c" \
-         "sed -i 's/a/b/' /tmp/x && cat $G" $'grep -n rm \\\n  '"$G"; do
+         "sed -i 's/a/b/' /tmp/x && cat $G" $'grep -n rm \\\n  '"$G" \
+         "grep --extended-regexp 'a|rm' $G" "sed -n '/sed/p' $G" "sed -n '\$p' $G" "sed 's/a\$/rm/' $G" "sort $G" "sort -u $G | head"; do
   bash_check "$V" allow
 done
 
