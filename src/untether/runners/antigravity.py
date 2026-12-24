@@ -1466,6 +1466,10 @@ class AntigravityStreamState:
     # DONE + empty output + deniable family → verdict unknown until a later
     # step (→ ok) or the result's ``denied_actions`` (→ denied).
     verdict_pending: dict[str, Action] = field(default_factory=dict)
+    # #1766: ``denied_actions`` covers agy's whole process and lists an action
+    # once, so a warm turn needs a refused step of its own to repeat one.
+    denials_reported: set[str] = field(default_factory=set)
+    refused_tools: set[str] = field(default_factory=set)  # this turn
     # 08 §6 (#975): step_index → monotonic time the background-capable tool
     # went ACTIVE. Cleared on its DONE/ERROR or at the result.
     bg_steps: dict[int, float] = field(default_factory=dict)
@@ -3567,6 +3571,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             del state.tasks[key]  # ended at the last result (``_end_tasks``)
         state.approval_steps.clear()
         state.approval_held.clear()
+        state.refused_tools.clear()
         state.result_seen = False
         state.checkpoint_seen = False
         state.t_spawn = time.monotonic()  # the footer's duration is the turn's
@@ -4186,6 +4191,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 detail={"tool_name": tool_name, "input": params},
             )
         if failed:
+            if err is not None and _PERMISSION_REFUSED in (err.message or ""):
+                state.refused_tools.add(tool_name)
             message = _gate_block_text(
                 err.message if err and err.message else "tool failed"
             )[:_ERROR_MESSAGE_CHARS]
@@ -4931,13 +4938,12 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state: AntigravityStreamState,
         denied: list[agy_schema.DeniedAction],
     ) -> tuple[list[UntetherEvent], list[str]]:
-        """``result.denied_actions`` → ⚠️ rows (the parked step of that tool
-        family, else a standalone row) and the labels for the final text.
+        """This turn's ``result.denied_actions`` → ⚠️ rows (the parked step of
+        that tool family, else a standalone row) and the labels for the final
+        text.
 
         Matching is by tool family (agy gives no step id); with 1.3.1's
         stop-at-first-denial that is exact (02 risks)."""
-        if not denied:
-            return [], []
         out: list[UntetherEvent] = []
         labels: list[str] = []
         actions: list[str] = []
@@ -4952,6 +4958,16 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 for action_id, parked in state.verdict_pending.items()
                 if _in_family(parked.detail.get("tool_name"), family)
             ]
+            if (
+                action in state.denials_reported
+                and not hits
+                and not any(
+                    not family or _in_family(tool, family)
+                    for tool in state.refused_tools
+                )
+            ):
+                continue  # an earlier turn's
+            state.denials_reported.add(action)
             detail = {"denied": True, "denied_action": action}
             for action_id in hits:
                 parked = state.verdict_pending.pop(action_id)
@@ -4976,6 +4992,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 labels.append(label)
             actions.append(action)
             names.append(display)
+        if not actions:
+            return [], []
         logger.info(
             "antigravity.denied_actions",
             actions=actions,
@@ -5246,6 +5264,9 @@ def _kept_shell_agent(state: AntigravityStreamState, labels: list[str]) -> bool:
     return any(arg.startswith("--agent=") for arg in state.argv or ())
 
 
+# agy's error on a tool its own permission policy refused (agy 1.6.3; older
+# versions end the step DONE with no output).
+_PERMISSION_REFUSED = "permission check failed"
 # agy's error on a tool its PreToolUse hook denied (E2, agy 1.3.3).
 _HOOK_DENIED_PREFIX = "tool call denied by pre-tool hook:"
 

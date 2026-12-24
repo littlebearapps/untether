@@ -410,13 +410,15 @@ def test_build_runner_reads_live_sessions(tmp_path: Path) -> None:
 # ── translate: turn segmentation and per-turn state (no subprocess) ─────────
 
 
-def _replay_warm() -> tuple[list[Any], AntigravityStreamState]:
+def _replay_warm(
+    fixture: str = "warm_two_turns",
+) -> tuple[list[Any], AntigravityStreamState]:
     runner = AntigravityRunner(antigravity_cmd="agy")
     state = runner.new_state("ONE", None)
     state.warm = True
     runner.start_run("ONE", None, state=state)
     events: list[Any] = []
-    for line in (FIXTURES / "warm_two_turns.jsonl").read_text().splitlines():
+    for line in (FIXTURES / f"{fixture}.jsonl").read_text().splitlines():
         events.extend(
             runner.translate(
                 schema.decode_event(line), state=state, resume=None, found_session=None
@@ -444,6 +446,59 @@ def test_per_turn_answer_and_usage_reset() -> None:
         "reasoning_tokens": 0,
     }
     assert state.warm_turns == 2 and state.warm_turn_open is False
+
+
+def test_blocked_notice_only_on_the_turn_that_was_blocked_1766() -> None:
+    """agy 1.6.3's ``denied_actions`` covers the process, each action once:
+    turns 1, 3 and 5 are blocked (3 on an action turn 1 already listed)."""
+    with structlog.testing.capture_logs() as logs:
+        events, _state = _replay_warm("warm_denied")
+    ends = [
+        e
+        for e in events
+        if isinstance(e, CompletedEvent)
+        or (isinstance(e, TurnEvent) and e.phase == "completed")
+    ]
+    assert ["was blocked from" in (e.answer or "") for e in ends] == [
+        True,
+        False,
+        True,
+        False,
+        True,
+    ]
+    assert ends[1].answer == "PLUM\n"
+    rows = [
+        e.action.title
+        for e in events
+        if isinstance(e, ActionEvent) and e.action.detail.get("denied")
+    ]
+    assert len(rows) == 4  # turn 5: a read and a write
+    denied = [r["actions"] for r in logs if r["event"] == "antigravity.denied_actions"]
+    assert denied == [["write_file"], ["write_file"], ["write_file", "read_file"]]
+
+
+def test_a_plain_tool_error_is_not_a_repeat_denial_1766() -> None:
+    state = AntigravityRunner(antigravity_cmd="agy").new_state("x", None)
+    runner = AntigravityRunner(antigravity_cmd="agy")
+    listed = [schema.DeniedAction(action="read_file", display_name="ReadFile")]
+    assert runner._resolve_denials(state, listed)[1]
+    step = {
+        "event": "step_update",
+        "step_update": {
+            "step_index": 9,
+            "state": "ERROR",
+            "step_type": "tool",
+            "tool_name": "read_file",
+            "tool_info": {"error": {"type": "TOOL_ERROR", "message": "no such file"}},
+        },
+    }
+    runner.translate(
+        schema.decode_event(json.dumps(step)),
+        state=state,
+        resume=None,
+        found_session=None,
+    )
+    assert runner._resolve_denials(state, listed) == ([], [])
 
 
 def test_step_index_keeps_counting() -> None:

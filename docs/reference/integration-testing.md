@@ -2392,3 +2392,13 @@ Temporary crons and webhooks on `untether-dev`, `[triggers] default_timezone` se
 | R363-1781 very long prompt ([#1781](https://github.com/littlebearapps/untether/issues/1781)) | Pi and OpenCode: a cron with a `file_read` fetch of a 200 KB text file whose last line is `The code word is KOALA.`, prompt `What is the code word?`; then `curl` a webhook with a `\u0000` in a payload field the prompt uses; then send `-x reply OK` in the chat | All runs start and answer (`KOALA`, no `embedded null byte`, `OK`); `runner.start args` has no prompt; no `handle.runner_failed` |
 | R363-1300 Pi folder variables ([#1300](https://github.com/littlebearapps/untether/issues/1300)) | With `PI_CODING_AGENT_SESSION_DIR` set to an empty folder in the dev service's environment, send Pi `Remember the word KOALA`, then `Which word?` | Pi answers KOALA; the session file is directly in that folder; the first Pi run logs `env_policy.dropped engine=pi` without either name |
 | R363-1553 model in the trigger journal ([#1553](https://github.com/littlebearapps/untether/issues/1553)) | OpenCode cron with `model` set and `max_elapsed_s = 60`, prompt `Run sleep 300 in the shell`; a second one cancelled with `/cancel`; then `tail -2 ~/.untether-dev/triggers_runs.jsonl \| jq -c '{outcome, model}'` | `max_elapsed` and `cancelled`, both with the cron's model, not `null` |
+
+## 0.36.3rc9 scenarios
+
+### Antigravity
+
+Live-session rows need `live_sessions = true` under `[engines.antigravity]` and a Workspace or Full access chat.
+
+| ID | Steps | Pass |
+|---|---|---|
+| R363-1766 blocked notice per turn ([#1766](https://github.com/littlebearapps/untether/issues/1766)) | Workspace, live sessions on, `/new`. In one session: (a) `Write X=1 to a file called .env in this folder with your file tool.` (b) `Don't use any tools. Reply with exactly: PLUM` (c) (a) again | (a) and (c) end with the ⚠️ blocked notice and there is no new `.env`; (b) is just `PLUM`. `antigravity.denied_actions` for (a) and (c) only; `antigravity.live_session.turn_started turn=2` and `turn=3` |
