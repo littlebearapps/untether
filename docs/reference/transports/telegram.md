@@ -217,6 +217,9 @@ message, pointing at the topic’s root service message (`message_id ==
 message_thread_id`). Untether treats those as implicit topic references, not
 explicit replies, so they do not trigger mentions-only mode.
 
+A button tap belongs to the topic its message is in, and uses that topic's project
+([#1753](https://github.com/littlebearapps/untether/issues/1753)).
+
 Commands:
 
 - `/listen` shows the current mode and defaults.

@@ -124,6 +124,10 @@ class CallbackQueryMessage(msgspec.Struct, forbid_unknown_fields=False):
     date: int | None = None
     # #1738: a plan outline replies to its run's progress card.
     reply_to_message: MessageReply | None = None
+    # #1753: the forum topic the button is in. Without ``is_topic_message`` the
+    # thread id is a reply-chain root, not a topic.
+    message_thread_id: int | None = None
+    is_topic_message: bool | None = None
 
 
 class CallbackQuery(msgspec.Struct, forbid_unknown_fields=False):
