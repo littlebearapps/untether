@@ -179,6 +179,10 @@ _AGY_PLAN_ONLY = (
     "<b>{arg}</b> isn't available for Antigravity — use /planmode on / off,"
     " or /config → Permission mode."
 )
+_AGY_USAGE = (
+    "usage: `/planmode`, `/planmode on`, `/planmode off`, `/planmode show`, or"
+    " `/planmode clear`. For Ask me or Full access, use /config → Permission mode."
+)
 
 
 async def _handle_antigravity(ctx: CommandContext, config_path) -> CommandResult:
@@ -281,7 +285,7 @@ async def _handle_antigravity(ctx: CommandContext, config_path) -> CommandResult
             engine=engine,
         )
         return await _describe("override cleared. permission mode: ")
-    return CommandResult(text=PLANMODE_USAGE, notify=True)
+    return CommandResult(text=_AGY_USAGE, notify=True)
 
 
 _CODEX_MODES = {"on": "plan", "plan-auto": "plan-auto"}
