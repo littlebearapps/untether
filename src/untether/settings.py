@@ -50,14 +50,18 @@ def _normalize_project_path(value: str, *, config_path: Path) -> Path:
 
 
 class TelegramTopicsSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     enabled: bool = False
     scope: Literal["auto", "main", "projects", "all"] = "auto"
 
 
 class TelegramFilesSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     max_upload_bytes: ClassVar[int] = 20 * 1024 * 1024
     max_download_bytes: ClassVar[int] = 50 * 1024 * 1024
@@ -139,7 +143,9 @@ class TelegramFilesSettings(BaseModel):
 
 
 class TelegramTransportSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     # #318: fields in this set require a process restart to take effect.
     # Everything else hot-reloads via `TelegramBridgeConfig.update_from()`
@@ -388,17 +394,21 @@ class TelegramTransportSettings(BaseModel):
 class TransportsSettings(BaseModel):
     telegram: TelegramTransportSettings
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
 
 
 class PluginsSettings(BaseModel):
     enabled: list[NonEmptyStr] = Field(default_factory=list)
 
-    model_config = ConfigDict(extra="allow", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="allow", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
 
 class ProjectSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     path: NonEmptyStr
     worktrees_dir: NonEmptyStr = ".worktrees"
@@ -408,7 +418,9 @@ class ProjectSettings(BaseModel):
 
 
 class CostBudgetSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     enabled: bool = False
     max_cost_per_run: float | None = Field(default=None, ge=0)
@@ -439,7 +451,9 @@ class LoopSettings(BaseModel):
     only.
     """
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     enabled: bool = False
     inline_threshold_seconds: int = Field(default=300, ge=0)
@@ -458,14 +472,18 @@ class LoopSettings(BaseModel):
 
 
 class FooterSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     show_api_cost: bool = True
     show_subscription_usage: bool = False
 
 
 class PreambleSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     enabled: bool = True
     text: str | None = None
@@ -476,7 +494,9 @@ class AutoContinueSettings(BaseModel):
     tool results without letting Claude process them.  When detected, Untether
     auto-resumes the session so the user doesn't have to manually continue."""
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     enabled: bool = True
     max_retries: int = Field(default=1, ge=0, le=3)
@@ -523,7 +543,9 @@ class AutoContinueSettings(BaseModel):
 
 
 class WatchdogSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     liveness_timeout: float = Field(default=600.0, ge=60, le=3600)
     stall_auto_kill: bool = False
@@ -743,7 +765,9 @@ class WatchdogSettings(BaseModel):
 
 
 class ProgressSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     verbosity: Literal["compact", "verbose"] = "compact"
     max_actions: int = Field(default=5, ge=0, le=50)
@@ -787,7 +811,9 @@ class SecuritySettings(BaseModel):
     Infisical, …) without forking ``utils/env_policy.py``.
     """
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+    )
 
     env_audit: bool = True
     # #409: user-extensible engine-subprocess env allowlist. Each entry
@@ -832,6 +858,7 @@ class UntetherSettings(BaseSettings):
         env_prefix="UNTETHER__",
         env_nested_delimiter="__",
         str_strip_whitespace=True,
+        hide_input_in_errors=True,
     )
 
     watch_config: bool = False

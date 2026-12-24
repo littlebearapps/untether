@@ -1314,3 +1314,51 @@ def test_engine_config_flat_table_alongside_nested_engines(tmp_path: Path) -> No
     assert both.engine_config("antigravity", config_path=config_path) == {
         "cmd": "/nested/agy"
     }
+
+
+def test_settings_validation_errors_hide_telegram_bot_token(tmp_path: Path) -> None:
+    """#1796: invalid telegram config must not echo the bot token or fragments of it."""
+    token = "1234567890:AAHfakeSecretTokenValueForTesting12345"
+    secret_tail = token.split(":", 1)[1][-12:]
+
+    missing_chat_id = tmp_path / "missing_chat_id.toml"
+    missing_chat_id.write_text(
+        'transport = "telegram"\n\n'
+        "[transports.telegram]\n"
+        f'bot_token = "{token}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings(missing_chat_id)
+    msg = str(exc_info.value)
+    assert "chat_id" in msg
+    assert "1234567890" not in msg
+    assert secret_tail not in msg
+
+    typo_key = tmp_path / "typo_key.toml"
+    typo_key.write_text(
+        'transport = "telegram"\n\n'
+        "[transports.telegram]\n"
+        f'bot_toekn = "{token}"\n'
+        "chat_id = 123\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        load_settings(typo_key)
+    msg = str(exc_info.value)
+    assert "bot_toekn" in msg
+    assert "1234567890" not in msg
+    assert secret_tail not in msg
+
+    with pytest.raises(ConfigError) as exc_info:
+        validate_settings_data(
+            {
+                "transport": "telegram",
+                "transports": {"telegram": {"bot_toekn": token, "chat_id": 123}},
+            },
+            config_path=typo_key,
+        )
+    msg = str(exc_info.value)
+    assert "bot_toekn" in msg
+    assert "1234567890" not in msg
+    assert secret_tail not in msg
