@@ -557,12 +557,25 @@ GUARD_VERBS="${GUARD_DIR_VERBS}"'|(?<![\w-])(?:cp|install|dd|tee|unlink|ln|rsync
 # A segment run by one of these only reads, whatever words it searches for,
 # unless it substitutes another command. Redirects are checked separately.
 GUARD_READER='^\s*(?:[\w./~-]*/)?(?:grep|cat|head|tail|wc|ls|diff)\s(?!.*(?:\$\(|`|[<>]\())'
+# A shell can take its commands from a string, a heredoc or a pipe, behind any
+# wrapper (`flock f bash <<EOF`), and those were blanked above. With a shell in
+# the command, read all of it instead: each string a shell gets starts its own
+# segment, other quotes are dropped, and any write verb counts.
+GUARD_SHELLS='((ba|z|da|a|k|c|tc|fi)?sh|eval|source|ssh|su|xargs|parallel|watch|tmux|screen)'
 GUARD_NAMED=false
 if guard_in "$COMMAND"; then GUARD_NAMED=true; fi
+GUARD_TEXT=${STRUCT_COMMAND//$'\\\n'/ }
+GUARD_SHELL=false
+if grep -qP -- "(?<![\w.-])${GUARD_SHELLS}(?![\w./-])|(?:^|[;&|])\s*\.\s" <<< "$GUARD_TEXT"; then
+  GUARD_SHELL=true
+  GUARD_TEXT=$(printf '%s\n' "${COMMAND//$'\\\n'/ }" | \
+    sed -E "s/((^|[^[:alnum:]_.-])${GUARD_SHELLS}([[:space:]][^\"';|&]*)?)[\"']/\\1;/g" | \
+    tr -d "\"'\\\\")
+fi
 if [ "$GUARD_NAMED" = true ] || ours_in "$COMMAND" "$GUARD_DIR_RE"; then
   while IFS= read -r SEG; do
     printf '%s' "$SEG" | grep -qP -- "$GUARD_READER" && continue
-    if { guard_in "$SEG" || { [ "$GUARD_NAMED" = true ] && printf '%s' "$SEG" | grep -qP '\$|""'; }; } && \
+    if { guard_in "$SEG" || { [ "$GUARD_NAMED" = true ] && { [ "$GUARD_SHELL" = true ] || printf '%s' "$SEG" | grep -qP '\$|""'; }; }; } && \
        printf '%s' "$SEG" | grep -qP -- "$GUARD_VERBS"; then
       BLOCKED=true
       REASON="$SETTINGS_REASON"
@@ -570,17 +583,9 @@ if [ "$GUARD_NAMED" = true ] || ours_in "$COMMAND" "$GUARD_DIR_RE"; then
       BLOCKED=true
       REASON="$SETTINGS_REASON"
     fi
-  done < <(printf '%s\n' "${STRUCT_COMMAND//$'\\\n'/ }" | tr ';&|' '\n\n\n')
-  # A shell behind a wrapper the hook doesn't know (`flock f bash -c '…'`): its
-  # string was blanked above, so look for the write in the raw command.
-  if [ "$GUARD_NAMED" = true ] && \
-     printf '%s' "$STRUCT_COMMAND" | grep -qP -- '(?<![\w.-])(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b|eval\b|ssh(?![\w-])|su\s[^;&|]*-c\b)' && \
-     printf '%s' "$COMMAND" | grep -qP -- "${GUARD_VERBS}|>>?\\|?\\s*\\S*(?:release-guard|help-faq-protect)"; then
-    BLOCKED=true
-    REASON="$SETTINGS_REASON"
-  fi
+  done < <(printf '%s\n' "$GUARD_TEXT" | tr ';&|' '\n\n\n')
   # A redirect into a guard script, or into a target the hook can't read.
-  GUARD_REDIR=$(printf '%s' "$STRUCT_COMMAND" | grep -oP -- '>>?\|?\s*\K\S+' || true)
+  GUARD_REDIR=$(printf '%s' "$GUARD_TEXT" | grep -oP -- '>>?\|?\s*\K\S+' || true)
   if [ "$GUARD_NAMED" = true ] && { guard_in "$GUARD_REDIR" || printf '%s' "$GUARD_REDIR" | grep -qP '\$|""'; }; then
     BLOCKED=true
     REASON="$SETTINGS_REASON"

@@ -36,17 +36,27 @@ deny() {
 TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // ""' 2>/dev/null)
 if [[ "$TOOL_NAME" == *__COMPOSIO_* ]]; then
   TEXTS='def texts: .. | strings | ., (fromjson? | select(type == "object" or type == "array") | texts); .tool_input // {} | texts'
-  C_TEXT=$(jq -r "$TEXTS" <<< "$INPUT")
+  # \x1f keeps the strings apart, so `git` in one never meets `push` in the next.
+  C_TEXT=$(jq -rj "$TEXTS"' | . + "\u001f"' <<< "$INPUT")
   # Slugs and endpoints are single words; a search query or an email body isn't.
   C_WORDS=$(jq -r "$TEXTS"' | select(test("^\\s*\\S+\\s*$"))' <<< "$INPUT")
   C_TOOLS="$TOOL_NAME $C_WORDS"  # a batch can call the proxy or the remote shell
   C_TOOLS=${C_TOOLS^^}
   SLUG_RE='github_(?!get_|list_|search_)\w*(merge|release|ref(erence)?s?|tag|pull_request|file|contents|commit|graphql)'
-  ENDPOINT_RE='/(pulls/\d+(?!\w)|merges|releases|git/(refs|tags)|contents/)|(^|/)graphql\b'
-  SHELL_RE='\bgit\b[\s\S]{0,200}?\bpush\b|\bgh\b[\s\S]{0,200}?\b(pr|api|release|workflow|alias)\b'
+  ENDPOINT_RE='/(pulls/\d+(?!\w)|merges|releases|git/(refs|tags)|contents/)|(^|[/\x1f])graphql\b'
+  # The subcommand itself: only options (each with at most one value) or a
+  # $VAR may come before it, in shell or argv-list form.
+  SEP='[\s"'"'"',\\\[\]()]+'
+  WORD='[^\s"'"'"',\x1f]*'
+  VALUE="(?:\"[^\"\x1f]*\"|'[^'\x1f]*'|[^\s\"',\x1f-]${WORD})"
+  OPTS="${SEP}(?:(?:-${WORD}(?:${VALUE})?|\\\$${WORD})${SEP}(?:${VALUE}${SEP})?)*?"
+  SHELL_RE="\\bgit\\b${OPTS}push\\b|\\bgh\\b${OPTS}(?:pr|api|release|workflow|alias)\\b"
   if grep -qPi "^\s*${SLUG_RE}" <<< "$C_WORDS" || \
      { [[ "$C_TOOLS" == *COMPOSIO_PROXY_* ]] && grep -qPi "$ENDPOINT_RE" <<< "$C_WORDS"; } || \
-     { [[ "$C_TOOLS" == *COMPOSIO_REMOTE_* ]] && grep -qzPi "\b${SLUG_RE}|${ENDPOINT_RE}|${SHELL_RE}" <<< "$C_TEXT"; }; then
+     { [[ "$C_TOOLS" == *COMPOSIO_REMOTE_* ]] && {
+       grep -qzPi "\b${SLUG_RE}|${ENDPOINT_RE}|${SHELL_RE}" <<< "$C_TEXT" ||
+       # argv split over fields: ["git", "push"]
+       grep -qzPi "${SHELL_RE}" <<< "$C_WORDS"; }; }; then
     deny "🛑 RELEASE GUARD: GitHub pull request, release, ref and file operations through Composio are blocked here.\n\nUse gh instead, so the guard can check the request."
   fi
   echo '{}'
