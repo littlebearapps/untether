@@ -418,10 +418,11 @@ _UNTRUSTED_CONFIG_WARNING_PREFIX = (
 _APPROVAL_DECLINED_NOTE = (
     f"{_WARNING} Codex asked for approval before the run started; declined"
 )
-_CHANGE_TOO_LARGE_NOTE = (
-    f"{_WARNING} Codex asked to edit files, but a change in this turn was too"
-    " large to review; declined"
+_CHANGE_NOT_SHOWN_NOTE = (
+    f"{_WARNING} Codex asked to edit files, but Untether couldn't show the"
+    " change (it may be too large); declined"
 )
+_MAX_FILE_CHANGES = 32  # open fileChange items kept for their cards
 _STOPPED_BY_CARD = (
     "\N{OCTAGONAL SIGN} Stopped: tell Codex what to do differently in your"
     " next message."
@@ -716,9 +717,6 @@ class AppServerRunState(CodexRunState):
     # trigger + declined request kinds (#835 posture).
     cards: approvals.CodexApprovals | None = None
     file_changes: dict[str, list[Any]] = field(default_factory=dict)
-    # #907: a line too long to read may have held (or updated) one of them,
-    # so no file change can be reviewed until this turn ends.
-    file_changes_incomplete: bool = False
     diff_preview: bool | None = None
     # #965: the chat's Ask mode (None = on); off answers questions empty.
     ask_questions: bool | None = None
@@ -1618,9 +1616,17 @@ class CodexAppServerRunner(CodexRunner):
     @staticmethod
     def _on_dropped(state: AppServerRunState, method: str | None) -> None:
         """#907: the peer dropped a notification too long to read. Which item
-        it was for is unknown, so it counts against every file change."""
+        it was for is unknown, so any recorded change may be out of date."""
         if method in (None, "item/started", "item/fileChange/patchUpdated"):
-            state.file_changes_incomplete = True
+            state.file_changes.clear()
+
+    @staticmethod
+    def _can_show(changes: list[Any] | None, grant_root: str | None) -> bool:
+        """#907: whether a file card has something to review. The request
+        itself never carries the change, only its item id."""
+        if not changes:
+            return changes is not None and bool(grant_root)
+        return all(isinstance(c, dict) and c.get("path") for c in changes)
 
     def _approval_card(
         self, msg: ServerRequest, state: AppServerRunState
@@ -1634,9 +1640,13 @@ class CodexAppServerRunner(CodexRunner):
             decline = DECLINE_HANDLERS[msg.method](msg.params)
             state.outbox.append(("reply", msg.id, decline))  # type: ignore[arg-type]
             return []
-        if (
-            isinstance(params, cas.FileChangeApprovalParams)
-            and state.file_changes_incomplete
+        file_changes = (
+            state.file_changes.get(params.item_id)
+            if isinstance(params, cas.FileChangeApprovalParams)
+            else None
+        )
+        if isinstance(params, cas.FileChangeApprovalParams) and not self._can_show(
+            file_changes, params.grant_root
         ):
             # #907: never offer Approve for a change the card can't show.
             logger.warning("codex.app_server.approval_unreviewable", method=msg.method)
@@ -1647,18 +1657,13 @@ class CodexAppServerRunner(CodexRunner):
                 state.factory.action_completed(
                     action_id=f"codex.server_request.{state.server_requests}",
                     kind="warning",
-                    title=_CHANGE_TOO_LARGE_NOTE,
+                    title=_CHANGE_NOT_SHOWN_NOTE,
                     detail={"method": msg.method},
                     ok=True,
                     level="warning",
                 )
             ]
         request_id = approvals.new_request_id()
-        file_changes = (
-            state.file_changes.get(params.item_id)
-            if isinstance(params, cas.FileChangeApprovalParams)
-            else None
-        )
         card = approvals.build_card(
             request_id,
             msg.method,
@@ -1900,17 +1905,19 @@ class CodexAppServerRunner(CodexRunner):
         thread (a sub-agent's request arrives on this connection too). P-B
         (0.171.0): ``item/started`` comes ~5 ms before the request."""
         if isinstance(params, cas.PatchUpdatedParams):
-            state.file_changes[params.item_id] = list(params.changes)
-            return
-        item = params.item if isinstance(params, cas.ItemParams) else {}
-        item_id = item.get("id")
-        if item.get("type") != "fileChange" or not isinstance(item_id, str):
-            return
-        if method == "item/completed":
-            state.file_changes.pop(item_id, None)
+            item_id, changes = params.item_id, list(params.changes)
         else:
-            changes = item.get("changes")
-            state.file_changes[item_id] = changes if isinstance(changes, list) else []
+            item = params.item if isinstance(params, cas.ItemParams) else {}
+            item_id, changes = item.get("id"), item.get("changes")
+            if item.get("type") != "fileChange" or not isinstance(item_id, str):
+                return
+        state.file_changes.pop(item_id, None)
+        if method != "item/completed" and isinstance(changes, list):
+            state.file_changes[item_id] = changes
+            # Not cleared per turn: a sub-agent's item can outlive the main
+            # turn (#907). An evicted one is declined, never shown empty.
+            if len(state.file_changes) > _MAX_FILE_CHANGES:
+                del state.file_changes[next(iter(state.file_changes))]
 
     def _warning_rows(
         self, state: AppServerRunState, method: str, text: str
@@ -3021,8 +3028,6 @@ class CodexAppServerRunner(CodexRunner):
             return []
         state.saw_result = True  # sub-agent turns are filtered out upstream
         cards = self._retire_cards(state, turn.id)  # #963: none keep buttons
-        state.file_changes.clear()  # §16 item 5: per turn, bounded
-        state.file_changes_incomplete = False
         state.live_wakeups.clear()
         if state.live_mode and state.completed_turns:
             return [*cards, *self._later_turn_completed(turn, state)]

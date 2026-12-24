@@ -385,6 +385,14 @@ def _patch_updated(item_id: str, diff: str) -> dict:
 _LONG_DIFF = "x" * 400_000
 
 
+def _declined_rows(events: list[Any]) -> list[ActionEvent]:
+    return [
+        e
+        for e in events
+        if isinstance(e, ActionEvent) and e.action.title == gate._CHANGE_NOT_SHOWN_NOTE
+    ]
+
+
 @pytest.fixture
 def _small_line_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("untether.utils.streams._MAX_LINE_BYTES", 100_000)
@@ -409,28 +417,92 @@ async def test_907_file_change_too_long_to_read_is_declined(
         tmp_path,
         approvals=[
             {"before": before, "request": _file_request(3, "fc1")},
-            # Still the same turn: nothing says which item was dropped.
+            # A later change is recorded in full, so its card is right.
             {"before": [_file_item("fc2")], "request": _file_request(4, "fc2")},
             # A command shows itself in full, so it still gets a card.
             {"request": _command_request(5)},
         ],
     )
     with capture_logs() as logs:
-        events = await _drive(fake, ["approve"])
-    for rid in (3, 4):
-        assert _replies(fake, rid) == [{"id": rid, "result": {"decision": "decline"}}]
-    assert _replies(fake, 5) == [{"id": 5, "result": {"decision": "accept"}}]
-    (card,) = _cards(events)
-    assert "curl" in card.action.title
-    rows = [
-        e
-        for e in events
-        if isinstance(e, ActionEvent) and e.action.title == gate._CHANGE_TOO_LARGE_NOTE
-    ]
-    assert len(rows) == 2 and len({r.action.id for r in rows}) == 2
+        events = await _drive(fake, ["approve", "approve"])
+    assert _replies(fake, 3) == [{"id": 3, "result": {"decision": "decline"}}]
+    for rid in (4, 5):
+        assert _replies(fake, rid) == [{"id": rid, "result": {"decision": "accept"}}]
+    file_card, command_card = _cards(events)
+    assert "+ hello" in file_card.action.title
+    assert "curl" in command_card.action.title
+    assert len(_declined_rows(events)) == 1
     names = [e["event"] for e in logs]
-    assert names.count("codex.app_server.approval_unreviewable") == 2
+    assert names.count("codex.app_server.approval_unreviewable") == 1
     assert _completed(events).ok
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("_small_line_limit")
+async def test_907_long_event_drops_every_change_recorded_before_it(
+    tmp_path: Path, project: Path
+) -> None:
+    # Nothing says which item the long update was for: it may be fc1's.
+    fake = Fake(
+        tmp_path,
+        approvals=[
+            {
+                "before": [
+                    _file_item("fc1"),
+                    _file_item("fc2"),
+                    _patch_updated("fc2", _LONG_DIFF),
+                ],
+                "request": _file_request(3, "fc1"),
+            }
+        ],
+    )
+    events = await _drive(fake, [])
+    assert _cards(events) == []
+    assert _replies(fake, 3) == [{"id": 3, "result": {"decision": "decline"}}]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("grant_root", [None, "/tmp/repo"])
+async def test_907_request_with_no_recorded_change_is_declined(
+    tmp_path: Path, project: Path, grant_root: str | None
+) -> None:
+    request = _file_request(3, "never-started")
+    request["params"]["grantRoot"] = grant_root
+    fake = Fake(tmp_path, approvals=[{"request": request}])
+    events = await _drive(fake, [])
+    assert _cards(events) == []
+    assert len(_declined_rows(events)) == 1
+    assert _replies(fake, 3) == [{"id": 3, "result": {"decision": "decline"}}]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("changes", "grant_root", "shown"),
+    [
+        ([], "/tmp/repo/out", True),  # the folder is what it asks for
+        ([], None, False),
+        (["?"], "/tmp/repo/out", False),  # a change the card would skip
+        (None, "/tmp/repo/out", False),
+    ],
+)
+async def test_907_item_without_changes_needs_a_folder_to_show(
+    tmp_path: Path,
+    project: Path,
+    changes: list | None,
+    grant_root: str | None,
+    shown: bool,
+) -> None:
+    item = _file_item("fc1")
+    item["params"]["item"]["changes"] = changes
+    request = _file_request(3, "fc1")
+    request["params"]["grantRoot"] = grant_root
+    fake = Fake(tmp_path, approvals=[{"before": [item], "request": request}])
+    events = await _drive(fake, ["approve"])
+    assert [("Asks to write under" in c.action.title) for c in _cards(events)] == (
+        [True] if shown else []
+    )
+    decision = "accept" if shown else "decline"
+    assert _replies(fake, 3) == [{"id": 3, "result": {"decision": decision}}]
 
 
 @pytest.mark.anyio
@@ -459,33 +531,39 @@ async def test_907_other_long_events_leave_file_change_cards_alone(
 
 @pytest.mark.anyio
 @pytest.mark.usefixtures("_small_line_limit")
-async def test_907_next_turn_shows_file_change_cards_again(
-    tmp_path: Path, project: Path
+@pytest.mark.parametrize("diff", ["hello\n", _LONG_DIFF], ids=["ordinary", "too long"])
+async def test_907_subagent_change_outlives_the_main_turn(
+    tmp_path: Path, project: Path, diff: str
 ) -> None:
     fake = Fake(
         tmp_path,
-        approvals=[
-            {
-                "before": [_file_item("fc1", diff=_LONG_DIFF)],
-                "request": _file_request(3, "fc1"),
-            }
-        ],
-        followup={
-            "items": [_file_item("fc2")["params"]["item"]],
-            "approval": _file_request(4, "fc2"),
-        },
+        notifications=[_file_item("child", thread=SUB_THREAD, diff=diff)],
+        followup={"approval": _file_request(4, "child", thread=SUB_THREAD)},
     )
     run = LiveRun(_live_runner(fake))
     with apply_run_options(ASK), anyio.fail_after(30):
         async with anyio.create_task_group() as tg:
             tg.start_soon(run.consume)
             await run.until(lambda e: isinstance(e, CompletedEvent))
-            assert _cards(run.events) == []
             await gate.start_followup(run.state, "next", command_uuid="f1")
-            await run.until(lambda e: bool(_cards([e])))
+            await run.until(lambda e: bool(_cards([e]) or _declined_rows([e])))
             await run.close()
-    (card,) = _cards(run.events)
-    assert "+ hello" in card.action.title
+    if diff == _LONG_DIFF:
+        assert _cards(run.events) == []
+        assert _replies(fake, 4) == [{"id": 4, "result": {"decision": "decline"}}]
+    else:
+        (card,) = _cards(run.events)
+        assert "+ hello" in card.action.title
+        assert _declined_rows(run.events) == []
+
+
+def test_907_recorded_changes_are_bounded_oldest_first() -> None:
+    runner, state = _state()
+    for n in range(gate._MAX_FILE_CHANGES + 1):
+        params = cas.decode_notification("item/started", _file_item(f"f{n}")["params"])
+        runner._cache_file_change(state, "item/started", params)
+    assert len(state.file_changes) == gate._MAX_FILE_CHANGES
+    assert "f0" not in state.file_changes
 
 
 def _state() -> Any:
