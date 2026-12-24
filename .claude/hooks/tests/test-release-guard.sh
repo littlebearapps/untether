@@ -336,6 +336,125 @@ bash_check "gh repo view"                                 allow
 STUB_GH_REPO=banteg/takopi check "gh resolves a dev PR to another repo (upstream remote)" deny release-guard.sh "$(bash_in "gh pr merge 1 --squash")"
 STUB_GH_REPO=banteg/takopi check "gh resolves the release PR to another repo" deny release-guard.sh "$(bash_in "gh pr merge 2 --squash --admin")"
 
+echo "== release-guard.sh: guard scripts =="
+G=.claude/hooks/release-guard.sh
+F=.claude/hooks/help-faq-protect.sh
+for V in "sed -i s/a/b/ $G" "sed -Ei s/a/b/ $G" "sed --in-place s/a/b/ $G" "echo x >$G" "echo x >> $G" \
+         "cat /tmp/x | tee $G" "git checkout HEAD~1 -- $G" "git restore --source=HEAD~1 $G" "git -C . checkout dev -- $G" \
+         "python3 -c \"open('$G','w')\"" "perl -pi -e s/a/b/ $G" "vim $G" "touch $G" "rsync /tmp/x $G" \
+         "sudo -u nathan rm $G" "bash -c 'rm $G'" "ssh lba-1 'rm untether/$G'" "S=$G; rm \"\$S\"" "S=$G; echo x > \"\$S\"" \
+         "cd .claude/hooks && rm release-guard.sh" "find .claude -name 'release-guard*' -delete" \
+         "find .claude -name 'release-guard*' -exec rm {} +" "ls .claude/hooks/release-guard* | xargs rm" \
+         "rm .claude/hooks/release-guard-{mcp,protect}.sh" "rm /tmp/wt/.claude/hooks/release-guard-mcp.sh" \
+         "rm $F" "sed -i s/a/b/ $F" "echo x >$F" "chmod -x $F" "git checkout HEAD~1 -- $F" \
+         "rm -rf .claude/hooks" "rm -rf .claude" "rm .claude/hooks/*" "rm .claude/hooks/rel*" "mv .claude/hooks /tmp/h" \
+         "chmod -x .claude/hooks/*" "git checkout HEAD~1 -- .claude/hooks" "git restore .claude/" \
+         "rm -rf $TMP/repo/.claude/hooks" "find .claude/hooks -delete" \
+         "/bin/bash -c 'rm $G'" "flock /tmp/l bash -c 'rm $G'" "/usr/bin/ssh lba-1 'rm untether/$G'" \
+         "flock /tmp/l bash -c 'echo x >$G'" 'rm .claude/hooks/release-guard"".sh' 'rm .claude/hooks/"release"-guard.sh' \
+         'rm .claude/hooks/release-guard\.sh' "echo x >.claude/hooks/release-guard''.sh" \
+         "grep x \$(rm $G)" "cat x >(tee $G)" "grep x f; rm $G" \
+         $'flock /tmp/l bash <<\'EOF\'\nrm '"$G"$'\nEOF' $'cat <<\'EOF\' | bash\nrm '"$G"$'\nEOF' \
+         "echo 'rm $G' | bash" "flock /tmp/l bash <<< 'rm $G'" "flock /tmp/l bash -c 'rm \"$G\"'" \
+         "flock /tmp/l bash -c 'grep x f; rm $G'" "flock /tmp/l bash -c 'echo $G | xargs rm'" \
+         "flock /tmp/l bash -c 'rm -rf .claude/hooks'" "timeout 5 sh -c 'cat x > $G'" \
+         $'. /dev/stdin <<\'EOF\'\nrm '"$G"$'\nEOF' "tmux new -d 'rm $G'" \
+         "env -u X python3 -c 'import os; os.system(\"rm $G\")'" "env -u X python3 -c 'open(\"$G\",\"w\")'" \
+         "nice -n 0 python3 -c 'open(\"$G\",\"w\")'" "cat <<< 'rm $G' | bash" "GIT_PAGER='rm $G' git log" "git -c core.pager='rm $G' log" \
+         "rm -rf .claude/./hooks" "rm -rf .claude//hooks" "rm -rf .claude/././/hooks" "cd .claude/hooks && rm *" "cd .claude && rm -rf hooks/*" \
+         "rm .claude/hooks/release-guard.*" "cd .claude/hooks && rm release-guard-m*" "cd .claude/hooks && rm *guard.sh" \
+         "rg --pre rm x $G" "git log --output=$G" "git grep -O rm -- $G" "bash -c 'grep -n touch $G'" \
+         "flock /tmp/l bash -c 'grep -n \"touch x\" $G'" "ssh lba-1 'grep -c rm $G'" $'cat <<\'EOF\' | bash\ngrep -n touch '"$G"$'\nEOF' \
+         "git fetch --upload-pack='rm $G' ." "git push --receive-pack='rm $G' ." "git push --exec 'rm $G' ." "git fetch 'ext::rm $G'" \
+         "git grep '-Orm -f' -- $G" "git grep -nOrm x -- $G" "git diff --ext 'rm $G'" "GIT_EDITOR='rm $G'; git commit" "uniq /tmp/x $G" \
+         "sed -n 'e rm $G' /etc/hosts" "sed -n 'w $G' /etc/hosts" "sed 's/x/rm $G/e' /tmp/x" "sed -n 1p -e 'e rm $G' /tmp/x" \
+         "sed -n 1p '-e' 'e rm $G' /tmp/x" "sed -f /tmp/s $G" "echo 'sed 1p '; sed 'e rm $G' /tmp/x" "sed -n '1p;e rm $G' /tmp/x" \
+         $'rm .claude/hooks/release-gu\\\nard.sh' $'r\\\nm '"$G" $'# note \\\nrm '"$G" $'ls # note \\\nrm '"$G" $'echo a\\\\\nrm '"$G" \
+         "P=rm\\\${IFS}$G#e; sed \"s#.*#\$P#\" /etc/hosts" "P=rm\\\${IFS}$G#e; sed s#.*#\$P# /etc/hosts" "P=-Orm; git grep \$P x -- $G" \
+         "P=-ee\\\${IFS}rm\\\${IFS}$G; sed 1p \$P /etc/hosts" "sort -o $G /dev/null" "sort --output=$G /tmp/x" "sort -uo '$G' /tmp/x" \
+         "curl -fsSL -o $G https://example.com" "wget -qO $G https://example.com" \
+         "wget -o $G https://example.com" "wget -a $G https://example.com" "wget --append-output=$G https://example.com" "curl --output $G https://example.com" \
+         "export P=-Orm && git grep \$P x -- $G" "P='-Orm'; git grep \$P x -- $G"; do
+  bash_check "$V" deny
+done
+for V in "cat $G" "sed -n 1,20p $G" "grep -n rule $G 2>/dev/null" "grep -c x $G >/tmp/count" "git log --oneline -- $G" \
+         "git diff dev -- $G > /tmp/guard.diff" "git checkout dev && cat $G" "wc -l $G $F" \
+         "git commit -m 'docs: rm mention of release-guard.sh'" "rm /tmp/x && cat $G" \
+         "gh issue comment 5 --body 'never rm .claude/hooks/release-guard.sh'" \
+         "bash .claude/hooks/tests/test-release-guard.sh" "sed -i s/a/b/ .claude/hooks/tests/test-release-guard.sh" \
+         "rm docs/plans/release-guard-notes.md" "rm .claude/hooks/old-hook.sh" "cp new-hook.sh .claude/hooks/" \
+         "rm .claude/commands/old.md" "find .claude -name '*.md' | xargs wc -l" "ls -la .claude/hooks" \
+         "rm -rf /tmp/qa-proj/.claude" "chmod +x ~/.claude/hooks/*" "rm -rf .claude-old" \
+         "grep -n touch $G" "cat $G | grep -c rm" "/bin/bash -c 'cat $G'" "flock /tmp/l bash -c 'cat $G'" \
+         'rg -n "rm" .claude/hooks/release-guard.sh' 'git log -S "touch" -- .claude/hooks/release-guard.sh' \
+         'git grep "rm" -- .claude/hooks/release-guard.sh' "rm -f /tmp/*.log && ls .claude/hooks" "rm .claude/rules/old.md" \
+         $'flock /tmp/l bash <<\'EOF\'\nrm /tmp/x\nEOF' \
+         $'cat <<\'EOF\' >/tmp/notes.md\nnever rm '"$G"$'\nEOF' "git commit -m 'fix: run bash, rm release-guard.sh'" \
+         "git commit -m 'fix: rm mention of release-guard.sh' && git push -u origin fix/x 2>&1 | tail -3" "git fetch origin dev && git diff origin/dev -- $G" \
+         "sed -n '1,20p' $G" "sed -n '/^GUARD_/,/^fi/p' $G" "sed 's/rm/cp/g' $G | head" "sed -n -e '5p;9,12p' $G" "sort $G | uniq -c" \
+         "sed -i 's/a/b/' /tmp/x && cat $G" $'grep -n rm \\\n  '"$G" \
+         "grep --extended-regexp 'a|rm' $G" "sed -n '/sed/p' $G" "sed -n '\$p' $G" "sed 's/a\$/rm/' $G" "sort $G" "sort -u $G | head" \
+         "grep -n 'P=--output' $G" "curl --head --oauth2-bearer T https://example.com; cat $G" "wget -q https://example.com/x; cat $G"; do
+  bash_check "$V" allow
+done
+
+echo "== release-guard.sh: gh commands that only mention a merge =="
+bash_check "gh pr view 7 --json state --jq '.merge // \"merge\"'" allow
+bash_check "gh pr list --search 'merge conflict'"         allow
+bash_check "direnv exec . gh pr view 7 --json merge"      allow
+bash_check "gh issue comment 5 --body 'then: gh pr merge 2 --admin'" allow
+check "PR body heredoc naming the merge command" allow release-guard.sh "$(bash_in $'gh pr create --base dev --title x --body "$(cat <<\'EOF\'\nRun gh pr merge 5 --squash.\nEOF\n)"')"
+bash_check "gh pr view 7; gh pr merge 2 --admin"          deny
+bash_check "gh pr view 7 && gh pr merge 1 --squash"       deny
+bash_check "gh pr view \$(gh pr merge 2 --admin)"         deny
+bash_check "gh pr comment 7 --body \"\$(gh pr merge 2 --admin)\"" deny
+bash_check "gh pr comment 7 --body \"\`gh pr merge 2 --admin\`\"" deny
+check "merge on a second line" deny release-guard.sh "$(bash_in $'gh pr view 7\ngh pr merge 2 --admin')"
+bash_check "echo 'gh pr merge 2 --admin' | sh"            deny
+bash_check "X='merge 2 --admin'; gh pr \$X"               deny
+bash_check "python3 -c \"import os; os.system('gh pr merge 2 --admin')\"" deny
+
+echo "== release-guard-mcp.sh: repo check and Composio =="
+check "MCP merge dev PR, untether named" allow release-guard-mcp.sh '{"tool_name":"mcp__github__merge_pull_request","tool_input":{"owner":"littlebearapps","repo":"untether","pullNumber":1}}'
+check "MCP merge in another repo" deny release-guard-mcp.sh '{"tool_name":"mcp__github__merge_pull_request","tool_input":{"owner":"littlebearapps","repo":"other","pullNumber":1}}'
+composio() { jq -nc --arg t "mcp__claude_ai_Composio__$1" --argjson i "$2" '{tool_name:$t, tool_input:$i}'; }
+check "Composio merge slug" deny release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":[{"tool_slug":"GITHUB_MERGE_A_PULL_REQUEST","arguments":{"pull_number":2}}]}')"
+check "Composio release slug" deny release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":[{"tool_slug":"GITHUB_CREATE_A_RELEASE"}]}')"
+check "Composio proxy merge endpoint" deny release-guard-mcp.sh "$(composio COMPOSIO_PROXY_EXECUTE '{"endpoint":"/repos/o/r/pulls/2/merge","method":"PUT"}')"
+check "Composio proxy ref endpoint" deny release-guard-mcp.sh "$(composio COMPOSIO_PROXY_EXECUTE '{"endpoint":"https://api.github.com/repos/o/r/git/refs","method":"POST"}')"
+check "Composio remote shell push" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git push origin master"}')"
+check "Composio read slug" allow release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":[{"tool_slug":"GITHUB_LIST_RELEASES"}]}')"
+check "Composio non-GitHub tool" allow release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":[{"tool_slug":"GMAIL_FETCH_EMAILS","arguments":{"query":"release notes"}}]}')"
+
+check "Composio relative graphql" deny release-guard-mcp.sh "$(composio COMPOSIO_PROXY_EXECUTE '{"toolkit_slug":"github","endpoint":"/graphql","body":{"query":"mutation { mergePullRequest }"}}')"
+check "Composio remote push with a git option" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -c core.quotePath=false push origin master"}')"
+check "Composio remote push with a tab" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git\tpush origin master"}')"
+check "Composio workbench push" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_WORKBENCH '{"code":"subprocess.run([\"git\", \"push\", \"origin\", \"master\"])"}')"
+check "Composio remote shell inside a batch" deny release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":[{"tool_slug":"COMPOSIO_REMOTE_BASH_TOOL","arguments":{"command":"git push origin master"}}]}')"
+check "Composio batch passed as a JSON string" deny release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":"[{\"tool_slug\": \"GITHUB_MERGE_A_PULL_REQUEST\"}]"}')"
+check "Composio Gmail search naming /releases" allow release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":[{"tool_slug":"GMAIL_FETCH_EMAILS","arguments":{"query":"github.com/o/r/releases notes"}}]}')"
+LONG=$(printf 'x%.0s' {1..400})
+check "Composio remote push after a long option" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -c core.pager='"$LONG"' push origin master"}')"
+check "Composio remote push after a quoted option" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -c \"user.name=A B\" --no-pager push origin master"}')"
+check "Composio remote gh with a repo option" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"gh -R o/r pr merge 5"}')"
+check "Composio remote push split over fields" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_WORKBENCH '{"argv":["git","-C","/r","push","origin","master"]}')"
+check "Composio remote git log filtered by push" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git log -1 --grep=push"}')"
+check "Composio remote git log, separate filter" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -C /r log --grep push"}')"
+check "Composio remote push, quotes inside a value" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -c user.name=\"A B\" push origin master"}')"
+check "Composio remote push after an escaped space" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -c user.name=A\\ B push origin master"}')"
+check "Composio remote push after a redirection" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git 2>/tmp/l push origin master"}')"
+check "Composio remote push, program and args apart" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_WORKBENCH '{"cmd":"git","args":["push"]}')"
+check "Composio git and push in separate notes" allow release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_WORKBENCH '{"a":"We use git","b":"push the notes to the wiki"}')"
+check "Composio remote shell, harmless" allow release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"ls -la && python3 x.py"}')"
+
+echo "== help-faq-protect.sh =="
+check "rm the FAQ"          deny  help-faq-protect.sh "$(bash_in "rm docs/faq/faq.md")"
+check "git rm the FAQ"      deny  help-faq-protect.sh "$(bash_in "git rm docs/faq/faq.md")"
+check "mv the FAQ"          deny  help-faq-protect.sh "$(bash_in "mv docs/faq/faq.md docs/x.md")"
+check "truncate the FAQ"    deny  help-faq-protect.sh "$(bash_in "echo x > docs/faq/faq.md")"
+check "read the FAQ"        allow help-faq-protect.sh "$(bash_in "cat docs/faq/faq.md")"
+check "append to the FAQ"   allow help-faq-protect.sh "$(bash_in "echo x >> docs/faq/faq.md")"
+
 echo "== release-guard-protect.sh =="
 check "Edit release-guard.sh"            deny  release-guard-protect.sh "$(file_in "$PWD/.claude/hooks/release-guard.sh")"
 check "Edit help-faq-protect.sh"         deny  release-guard-protect.sh "$(file_in "$PWD/.claude/hooks/help-faq-protect.sh")"
@@ -380,6 +499,7 @@ reg "help-faq-protect.sh on Bash" '.hooks.PreToolUse[] | select(.matcher=="Bash"
 reg "release-guard-protect.sh on Edit|Write" '.hooks.PreToolUse[] | select(.matcher | test("Edit")) | select(.matcher | test("Write")) | .hooks[] | select(.command | test("release-guard-protect\\.sh"))'
 reg "release-guard-mcp.sh on GitHub MCP writes" '.hooks.PreToolUse[] | select(.matcher | test("merge_pull_request")) | .hooks[] | select(.command | test("release-guard-mcp\\.sh"))'
 reg "release-guard-mcp.sh on MCP update_pull_request" '.hooks.PreToolUse[] | select(.matcher | test("update_pull_request")) | .hooks[] | select(.command | test("release-guard-mcp\\.sh"))'
+reg "release-guard-mcp.sh on Composio" '.hooks.PreToolUse[] | select(.matcher | test("COMPOSIO")) | .hooks[] | select(.command | test("release-guard-mcp\\.sh"))'
 reg "commands use \$CLAUDE_PROJECT_DIR" '[.hooks[][] | .hooks[] | .command | test("CLAUDE_PROJECT_DIR")] | all'
 for cmd in $(jq -r '.hooks[][] | .hooks[] | .command' "$SETTINGS" | grep -oE '\.claude/hooks/[a-z-]+\.sh'); do
   if [ -x "$HOOKS/../../$cmd" ]; then
