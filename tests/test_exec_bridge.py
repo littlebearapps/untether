@@ -7976,6 +7976,46 @@ async def test_924_auto_continue_threads_outbox_since(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cleanup", [True, False])
+async def test_1801_auto_continue_sends_each_file_once_and_keeps_it_if_asked(
+    tmp_path, progress_store, quarantine_store, cleanup: bool
+) -> None:
+    """The delivery before an auto-continue honours ``outbox_cleanup``, and the
+    resumed run, which reads the same folder, doesn't send the files again."""
+    import time
+    from unittest.mock import AsyncMock
+
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    for name in ("a.md", "b.md"):
+        (outbox / name).write_text(name, encoding="utf-8")
+    send_file = AsyncMock()
+    runner = _810ToolResultThenAnswerRunner()
+    cfg = _outbox_cfg(
+        FakeTransport(), send_file, outbox_cleanup=cleanup, outbox_max_files=1
+    )
+    token = set_run_base_dir(tmp_path)
+    try:
+        with anyio.fail_after(10):
+            await handle_message(
+                cfg,
+                runner=runner,
+                incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+                resume_token=None,
+                outbox_since=time.time() - 60,
+            )
+    finally:
+        reset_run_base_dir(token)
+
+    assert len(runner.calls) == 2
+    assert send_file.call_count == 1
+    assert (outbox / "a.md").exists() is not cleanup
+    assert (outbox / "b.md").exists() is not cleanup
+
+
+@pytest.mark.anyio
 async def test_924_live_turn_uses_run_since_not_turn_start(
     tmp_path, monkeypatch
 ) -> None:

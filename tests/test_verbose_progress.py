@@ -174,6 +174,14 @@ class TestFormatVerboseDetail:
         assert result is not None
         assert "brave-search:brave_web_search" in result
 
+    def test_mcp_names_are_masked(self):
+        """#1774: every tool row is masked, MCP names included."""
+        key = "sk-ant-api03-" + "A" * 40
+        for server, tool in ((key, "t"), ("token", key)):
+            detail = {"name": tool, "server": server, "tool": tool, "input": {}}
+            action = Action(id="1", kind="tool", title=tool, detail=detail)
+            assert "sk-ant" not in (format_verbose_detail(action) or "")
+
     def test_no_detail(self):
         action = Action(id="1", kind="tool", title="unknown", detail={})
         result = format_verbose_detail(action)

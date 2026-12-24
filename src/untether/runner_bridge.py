@@ -8107,6 +8107,7 @@ async def handle_message(
     _auto_continued_count: int = 0,
     _empty_resent_count: int = 0,
     _stream_idle_retried_count: int = 0,
+    _outbox_seen: set[tuple[str, int, int]] | None = None,
 ) -> None:
     """``on_spawn`` (#1568) is called with True as the engine is launched, and
     with False if a pre-spawn guard then refused or /cancel came first, so a
@@ -8117,7 +8118,9 @@ async def handle_message(
     # recovery re-entries below inherit it. Taken here when the caller (tests,
     # API users) didn't supply one.
     run_outbox_since = outbox_since if outbox_since is not None else time.time()
-    outbox_seen: set[tuple[str, int, int]] = set()
+    outbox_seen: set[tuple[str, int, int]] = (
+        _outbox_seen if _outbox_seen is not None else set()
+    )
     from .telegram.outbox_delivery import run_outbox_subdir
 
     # #1594: this dispatch's own outbox folder, so concurrent runs on one
@@ -11006,7 +11009,7 @@ async def handle_message(
                             deny_globs=_oc.deny_globs,
                             max_download_bytes=_oc.max_download_bytes,
                             max_files=_oc.outbox_max_files,
-                            cleanup=True,  # subprocess 2 starts fresh
+                            cleanup=_oc.outbox_cleanup,
                             deliver_directories=getattr(
                                 _oc, "outbox_deliver_directories", "off"
                             ),
@@ -11078,8 +11081,11 @@ async def handle_message(
                 # #631 (T6): thread the resolved store through so an
                 # injected/singleton store survives this recursive re-entry.
                 quarantine_store=_qstore,
-                # #924: files subprocess 1 wrote stay fresh for subprocess 2.
+                # #924: files subprocess 1 wrote stay fresh for subprocess 2,
+                # so with ``outbox_cleanup = false`` it must know which of
+                # them were sent above.
                 outbox_since=run_outbox_since,
+                _outbox_seen=outbox_seen,
                 may_start=may_start,
                 _auto_continued_count=_auto_continued_count + 1,
                 # Carry the other recovery guards so they can't be reset by an
