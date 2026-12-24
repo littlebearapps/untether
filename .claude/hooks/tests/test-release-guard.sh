@@ -358,7 +358,13 @@ for V in "sed -i s/a/b/ $G" "sed -Ei s/a/b/ $G" "sed --in-place s/a/b/ $G" "echo
          "echo 'rm $G' | bash" "flock /tmp/l bash <<< 'rm $G'" "flock /tmp/l bash -c 'rm \"$G\"'" \
          "flock /tmp/l bash -c 'grep x f; rm $G'" "flock /tmp/l bash -c 'echo $G | xargs rm'" \
          "flock /tmp/l bash -c 'rm -rf .claude/hooks'" "timeout 5 sh -c 'cat x > $G'" \
-         $'. /dev/stdin <<\'EOF\'\nrm '"$G"$'\nEOF' "tmux new -d 'rm $G'"; do
+         $'. /dev/stdin <<\'EOF\'\nrm '"$G"$'\nEOF' "tmux new -d 'rm $G'" \
+         "env -u X python3 -c 'import os; os.system(\"rm $G\")'" "env -u X python3 -c 'open(\"$G\",\"w\")'" \
+         "nice -n 0 python3 -c 'open(\"$G\",\"w\")'" "cat <<< 'rm $G' | bash" "GIT_PAGER='rm $G' git log" "git -c core.pager='rm $G' log" \
+         "rm -rf .claude/./hooks" "rm -rf .claude//hooks" "rm -rf .claude/././/hooks" "cd .claude/hooks && rm *" "cd .claude && rm -rf hooks/*" \
+         "rm .claude/hooks/release-guard.*" "cd .claude/hooks && rm release-guard-m*" "cd .claude/hooks && rm *guard.sh" \
+         "rg --pre rm x $G" "git log --output=$G" "git grep -O rm -- $G" "bash -c 'grep -n touch $G'" \
+         "flock /tmp/l bash -c 'grep -n \"touch x\" $G'" "ssh lba-1 'grep -c rm $G'" $'cat <<\'EOF\' | bash\ngrep -n touch '"$G"$'\nEOF'; do
   bash_check "$V" deny
 done
 for V in "cat $G" "sed -n 1,20p $G" "grep -n rule $G 2>/dev/null" "grep -c x $G >/tmp/count" "git log --oneline -- $G" \
@@ -370,8 +376,9 @@ for V in "cat $G" "sed -n 1,20p $G" "grep -n rule $G 2>/dev/null" "grep -c x $G 
          "rm .claude/commands/old.md" "find .claude -name '*.md' | xargs wc -l" "ls -la .claude/hooks" \
          "rm -rf /tmp/qa-proj/.claude" "chmod +x ~/.claude/hooks/*" "rm -rf .claude-old" \
          "grep -n touch $G" "cat $G | grep -c rm" "/bin/bash -c 'cat $G'" "flock /tmp/l bash -c 'cat $G'" \
-         "bash -c 'grep -n touch $G'" "flock /tmp/l bash -c 'grep -n \"touch x\" $G'" "ssh lba-1 'grep -c rm $G'" \
-         $'cat <<\'EOF\' | bash\ngrep -n touch '"$G"$'\nEOF' $'flock /tmp/l bash <<\'EOF\'\nrm /tmp/x\nEOF' \
+         'rg -n "rm" .claude/hooks/release-guard.sh' 'git log -S "touch" -- .claude/hooks/release-guard.sh' \
+         'git grep "rm" -- .claude/hooks/release-guard.sh' "rm -f /tmp/*.log && ls .claude/hooks" "rm .claude/rules/old.md" \
+         $'flock /tmp/l bash <<\'EOF\'\nrm /tmp/x\nEOF' \
          $'cat <<\'EOF\' >/tmp/notes.md\nnever rm '"$G"$'\nEOF' "git commit -m 'fix: run bash, rm release-guard.sh'"; do
   bash_check "$V" allow
 done
@@ -416,8 +423,12 @@ check "Composio remote push after a long option" deny release-guard-mcp.sh "$(co
 check "Composio remote push after a quoted option" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -c \"user.name=A B\" --no-pager push origin master"}')"
 check "Composio remote gh with a repo option" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"gh -R o/r pr merge 5"}')"
 check "Composio remote push split over fields" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_WORKBENCH '{"argv":["git","-C","/r","push","origin","master"]}')"
-check "Composio remote git log filtered by push" allow release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git log -1 --grep=push"}')"
-check "Composio remote git log, separate filter" allow release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -C /r log --grep push"}')"
+check "Composio remote git log filtered by push" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git log -1 --grep=push"}')"
+check "Composio remote git log, separate filter" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -C /r log --grep push"}')"
+check "Composio remote push, quotes inside a value" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -c user.name=\"A B\" push origin master"}')"
+check "Composio remote push after an escaped space" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -c user.name=A\\ B push origin master"}')"
+check "Composio remote push after a redirection" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git 2>/tmp/l push origin master"}')"
+check "Composio remote push, program and args apart" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_WORKBENCH '{"cmd":"git","args":["push"]}')"
 check "Composio git and push in separate notes" allow release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_WORKBENCH '{"a":"We use git","b":"push the notes to the wiki"}')"
 check "Composio remote shell, harmless" allow release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"ls -la && python3 x.py"}')"
 

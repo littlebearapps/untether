@@ -44,19 +44,22 @@ if [[ "$TOOL_NAME" == *__COMPOSIO_* ]]; then
   C_TOOLS=${C_TOOLS^^}
   SLUG_RE='github_(?!get_|list_|search_)\w*(merge|release|ref(erence)?s?|tag|pull_request|file|contents|commit|graphql)'
   ENDPOINT_RE='/(pulls/\d+(?!\w)|merges|releases|git/(refs|tags)|contents/)|(^|[/\x1f])graphql\b'
-  # The subcommand itself: only options (each with at most one value) or a
-  # $VAR may come before it, in shell or argv-list form.
-  SEP='[\s"'"'"',\\\[\]()]+'
-  WORD='[^\s"'"'"',\x1f]*'
-  VALUE="(?:\"[^\"\x1f]*\"|'[^'\x1f]*'|[^\s\"',\x1f-]${WORD})"
-  OPTS="${SEP}(?:(?:-${WORD}(?:${VALUE})?|\\\$${WORD})${SEP}(?:${VALUE}${SEP})?)*?"
-  SHELL_RE="\\bgit\\b${OPTS}push\\b|\\bgh\\b${OPTS}(?:pr|api|release|workflow|alias)\\b"
-  if grep -qPi "^\s*${SLUG_RE}" <<< "$C_WORDS" || \
-     { [[ "$C_TOOLS" == *COMPOSIO_PROXY_* ]] && grep -qPi "$ENDPOINT_RE" <<< "$C_WORDS"; } || \
+  # Anything between the two words counts (options, quotes, redirections), so a
+  # `git log --grep=push` is refused too: this shell has no other guard.
+  SHELL_RE='\bgit\b[^\x1f]*\bpush\b|\bgh\b[^\x1f]*\b(?:pr|api|release|workflow|alias)\b'
+  # grep's exit 2 (a matcher error) is not "no match".
+  hit() {
+    local RC=0
+    grep -qPi "$@" || RC=$?
+    [ "$RC" -le 1 ] || deny "🛑 RELEASE GUARD: this Composio call couldn't be checked, so it is blocked."
+    return "$RC"
+  }
+  if hit "^\s*${SLUG_RE}" <<< "$C_WORDS" || \
+     { [[ "$C_TOOLS" == *COMPOSIO_PROXY_* ]] && hit "$ENDPOINT_RE" <<< "$C_WORDS"; } || \
      { [[ "$C_TOOLS" == *COMPOSIO_REMOTE_* ]] && {
-       grep -qzPi "\b${SLUG_RE}|${ENDPOINT_RE}|${SHELL_RE}" <<< "$C_TEXT" ||
-       # argv split over fields: ["git", "push"]
-       grep -qzPi "${SHELL_RE}" <<< "$C_WORDS"; }; }; then
+       hit -z "\b${SLUG_RE}|${ENDPOINT_RE}|${SHELL_RE}" <<< "$C_TEXT" ||
+       # A program and its arguments split over fields: {"cmd": "git", "args": ["push"]}
+       hit -z "$SHELL_RE" <<< "$C_WORDS"; }; }; then
     deny "🛑 RELEASE GUARD: GitHub pull request, release, ref and file operations through Composio are blocked here.\n\nUse gh instead, so the guard can check the request."
   fi
   echo '{}'

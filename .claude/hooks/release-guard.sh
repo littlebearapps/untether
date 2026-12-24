@@ -516,7 +516,7 @@ ours_in() {  # true if $1 names this repo's .claude/settings.json or hooks.json 
 guard_in() {
   local PLAIN
   PLAIN=$(printf '%s\n' "$1" | tr -d "\"'\\\\")
-  grep -qP -- '(?<![\w-])(?:release-guard[\w-]*|help-faq-protect)(?:\.sh|[*?\[{])' <<< "$1"$'\n'"$PLAIN"
+  grep -qP -- '(?<![\w-])(?:release-guard[\w-]*|help-faq-protect)(?:\.(?:s|[*?\[{])|[*?\[{])' <<< "$1"$'\n'"$PLAIN"
 }
 GUARD_DIR_RE='\.claude(?:/\*?|/hooks(?:/(?:[^\s/<>;&|()]*[*?\[{][^\s<>;&|()]*)?)?)?(?=[\s;&|)"'"'"']|$)'
 SETTINGS_REASON="Cannot modify .claude/settings.json (the hook registration) or the guard scripts in .claude/hooks via shell commands. For another project's .claude files, use an absolute path."
@@ -549,44 +549,50 @@ if printf '%s' "$STRUCT_COMMAND" | grep -qP -- "${HOOK_POS}(?:uv\\s+run\\s+(?:-\
   REASON="$SETTINGS_REASON"
 fi
 
-# The guard scripts, and the directories holding them. The verb may sit anywhere
-# in the simple command that names the script (`sudo -u x rm …`, `find … -exec rm`),
-# so an unknown wrapper fails closed; quoted text and other commands don't count.
+# The guard scripts, and the directories holding them. A command that names one
+# and could write anything passes only if the hook understands every simple
+# command in it: a reader, or a plain write whose targets are readable and
+# aren't a guard. Anything else (a shell, an interpreter, any wrapper, a command
+# substitution) fails closed, whatever its quoted text says.
 GUARD_DIR_VERBS='(?<![\w-])(?:rm|rmdir|mv|chmod|chown|shred|truncate)(?![\w-])|\bgit\s(?:.*\s)?(?:checkout|restore)(?![\w-])|\bfind\s.*\s-delete\b'
 GUARD_VERBS="${GUARD_DIR_VERBS}"'|(?<![\w-])(?:cp|install|dd|tee|unlink|ln|rsync|touch|sponge|patch|n?vim?|nano|emacs|ed)(?![\w-])|\bsed\s(?:.*\s)?(?:-[a-zA-Z]*i|--in-place)|awk\s(?:.*\s)?-i\s*inplace|\bgit\s(?:.*\s)?apply(?![\w-])'
-# A segment run by one of these only reads, whatever words it searches for,
-# unless it substitutes another command. Redirects are checked separately.
-GUARD_READER='^\s*(?:[\w./~-]*/)?(?:grep|cat|head|tail|wc|ls|diff)\s(?!.*(?:\$\(|`|[<>]\())'
-# A shell can take its commands from a string, a heredoc or a pipe, behind any
-# wrapper (`flock f bash <<EOF`), and those were blanked above. With a shell in
-# the command, read all of it instead: each string a shell gets starts its own
-# segment, other quotes are dropped, and any write verb counts.
-GUARD_SHELLS='((ba|z|da|a|k|c|tc|fi)?sh|eval|source|ssh|su|xargs|parallel|watch|tmux|screen)'
+GUARD_CODE='(?<![\w-])(?:python[\d.]*|node|deno|bun|ruby|perl|php)(?![\w-])|>'
+GUARD_LEAD='^\s*(?:(?:do|then|else|if|elif|while|until|!|time|[({])\s+|[({])*(?:direnv\s+exec\s+\.\s+)?'
+GUARD_GIT='git\s+(?:(?:-C\s+[^\s-]\S*|--no-pager)\s+)*'
+GUARD_READER="${GUARD_LEAD}(?:\$|#|done\\b|fi\\b|esac\\b|[)}]|\\w+=\\S*\\s*\$|(?:/usr)?(?:/bin/)?(?:[ef]?grep|rg|cat|head|tail|wc|ls|diff|cmp|stat|file|sha256sum|md5sum|jq|tr|cut|uniq|echo|printf|cd|pwd|true|false|test|\\[|sleep|date|basename|dirname|realpath)(?=\\s|\$)|${GUARD_GIT}(?:log|diff|show|status|blame|grep|add|commit|push|fetch|branch|rev-parse|ls-files)(?=\\s|\$)|gh\\s+(?:issue|pr)\\s+(?:create|comment|view|list|edit|checks|diff|close|reopen)(?=\\s|\$))"
+GUARD_WRITER="${GUARD_LEAD}(?:(?:/usr)?(?:/bin/)?(?:rm|rmdir|mv|cp|mkdir|touch|tee|chmod|ln|sed)(?=\\s|\$)|${GUARD_GIT}(?:checkout|switch|restore|apply)(?=\\s|\$))"
+# Options that make a reader run a program or write a file.
+GUARD_READER_OPT='\s(?:--pre|--output|--ext-diff|--textconv|--open-files-in-pager|-O)'
+# A target the hook can't place: a variable, blanked quotes, a relative glob or dot.
+GUARD_VAGUE='\$|""|\s(?![/~])\S*[*?\[{]|\s\.{1,2}(?:/\s|\s|$)'
+# `.claude/./hooks` and `.claude//hooks` are `.claude/hooks`.
+guard_norm() { sed -E ':a; s#/(\./|/)#/#g; ta' <<< "$1"; }
+GUARD_RAW=$(guard_norm "${COMMAND//$'\\\n'/ }" | sed -E 's/[0-9]*>&[0-9-]//g; s#[0-9&]*>>?[[:space:]]*/dev/null##g')
+GUARD_TEXT=$(guard_norm "${STRUCT_COMMAND//$'\\\n'/ }" | sed -E 's/[0-9]*>&[0-9-]//g; s/&>/>/g')
+GUARD_PLAIN=$(tr -d "\"'\\\\" <<< "$GUARD_RAW")
 GUARD_NAMED=false
-if guard_in "$COMMAND"; then GUARD_NAMED=true; fi
-GUARD_TEXT=${STRUCT_COMMAND//$'\\\n'/ }
-GUARD_SHELL=false
-if grep -qP -- "(?<![\w.-])${GUARD_SHELLS}(?![\w./-])|(?:^|[;&|])\s*\.\s" <<< "$GUARD_TEXT"; then
-  GUARD_SHELL=true
-  GUARD_TEXT=$(printf '%s\n' "${COMMAND//$'\\\n'/ }" | \
-    sed -E "s/((^|[^[:alnum:]_.-])${GUARD_SHELLS}([[:space:]][^\"';|&]*)?)[\"']/\\1;/g" | \
-    tr -d "\"'\\\\")
-fi
-if [ "$GUARD_NAMED" = true ] || ours_in "$COMMAND" "$GUARD_DIR_RE"; then
+GUARD_WRITES=$GUARD_DIR_VERBS
+if guard_in "$GUARD_RAW"; then GUARD_NAMED=true; GUARD_WRITES="${GUARD_VERBS}|${GUARD_CODE}"; fi
+if [ "$GUARD_NAMED" = true ] || ours_in "$GUARD_RAW" "$GUARD_DIR_RE" || ours_in "$GUARD_PLAIN" "$GUARD_DIR_RE"; then
+  GUARD_HIT=false
+  GUARD_UNKNOWN=false
+  if grep -qP -- '\$\(|`|[<>]\(' <<< "$GUARD_TEXT"; then GUARD_UNKNOWN=true; fi
   while IFS= read -r SEG; do
-    printf '%s' "$SEG" | grep -qP -- "$GUARD_READER" && continue
-    if { guard_in "$SEG" || { [ "$GUARD_NAMED" = true ] && { [ "$GUARD_SHELL" = true ] || printf '%s' "$SEG" | grep -qP '\$|""'; }; }; } && \
-       printf '%s' "$SEG" | grep -qP -- "$GUARD_VERBS"; then
-      BLOCKED=true
-      REASON="$SETTINGS_REASON"
-    elif printf '%s' "$SEG" | grep -qP -- "$GUARD_DIR_VERBS" && ours_in "$SEG" "$GUARD_DIR_RE"; then
-      BLOCKED=true
-      REASON="$SETTINGS_REASON"
+    if grep -qP -- "$GUARD_READER" <<< "$SEG"; then
+      if grep -qP -- "$GUARD_READER_OPT" <<< "$SEG" && { [ "$GUARD_NAMED" = true ] || ours_in "$SEG" "$GUARD_DIR_RE"; }; then GUARD_HIT=true; fi
+    elif grep -qP -- "$GUARD_WRITER" <<< "$SEG"; then
+      grep -qP -- "$GUARD_WRITES" <<< "$SEG" || continue
+      if guard_in "$SEG" || { ours_in "$SEG" "$GUARD_DIR_RE" && grep -qP -- "$GUARD_DIR_VERBS" <<< "$SEG"; } || \
+         grep -qP -- "$GUARD_VAGUE" <<< "$SEG"; then GUARD_HIT=true; fi
+    else
+      GUARD_UNKNOWN=true
     fi
-  done < <(printf '%s\n' "$GUARD_TEXT" | tr ';&|' '\n\n\n')
+  done < <(tr ';&|' '\n\n\n' <<< "$GUARD_TEXT")
+  if [ "$GUARD_UNKNOWN" = true ] && grep -qP -- "$GUARD_WRITES" <<< "$GUARD_PLAIN"; then GUARD_HIT=true; fi
   # A redirect into a guard script, or into a target the hook can't read.
-  GUARD_REDIR=$(printf '%s' "$GUARD_TEXT" | grep -oP -- '>>?\|?\s*\K\S+' || true)
-  if [ "$GUARD_NAMED" = true ] && { guard_in "$GUARD_REDIR" || printf '%s' "$GUARD_REDIR" | grep -qP '\$|""'; }; then
+  GUARD_REDIR=$(grep -oP -- '>>?\|?\s*\K\S+' <<< "$GUARD_TEXT" || true)
+  if [ -n "$GUARD_REDIR" ] && { guard_in "$GUARD_REDIR" || grep -qP -- "$GUARD_VAGUE" <<< " $GUARD_REDIR"; }; then GUARD_HIT=true; fi
+  if [ "$GUARD_HIT" = true ]; then
     BLOCKED=true
     REASON="$SETTINGS_REASON"
   fi
