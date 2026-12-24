@@ -9683,6 +9683,12 @@ async def handle_message(
         )
         return True
 
+    def _note_outbox_sent(result: Any) -> None:
+        """#1801: what any recovery re-entry must not send again."""
+        nonlocal _outbox_sent
+        names = {f.rel_path.name for f in result.sent}
+        _outbox_sent |= {k for k in outbox_seen if k[0] in names}
+
     async def _deliver_outbox_now(reply_to_msg_id: MessageId) -> None:
         """Deliver ``.untether-outbox/`` right after a live turn's final —
         a live run's generator only returns when the session closes, which
@@ -9717,6 +9723,7 @@ async def handle_message(
                 archive_before=archive_before,
                 seen=outbox_seen,
             )
+            _note_outbox_sent(result)
         except Exception:  # noqa: BLE001
             logger.warning("outbox.delivery_failed", exc_info=True)
             return
@@ -11018,8 +11025,7 @@ async def handle_message(
                             archive_before=_archive_before,
                             seen=outbox_seen,
                         )
-                        sent_names = {f.rel_path.name for f in result.sent}
-                        _outbox_sent |= {k for k in outbox_seen if k[0] in sent_names}
+                        _note_outbox_sent(result)
                         logger.info(
                             "outbox.delivered_pre_auto_continue",
                             sent=len(result.sent),
