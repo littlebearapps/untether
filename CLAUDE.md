@@ -112,6 +112,8 @@ versions to PyPI. Third-party actions are pinned to SHAs.
 - Branches: `feature/*` / `fix/*` → PR → `dev` (→ TestPyPI) → PR → `master` (→ PyPI). Master always matches latest PyPI.
 - Everyday work goes to `dev` → TestPyPI only. Allowed: push feature branches, `gh pr create --base dev`,
   `gh pr merge <n> --squash` when base = `dev`.
+- **CodeRabbit before every merge to `dev`:** wait for its review of the final commit, then investigate every finding and fix the real
+  ones first; replies are optional. Steps: `.claude/rules/release-discipline.md` → "CodeRabbit before a merge to dev".
 - Merging the `dev`→`master` PR is the release (auto-tag → `release.yml` → PyPI → fleet rollout). Claude may do it
   **only** after Nathan explicitly approves that version in the conversation, via `/pr-main X.Y.Z --merge`
   (`gh pr merge <n> --squash --admin`). The guard then requires head = `dev` + green CI and **asks Nathan to confirm**
