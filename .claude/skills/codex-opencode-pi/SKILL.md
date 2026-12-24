@@ -127,7 +127,7 @@ extra_args = ["-c", "notify=[]"]
 opencode run --format json [--session=SESSION_ID | --continue] [--model=MODEL] [--variant=LEVEL] < <prompt>
 ```
 
-- Prompt as positional arg after `--`; flag values use the joined `--flag=value` form (#1034: yargs reads a
+- Prompt on stdin, never in argv (#1781); flag values use the joined `--flag=value` form (#1034: yargs reads a
   dash-leading separate token as another flag)
 - Resume: `--session=ses_XXX`
 - `/reasoning` → `--variant` (names depend on the provider; common ones are suggested, any other passes through;
@@ -200,7 +200,7 @@ pi [extra_args…] --print --mode json [--provider PROVIDER] [--model MODEL] \
   [--thinking LEVEL] (--session TOKEN | --continue) < <prompt>
 ```
 
-- Prompt as positional arg (prefixed with space if starts with `-`)
+- Prompt on stdin, never in argv (#1781)
 - `/reasoning` → `--thinking` (Pi's own levels, `off` to `max`); an explicit `--thinking` beats a `--model id:<level>`
   suffix (#1519)
 - Resume: `--session <token>` (full session id, an older short prefix, or a session-file path); `/continue` passes `--continue`
