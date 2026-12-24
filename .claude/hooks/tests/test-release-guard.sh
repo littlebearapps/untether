@@ -349,7 +349,11 @@ for V in "sed -i s/a/b/ $G" "sed -Ei s/a/b/ $G" "sed --in-place s/a/b/ $G" "echo
          "rm $F" "sed -i s/a/b/ $F" "echo x >$F" "chmod -x $F" "git checkout HEAD~1 -- $F" \
          "rm -rf .claude/hooks" "rm -rf .claude" "rm .claude/hooks/*" "rm .claude/hooks/rel*" "mv .claude/hooks /tmp/h" \
          "chmod -x .claude/hooks/*" "git checkout HEAD~1 -- .claude/hooks" "git restore .claude/" \
-         "rm -rf $TMP/repo/.claude/hooks" "find .claude/hooks -delete"; do
+         "rm -rf $TMP/repo/.claude/hooks" "find .claude/hooks -delete" \
+         "/bin/bash -c 'rm $G'" "flock /tmp/l bash -c 'rm $G'" "/usr/bin/ssh lba-1 'rm untether/$G'" \
+         "flock /tmp/l bash -c 'echo x >$G'" 'rm .claude/hooks/release-guard"".sh' 'rm .claude/hooks/"release"-guard.sh' \
+         'rm .claude/hooks/release-guard\.sh' "echo x >.claude/hooks/release-guard''.sh" \
+         "grep x \$(rm $G)" "cat x >(tee $G)" "grep x f; rm $G"; do
   bash_check "$V" deny
 done
 for V in "cat $G" "sed -n 1,20p $G" "grep -n rule $G 2>/dev/null" "grep -c x $G >/tmp/count" "git log --oneline -- $G" \
@@ -359,7 +363,8 @@ for V in "cat $G" "sed -n 1,20p $G" "grep -n rule $G 2>/dev/null" "grep -c x $G 
          "bash .claude/hooks/tests/test-release-guard.sh" "sed -i s/a/b/ .claude/hooks/tests/test-release-guard.sh" \
          "rm docs/plans/release-guard-notes.md" "rm .claude/hooks/old-hook.sh" "cp new-hook.sh .claude/hooks/" \
          "rm .claude/commands/old.md" "find .claude -name '*.md' | xargs wc -l" "ls -la .claude/hooks" \
-         "rm -rf /tmp/qa-proj/.claude" "chmod +x ~/.claude/hooks/*" "rm -rf .claude-old"; do
+         "rm -rf /tmp/qa-proj/.claude" "chmod +x ~/.claude/hooks/*" "rm -rf .claude-old" \
+         "grep -n touch $G" "cat $G | grep -c rm" "/bin/bash -c 'cat $G'" "flock /tmp/l bash -c 'cat $G'"; do
   bash_check "$V" allow
 done
 
@@ -390,6 +395,15 @@ check "Composio proxy ref endpoint" deny release-guard-mcp.sh "$(composio COMPOS
 check "Composio remote shell push" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git push origin master"}')"
 check "Composio read slug" allow release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":[{"tool_slug":"GITHUB_LIST_RELEASES"}]}')"
 check "Composio non-GitHub tool" allow release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":[{"tool_slug":"GMAIL_FETCH_EMAILS","arguments":{"query":"release notes"}}]}')"
+
+check "Composio relative graphql" deny release-guard-mcp.sh "$(composio COMPOSIO_PROXY_EXECUTE '{"toolkit_slug":"github","endpoint":"/graphql","body":{"query":"mutation { mergePullRequest }"}}')"
+check "Composio remote push with a git option" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git -c core.quotePath=false push origin master"}')"
+check "Composio remote push with a tab" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"git\tpush origin master"}')"
+check "Composio workbench push" deny release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_WORKBENCH '{"code":"subprocess.run([\"git\", \"push\", \"origin\", \"master\"])"}')"
+check "Composio remote shell inside a batch" deny release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":[{"tool_slug":"COMPOSIO_REMOTE_BASH_TOOL","arguments":{"command":"git push origin master"}}]}')"
+check "Composio batch passed as a JSON string" deny release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":"[{\"tool_slug\": \"GITHUB_MERGE_A_PULL_REQUEST\"}]"}')"
+check "Composio Gmail search naming /releases" allow release-guard-mcp.sh "$(composio COMPOSIO_MULTI_EXECUTE_TOOL '{"tools":[{"tool_slug":"GMAIL_FETCH_EMAILS","arguments":{"query":"github.com/o/r/releases notes"}}]}')"
+check "Composio remote shell, harmless" allow release-guard-mcp.sh "$(composio COMPOSIO_REMOTE_BASH_TOOL '{"command":"ls -la && python3 x.py"}')"
 
 echo "== help-faq-protect.sh =="
 check "rm the FAQ"          deny  help-faq-protect.sh "$(bash_in "rm docs/faq/faq.md")"

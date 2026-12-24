@@ -30,11 +30,23 @@ deny() {
 }
 
 # ── Composio — reaches GitHub with Nathan's login, past every gh check ──
-# Its tools take a tool slug or an endpoint, so match the whole input as text.
+# Its tools take a tool slug, an endpoint or a shell command. Every string in the
+# input is read decoded (JSON held inside a string too), so no field name matters.
 
 TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // ""' 2>/dev/null)
 if [[ "$TOOL_NAME" == *__COMPOSIO_* ]]; then
-  if echo "$INPUT" | jq -c '.tool_input // {}' | grep -qPi '\bgithub_(?!get_|list_|search_)\w*(merge|release|ref(erence)?s?|tag|pull_request|file|contents|commit|graphql)|/(pulls/\d+(?!\w)|merges|releases|git/(refs|tags)|contents/)|github\.com/graphql|\bgh\s+(pr|api|release|workflow|alias)\b|\bgit\s+push\b'; then
+  TEXTS='def texts: .. | strings | ., (fromjson? | select(type == "object" or type == "array") | texts); .tool_input // {} | texts'
+  C_TEXT=$(jq -r "$TEXTS" <<< "$INPUT")
+  # Slugs and endpoints are single words; a search query or an email body isn't.
+  C_WORDS=$(jq -r "$TEXTS"' | select(test("^\\s*\\S+\\s*$"))' <<< "$INPUT")
+  C_TOOLS="$TOOL_NAME $C_WORDS"  # a batch can call the proxy or the remote shell
+  C_TOOLS=${C_TOOLS^^}
+  SLUG_RE='github_(?!get_|list_|search_)\w*(merge|release|ref(erence)?s?|tag|pull_request|file|contents|commit|graphql)'
+  ENDPOINT_RE='/(pulls/\d+(?!\w)|merges|releases|git/(refs|tags)|contents/)|(^|/)graphql\b'
+  SHELL_RE='\bgit\b[\s\S]{0,200}?\bpush\b|\bgh\b[\s\S]{0,200}?\b(pr|api|release|workflow|alias)\b'
+  if grep -qPi "^\s*${SLUG_RE}" <<< "$C_WORDS" || \
+     { [[ "$C_TOOLS" == *COMPOSIO_PROXY_* ]] && grep -qPi "$ENDPOINT_RE" <<< "$C_WORDS"; } || \
+     { [[ "$C_TOOLS" == *COMPOSIO_REMOTE_* ]] && grep -qzPi "\b${SLUG_RE}|${ENDPOINT_RE}|${SHELL_RE}" <<< "$C_TEXT"; }; then
     deny "🛑 RELEASE GUARD: GitHub pull request, release, ref and file operations through Composio are blocked here.\n\nUse gh instead, so the guard can check the request."
   fi
   echo '{}'

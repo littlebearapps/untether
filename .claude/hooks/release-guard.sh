@@ -253,7 +253,7 @@ SEG_TAIL='(?:\$\([^()]*(?:\([^()]*\)[^()]*)*\)|`[^`]*`|[^;&|])*'
 # `ssh host '…'`, `xargs`, `bash <<EOF`) runs that string, so its quotes are
 # treated as command separators and nothing is blanked. Computed for every
 # command: the settings-file and restart checks below use it too (#940).
-if printf '%s' "$COMMAND" | grep -qP -- "${CMD_POS}(?:(?:ba|z|da|k)?sh\\s+(?:-\\w+\\s+)*-\\w*c\\b|(?:ba|z|da|k)?sh\\b[^;&|]*<<|eval\\b|ssh(?![\\w-])|su\\s[^;&|]*-c\\b|xargs\\b|watch\\b|parallel\\b)"; then
+if printf '%s' "$COMMAND" | grep -qP -- "${CMD_POS}(?:[\\w./~-]*/)?(?:(?:ba|z|da|k)?sh\\s+(?:-\\w+\\s+)*-\\w*c\\b|(?:ba|z|da|k)?sh\\b[^;&|]*<<|eval\\b|ssh(?![\\w-])|su\\s[^;&|]*-c\\b|xargs\\b|watch\\b|parallel\\b)"; then
   STRUCT_COMMAND=$(printf '%s' "$COMMAND" | tr "\"'" ';;')
 else
   STRUCT_COMMAND=$(printf '%s' "$COMMAND" | struct_command)
@@ -510,9 +510,13 @@ ours_in() {  # true if $1 names this repo's .claude/settings.json or hooks.json 
   return 1
 }
 # True if $1 names a guard script. Any path counts, as in release-guard-protect.sh;
-# tests/test-release-guard.sh isn't one.
+# tests/test-release-guard.sh isn't one. Read with and without quotes and
+# backslashes: the shell drops them from `release-guard"".sh`. No pipe into
+# grep -q: it can quit early, and pipefail would turn that match into a miss.
 guard_in() {
-  printf '%s\n' "$1" | grep -qP -- '(?<![\w-])(?:release-guard[\w-]*|help-faq-protect)(?:\.sh|[*?\[{])'
+  local PLAIN
+  PLAIN=$(printf '%s\n' "$1" | tr -d "\"'\\\\")
+  grep -qP -- '(?<![\w-])(?:release-guard[\w-]*|help-faq-protect)(?:\.sh|[*?\[{])' <<< "$1"$'\n'"$PLAIN"
 }
 GUARD_DIR_RE='\.claude(?:/\*?|/hooks(?:/(?:[^\s/<>;&|()]*[*?\[{][^\s<>;&|()]*)?)?)?(?=[\s;&|)"'"'"']|$)'
 SETTINGS_REASON="Cannot modify .claude/settings.json (the hook registration) or the guard scripts in .claude/hooks via shell commands. For another project's .claude files, use an absolute path."
@@ -550,10 +554,14 @@ fi
 # so an unknown wrapper fails closed; quoted text and other commands don't count.
 GUARD_DIR_VERBS='(?<![\w-])(?:rm|rmdir|mv|chmod|chown|shred|truncate)(?![\w-])|\bgit\s(?:.*\s)?(?:checkout|restore)(?![\w-])|\bfind\s.*\s-delete\b'
 GUARD_VERBS="${GUARD_DIR_VERBS}"'|(?<![\w-])(?:cp|install|dd|tee|unlink|ln|rsync|touch|sponge|patch|n?vim?|nano|emacs|ed)(?![\w-])|\bsed\s(?:.*\s)?(?:-[a-zA-Z]*i|--in-place)|awk\s(?:.*\s)?-i\s*inplace|\bgit\s(?:.*\s)?apply(?![\w-])'
+# A segment run by one of these only reads, whatever words it searches for,
+# unless it substitutes another command. Redirects are checked separately.
+GUARD_READER='^\s*(?:[\w./~-]*/)?(?:grep|cat|head|tail|wc|ls|diff)\s(?!.*(?:\$\(|`|[<>]\())'
 GUARD_NAMED=false
 if guard_in "$COMMAND"; then GUARD_NAMED=true; fi
 if [ "$GUARD_NAMED" = true ] || ours_in "$COMMAND" "$GUARD_DIR_RE"; then
   while IFS= read -r SEG; do
+    printf '%s' "$SEG" | grep -qP -- "$GUARD_READER" && continue
     if { guard_in "$SEG" || { [ "$GUARD_NAMED" = true ] && printf '%s' "$SEG" | grep -qP '\$|""'; }; } && \
        printf '%s' "$SEG" | grep -qP -- "$GUARD_VERBS"; then
       BLOCKED=true
@@ -563,6 +571,14 @@ if [ "$GUARD_NAMED" = true ] || ours_in "$COMMAND" "$GUARD_DIR_RE"; then
       REASON="$SETTINGS_REASON"
     fi
   done < <(printf '%s\n' "${STRUCT_COMMAND//$'\\\n'/ }" | tr ';&|' '\n\n\n')
+  # A shell behind a wrapper the hook doesn't know (`flock f bash -c '…'`): its
+  # string was blanked above, so look for the write in the raw command.
+  if [ "$GUARD_NAMED" = true ] && \
+     printf '%s' "$STRUCT_COMMAND" | grep -qP -- '(?<![\w.-])(?:(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\b|eval\b|ssh(?![\w-])|su\s[^;&|]*-c\b)' && \
+     printf '%s' "$COMMAND" | grep -qP -- "${GUARD_VERBS}|>>?\\|?\\s*\\S*(?:release-guard|help-faq-protect)"; then
+    BLOCKED=true
+    REASON="$SETTINGS_REASON"
+  fi
   # A redirect into a guard script, or into a target the hook can't read.
   GUARD_REDIR=$(printf '%s' "$STRUCT_COMMAND" | grep -oP -- '>>?\|?\s*\K\S+' || true)
   if [ "$GUARD_NAMED" = true ] && { guard_in "$GUARD_REDIR" || printf '%s' "$GUARD_REDIR" | grep -qP '\$|""'; }; then
