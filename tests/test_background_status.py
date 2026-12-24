@@ -193,6 +193,14 @@ def test_block_lists_only_live_top_level_background_tasks() -> None:
     assert len(lines) == 3
 
 
+def test_1774_block_masks_a_key_in_a_shell_command() -> None:
+    key = "sk-ant-api03-" + "A" * 40
+    block = render_background_block([_bash("b1", f"X_KEY={key} gh run")], now=1.0)
+    assert block is not None
+    assert "AAAA" not in block
+    assert "secret" in block
+
+
 def test_block_is_none_without_live_background_work() -> None:
     assert render_background_block([], now=0.0) is None
     assert (

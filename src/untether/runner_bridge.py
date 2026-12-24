@@ -5311,7 +5311,8 @@ class ProgressEdits:
         line only, no ``kind:`` prefix and no ``(status)`` suffix. The raw
         :meth:`_last_action_summary` form stays for log fields."""
         for action_state in reversed(list(self.tracker._actions.values())):
-            return _trim_line(action_state.action.title or "", 80) or None
+            title = redact_error_secrets(action_state.action.title or "")  # #1774
+            return _trim_line(title, 80) or None
         return None
 
     async def _run_loop(self, bg_tg: anyio.abc.TaskGroup) -> None:

@@ -39,6 +39,7 @@ from .transport import (
     Transport,
     message_kind,
 )
+from .utils.error_display import redact_error_secrets
 
 logger = get_logger(__name__)
 
@@ -223,7 +224,8 @@ def task_label(task: Any, width: int = DESC_WIDTH) -> str:
         or getattr(task, "task_type", None)
         or "background task"
     )
-    return shorten(_one_line(raw), width) or "background task"
+    # #1774: a background shell's description can be its command.
+    return shorten(redact_error_secrets(_one_line(raw)), width) or "background task"
 
 
 def task_elapsed(task: Any, now: float) -> float:
@@ -255,7 +257,7 @@ def _task_step(task: Any) -> str | None:
     step = getattr(task, "last_step", None) or getattr(task, "last_tool_name", None)
     if not step:
         return None
-    return shorten(_one_line(step), STEP_WIDTH) or None
+    return shorten(redact_error_secrets(_one_line(step)), STEP_WIDTH) or None
 
 
 def format_live_row(task: Any, now: float, *, markdown: bool = False) -> str:

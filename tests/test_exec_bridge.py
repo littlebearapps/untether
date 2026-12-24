@@ -14889,6 +14889,21 @@ def test_919_last_action_display_strips_and_truncates() -> None:
     assert not disp.startswith("note:")
 
 
+def test_1774_last_action_display_masks_a_key() -> None:
+    from untether.model import Action, ActionEvent
+
+    edits = _make_edits(FakeTransport(), _KeyboardPresenter())
+    title = "x" * 60 + " sk-ant-api03-" + "A" * 40
+    edits.tracker.note_event(
+        ActionEvent(
+            engine="pi",
+            action=Action(id="a1", kind="command", title=title),
+            phase="started",
+        )
+    )
+    assert edits._last_action_display() == "x" * 60 + " [secret]"
+
+
 @pytest.mark.anyio
 async def test_919_log_field_keeps_raw_form() -> None:
     transport = FakeTransport()
