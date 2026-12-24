@@ -18,7 +18,9 @@ Listed alphabetically by first name:
 - [Charles Cooper](https://github.com/charles-cooper)
 - [codyw912](https://github.com/codyw912)
 - [cxi09l](https://github.com/cxi09l)
+- [dantebo3010](https://github.com/dantebo3010)
 - [Dvredin](https://github.com/Dvredin)
+- [kolinabir](https://github.com/kolinabir)
 - [Langning Zhang](https://github.com/Boulea7)
 - [Leo Liu](https://github.com/lsj5031)
 - [Lewis Freiberg](https://github.com/l3wi)
@@ -29,6 +31,7 @@ Listed alphabetically by first name:
 - [quantum F](https://github.com/rahshaun44-byte)
 - [Richard](https://github.com/richardliang2015)
 - [Sebastian N. Fernandez](https://github.com/snf)
+- [tirasgo](https://github.com/tirasgo)
 - [z80](https://github.com/z80dev)
 - [Zorro909](https://github.com/Zorro909)
 

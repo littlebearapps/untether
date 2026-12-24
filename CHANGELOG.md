@@ -11,7 +11,7 @@
 
 ### fixes
 
-- **security(config):** an error about a mistake in untether.toml no longer shows the values around it, which could include the bot token. It names the setting and what is wrong [#1796](https://github.com/littlebearapps/untether/issues/1796)
+- **security(config):** an error about a mistake in untether.toml no longer shows the values around it, which could include the bot token. It names the setting and what is wrong. Thanks to [@XorDu](https://github.com/XorDu), who sent the same fix independently ([#1797](https://github.com/littlebearapps/untether/pull/1797)) [#1796](https://github.com/littlebearapps/untether/issues/1796)
 - **security(progress):** API keys and tokens in a command or tool title are now masked on the live progress card, in finished rows, background task labels and stall notices, as they already were in errors. Approval cards still show the full text while they wait, so you can see what you approve. Thanks to [@dantebo3010](https://github.com/dantebo3010) for the report and first fix ([#1776](https://github.com/littlebearapps/untether/pull/1776)) [#1774](https://github.com/littlebearapps/untether/issues/1774)
 - **security(logging):** your messages and prompts no longer appear in the service log at the normal level; it records their length instead. The text is still logged at debug level, and a message you send as a reply still writes its `approval.ingress` line, text included ([#1462](https://github.com/littlebearapps/untether/issues/1462)) [#1782](https://github.com/littlebearapps/untether/issues/1782)
 - **fix(antigravity):** in Workspace and Plan first, a message queued behind a run that changed agy's own config now waits on its card, which lists what changed, until you tap **Run anyway** or send a newer message
