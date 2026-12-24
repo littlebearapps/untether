@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit reviews are advisory and posted publicly. For a security fix that
+# isn't public yet, put "@coderabbitai ignore" in the PR description on opening.
+reviews:
+  request_changes_workflow: false
+  auto_review:
+    # Added to the default branch (master), which is always reviewed.
+    base_branches:
+      - "^dev$"
+    ignore_usernames:
+      - "dependabot[bot]"
