@@ -61,6 +61,7 @@ from .model import (
 from .orphan_approvals import OrphanApprovalSurface
 from .presenter import Presenter
 from .progress import (
+    ActionState,
     ProgressState,
     ProgressTracker,
     close_open_actions,
@@ -3153,6 +3154,10 @@ class ProgressEdits:
         # #1319: which approval a push belongs to. Bumped once that approval
         # is answered or the run/turn ends, so a push landing later is stale.
         self._approval_notify_seq: int = 0
+        # #1793: whose buttons the card shows, to push again when it moves on.
+        self._approval_card_request_id: str | None = None
+        self._approval_moved_notify_delay_s: float = 5.0
+        self._run_loop_done = anyio.Event()
         # #920: the pending-approval stall reminder is owned like
         # ``_approval_notify_ref``: one visible copy (a refire replaces it),
         # deleted once its request resolves or the run/turn ends.
@@ -3300,6 +3305,7 @@ class ProgressEdits:
         async with anyio.create_task_group() as bg_tg:
             bg_tg.start_soon(_monitor)
             await self._run_loop(bg_tg)
+            self._run_loop_done.set()
             stall_scope.cancel()
 
     def _heartbeat_tick(self) -> None:
@@ -5487,6 +5493,13 @@ class ProgressEdits:
 
             pending_notify: str | None = None
             notify_seq = self._approval_notify_seq
+            card_moved = (
+                has_approval
+                and had_approval
+                and _kb_request_id is not None
+                and _kb_request_id != self._approval_card_request_id
+            )
+            self._approval_card_request_id = _kb_request_id if has_approval else None
             try:
                 # Send full outline as separate message(s) when approval buttons appear
                 if has_approval and not had_approval and not self._outline_sent:
@@ -5528,18 +5541,18 @@ class ProgressEdits:
                     if self._outline_just_resolved:
                         self._outline_just_resolved = False
                     else:
-                        # Contextual notification text
-                        notify_text = "Action required \u2014 approval needed"
-                        for a in state.actions:
-                            if not a.completed and a.action.detail.get("ask_question"):
-                                notify_text = question_notify_text(self.tracker.engine)
-                                break
-
                         # #1083: sent after this cycle's edit (below) has
                         # landed. The outbox sends a new message before a
                         # pending edit, so starting it here let the push
                         # arrive seconds before the buttons it points at.
-                        pending_notify = notify_text
+                        pending_notify = self._approval_notify_text(_a)
+                elif card_moved and _kb_request_id is not None:
+                    bg_tg.start_soon(
+                        self._notify_moved_approval,
+                        _kb_request_id,
+                        self._approval_notify_text(_a),
+                        notify_seq,
+                    )
                 elif had_approval and not has_approval:
                     ref_to_delete = self._approval_notify_ref
                     self._approval_notify_ref = None
@@ -5644,7 +5657,42 @@ class ProgressEdits:
 
             self.rendered_seq = seq_at_render
 
-    async def _send_approval_notify(self, text: str, seq: int) -> None:
+    def _approval_notify_text(self, shown: ActionState | None) -> str:
+        if shown is not None and shown.action.detail.get("ask_question"):
+            return question_notify_text(self.tracker.engine)
+        return "Action required \u2014 approval needed"
+
+    async def _notify_moved_approval(
+        self, request_id: str, text: str, seq: int
+    ) -> None:
+        """#1793: the card moved on to a request that was already waiting. Push
+        again, in place of the last push, unless it is answered first: no ping
+        while the user taps through several."""
+        with anyio.move_on_after(self._approval_moved_notify_delay_s):
+            await self._run_loop_done.wait()
+            return
+        if (
+            self._finalizing
+            or seq != self._approval_notify_seq
+            or request_id != self._approval_card_request_id
+        ):
+            return
+        snaps = self._control_snapshots()
+        if snaps is not None and request_id not in {s.request_id for s in snaps}:
+            return
+        logger.info(
+            "progress_edits.approval_moved_notify",
+            channel_id=self.channel_id,
+            request_id=request_id,
+        )
+        self._approval_notify_seq += 1  # #1319: a push still in flight is stale
+        await self._send_approval_notify(
+            text, self._approval_notify_seq, replace=self._approval_notify_ref
+        )
+
+    async def _send_approval_notify(
+        self, text: str, seq: int, *, replace: MessageRef | None = None
+    ) -> None:
         """The "Action required" push, a reply to the progress message.
 
         #1319: the push can land seconds later (group pacing), after its
@@ -5667,6 +5715,7 @@ class ProgressEdits:
                         notify=True,
                         reply_to=self.progress_ref,
                         thread_id=self.thread_id,
+                        replace=replace,
                     ),
                 )
                 if ref is None:

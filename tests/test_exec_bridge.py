@@ -6,7 +6,7 @@ import time
 import uuid
 from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -14,7 +14,14 @@ import structlog.testing
 
 from tests.factories import action_completed, action_started
 from untether.markdown import MarkdownParts, MarkdownPresenter
-from untether.model import CompletedEvent, ResumeToken, StartedEvent, UntetherEvent
+from untether.model import (
+    Action,
+    ActionEvent,
+    CompletedEvent,
+    ResumeToken,
+    StartedEvent,
+    UntetherEvent,
+)
 from untether.progress import ProgressTracker
 from untether.runner_bridge import (
     _EPHEMERAL_MSGS,
@@ -1256,6 +1263,120 @@ async def test_1319_late_push_leaves_the_next_approvals_push_alone(
         assert transport.delete_calls == [push_a, push_b]
         assert NOTIFY_KEY not in load_active_progress(path)["123:1"]
         edits.signal_send.close()
+
+
+class _Overlap1793:
+    """Two approvals waiting at once on one card (oldest first)."""
+
+    def __init__(self) -> None:
+        from untether.telegram.bridge import TelegramPresenter
+
+        self.transport = FakeTransport()
+        self.edits = _make_edits(
+            self.transport, cast(Any, TelegramPresenter()), engine="claude"
+        )
+        self.edits._approval_moved_notify_delay_s = 0.02
+        self.pending: list[str] = []
+        self.edits.stream = SimpleNamespace(
+            engine_state=SimpleNamespace(
+                control_request_snapshot=lambda: [
+                    SimpleNamespace(request_id=rid) for rid in self.pending
+                ]
+            )
+        )
+
+    async def ask(self, rid: str, **detail: Any) -> None:
+        self.pending.append(rid)
+        await self._event(rid, "started", detail)
+
+    async def answer(self, rid: str) -> None:
+        self.pending.remove(rid)
+        await self._event(rid, "completed", {})
+
+    async def _event(self, rid: str, phase: Any, detail: dict[str, Any]) -> None:
+        keyboard = {"buttons": [[{"text": "Approve", "callback_data": f"a:{rid}"}]]}
+        await self.edits.on_event(
+            ActionEvent(
+                engine=self.edits.tracker.engine,
+                action=Action(
+                    id=rid,
+                    kind="warning",
+                    title=rid,
+                    detail={"request_id": rid, "inline_keyboard": keyboard, **detail}
+                    if phase == "started"
+                    else {"request_id": rid},
+                ),
+                phase=phase,
+                ok=True if phase == "completed" else None,
+            )
+        )
+        await _settle_1319()
+
+    def pushes(self) -> list[str]:
+        return [c["message"].text for c in self.transport.send_calls]
+
+
+@pytest.mark.anyio
+async def test_1793_push_again_when_the_card_moves_to_the_next_request() -> None:
+    chat = _Overlap1793()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(chat.edits.run)
+        await chat.ask("A")
+        await chat.ask("B", ask_question="Which one?")
+        assert len(chat.pushes()) == 1  # the card still shows A
+        await chat.answer("A")
+        assert len(chat.pushes()) == 1  # not straight away
+        await anyio.sleep(0.1)
+        assert chat.pushes() == [
+            "Action required \u2014 approval needed",
+            "Question from Claude Code",
+        ]
+        first, second = chat.transport.send_calls
+        assert second["options"].notify is True
+        assert second["options"].replace == first["ref"]  # one push at a time
+        assert chat.edits._approval_notify_ref == second["ref"]
+        await chat.answer("B")
+        assert chat.transport.delete_calls[-1] == second["ref"]
+        await anyio.sleep(0.05)
+        assert len(chat.pushes()) == 2
+        chat.edits.signal_send.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("how", ["answered", "tapped", "run_end"])
+async def test_1793_no_push_for_a_request_answered_within_the_wait(how: str) -> None:
+    """Tapping through several in a row stays quiet."""
+    chat = _Overlap1793()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(chat.edits.run)
+        await chat.ask("A")
+        await chat.ask("B")
+        await chat.ask("C")
+        await chat.answer("A")
+        if how == "answered":  # the card is on C by then, and that is answered too
+            await chat.answer("B")
+            await chat.answer("C")
+        elif how == "tapped":  # answered, the card not repainted yet
+            chat.pending.clear()
+        else:
+            await chat.edits.stop_repaints()
+        await anyio.sleep(0.1)
+        assert len(chat.pushes()) == 1
+        chat.edits.signal_send.close()
+
+
+@pytest.mark.anyio
+async def test_1793_waiting_push_never_holds_up_the_end_of_the_loop() -> None:
+    chat = _Overlap1793()
+    chat.edits._approval_moved_notify_delay_s = 60
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(chat.edits.run)
+            await chat.ask("A")
+            await chat.ask("B")
+            await chat.answer("A")
+            chat.edits.signal_send.close()
+    assert len(chat.pushes()) == 1
 
 
 @pytest.mark.anyio

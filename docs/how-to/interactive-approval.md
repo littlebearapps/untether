@@ -162,6 +162,8 @@ In a chat with several allowed users, any of them can answer any request by defa
 
 When approval buttons appear, Untether sends a separate notification message so you don't miss it — even if your phone is locked or you're in another app.
 
+When several requests are waiting, answering one moves the buttons on to the next. If that one is still unanswered about 5 seconds later, a new notification replaces the old one, so you get no extra pings while you tap through several in a row ([#1793](https://github.com/littlebearapps/untether/issues/1793)).
+
 ## Ephemeral cleanup
 
 Approval-related messages (notifications, button messages) are automatically deleted when the run finishes, keeping your chat clean.
