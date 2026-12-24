@@ -4,17 +4,20 @@ note and its **Run anyway** button."""
 from __future__ import annotations
 
 import contextlib
+import math
 from typing import TYPE_CHECKING, cast
 
 import anyio
 
 from ..antigravity import config_hold
+from ..config import ConfigError
 from ..logging import get_logger
 from ..progress import ProgressTracker
 from ..scheduler import JobHold, ThreadJob, ThreadScheduler
 from ..transport import MessageRef, RenderedMessage, SendOptions
 from .budget_notice import EXPIRED_TOAST
 from .context import queued_context_line
+from .render import render_markdown
 
 if TYPE_CHECKING:
     from ..live_followup import CwdFor
@@ -23,7 +26,8 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-RUN_HELD_CALLBACK_DATA = "untether:run_held"
+# Then the ``JobHold.since`` the card shows.
+RUN_HELD_CALLBACK_PREFIX = "untether:run_held:"
 RUN_HELD_TOAST = "Starting the held messages"
 
 
@@ -34,14 +38,17 @@ async def hold_for_job(job: ThreadJob, *, cwd_for: CwdFor) -> JobHold | None:
         cwd = await cwd_for(job)
         if cwd is None:
             return None
-        return await anyio.to_thread.run_sync(config_hold.hold_for, cwd)
-    except Exception:  # noqa: BLE001 — the run reports a folder it can't use
+        root = await anyio.to_thread.run_sync(config_hold.root_of, cwd)
+    except ConfigError:
+        return None  # no usable folder: the run refuses with the reason
+    except Exception:  # noqa: BLE001 — can't rule a change out
         logger.warning("held_jobs.check_failed", chat_id=job.chat_id, exc_info=True)
-        return None
+        return config_hold.hold_unknown()
+    return config_hold.hold_for(root)
 
 
 async def show_held(
-    cfg: TelegramBridgeConfig, job: ThreadJob, note: str
+    cfg: TelegramBridgeConfig, job: ThreadJob, hold: JobHold
 ) -> MessageRef | None:
     from .bridge import CANCEL_MARKUP
 
@@ -57,11 +64,20 @@ async def show_held(
     card = cfg.exec_cfg.presenter.render_progress(
         tracker.snapshot(context_line=context_line), elapsed_s=0.0, label="held"
     )
-    run = {"text": "Run anyway", "callback_data": RUN_HELD_CALLBACK_DATA}
+    note, entities = render_markdown(hold.note)
+    shift = len(f"{card.text}\n\n".encode("utf-16-le")) // 2
+    run = {
+        "text": "Run anyway",
+        "callback_data": f"{RUN_HELD_CALLBACK_PREFIX}{hold.since!r}",
+    }
     message = RenderedMessage(
         text=f"{card.text}\n\n{note}",
         extra={
             **card.extra,
+            "entities": [
+                *card.extra.get("entities", ()),
+                *({**e, "offset": e["offset"] + shift} for e in entities),
+            ],
             "reply_markup": {
                 "inline_keyboard": [[run], *CANCEL_MARKUP["inline_keyboard"]]
             },
@@ -90,7 +106,12 @@ async def handle_run_held(
     query: TelegramCallbackQuery,
     scheduler: ThreadScheduler,
 ) -> None:
-    started = await scheduler.release_held(query.chat_id, query.message_id)
+    since = math.nan  # covers no hold
+    with contextlib.suppress(ValueError):
+        since = float((query.data or "").removeprefix(RUN_HELD_CALLBACK_PREFIX))
+    started = math.isfinite(since) and await scheduler.release_held(
+        query.chat_id, query.message_id, since
+    )
     logger.info(
         "held_jobs.run_anyway",
         chat_id=query.chat_id,

@@ -33,13 +33,17 @@ class ThreadJob:
     received_at: float = field(default_factory=time.monotonic, compare=False)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class JobHold:
     """Why a queued job has to wait for someone (see ``HoldJob``)."""
 
-    since: float  # a go-ahead given from here on covers it
+    # Names the hold: a go-ahead carries the ``since`` its card showed, and
+    # covers that hold and older ones, never a newer one.
+    since: float
     until: float  # a message received after this lets the queue go on
-    note: str
+    note: str  # markdown
+    # Called once someone has let the queue go on.
+    acknowledge: Callable[[], None] = lambda: None
 
 
 @dataclass(slots=True)
@@ -67,9 +71,9 @@ RunJob = Callable[[ThreadJob], Awaitable[None]]
 InjectJob = Callable[..., Awaitable[bool]]
 # Asked just before a queued job starts: None lets it run.
 HoldJob = Callable[[ThreadJob], Awaitable[JobHold | None]]
-# Shows a held job's note on its queued card. Returns the card when it had to
-# send one (the job had none).
-ShowHeld = Callable[[ThreadJob, str], Awaitable[MessageRef | None]]
+# Shows a hold on a job's queued card. Returns the card when it had to send
+# one (the job had none).
+ShowHeld = Callable[[ThreadJob, JobHold], Awaitable[MessageRef | None]]
 
 
 ThreadFilter = Callable[[ThreadId | None], bool]
@@ -439,11 +443,15 @@ class ThreadScheduler:
         if self._hold_job is None or (job.superseded and job.superseded()):
             return False
         hold = await self._hold_job(job)
-        if hold is None or go_ahead >= hold.since:
+        if hold is None:
+            return False
+        if go_ahead >= hold.since:
+            hold.acknowledge()
             return False
         async with self._lock:
             queue = self._pending_by_thread.setdefault(key, deque())
             if any(j.received_at > hold.until for j in (job, *queue)):
+                hold.acknowledge()
                 return False
             queue.appendleft(job)
             if job.progress_ref is not None:
@@ -458,7 +466,7 @@ class ThreadScheduler:
         for waiting in held if self._show_held is not None else ():
             if waiting not in queue:
                 continue  # cancelled or started meanwhile
-            card = await self._show_held(waiting, hold.note)
+            card = await self._show_held(waiting, hold)
             if card is None:
                 continue
             async with self._lock:
@@ -471,10 +479,11 @@ class ThreadScheduler:
         return True
 
     async def release_held(
-        self, chat_id: ChannelId, progress_msg_id: MessageId
+        self, chat_id: ChannelId, progress_msg_id: MessageId, since: float
     ) -> bool:
-        """Run anyway: start the held queue the card belongs to. False when
-        the card's job isn't waiting any more."""
+        """Run anyway: start the held queue the card belongs to; ``since`` is
+        the :class:`JobHold` the card showed (a newer one holds the queue
+        again). False when the card's job isn't waiting any more."""
         async with self._lock:
             job = self._queued_by_progress.get((chat_id, progress_msg_id))
             if job is None:
@@ -483,7 +492,7 @@ class ThreadScheduler:
             if key in self._active_threads:
                 return True  # a newer message already restarted it
             self._active_threads.add(key)
-        self._task_group.start_soon(self._thread_worker, key, time.monotonic())
+        self._task_group.start_soon(self._thread_worker, key, since)
         return True
 
     async def _thread_worker(self, key: str, go_ahead: float = float("-inf")) -> None:

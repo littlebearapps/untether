@@ -5004,7 +5004,9 @@ async def run_main_loop(
                             state.running_tasks,
                             scheduler,
                         )
-                    elif update.data == held_jobs.RUN_HELD_CALLBACK_DATA:
+                    elif (update.data or "").startswith(
+                        held_jobs.RUN_HELD_CALLBACK_PREFIX
+                    ):
                         tg.start_soon(held_jobs.handle_run_held, cfg, update, scheduler)
                     elif is_run_anyway_callback(update.data):
                         # #896: one-shot "Run anyway" past the daily budget.

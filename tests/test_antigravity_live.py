@@ -333,7 +333,7 @@ async def test_config_change_closes_after_turn(
         for e in run.events
         if isinstance(e, ActionEvent)
         and e.action.kind == "warning"
-        and e.action.title.startswith("⚠️ Antigravity changed .agents/hooks.json")
+        and e.action.title.startswith("⚠️ Antigravity changed `.agents/hooks.json`")
     ]
     assert rows
     assert not any(isinstance(e, TurnEvent) for e in run.events)

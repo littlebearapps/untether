@@ -768,7 +768,7 @@ async def test_workspace_config_change_warns(
         events = await _run(runner)
     rows = _warning_rows(events)
     assert any(
-        r.action.title.startswith("⚠️ Antigravity changed .agents/hooks.json")
+        r.action.title.startswith("⚠️ Antigravity changed `.agents/hooks.json`")
         for r in rows
     )
     (log,) = [e for e in logs if e["event"] == "antigravity.workspace_config_changed"]
@@ -2651,11 +2651,13 @@ def test_final_warning_block_dedupes_and_escapes() -> None:
     assert agy.final_warning_block([]) is None
 
 
-def test_final_warning_block_keeps_untether_commands_as_code_1083() -> None:
+def test_final_warning_block_keeps_code_spans_1083() -> None:
     """#1083: the final showed the plugin row's `untether agy-gate status`
-    with literal backticks (escaped). Untether's commands stay code; any
-    other backtick is still escaped."""
+    with literal backticks (escaped). A row's code spans (commands, paths)
+    stay code; a backtick that opens none is still escaped."""
     block = agy.final_warning_block(
-        ["⚠️ run `untether agy-gate status` on the host (`*x*`)."]
+        ["⚠️ run `untether agy-gate status` on the host (`` a`*b* ``, *c*, d`)."]
     )
-    assert block == "⚠️ run `untether agy-gate status` on the host \\(\\`\\*x\\*\\`\\)."
+    assert block == (
+        "⚠️ run `untether agy-gate status` on the host \\(`` a`*b* ``, \\*c\\*, d\\`\\)."
+    )

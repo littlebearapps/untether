@@ -366,6 +366,7 @@ async def _run_engine(
         )
         # #981: where a decision taken later (a plan card) has to run.
         run_context_token = set_run_context(context)
+        run_hold_token = config_hold.run_started()
         try:
             run_fields = {
                 "chat_id": chat_id,
@@ -423,7 +424,7 @@ async def _run_engine(
             reset_run_sender_id(run_sender_token)
             reset_run_trigger_source(run_trigger_token)
             reset_run_context(run_context_token)
-            config_hold.run_ended(cwd)
+            config_hold.run_ended(run_hold_token)
     except Exception as exc:
         logger.exception(
             "handle.worker_failed",

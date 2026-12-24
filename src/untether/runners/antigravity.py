@@ -832,7 +832,7 @@ def gate_foreign_message(
     text = (
         "Ask me isn't available in this project: agy loads hooks, plugins, "
         "agents or MCP servers here that Untether doesn't manage "
-        f"({_paths_text(paths)}), and they run their own commands without "
+        f"({antigravity_scan.paths_text(paths)}), and they run their own commands without "
         "asking in Telegram. " + _ASK_ELSEWHERE
     )
     if offer:
@@ -1083,16 +1083,10 @@ def _plan_denial_text(labels: list[str]) -> str:
     )
 
 
-def _paths_text(paths: list[str], limit: int = 5) -> str:
-    shown = ", ".join(paths[:limit])
-    more = len(paths) - limit
-    return f"{shown} and {more} more" if more > 0 else shown
-
-
 def config_changed_message(paths: list[str]) -> str:
     return (
         "agy's workspace config changed since someone last ran Antigravity in "
-        f"this chat's project ({_paths_text(paths)}), so this scheduled run is "
+        f"this chat's project ({antigravity_scan.paths_text(paths)}), so this scheduled run is "
         "held. The next message someone sends in the chat will run with the "
         "changed config and show what changed in a ⚠️ row; the schedule runs "
         "again after that. Check those files first if you didn't change them."
@@ -1957,9 +1951,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         ):
             from ..antigravity import config_hold
 
-            await anyio.to_thread.run_sync(
-                config_hold.note_change, pre.cwd, pre.agy_changed
-            )
+            root = await anyio.to_thread.run_sync(config_hold.root_of, pre.cwd)
+            config_hold.note_change(root, pre.agy_changed)
         return rows
 
     def _warm_eligibility(
@@ -3810,7 +3803,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         state,
                         "antigravity.config.present",
                         "⚠️ This project has agy hooks, plugins or MCP servers "
-                        f"that Untether doesn't manage ({_paths_text(paths)}). "
+                        f"that Untether doesn't manage ({antigravity_scan.paths_text(paths)}). "
                         "They run their own commands in every mode, including "
                         "Workspace. Review them if you didn't add them.",
                         {"paths": paths},
@@ -5040,7 +5033,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 _warning_event(
                     factory,
                     f"antigravity.config.changed.{set_name}",
-                    f"⚠️ Antigravity changed {_paths_text(paths)} — agy (or "
+                    f"⚠️ Antigravity changed {antigravity_scan.paths_text(paths)} — agy (or "
                     "another engine) will load it on the next run. Review it "
                     "before sending another message."
                     + (
@@ -5392,19 +5385,18 @@ def _note_warning(titles: list[str], evt: UntetherEvent) -> None:
         titles.append(title)
 
 
-# #1083: an Untether command a row names as code (`untether agy-gate status`).
-_UNTETHER_COMMAND_SPAN = re.compile(r"`(untether [^`\n]+)`")
+# #1083: a command (`untether agy-gate status`) or path a row writes as code.
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)")
 
 
-def _escape_keeping_commands(line: str) -> str:
-    """Escaped, except the ``untether …`` commands a row writes as code,
-    which stay code spans (as in the progress row and the 🔐 page) rather
-    than showing their backticks."""
+def _escape_keeping_code(line: str) -> str:
+    """Escaped, except a row's code spans, which stay as in the progress row
+    and the 🔐 page rather than showing their backticks."""
     out: list[str] = []
     pos = 0
-    for match in _UNTETHER_COMMAND_SPAN.finditer(line):
+    for match in _CODE_SPAN.finditer(line):
         out.append(escape_markdown(line[pos : match.start()]))
-        out.append(inline_code(match.group(1)))
+        out.append(match.group())
         pos = match.end()
     out.append(escape_markdown(line[pos:]))
     return "".join(out)
@@ -5415,7 +5407,7 @@ def final_warning_block(titles: list[str]) -> str | None:
     lines = list(dict.fromkeys(t for t in titles if t))
     if not lines:
         return None
-    return HARD_BREAK.join(_escape_keeping_commands(line) for line in lines)
+    return HARD_BREAK.join(_escape_keeping_code(line) for line in lines)
 
 
 def _with_warning_block[E: (CompletedEvent, TurnEvent)](evt: E, titles: list[str]) -> E:
