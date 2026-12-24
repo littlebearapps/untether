@@ -837,7 +837,7 @@ class SecuritySettings(_SettingsModel):
         already cover families (``VAULT_*`` is configured as ``"VAULT_"``).
         """
         cleaned: list[str] = []
-        for entry in v:
+        for number, entry in enumerate(v, 1):
             if not isinstance(entry, str):
                 raise ValueError(
                     f"env allowlist entries must be strings (got {type(entry).__name__})"
@@ -847,8 +847,10 @@ class SecuritySettings(_SettingsModel):
                 raise ValueError("env allowlist entries must not be empty")
             if not _ENV_NAME_RE.match(stripped):
                 raise ValueError(
-                    f"invalid env name {entry!r} — must match [A-Z_][A-Z0-9_]* "
-                    "(uppercase letters, digits, underscores; cannot start with a digit)"
+                    # #1796: not quoted, as a pasted KEY=value may hold a secret.
+                    f"invalid env name in entry {number} — must match "
+                    "[A-Z_][A-Z0-9_]* (uppercase letters, digits, underscores; "
+                    "cannot start with a digit; no value)"
                 )
             cleaned.append(stripped)
         return cleaned

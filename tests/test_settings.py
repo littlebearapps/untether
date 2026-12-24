@@ -1377,3 +1377,15 @@ def test_1796_validation_error_names_the_setting_not_the_token(
     assert not any(
         _FAKE_TOKEN[i : i + 5] in message for i in range(len(_FAKE_TOKEN) - 4)
     )
+
+
+@pytest.mark.parametrize("key", ["env_extra_allow", "env_extra_prefix_allow"])
+def test_1796_env_allowlist_error_does_not_quote_the_entry(key: str) -> None:
+    from pydantic import ValidationError
+
+    from untether.settings import SecuritySettings
+
+    with pytest.raises(ValidationError) as excinfo:
+        SecuritySettings.model_validate({key: ["GOOD", "MY_KEY=pasted-secret"]})
+    assert "invalid env name in entry 2" in str(excinfo.value)
+    assert "pasted-secret" not in str(excinfo.value)
