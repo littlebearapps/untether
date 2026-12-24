@@ -1321,7 +1321,7 @@ def test_settings_validation_errors_hide_telegram_bot_token(tmp_path: Path) -> N
     token = "1234567890:AAHfakeSecretTokenValueForTesting12345"
     secret_tail = token.split(":", 1)[1][-12:]
 
-    missing_chat_id = tmp_path / "missing_chat_id.toml"
+    missing_chat_id = tmp_path / "config.toml"
     missing_chat_id.write_text(
         'transport = "telegram"\n\n'
         "[transports.telegram]\n"
@@ -1331,7 +1331,7 @@ def test_settings_validation_errors_hide_telegram_bot_token(tmp_path: Path) -> N
     with pytest.raises(ConfigError) as exc_info:
         load_settings(missing_chat_id)
     msg = str(exc_info.value)
-    assert "chat_id" in msg
+    assert "transports.telegram.chat_id" in msg
     assert "1234567890" not in msg
     assert secret_tail not in msg
 
