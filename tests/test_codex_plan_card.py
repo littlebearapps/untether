@@ -363,6 +363,9 @@ def test_live_approve_is_an_options_change() -> None:
         ),
         ("## Count text files\n- step", "Count text files"),
         ("1. First step", "First step"),
+        ("**Build app:** Run tests", "Build app: Run tests"),
+        ("- **Build** and **test**", "Build and test"),
+        ("**Unclosed", "Unclosed"),
         ("`", "plan"),
     ],
 )
