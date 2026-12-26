@@ -648,7 +648,8 @@ for this, as a tripwire and not a sandbox:
   queued message's card does, one message names the files: `⚠️ agy's config changed during a run (…), and no answer
   said so.` If that can't be sent, it's still owed: the next message in the session is held once with a card, and a run
   the queue can't hold (a cron or webhook, another chat's, or the first after `/new`) tries the message again right
-  before agy starts, then starts either way. Only a message known to be in the chat counts (not an edit that a newer
+  before agy starts, then starts either way. Each change is told once: a message sent within that second gets the held
+  card instead of the notice, and one sent while the notice is going out waits for it, then runs. Only a message known to be in the chat counts (not an edit that a newer
   one replaced); a held card that can't be edited is sent as a new message, and every new message tries again. It works the same with live sessions on or off, and when nothing changed a queued
   message starts at once. Full access and Ask me runs never cause a hold (Full access already has a shell, and Ask me
   refuses changed config itself), but a message queued in either mode waits too when a Workspace or Plan first run in

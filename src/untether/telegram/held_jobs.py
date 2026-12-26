@@ -49,7 +49,9 @@ async def hold_for_job(job: ThreadJob, *, cwd_for: CwdFor) -> JobHold | None:
         return None  # no usable folder: the run refuses with the reason
     except Exception:  # noqa: BLE001 — can't rule a change out
         logger.warning("held_jobs.check_failed", chat_id=job.chat_id, exc_info=True)
+        await config_hold.notice_settled(None)
         return config_hold.hold_unknown()
+    await config_hold.notice_settled(root)
     return config_hold.hold_for(root)
 
 
@@ -58,23 +60,26 @@ async def announce_changes(
 ) -> None:
     """#1803: one message per project whose config a run changed without an
     answer to say so (a cancelled run)."""
-    for root in roots:
-        note, shown = config_hold.notice_for(root)
-        text, entities = render_markdown(note)
-        try:
-            sent = await transport.send(
-                channel_id=chat_id,
-                message=RenderedMessage(text=text, extra={"entities": entities}),
-                options=SendOptions(notify=True, thread_id=thread_id),
+    notices = [config_hold.notice_for(root) for root in roots]
+    try:
+        for note, settle in notices:
+            text, entities = render_markdown(note)
+            try:
+                sent = await transport.send(
+                    channel_id=chat_id,
+                    message=RenderedMessage(text=text, extra={"entities": entities}),
+                    options=SendOptions(notify=True, thread_id=thread_id),
+                )
+            except Exception:  # noqa: BLE001 — still owed: see ``config_hold``
+                logger.debug("held_jobs.announce_failed", exc_info=True)
+                sent = None
+            logger.warning(
+                "antigravity.config_change.announced", chat_id=chat_id, sent=bool(sent)
             )
-        except Exception:  # noqa: BLE001 — the next message is held instead
-            logger.debug("held_jobs.announce_failed", exc_info=True)
-            sent = None
-        logger.warning(
-            "antigravity.config_change.announced", chat_id=chat_id, sent=bool(sent)
-        )
-        if sent is not None:
-            shown()
+            settle(sent is not None)
+    finally:
+        for _, settle in notices:
+            settle(False)
 
 
 async def announce_before_run(
@@ -82,11 +87,11 @@ async def announce_before_run(
 ) -> None:
     """The same just before agy loads the change, for a run the queue doesn't
     hold: a trigger's, another chat's, or the first after ``/new``."""
-    unannounced = config_hold.unannounced()
-    if cwd is None or not unannounced:
+    if cwd is None or not config_hold.owed():
         return
     root = await anyio.to_thread.run_sync(config_hold.root_of, cwd)
-    if root in unannounced:
+    await config_hold.notice_settled(root)
+    if root in config_hold.unannounced():
         await announce_changes(transport, [root], chat_id=chat_id, thread_id=thread_id)
 
 

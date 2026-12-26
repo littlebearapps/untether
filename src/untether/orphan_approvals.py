@@ -82,6 +82,8 @@ def plan_request(
             [button("✅ Approve Plan", "approve"), button("❌ Deny", "deny")],
             [button("💬 Let's discuss", "chat")],
         ]
+    if plan and not plan.strip():
+        plan = None
     if plan and len(plan.encode("utf-16-le")) // 2 <= _PLAN_UNITS:
         return f"📋 **Plan**\n\n{plan}", rows
     kept = [

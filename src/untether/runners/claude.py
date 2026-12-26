@@ -1927,6 +1927,11 @@ _DISCUSS_ESCALATION_MESSAGE = (
 )
 
 
+# #1822: on a plan card shown while a steered message still isn't reported as
+# read, after the plan was sent back for it once.
+_UNREAD_NOTE = (
+    "⚠️ Claude hasn't read your last message yet; it may act on it after you approve."
+)
 # #1822: a steered message Claude hasn't read when it asks to leave plan mode.
 _UNREAD_MESSAGE_DENY = (
     "The user hasn't seen this plan yet. They sent you a message while you were "
@@ -2227,8 +2232,12 @@ class ClaudeStreamState:
     discuss_plans: dict[str, str | None] = field(default_factory=dict)
     discuss_plan: str | None = None
     discuss_round: int = 0
-    # #1822: steers for which a plan was sent back, once each.
+    # #1822: steers for which a plan was sent back, once each, and the cards
+    # shown while one was still unread.
     plan_sent_back: set[str] = field(default_factory=set)
+    unread_cards: set[str] = field(default_factory=set)
+    # What each held outline card shows, by request id, for a rescue.
+    outline_shown: dict[str, str] = field(default_factory=dict)
     # #508 ExitPlanMode plan body the user APPROVED in this turn, re-emitted
     # as "📋 Plan (approved)" in the final answer when the post-approval
     # result is brief or empty (research/audit tasks where Claude has nothing
@@ -2777,6 +2786,9 @@ class ClaudeStreamState:
             del registered[rid]
         for rid in [r for r in self.request_origin if r not in _REQUEST_TO_SESSION]:
             del self.request_origin[rid]
+        for rid in [r for r in self.outline_shown if r not in _REQUEST_TO_SESSION]:
+            del self.outline_shown[rid]
+        self.unread_cards &= _REQUEST_TO_SESSION.keys()
         writer_ok = sid in _SESSION_STDIN and sid in _ACTIVE_RUNNERS
         snaps: list[ControlRequestSnapshot] = []
         for rid, owner in list(_REQUEST_TO_SESSION.items()):
@@ -2810,11 +2822,12 @@ class ClaudeStreamState:
                     writer_ok=writer_ok,
                     input_details=(self.discuss_plans.get(rid) or "")
                     if synthetic
-                    else (_waiting_plan(self, rid, session_id=sid) or "")
+                    else self.outline_shown.get(rid, "")
                     if kind == "outline_hold"
                     else _rescue_input_details(
                         _REQUEST_TO_TOOL_NAME.get(rid, ""), _REQUEST_TO_INPUT.get(rid)
-                    ),
+                    )
+                    + (f"\n{_UNREAD_NOTE}" if rid in self.unread_cards else ""),
                     agent_id=origin[0],
                     decision_reason=origin[1],
                 )
@@ -7842,10 +7855,8 @@ def _resolve_exitplanmode_plan(
 
 
 def _unread_steers(state: ClaudeStreamState) -> set[str]:
-    """Steers the CLI hasn't read yet, except those a plan was already sent
-    back for: at most once per message, so this can't loop."""
-    waiting = state.steered_commands.keys() & state.awaiting_injected.keys()
-    return waiting - state.plan_sent_back
+    """Steers the CLI hasn't reported as read yet."""
+    return state.steered_commands.keys() & state.awaiting_injected.keys()
 
 
 def _send_plan_back(
@@ -7888,7 +7899,7 @@ def _waiting_plan(
         session_id=session_id,
         decision="shown",
     )
-    return body
+    return body if body and body.strip() else None
 
 
 def _reset_outline(state: ClaudeStreamState) -> None:
@@ -10096,7 +10107,8 @@ def _translate_claude_event_base(
                 isinstance(request, claude_schema.ControlCanUseToolRequest)
                 and getattr(request, "tool_name", "") == "ExitPlanMode"
                 and state.unattended_trigger is None
-                and (unread := _unread_steers(state))
+                # At most once per message, so this can't loop.
+                and (unread := _unread_steers(state) - state.plan_sent_back)
             ):
                 return _send_plan_back(state, factory, request_id, unread)
 
@@ -10113,9 +10125,14 @@ def _translate_claude_event_base(
                     _DISCUSS_CARRY.discard(session_id)
                     plan = _waiting_plan(state, request_id, session_id=session_id)
                     shown = (state.discuss_plan or "").strip()
-                    if not shown or (plan or "").strip() != shown:
+                    if (
+                        not shown
+                        or (plan or "").strip() != shown
+                        or _unread_steers(state)
+                    ):
                         # #1835: approved on a card that showed another plan
-                        # (or none): this one gets a card of its own, below.
+                        # (or none), or with a message Claude may not have
+                        # read: this one gets a card of its own, below.
                         logger.info(
                             "control_request.discuss_approval_other_plan",
                             request_id=request_id,
@@ -10181,6 +10198,8 @@ def _translate_claude_event_base(
                                 if outline and len(plan) < _OUTLINE_MIN_CHARS
                                 else plan
                             )
+                    if outline is not None and not outline.strip():
+                        outline = None
 
                     # Guard: outline pending but Claude hasn't written enough
                     # visible text — auto-deny with the outline instruction.
@@ -10316,6 +10335,11 @@ def _translate_claude_event_base(
                         )
                         if outline:
                             synth_title = "📋 Plan outline (see above)"
+                            if button_request_id == request_id:  # held open
+                                if _unread_steers(state):
+                                    # In the message with the buttons.
+                                    outline = f"{outline}\n\n---\n\n{_UNREAD_NOTE}"
+                                state.outline_shown[request_id] = outline
                             outline_detail["outline_full_text"] = outline
                             # #383: say what approving does.
                             if caption := _plan_approve_caption(state):
@@ -10413,6 +10437,9 @@ def _translate_claude_event_base(
             # #383: an ExitPlanMode approval says what approving does.
             if is_exit_plan_mode and (caption := _plan_approve_caption(state)):
                 warning_text += f"\n{caption}"
+            if is_exit_plan_mode and _unread_steers(state):
+                state.unread_cards.add(request_id)
+                warning_text += f"\n{_UNREAD_NOTE}"
 
             # Store in pending requests with timestamp
             state.pending_control_requests[request_id] = (event, time.time())

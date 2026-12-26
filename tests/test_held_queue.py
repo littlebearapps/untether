@@ -281,6 +281,10 @@ async def test_cancelled_run_that_changed_config_holds_the_queue(chat: Any) -> N
     assert _notices(chat.transport) == []  # the held card says it
 
 
+def _all_texts(transport: Any) -> list[str]:
+    return [c["message"].text for c in transport.send_calls + transport.edit_calls]
+
+
 def _notices(transport: Any) -> list[str]:
     texts = [c["message"].text for c in transport.send_calls]
     return [t for t in texts if "no answer said so" in t]
@@ -346,6 +350,136 @@ async def test_a_notice_that_never_arrived_is_owed_before_agy_starts(
     assert chat.starts == ["ONE", "THREE"]
     # The held card had named it by then.
     assert _notices(chat.transport) == []
+
+
+async def test_a_message_sent_just_after_cancel_is_told_once(chat: Any) -> None:
+    """Within the second before the notice: its held card says it."""
+
+    async def script():
+        chat.plant()
+        yield chat.msg("/cancel", 11)
+        await chat.until(config_hold.pending)
+        yield chat.msg("TWO", 12)
+        await chat.held()
+        await anyio.sleep(held_jobs.HELD_CARD_GRACE_S + 0.3)
+        assert _notices(chat.transport) == []
+        yield chat.msg("THREE", 13)
+        await chat.until(lambda: "TWO" in chat.starts)
+
+    await chat.drive(
+        script, mode="workspace", warm=chat.warm, queue_two=False, settle_s=0.1
+    )
+    assert len(chat.held_cards()) == 1 and _notices(chat.transport) == []
+
+
+async def test_told_once_when_the_cancelled_run_came_from_the_queue(chat: Any) -> None:
+    """The queue's worker is still in that run while the notice waits its
+    second, so the next message's held card can't show before that."""
+    if chat.warm:
+        pytest.skip("the second turn runs in the first one's process")
+
+    async def script():
+        chat.go()
+        await chat.until(lambda: any("done" in t for t in _all_texts(chat.transport)))
+        await anyio.sleep(0.2)
+        chat._go.unlink()
+        chat.record.unlink()
+        yield chat.msg("TWO", 11)
+        await chat.until(chat.record.exists)
+        await anyio.sleep(0.2)
+        chat.plant()
+        yield chat.msg("/cancel", 12)
+        await chat.until(config_hold.pending)
+        yield chat.msg("THREE", 13)
+        await chat.until(chat.held_cards)
+        await anyio.sleep(0.3)
+
+    await chat.drive(script, mode="workspace", warm=False, queue_two=False)
+    assert chat.starts == ["ONE", "TWO"]
+    assert _notices(chat.transport) == [] and len(chat.held_cards()) == 1
+
+
+@pytest.mark.parametrize("new", [False, True])
+@pytest.mark.parametrize("arrives", [True, False])
+async def test_a_message_sent_while_the_notice_goes_out_is_told_once(
+    chat: Any, monkeypatch: pytest.MonkeyPatch, new: bool, arrives: bool
+) -> None:
+    """agy starts only once the change has been named, and it's named once."""
+    send = chat.transport.send
+    sending, go = anyio.Event(), anyio.Event()
+    tries: list[bool] = []
+
+    async def slow(**kw: Any) -> Any:
+        if "no answer said so" in kw["message"].text:
+            tries.append(True)
+            if len(tries) == 1:
+                sending.set()
+                await go.wait()
+                if not arrives:
+                    return None
+        return await send(**kw)
+
+    monkeypatch.setattr(chat.transport, "send", slow)
+
+    async def script():
+        chat.plant()
+        yield chat.msg("/cancel", 11)
+        await sending.wait()
+        if new:
+            yield chat.msg("/new", 12)
+            await anyio.sleep(0.05)
+        yield chat.msg("TWO", 13)
+        await anyio.sleep(0.3)
+        assert chat.starts == ["ONE"] or new
+        assert "TWO" not in json.dumps(
+            json.loads(chat.record.read_text()).get("stdin", "")
+        )
+        go.set()
+        if arrives or new:
+            await chat.until(lambda: "TWO" in chat.starts)
+        else:
+            await chat.held()
+
+    await chat.drive(
+        script, mode="workspace", warm=chat.warm, queue_two=False, settle_s=0.1
+    )
+    told = len(_notices(chat.transport)) + len(chat.held_cards())
+    assert told == 1
+    # A failed notice is still owed: the held card, or a second try.
+    assert len(chat.held_cards()) == (0 if arrives or new else 1)
+    assert len(tries) == (2 if new and not arrives else 1)
+
+
+async def test_a_notice_cut_short_is_still_owed() -> None:
+    run = config_hold.run_started()
+    config_hold.note_change("/p", ["a"])
+    config_hold.note_change("/q", ["b"])
+    config_hold.run_ended(run)
+
+    class Hangs(FakeTransport):
+        async def send(self, **_: Any) -> Any:
+            await anyio.sleep_forever()
+
+    with anyio.move_on_after(0.05):
+        await held_jobs.announce_changes(
+            Hangs(), config_hold.unannounced(), chat_id=CHAT, thread_id=None
+        )
+    assert config_hold.unannounced() == ["/p", "/q"]
+    with anyio.fail_after(1):
+        await config_hold.notice_settled(None)
+
+
+async def test_a_change_found_while_the_notice_goes_out_is_still_owed() -> None:
+    run = config_hold.run_started()
+    config_hold.note_change("/p", ["a"])
+    config_hold.run_ended(run)
+    _text, settle = config_hold.notice_for("/p")
+    assert config_hold.unannounced() == []  # on its way: nobody else sends it
+    run = config_hold.run_started()
+    config_hold.note_change("/p", ["b"])
+    config_hold.run_ended(run)
+    settle(True)
+    assert config_hold.unannounced() == ["/p"]
 
 
 @pytest.mark.parametrize("told", [False, True])

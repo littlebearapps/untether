@@ -503,3 +503,46 @@ async def test_1804_at_after_ctx_set_freezes_the_new_project(
     (project,) = frozen
     # None: the chat's own project, looked up when it fires.
     assert project in ({"beta"} if "set" in first else {"alpha", None})
+
+
+@pytest.mark.parametrize("command", ["/new", "/cancel", None])
+async def test_1804_drop_an_at_waiting_for_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    release_ctx: anyio.Event,
+    command: str | None,
+) -> None:
+    from untether.telegram.commands import at
+
+    scheduled: list[str] = []
+
+    def spy(_chat: Any, _thread: Any, _delay: Any, prompt: str, **_: Any) -> str:
+        scheduled.append(prompt)
+        return "at_1"
+
+    monkeypatch.setattr(at, "schedule_delayed_run", spy)
+    transport = FakeTransport()
+    project = ProjectConfig("here", tmp_path, Path(".worktrees"))
+    cfg = _cfg(
+        tmp_path,
+        ModeRecordingRunner(),
+        transport,
+        ProjectsConfig({"here": project}, "here"),
+    )
+    cfg.session_mode = "chat"
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/ctx set here", 10)
+        yield _msg("/at 60s go", 11)
+        await anyio.wait_all_tasks_blocked()
+        if command:
+            yield _msg(command, 12)
+            await anyio.wait_all_tasks_blocked()
+        release_ctx.set()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    texts = [call["message"].text for call in transport.send_calls]
+    dropped = any(f"Dropped 1 message sent just before {command}" in t for t in texts)
+    assert dropped is (command is not None)
+    assert scheduled == ([] if command else ["go"])

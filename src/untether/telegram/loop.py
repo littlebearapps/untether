@@ -3368,19 +3368,25 @@ async def run_main_loop(
                 if engine_for_overrides == "antigravity" and config_hold.unannounced(
                     chat_id=chat_id
                 ):
-                    # A queued message's held card names the change instead.
-                    if any(
-                        job.resume_token.engine == "antigravity"
-                        for job in scheduler.queued_for_chat(chat_id)
-                    ):
+                    # A queued message's held card names the change instead, so
+                    # look before and after the time such a card may need.
+                    if agy_message_queued(chat_id):
                         return
                     await anyio.sleep(held_jobs.HELD_CARD_GRACE_S)
+                    if agy_message_queued(chat_id):
+                        return
                     await held_jobs.announce_changes(
                         cfg.exec_cfg.transport,
                         config_hold.unannounced(chat_id=chat_id),
                         chat_id=chat_id,
                         thread_id=thread_id,
                     )
+
+            def agy_message_queued(chat_id: int) -> bool:
+                return any(
+                    job.resume_token.engine == "antigravity"
+                    for job in scheduler.queued_for_chat(chat_id)
+                )
 
             async def trigger_budget_refused(
                 chat_id: int,
@@ -3773,21 +3779,9 @@ async def run_main_loop(
                     msg.chat_id, msg.message_id
                 ):
                     # #1804: an upload joins the line for its run only once
-                    # it's saved, so take a place for this wait too: /new and
-                    # /cancel then reach it before anything is saved.
-                    ticket = arrival_order.take(
-                        _arrival_scope(
-                            msg,
-                            _chat_session_key(msg, store=state.chat_session_store),
-                            topic_key,
-                        )
-                    )
-                    try:
-                        _, ambient_context = await settled_ambient_context(msg)
-                    finally:
-                        arrival_order.done(ticket)
-                    if ticket.dropped_by is not None:
-                        await reply(text=dropped_notice(1, command=ticket.dropped_by))
+                    # it's saved: /new and /cancel reach this wait too.
+                    dropped, ambient_context = await settled_in_line(msg)
+                    if dropped:
                         return None
                 try:
                     resolved = cfg.runtime.resolve_message(
@@ -4514,6 +4508,30 @@ async def run_main_loop(
                     msg.chat_id, resolve_topic_key(msg)
                 )
 
+            async def settled_in_line(
+                msg: TelegramIncomingMessage,
+            ) -> tuple[bool, RunContext | None]:
+                """The same with a place in the arrival order, for a message
+                that has none: True when /new or /cancel dropped it meanwhile
+                (and it was told so)."""
+                ticket = arrival_order.take(
+                    _arrival_scope(
+                        msg,
+                        _chat_session_key(msg, store=state.chat_session_store),
+                        resolve_topic_key(msg),
+                    )
+                )
+                try:
+                    _, context = await settled_ambient_context(msg)
+                finally:
+                    arrival_order.done(ticket)
+                if ticket.dropped_by is None:
+                    return False, context
+                await make_reply(cfg, msg)(
+                    text=dropped_notice(1, command=ticket.dropped_by)
+                )
+                return True, None
+
             def callback_topic_key(
                 chat_id: int, thread_id: int | None
             ) -> tuple[int, int] | None:
@@ -4862,7 +4880,9 @@ async def run_main_loop(
                         async def at_settled(*args: Any) -> None:
                             """#1804: as a prompt, after the settings commands
                             sent before it. The engine is the last but one."""
-                            _, context = await settled_ambient_context(msg)
+                            dropped, context = await settled_in_line(msg)
+                            if dropped:
+                                return
                             resolution = await resolve_engine_defaults(
                                 explicit_engine=None,
                                 context=context,

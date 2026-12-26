@@ -280,6 +280,84 @@ async def test_1822_the_same_message_never_sends_a_plan_back_twice(
     assert [rid for rid, _ in state.auto_deny_queue] == ["r1", "r3"]
 
 
+UNREAD = "Claude hasn't read your last message yet"
+
+
+@pytest.mark.parametrize("read", [False, True])
+@pytest.mark.parametrize("outline", [False, True])
+async def test_1822_a_card_says_when_the_message_is_still_unread(
+    monkeypatch: pytest.MonkeyPatch, outline: bool, read: bool
+) -> None:
+    state = _steerable(monkeypatch)
+    if outline:
+        _exit(state, "r0", _plan("zero"))
+        await _tap("discuss", "r0")
+    await _steer("u1")
+    _exit(state, "r1", _plan("one"))
+    if read:
+        claude_mod._absorb_injected(state, state.factory, "u1")
+    events = _exit(state, "r2", _plan("one"))
+    (card,) = [e for e in events if e.action.detail.get("request_id") == "r2"]
+    assert "approve" in [d.split(":")[1] for d in _callbacks(card.action.detail)]
+    # Where the buttons are: the outline's own message, or the card.
+    text = _shown(events) if outline else card.action.title
+    assert (UNREAD in text) is not read
+    # A rescue of the card says it too.
+    (snap,) = state.control_request_snapshot()
+    assert (UNREAD in snap.input_details) is not read
+    if outline:
+        assert _plan("one") in text
+
+
+async def test_1822_no_approval_carries_over_an_unread_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ``da:`` card was approved, but nothing says Claude has read the
+    message sent since: the plan gets a card with the line."""
+    state = _steerable(monkeypatch)
+    _exit(state, "r1", "x")
+    await _tap("discuss", "r1")
+    card = _hold_of(_exit(state, "r2", "create notes.txt"))
+    await _tap("approve", card["request_id"])
+    await _steer("u1")
+    _exit(state, "r3", "create notes.txt")  # sent back once
+    (event,) = _exit(state, "r4", "create notes.txt")
+    assert state.auto_approve_queue == []
+    assert UNREAD in event.action.title
+
+
+@pytest.mark.parametrize("plan", ["   \n \n", " " * 400])
+async def test_1835_a_plan_of_only_spaces_has_no_approve(plan: str) -> None:
+    from untether.orphan_approvals import plan_request
+
+    state, _ = _epm._live_session()
+    _exit(state, "r1", "x")
+    await _tap("discuss", "r1")
+    detail = _hold_of(_exit(state, "r2", plan))
+    assert [d.split(":")[1] for d in _callbacks(detail)] == ["deny", "chat"]
+    _text, rows = plan_request("r", plan, None)
+    assert [b["callback_data"].split(":")[1] for r in rows for b in r] == [
+        "deny",
+        "chat",
+    ]
+
+
+async def test_1835_status_checks_do_not_read_the_plan_again(tmp_path: Path) -> None:
+    from structlog.testing import capture_logs
+
+    state, _ = _epm._live_session()
+    _exit(state, "r1", _plan("old"))
+    await _tap("discuss", "r1")
+    state.plan_file_path = str(tmp_path / ".claude" / "plans" / "p.md")
+    state.plan_file_content = _plan("new")
+    _exit(state, "r2", _plan("old"))
+    with capture_logs() as logs:
+        for _ in range(3):
+            (snap,) = state.control_request_snapshot()
+    assert snap.input_details == _plan("new")
+    assert logs == []
+
+
 async def test_1822_a_message_claude_has_read_sends_nothing_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

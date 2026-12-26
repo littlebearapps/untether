@@ -21,6 +21,8 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import anyio
+
 from ..scheduler import JobHold
 from ..utils import antigravity_scan
 from ..utils.paths import get_run_channel_id
@@ -36,6 +38,9 @@ class _Change:
     # A run that found it ended without telling anyone: a held card has to.
     unseen: bool = False
     chats: set[int | None] = field(default_factory=set)  # of the runs above
+    ended_at: float = math.inf  # when the last such run did
+    # Set while a notice of its own is being sent.
+    announcing: anyio.Event | None = None
     # When the last of those finals, or that card, was out.
     told_at: float = math.inf
     # Someone let a queue go on after it, so a later change stands alone.
@@ -61,6 +66,7 @@ def run_ended(token: Token[object | None]) -> None:
         if run in change.untold:
             change.untold.discard(run)
             change.unseen = True
+            change.ended_at = time.monotonic()
     _RUN.reset(token)
 
 
@@ -110,14 +116,32 @@ def pending() -> bool:
     return bool(_CHANGES)
 
 
+def owed() -> bool:
+    """Somewhere a change nobody was told about, its notice sent or not."""
+    return any(change.unseen for change in _CHANGES.values())
+
+
 def unannounced(*, chat_id: int | None = None) -> list[str]:
-    """The projects with a change nobody was told about (``chat_id``: found by
-    a run of that chat)."""
+    """The projects with a change nobody was told about and no notice on its
+    way (``chat_id``: found by a run of that chat)."""
     return [
         root
         for root, change in _CHANGES.items()
-        if change.unseen and (chat_id is None or chat_id in change.chats)
+        if change.unseen
+        and change.announcing is None
+        and (chat_id is None or chat_id in change.chats)
     ]
+
+
+async def notice_settled(root: str | None) -> None:
+    """Wait for a notice on its way (None: for any project) to be in the chat,
+    or to have failed: then the change is still owed."""
+    while True:
+        changes = _CHANGES.values() if root is None else [_CHANGES.get(root)]
+        event = next((c.announcing for c in changes if c and c.announcing), None)
+        if event is None:
+            return
+        await event.wait()
 
 
 def _what(change: _Change) -> str:
@@ -130,21 +154,31 @@ def _what(change: _Change) -> str:
     return ", and ".join(parts)
 
 
-def notice_for(root: str) -> tuple[str, Callable[[], None]]:
+def notice_for(root: str) -> tuple[str, Callable[[bool], None]]:
     """Markdown naming the unannounced change, and what to call once it is in
-    the chat."""
+    the chat (True) or couldn't be sent (False). Until then nobody else
+    announces it."""
     change = _CHANGES[root]
     found_at = change.found_at
+    event = change.announcing = anyio.Event()
 
-    def shown() -> None:
-        if change.found_at == found_at:
+    def settle(delivered: bool) -> None:
+        if event.is_set():
+            return
+        change.announcing = None
+        if delivered and change.found_at == found_at:
             _card_shown(change)
+            if change.told_at < math.inf:
+                # A message sent since the run ended isn't held as well: like
+                # any run after the notice, it starts with the change named.
+                change.told_at = change.ended_at
+        event.set()
 
     text = (
         f"⚠️ {_what(change)}, and no answer said so. Check it: the next "
         "Antigravity run in this project starts with it."
     )
-    return text, shown
+    return text, settle
 
 
 def hold_for(root: str) -> JobHold | None:
