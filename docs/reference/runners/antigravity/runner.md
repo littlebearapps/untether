@@ -335,7 +335,8 @@ those edits like any other card (#835).
 **The card** is registered in the engine-neutral registry (`kind="tool"`, the `ia:` callback prefix) and posted as a
 ⚠️ row with buttons: `Permission Request [agy] - <what>` (`shell command`, `write a file (outside this project)`,
 a read's reason too since [#1083](https://github.com/littlebearapps/untether/issues/1083),
-`MCP tool <server>/<tool>`, `start subagents` …), then a preview built from agy's own `toolCall.args`:
+`MCP tool <server>/<tool>`, `start subagents` …), then a preview built from agy's own `toolCall.args`, then a
+`Reason:` line when the heading has none ([#1816](https://github.com/littlebearapps/untether/issues/1816)):
 
 - `run_command`: `$ <command>`, first and verbatim (a fenced block when it has several lines or is long; past 1,500
   characters only its first and last 600 with a warning that the middle isn't shown, and no "Always allow"; a call
@@ -343,7 +344,7 @@ a read's reason too since [#1083](https://github.com/littlebearapps/untether/iss
   `moves to the background after N s if still running` (`WaitMsBeforeAsync`), and a ⚠️ line for `IsDaemon` (a daemon
   approved once keeps running after the turn).
 - `replace_file_content` / `multi_replace_file_content`: `📝 path` and `-` / `+` lines (the first two chunks, then
-  `…N more chunks`); `edit_file` (1.5.x) the same from `Target` / `Replacement` and `Edits`; `write_to_file` /
+  `…N more chunks`, with the number that replace every match; a shown chunk with `AllowMultiple` says so, [#1834](https://github.com/littlebearapps/untether/issues/1834)); `edit_file` (1.5.x) the same from `Target` / `Replacement` and `Edits`, plus *May change every match in this file, not only one.* when `AllowMultiple` is missing: agy 1.6.4's binary holds one `edit_file` text without that argument ("every occurrence is replaced", found in all 25 recent saved conversations checked) and one where it defaults to false and two matches fail the edit, and a call doesn't say which it was; `write_to_file` /
   `write_file`: `+` lines and `(overwrites an existing file)`.
 - `invoke_subagent`: each subagent's role and its prompt in full (and any other field of the spec); each one's own
   tool calls come back as their own cards (P-H8), labelled `from subagent: <role>`.

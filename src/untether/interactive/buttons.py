@@ -20,6 +20,27 @@ CONTROL_CALLBACK_PREFIXES: tuple[str, ...] = ("claude_control:", "aq:", "ia:")
 APPROVAL_COMMAND_IDS: frozenset[str] = frozenset({"claude_control", "ia"})
 
 
+# Actions that never approve or answer anything by themselves.
+_NON_APPROVING_ACTIONS = frozenset({"deny", "stop", "discuss", "chat", "other"})
+
+
+def without_approval(
+    buttons: list[list[dict[str, str]]],
+) -> list[list[dict[str, str]]]:
+    """#1823: the buttons a message may show when it can't show the whole
+    request. Everything that could approve it or pick an answer goes."""
+    rows = [
+        [
+            button
+            for button in row
+            if (button.get("callback_data", "") + ":").split(":")[1]
+            in _NON_APPROVING_ACTIONS
+        ]
+        for row in buttons
+    ]
+    return [row for row in rows if row]
+
+
 def approval_keyboard(request_id: str) -> list[list[dict[str, str]]]:
     """Approve / Deny for *request_id*, under the prefix of the engine that
     registered it (``claude_control`` for Claude)."""

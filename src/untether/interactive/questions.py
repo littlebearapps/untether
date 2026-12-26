@@ -12,11 +12,14 @@ be Claude's ``{"label": ...}`` dicts or an engine's plain strings
 from __future__ import annotations
 
 import html
+import re
 import time
+from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, NamedTuple
 
+from ..markdown import literal_markdown, utf16_len, visible_controls
 from .registry import (
     _REQUEST_TO_INPUT,
     _REQUEST_TO_SESSION,
@@ -41,6 +44,11 @@ class AskQuestionState:
     current_index: int = 0
     answers: dict[str, str] = field(default_factory=dict)
     awaiting_text: bool = False  # True when "Other" was clicked
+    # Who clicked it (user ids); empty when Telegram didn't say.
+    awaiting_from: set[int] = field(default_factory=set)
+    # When the current question was asked, not when it was on the screen: only
+    # Telegram's answer says that (``tap_guard.first_shown``).
+    asked_at: float = field(default_factory=time.monotonic)
 
 
 # Active AskUserQuestion flows: request_id -> AskQuestionState
@@ -107,18 +115,22 @@ def _in_thread(
 def get_pending_ask_request(
     channel_id: int | None = None,
     thread_filter: Callable[[int | None], bool] | None = None,
+    request_filter: Callable[[str], bool] | None = None,
 ) -> tuple[str, str] | None:
     """Return the oldest pending AskUserQuestion for *channel_id*, or None.
 
     When *channel_id* is provided, only requests from that channel are
     returned — preventing cross-chat message stealing (#144).
     ``thread_filter`` (``telegram.topics.thread_filter_for``) also limits it
-    to the message's forum topic (#1274).
+    to the message's forum topic (#1274); ``request_filter`` to the requests
+    a reply can be about (#1827).
     """
     for request_id, (ch, question) in _PENDING_ASK_REQUESTS.items():
         if channel_id is not None and ch != channel_id:
             continue
         if not _in_thread(request_id, thread_filter):
+            continue
+        if request_filter is not None and not request_filter(request_id):
             continue
         return request_id, question
     return None
@@ -225,30 +237,315 @@ def recently_resolved_ask_flow(
 def get_ask_question_flow(
     channel_id: int | None = None,
     thread_filter: Callable[[int | None], bool] | None = None,
+    request_filter: Callable[[str], bool] | None = None,
 ) -> AskQuestionState | None:
     """Return the active AskUserQuestion flow for *channel_id*, or None
-    (scoped to a forum topic by ``thread_filter``, #1274)."""
+    (scoped as in :func:`get_pending_ask_request`)."""
     for flow in _ASK_QUESTION_FLOWS.values():
         if channel_id is not None and flow.channel_id != channel_id:
             continue
         if not _in_thread(flow.request_id, thread_filter):
             continue
+        if request_filter is not None and not request_filter(flow.request_id):
+            continue
         return flow
     return None
 
 
-def parse_ask_callback(args_text: str) -> tuple[str, str | None, str | None]:
-    """Split ``aq:`` callback args into ``(action, option index, request id)``.
+def open_ask_requests(
+    channel_id: int,
+    thread_filter: Callable[[int | None], bool] | None = None,
+    request_filter: Callable[[str], bool] | None = None,
+) -> list[str]:
+    """Requests with a question open here, oldest first (scoped as in
+    :func:`get_pending_ask_request`)."""
+    asked = {rid: channel for rid, (channel, _) in _PENDING_ASK_REQUESTS.items()}
+    for flow in _ASK_QUESTION_FLOWS.values():
+        asked.setdefault(flow.request_id, flow.channel_id)
+    return [
+        rid
+        for rid, channel in asked.items()
+        if channel == channel_id
+        and _in_thread(rid, thread_filter)
+        and (request_filter is None or request_filter(rid))
+    ]
 
-    ``opt:N:ID`` / ``other:ID`` (#1274); the request id is absent on a
-    keyboard drawn before it was added (``opt:N`` / ``other``).
+
+def open_question_text(request_id: str) -> str:
+    """The question *request_id* is on now."""
+    flow = _ASK_QUESTION_FLOWS.get(request_id)
+    if flow is not None and flow.current_index < len(flow.questions):
+        return str(flow.questions[flow.current_index].get("question", ""))
+    return _PENDING_ASK_REQUESTS.get(request_id, (0, ""))[1]
+
+
+_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+# The "· 3m 47s" a waiting row gets after its first line, as a key.
+_ELAPSED_KEY_RE = re.compile(r"(?:\d+m)?\d+s")
+_ELAPSED_TAIL_RE = re.compile(r"(?:\d+m)?\d+s$")
+
+
+def _line_keys(text: str) -> list[tuple[str, bool]]:
+    """Each line's letters and digits (and ❓), and whether a card cut it."""
+    keys = []
+    for line in _BR_TAG_RE.sub("\n", text).splitlines():
+        key = "".join(ch for ch in line.lower() if ch.isalnum() or ch == "❓")
+        if key:
+            keys.append((key, line.rstrip().endswith("…")))
+    return keys
+
+
+def _shows_question(question: str, text: str, *, whole: bool = False) -> bool:
+    """*text* has the whole of *question*, or its start up to a stated cut
+    (not with ``whole``)."""
+    wanted = [key for key, _ in _line_keys(question)]
+    lines = _line_keys(text)
+    for start, (first, _) in enumerate(lines):
+        if first.startswith(wanted[0]) and _ELAPSED_KEY_RE.match(
+            first[len(wanted[0]) :]
+        ):
+            first = wanted[0]
+        shown = [(first, lines[start][1]), *lines[start + 1 :]]
+        for want, (have, cut) in zip(wanted, shown, strict=False):
+            if not whole and cut and len(have) > 1 and want.startswith(have):
+                return True
+            if have != want:
+                break
+        else:
+            if len(shown) >= len(wanted):
+                return True
+    return False
+
+
+def questions_in_text(request_id: str, text: str) -> set[int]:
+    """Which of *request_id*'s questions a card's text shows, by index."""
+    asked, _current = _asked_texts(request_id)
+    return {n for n, question in enumerate(asked) if _shows_question(question, text)}
+
+
+def questions_behind(approval_id: str, text: str) -> list[tuple[str, int]]:
+    """The open questions, as (request id, index), of *approval_id*'s run that
+    the *text* of its card shows whole while the approval has the buttons."""
+    session = _REQUEST_TO_SESSION.get(approval_id)
+    found = []
+    for request_id in {*_ASK_QUESTION_FLOWS, *_PENDING_ASK_REQUESTS}:
+        if session is None or _REQUEST_TO_SESSION.get(request_id) != session:
+            continue
+        asked, current = _asked_texts(request_id)
+        if current < len(asked) and _shows_question(asked[current], text, whole=True):
+            found.append((request_id, current))
+    return found
+
+
+def _asked_texts(request_id: str) -> tuple[list[str], int]:
+    """*request_id*'s questions as a card words them, and the current index."""
+    flow = _ASK_QUESTION_FLOWS.get(request_id)
+    if flow is None:
+        flow = AskQuestionState(
+            request_id, 0, [{"question": open_question_text(request_id)}]
+        )
+    asked = [
+        "".join(_question_parts(replace(flow, current_index=index))[:2])
+        for index in range(len(flow.questions))
+    ]
+    return asked, flow.current_index
+
+
+def quote_is_of_another_question(request_id: str, quote: str, body: str) -> bool:
+    """#1817: the words picked out of the message replied to aren't about
+    *request_id*'s current question: they are another question's, or no longer
+    in *body*, as the card has moved on since."""
+
+    def keys(text: str) -> list[str]:
+        return [_ELAPSED_TAIL_RE.sub("", key) for key, _ in _line_keys(text)]
+
+    def within(text: str) -> bool:
+        whole = "".join(keys(text))
+        return all(line in whole for line in keys(quote))
+
+    asked, current = _asked_texts(request_id)
+    if within(asked[current]):
+        return False
+    return any(map(within, asked)) or not within(body)
+
+
+def reply_is_to_another_question(
+    request_id: str,
+    text: str | None,
+    about: tuple[str, int | None] | None,
+    *,
+    notice: bool = False,
+) -> bool:
+    """#1817: the message replied to asks something other than *request_id*'s
+    current question. ``about``, recorded when the message was sent, settles
+    which request it is: two can ask the same thing. *text*, what the reply
+    carries of it, settles which question of it: a card moves on. A ``notice``
+    (a push) stays as it was sent, and needn't show the question."""
+    if about is not None and about[0] != request_id:
+        return True
+    if text and "❓" not in text and not notice:
+        return False  # an answer, a notice: no question on it
+    flow = _ASK_QUESTION_FLOWS.get(request_id)
+    current = flow.current_index if flow is not None else 0
+    if text and not notice and (asked := questions_in_text(request_id, text)):
+        return current not in asked
+    return about is not None and about[1] not in (None, current)
+
+
+def awaits_text_from(flow: AskQuestionState, sender_id: int | None) -> bool:
+    """*sender_id* tapped **Other** on *flow*'s question (or it isn't known
+    who did)."""
+    return flow.awaiting_text and (
+        not flow.awaiting_from or sender_id in flow.awaiting_from
+    )
+
+
+def typed_answer_target(
+    channel_id: int,
+    thread_filter: Callable[[int | None], bool] | None = None,
+    request_filter: Callable[[str], bool] | None = None,
+    *,
+    sender_id: int | None = None,
+) -> str | None:
+    """The request *sender_id*'s typed message answers: the one whose **Other**
+    they tapped, else the oldest, one that waits for someone else's text last."""
+    waiting = open_ask_requests(channel_id, thread_filter, request_filter)
+
+    def rank(request_id: str) -> int:
+        flow = _ASK_QUESTION_FLOWS.get(request_id)
+        if flow is None or not flow.awaiting_text:
+            return 1
+        return 0 if awaits_text_from(flow, sender_id) else 2
+
+    return min(waiting, key=rank, default=None)
+
+
+def await_typed_answer(flow: AskQuestionState, sender_id: int | None) -> None:
+    """*sender_id* tapped **Other**: their next typed message is for this
+    question, not for one whose Other they tapped earlier and left."""
+    thread = _REQUEST_TO_THREAD.get(flow.request_id)
+    for other in _ASK_QUESTION_FLOWS.values():
+        if (
+            other is not flow
+            and other.channel_id == flow.channel_id
+            and _REQUEST_TO_THREAD.get(other.request_id) == thread
+            and awaits_text_from(other, sender_id)
+        ):
+            other.awaiting_from.discard(sender_id)  # type: ignore[arg-type]
+            other.awaiting_text = bool(other.awaiting_from)
+    flow.awaiting_text = True
+    if sender_id is not None:
+        flow.awaiting_from.add(sender_id)
+
+
+# #1818: (when, channel, thread, request id) of the latest answers, each
+# question of a series too, so text typed right after one isn't taken for
+# another question. "When" is when it arrived, not when it was handled.
+_ANSWERS: deque[tuple[float, int, int | None, str]] = deque(maxlen=32)
+
+
+def note_answer(request_id: str, at: float | None = None) -> None:
+    """*request_id*'s current question is being answered. ``at``: when the
+    answer arrived. Nothing for a request that asks no question."""
+    flow = _ASK_QUESTION_FLOWS.get(request_id)
+    pending = _PENDING_ASK_REQUESTS.get(request_id)
+    channel = flow.channel_id if flow is not None else pending and pending[0]
+    if channel is not None:
+        thread = _REQUEST_TO_THREAD.get(request_id)
+        at = time.monotonic() if at is None else at
+        _ANSWERS.append((at, channel, thread, request_id))
+
+
+def just_answered(
+    arrived: float,
+    within_s: float,
+    channel_id: int,
+    thread_filter: Callable[[int | None], bool] | None = None,
+) -> bool:
+    """A message that *arrived* so soon after an answer in this chat or topic
+    is most likely the rest of it, not the answer to a question still open."""
+    return any(
+        channel == channel_id
+        and (thread_filter is None or thread_filter(thread))
+        and arrived - at < within_s
+        for at, channel, thread, _request in _ANSWERS
+    )
+
+
+class AskTap(NamedTuple):
+    action: str
+    option: str | None
+    question: int | None
+    request_id: str | None
+
+
+_QUESTION_TAG_RE = re.compile(r"q(\d{1,3}):(?=.)")
+
+
+def parse_ask_callback(args_text: str) -> AskTap:
+    """Split ``aq:`` callback args: ``opt:N:qM:ID`` / ``other:qM:ID``, where M
+    is the question's index (#1817). A keyboard drawn before an upgrade has no
+    question (``opt:N:ID``), or no request id either (``opt:N``, #1274).
     """
     action, _, rest = (args_text or "").partition(":")
     action = action.lower()
+    option: str | None = None
     if action == "opt":
-        index, _, request_id = rest.partition(":")
-        return action, index or None, request_id or None
-    return action, None, rest or None
+        option, _, rest = rest.partition(":")
+    question: int | None = None
+    if tag := _QUESTION_TAG_RE.match(rest):
+        question, rest = int(tag[1]), rest[tag.end() :]
+    return AskTap(action, option or None, question, rest or None)
+
+
+def ask_tap_is_current(tap: AskTap, flow: AskQuestionState) -> bool:
+    """#1817: the tap answers the question *flow* is on. Without a number that
+    is only certain when there is one question."""
+    if tap.question is None:
+        return len(flow.questions) == 1
+    return tap.question == flow.current_index
+
+
+def record_ask_answer(
+    flow: AskQuestionState, answer: str, *, at: float | None = None
+) -> bool:
+    """Answer *flow*'s current question and step on. True while more are left:
+    the caller shows the next one. ``at``: when the answer arrived."""
+    note_answer(flow.request_id, at)
+    question = flow.questions[flow.current_index]
+    key = question.get("question", f"Question {flow.current_index + 1}")
+    flow.answers[key] = answer
+    flow.current_index += 1
+    flow.awaiting_text = False
+    flow.awaiting_from.clear()
+    flow.asked_at = time.monotonic()
+    return flow.current_index < len(flow.questions)
+
+
+# How long a question that was never confirmed on the screen (a lost edit) can
+# hold typed text.
+_NEVER_SHOWN_S = 60.0
+# When a question without a flow (Claude's, without options) was asked.
+_ASKED_AT: dict[str, float] = {}
+
+
+def note_question_asked(request_id: str) -> None:
+    _ASKED_AT[request_id] = time.monotonic()
+    while len(_ASKED_AT) > _ANSWERED_ASK_FLOWS_MAX:
+        del _ASKED_AT[next(iter(_ASKED_AT))]
+
+
+def arrived_unread(
+    request_id: str, arrived: float, within_s: float, first_shown: float | None
+) -> bool:
+    """#1818: a message that *arrived* before anybody can have read the current
+    question of *request_id*: before it was on the screen, or within *within_s*
+    of that. ``first_shown``: when Telegram took it."""
+    flow = _ASK_QUESTION_FLOWS.get(request_id)
+    if first_shown is not None:
+        return arrived - first_shown < within_s
+    asked_at = flow.asked_at if flow is not None else _ASKED_AT.get(request_id)
+    return asked_at is not None and arrived - asked_at < _NEVER_SHOWN_S
 
 
 def ask_flow_for_callback(
@@ -256,7 +553,7 @@ def ask_flow_for_callback(
 ) -> AskQuestionState | None:
     """The flow an ``aq:`` tap answers: the one its callback data names
     (#1274; it must belong to the tapping chat, #715), else the chat's flow."""
-    _action, _index, request_id = parse_ask_callback(args_text)
+    request_id = parse_ask_callback(args_text).request_id
     if request_id is None:
         return get_ask_question_flow(channel_id=channel_id)
     flow = _ASK_QUESTION_FLOWS.get(request_id)
@@ -268,6 +565,23 @@ def ask_flow_for_callback(
 def get_ask_question_flow_by_id(request_id: str) -> AskQuestionState | None:
     """Return a specific AskUserQuestion flow, or None."""
     return _ASK_QUESTION_FLOWS.get(request_id)
+
+
+def note_answer_tap(
+    command_id: str, args_text: str, channel_id: int, at: float
+) -> None:
+    """#1818: a tap that answers an open question, noted as it comes in: a
+    message right behind it can be handled before the tap has been."""
+    if command_id == "aq":
+        tap, flow = (
+            parse_ask_callback(args_text),
+            ask_flow_for_callback(args_text, channel_id),
+        )
+        if flow is not None and tap.action == "opt" and ask_tap_is_current(tap, flow):
+            note_answer(flow.request_id, at)
+    elif command_id in ("claude_control", "ia"):
+        # Approve or Deny on a question without options.
+        note_answer(args_text.partition(":")[2], at)
 
 
 def ask_flow_is_secret(request_id: str) -> bool:
@@ -290,9 +604,10 @@ def option_label(opt: Any, index: int) -> str:
 
 
 def _question_card_units(text: str) -> int:
-    # Conservative for both the raw and HTML paths, including astral symbols.
-    escaped = html.escape(text, quote=False)
-    return len(escaped.encode("utf-16-le")) // 2
+    # Conservative for both the Markdown and HTML paths, astral symbols too.
+    return max(
+        utf16_len(html.escape(text, quote=False)), utf16_len(literal_markdown(text))
+    )
 
 
 def _clip_question_card(text: str, budget: int) -> str:
@@ -309,6 +624,39 @@ def _clip_question_card(text: str, budget: int) -> str:
         result.append(char)
         available -= size
     return "".join(result) + "…"
+
+
+# #1816: a question fits a card beside its header and footer.
+_QUESTION_CARD_UNITS = 3300
+_CUT_NOTE_UNITS = 110
+
+
+def _question_parts(flow: AskQuestionState) -> tuple[str, str, bool]:
+    """(prefix, text, whether the question itself had to be cut)."""
+    q = flow.questions[flow.current_index]
+    text = visible_controls(str(q.get("question", "")))
+    total = len(flow.questions)
+    prefix = (
+        f"❓ Question {flow.current_index + 1} of {total}: " if total > 1 else "❓ "
+    )
+    more = q.get("more") or []
+    count = q.get("more_count", len(more))
+    head, suffix = (f"\n+{count} more: ", " (type your answer)") if more else ("", "")
+    room = _QUESTION_CARD_UNITS - _question_card_units(f"{prefix}{head}{suffix}…")
+    cut = _question_card_units(text) > room
+    if cut:
+        shown = _clip_question_card(text, room - _CUT_NOTE_UNITS)
+        text = (
+            f"{shown}\n⚠️ Too long to show in full: {len(text) - len(shown) + 1} "
+            "characters are missing. Type your answer instead."
+        )
+    if more:
+        names = ", ".join(more) + (", …" if count > len(more) else "")
+        left = _QUESTION_CARD_UNITS - _question_card_units(
+            f"{prefix}{text}{head}{suffix}"
+        )
+        text += head + _clip_question_card(names, left) + suffix
+    return prefix, text, cut
 
 
 def format_question_message(
@@ -330,42 +678,17 @@ def format_question_message(
       (#713 — same class as the #199 fix in ``commands/auth.py``).
     * the default, ``escape_html=False`` — the caller stores the string as a
       progress action title (``advance_ask_action_model``, #709), which is
-      rendered via ``render_markdown`` where markdown-it (``html: False``)
-      already neutralises tags. Escaping here as well would double-escape and
-      show the user a literal ``&lt;svg&gt;``.
+      rendered via ``render_markdown``. It stays as written, so that whatever
+      masks a title (``/export``, a finished row, a notice) reads the real
+      text; ``detail["literal_title"]`` has the card escape it when it is
+      drawn (``markdown.literal_markdown``, #1816).
 
     Only the agent's text is escaped; the bot-authored ``❓ Question N of M:``
     prefix contains no HTML-special characters. ``quote=False`` because
     quotation marks are legal in HTML text content — escaping them would
     surface a literal ``&quot;`` for a merely quoted question.
     """
-    q = flow.questions[flow.current_index]
-    question_text = q.get("question", "")
-    total = len(flow.questions)
-    prefix = (
-        f"❓ Question {flow.current_index + 1} of {total}: " if total > 1 else "❓ "
-    )
-    if more := q.get("more"):
-        count = q.get("more_count", len(more))
-        shown = ", ".join(more)
-        if count > len(more):
-            shown += ", …"
-        header = f"\n+{count} more: "
-        suffix = " (type your answer)"
-        if "more_count" in q:
-            if total > 1:
-                # Only Other routes a typed reply to the current question.
-                suffix = " (tap Other, then type your answer)"
-            # The Telegram continuation path sends this whole card directly.
-            # Reserve space for the notice before including the option labels.
-            limit = 3500
-            reserved = _question_card_units(prefix + header + suffix + "…")
-            question_text = _clip_question_card(question_text, limit - reserved)
-            available = limit - _question_card_units(
-                prefix + question_text + header + suffix
-            )
-            shown = _clip_question_card(shown, available)
-        question_text += header + shown + suffix
+    prefix, question_text, _cut = _question_parts(flow)
     if escape_html:
         question_text = html.escape(question_text, quote=False)
     return prefix + question_text
@@ -374,20 +697,21 @@ def format_question_message(
 def get_question_option_buttons(flow: AskQuestionState) -> list[list[dict[str, str]]]:
     """Build inline keyboard buttons for the current question's options."""
     q = flow.questions[flow.current_index]
-    options = q.get("options", [])
+    # #1816: no picking an answer to a question that isn't shown whole.
+    options = [] if _question_parts(flow)[2] else q.get("options", [])
+    # #1817: the question's number, so a tap can't answer the next one.
+    target = f"q{flow.current_index}:{flow.request_id}"
     buttons: list[list[dict[str, str]]] = []
     for i, opt in enumerate(options[:4]):
         label = option_label(opt, i)
         # #1274: the request id makes a tap name its own question; it fits
         # the 64-byte limit whenever ``claude_control:approve:ID`` does.
-        buttons.append(
-            [{"text": label, "callback_data": f"aq:opt:{i}:{flow.request_id}"}]
-        )
+        buttons.append([{"text": label, "callback_data": f"aq:opt:{i}:{target}"}])
     buttons.append(
         [
             {
                 "text": "Other (type reply)",
-                "callback_data": f"aq:other:{flow.request_id}",
+                "callback_data": f"aq:other:{target}",
             }
         ]
     )

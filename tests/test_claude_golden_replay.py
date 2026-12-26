@@ -88,6 +88,7 @@ from untether.runner_bridge import (
     RunningTask,
     close_idle_live_sessions,
     handle_message,
+    retire_answered_keyboard,
 )
 from untether.runners import claude as claude_mod
 from untether.runners.claude import ClaudeRunner
@@ -153,43 +154,43 @@ NEVER_S = 1_000_000.0
 # sha256 of every file in tests/fixtures/claude_golden/. Pinned so a snapshot
 # cannot be regenerated without a second, reviewable diff in this file.
 GOLDEN_SHA256: dict[str, str] = {
-    "approval_pending_across_result.json": "46c1da5e6bd6404c4e1990d144f745f0d781ebd40447d9fbbf43a5f7a1c46b04",
+    "approval_pending_across_result.json": "61029e8b7107ac59e25dd133b0188a56f5c26614711fb772da9b6c20ea0c2354",
     "approval_pending_across_result.jsonl": "cb679ff7082bf4677a39a9ded3fb4c752fbbdf18f4c1acadc87f2a23cdfcf201",
-    "ask_question_flows.json": "8e8446c15f366b6428b40b39ef853cf0e4a176af01839ce496309bf09beba09b",
-    "ask_question_flows.jsonl": "12c656ff8f8957afa9cb21ade36d36b7693401617cb7fd68abcefdd35b40cdfc",
-    "auto_handled_requests.json": "43c08b83f9e7a1979ae077f21701fce5d02f9346b1d9dbafc9ac7d91d3d03f63",
+    "ask_question_flows.json": "adecd1427a74b9365a4fbb99722b93be0821211bba1f67d1c62b5476d5cfd603",
+    "ask_question_flows.jsonl": "0a1100f5fa35f8b7c22b7f6b9da6690d52576d53771d6bf18632a948accf5bcb",
+    "auto_handled_requests.json": "3d9e36747b96c36e77ac3e1c4b07253a1ec4662220cd345fdae1ff3858d125b9",
     "auto_handled_requests.jsonl": "33d316117774e476785d8b039c68b912cdb0467ab49ad5bdde7f600904ac6894",
-    "background_task_cancel.json": "72b68abd0f2071915f54798f79a65a0d31c4d1d088469d09fd893e73b0a6af30",
+    "background_task_cancel.json": "627d5efb1872a2d919c07a03d853a0ef181ec6e064a0d94fddac7c7050e86dfc",
     "background_task_cancel.jsonl": "1a980eb0bdd5aea0d735a7ea312c5da445f5794fc3d791a252938b0b15df3b29",
-    "background_task_context_changed.json": "9035372110c3f7bf2f9b77167b7c5dd0a3bfa298287c9ce6dbf2b6a4feaa1310",
+    "background_task_context_changed.json": "acfc98d92caaa28dc8636efaf10c49a57e99f326ba54be8bbc00264ccdd75ffc",
     "background_task_context_changed.jsonl": "b93392756320ead42596b18404c7e042b2397c85e426da86d9d5407feff4d160",
-    "background_task_drain_notice.json": "915a03ef08b4c750b6adfe18365275c1423f336dbf47efba9469c031177ab848",
+    "background_task_drain_notice.json": "bdf3c74f950f6ef3797eda782e215d1cd5a7f4ad2455b45fd582ed93eb2fce20",
     "background_task_drain_notice.jsonl": "cb835f86ca19dc7d4a004c5fae1ed74ceda5ff4b3f305356e35ca686d79a6530",
-    "background_task_options_changed.json": "b4ef37db7304c031312df2ad847a067430e0699eeee3dab8604f090026e4eba5",
+    "background_task_options_changed.json": "294d9d371101a99c523ffc741fa5f18e621114c5ab25758597a0c92bedf5cb70",
     "background_task_options_changed.jsonl": "8c572adad4eca7a68cbb6efad966b1416de32b15d28f7a7e2033b25032ec8eb5",
-    "cancel_with_pending_approval.json": "048e40533030791cf5ef384ca8626a955abc346f5bd2fe5d73c069bc663b6558",
+    "cancel_with_pending_approval.json": "5f951e8fd7b88b09169949091be220b0f9a05826c983d8904034008f3766646e",
     "cancel_with_pending_approval.jsonl": "f72dfa5b9cc8af2e0d4ff9ef6a41d22d856a2946c2c7a9092f5811438eb6a674",
-    "idle_agent_approval.json": "cdb04fc95c9a3f11d2e986551d87436fc118374205c83ebba5f1ea3ad2c3b3ae",
+    "idle_agent_approval.json": "b08eaf0b3fbbf8e50302fa7cb4c87b0c1447d6d5ff869a9af04d1e474032f119",
     "idle_agent_approval.jsonl": "06a22dd133572a3534b268d15cd75f444e2e37f3eaa45df3de8fc60f27a4efb8",
     "idle_close_no_tasks.json": "dcf525994c0fd35349b5ee230ee7b1f91e779f9e2e4ef7a74373872c0441d277",
     "idle_close_no_tasks.jsonl": "518075134a3dac8b7750956f3675d23e6610e2a41004812eae1e1ba759ffe6d6",
-    "live_followup_steer_resume.json": "e201f89c490004bd0c51db72ea1aa4267dee9f0dae073e65ae7391144fad56db",
+    "live_followup_steer_resume.json": "fbcda785325e3e51526c16ead38feb315d1d008af7b842e7a4cf82ca5f903f96",
     "live_followup_steer_resume.jsonl": "594d499aa474e70da35d111fc66d16cbcf9f845664e383364f8bcaa0ebf8094c",
-    "originator_only.json": "b404995cc255ab114f3143c14d7e495798cc5a3b25f98950ab2de2533b638be9",
-    "originator_only.jsonl": "a1673d2a6fcdaf1602868a79739928a2055a2870ca832089b65199df0b374cae",
-    "plan_approve_followup_cancel.json": "825e1065f94265c07a586cafa39e7f507d57b0318f9bdca51556a235db5ef40f",
+    "originator_only.json": "41fb8a21a60724a5d21fd52b9a52d91048548c0a01497bc8513814471f2c463d",
+    "originator_only.jsonl": "60da4b0edc08d89b2ebc57f3ef1b089306b62db4eff56e77f8e1ae1605d71af5",
+    "plan_approve_followup_cancel.json": "6b22f20063f29932260b3b0a31a65127f8eb0ca05eb5bd24833b9de04259376c",
     "plan_approve_followup_cancel.jsonl": "28d44a364010b367ebaad282c016c087d1fbc1468aefe7f3fd83d79b61d50610",
-    "plan_outline_abandoned.json": "3ca41c898782773e3ea539435709e27f913b52fecdb2bb481d71397eeedea792",
+    "plan_outline_abandoned.json": "277a895759bd288f015ac65e6f05f778561886459f140d7095dc3fbe05b8f32d",
     "plan_outline_abandoned.jsonl": "de15f0161a7628efc3517c608f84f64f2f62b4cce9f9448990fc14327118e424",
-    "plan_outline_guard.json": "0a44174cdea392d55dac466bc3174e371149e54e5d558c5a74e636e1f57aad2a",
+    "plan_outline_guard.json": "4039fb13c8178a63ec0ebbf9c30624bb7e84afca4d1527c7326e457646c5cd89",
     "plan_outline_guard.jsonl": "0d7f070a1acb8ca69125f79dcc2692a25f5dce31d2f905351936a63a7aae2bf8",
-    "plan_outline_hold.json": "5d27d1344a3ff9d008e50d164bebec169c09dd11231c26773f85cebcc289933b",
+    "plan_outline_hold.json": "25b543cdfb16daaf5d144e6b25cbfbb81bfc5379a1cb5489d69cc469eac41937",
     "plan_outline_hold.jsonl": "4920222856240ed72e4bff0a7696f99d145edb6138be3d78bd1dddc2e8cc8cee",
-    "plan_rearm_refused.json": "005391f34431fd4677fdae4c02729b9dc4041b607603a52e395128630cc30473",
+    "plan_rearm_refused.json": "51a4cac4397d44e84e8be1a3238cc87fd881641efac606567cba3264a93058ad",
     "plan_rearm_refused.jsonl": "070ed57af149ff77c66a13b3c4925af6a142c99b966ddce1dc1f8d2ba52f8a92",
-    "resume_waits_for_background_owner.json": "cc48aae62291ae92650dcb7c3ff210326738e800ea5f1c07b363ea881982075f",
+    "resume_waits_for_background_owner.json": "24475b9d4cadf9b0a51763c5eb2a696b823aee9151d36ca485af8ad490d06728",
     "resume_waits_for_background_owner.jsonl": "551e1e1ec3622fb8b8656f7a063725941ba580a5ea17f7527f5760a27534b08c",
-    "tool_approve_deny.json": "a9185128928ddd954bed311a37c75a8281c90031783d98548ae55f1f201915ad",
+    "tool_approve_deny.json": "450cfab70c877ad9028b979b24dcefcfcbbf3b74cbfff2bac34524cc3208f3bc",
     "tool_approve_deny.jsonl": "88e09163371958159ebae06eee84d937790786147989be76ec9a4756c12646ed",
     "unattended_denies.json": "1a02948e74f1aa077766d7c107ecb2b2f34d8df1fd592be6103a03548fbe0252",
     "unattended_denies.jsonl": "3e9b8e31c3208dd0574fb3e9b140d9962f77212fb03c56cc7e8ae2782476ddac",
@@ -649,7 +650,7 @@ _PROCESS_STATE: tuple[tuple[Any, tuple[str, ...]], ...] = (
     ),
     (steer_mod, ("_NOTICED",)),
     (cancel_mod, ("_RECENT_CANCELS",)),
-    (tap_guard_mod, ("_RECENT_TAPS",)),
+    (tap_guard_mod, ("_RECENT_TAPS", "_CARDS", "_FIRST_SHOWN", "_NOTICES")),
     (export_mod, ("_SESSION_HISTORY",)),
     (background_status_mod, ("_COUNT_SOURCES",)),
 )
@@ -981,6 +982,8 @@ class _Replay:
         kind = line["_do"]
         token = ResumeToken(engine="claude", value=line.get("session", self.session))
         if kind == "tap":
+            # Taps in a script are deliberate, not a double tap (#1833).
+            tap_guard_mod._RECENT_TAPS.clear()
             data = line["data"]
             message_id = line.get("message_id")
             if message_id is None:
@@ -1015,32 +1018,30 @@ class _Replay:
             # for a pending AskUserQuestion, call for call.
             text = line["text"]
             flow = claude_mod.get_ask_question_flow(channel_id=CHAT_ID)
-            if flow is not None and flow.awaiting_text:
-                flow.awaiting_text = False
-                current = flow.questions[flow.current_index]
-                key = current.get("question", f"Question {flow.current_index + 1}")
-                flow.answers[key] = text
-                flow.current_index += 1
-                if flow.current_index < len(flow.questions):
-                    from untether.telegram.commands.ask_question import (
-                        send_next_ask_question_message,
-                    )
-
-                    await send_next_ask_question_message(
-                        self.transport,
-                        chat_id=CHAT_ID,
-                        user_msg_id=line.get("msg_id", 40),
-                        thread_id=None,
-                        flow=flow,
-                    )
-                    return "next_question"
-                return await claude_mod.answer_ask_question_with_options(
-                    flow.request_id
+            if flow is not None and (flow.awaiting_text or len(flow.questions) > 1):
+                from untether.telegram.commands.ask_question import (
+                    send_next_ask_question_message,
+                    take_typed_answer,
                 )
+
+                sent = await take_typed_answer(flow, text)
+                if sent is not None:
+                    return sent
+                await send_next_ask_question_message(
+                    self.transport,
+                    chat_id=CHAT_ID,
+                    user_msg_id=line.get("msg_id", 40),
+                    thread_id=None,
+                    flow=flow,
+                )
+                return "next_question"
             pending = claude_mod.get_pending_ask_request(channel_id=CHAT_ID)
             if pending is None:
                 return "no_pending_question"
-            return await claude_mod.answer_ask_question(pending[0], text)
+            answered = await claude_mod.answer_ask_question(pending[0], text)
+            if answered:
+                retire_answered_keyboard(pending[0])
+            return answered
         if kind == "followup":
             options = (
                 EngineRunOptions(**line["options"])
