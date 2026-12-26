@@ -11,9 +11,9 @@
 
 ### fixes
 
+- **security(redaction):** PGPASSWORD= and MYSQL_PWD= values, and the key after any Authorization scheme, are masked in logs and on cards [#1816](https://github.com/littlebearapps/untether/issues/1816)
 - **fix(questions):** a question says "Answered" only once your answer reached the agent, and says so when it couldn't be delivered [#1818](https://github.com/littlebearapps/untether/issues/1818)
 - **fix(questions):** on a card with several questions, a second tap or an old button no longer answers the next question, and neither does a reply to an earlier one [#1817](https://github.com/littlebearapps/untether/issues/1817)
-- **security(redaction):** PGPASSWORD= and MYSQL_PWD= values are masked in logs and on cards [#1816](https://github.com/littlebearapps/untether/issues/1816)
 - **fix(approvals):** an approval or question card always shows the whole request its buttons answer, however many steps come after it. Other steps make room first, and a request too long for one message says so and can't be approved [#1816](https://github.com/littlebearapps/untether/issues/1816) [#1823](https://github.com/littlebearapps/untether/issues/1823)
 - **fix(claude):** auto mode's approval cards say that auto mode is asking, and why, even when Claude Code sends no reason. Codex and Antigravity cards give a reason too, and the notification names the tool or the question [#1816](https://github.com/littlebearapps/untether/issues/1816)
 - **fix(codex):** an edit card with many files lists every file, deletions first. If they still don't fit, it offers Deny and Stop only [#1823](https://github.com/littlebearapps/untether/issues/1823)
