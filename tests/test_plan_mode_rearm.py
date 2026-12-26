@@ -105,7 +105,12 @@ def _feed(state: ClaudeStreamState, payload: dict[str, Any]) -> list[Any]:
     )
 
 
-def _control(state: ClaudeStreamState, request_id: str, tool: str) -> list[Any]:
+def _control(
+    state: ClaudeStreamState,
+    request_id: str,
+    tool: str,
+    tool_input: dict[str, Any] | None = None,
+) -> list[Any]:
     return _feed(
         state,
         {
@@ -116,7 +121,7 @@ def _control(state: ClaudeStreamState, request_id: str, tool: str) -> list[Any]:
                 "tool_name": tool,
                 "input": {"file_path": "/tmp/x", "old_string": "a", "new_string": "b"}
                 if tool == "Edit"
-                else {},
+                else tool_input or {},
             },
         },
     )
@@ -291,13 +296,14 @@ async def test_diff_preview_gate_returns_next_turn() -> None:
 def test_unconsumed_discuss_approval_carries_one_boundary() -> None:
     state, _ = _live_session()
     _DISCUSS_APPROVED.add(SID)  # tapped during turn 1
+    state.discuss_plan = "p"  # what its card showed
     _result(state)  # turn 1 ends without ExitPlanMode
     with capture_logs() as logs:
         _open_turn(state)  # the user's "go ahead"
     assert SID in _DISCUSS_APPROVED
     assert SID in _DISCUSS_CARRY
     assert [e for e in logs if e["event"] == "claude.plan_approval.carried"]
-    events = _control(state, "req-epm-2", "ExitPlanMode")
+    events = _control(state, "req-epm-2", "ExitPlanMode", {"plan": "p"})
     assert events == []  # consumed via the discuss auto-approve
     assert "req-epm-2" in state.auto_approve_queue
     assert SID not in _DISCUSS_APPROVED
@@ -323,7 +329,8 @@ def test_discuss_carry_expires_after_second_boundary() -> None:
 def test_consumed_discuss_approval_does_not_carry() -> None:
     state, _ = _live_session()
     _DISCUSS_APPROVED.add(SID)
-    assert _control(state, "req-epm-1", "ExitPlanMode") == []  # consumed
+    state.discuss_plan = "p"
+    assert _control(state, "req-epm-1", "ExitPlanMode", {"plan": "p"}) == []  # consumed
     _result(state)
     _open_turn(state)
     assert SID not in _DISCUSS_CARRY
@@ -449,7 +456,8 @@ def test_plan_auto_stamp_and_discuss_path_stamp_plan_exit() -> None:
     assert state.plan_exited_at is not None
     other, _ = _live_session("sess-discuss")
     _DISCUSS_APPROVED.add("sess-discuss")
-    assert _control(other, "req-da", "ExitPlanMode") == []
+    other.discuss_plan = "p"
+    assert _control(other, "req-da", "ExitPlanMode", {"plan": "p"}) == []
     assert other.plan_exited_at is not None
 
 

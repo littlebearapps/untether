@@ -300,6 +300,23 @@ _OUTLINE_REGISTRY: dict[str, tuple[Any, list[MessageRef]]] = {}
 _OUTLINE_REGISTRY_TS: dict[str, float] = {}
 
 
+# #1835: a part of the plan didn't reach the chat.
+OUTLINE_INCOMPLETE_TEXT = (
+    "⚠️ Part of this plan couldn't be shown, so it can't be approved here. Tap "
+    "Let's discuss, then send a message asking Claude to show it again."
+)
+
+
+def _without_approve(keyboard: dict[str, Any] | None) -> dict[str, Any] | None:
+    if keyboard is None:
+        return None
+    rows = [
+        [b for b in row if ":approve:" not in str(b.get("callback_data"))]
+        for row in keyboard["inline_keyboard"]
+    ]
+    return {"inline_keyboard": [row for row in rows if row]}
+
+
 def register_outline_cleanup(
     session_id: str,
     transport: Any,
@@ -2427,6 +2444,9 @@ async def _note_review_card_sent(
 ) -> None:
     """#1074: remember where a card landed. #1506: a card retired while it
     was still queued (``/new`` before the outbox posted it) is closed now."""
+    from .utils.antigravity_plan import note_card_message
+
+    note_card_message(card_id, int(ref.message_id))
     text = pop_pending_retire(card_id)
     if text is None:
         note_review_card_ref(card_id, ref)
@@ -3204,6 +3224,9 @@ class ProgressEdits:
         # the ``no_pid_no_events`` auto-cancel's "never started" signal.
         self.engine_event_count = 0
         self._outline_sent: bool = False
+        self._outline_action: str | None = None  # whose outline that was
+        # False when no part with buttons got through: the rescue takes over.
+        self._outline_answerable: bool = True
         self._outline_refs: list[MessageRef] = []
         self._outline_just_resolved: bool = False
         self.signal_send, self.signal_recv = anyio.create_memory_object_stream(1)
@@ -3231,7 +3254,7 @@ class ProgressEdits:
         """#684: True exactly while this run's Pause & Outline messages (and
         their Approve/Deny buttons) are on screen. Unlike ``_OUTLINE_REGISTRY``
         it is not TTL-swept after an hour."""
-        return bool(self._outline_refs)
+        return bool(self._outline_refs) and self._outline_answerable
 
     def _background_block(self) -> str | None:
         provider = self.background_provider
@@ -5420,6 +5443,7 @@ class ProgressEdits:
             _current_is_outline = False
             _kb_tool: str | None = None  # #822
             _kb_request_id: str | None = None
+            _outline_text: str | None = None
             _a = keyboard_action(state.actions)
             if _a is not None:
                 _current_is_outline = (
@@ -5427,6 +5451,15 @@ class ProgressEdits:
                 )
                 _kb_tool = _a.action.detail.get("tool_name")
                 _kb_request_id = _a.action.detail.get("request_id")
+                if _current_is_outline and self._outline_action != _a.action.id:
+                    # #1835: only the text of the request these buttons answer.
+                    _outline_text = _a.action.detail.get("outline_full_text")
+                    if _outline_text and self._outline_action is not None:
+                        self._outline_sent = False  # that was an earlier plan
+                        bg_tg.start_soon(
+                            self._delete_outlines, list(self._outline_refs)
+                        )
+                        self._outline_refs.clear()
             if self._outline_sent and has_approval and _current_is_outline:
                 cancel_row = new_kb[-1:]  # keep only the cancel row
                 rendered = RenderedMessage(
@@ -5447,36 +5480,30 @@ class ProgressEdits:
             notify_seq = self._approval_notify_seq
             try:
                 # Send full outline as separate message(s) when approval buttons appear
-                if has_approval and not had_approval and not self._outline_sent:
-                    for a in state.actions:
-                        outline_text = a.action.detail.get("outline_full_text")
-                        if outline_text and isinstance(outline_text, str):
-                            self._outline_sent = True
-                            # Full keyboard (including cancel) for outline msg (#163)
-                            approval_kb = (
-                                {"inline_keyboard": new_kb} if len(new_kb) > 1 else None
-                            )
-                            await self._send_outline(
-                                outline_text,
-                                bg_tg,
-                                approval_keyboard=approval_kb,
-                                session_id=(
-                                    state.resume.value if state.resume else None
-                                ),
-                            )
-                            # Strip approval from progress this cycle too —
-                            # outline message has the canonical buttons (#163)
-                            cancel_row = new_kb[-1:]
-                            rendered = RenderedMessage(
-                                text=rendered.text,
-                                extra={
-                                    **rendered.extra,
-                                    "reply_markup": {"inline_keyboard": cancel_row},
-                                },
-                            )
-                            new_kb = cancel_row
-                            has_approval = False
-                            break
+                if has_approval and _outline_text and not self._outline_sent:
+                    assert _a is not None
+                    self._outline_sent = True
+                    self._outline_action = _a.action.id
+                    # Full keyboard (including cancel) for outline msg (#163)
+                    approval_kb = {"inline_keyboard": new_kb}
+                    await self._send_outline(
+                        _outline_text,
+                        bg_tg,
+                        approval_keyboard=approval_kb,
+                        session_id=state.resume.value if state.resume else None,
+                    )
+                    # Strip approval from progress this cycle too — outline
+                    # message has the canonical buttons (#163)
+                    cancel_row = new_kb[-1:]
+                    rendered = RenderedMessage(
+                        text=rendered.text,
+                        extra={
+                            **rendered.extra,
+                            "reply_markup": {"inline_keyboard": cancel_row},
+                        },
+                    )
+                    new_kb = cancel_row
+                    has_approval = False
 
                 if has_approval and not had_approval and not self._approval_notified:
                     self._approval_notified = True
@@ -5521,28 +5548,21 @@ class ProgressEdits:
                 # Delete outline messages when approval is resolved.
                 # Triggers on: buttons disappear (had→!has), OR keyboard
                 # content changes (old approval replaced by new one, e.g.
-                # ExitPlanMode → Write).
-                if self._outline_refs and (
-                    (had_approval and not has_approval)
-                    or (had_approval and has_approval and new_kb != old_kb)
+                # ExitPlanMode → Write). Not while its own request still
+                # waits: another request's buttons came and went (#1835).
+                if (
+                    self._outline_refs
+                    and had_approval
+                    and (not has_approval or new_kb != old_kb)
+                    and not any(
+                        a.action.id == self._outline_action and not a.completed
+                        for a in state.actions
+                    )
                 ):
                     outline_refs = list(self._outline_refs)
                     self._outline_refs.clear()
 
-                    async def _delete_outlines(
-                        refs: list[MessageRef],
-                    ) -> None:
-                        for ref in refs:
-                            try:
-                                with message_kind("outline"):
-                                    await self.transport.delete(ref=ref)
-                            except Exception:  # noqa: BLE001
-                                logger.debug(
-                                    "progress_edits.outline_delete_failed",
-                                    exc_info=True,
-                                )
-
-                    bg_tg.start_soon(_delete_outlines, outline_refs)
+                    bg_tg.start_soon(self._delete_outlines, outline_refs)
 
                 # Reset outline state when source stops providing approval,
                 # so future ExitPlanMode can show buttons on progress (#163)
@@ -5790,6 +5810,14 @@ class ProgressEdits:
         except (anyio.BrokenResourceError, anyio.ClosedResourceError):
             pass
 
+    async def _delete_outlines(self, refs: list[MessageRef]) -> None:
+        for ref in refs:
+            try:
+                with message_kind("outline"):
+                    await self.transport.delete(ref=ref)
+            except Exception:  # noqa: BLE001
+                logger.debug("progress_edits.outline_delete_failed", exc_info=True)
+
     async def _send_outline(
         self,
         text: str,
@@ -5814,32 +5842,47 @@ class ProgressEdits:
         max_chars = 3500  # leave room for entities/overhead
         chunks = split_markdown_body(text, max_chars) or [text]
 
-        async def _do_send() -> None:
-            last_idx = len(chunks) - 1
-            for idx, chunk in enumerate(chunks):
-                try:
-                    rendered_text, entities = render_markdown(chunk)
-                    extra: dict[str, Any] = {"entities": entities}
-                    if approval_keyboard and idx == last_idx:
-                        extra["reply_markup"] = approval_keyboard
-                    with message_kind("outline"):
-                        ref = await self.transport.send(
-                            channel_id=self.channel_id,
-                            message=RenderedMessage(text=rendered_text, extra=extra),
-                            options=SendOptions(
-                                reply_to=self.progress_ref,
-                                notify=False,
-                                thread_id=self.thread_id,
-                            ),
-                        )
-                    if ref:
-                        self._outline_refs.append(ref)
-                except Exception:  # noqa: BLE001
-                    logger.warning(
-                        "progress_edits.outline_send_failed",
+        async def _send_part(part: str, keyboard: dict[str, Any] | None) -> bool:
+            try:
+                rendered_text, entities = render_markdown(part)
+                extra: dict[str, Any] = {"entities": entities}
+                if keyboard:
+                    extra["reply_markup"] = keyboard
+                with message_kind("outline"):
+                    ref = await self.transport.send(
                         channel_id=self.channel_id,
-                        exc_info=True,
+                        message=RenderedMessage(text=rendered_text, extra=extra),
+                        options=SendOptions(
+                            reply_to=self.progress_ref,
+                            notify=False,
+                            thread_id=self.thread_id,
+                        ),
                     )
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "progress_edits.outline_send_failed",
+                    channel_id=self.channel_id,
+                    exc_info=True,
+                )
+                return False
+            if ref is None:
+                return False
+            self._outline_refs.append(ref)
+            return True
+
+        async def _do_send() -> None:
+            self._outline_answerable = True
+            sent = [await _send_part(part, None) for part in chunks[:-1]]
+            whole = all(sent)
+            # #1835: the buttons only under a plan shown in full.
+            if not (whole and await _send_part(chunks[-1], approval_keyboard)):
+                if whole and len(chunks) == 1:
+                    return  # nothing is up: the standalone card takes over
+                if not whole:
+                    await _send_part(chunks[-1], None)
+                self._outline_answerable = await _send_part(
+                    OUTLINE_INCOMPLETE_TEXT, _without_approve(approval_keyboard)
+                )
             # Register in module-level registry so callback handler can
             # trigger immediate deletion on approve/deny.
             if session_id and self._outline_refs:
@@ -8445,6 +8488,12 @@ async def handle_message(
                     except Exception:  # noqa: BLE001
                         logger.debug("session.clear_failed", exc_info=True)
                 resume_token = None
+
+    if resume_token is None and context is not None and context.approved_plan:
+        # #1822: diverted above to a fresh session, which has no plan.
+        from .utils.antigravity_plan import drop_approval
+
+        drop_approval(context.approved_plan)
 
     # #1717: a /new sent while this waited (cwd lookup, hand-off, a recovery
     # re-entry's gap) found no running task to cancel. Asked right before the

@@ -587,6 +587,15 @@ def _topic(thread_id: int | None) -> int:
     return 1 if thread_id is None else thread_id  # General is topic 1
 
 
+def topic_filter(
+    chat_id: int, thread_id: int | None
+) -> Callable[[int | None], bool] | None:
+    """Matches ``thread_id``'s topic; None = the whole chat (no topics)."""
+    if chat_id not in _THREAD_SCOPED_CHATS:
+        return None
+    return lambda other: _topic(other) == _topic(thread_id)
+
+
 def session_owned_elsewhere(
     engine: str, session_id: str, chat_id: int, thread_id: int | None
 ) -> bool:

@@ -8,6 +8,7 @@ import msgspec
 from ..context import RunContext
 from ..logging import get_logger
 from ..model import ResumeToken
+from ..utils.antigravity_plan import end_discussion
 from .engine_overrides import EngineOverrides, normalize_overrides
 from .followup_mode import FollowupMode, normalize_followup_mode
 from .state_store import JsonStateStore
@@ -151,6 +152,7 @@ class TopicStateStore(JsonStateStore[_TopicState]):
         *,
         topic_title: str | None = None,
     ) -> None:
+        end_discussion(chat_id, thread_id)
         async with self._lock:
             self._reload_locked_if_needed()
             thread = self._ensure_thread_locked(chat_id, thread_id)
@@ -166,6 +168,7 @@ class TopicStateStore(JsonStateStore[_TopicState]):
             )
 
     async def clear_context(self, chat_id: int, thread_id: int) -> None:
+        end_discussion(chat_id, thread_id)
         async with self._lock:
             self._reload_locked_if_needed()
             thread = self._get_thread_locked(chat_id, thread_id)
@@ -224,6 +227,7 @@ class TopicStateStore(JsonStateStore[_TopicState]):
     async def set_default_engine(
         self, chat_id: int, thread_id: int, engine: str | None
     ) -> None:
+        end_discussion(chat_id, thread_id)
         normalized = _normalize_text(engine)
         async with self._lock:
             self._reload_locked_if_needed()
@@ -377,6 +381,7 @@ class TopicStateStore(JsonStateStore[_TopicState]):
             return True
 
     async def delete_thread(self, chat_id: int, thread_id: int) -> None:
+        end_discussion(chat_id, thread_id)
         async with self._lock:
             self._reload_locked_if_needed()
             key = _thread_key(chat_id, thread_id)

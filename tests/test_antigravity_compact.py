@@ -360,7 +360,9 @@ def test_compact_in_plan_first_skips_plan_bookkeeping(
     from untether.utils import antigravity_plan
 
     calls: list[str] = []
-    monkeypatch.setattr(antigravity_plan, "plan_turn_started", calls.append)
+    monkeypatch.setattr(
+        antigravity_plan, "turn_started", lambda cid, **_: calls.append(cid)
+    )
 
     def _no_review(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("a /compact run has no plan to review")

@@ -611,7 +611,7 @@
          ]
         ]
        },
-       "outline_full_text": "Outline of the refactor. First, rename the src argument to source in parse() and in every caller under the lexer package. Second, update the docstrings and the two examples in the README. Third, run the unit tests and fix anything that still passes the old keyword.",
+       "outline_full_text": "# Plan\nOutline of the refactor. First, rename the src argument to source in parse() and in every caller under the lexer package. Second, update the docstrings and the two examples in the README. Third, run the unit tests and fix anything that still passes the old keyword.",
        "request_id": "req-epm-2",
        "request_type": "DiscussApproval",
        "tool_name": "ExitPlanMode"
@@ -662,7 +662,7 @@
         "agent_id": null,
         "answerable_by_text": false,
         "decision_reason": null,
-        "input_details": "",
+        "input_details": "# Plan\nOutline of the refactor. First, rename the src argument to source in parse() and in every caller under the lexer package. Second, update the docstrings and the two examples in the README. Third, run the unit tests and fix anything that still passes the old keyword.",
         "kind": "outline_hold",
         "request_id": "req-epm-2",
         "session_id": "golden-session-1",
@@ -699,6 +699,10 @@
     },
     {
      "chat": 123,
+     "entities": [
+      "underline@0+4",
+      "bold@0+4"
+     ],
      "id": 4,
      "keyboard": [
       [
@@ -715,7 +719,7 @@
      "notify": false,
      "op": "send",
      "reply_to": 1,
-     "text": "Outline of the refactor. First, rename the src argument to source in parse() and in every caller under the lexer package. Second, update the docstrings and the two examples in the README. Third, run the unit tests and fix anything that still passes the old keyword."
+     "text": "PLAN\n\nOutline of the refactor. First, rename the src argument to source in parse() and in every caller under the lexer package. Second, update the docstrings and the two examples in the README. Third, run the unit tests and fix anything that still passes the old keyword."
     }
    ]
   },

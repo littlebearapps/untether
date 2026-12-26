@@ -142,8 +142,21 @@ async def test_steer_injected_and_ack_on_user_input_step(
         async for evt in _runner().run("read notes", None):
             events.append(evt)
             if isinstance(evt, StartedEvent):
+                # #1824: the run recorded what it started with.
+                for changed in (
+                    {"run_options": EngineRunOptions(permission_mode="plan")},
+                    {"run_options": None, "cwd": project.parent},
+                ):
+                    out = await gate_server.STEER_BACKEND.steer(
+                        evt.resume.value, "no", command_uuid="u-0", **changed
+                    )
+                    assert out == "options_changed"
                 out = await gate_server.STEER_BACKEND.steer(
-                    evt.resume.value, "also say PINEAPPLE", command_uuid="u-1"
+                    evt.resume.value,
+                    "also say PINEAPPLE",
+                    command_uuid="u-1",
+                    run_options=None,
+                    cwd=project,
                 )
                 assert out == "steered"
                 gate_env["go"].write_text("go")

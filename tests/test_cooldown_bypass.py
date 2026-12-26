@@ -135,6 +135,7 @@ def test_outline_ready_buttons_use_real_request_id():
     state = _make_state("sess-2")
     mark_outline_pending("sess-2")
     state.max_text_len_since_cooldown = 300
+    state.outline_text = "o" * 300
 
     request_id = "req_exit_plan"
     _REQUEST_TO_SESSION[request_id] = "sess-2"
@@ -273,9 +274,10 @@ def test_short_plan_input_still_denied():
     assert len(state.auto_deny_queue) == 1
 
 
-def test_chat_text_outline_preferred_over_plan_input():
-    """#659: when Claude DID write a chat-text outline, that text remains the
-    outline shown (legacy behaviour unchanged); plan input is the fallback."""
+def test_1835_the_requests_own_plan_is_shown_over_chat_text():
+    """Approve carries out the request's plan, so that is what the card shows,
+    also when Claude wrote an outline in the chat; the text is the fallback
+    for a request without a plan (#659)."""
     state = _make_state("sess-textwins")
     mark_outline_pending("sess-textwins")
     chat_outline = "Written in chat: " + "y" * 300
@@ -290,7 +292,20 @@ def test_chat_text_outline_preferred_over_plan_input():
     )
 
     action_events = [e for e in events if isinstance(e, ActionEvent)]
-    assert action_events[0].action.detail.get("outline_full_text") == chat_outline
+    assert action_events[0].action.detail.get("outline_full_text") == plan
+
+
+def test_1835_short_plan_is_added_to_the_chat_outline():
+    state = _make_state("sess-short")
+    mark_outline_pending("sess-short")
+    state.outline_text = "Written in chat: " + "y" * 300
+    state.max_text_len_since_cooldown = 317
+    event = _make_exit_plan_mode_request_with_plan("req_short", "delete old.txt")
+    (action,) = translate_claude_event(
+        event, title="claude", state=state, factory=state.factory
+    )
+    shown = action.action.detail["outline_full_text"]
+    assert "Written in chat" in shown and shown.endswith("delete old.txt")
 
 
 # --- No-bypass path: no outline written ---
@@ -339,7 +354,7 @@ def test_escalation_path_uses_da_prefix():
     _REQUEST_TO_SESSION[request_id] = "sess-esc"
     _REQUEST_TO_INPUT[request_id] = {}
 
-    event = _make_exit_plan_mode_request(request_id)
+    event = _make_exit_plan_mode_request_with_plan(request_id, "do the thing")
     events = translate_claude_event(
         event, title="claude", state=state, factory=state.factory
     )
@@ -913,8 +928,8 @@ async def test_685_da_chat_double_tap(monkeypatch):
 
 
 def test_685_da_reregistration_clears_stale_handled():
-    """Round 2 re-registers the shared da:<sid> id; round 1's handled record
-    must not let the reconcile loop complete round 2's synthetic action."""
+    """Round 2's card has an id of its own (#1835), so round 1's handled record
+    can't let the reconcile loop complete round 2's synthetic action."""
     session_id = "sess-round2"
     state = _make_state(session_id)
 
@@ -930,7 +945,7 @@ def test_685_da_reregistration_clears_stale_handled():
     _REQUEST_TO_SESSION.pop(f"da:{session_id}", None)
     mark_request_handled(f"da:{session_id}", action="deny")
 
-    # Round 2: another escalation re-registers the same id.
+    # Round 2: another escalation.
     mark_outline_pending(session_id)
     state.max_text_len_since_cooldown = 50
     r2 = translate_claude_event(
@@ -942,7 +957,7 @@ def test_685_da_reregistration_clears_stale_handled():
     r2_action = next(
         e.action.id for e in r2 if isinstance(e, ActionEvent) and e.phase == "started"
     )
-    assert state.request_to_action[f"da:{session_id}"] == r2_action
+    assert state.request_to_action[f"da2:{session_id}"] == r2_action
 
     # An ordinary control_request arrives: round 2's action must survive.
     ordinary = claude_schema.StreamControlRequest(
@@ -960,4 +975,4 @@ def test_685_da_reregistration_clears_stale_handled():
         if isinstance(e, ActionEvent) and e.phase == "completed"
     ]
     assert r2_action not in completed_ids
-    assert f"da:{session_id}" in _REQUEST_TO_SESSION
+    assert f"da2:{session_id}" in _REQUEST_TO_SESSION

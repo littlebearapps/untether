@@ -8,7 +8,8 @@ it is dispatched (:func:`start_soon`); a prompt waits for every one still in
 flight in its chat that was sent before it (:func:`wait_before`, by Telegram
 message id, which only grows within a chat). A prompt sent before the command
 never waits on it. The wait is bounded so a stuck command can't hold prompts.
-A typed settings command waits the same way before it runs (#1539), so a bare
+Its project is looked up again after that wait (#1804: ``/ctx set``). A typed
+settings command waits the same way before it runs (#1539), so a bare
 readout such as ``/model`` shows a ``/model set`` sent just before it; taps
 don't wait.
 """
@@ -110,6 +111,11 @@ class Guarded:
             *args,
             wait=self._wait,
         )
+
+
+def pending_before(chat_id: int, message_id: int) -> bool:
+    """Whether a settings command sent before *message_id* hasn't landed."""
+    return any(mid < message_id for mid in _IN_FLIGHT.get(chat_id, {}))
 
 
 async def wait_before(chat_id: int, message_id: int, *, waiter: str = "prompt") -> None:

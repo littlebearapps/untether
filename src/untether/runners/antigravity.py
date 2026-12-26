@@ -2528,6 +2528,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             # #1032: a trusted run's every in-project edit asks.
             trusted_config=decision.gated and pre.trusted is not None,
         )
+        gate.run_options, gate.run_cwd = options, get_run_base_dir()  # #1824
+        gate.config_settings = agy_live.config_settings(self)
         try:
             await gate.open()
         except (OSError, gate_server.GateSocketError) as exc:
@@ -2975,6 +2977,12 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         async with state.warm_lock:
             if state.warm_closing or state.being_killed:
                 return "closed"
+            if state.session_id is not None:
+                from ..utils import antigravity_plan
+
+                state.superseded_cards.extend(
+                    antigravity_plan.turn_started(state.session_id)  # #1822
+                )
             # Before the write: agy's ``user_input`` step may come back first.
             state.warm_uuids.append(command_uuid)
             state.warm_written_at = time.monotonic()
@@ -3161,9 +3169,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 session_id=expected,
                 with_message=" " in compact,
             )
-            approved = None
+            approved, retired = None, []
         else:
-            approved = self._plan_bookkeeping(mode, prompt, expected)
+            approved, retired = self._plan_bookkeeping(mode, prompt, expected)
         if approved is not None:
             label += " · plan approved"
         if precheck is not None:
@@ -3207,6 +3215,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             ),
             trigger_source=get_run_trigger_source(),
             approved_plan=approved,
+            superseded_cards=retired,
             compact=compact,
         )
         if warm is not None:
@@ -3216,25 +3225,24 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     @staticmethod
     def _plan_bookkeeping(
         mode: str, prompt: str, conversation_id: str | None
-    ) -> str | None:
+    ) -> tuple[str | None, list[str]]:
         """#981, at the start of a run on a known conversation: a plan turn
         holds the conversation's open plan cards until it ends (#1299; a new
-        plan replaces them, ``run_impl`` lifts the hold); the run an Approve
-        queued (Workspace, Untether's approve prompt) takes the approval and
-        returns the plan's file name for the footer and the final."""
+        plan replaces them, ``run_impl`` lifts the hold), any other turn
+        retires them (#1822, their ids are returned). The run an Approve
+        queued (Workspace, Untether's approve prompt) takes the approval: the
+        plan's file name, for the footer and the final."""
         if conversation_id is None:
-            return None
+            return None, []
         from ..utils import antigravity_plan
 
-        if mode == "plan":
-            antigravity_plan.plan_turn_started(conversation_id)
-            return None
-        if mode != "workspace" or not prompt.rstrip().endswith(
+        plan = None
+        if mode == "workspace" and prompt.rstrip().endswith(
             antigravity_plan.APPROVE_PROMPT
         ):
-            return None
-        plan = antigravity_plan.take_approved(conversation_id)
-        return plan.name if plan is not None else None
+            plan = antigravity_plan.take_approved(conversation_id)
+        retired = antigravity_plan.turn_started(conversation_id, hold=mode == "plan")
+        return (plan.name if plan is not None else None), retired
 
     def start_run(
         self,
@@ -4720,6 +4728,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             context=get_run_context(),
             cwd=str(base) if base is not None else None,
             originator=get_run_sender_id(),
+            digest=plan.digest,
         )
         logger.info(
             "antigravity.plan.card",

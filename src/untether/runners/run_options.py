@@ -63,6 +63,20 @@ class EngineRunOptions:
     max_elapsed_s: int | None = None
 
 
+def steer_options_match(
+    spawned: EngineRunOptions | None, wanted: EngineRunOptions | None
+) -> bool:
+    """#1824: whether a message that would run with *wanted* may join a turn
+    already running with *spawned*. A run with its own options (a trigger's, an
+    approved plan's) is compared on its permission mode only."""
+    if spawned is not None and (
+        spawned.unattended_trigger is not None
+        or spawned.trigger_permission_mode is not None
+    ):
+        return spawned.permission_mode == (wanted.permission_mode if wanted else None)
+    return spawned == wanted
+
+
 # Permission modes the Claude Code CLI accepts for ``--permission-mode``.
 #
 # Derived from **CLI 2.1.228** (verified on lba-1, 2026-08-12) by reading

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import anyio
 from anyio.abc import TaskGroup
 
+from ..antigravity import config_hold
 from ..commands import list_command_ids
 from ..config import ConfigError
 from ..config_watch import ConfigReload
@@ -28,6 +29,7 @@ from ..live_sessions import (
     live_backend,
     note_thread_scoped_chat,
     session_run_context,
+    topic_filter,
 )
 from ..logging import get_logger
 from ..model import EngineId, ResumeToken
@@ -1432,6 +1434,9 @@ class _PendingPrompt:
     merged_message_ids: list[int] = field(default_factory=list)
     # #775: "steer"/"queue" from `/steer <text>` / `/queue <text>`.
     followup_override: str | None = None
+    # #1804: a settings command sent before it (``/ctx set``) hadn't landed
+    # when ``ambient_context`` was read: read it again once it has.
+    settings_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2024,8 +2029,16 @@ class ResumeResolver:
                         is_resume_line=self._cfg.runtime.is_resume_line,
                     ),
                 )
+                placed = arrival_order.arrive(chat_id, thread_id)  # #1822
+
+                async def send(*args: Any) -> None:
+                    try:
+                        await send_with_resume(*args)
+                    finally:
+                        placed()
+
                 self._task_group.start_soon(
-                    send_with_resume,
+                    send,
                     self._cfg,
                     # #1717: a /new while the queued card is sent drops it.
                     partial(
@@ -2118,11 +2131,23 @@ class MediaGroupBuffer:
         if state is None:
             state = _MediaGroupState(messages=[])
             self._groups[key] = state
-            self._task_group.start_soon(self._flush_media_group, key)
+            self._task_group.start_soon(
+                self._flush_media_group,
+                key,
+                arrival_order.arrive(msg.chat_id, msg.thread_id),  # #1822
+            )
         state.messages.append(msg)
         state.token += 1
 
-    async def _flush_media_group(self, key: tuple[int, str]) -> None:
+    async def _flush_media_group(
+        self, key: tuple[int, str], placed: Callable[[], None]
+    ) -> None:
+        try:
+            await self._flush_when_complete(key)
+        finally:
+            placed()
+
+    async def _flush_when_complete(self, key: tuple[int, str]) -> None:
         while True:
             state = self._groups.get(key)
             if state is None:
@@ -3219,6 +3244,20 @@ async def run_main_loop(
                 async def may_start() -> bool:
                     nonlocal started
                     if not superseded():
+                        plan_id = context.approved_plan if context else None
+                        if plan_id and not started:
+                            from ..utils.antigravity_plan import approval_stands
+                            from .commands.antigravity_plan import refuse_outdated
+
+                            if not approval_stands(plan_id):  # #1822
+                                await refuse_outdated(
+                                    cfg.exec_cfg.transport,
+                                    plan_id,
+                                    chat_id=chat_id,
+                                    reply_to=user_msg_id,
+                                    thread_id=thread_id,
+                                )
+                                return False
                         started = True
                         return True
                     if not started:  # else a recovery re-entry: already told
@@ -3326,6 +3365,22 @@ async def run_main_loop(
                     may_start=may_start,
                     on_spawn=on_spawn,
                 )
+                if engine_for_overrides == "antigravity" and config_hold.unannounced(
+                    chat_id=chat_id
+                ):
+                    # A queued message's held card names the change instead.
+                    if any(
+                        job.resume_token.engine == "antigravity"
+                        for job in scheduler.queued_for_chat(chat_id)
+                    ):
+                        return
+                    await anyio.sleep(held_jobs.HELD_CARD_GRACE_S)
+                    await held_jobs.announce_changes(
+                        cfg.exec_cfg.transport,
+                        config_hold.unannounced(chat_id=chat_id),
+                        chat_id=chat_id,
+                        thread_id=thread_id,
+                    )
 
             async def trigger_budget_refused(
                 chat_id: int,
@@ -3379,20 +3434,23 @@ async def run_main_loop(
                 return True
 
             async def run_thread_job(job: ThreadJob) -> None:
-                await run_job(
-                    cast(int, job.chat_id),
-                    cast(int, job.user_msg_id),
-                    job.text,
-                    job.resume_token,
-                    job.context,
-                    cast(int | None, job.thread_id),
-                    job.session_key,
-                    None,
-                    scheduler.note_thread_known,
-                    None,
-                    job.progress_ref,
-                    superseded=job.superseded,
-                )
+                from ..utils.antigravity_plan import run_starting
+
+                with run_starting(job.resume_token, cast(int, job.chat_id)):
+                    await run_job(
+                        cast(int, job.chat_id),
+                        cast(int, job.user_msg_id),
+                        job.text,
+                        job.resume_token,
+                        job.context,
+                        cast(int | None, job.thread_id),
+                        job.session_key,
+                        None,
+                        scheduler.note_thread_known,
+                        None,
+                        job.progress_ref,
+                        superseded=job.superseded,
+                    )
 
             from ..live_followup import inject_live_followup
 
@@ -3446,6 +3504,34 @@ async def run_main_loop(
             antigravity_plan.install_enqueue(
                 scheduler.enqueue_resume, cfg.runtime.resolve_run_cwd
             )
+
+            def message_waiting(plan: antigravity_plan.PendingPlan) -> bool:
+                """#1822: a message that reached the plan card's chat, or is
+                queued for its conversation, hasn't started its run yet. Read
+                off the queues themselves, so it can't stick."""
+                chat_id = plan.channel_id
+                if chat_id is None:
+                    return False
+                in_topic = topic_filter(chat_id, plan.thread_id)
+                return (
+                    arrival_order.message_waiting(chat_id, in_topic)
+                    or any(
+                        p.msg.chat_id == chat_id
+                        and (in_topic is None or in_topic(p.msg.thread_id))
+                        for p in state.pending_prompts.values()
+                    )
+                    or scheduler.has_unstarted(
+                        ResumeToken(engine=plan.engine, value=plan.conversation_id)
+                    )
+                    # A /continue may resume it: which one isn't known yet.
+                    or any(
+                        job.resume_token.is_continue
+                        and job.resume_token.engine == plan.engine
+                        for job in scheduler.queued_for_chat(chat_id)
+                    )
+                )
+
+            antigravity_plan.install_message_waiting(message_waiting)
 
             # --- /at one-shot delayed runs (#288) ---
             from . import at_scheduler
@@ -3678,8 +3764,31 @@ async def run_main_loop(
                 msg: TelegramIncomingMessage,
                 text: str,
                 ambient_context: RunContext | None,
+                *,
+                settings_pending: bool = False,
             ) -> ResolvedMessage | None:
                 reply = make_reply(cfg, msg)
+                topic_key = resolve_topic_key(msg)
+                if settings_pending or settings_barrier.pending_before(
+                    msg.chat_id, msg.message_id
+                ):
+                    # #1804: an upload joins the line for its run only once
+                    # it's saved, so take a place for this wait too: /new and
+                    # /cancel then reach it before anything is saved.
+                    ticket = arrival_order.take(
+                        _arrival_scope(
+                            msg,
+                            _chat_session_key(msg, store=state.chat_session_store),
+                            topic_key,
+                        )
+                    )
+                    try:
+                        _, ambient_context = await settled_ambient_context(msg)
+                    finally:
+                        arrival_order.done(ticket)
+                    if ticket.dropped_by is not None:
+                        await reply(text=dropped_notice(1, command=ticket.dropped_by))
+                        return None
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=text,
@@ -3690,7 +3799,7 @@ async def run_main_loop(
                 except DirectiveError as exc:
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return None
-                topic_key = resolve_topic_key(msg)
+                resolved = _route_to_plan(msg, resolved)
                 chat_project = (
                     _topics_chat_project(cfg, msg.chat_id)
                     if cfg.topics.enabled
@@ -4166,6 +4275,44 @@ async def run_main_loop(
                     arrival_order.done(ticket)
                     first_start.close_route(route)
 
+            def _route_to_plan(
+                msg: TelegramIncomingMessage, resolved: ResolvedMessage
+            ) -> ResolvedMessage:
+                """#1829: a reply to a plan card, or the message after Let's
+                discuss, goes to the plan's own conversation and project,
+                which needn't be the chat's. A resume line, ``/<engine>``,
+                ``/<project>`` or ``@branch`` in the message still decides."""
+                plan = antigravity_plan.reply_plan(
+                    msg.chat_id,
+                    msg.reply_to_message_id,
+                    msg.sender_id,
+                    thread_filter_for(msg),
+                )
+                if (
+                    plan is None
+                    or resolved.resume_token is not None
+                    or resolved.engine_override is not None
+                    or resolved.context_source in ("directives", "reply_ctx")
+                ):
+                    return resolved
+                context = attended_context(plan.context) or resolved.context
+                logger.info(
+                    "prompt.plan_conversation",
+                    chat_id=msg.chat_id,
+                    user_msg_id=msg.message_id,
+                    engine=plan.engine,
+                    session_id=plan.conversation_id,
+                    request_id=plan.request_id,
+                )
+                return replace(
+                    resolved,
+                    resume_token=ResumeToken(
+                        engine=plan.engine, value=plan.conversation_id
+                    ),
+                    context=context,
+                    leaves_chat_context=context != resolved.context,
+                )
+
             async def _dispatch_pending_prompt_routed(
                 pending: _PendingPrompt,
                 route: first_start.Route,
@@ -4173,6 +4320,11 @@ async def run_main_loop(
             ) -> None:
                 msg = pending.msg
                 reply = make_reply(cfg, msg)
+                if pending.settings_pending:
+                    (
+                        pending.chat_project,
+                        pending.ambient_context,
+                    ) = await settled_ambient_context(msg)
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=pending.text,
@@ -4183,6 +4335,7 @@ async def run_main_loop(
                 except DirectiveError as exc:
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return
+                resolved = _route_to_plan(msg, resolved)
                 if pending.is_voice_transcribed:
                     # replace(), so leaves_chat_context comes along (#1755).
                     resolved = replace(
@@ -4242,14 +4395,25 @@ async def run_main_loop(
             # does for voice notes, not on a checkpoint count.
             uploads_in_flight: set[anyio.Event] = set()
 
-            def start_upload(handler: Any, *args: Any) -> None:
+            def start_upload(
+                msg: TelegramIncomingMessage,
+                ambient_context: RunContext | None,
+                settings_pending: bool,
+                handler: Any,
+                *args: Any,
+            ) -> None:
+                """Runs ``handler(*args, ambient_context, topic_store)``."""
                 # Registered before the task starts, so the wait can't miss it.
                 done = anyio.Event()
                 uploads_in_flight.add(done)
+                placed = arrival_order.arrive(msg.chat_id, msg.thread_id)  # #1822
 
                 async def _run() -> None:
                     try:
-                        await handler(*args)
+                        context = ambient_context
+                        if settings_pending:
+                            _, context = await settled_ambient_context(msg)
+                        await handler(*args, context, state.topic_store)
                     except Exception as exc:  # noqa: BLE001
                         # #1578: one upload must never cancel the main task
                         # group (and with it every run in every chat).
@@ -4259,6 +4423,7 @@ async def run_main_loop(
                             error_type=type(exc).__name__,
                         )
                     finally:
+                        placed()
                         uploads_in_flight.discard(done)
                         done.set()
 
@@ -4267,6 +4432,7 @@ async def run_main_loop(
             async def handle_prompt_upload(
                 msg: TelegramIncomingMessage,
                 caption_text: str,
+                settings_pending: bool,
                 ambient_context: RunContext | None,
                 topic_store: TopicStateStore | None,
             ) -> None:
@@ -4274,6 +4440,7 @@ async def run_main_loop(
                     msg,
                     caption_text,
                     ambient_context,
+                    settings_pending=settings_pending,
                 )
                 if resolved is None:
                     return
@@ -4336,6 +4503,16 @@ async def run_main_loop(
                         chat_project=chat_project, bound=None
                     )
                 return chat_project, ambient_context
+
+            async def settled_ambient_context(
+                msg: TelegramIncomingMessage,
+            ) -> tuple[str | None, RunContext | None]:
+                """#1804: as above, once the settings commands sent before
+                *msg* have landed."""
+                await settings_barrier.wait_before(msg.chat_id, msg.message_id)
+                return await resolve_ambient_context(
+                    msg.chat_id, resolve_topic_key(msg)
+                )
 
             def callback_topic_key(
                 chat_id: int, thread_id: int | None
@@ -4453,6 +4630,9 @@ async def run_main_loop(
                 if classification.is_media_group_document:
                     media_group_buffer.add(msg)
                     return
+                settings_pending = settings_barrier.pending_before(
+                    msg.chat_id, msg.message_id
+                )
                 ctx = await build_message_context(msg)
                 chat_id = ctx.chat_id
                 reply_id = ctx.reply_id
@@ -4512,6 +4692,10 @@ async def run_main_loop(
                     return
 
                 if command_id == "continue":
+                    # #1829: it names its own conversation.
+                    antigravity_plan.reply_plan(
+                        chat_id, None, msg.sender_id, thread_filter_for(msg)
+                    )
                     prompt_text = args_text.strip() if args_text else ""
                     try:
                         resolved = cfg.runtime.resolve_message(
@@ -4617,27 +4801,31 @@ async def run_main_loop(
                         caption_text = text.strip()
                         if cfg.files.auto_put_mode == "prompt" and caption_text:
                             start_upload(
+                                msg,
+                                ambient_context,
+                                False,  # it waits itself, where it can be dropped
                                 handle_prompt_upload,
                                 msg,
                                 caption_text,
-                                ambient_context,
-                                state.topic_store,
+                                settings_pending,
                             )
                         elif not caption_text:
                             start_upload(
+                                msg,
+                                ambient_context,
+                                settings_pending,
                                 handle_file_put_default,
                                 cfg,
                                 msg,
-                                ambient_context,
-                                state.topic_store,
                             )
                         else:
                             start_upload(
+                                msg,
+                                ambient_context,
+                                settings_pending,
                                 handle_file_put_default,
                                 cfg,
                                 msg,
-                                ambient_context,
-                                state.topic_store,
                             )
                     elif cfg.files.enabled:
                         tg.start_soon(
@@ -4670,6 +4858,29 @@ async def run_main_loop(
                             chat_prefs=state.chat_prefs,
                             topic_store=state.topic_store,
                         )
+
+                        async def at_settled(*args: Any) -> None:
+                            """#1804: as a prompt, after the settings commands
+                            sent before it. The engine is the last but one."""
+                            _, context = await settled_ambient_context(msg)
+                            resolution = await resolve_engine_defaults(
+                                explicit_engine=None,
+                                context=context,
+                                chat_id=chat_id,
+                                topic_key=topic_key,
+                            )
+                            chosen = resolution.source in {
+                                "directive",
+                                "topic_default",
+                                "chat_default",
+                            }
+                            await dispatch_command(
+                                *args[:-2],
+                                resolution.engine if chosen else None,
+                                args[-1],
+                                ambient_context=context,
+                            )
+
                         # #1265: settings commands hold the prompts after them
                         # (#1539: and wait for the ones before them).
                         (
@@ -4681,7 +4892,11 @@ async def run_main_loop(
                         ).start_soon(
                             # #950: /at freezes the engine + context a plain
                             # prompt here would use (topic/chat defaults).
-                            partial(dispatch_command, ambient_context=ambient_context),
+                            at_settled
+                            if command_id == "at" and settings_pending
+                            else partial(
+                                dispatch_command, ambient_context=ambient_context
+                            ),
                             cfg,
                             msg,
                             text,
@@ -4859,6 +5074,7 @@ async def run_main_loop(
                     is_voice_transcribed=is_voice_transcribed,
                     forwards=[],
                     followup_override=followup_override,
+                    settings_pending=settings_pending,
                 )
                 if reply_id is not None and state.running_tasks.get(
                     MessageRef(channel_id=chat_id, message_id=reply_id)
@@ -4910,6 +5126,7 @@ async def run_main_loop(
                 prev = voice_tails.get(scope)
                 done = anyio.Event()
                 voice_tails[scope] = done
+                placed = arrival_order.arrive(*scope)  # #1822
 
                 async def run() -> None:
                     try:
@@ -4917,6 +5134,7 @@ async def run_main_loop(
                             await prev.wait()
                         await route_message(msg)
                     finally:
+                        placed()
                         done.set()
                         if voice_tails.get(scope) is done:
                             del voice_tails[scope]

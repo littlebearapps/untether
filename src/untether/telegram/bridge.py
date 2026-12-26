@@ -4,7 +4,7 @@ import inspect
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import anyio
@@ -739,7 +739,8 @@ class TelegramTransport:
                 message_id=message_id,
                 has_reply_markup=reply_markup is not None,
             )
-            return ref
+            # #1803: marked, for a caller that needs its own text to be shown.
+            return replace(ref, raw=SUPERSEDED)
         if edited is None:
             if wait:
                 # #598: attach the recorded failure reason — previously the

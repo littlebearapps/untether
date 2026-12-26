@@ -14,12 +14,16 @@ from ..config import ConfigError
 from ..logging import get_logger
 from ..progress import ProgressTracker
 from ..scheduler import JobHold, ThreadJob, ThreadScheduler
-from ..transport import MessageRef, RenderedMessage, SendOptions
+from ..transport import MessageRef, RenderedMessage, SendOptions, Transport
 from .budget_notice import EXPIRED_TOAST
 from .context import queued_context_line
+from .outbox import SUPERSEDED
 from .render import render_markdown
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
     from ..live_followup import CwdFor
     from .bridge import TelegramBridgeConfig
     from .types import TelegramCallbackQuery
@@ -29,6 +33,8 @@ logger = get_logger(__name__)
 # Then the ``JobHold.since`` the card shows.
 RUN_HELD_CALLBACK_PREFIX = "untether:run_held:"
 RUN_HELD_TOAST = "Starting the held messages"
+# How long a message just taken off the queue may need to show its held card.
+HELD_CARD_GRACE_S = 1.0
 
 
 async def hold_for_job(job: ThreadJob, *, cwd_for: CwdFor) -> JobHold | None:
@@ -47,8 +53,48 @@ async def hold_for_job(job: ThreadJob, *, cwd_for: CwdFor) -> JobHold | None:
     return config_hold.hold_for(root)
 
 
+async def announce_changes(
+    transport: Transport, roots: list[str], *, chat_id: int, thread_id: int | None
+) -> None:
+    """#1803: one message per project whose config a run changed without an
+    answer to say so (a cancelled run)."""
+    for root in roots:
+        note, shown = config_hold.notice_for(root)
+        text, entities = render_markdown(note)
+        try:
+            sent = await transport.send(
+                channel_id=chat_id,
+                message=RenderedMessage(text=text, extra={"entities": entities}),
+                options=SendOptions(notify=True, thread_id=thread_id),
+            )
+        except Exception:  # noqa: BLE001 — the next message is held instead
+            logger.debug("held_jobs.announce_failed", exc_info=True)
+            sent = None
+        logger.warning(
+            "antigravity.config_change.announced", chat_id=chat_id, sent=bool(sent)
+        )
+        if sent is not None:
+            shown()
+
+
+async def announce_before_run(
+    transport: Transport, cwd: Path | None, *, chat_id: int, thread_id: int | None
+) -> None:
+    """The same just before agy loads the change, for a run the queue doesn't
+    hold: a trigger's, another chat's, or the first after ``/new``."""
+    unannounced = config_hold.unannounced()
+    if cwd is None or not unannounced:
+        return
+    root = await anyio.to_thread.run_sync(config_hold.root_of, cwd)
+    if root in unannounced:
+        await announce_changes(transport, [root], chat_id=chat_id, thread_id=thread_id)
+
+
 async def show_held(
-    cfg: TelegramBridgeConfig, job: ThreadJob, hold: JobHold
+    cfg: TelegramBridgeConfig,
+    job: ThreadJob,
+    hold: JobHold,
+    waiting: Callable[[], bool],
 ) -> MessageRef | None:
     from .bridge import CANCEL_MARKUP
 
@@ -84,18 +130,37 @@ async def show_held(
         },
     )
     transport = cfg.exec_cfg.transport
+    if not waiting():
+        return None  # dropped while this was built: its card is closed (#1803)
     try:
         if job.progress_ref is not None:
-            await transport.edit(ref=job.progress_ref, message=message)
-            return None
+            edited = await transport.edit(ref=job.progress_ref, message=message)
+            if edited is not None:
+                # Not a card a newer edit pushed out, or a dropped message's.
+                if waiting() and edited.raw is not SUPERSEDED:
+                    hold.shown()
+                return None
+            if not waiting():
+                return None
+            # As plain text: nothing left that Telegram could reject.
+            message = RenderedMessage(
+                text=message.text,
+                extra={"reply_markup": message.extra["reply_markup"]},
+            )
         reply_to = MessageRef(channel_id=chat_id, message_id=job.user_msg_id)
-        return await transport.send(
+        sent = await transport.send(
             channel_id=chat_id,
             message=message,
             options=SendOptions(
                 reply_to=reply_to, notify=False, thread_id=job.thread_id
             ),
         )
+        if sent is not None and not waiting():
+            await transport.delete(ref=sent)  # dropped while it was sent
+            return None
+        if sent is not None:
+            hold.shown()
+        return sent
     except Exception:  # noqa: BLE001 — a failed card must not stop the queue
         logger.warning("held_jobs.card_failed", chat_id=chat_id, exc_info=True)
         return None

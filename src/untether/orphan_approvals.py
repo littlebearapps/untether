@@ -32,6 +32,7 @@ import anyio
 
 from .background_status import escape_markdown
 from .interactive.buttons import approval_keyboard
+from .interactive.registry import callback_prefix
 from .logging import get_logger
 from .markdown import HARD_BREAK
 from .transport import (
@@ -59,6 +60,45 @@ def synth_keyboard(request_id: str) -> list[list[dict[str, str]]]:
     ``claude_control`` handler resolves by request id). #960: the prefix is
     the registering engine's (``claude_control`` for every Claude request)."""
     return approval_keyboard(request_id)
+
+
+# #1835: a longer plan can't be shown whole beside the header and other lines
+# (below the 3000 every request's title may take).
+_PLAN_UNITS = 2800
+
+
+def plan_request(
+    request_id: str, plan: str | None, rows: list[list[dict[str, Any]]] | None
+) -> tuple[str, list[list[dict[str, Any]]]]:
+    """An outline card's text and buttons here: Approve only under the whole
+    plan it covers, never on "see above"."""
+    if rows is None:
+        prefix = callback_prefix(request_id)
+
+        def button(text: str, action: str) -> dict[str, Any]:
+            return {"text": text, "callback_data": f"{prefix}:{action}:{request_id}"}
+
+        rows = [
+            [button("✅ Approve Plan", "approve"), button("❌ Deny", "deny")],
+            [button("💬 Let's discuss", "chat")],
+        ]
+    if plan and len(plan.encode("utf-16-le")) // 2 <= _PLAN_UNITS:
+        return f"📋 **Plan**\n\n{plan}", rows
+    kept = [
+        [b for b in row if ":approve:" not in str(b.get("callback_data"))]
+        for row in rows
+    ]
+    why = (
+        "This plan is too long to show here"
+        if plan
+        else "Untether couldn't show the plan"
+    )
+    ask = "a shorter one" if plan else "it again"
+    return (
+        f"⚠️ {why}, so it can't be approved. Tap Let's discuss and ask Claude for "
+        f"{ask}.",
+        [row for row in kept if row],
+    )
 
 
 def render_surface_markdown(
@@ -223,10 +263,15 @@ class OrphanApprovalSurface:
         request_id = _opt_str(detail.get("request_id"))
         if rows is None or request_id is None or request_id in self._entries:
             return False
+        title = None
+        if detail.get("request_type") == "DiscussApproval":
+            title, rows = plan_request(
+                request_id, _opt_str(detail.get("outline_full_text")), rows
+            )
         self._entries[request_id] = _Entry(
             request_id=request_id,
             action_id=_opt_str(str(getattr(action, "id", "") or "")),
-            title=str(getattr(action, "title", "") or ""),
+            title=title or str(getattr(action, "title", "") or ""),
             buttons=rows,
             tool_name=_opt_str(detail.get("tool_name")),
             agent_id=_opt_str(detail.get("agent_id")),
@@ -253,10 +298,14 @@ class OrphanApprovalSurface:
         tool_name = _opt_str(getattr(snap, "tool_name", None)) or _opt_str(
             detail.get("tool_name")
         )
-        if action is not None and str(getattr(action, "title", "") or "").strip():
+        buttons = rows if rows is not None else synth_keyboard(request_id)
+        if getattr(snap, "kind", "") in ("outline_hold", "synthetic"):
+            plan = _opt_str(detail.get("outline_full_text")) or _opt_str(
+                getattr(snap, "input_details", None)
+            )
+            title, buttons = plan_request(request_id, plan, rows)
+        elif action is not None and str(getattr(action, "title", "") or "").strip():
             title = str(action.title)
-        elif getattr(snap, "kind", "") in ("outline_hold", "synthetic"):
-            title = "Plan approval"
         else:
             # Security review: without a tracked action, still say what
             # Approve allows — the same key parameters as the in-turn title
@@ -273,7 +322,7 @@ class OrphanApprovalSurface:
             if action is not None
             else None,
             title=title,
-            buttons=rows if rows is not None else synth_keyboard(request_id),
+            buttons=buttons,
             tool_name=tool_name,
             # #1251: a follow-up turn's action is gone; the snapshot keeps who/why.
             agent_id=_opt_str(detail.get("agent_id"))
