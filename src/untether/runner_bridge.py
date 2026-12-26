@@ -8732,6 +8732,10 @@ async def handle_message(
                 message_id=ref.message_id,
             )
 
+    # #1792: the run's own result is accounted once, however often its
+    # delivery is tried (a turn keeps its own in ``_TurnCtx.accounting``).
+    run_accounting: _CompletionAccounting | None = None
+
     # #896: this run's cumulative spend (every turn of a live session) and,
     # once "Stop at limit" fires, the session to close after delivery.
     budget_stop: dict[str, Any] = {
@@ -8776,9 +8780,11 @@ async def handle_message(
         ``runner.completed`` log and /stats. Shared by ``_deliver_final`` and
         the aborted-turn path, which renders ``cancelled`` instead of a final
         but still spent money."""
-        if turn is not None and turn.accounting is not None:
-            logger.debug("live_turn.already_accounted", turn=turn.turn)
-            return turn.accounting
+        nonlocal run_accounting
+        done = turn.accounting if turn is not None else run_accounting
+        if done is not None:
+            logger.debug("completion.already_accounted", turn=turn.turn if turn else 1)
+            return done
         t_tracker = turn.tracker if turn is not None else progress_tracker
         resume_value = final_resume.value if final_resume is not None else None
         # #778: Claude's total_cost_usd is cumulative per session (across
@@ -8903,6 +8909,8 @@ async def handle_message(
         )
         if turn is not None:
             turn.accounting = acct
+        else:
+            run_accounting = acct
         return acct
 
     async def _deliver_final(
@@ -10816,7 +10824,11 @@ async def handle_message(
                 resume=resume.value if resume else None,
                 elapsed_s=elapsed,
             )
-            if outcome.completed is not None and resume is not None:
+            if (
+                outcome.completed is not None
+                and resume is not None
+                and run_accounting is None
+            ):
                 # #1792: ended by the engine's own interrupt (an approval was
                 # waiting, a time limit), so the total came with a result that
                 # no final accounts for.

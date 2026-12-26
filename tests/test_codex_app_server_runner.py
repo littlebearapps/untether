@@ -376,6 +376,8 @@ for line in sys.stdin:
             continue
         if SC.get("partial"):
             sys.stdout.write(SC["partial"][20:] + "\n")
+        for n in SC.get("on_interrupt", []):  # #1792
+            out(n)
         if SC.get("interrupt_error"):
             out({"id": rid, "error": {"code": -32600, "message": "no active turn"}})
         else:
@@ -2601,10 +2603,13 @@ async def test_1792_a_first_turn_cancelled_at_its_approval_card_counts(
 async def test_1792_an_update_unread_at_the_cancel_still_counts(
     tmp_path: Path, project: Path, gate_calls: list[str]
 ) -> None:
-    """It arrives behind the row that the run is cancelled on, so only the
+    """Codex sends it on turn/interrupt, before the turn's end, so only the
     interrupt's own read loop sees it."""
     fake = Fake(
-        tmp_path, hold_turn=True, notifications=[_cmd_started(), _usage_note(7000)]
+        tmp_path,
+        hold_turn=True,
+        notifications=[_cmd_started()],
+        on_interrupt=[_usage_note(7000)],
     )
     runner = _runner(fake)
     await _cancel_when(runner, _command_started)
