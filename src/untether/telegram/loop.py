@@ -89,6 +89,7 @@ from .reply_context import (
     reply_is_from_self,
     strip_reply_routing_lines,
 )
+from .settings_barrier import WaitBudget
 from .steer import FOLLOWUP_COMMAND_IDS, maybe_steer, split_followup_command
 from .topic_state import TopicStateStore, resolve_state_path
 from .topics import (
@@ -2091,10 +2092,10 @@ class MediaGroupBuffer:
         reserved_chat_commands: set[str],
         groups: dict[tuple[int, str], _MediaGroupState],
         run_prompt_from_upload: Callable[
-            [TelegramIncomingMessage, str, ResolvedMessage], Awaitable[None]
+            [WaitBudget, TelegramIncomingMessage, str, ResolvedMessage], Awaitable[None]
         ],
         resolve_prompt_message: Callable[
-            [TelegramIncomingMessage, str, RunContext | None],
+            [WaitBudget, TelegramIncomingMessage, str, RunContext | None],
             Awaitable[ResolvedMessage | None],
         ],
     ) -> None:
@@ -2158,12 +2159,13 @@ class MediaGroupBuffer:
             ):
                 return
             try:
+                budget = WaitBudget()
                 await handle_media_group(
                     self._cfg,
                     messages,
                     self._topic_store,
-                    self._run_prompt_from_upload,
-                    self._resolve_prompt_message,
+                    partial(self._run_prompt_from_upload, budget),
+                    partial(self._resolve_prompt_message, budget),
                     chat_prefs=self._chat_prefs,
                 )
                 logger.debug(
@@ -3676,14 +3678,19 @@ async def run_main_loop(
                 return annotation
 
             async def context_after_settings(
-                msg: TelegramIncomingMessage, topic_key: tuple[int, int] | None
+                msg: TelegramIncomingMessage,
+                topic_key: tuple[int, int] | None,
+                budget: WaitBudget,
             ) -> tuple[str | None, RunContext | None]:
                 # #1804: wait off the update loop, before resolving the project,
                 # directives and reply context for this prompt.
-                await settings_barrier.wait_before(msg.chat_id, msg.message_id)
+                await settings_barrier.wait_before(
+                    msg.chat_id, msg.message_id, budget=budget
+                )
                 return await resolve_ambient_context(msg.chat_id, topic_key)
 
             async def resolve_prompt_message(
+                budget: WaitBudget,
                 msg: TelegramIncomingMessage,
                 text: str,
                 ambient_context: RunContext | None,
@@ -3703,7 +3710,7 @@ async def run_main_loop(
                     )
                     try:
                         chat_project, ambient_context = await context_after_settings(
-                            msg, topic_key
+                            msg, topic_key, budget
                         )
                     finally:
                         arrival_order.done(upload)
@@ -3833,6 +3840,7 @@ async def run_main_loop(
                 chat_session_key: tuple[int, int | None] | None,
                 reply_ref: MessageRef | None,
                 reply_id: int | None,
+                settings_budget: WaitBudget | None = None,
                 steerable: bool = False,
                 followup_override: str | None = None,
             ) -> None:
@@ -3846,6 +3854,13 @@ async def run_main_loop(
                 # this is on its way to the queue still drops it.
                 superseded = scheduler.reset_guard(chat_id, msg.thread_id)
                 dropped_in_line = await arrival_order.wait_turn(ticket)
+                if ticket is not None and dropped_in_line is None:
+                    # #1265: a tap on an older menu can register while an upload
+                    # saves or this prompt waits in line. /continue has no ticket.
+                    await settings_barrier.wait_before(
+                        chat_id, user_msg_id, budget=settings_budget
+                    )
+                    dropped_in_line = ticket.dropped_by
                 if resolved.leaves_chat_context and chat_session_key is not None:
                     # #1269: `/<other-project> …` in chat session mode runs
                     # fresh and leaves the chat's own session alone; a reply
@@ -4145,6 +4160,7 @@ async def run_main_loop(
                 )
 
             async def run_prompt_from_upload(
+                budget: WaitBudget,
                 msg: TelegramIncomingMessage,
                 prompt_text: str,
                 resolved: ResolvedMessage,
@@ -4164,6 +4180,7 @@ async def run_main_loop(
                 )
                 topic_key = resolve_topic_key(msg)
                 await dispatch_prompt_run(
+                    settings_budget=budget,
                     ticket=arrival_order.take(
                         _arrival_scope(msg, chat_session_key, topic_key)
                     ),
@@ -4197,14 +4214,23 @@ async def run_main_loop(
                 ticket: arrival_order.Ticket,
             ) -> None:
                 msg = pending.msg
+                budget = WaitBudget()
                 if pending.refresh_context or settings_barrier.pending_before(
                     msg.chat_id, msg.message_id
                 ):
                     (
                         pending.chat_project,
                         pending.ambient_context,
-                    ) = await context_after_settings(msg, pending.topic_key)
+                    ) = await context_after_settings(msg, pending.topic_key, budget)
                 reply = make_reply(cfg, msg)
+                if ticket.dropped_by is not None:
+                    # Keep drop notices in order, but a cancelled directive
+                    # must not rebind the topic while waiting for its turn.
+                    await arrival_order.wait_turn(ticket)
+                    await reply(
+                        text=_dropped_prompt_notice(pending, command=ticket.dropped_by)
+                    )
+                    return
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=pending.text,
@@ -4246,6 +4272,7 @@ async def run_main_loop(
                 if not ok:
                     return
                 await dispatch_prompt_run(
+                    settings_budget=budget,
                     route=route,
                     ticket=ticket,
                     msg=msg,
@@ -4303,7 +4330,9 @@ async def run_main_loop(
                 topic_store: TopicStateStore | None,
                 refresh_context: bool,
             ) -> None:
+                budget = WaitBudget()
                 resolved = await resolve_prompt_message(
+                    budget,
                     msg,
                     caption_text,
                     ambient_context,
@@ -4325,7 +4354,7 @@ async def run_main_loop(
                     return
                 annotation = f"[uploaded file: {saved.rel_path.as_posix()}]"
                 prompt = _build_upload_prompt(resolved.prompt, annotation)
-                await run_prompt_from_upload(msg, prompt, resolved)
+                await run_prompt_from_upload(budget, msg, prompt, resolved)
 
             media_group_buffer = MediaGroupBuffer(
                 task_group=tg,

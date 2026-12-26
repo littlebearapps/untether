@@ -18,12 +18,17 @@ from untether.model import CompletedEvent, ResumeToken, StartedEvent, UntetherEv
 from untether.runner_bridge import ExecBridgeConfig
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import get_run_options
-from untether.settings import TelegramFilesSettings
+from untether.settings import TelegramFilesSettings, TelegramTopicsSettings
 from untether.telegram import settings_barrier
 from untether.telegram.api_models import File
 from untether.telegram.bridge import TelegramBridgeConfig
 from untether.telegram.chat_prefs import ChatPrefsStore
-from untether.telegram.types import TelegramDocument, TelegramIncomingMessage
+from untether.telegram.topic_state import TopicStateStore, resolve_state_path
+from untether.telegram.types import (
+    TelegramCallbackQuery,
+    TelegramDocument,
+    TelegramIncomingMessage,
+)
 from untether.transport_runtime import TransportRuntime
 from untether.utils.paths import get_run_base_dir, get_run_channel_id
 
@@ -171,18 +176,31 @@ def _cfg(
     )
 
 
-@pytest.fixture
-def release_ctx(monkeypatch: pytest.MonkeyPatch) -> anyio.Event:
-    """Hold a real /ctx write until the next message has been handled."""
-    original = ChatPrefsStore.set_context
+def _hold_write(monkeypatch: pytest.MonkeyPatch, store, method: str) -> anyio.Event:
+    """Hold a real settings write until the next update has been handled."""
+    original = getattr(store, method)
     release = anyio.Event()
 
     async def slow_set(self, *args, **kwargs):
         await release.wait()
-        await original(self, *args, **kwargs)
+        return await original(self, *args, **kwargs)
 
-    monkeypatch.setattr(ChatPrefsStore, "set_context", slow_set)
+    monkeypatch.setattr(store, method, slow_set)
     return release
+
+
+def _assert_one_drop(transport: FakeTransport, command: str) -> None:
+    notice = f"Dropped 1 message sent just before {command}"
+    assert sum(notice in call["message"].text for call in transport.send_calls) == 1
+
+
+@pytest.fixture
+def projects(tmp_path: Path) -> ProjectsConfig:
+    entries = {}
+    for name in ("alpha", "beta"):
+        (tmp_path / name).mkdir()
+        entries[name] = ProjectConfig(name, tmp_path / name, Path(".worktrees"))
+    return ProjectsConfig(entries, "alpha")
 
 
 @pytest.mark.parametrize(
@@ -191,18 +209,16 @@ def release_ctx(monkeypatch: pytest.MonkeyPatch) -> anyio.Event:
 )
 async def test_prompt_after_ctx_set_runs_in_the_right_directory(
     tmp_path: Path,
-    release_ctx: anyio.Event,
+    projects: ProjectsConfig,
+    monkeypatch: pytest.MonkeyPatch,
     prompt: str,
     delay: float,
     project: str,
 ) -> None:
     """#1804: /ctx can finish either before or after the prompt is dispatched."""
-    projects = {}
-    for name in ("alpha", "beta"):
-        (tmp_path / name).mkdir()
-        projects[name] = ProjectConfig(name, tmp_path / name, Path(".worktrees"))
+    release_ctx = _hold_write(monkeypatch, ChatPrefsStore, "set_context")
     runner = ModeRecordingRunner()
-    cfg = _cfg(tmp_path, runner, FakeTransport(), ProjectsConfig(projects, "alpha"))
+    cfg = _cfg(tmp_path, runner, FakeTransport(), projects)
     cfg.forward_coalesce_s = delay
 
     async def poller(_cfg: TelegramBridgeConfig):
@@ -224,12 +240,48 @@ async def test_prompt_after_ctx_set_runs_in_the_right_directory(
 
 
 @pytest.mark.parametrize("command", ["/new", "/cancel"])
-@pytest.mark.parametrize("media_group_id", [None, "album"])
-async def test_drop_upload_waiting_for_settings(
-    tmp_path: Path, release_ctx: anyio.Event, command: str, media_group_id: str | None
+async def test_dropped_directive_does_not_change_topic(
+    tmp_path: Path,
+    projects: ProjectsConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
 ) -> None:
-    """#1804: cancellation still reaches a caption waiting before the file save."""
+    release_ctx = _hold_write(monkeypatch, TopicStateStore, "set_context")
+    runner = ModeRecordingRunner()
+    transport = FakeTransport()
+    cfg = _cfg(tmp_path, runner, transport, projects)
+    cfg.topics = TelegramTopicsSettings(enabled=True, scope="main")
 
+    def topic(text: str, message_id: int) -> TelegramIncomingMessage:
+        return replace(
+            _msg(text, message_id),
+            thread_id=22,
+            is_forum=True,
+            is_topic_message=True,
+            chat_type="supergroup",
+        )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield topic("/ctx set beta", 10)
+        yield topic("/alpha hello", 11)
+        await anyio.wait_all_tasks_blocked()
+        yield topic(command, 12)
+        await anyio.wait_all_tasks_blocked()
+        release_ctx.set()
+        await anyio.wait_all_tasks_blocked()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    context = await store.get_context(CHAT, 22)
+    assert context is not None and context.project == "beta"
+    assert not runner.modes
+    _assert_one_drop(transport, command)
+
+
+def _upload_cfg(
+    tmp_path: Path, runner: ModeRecordingRunner, transport: FakeTransport
+) -> TelegramBridgeConfig:
     class UploadBot(FakeBot):
         async def get_file(self, file_id: str) -> File:
             return File(file_path="files/hello.txt")
@@ -237,8 +289,6 @@ async def test_drop_upload_waiting_for_settings(
         async def download_file(self, file_path: str) -> bytes:
             return b"hello"
 
-    runner = ModeRecordingRunner()
-    transport = FakeTransport()
     project = ProjectConfig("here", tmp_path, Path(".worktrees"))
     cfg = _cfg(tmp_path, runner, transport, ProjectsConfig({"here": project}, "here"))
     cfg.bot = UploadBot()
@@ -246,13 +296,97 @@ async def test_drop_upload_waiting_for_settings(
     cfg.files = TelegramFilesSettings(
         enabled=True, auto_put=True, auto_put_mode="prompt"
     )
+    return cfg
+
+
+def _upload(media_group_id: str | None) -> TelegramIncomingMessage:
     doc = TelegramDocument("doc", "hello.txt", "text/plain", 5, {})
+    return replace(_msg("read this", 11), document=doc, media_group_id=media_group_id)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [_msg("hello", 11), _upload(None), _upload("album")],
+    ids=["text", "document", "album"],
+)
+async def test_wait_is_bounded_across_resolution_and_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message: TelegramIncomingMessage
+) -> None:
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.05)
+    release_ctx = _hold_write(monkeypatch, ChatPrefsStore, "set_context")
+    runner = ModeRecordingRunner()
+    cfg = _upload_cfg(tmp_path, runner, FakeTransport())
 
     async def poller(_cfg: TelegramBridgeConfig):
         yield _msg("/ctx set here", 10)
-        yield replace(
-            _msg("read this", 11), document=doc, media_group_id=media_group_id
+        yield message
+        while not runner.modes:
+            await anyio.sleep(0.01)
+        release_ctx.set()
+
+    with capture_logs() as logs, anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    waits = [e for e in logs if e["event"] == "prompt.settings_wait"]
+    assert len(waits) == 1 and waits[0]["timed_out"]
+
+
+@pytest.mark.parametrize("media_group_id", [None, "album"])
+async def test_upload_waits_for_menu_tap_during_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, media_group_id: str | None
+) -> None:
+    """A tap on an older /config menu can arrive after context resolution."""
+    runner = ModeRecordingRunner()
+    cfg = _upload_cfg(tmp_path, runner, FakeTransport())
+    release_mode = _hold_write(monkeypatch, ChatPrefsStore, "set_engine_override")
+    downloading, downloaded = anyio.Event(), anyio.Event()
+
+    async def download_file(file_path: str) -> bytes:
+        downloading.set()
+        await downloaded.wait()
+        return b"hello"
+
+    monkeypatch.setattr(cfg.bot, "download_file", download_file)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _upload(media_group_id)
+        await downloading.wait()
+        yield TelegramCallbackQuery(
+            transport="telegram",
+            chat_id=CHAT,
+            message_id=10,
+            callback_query_id="tap",
+            data="config:pm:auto",
+            sender_id=CHAT,
         )
+        downloaded.set()
+        await anyio.wait_all_tasks_blocked()
+        assert (tmp_path / "incoming" / "hello.txt").exists()
+        release_mode.set()
+        while not runner.modes:
+            await anyio.sleep(0.01)
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    assert runner.modes == ["auto"]
+
+
+@pytest.mark.parametrize("command", ["/new", "/cancel"])
+@pytest.mark.parametrize("media_group_id", [None, "album"])
+async def test_drop_upload_waiting_for_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    media_group_id: str | None,
+) -> None:
+    """#1804: cancellation still reaches a caption waiting before the file save."""
+    runner = ModeRecordingRunner()
+    transport = FakeTransport()
+    cfg = _upload_cfg(tmp_path, runner, transport)
+    release_ctx = _hold_write(monkeypatch, ChatPrefsStore, "set_context")
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/ctx set here", 10)
+        yield _upload(media_group_id)
         await anyio.wait_all_tasks_blocked()
         yield _msg(command, 12)
         await anyio.wait_all_tasks_blocked()
@@ -262,10 +396,7 @@ async def test_drop_upload_waiting_for_settings(
         await telegram_loop.run_main_loop(cfg, poller)
     assert not (tmp_path / "incoming" / "hello.txt").exists()
     assert not runner.directories
-    assert any(
-        f"Dropped 1 message sent just before {command}" in call["message"].text
-        for call in transport.send_calls
-    )
+    _assert_one_drop(transport, command)
 
 
 async def test_bare_model_after_model_set_shows_the_new_model(
