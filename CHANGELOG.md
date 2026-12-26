@@ -30,6 +30,7 @@
 - **fix(claude):** the plan approval card no longer promises "without further prompts". It now says Claude still asks before some steps, such as writing outside the project. What asks hasn't changed [#1771](https://github.com/littlebearapps/untether/issues/1771)
 - **fix(config):** the 🏷 Info line page now says it applies to the chat's current engine only, and how to set it for every engine [#1768](https://github.com/littlebearapps/untether/issues/1768)
 - **fix(antigravity):** `/planmode` with an unknown option in an Antigravity chat now lists only what works there, and points to `/config` for Ask me and Full access [#1787](https://github.com/littlebearapps/untether/issues/1787)
+- **fix(export):** `/export` now shows a run you cancelled, or one a trigger's time limit stopped, and no longer prints a failed OpenCode run's error twice [#1815](https://github.com/littlebearapps/untether/issues/1815)
 - **fix(codex):** show Follow-up in `/config` for app-server chats before an override is set [#1730](https://github.com/littlebearapps/untether/issues/1730)
 
 - **fix(codex, antigravity):** `/continue` sent while the chat's last session was still open no longer fails on Codex's app-server transport with "already has an active writer", or runs two Antigravity processes on one conversation. It now waits for the old process to exit first, usually under 3 seconds, and `/cancel` or `/new` can still drop it meanwhile [#1733](https://github.com/littlebearapps/untether/issues/1733)

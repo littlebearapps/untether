@@ -261,9 +261,15 @@ def _format_export_markdown(
             lines.append(f"\n## {status}")
             if error:
                 lines.append(f"Error: {error}\n")
-            if answer:
+            # #1815: with no text from the model, OpenCode's answer is the error.
+            if answer and answer != error:
                 # #418: never truncated — the export file is the durable copy.
                 lines.append(f"\n{answer}")
+        elif evt_type == "cancelled":
+            # #1815: a stopped run has no ``completed`` event of its own.
+            time_limit = evt.get("reason") == "max_elapsed"
+            status = "Stopped: time limit" if time_limit else "Cancelled"
+            lines.append(f"\n## ✗ {status}")
 
     return "\n".join(lines)
 

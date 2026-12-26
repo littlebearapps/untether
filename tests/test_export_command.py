@@ -293,6 +293,22 @@ class TestFormatExportMarkdown:
         assert "Failed" in md
         assert "timeout" in md
 
+    @pytest.mark.parametrize(
+        ("answer", "times"), [("too long", 1), ("Read 3 files. too long", 2)]
+    )
+    def test_1815_error_repeated_as_answer_is_listed_once(
+        self, answer: str, times: int
+    ):
+        """OpenCode sends the error as the answer when the model wrote nothing;
+        text the model did write stays."""
+        events = [
+            {"type": "completed", "ok": False, "answer": answer, "error": "too long"}
+        ]
+        md = _format_export_markdown("s1", events, None)
+        assert "Error: too long\n" in md
+        assert md.count("too long") == times
+        assert ("Read 3 files." in md) is (times == 2)
+
 
 class TestFormatExportJson:
     def test_produces_valid_json(self):

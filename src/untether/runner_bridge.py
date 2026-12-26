@@ -2259,6 +2259,28 @@ def _close_cancelled_actions(
     return close_open_actions(state)
 
 
+def _record_export_cancelled(
+    resume: ResumeToken | None, *, reason: str, channel_id: ChannelId
+) -> None:
+    """#1815: a run stopped before its ``CompletedEvent`` still ends in /export."""
+    if resume is None or not resume.value:
+        return
+    try:
+        from .telegram.commands.export import record_session_event
+
+        record_session_event(
+            resume.value,
+            {"type": "cancelled", "reason": reason},
+            channel_id=channel_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "export_event.record_failed",
+            error=str(exc),
+            error_type=exc.__class__.__name__,
+        )
+
+
 def _log_runner_event(evt: UntetherEvent) -> None:
     for line in render_event_cli(evt):
         logger.debug(
@@ -10800,8 +10822,9 @@ async def handle_message(
             time_limit = running_task is not None and (
                 running_task.stop_reason == "max_elapsed"
             )
+            stop_reason = "max_elapsed" if time_limit else "cancelled"
             _journal(
-                "max_elapsed" if time_limit else "cancelled",
+                stop_reason,
                 ok=False,
                 session_id=resume.value if resume else None,
                 elapsed_s=elapsed,
@@ -10814,6 +10837,10 @@ async def handle_message(
                 ),
                 channel_id=incoming.channel_id,
             )
+            if outcome.completed is None:
+                _record_export_cancelled(
+                    resume, reason=stop_reason, channel_id=incoming.channel_id
+                )
             # #1061: an engine holding its answer for background work
             # (Antigravity) says where the answer went.
             if (hold := _engine_note(edits.stream, "cancelled_hold_note")) is not None:
