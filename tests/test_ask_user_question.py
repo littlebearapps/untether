@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import time
 from unittest.mock import AsyncMock
 
 import pytest
 
 from untether.events import EventFactory
-from untether.model import ActionEvent, ResumeToken
+from untether.markdown import MarkdownFormatter
+from untether.model import Action, ActionEvent, ResumeToken
+from untether.progress import ProgressTracker
 from untether.runners.claude import (
     _ACTIVE_RUNNERS,
     _ANSWERED_ASK_FLOWS,
@@ -32,6 +35,7 @@ from untether.runners.claude import (
     translate_claude_event,
 )
 from untether.schemas import claude as claude_schema
+from untether.telegram.render import markdown_to_plain
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -153,6 +157,12 @@ def test_ask_user_question_registered_pending() -> None:
     translate_claude_event(event, title="claude", state=state, factory=factory)
     assert "req-ask-3" in _PENDING_ASK_REQUESTS
     assert _PENDING_ASK_REQUESTS["req-ask-3"] == (CHAT_A, "Which database?")
+    # #1818: typed text waits until the question has been on the screen.
+    from untether.interactive.questions import arrived_unread
+
+    now = time.monotonic()
+    assert arrived_unread("req-ask-3", now, 2.0, None)
+    assert not arrived_unread("req-ask-3", now, 2.0, now - 2.1)
 
 
 def test_ask_user_question_has_inline_keyboard() -> None:
@@ -418,8 +428,8 @@ def test_ask_question_without_options_no_flow() -> None:
 
 
 def test_option_buttons_callback_data_format() -> None:
-    """Option button callback_data is 'aq:opt:N:ID' / 'aq:other:ID' (#1274),
-    within Telegram's 64-byte limit."""
+    """Option button callback_data is 'aq:opt:N:qM:ID' / 'aq:other:qM:ID'
+    (#1274, #1817), within Telegram's 64-byte limit."""
     state, factory = _make_state_with_session()
     event = _decode_event(
         {
@@ -449,10 +459,10 @@ def test_option_buttons_callback_data_format() -> None:
     kb = detail["inline_keyboard"]["buttons"]
     cb_data = [b["callback_data"] for row in kb for b in row]
     assert cb_data == [
-        "aq:opt:0:req-cb-1",
-        "aq:opt:1:req-cb-1",
-        "aq:opt:2:req-cb-1",
-        "aq:other:req-cb-1",
+        "aq:opt:0:q0:req-cb-1",
+        "aq:opt:1:q0:req-cb-1",
+        "aq:opt:2:q0:req-cb-1",
+        "aq:other:q0:req-cb-1",
     ]
     assert all(len(c.encode()) <= 64 for c in cb_data)
 
@@ -542,21 +552,15 @@ def test_format_question_message_html_escapes_ampersand() -> None:
     )
 
 
-def test_format_question_message_default_stays_raw() -> None:
-    """The default must NOT escape — it feeds the markdown/entities path.
-
-    ``advance_ask_action_model`` stores this string as the progress action
-    title, which is rendered via ``render_markdown`` (markdown-it with
-    ``html: False`` already neutralises tags). Escaping here too would
-    double-escape and show the user a literal ``&lt;svg&gt;``.
-    """
+def test_format_question_message_default_reads_as_written() -> None:
+    """The default is the progress action title: the agent's own text, so every
+    redactor reads it as it is; the card escapes it when it's drawn (#1816)."""
     flow = AskQuestionState(
         request_id="req-713",
         channel_id=CHAT_A,
         questions=[{"question": "Guard an inline `<svg>`?"}],
     )
-    assert "<svg>" in format_question_message(flow)
-    assert "&lt;" not in format_question_message(flow)
+    assert format_question_message(flow) == "❓ Guard an inline `<svg>`?"
 
 
 def test_format_question_message_html_keeps_multi_question_prefix() -> None:
@@ -958,7 +962,9 @@ async def test_send_next_ask_question_message_no_thread() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _make_command_ctx(args_text: str, *, channel_id: int = CHAT_A):
+def _make_command_ctx(
+    args_text: str, *, channel_id: int = CHAT_A, sender_id: int | None = None
+):
     """Build a minimal CommandContext-like mock for AskQuestionCommand.handle tests.
 
     #715: ``ctx.message.channel_id`` must be a real int — the handler now
@@ -973,6 +979,8 @@ def _make_command_ctx(args_text: str, *, channel_id: int = CHAT_A):
     ctx.executor.edit = AsyncMock(return_value=None)
     ctx.message = MagicMock()
     ctx.message.channel_id = channel_id
+    ctx.message.sender_id = sender_id
+    ctx.received_at = None
     return ctx
 
 
@@ -1005,7 +1013,7 @@ async def test_550_final_answer_clears_inline_keyboard(monkeypatch) -> None:
         _fake_answer,
     )
 
-    ctx = _make_command_ctx("opt:0")  # final answer = option 0 ("C")
+    ctx = _make_command_ctx("opt:0:q1:req-550-a")  # final answer = option 0 ("C")
     result = await cmd_mod.AskQuestionCommand().handle(ctx)
 
     # Exactly one edit call with empty inline_keyboard.
@@ -1050,7 +1058,7 @@ async def test_550_keyboard_not_cleared_when_answer_fails(monkeypatch) -> None:
         _fail_answer,
     )
 
-    ctx = _make_command_ctx("opt:0")
+    ctx = _make_command_ctx("opt:0:q1:req-550-b")
     result = await cmd_mod.AskQuestionCommand().handle(ctx)
 
     ctx.executor.edit.assert_not_awaited()
@@ -1085,7 +1093,7 @@ async def test_550_edit_failure_does_not_block_answer(monkeypatch, capsys) -> No
         _ok_answer,
     )
 
-    ctx = _make_command_ctx("opt:0")
+    ctx = _make_command_ctx("opt:0:q1:req-550-c")
     ctx.executor.edit = AsyncMock(side_effect=RuntimeError("message not found"))
 
     result = await cmd_mod.AskQuestionCommand().handle(ctx)
@@ -1127,7 +1135,7 @@ async def test_550_multi_question_edits_twice(monkeypatch) -> None:
     )
 
     # Click Q1 option 0 -> Q1->Q2 transition edit
-    ctx1 = _make_command_ctx("opt:0")
+    ctx1 = _make_command_ctx("opt:0:q0:req-550-d")
     result1 = await cmd_mod.AskQuestionCommand().handle(ctx1)
     assert result1 is None  # transition returns None
     assert ctx1.executor.edit.await_count == 1
@@ -1137,7 +1145,7 @@ async def test_550_multi_question_edits_twice(monkeypatch) -> None:
     assert transition_msg.extra["reply_markup"]["inline_keyboard"]
 
     # Click Q2 option 0 -> final clear edit
-    ctx2 = _make_command_ctx("opt:0")
+    ctx2 = _make_command_ctx("opt:0:q1:req-550-d")
     result2 = await cmd_mod.AskQuestionCommand().handle(ctx2)
     assert result2 is not None  # final returns CommandResult
     assert ctx2.executor.edit.await_count == 1
@@ -1345,7 +1353,7 @@ async def test_709_answering_q1_advances_the_tracked_action(monkeypatch) -> None
     # Pre-condition: the model is showing Q1.
     assert _rendered_keyboard(tracker) == ["Red", "Blue", "Other (type reply)"]
 
-    await cmd_mod.AskQuestionCommand().handle(_make_command_ctx("opt:0"))
+    await cmd_mod.AskQuestionCommand().handle(_make_command_ctx("opt:0:q0:req-709-a"))
 
     # Post-condition: the model is showing Q2 — so a heartbeat re-render is a
     # no-op instead of the regression this issue reported.
@@ -1404,7 +1412,7 @@ async def test_709_untracked_flow_still_edits(monkeypatch) -> None:
     )
     _ASK_QUESTION_FLOWS[flow.request_id] = flow
 
-    ctx = _make_command_ctx("opt:0")
+    ctx = _make_command_ctx("opt:0:q0:req-709-c")
     assert await cmd_mod.AskQuestionCommand().handle(ctx) is None
     assert ctx.executor.edit.await_count == 1
 
@@ -1551,7 +1559,7 @@ async def test_713_in_place_edit_escapes_but_model_title_stays_raw() -> None:
         buttons=[[{"text": "A", "callback_data": "aq:opt:0"}]],
     )
 
-    ctx = _make_command_ctx("opt:0")
+    ctx = _make_command_ctx("opt:0:q0:req-713-a")
     await cmd_mod.AskQuestionCommand().handle(ctx)
 
     # The wire message: escaped, because parse_mode is HTML.
@@ -1562,7 +1570,8 @@ async def test_713_in_place_edit_escapes_but_model_title_stays_raw() -> None:
     assert "<svg>" not in sent.text
 
     # The progress model: raw, because it renders through markdown.
-    assert "<svg>" in tracker.snapshot().actions[0].action.title
+    title = tracker.snapshot().actions[0].action.title
+    assert "`<svg>`" in title
 
 
 @pytest.mark.anyio
@@ -1859,7 +1868,7 @@ async def test_1274_option_tap_answers_the_question_it_names(monkeypatch) -> Non
     data = get_question_option_buttons(_ASK_QUESTION_FLOWS["req-topic-b"])[1][0][
         "callback_data"
     ]
-    assert data == "aq:opt:1:req-topic-b"
+    assert data == "aq:opt:1:q0:req-topic-b"
 
     answered: list[str] = []
 
@@ -1881,3 +1890,217 @@ async def test_1274_option_tap_answers_the_question_it_names(monkeypatch) -> Non
     result = await cmd_mod.AskQuestionCommand().handle(_make_command_ctx(args))
     assert answered == ["req-topic-b"]
     assert result is not None and result.text != "Answers sent"
+
+
+# ===========================================================================
+# #1817 — a tap answers the question it was drawn for, never the next one
+# ===========================================================================
+
+
+def _three_questions(request_id: str) -> AskQuestionState:
+    flow = AskQuestionState(
+        request_id=request_id,
+        channel_id=CHAT_A,
+        questions=[
+            {"question": f"{name}?", "options": [{"label": f"{name}1"}]}
+            for name in ("Tree", "Metal", "Cloth")
+        ],
+    )
+    _ASK_QUESTION_FLOWS[request_id] = flow
+    return flow
+
+
+def test_1817_buttons_fit_64_bytes_for_the_longest_request_id() -> None:
+    from untether.interactive.questions import get_question_option_buttons
+
+    longest = "r" * (64 - len("claude_control:approve:"))
+    flow = _three_questions(longest)
+    flow.questions *= 5
+    flow.current_index = 14
+    flow.questions[14] = {"question": "Q", "options": [{"label": "x"}] * 4}
+    data = [b["callback_data"] for r in get_question_option_buttons(flow) for b in r]
+    assert len(data) == 5
+    assert all(len(d.encode()) <= 64 for d in data)
+
+
+@pytest.mark.anyio
+async def test_1817_a_tap_for_an_answered_question_changes_nothing() -> None:
+    from untether.telegram.commands.ask_question import AskQuestionCommand
+
+    flow = _three_questions("req-1817")
+    command = AskQuestionCommand()
+    for args in ("opt:0:q0:req-1817", "other:q0:req-1817"):
+        assert command.early_answer_toast(args, channel_id=CHAT_A) != "Already answered"
+    await command.handle(_make_command_ctx("opt:0:q0:req-1817"))
+    assert flow.answers == {"Tree?": "Tree1"}
+
+    # The leftover buttons of question 1, and a forged later question.
+    for args in ("opt:0:q0:req-1817", "other:q0:req-1817", "opt:0:q2:req-1817"):
+        toast = command.early_answer_toast(args, channel_id=CHAT_A)
+        assert toast == "Already answered"
+        ctx = _make_command_ctx(args)
+        assert await command.handle(ctx) is None
+        assert ctx.executor.edit.await_count == 0
+    assert flow.answers == {"Tree?": "Tree1"}
+    assert flow.awaiting_text is False
+
+    # The right button still works.
+    assert command.early_answer_toast("opt:0:q1:req-1817", channel_id=CHAT_A) == (
+        "Selected"
+    )
+    await command.handle(_make_command_ctx("opt:0:q1:req-1817"))
+    assert flow.answers == {"Tree?": "Tree1", "Metal?": "Metal1"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("args", ["opt:0:req-old", "other:req-old", "opt:0", "other"])
+async def test_1817_a_button_without_a_number_fails_safe(args: str) -> None:
+    """Drawn before an upgrade: accepted only when there is one question."""
+    from untether.telegram.commands.ask_question import AskQuestionCommand
+
+    command = AskQuestionCommand()
+    flow = _three_questions("req-old")
+    toast = command.early_answer_toast(args, channel_id=CHAT_A)
+    assert toast is not None and "Out-of-date" in toast
+    assert await command.handle(_make_command_ctx(args)) is None
+    assert flow.answers == {} and flow.awaiting_text is False
+
+    flow.questions = flow.questions[:1]
+    toast = command.early_answer_toast(args, channel_id=CHAT_A)
+    assert toast in ("Selected", "Type your reply...")
+
+
+def test_1816_a_question_too_long_for_a_card_has_no_option_buttons() -> None:
+    from untether.interactive.questions import get_question_option_buttons
+    from untether.markdown import utf16_len
+
+    flow = _three_questions("req-long")
+    for length, offered in ((1000, 2), (3000, 2), (3600, 1)):
+        flow.questions[0]["question"] = "🔥" * (length // 2) + " END?"
+        text = format_question_message(flow, escape_html=True)
+        assert utf16_len(text) <= 3500
+        assert (" END?" in text) == (offered == 2)
+        assert ("Too long to show in full" in text) == (offered == 1)
+        assert len(get_question_option_buttons(flow)) == offered
+
+
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        "```this-also-deletes-the-database\nlogs\n```",
+        "[warning]: https://this-will-drop-the-database",
+        "see [the docs](https://evil.example/drop)",
+        "Drop it\n===",
+        "use https://my_host.example/a_b?x=1_2&y=*z* or `https://b.example/_c_`",
+        "one\n---\ntwo",
+        "9. nine\n3. three",
+        "    indented\n\n    * code",
+        "<!-- hidden --> <b>bold</b> &amp; ~~gone~~",
+        "| a | b |\n|---|---|\n| c | d |",
+        "a *b* _c_ **d** `e` \\ f",
+    ],
+)
+def test_1816_no_part_of_a_question_disappears_from_the_card(hidden: str) -> None:
+    flow = _three_questions("req-md")
+    flow.questions[0]["question"] = f"Deploy?\n\n{hidden}\n\nEND"
+    tracker = ProgressTracker(engine="claude")
+    tracker.note_event(
+        ActionEvent(
+            engine="claude",
+            action=Action(
+                id="q",
+                kind="warning",
+                title=format_question_message(flow),
+                detail={
+                    "line_breaks": True,
+                    "literal_title": True,
+                    "inline_keyboard": {"buttons": [[]]},
+                },
+            ),
+            phase="started",
+        )
+    )
+    parts = MarkdownFormatter().render_progress_parts(tracker.snapshot(), elapsed_s=0)
+    shown = markdown_to_plain(parts.body or "")
+    for word in hidden.split():
+        assert word in shown.split(), (word, shown)
+    assert shown.rstrip().endswith("END")
+
+
+def test_1816_invisible_characters_in_a_question_are_shown() -> None:
+    flow = _three_questions("req-cf")
+    flow.questions[0]["question"] = "Keep\u202eprod\u200b?"
+    for html in (True, False):
+        text = format_question_message(flow, escape_html=html)
+        assert "\u202e" not in text and "\u200b" not in text
+        assert "u202e" in text and "u200b" in text
+
+
+@pytest.mark.parametrize("first", ["", "see [docs](https://evil.example)"])
+def test_1816_every_question_title_is_drawn_as_written(first: str) -> None:
+    """Also when the first question of a series is empty, and after a step."""
+    from untether.markdown import title_markdown
+    from untether.runner_bridge import (
+        advance_ask_action_model,
+        clear_ask_action_model,
+        register_ask_action_model,
+    )
+
+    state, factory = _make_state_with_session()
+    event = _decode_event(
+        {
+            "type": "control_request",
+            "request_id": "req-lit",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": {
+                    "questions": [
+                        {"question": q, "options": [{"label": "A"}]}
+                        for q in (first, "[x](https://evil.example/drop)")
+                    ]
+                },
+            },
+        }
+    )
+    (started,) = translate_claude_event(
+        event, title="claude", state=state, factory=factory
+    )
+    assert started.action.detail["literal_title"] is True
+    # A title stored later says so itself, whoever made the row.
+    detail = {k: v for k, v in started.action.detail.items() if k != "literal_title"}
+    tracker = ProgressTracker(engine="claude")
+    tracker.note_event(
+        ActionEvent(
+            engine="claude",
+            action=Action(id="q", kind="warning", title="x", detail=detail),
+            phase="started",
+        )
+    )
+    register_ask_action_model("req-lit", tracker, "q")
+    try:
+        title = "❓ [x](https://evil.example/drop)"
+        assert advance_ask_action_model("req-lit", title=title, buttons=[])
+        (row,) = tracker.snapshot().actions
+        assert markdown_to_plain(title_markdown(row.action)) == title
+    finally:
+        clear_ask_action_model("req-lit")
+
+
+def test_1816_a_tools_own_card_is_still_markdown() -> None:
+    state, factory = _make_state_with_session()
+    event = _decode_event(
+        {
+            "type": "control_request",
+            "request_id": "req-ask-empty",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": {},
+            },
+        }
+    )
+    (started,) = translate_claude_event(
+        event, title="claude", state=state, factory=factory
+    )
+    assert "literal_title" not in started.action.detail

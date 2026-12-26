@@ -31,7 +31,7 @@ from typing import Any
 import anyio
 
 from .logging import get_logger
-from .markdown import HARD_BREAK, shorten
+from .markdown import HARD_BREAK, escape_markdown, shorten
 from .transport import (
     MessageRef,
     RenderedMessage,
@@ -74,17 +74,11 @@ QUIET_NOTICE_IDLE_S = 5.0
 # Headroom under Telegram's 4096-char limit for the plain-text status message.
 STATUS_MAX_CHARS = 3500
 
+
 # Characters that would otherwise be read as markdown by the progress
 # renderer (markdown-it → Telegram entities). Backslash-escaping them keeps a
 # task description literal; HTML-shaped text is already escaped at that
 # boundary (html disabled, #713).
-_MD_SPECIAL = frozenset("\\`*_[]()~|<>#!&")
-
-
-def escape_markdown(text: str) -> str:
-    return "".join(f"\\{ch}" if ch in _MD_SPECIAL else ch for ch in text)
-
-
 def format_tokens(value: float | int) -> str:
     """``950`` · ``9.5k`` · ``52k`` · ``1.2M`` (tokens, never cost)."""
     n = max(0, int(value))

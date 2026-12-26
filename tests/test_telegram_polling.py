@@ -1,11 +1,24 @@
 import json
 import pathlib
+import time
 
 import pytest
 
 from tests.telegram_fakes import FakeBot
-from untether.telegram.api_models import Chat, Message, MessageReply, Update, User
-from untether.telegram.parsing import emit_approval_ingress, poll_incoming
+from untether.telegram.api_models import (
+    CallbackQuery,
+    CallbackQueryMessage,
+    Chat,
+    Message,
+    MessageReply,
+    Update,
+    User,
+)
+from untether.telegram.parsing import (
+    arrival_time,
+    emit_approval_ingress,
+    poll_incoming,
+)
 
 
 class _Bot(FakeBot):
@@ -167,3 +180,54 @@ def test_1462_record_is_written_only_from_the_getupdates_loop() -> None:
         ("telegram/parsing.py", "def emit_approval_ingress("),
         ("telegram/parsing.py", "emit_approval_ingress("),
     ]
+
+
+# --- #1818: when an update arrived -------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_1818_a_batch_arrived_when_it_was_polled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each update is parsed only once the one before is handled, which can
+    take seconds; the message had already waited at Telegram for 3 s."""
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(time, "time", lambda: clock.now + 1_765_000_000)
+    chat = Chat(id=123, type="private")
+
+    class _Batch(FakeBot):
+        async def get_updates(self, offset, timeout_s=50, allowed_updates=None):
+            message = Message(message_id=1, chat=chat, text="hi", date=1_765_001_000)
+            old = Message(message_id=2, chat=chat, text="hi", date=1_765_000_996)
+            tap = CallbackQuery(
+                id="1",
+                from_=User(id=9),
+                data="ia:approve:r",
+                message=CallbackQueryMessage(message_id=3, chat=chat),
+            )
+            return [
+                Update(update_id=1, message=message),
+                Update(update_id=2, message=old),
+                Update(update_id=3, callback_query=tap),
+            ]
+
+    arrived = []
+    async for update in poll_incoming(_Batch()):
+        arrived.append(update.received_at)
+        clock.now += 5  # a slow handler
+        if len(arrived) == 3:
+            break
+    assert arrived == [1000.0, 997.0, 1000.0]
+
+
+def test_1818_a_wrong_clock_moves_an_arrival_only_so_far(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(time, "time", lambda: 50_000.0)
+    assert arrival_time(None, 999.0) == 999.0
+    assert arrival_time(50_400, 999.0) == 999.0  # never later than its receipt
+    assert arrival_time(10, 999.0) == 939.0

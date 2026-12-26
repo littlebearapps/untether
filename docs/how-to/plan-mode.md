@@ -62,7 +62,7 @@ In a plan chat the request also says what approving does: *Approving lets Claude
 <div markdown>
 
 !!! untether "Untether"
-    ▸ Permission Request [CanUseTool] - tool: ExitPlanMode<br>
+    ▸ Claude needs your OK - tool: ExitPlanMode<br>
     Approving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.
 
 <div class="tg-buttons">

@@ -25,17 +25,30 @@ await. Writes go through the transport (outbox) only.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import anyio
 
 from .background_status import escape_markdown
-from .interactive.buttons import approval_keyboard
+from .interactive.buttons import approval_keyboard, without_approval
+from .interactive.preview import reason_line
+from .interactive.questions import (
+    format_question_message,
+    get_ask_question_flow_by_id,
+    get_question_option_buttons,
+)
 from .interactive.registry import callback_prefix
 from .logging import get_logger
-from .markdown import HARD_BREAK
+from .markdown import (
+    HARD_BREAK,
+    fit_request,
+    hard_breaks,
+    literal_markdown,
+    title_markdown,
+)
 from .transport import (
+    MessageId,
     MessageRef,
     RenderedMessage,
     SendOptions,
@@ -52,6 +65,8 @@ __all__ = [
 ]
 
 _RETIRED_TEXT = "✅ No longer waiting."
+# #1823: room for the title beside the header, label and reason lines.
+_TITLE_UNITS = 3000
 
 
 def synth_keyboard(request_id: str) -> list[list[dict[str, str]]]:
@@ -131,10 +146,10 @@ def render_surface_markdown(
         head_lines.append(f"🤖 {escape_markdown(label)}")
     blocks = [HARD_BREAK.join(head_lines)]
     if title.strip():
-        blocks.append(title.strip())
+        blocks.append(hard_breaks(title.strip()))
     tail_lines: list[str] = []
     # #939: an in-turn action title already carries the reason line.
-    if reason and (line := f"🪝 {escape_markdown(reason)}") not in title:
+    if reason and (line := reason_line(reason)) not in title:
         tail_lines.append(line)
     if mins is None:
         tail_lines.append(
@@ -159,6 +174,8 @@ class _Entry:
     source: str
     queued_at: float
     ref: MessageRef | None = None
+    # The buttons on that message (fewer than ``buttons`` on a cut card).
+    shown: list[list[dict[str, Any]]] = field(default_factory=list)
     first_sent_at: float | None = None
     sent_at: float = 0.0
     reposts: int = 0
@@ -219,6 +236,7 @@ class OrphanApprovalSurface:
         self._lock = anyio.Lock()
         self._retired_actions: list[tuple[str, str]] = []
         self._closed = False
+        self._card_ids: list[MessageId] = []
         self.sent_total = 0
 
     # ── state queries (sync, no I/O) ────────────────────────────────────
@@ -245,8 +263,14 @@ class OrphanApprovalSurface:
         found: set[str] = set()
         for entry in self._entries.values():
             if entry.ref is not None and entry.retire_reason is None:
-                found |= _callbacks_of(entry.buttons)
+                found |= _callbacks_of(entry.shown)
         return frozenset(found)
+
+    def gone_card_ids(self) -> list[MessageId]:
+        """#1794: cards already answered, withdrawn or re-posted; the notes
+        that taps left under them can go too."""
+        shown = {e.ref.message_id for e in self._entries.values() if e.ref is not None}
+        return [card for card in self._card_ids if card not in shown]
 
     def drain_retired_actions(self) -> list[tuple[str, str]]:
         """``(action_id, reason)`` of retired entries since the last call, so
@@ -273,7 +297,7 @@ class OrphanApprovalSurface:
         self._entries[request_id] = _Entry(
             request_id=request_id,
             action_id=_opt_str(str(getattr(action, "id", "") or "")),
-            title=title or str(getattr(action, "title", "") or ""),
+            title=title or title_markdown(action),
             buttons=rows,
             tool_name=_opt_str(detail.get("tool_name")),
             agent_id=_opt_str(detail.get("agent_id")),
@@ -307,7 +331,7 @@ class OrphanApprovalSurface:
             )
             title, buttons = plan_request(request_id, plan, rows)
         elif action is not None and str(getattr(action, "title", "") or "").strip():
-            title = str(action.title)
+            title = title_markdown(action)
         else:
             # Security review: without a tracked action, still say what
             # Approve allows — the same key parameters as the in-turn title
@@ -415,8 +439,14 @@ class OrphanApprovalSurface:
             label = self._label_for(entry.agent_id)
         except Exception:  # noqa: BLE001 - cosmetic
             logger.debug("approval_surface.label_failed", exc_info=True)
+        if (flow := get_ask_question_flow_by_id(entry.request_id)) is not None:
+            # A re-post shows the question being asked now, not the first one.
+            entry.title = literal_markdown(format_question_message(flow))
+            entry.buttons = get_question_option_buttons(flow)
+        title, cut = fit_request(entry.title, _TITLE_UNITS)
+        buttons = without_approval(entry.buttons) if cut else entry.buttons
         md = render_surface_markdown(
-            entry.title,
+            title,
             label=label,
             reason=entry.reason,
             agent=entry.agent_id is not None,
@@ -427,7 +457,7 @@ class OrphanApprovalSurface:
             text=text,
             extra={
                 "entities": entities,
-                "reply_markup": {"inline_keyboard": entry.buttons},
+                "reply_markup": {"inline_keyboard": buttons},
             },
         )
         anchor = None
@@ -452,7 +482,8 @@ class OrphanApprovalSurface:
                 )
             # Keep the previous copy (and the queued state) for the next tick.
             return
-        entry.ref = ref
+        entry.ref, entry.shown = ref, buttons
+        self._card_ids.append(ref.message_id)
         entry.needs_send = False
         entry.sent_at = now
         if entry.first_sent_at is None:

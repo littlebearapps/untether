@@ -305,7 +305,7 @@ Controls progress message rendering during agent runs.
 | Key | Type | Default | Notes |
 |-----|------|---------|-------|
 | `verbosity` | `"compact"` \| `"verbose"` | `"compact"` | `compact` shows status + title only. `verbose` adds tool detail lines (file paths, commands, patterns). |
-| `max_actions` | int (0–50) | `5` | Maximum action lines shown in the progress message. |
+| `max_actions` | int (0–50) | `5` | Maximum action lines shown in the progress message. A request waiting for your answer is always shown as well. |
 | `min_render_interval` | float (0–30) | `2.0` | Minimum seconds between progress-message edits. |
 | `group_chat_rps` | float (> 0, ≤ 10) | `0.333` (20/min) | Outgoing message rate limit per group chat (requests per second). Read once at startup — restart to apply. |
 | `heartbeat_interval` | float (5–120) | `30.0` | Heartbeat tick that re-renders progress messages so long-running tools surface an elapsed-time tail (e.g. `▸ npm run build · 3m 47s`; the tail repeats nothing the title already shows, [#986](https://github.com/littlebearapps/untether/issues/986)) without waiting for the next JSONL event ([#481](https://github.com/littlebearapps/untether/issues/481)). It also repaints once nothing else has for a full interval, so the header's elapsed time keeps moving while an engine generates silently ([#954](https://github.com/littlebearapps/untether/issues/954)). |

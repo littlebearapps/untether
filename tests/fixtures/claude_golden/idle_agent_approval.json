@@ -262,13 +262,14 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-agent-1",
        "request_type": "CanUseTool",
        "tool_name": "Agent"
       },
       "id": "claude.control.1",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: Agent\n```json\n{\n \"description\": \"sweep\",\n \"prompt\": \"check the tests\",\n \"run_in_background\": true\n}\n```"
+      "title": "Claude needs your OK - tool: Agent\n```json\n{\n \"description\": \"sweep\",\n \"prompt\": \"check the tests\",\n \"run_in_background\": true\n}\n```"
      },
      "phase": "started",
      "type": "action"
@@ -338,9 +339,9 @@
    "telegram": [
     {
      "entities": [
-      "code@99+86",
-      "pre@99+86",
-      "code@219+32"
+      "code@88+86",
+      "pre@88+86",
+      "code@208+32"
      ],
      "id": 1,
      "keyboard": [
@@ -353,7 +354,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ subagent: sweep\n▸ Permission Request [CanUseTool] - tool: Agent\n\n{\n \"description\": \"sweep\",\n \"prompt\": \"check the tests\",\n \"run_in_background\": true\n}\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ subagent: sweep\n▸ Claude needs your OK - tool: Agent\n\n{\n \"description\": \"sweep\",\n \"prompt\": \"check the tests\",\n \"run_in_background\": true\n}\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "chat": 123,
@@ -361,7 +362,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Action required — approval needed"
+     "text": "Action required — approval needed: Agent"
     }
    ]
   },
@@ -424,9 +425,7 @@
    "telegram": [
     {
      "entities": [
-      "code@99+86",
-      "pre@99+86",
-      "code@219+32"
+      "code@121+32"
      ],
      "id": 1,
      "keyboard": [
@@ -435,7 +434,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ subagent: sweep\n▸ Permission Request [CanUseTool] - tool: Agent\n\n{\n \"description\": \"sweep\",\n \"prompt\": \"check the tests\",\n \"run_in_background\": true\n}\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ subagent: sweep\n▸ Claude needs your OK - tool: Agent\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 2,
@@ -620,6 +619,10 @@
    "step": "emit:result/success",
    "telegram": [
     {
+     "id": 3,
+     "op": "delete"
+    },
+    {
      "chat": 123,
      "entities": [
       "code@151+32"
@@ -662,13 +665,14 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-agent-bash-1",
        "request_type": "CanUseTool",
        "tool_name": "Bash"
       },
       "id": "claude.control.2",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: Bash (command=`pytest -q`)\n$ `pytest -q`"
+      "title": "Claude needs your OK (sub-agent) - tool: Bash (command=`pytest -q`)\n$ `pytest -q`"
      },
      "phase": "started",
      "type": "action"
@@ -733,8 +737,8 @@
      "chat": 123,
      "entities": [
       "bold@3+38",
-      "code@106+9",
-      "code@119+9"
+      "code@107+9",
+      "code@120+9"
      ],
      "id": 6,
      "keyboard": [
@@ -746,7 +750,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 10,
-     "text": "🔐 A background agent needs your approval\n🤖 sweep\n\nPermission Request [CanUseTool] - tool: Bash (command=pytest -q) $ pytest -q\n\nThe agent is paused until you answer."
+     "text": "🔐 A background agent needs your approval\n🤖 sweep\n\nClaude needs your OK (sub-agent) - tool: Bash (command=pytest -q)\n$ pytest -q\n\nThe agent is paused until you answer."
     }
    ]
   },
@@ -894,16 +898,16 @@
    "step": "do:exit rc=0",
    "telegram": [
     {
-     "id": 3,
-     "op": "delete"
-    },
-    {
      "id": 5,
      "op": "edit",
      "text": "⏹️ background tasks ended · 1 stopped (Untether restarting)\n⏹️ sweep stopped · <t>"
     },
     {
      "id": 6,
+     "op": "delete"
+    },
+    {
+     "id": 7,
      "op": "delete"
     },
     {

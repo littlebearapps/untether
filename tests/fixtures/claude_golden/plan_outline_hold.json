@@ -269,13 +269,14 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-epm-1",
        "request_type": "CanUseTool",
        "tool_name": "ExitPlanMode"
       },
       "id": "claude.control.1",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: ExitPlanMode\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished."
+      "title": "Claude needs your OK - tool: ExitPlanMode\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished."
      },
      "phase": "started",
      "type": "action"
@@ -346,7 +347,7 @@
    "telegram": [
     {
      "entities": [
-      "code@348+32"
+      "code@337+32"
      ],
      "id": 1,
      "keyboard": [
@@ -362,7 +363,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ tool: ExitPlanMode\n▸ Permission Request [CanUseTool] - tool: ExitPlanMode\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ tool: ExitPlanMode\n▸ Claude needs your OK - tool: ExitPlanMode\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     },
     {
      "chat": 123,
@@ -370,7 +371,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Action required — approval needed"
+     "text": "Action required — approval needed: ExitPlanMode"
     }
    ]
   },
@@ -440,7 +441,7 @@
    "telegram": [
     {
      "entities": [
-      "code@348+32"
+      "code@128+32"
      ],
      "id": 1,
      "keyboard": [
@@ -449,7 +450,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ tool: ExitPlanMode\n▸ Permission Request [CanUseTool] - tool: ExitPlanMode\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ tool: ExitPlanMode\n▸ Claude needs your OK - tool: ExitPlanMode\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 2,
@@ -727,6 +728,7 @@
    "logs": [
     "debug callback.executed command=\"claude_control\" +[chat_id,logger_name]",
     "debug claude.plan.not_approved reason=\"telegram_procedural\" request_id=\"req-epm-2\" +[logger_name,plan_source,rejected]",
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
     "info callback.answered command=\"claude_control\" early=true has_toast=true +[chat_id,latency_ms,logger_name,queue_wait_ms,total_ms]",
     "info callback.dispatch command=\"claude_control\" +[chat_id,logger_name]",
     "info claude_control.sent action=\"chat\" request_id=\"req-epm-2\" tool_name=\"ExitPlanMode\" +[logger_name]",
@@ -790,6 +792,19 @@
    ],
    "step": "do:tap data=claude_control:chat:req-epm-2",
    "telegram": [
+    {
+     "entities": [
+      "code@157+32"
+     ],
+     "id": 1,
+     "keyboard": [
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 4\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n▸ tool: ExitPlanMode\n▸ 📋 Plan outline (see above)\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+    },
     {
      "id": 3,
      "op": "edit",
@@ -961,6 +976,10 @@
    "step": "emit:result/success",
    "telegram": [
     {
+     "id": 3,
+     "op": "delete"
+    },
+    {
      "chat": 123,
      "entities": [
       "code@140+32"
@@ -1022,13 +1041,7 @@
      "golden-session-1": "<removed>"
     }
    },
-   "step": "do:exit rc=0",
-   "telegram": [
-    {
-     "id": 3,
-     "op": "delete"
-    }
-   ]
+   "step": "do:exit rc=0"
   },
   {
    "step": "end"

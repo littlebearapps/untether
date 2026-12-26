@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .model import Action, ActionEvent, StartedEvent, UntetherEvent
-from .progress import ProgressState, keyboard_actions
+from .progress import ActionState, ProgressState, keyboard_actions
 from .transport import RenderedMessage
 from .utils.error_display import redact_error_secrets, redact_url_secrets
 from .utils.paths import relativize_command, relativize_path
@@ -23,6 +23,9 @@ HEADER_SEP = " · "
 HARD_BREAK = "  \n"
 
 MAX_PROGRESS_CMD_LEN = 300
+# Telegram counts UTF-16 units: 4096 for the whole message.
+MAX_MESSAGE_UNITS = 4096
+MAX_BODY_CHARS = 3500
 MAX_FILE_CHANGES_INLINE = 3
 
 
@@ -31,11 +34,82 @@ class MarkdownParts:
     header: str
     body: str | None = None
     footer: str | None = None
+    # #1823: the request the buttons answer didn't fit, so nothing on the
+    # message may approve it.
+    request_cut: bool = False
 
 
 def assemble_markdown_parts(parts: MarkdownParts) -> str:
     return "\n\n".join(
         chunk for chunk in (parts.header, parts.body, parts.footer) if chunk
+    )
+
+
+def utf16_len(text: str) -> int:
+    """Length as Telegram counts it: an emoji is 2."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def cut_utf16(text: str, units: int) -> str:
+    """The first *units* UTF-16 units of *text*, never half an emoji."""
+    if utf16_len(text) <= units:
+        return text
+    head = text.encode("utf-16-le", "surrogatepass")[: max(0, units) * 2]
+    return head.decode("utf-16-le", "ignore")
+
+
+_MD_SPECIAL = frozenset("\\`*_[]()~|<>#!&")
+
+
+def escape_markdown(text: str) -> str:
+    return "".join(f"\\{ch}" if ch in _MD_SPECIAL else ch for ch in text)
+
+
+_LINE_START_RE = re.compile(r"(?m)^(?:([-+=])|(\d+)([.)]))")
+
+
+def literal_markdown(text: str) -> str:
+    """*text* so that Markdown shows it as written (#1816): a fence line or a
+    link definition would vanish from the card, and a list be renumbered."""
+    lines = []
+    # "\\://": the URL is linked once the escapes are gone, not with them in it.
+    for line in escape_markdown(text).replace("://", "\\://").split("\n"):
+        body = line.lstrip(" \t")
+        body = _LINE_START_RE.sub(
+            lambda m: f"\\{m[1]}" if m[1] else f"{m[2]}\\{m[3]}", body
+        )
+        # Not spaces: four of them would start a code block.
+        lines.append("\u00a0" * (len(line) - len(line.lstrip(" \t"))) + body)
+    return "\n".join(lines)
+
+
+def title_markdown(action: Action) -> str:
+    """An action's title as Markdown. A question's is the agent's own text
+    (``literal_title``), shown as written."""
+    title = str(action.title or "")
+    literal = (action.detail or {}).get("literal_title") is True
+    return literal_markdown(title) if literal else title
+
+
+def first_line(text: str) -> str:
+    return text.partition("\n")[0].rstrip()
+
+
+_CUT_NOTE_UNITS = 200
+
+
+def fit_request(text: str, units: int) -> tuple[str, bool]:
+    """#1823: *text* of the request a message's buttons answer, whole when it
+    fits in *units*. Else its start under a warning, and True: the caller must
+    not offer a button that approves it (``buttons.without_approval``)."""
+    if utf16_len(text) <= units:
+        return text, False
+    shown = cut_utf16(text, units - _CUT_NOTE_UNITS)
+    return (
+        f"⚠️ Too long to show in full: {len(text) - len(shown)} characters are "
+        "missing below, so it can't be approved here. Ask for it in smaller "
+        f"steps.\n\n{shown}…",
+        True,
     )
 
 
@@ -304,9 +378,10 @@ def format_action_title(action: Action, *, command_width: int | None) -> str:
     if kind in {"note", "warning"}:
         # Multi-line titles (e.g. plan outlines) are intentionally long;
         # don't truncate them — the body trim (3500 chars) handles overflow.
-        if "\n" in title:
-            return title
-        return shorten(title, command_width)
+        if "\n" not in title:
+            title = shorten(title, command_width)
+        # Escaped last: masked and shortened as plain text.
+        return title_markdown(replace(action, title=title))
     return shorten(title, command_width)
 
 
@@ -335,7 +410,7 @@ def format_countdown(seconds: float | int) -> str:
     return format_duration(seconds)
 
 
-def _hard_breaks(text: str) -> str:
+def hard_breaks(text: str) -> str:
     """#1080: keep every line of a line-structured row (an agy approval card:
     command, ``from subagent:``, ``agy says:``) on its own line. Markdown
     reflows single newlines, so each becomes a hard break — except inside a
@@ -365,7 +440,7 @@ def format_action_line(
     elapsed_seconds: float | None = None,
 ) -> str:
     """One action line; a row flagged ``detail["line_breaks"]`` keeps its
-    lines (#1080, ``_hard_breaks``)."""
+    lines (#1080, ``hard_breaks``)."""
     line = _format_action_line(
         action,
         phase,
@@ -374,7 +449,7 @@ def format_action_line(
         elapsed_seconds=elapsed_seconds,
     )
     if "\n" in line and (action.detail or {}).get("line_breaks") is True:
-        return _hard_breaks(line)
+        return hard_breaks(line)
     return line
 
 
@@ -720,6 +795,10 @@ def format_meta_line(meta: dict[str, Any]) -> str | None:
     return HEADER_SEP.join(parts) if parts else None
 
 
+# Room kept for the "…(N other rows and background tasks left out)" line.
+_LEFT_OUT_UNITS = 55
+
+
 class MarkdownFormatter:
     def __init__(
         self,
@@ -781,12 +860,13 @@ class MarkdownFormatter:
             context_estimated=state.context_estimated,
             compactions=self._compactions(state),
         )
-        body = self._assemble_body(self._format_actions(state, now=now))
-        if state.background:
-            # #777: live background tasks, below the action lines.
-            body = f"{body}\n\n{state.background}" if body else state.background
+        footer = self._format_footer(state)
+        room = MAX_MESSAGE_UNITS - utf16_len(header) - utf16_len(footer or "") - 4
+        body, request_cut = self._format_body(
+            state, now=now, units=min(MAX_BODY_CHARS, room)
+        )
         return MarkdownParts(
-            header=header, body=body, footer=self._format_footer(state)
+            header=header, body=body, footer=footer, request_cut=request_cut
         )
 
     def render_final_parts(
@@ -832,40 +912,93 @@ class MarkdownFormatter:
             return None
         return HARD_BREAK.join(lines)
 
-    def _format_actions(
-        self, state: ProgressState, *, now: float | None = None
+    def _format_body(
+        self, state: ProgressState, *, now: float | None, units: int
+    ) -> tuple[str | None, bool]:
+        """The body, and whether the request its buttons answer was cut.
+
+        #1816 / #1823: that request (``keyboard_action``, as the presenter picks
+        the buttons) is laid out first and always drawn. When all doesn't fit in
+        *units*, the other rows get what is left, newest first."""
+        waiting = keyboard_actions(state.actions)
+        answering = waiting[0] if waiting else None
+        start = len(state.actions) - self.max_actions
+        rows = [a for n, a in enumerate(state.actions) if n >= start or a is answering]
+        blocks = [self._format_row(a, waiting, now=now) for a in rows]
+        body = self._assemble_body([line for block in blocks for line in block])
+        if state.background:
+            # #777: live background tasks, below the action lines.
+            body = f"{body}\n\n{state.background}" if body else state.background
+        if answering is None or utf16_len(body or "") <= units:
+            return body, False
+
+        at = next(n for n, a in enumerate(rows) if a is answering)
+        request = blocks[at][0]
+        if utf16_len(request) > units:
+            # The "· 3m 47s" tail must not cost a request its buttons.
+            request = self._format_row(answering, waiting, now=None)[0]
+        request, cut = fit_request(request, units)
+        kept = {at: request}
+        left = units - utf16_len(request) - _LEFT_OUT_UNITS
+        for n in reversed(range(len(rows))):
+            if n == at:
+                continue
+            whole = HARD_BREAK.join(blocks[n])
+            short = f"{first_line(blocks[n][0])} …"
+            fits = next((t for t in (whole, short) if utf16_len(t) + 3 <= left), None)
+            if fits is None:
+                break
+            kept[n] = fits
+            left -= utf16_len(fits) + 3
+        background = state.background or ""
+        if utf16_len(background) + 2 > left:
+            background = ""
+        left_out = []
+        if dropped := len(rows) - len(kept):
+            left_out.append(f"{dropped} other row{'s' if dropped > 1 else ''}")
+        if state.background and not background:
+            left_out.append("background tasks")
+        lines = [kept[n] for n in sorted(kept)]
+        notice = f"…({' and '.join(left_out)} left out)"
+        if left_out and utf16_len(notice) + 3 <= left + _LEFT_OUT_UNITS:
+            lines.insert(0, notice)
+        body = HARD_BREAK.join(lines)
+        return (f"{body}\n\n{background}" if background else body), cut
+
+    def _format_row(
+        self,
+        action_state: ActionState,
+        waiting: list[ActionState],
+        *,
+        now: float | None,
     ) -> list[str]:
-        actions = list(state.actions)
+        # #481: derive per-action elapsed when both ``now`` and
+        # ``started_at`` are available. Tests that don't pass a clock
+        # default to None → no tail (preserves the existing compact
+        # output for fast actions and unit tests).
+        elapsed_seconds: float | None = None
+        if now is not None and action_state.started_at > 0:
+            elapsed_seconds = max(0.0, now - action_state.started_at)
+        # #1816: a waiting request is not a shell command to shorten.
+        is_waiting = any(action_state is w for w in waiting)
+        line = format_action_line(
+            action_state.action,
+            action_state.display_phase,
+            action_state.ok,
+            command_width=None if is_waiting else self.command_width,
+            elapsed_seconds=elapsed_seconds,
+        )
         # #1079: with two or more requests waiting, mark the one the buttons
         # below answer (one request alone is unmarked, as before).
-        waiting = keyboard_actions(actions)
-        answering = waiting[0] if len(waiting) > 1 else None
-        actions = [] if self.max_actions == 0 else actions[-self.max_actions :]
-        lines: list[str] = []
-        for action_state in actions:
-            # #481: derive per-action elapsed when both ``now`` and
-            # ``started_at`` are available. Tests that don't pass a clock
-            # default to None → no tail (preserves the existing compact
-            # output for fast actions and unit tests).
-            elapsed_seconds: float | None = None
-            if now is not None and action_state.started_at > 0:
-                elapsed_seconds = max(0.0, now - action_state.started_at)
-            line = format_action_line(
-                action_state.action,
-                action_state.display_phase,
-                action_state.ok,
-                command_width=self.command_width,
-                elapsed_seconds=elapsed_seconds,
-            )
-            if action_state is answering:
-                line = f"{ANSWERING_MARK} {line}"
-            lines.append(line)
-            if self.verbosity == "verbose":
-                action = action_state.action
-                detail_line = format_verbose_detail(action, width=_VERBOSE_DETAIL_WIDTH)
-                if detail_line and not _repeats(line, detail_line):  # #1814
-                    fitted = _fit_detail(action, detail_line, _VERBOSE_DETAIL_WIDTH - 2)
-                    lines.append(f"  {fitted}")
+        if len(waiting) > 1 and action_state is waiting[0]:
+            line = f"{ANSWERING_MARK} {line}"
+        lines = [line]
+        if self.verbosity == "verbose":
+            action = action_state.action
+            detail_line = format_verbose_detail(action, width=_VERBOSE_DETAIL_WIDTH)
+            if detail_line and not _repeats(line, detail_line):  # #1814
+                fitted = _fit_detail(action, detail_line, _VERBOSE_DETAIL_WIDTH - 2)
+                lines.append(f"  {fitted}")
         return lines
 
     @staticmethod

@@ -8,17 +8,24 @@ own tools onto those shapes before calling it.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
+from ..background_status import escape_markdown
 from ..markdown import backtick_fence, inline_code, visible_controls
+from ..utils.error_display import bounded, redact_marked_up_secrets
 
 _MAX_PREVIEW_LINES = 8
 _MAX_LINE_LEN = 60
 
 
+# Characters a client may draw as a line break, or not at all.
+_CONTROL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
+
+
 def _truncate(text: str, max_len: int) -> str:
     if len(text) > max_len:
-        return text[: max_len - 1] + "…"
+        return f"{text[:max_len]}…({len(text) - max_len} more characters)"
     return text
 
 
@@ -27,9 +34,18 @@ def _fenced(lines: list[str], info: str = "diff") -> str:
     # ``- x`` list items (an added line shown as removed) and the lines ran
     # together. A fenced block keeps them verbatim; the fence outruns any
     # backtick run in the content so it can't close early.
-    body = visible_controls("\n".join(lines))
+    body = _CONTROL_RE.sub(
+        lambda m: f"\\u{ord(m[0]):04x}", visible_controls("\n".join(lines))
+    )
     fence = backtick_fence(body, minimum=3)
     return f"{fence}{info}\n{body}\n{fence}"
+
+
+def _replace_all_note(tool_input: dict[str, Any]) -> str:
+    # #1834: the old and new text alone read as one change.
+    if not tool_input.get("replace_all"):
+        return ""
+    return "\n⚠️ Replaces every match in this file"
 
 
 def format_command_preview(command: str, max_len: int = 1000) -> str:
@@ -51,10 +67,15 @@ def format_command_preview(command: str, max_len: int = 1000) -> str:
 def format_unified_diff_preview(path: str, diff: str) -> str:
     """A unified diff (Codex's ``fileChange`` update, #963) as the same
     compact fenced preview: hunk headers dropped, 8 lines of 60 columns."""
+    # Not splitlines(): it also breaks on U+2028, a form feed or a lone CR.
+    lines = [line for line in diff.split("\n") if line]
+    # #1825: past the first hunk header, "--- x" is a removed "-- x" line.
+    hunk = next((n for n, line in enumerate(lines) if line.startswith("@@")), 0)
     lines = [
         line
-        for line in diff.splitlines()
-        if line and not line.startswith(("@@", "--- ", "+++ "))
+        for n, line in enumerate(lines)
+        if not line.startswith("@@")
+        and not (n < hunk and line.startswith(("--- ", "+++ ")))
     ]
     if not lines:
         return ""
@@ -93,7 +114,7 @@ def format_diff_preview(tool_name: str, tool_input: dict[str, Any]) -> str:
         lines.extend(f"+ {_truncate(line, max_line_len)}" for line in new_lines[:half])
         if len(new_lines) > half:
             lines.append(f"  …({len(new_lines) - half} more added)")
-        return _fenced(lines)
+        return _fenced(lines) + _replace_all_note(tool_input)
 
     if tool_name == "Write":
         file_path = tool_input.get("file_path", "")
@@ -117,6 +138,26 @@ def format_diff_preview(tool_name: str, tool_input: dict[str, Any]) -> str:
         return format_input_preview(tool_name, tool_input)
 
     return ""
+
+
+_REASON_MAX = 600
+
+
+def plain_reason(text: str) -> str:
+    """Why an engine asks (#1816), as plain text on one line: secrets masked
+    before the cut, and a cut said out loud."""
+    text = " ".join(text.split())
+    read = bounded(text)
+    beyond = len(text) - len(read)
+    text = visible_controls(redact_marked_up_secrets(read))
+    shown = text[:_REASON_MAX]
+    cut = len(text) - len(shown) + beyond
+    return shown + (f"…({cut} more characters not shown)" if cut else "")
+
+
+def reason_line(reason: str) -> str:
+    """An approval card's "why" line, from :func:`plain_reason` text."""
+    return f"Reason: {escape_markdown(reason)}"
 
 
 _INPUT_PREVIEW_MAX = 600
@@ -148,4 +189,5 @@ def format_input_preview(tool_name: str, tool_input: Any) -> str:
     shown = body[:_INPUT_PREVIEW_MAX]
     cut = len(body) - len(shown)
     text = _fenced(shown.splitlines(), info="json")
-    return text + (f"\n…({cut} more characters not shown)" if cut else "")
+    text += f"\n…({cut} more characters not shown)" if cut else ""
+    return text + _replace_all_note(tool_input)

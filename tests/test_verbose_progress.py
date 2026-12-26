@@ -7,6 +7,8 @@ from typing import Any
 import pytest
 
 from untether.markdown import (
+    HARD_BREAK,
+    MAX_BODY_CHARS,
     MarkdownFormatter,
     format_verbose_detail,
 )
@@ -244,6 +246,11 @@ def _make_action_state(
     )
 
 
+def _rows(formatter: MarkdownFormatter, state: ProgressState) -> list[str]:
+    body, _ = formatter._format_body(state, now=None, units=MAX_BODY_CHARS)
+    return body.split(HARD_BREAK) if body else []
+
+
 class TestMarkdownFormatterVerbose:
     """Test MarkdownFormatter with verbose mode."""
 
@@ -266,7 +273,7 @@ class TestMarkdownFormatterVerbose:
             resume_line=None,
             context_line=None,
         )
-        lines = formatter._format_actions(state)
+        lines = _rows(formatter, state)
         assert len(lines) == 1
         assert "→" not in lines[0]
 
@@ -289,7 +296,7 @@ class TestMarkdownFormatterVerbose:
             resume_line=None,
             context_line=None,
         )
-        lines = formatter._format_actions(state)
+        lines = _rows(formatter, state)
         assert len(lines) == 2
         assert "→" in lines[1]
         assert "test.py" in lines[1]
@@ -313,7 +320,7 @@ class TestMarkdownFormatterVerbose:
             resume_line=None,
             context_line=None,
         )
-        lines = formatter._format_actions(state)
+        lines = _rows(formatter, state)
         assert lines[1].startswith("  ")
 
     @pytest.mark.parametrize(
@@ -410,7 +417,7 @@ class TestMarkdownFormatterVerbose:
         )
         token = set_run_base_dir(tmp_path)
         try:
-            lines = formatter._format_actions(state)
+            lines = _rows(formatter, state)
         finally:
             reset_run_base_dir(token)
         assert len(lines) == (1 if extra is None else 2), lines
@@ -427,7 +434,7 @@ class TestMarkdownFormatterVerbose:
             resume_line=None,
             context_line=None,
         )
-        lines = formatter._format_actions(state)
+        lines = _rows(formatter, state)
         assert len(lines) == 1
 
     def test_verbose_multiple_actions(self):
@@ -455,7 +462,7 @@ class TestMarkdownFormatterVerbose:
             resume_line=None,
             context_line=None,
         )
-        lines = formatter._format_actions(state)
+        lines = _rows(formatter, state)
         assert len(lines) == 4  # 2 action lines + 2 detail lines
 
     def test_max_actions_respected_in_verbose(self):
@@ -484,7 +491,7 @@ class TestMarkdownFormatterVerbose:
             resume_line=None,
             context_line=None,
         )
-        lines = formatter._format_actions(state)
+        lines = _rows(formatter, state)
         # Only the last action (max_actions=1) with its detail
         assert len(lines) == 2
         assert "new.py" in lines[1]

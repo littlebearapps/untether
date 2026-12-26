@@ -137,7 +137,7 @@ def test_can_use_tool_produces_warning_with_inline_keyboard() -> None:
     assert isinstance(evt, ActionEvent)
     assert evt.action.kind == "warning"
     assert evt.phase == "started"
-    assert "CanUseTool" in evt.action.title
+    assert evt.action.title.startswith("Claude needs your OK - tool: ")
 
     kb = evt.action.detail["inline_keyboard"]
     buttons = kb["buttons"]
@@ -2650,7 +2650,7 @@ def test_exitplanmode_caption_matrix(
     )
     title = events[-1].action.title
     first_line, _, caption = title.partition("\n")
-    assert first_line == "Permission Request [CanUseTool] - tool: ExitPlanMode"
+    assert first_line == "Claude needs your OK - tool: ExitPlanMode"
     assert (caption or None) == expected
 
 
@@ -4208,7 +4208,7 @@ def test_929_unexpected_reason_shape_still_decodes() -> None:
 def test_929_detail_carries_agent_and_reason() -> None:
     state, factory = _make_state_with_session("sess-929d")
     state.prompting_mode = True
-    reason = "x" * 300 + "\nsecond line"
+    reason = "x" * 700 + "\nsecond line api_key=sk-ant-REDACTED1234567890abcdef"
     events = translate_claude_event(
         _929_request(
             "r-929d", agent_id="a1c1", reason_type="hook", reason=reason, command="ls"
@@ -4221,8 +4221,9 @@ def test_929_detail_carries_agent_and_reason() -> None:
     assert detail["agent_id"] == "a1c1"
     assert detail["decision_reason_type"] == "hook"
     assert "\n" not in detail["decision_reason"]
-    assert len(detail["decision_reason"]) <= 200
-    assert detail["decision_reason"].endswith("…")
+    # #1816: every line counts, and a cut is said out loud.
+    assert len(detail["decision_reason"]) <= 650
+    assert detail["decision_reason"].endswith("more characters not shown)")
 
 
 def test_929_detail_omits_absent_fields() -> None:
@@ -4253,8 +4254,8 @@ def test_939_in_turn_title_shows_escaped_reason() -> None:
         factory=factory,
     )
     title = events[0].action.title
-    assert title.startswith("Permission Request [CanUseTool] - tool: Bash")
-    assert "\n🪝 ask rule \\`Bash\\(rm \\*\\)\\`\n" in title
+    assert title.startswith("Claude needs your OK - tool: Bash")
+    assert "\nReason: ask rule \\`Bash\\(rm \\*\\)\\`\n" in title
 
 
 def test_939_in_turn_title_without_reason_unchanged() -> None:
@@ -4266,7 +4267,85 @@ def test_939_in_turn_title_without_reason_unchanged() -> None:
         state=state,
         factory=factory,
     )
-    assert "🪝" not in events[0].action.title
+    assert "Reason:" not in events[0].action.title
+
+
+def _1816_title(
+    mode: str, tool: str = "Bash", *, prompting: bool = False, **request: Any
+) -> str:
+    state, factory = _make_state_with_session(f"sess-1816-{mode}")
+    state.requested_permission_mode = mode
+    state.effective_permission_mode = mode
+    state.prompting_mode = prompting
+    events = translate_claude_event(
+        _929_request("r-1816", tool, command="make deploy", **request),
+        title="claude",
+        state=state,
+        factory=factory,
+    )
+    return events[0].action.title
+
+
+@pytest.mark.parametrize(
+    ("reason_type", "why"),
+    [
+        ("rule", "one of your permission rules"),
+        ("hook", "one of your hooks"),
+        ("classifier", "auto mode's check didn't clear this"),
+        ("safetyCheck", "always checks this kind of action"),
+        ("workingDir", "outside the project folder"),
+        ("sandboxOverride", "outside the sandbox"),
+        ("mode", "the permission mode asks"),
+        ("subcommandResults", "part of this command"),
+        ("permissionPromptTool", "a permission tool"),
+        ("asyncAgent", "a background agent"),
+        ("other", "didn't say why it stopped"),
+        ("aFutureType", "didn't say why it stopped"),
+        (None, "didn't say why it stopped"),
+    ],
+)
+def test_1816_every_auto_mode_card_says_what_and_why(
+    reason_type: str | None, why: str
+) -> None:
+    from untether.telegram.render import markdown_to_plain
+
+    title = _1816_title("auto", reason_type=reason_type)
+    assert title.startswith("Claude's auto mode needs your OK - tool: Bash")
+    assert "make deploy" in title
+    plain = markdown_to_plain(title)
+    assert f"Reason: {why}" in plain or f"Claude Code {why}" in plain or why in plain
+    # The CLI's own words win, whatever the type.
+    title = _1816_title("auto", reason_type=reason_type, reason="blocked:\nline two")
+    assert "Reason: blocked: line two" in markdown_to_plain(title)
+    assert "didn't say" not in title
+
+
+def test_1816_an_mcp_tool_in_auto_mode_says_what_and_why() -> None:
+    title = _1816_title("auto", "mcp__crm__delete_contact", reason_type="rule")
+    assert "crm" in title and "delete" in title
+    assert "one of your permission rules" in title
+
+
+def test_1816_reason_in_other_modes() -> None:
+    """A routine prompt stays as it was; a typed one says why; the reason is
+    masked, the command (what Approve runs) is not."""
+    assert "Reason:" not in _1816_title("default", prompting=True)
+    assert "one of your hooks" in _1816_title(
+        "default", prompting=True, reason_type="hook"
+    )
+    secret = "sk-ant-" + "api03-" + "a1B2" * 10
+    title = _1816_title("auto", reason=f"key {secret} looks leaked")
+    assert secret not in title and "looks leaked" in title
+
+
+def test_1816_plan_and_question_cards_get_no_unknown_reason() -> None:
+    assert "Reason:" not in _1816_title("plan", "ExitPlanMode")
+
+
+def test_1816_a_sub_agents_request_says_so() -> None:
+    assert _1816_title("auto", agent_id="a1").startswith(
+        "Claude's auto mode needs your OK (sub-agent) - tool: Bash"
+    )
 
 
 def test_929_received_log_names_agent_not_reason() -> None:

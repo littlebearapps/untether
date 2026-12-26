@@ -268,13 +268,14 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-bash-1",
        "request_type": "CanUseTool",
        "tool_name": "Bash"
       },
       "id": "claude.control.1",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: Bash (command=`sleep 300`)\n$ `sleep 300`"
+      "title": "Claude needs your OK - tool: Bash (command=`sleep 300`)\n$ `sleep 300`"
      },
      "phase": "started",
      "type": "action"
@@ -345,9 +346,9 @@
     {
      "entities": [
       "code@34+9",
-      "code@100+9",
-      "code@113+9",
-      "code@154+32"
+      "code@89+9",
+      "code@102+9",
+      "code@143+32"
      ],
      "id": 1,
      "keyboard": [
@@ -360,7 +361,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ sleep 300\n▸ Permission Request [CanUseTool] - tool: Bash (command=sleep 300) $ sleep 300\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ sleep 300\n▸ Claude needs your OK - tool: Bash (command=sleep 300)\n$ sleep 300\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     },
     {
      "chat": 123,
@@ -368,7 +369,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Action required — approval needed"
+     "text": "Action required — approval needed: Bash"
     }
    ]
   },
@@ -434,9 +435,8 @@
     {
      "entities": [
       "code@34+9",
-      "code@100+9",
-      "code@113+9",
-      "code@154+32"
+      "code@89+9",
+      "code@131+32"
      ],
      "id": 1,
      "keyboard": [
@@ -445,7 +445,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ sleep 300\n▸ Permission Request [CanUseTool] - tool: Bash (command=sleep 300) $ sleep 300\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ sleep 300\n▸ Claude needs your OK - tool: Bash (command=sleep 300)\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 2,
@@ -621,6 +621,10 @@
    "step": "emit:result/success",
    "telegram": [
     {
+     "id": 3,
+     "op": "delete"
+    },
+    {
      "chat": 123,
      "entities": [
       "code@124+32"
@@ -780,10 +784,6 @@
    ],
    "step": "do:exit rc=0",
    "telegram": [
-    {
-     "id": 3,
-     "op": "delete"
-    },
     {
      "id": 5,
      "op": "edit",
