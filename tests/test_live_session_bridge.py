@@ -2871,3 +2871,180 @@ async def test_1468_turn_ephemeral_cleanup_does_not_hold_the_reader() -> None:
         )
     assert seen_resumed_in_delete, "the turn's feedback message was never deleted"
     assert all(seen_resumed_in_delete)
+
+
+# --- the cancel button on a follow-up's card, from the turn's start ----------
+
+_CARD = MessageRef(channel_id=123, message_id=900)
+
+
+class _PacedTransport(FakeTransport):
+    """The follow-up's card can't be edited until ``paced`` is set (Telegram's
+    pacing in a busy chat); ``lost``: the edit then fails."""
+
+    def __init__(self, *, lost: bool = False) -> None:
+        super().__init__()
+        self.editing, self.paced = anyio.Event(), anyio.Event()
+        self.lost = lost
+
+    async def edit(self, *, ref, message, wait=True):
+        if ref == _CARD:
+            self.editing.set()
+            await self.paced.wait()
+            if self.lost:
+                return None
+        return await super().edit(ref=ref, message=message, wait=wait)
+
+
+class _FollowupRunner:
+    """Answers, then runs one follow-up turn, then stays open for ``close``."""
+
+    def __init__(self, engine: str, *, action: bool = True) -> None:
+        self.engine = engine
+        self.action = action
+        self.opened, self.finish = anyio.Event(), anyio.Event()
+        self.turn_done, self.close = anyio.Event(), anyio.Event()
+
+    def format_resume(self, token: ResumeToken) -> str:
+        return f"`{self.engine} resume {token.value}`"
+
+    def is_resume_line(self, line: str) -> bool:
+        return False
+
+    async def run(self, prompt: str, resume: ResumeToken | None):
+        from untether.events import EventFactory
+
+        factory = EventFactory(self.engine)
+        token = ResumeToken(engine=self.engine, value="sid-card")
+        yield factory.started(token, title=self.engine)
+        yield factory.completed_ok(answer="FIRST", resume=token)
+        turn = {"turn": 2, "reason": "followup", "command_uuid": "uuid-card"}
+        yield factory.turn_started(**turn)
+        self.opened.set()
+        if self.action:
+            yield factory.action_started(action_id="a", kind="command", title="sleep")
+        await self.finish.wait()
+        yield factory.turn_completed(ok=True, answer="SECOND", **turn)
+        self.turn_done.set()
+        await self.close.wait()
+
+
+async def _tap_cancel(running, message_id: int = _CARD.message_id) -> str:
+    from tests.telegram_fakes import make_cfg
+    from untether.telegram.commands.cancel import handle_callback_cancel
+    from untether.telegram.types import TelegramCallbackQuery
+
+    cfg = make_cfg(FakeTransport())
+    query = TelegramCallbackQuery(
+        transport="telegram",
+        chat_id=123,
+        message_id=message_id,
+        callback_query_id=f"cb-{message_id}",
+        data="untether:cancel",
+        sender_id=123,
+    )
+    await handle_callback_cancel(cfg, query, running)
+    return cfg.bot.callback_calls[-1]["text"]
+
+
+async def _with_followup(runner, transport, drive) -> dict:
+    running: dict = {}
+    cfg = rb.ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=False
+    )
+    rb.register_followup_anchor(
+        "uuid-card",
+        session_id="sid-card",
+        reply_to=MessageRef(channel_id=123, message_id=11),
+        placeholder=_CARD,
+        engine=runner.engine,
+    )
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive, running)
+            await rb.handle_message(
+                cfg,
+                runner=runner,
+                incoming=rb.IncomingMessage(channel_id=123, message_id=10, text="go"),
+                resume_token=None,
+                running_tasks=running,
+            )
+    return running
+
+
+@pytest.mark.parametrize("paced", [True, False])
+@pytest.mark.parametrize("engine", ["claude", "codex", "antigravity"])
+async def test_a_followups_cancel_button_works_before_its_card_is_edited(
+    engine: str, paced: bool
+) -> None:
+    """The scheduler has let go of the "queued" card when the turn starts. Its
+    edit waits on Telegram's pacing, or (no tool yet) isn't due for 5 s."""
+    runner, transport = _FollowupRunner(engine, action=paced), _PacedTransport()
+
+    async def drive(running) -> None:
+        await runner.opened.wait()
+        if paced:
+            await transport.editing.wait()
+        assert len(rb.unique_running_tasks(running)) == 1  # /new sees one run
+        assert await _tap_cancel(running) == "cancelling..."
+        assert running[_CARD].cancel_requested.is_set()
+        transport.paced.set()
+
+    assert await _with_followup(runner, transport, drive) == {}
+    shown = [c["message"].text for c in (*transport.edit_calls, *transport.send_calls)]
+    assert any("cancelled" in text for text in shown)
+    assert not any("SECOND" in text for text in shown)
+
+
+async def test_a_followup_that_ends_before_its_card_is_edited_leaves_no_card() -> None:
+    runner, transport = _FollowupRunner("codex"), _PacedTransport()
+
+    async def drive(running) -> None:
+        await transport.editing.wait()
+        runner.finish.set()
+        await anyio.sleep(0.1)
+        transport.paced.set()
+        await runner.turn_done.wait()
+        # The session is still open, its answered follow-up isn't cancellable.
+        assert _CARD not in running and running
+        assert "nothing is currently running" in await _tap_cancel(running)
+        assert not any(t.cancel_requested.is_set() for t in running.values())
+        runner.close.set()
+
+    assert await _with_followup(runner, transport, drive) == {}
+    shown = [c["message"].text for c in (*transport.edit_calls, *transport.send_calls)]
+    assert any("SECOND" in text for text in shown)
+
+
+async def test_a_followup_card_that_fails_to_edit_moves_to_the_new_one() -> None:
+    runner, transport = _FollowupRunner("claude"), _PacedTransport(lost=True)
+
+    async def drive(running) -> None:
+        await transport.editing.wait()
+        before = set(running)
+        transport.paced.set()
+        while set(running) == before:
+            await anyio.sleep(0.01)
+        (new,) = set(running) - before
+        assert _CARD not in running
+        assert await _tap_cancel(running, new.message_id) == "cancelling..."
+
+    assert await _with_followup(runner, transport, drive) == {}
+
+
+async def test_a_followup_card_is_held_after_an_answer_tap() -> None:
+    """#1738: a second quick tap where Approve was must not cancel."""
+    from untether.telegram.tap_guard import note_card_tapped
+
+    runner, transport = _FollowupRunner("codex"), _PacedTransport()
+
+    async def drive(running) -> None:
+        await transport.editing.wait()
+        note_card_tapped(_CARD.channel_id, _CARD.message_id, "ia:approve:x")
+        await _tap_cancel(running)
+        assert not running[_CARD].cancel_requested.is_set()
+        transport.paced.set()
+        runner.finish.set()
+        runner.close.set()
+
+    assert await _with_followup(runner, transport, drive) == {}
