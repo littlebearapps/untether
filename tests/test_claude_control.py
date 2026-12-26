@@ -15,6 +15,7 @@ from untether.events import EventFactory
 from untether.logging import get_logger
 from untether.model import ActionEvent, ResumeToken
 from untether.runner import JsonlStreamState
+from untether.runners import claude as claude_mod
 from untether.runners.claude import (
     _ACTIVE_RUNNERS,
     _DISCUSS_APPROVED,
@@ -1024,12 +1025,12 @@ def test_exit_plan_mode_auto_denied_while_outline_pending_without_text() -> None
     evt = events[0]
     assert isinstance(evt, ActionEvent)
     assert evt.action.kind == "warning"
-    assert "approve to proceed" in evt.action.title.lower()
+    assert "hasn't written its plan yet" in evt.action.title
     assert evt.action.detail["request_id"] == "da:sess-cooldown"
     buttons = evt.action.detail["inline_keyboard"]["buttons"]
-    assert len(buttons) == 2  # [Approve + Deny], [Let's discuss]
-    assert len(buttons[0]) == 2
-    assert "Approve" in buttons[0][0]["text"]  # "✅ Approve Plan"
+    # #1835: no plan on the card, so no Approve: [Deny], [Let's discuss]
+    assert len(buttons) == 2
+    assert [b["text"] for b in buttons[0]] == ["❌ Deny"]
     assert buttons[1][0]["text"] == "💬 Let's discuss"
 
 
@@ -1068,6 +1069,7 @@ def test_exit_plan_mode_with_outline_shows_synthetic_buttons() -> None:
     mark_outline_pending("sess-cd-outline")
     # Simulate outline written
     state.max_text_len_since_cooldown = 300
+    state.outline_text = "o" * 300
 
     event = _decode_event(
         {
@@ -2749,11 +2751,14 @@ def test_post_outline_title_has_caption(outline_written: bool) -> None:
     )
     action = events[-1].action
     head, _, caption = action.title.partition("\n")
-    assert head in {"📋 Plan outline (see above)", "Plan outlined — approve to proceed"}
-    assert caption == _CARRY_OUT + _RESUMES
-    assert action.detail["inline_keyboard"]["buttons"][0][0]["text"] == (
-        "✅ Approve Plan"
-    )
+    first = action.detail["inline_keyboard"]["buttons"][0][0]["text"]
+    if outline_written:
+        assert head == "📋 Plan outline (see above)"
+        assert caption == _CARRY_OUT + _RESUMES
+        assert first == "✅ Approve Plan"
+    else:  # #1835: nothing to approve yet, so no caption and no Approve
+        assert "hasn't written its plan yet" in head and caption == ""
+        assert first == "❌ Deny"
 
 
 def _approve_ctx(request_id: str, executor: Any) -> Any:
@@ -4528,6 +4533,7 @@ def _clean_771(_clean_684):
     _DISCUSS_APPROVED.clear()
     yield
     _DISCUSS_APPROVED.clear()
+    claude_mod._SESSION_BG_STATE.pop(_771_SESSION, None)
 
 
 pytest_771 = pytest.mark.usefixtures("_clean_771")
@@ -4556,6 +4562,7 @@ class _771Run:
         self.presenter = TelegramPresenter()
         _ACTIVE_RUNNERS[_771_SESSION] = (ClaudeRunner(claude_cmd="claude"), 0.0)
         _SESSION_STDIN[_771_SESSION] = AsyncMock()
+        claude_mod._SESSION_BG_STATE[_771_SESSION] = self.state
 
     def feed(self, event: claude_schema.StreamJsonMessage) -> None:
         for evt in translate_claude_event(
@@ -4580,8 +4587,11 @@ class _771Run:
         ]
 
     def plan_request(self, request_id: str, tool_use_id: str) -> None:
-        self.feed(_771_assistant(_771_tool_use(tool_use_id, "ExitPlanMode")))
-        self.feed(_929_request(request_id, "ExitPlanMode", tool_use_id=tool_use_id))
+        plan = {"plan": "create a.py"}
+        self.feed(_771_assistant(_771_tool_use(tool_use_id, "ExitPlanMode", **plan)))
+        self.feed(
+            _929_request(request_id, "ExitPlanMode", tool_use_id=tool_use_id, **plan)
+        )
 
     async def pause_and_outline(self, *, outline_chars: int) -> None:
         """ExitPlanMode → Pause & Outline → outline text → ExitPlanMode again."""

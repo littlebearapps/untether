@@ -87,7 +87,7 @@ Tapping "Pause & Outline Plan" tells Claude Code to stop and write a comprehensi
 
 This is useful when you want to review the approach before Claude Code starts making changes.
 
-The outline card always shows the plan that is waiting for your answer, so Approve carries out what you read ([#1835](https://github.com/littlebearapps/untether/issues/1835)). If Claude comes back with a different plan after you approved one, you get a new card for it.
+The outline card always shows the plan that is waiting for your answer, so Approve carries out what you read ([#1835](https://github.com/littlebearapps/untether/issues/1835)). If Claude comes back with a different plan after you approved one, you get a new card for it. There's no **Approve Plan** on a card that can't show the whole plan (Claude hasn't written it yet, or a part didn't reach Telegram): tap **Let's discuss** and ask for it again.
 
 ## Outline rendering
 

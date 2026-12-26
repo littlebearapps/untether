@@ -33,10 +33,11 @@ from ...runner_bridge import (
 
 # Claude's plan flow (Pause & Outline, post-outline approval) stays Claude's.
 from ...runners.claude import (
-    _DISCUSS_APPROVED,
+    approve_outline,
     clear_outline,
     mark_outline_pending,
     plan_approved_feedback,
+    synthetic_session,
 )
 from ...transport import MessageRef
 from .ask_question import _ALREADY_ANSWERED_TOAST
@@ -435,8 +436,7 @@ class ClaudeControlCommand:
         approved = action == "approve"
 
         # Handle synthetic discuss-approval buttons (post-outline Approve/Deny)
-        if request_id.startswith("da:"):
-            session_id = request_id.removeprefix("da:")
+        if (session_id := synthetic_session(request_id)) is not None:
             # #685: classify + claim + resolve before acting, so a second tap
             # (e.g. Deny then Approve) can't re-apply — or flip — the verdict.
             owned, done = _claim_synthetic(ctx, request_id, action)
@@ -463,8 +463,7 @@ class ClaudeControlCommand:
             await delete_outline_messages(session_id)
 
             if approved:
-                _DISCUSS_APPROVED.add(session_id)
-                clear_outline(session_id)
+                approve_outline(session_id, request_id)
                 logger.info(
                     "claude_control.discuss_plan_approved",
                     session_id=session_id,
@@ -589,8 +588,7 @@ class ClaudeControlCommand:
         action_text = "💬 Let's discuss — type your feedback"
 
         # Synthetic da: prefix path (request already auto-denied)
-        if request_id.startswith("da:"):
-            session_id = request_id.removeprefix("da:")
+        if (session_id := synthetic_session(request_id)) is not None:
             # #685: same claim-before-acting guard as the da: approve/deny.
             owned, done = _claim_synthetic(ctx, request_id, "chat")
             if not owned:

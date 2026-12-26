@@ -655,7 +655,7 @@
         "agent_id": null,
         "answerable_by_text": false,
         "decision_reason": null,
-        "input_details": "",
+        "input_details": "# Plan\n1. Rename the argument\n2. Update the callers",
         "kind": "synthetic",
         "request_id": "da:golden-session-1",
         "session_id": "golden-session-1",

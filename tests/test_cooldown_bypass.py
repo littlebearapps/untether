@@ -135,6 +135,7 @@ def test_outline_ready_buttons_use_real_request_id():
     state = _make_state("sess-2")
     mark_outline_pending("sess-2")
     state.max_text_len_since_cooldown = 300
+    state.outline_text = "o" * 300
 
     request_id = "req_exit_plan"
     _REQUEST_TO_SESSION[request_id] = "sess-2"
@@ -353,7 +354,7 @@ def test_escalation_path_uses_da_prefix():
     _REQUEST_TO_SESSION[request_id] = "sess-esc"
     _REQUEST_TO_INPUT[request_id] = {}
 
-    event = _make_exit_plan_mode_request(request_id)
+    event = _make_exit_plan_mode_request_with_plan(request_id, "do the thing")
     events = translate_claude_event(
         event, title="claude", state=state, factory=state.factory
     )
@@ -927,8 +928,8 @@ async def test_685_da_chat_double_tap(monkeypatch):
 
 
 def test_685_da_reregistration_clears_stale_handled():
-    """Round 2 re-registers the shared da:<sid> id; round 1's handled record
-    must not let the reconcile loop complete round 2's synthetic action."""
+    """Round 2's card has an id of its own (#1835), so round 1's handled record
+    can't let the reconcile loop complete round 2's synthetic action."""
     session_id = "sess-round2"
     state = _make_state(session_id)
 
@@ -944,7 +945,7 @@ def test_685_da_reregistration_clears_stale_handled():
     _REQUEST_TO_SESSION.pop(f"da:{session_id}", None)
     mark_request_handled(f"da:{session_id}", action="deny")
 
-    # Round 2: another escalation re-registers the same id.
+    # Round 2: another escalation.
     mark_outline_pending(session_id)
     state.max_text_len_since_cooldown = 50
     r2 = translate_claude_event(
@@ -956,7 +957,7 @@ def test_685_da_reregistration_clears_stale_handled():
     r2_action = next(
         e.action.id for e in r2 if isinstance(e, ActionEvent) and e.phase == "started"
     )
-    assert state.request_to_action[f"da:{session_id}"] == r2_action
+    assert state.request_to_action[f"da2:{session_id}"] == r2_action
 
     # An ordinary control_request arrives: round 2's action must survive.
     ordinary = claude_schema.StreamControlRequest(
@@ -974,4 +975,4 @@ def test_685_da_reregistration_clears_stale_handled():
         if isinstance(e, ActionEvent) and e.phase == "completed"
     ]
     assert r2_action not in completed_ids
-    assert f"da:{session_id}" in _REQUEST_TO_SESSION
+    assert f"da2:{session_id}" in _REQUEST_TO_SESSION
