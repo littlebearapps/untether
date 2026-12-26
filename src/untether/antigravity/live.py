@@ -167,6 +167,12 @@ def entry_for_state(state: Any) -> WarmEntry | None:
     return next((e for e in _ENTRIES if e.state is state), None)
 
 
+def stopping(state: Any) -> bool:
+    """A /cancel is ending this warm process (#1733)."""
+    e = entry_for_state(state)
+    return e is not None and e.cancelling
+
+
 def entry(session_id: str) -> WarmEntry | None:
     """The process holding ``session_id``; an open one wins over one that is
     closing (the session lock keeps it to one in practice)."""

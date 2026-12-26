@@ -439,9 +439,9 @@ def _background_pending(stream: JsonlStreamState, logger: Any = None) -> int:
     0 when it isn't waiting on any.
 
     agy holds its single ``result`` — and prints nothing — until a background
-    ``run_command`` finishes (up to 30 min), which is an expected wait, not a
+    ``run_command`` finishes, which is an expected wait, not a
     liveness stall. Duck-typed like :func:`_approval_pending`:
-    ``engine_state.awaiting_background()`` (bounded by the engine's own cap,
+    ``engine_state.awaiting_background()`` (bounded by the engine itself,
     after which ordinary liveness handling resumes) and, for the count,
     ``background_count()``. Engines without the probe — every one but
     Antigravity — always get 0.

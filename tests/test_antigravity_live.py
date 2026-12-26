@@ -410,13 +410,15 @@ def test_build_runner_reads_live_sessions(tmp_path: Path) -> None:
 # ── translate: turn segmentation and per-turn state (no subprocess) ─────────
 
 
-def _replay_warm() -> tuple[list[Any], AntigravityStreamState]:
+def _replay_warm(
+    fixture: str = "warm_two_turns",
+) -> tuple[list[Any], AntigravityStreamState]:
     runner = AntigravityRunner(antigravity_cmd="agy")
     state = runner.new_state("ONE", None)
     state.warm = True
     runner.start_run("ONE", None, state=state)
     events: list[Any] = []
-    for line in (FIXTURES / "warm_two_turns.jsonl").read_text().splitlines():
+    for line in (FIXTURES / f"{fixture}.jsonl").read_text().splitlines():
         events.extend(
             runner.translate(
                 schema.decode_event(line), state=state, resume=None, found_session=None
@@ -444,6 +446,114 @@ def test_per_turn_answer_and_usage_reset() -> None:
         "reasoning_tokens": 0,
     }
     assert state.warm_turns == 2 and state.warm_turn_open is False
+
+
+def test_every_turn_shows_its_context_pct_1830() -> None:
+    """Each turn has a new header, so an unchanged % is sent again."""
+    events, _state = _replay_warm()
+    split = next(i for i, e in enumerate(events) if isinstance(e, TurnEvent))
+    shown = [
+        [
+            e.action.detail["context_pct"]
+            for e in part
+            if isinstance(e, ActionEvent) and "context_pct" in e.action.detail
+        ]
+        for part in (events[:split], events[split:])
+    ]
+    assert shown == [[1], [1]]
+
+
+def test_blocked_notice_only_on_the_turn_that_was_blocked_1766() -> None:
+    """agy 1.6.3's ``denied_actions`` covers the process, each action once:
+    turns 1, 3 and 5 are blocked (3 on an action turn 1 already listed)."""
+    with structlog.testing.capture_logs() as logs:
+        events, _state = _replay_warm("warm_denied")
+    ends = [
+        e
+        for e in events
+        if isinstance(e, CompletedEvent)
+        or (isinstance(e, TurnEvent) and e.phase == "completed")
+    ]
+    assert ["was blocked from" in (e.answer or "") for e in ends] == [
+        True,
+        False,
+        True,
+        False,
+        True,
+    ]
+    assert ends[1].answer == "PLUM\n"
+    rows = [
+        e.action.title
+        for e in events
+        if isinstance(e, ActionEvent) and e.action.detail.get("denied")
+    ]
+    assert len(rows) == 4  # turn 5: a read and a write
+    denied = [r["actions"] for r in logs if r["event"] == "antigravity.denied_actions"]
+    assert denied == [["write_file"], ["write_file"], ["write_file", "read_file"]]
+
+
+@pytest.mark.parametrize("silent", [False, True])
+def test_a_refused_write_does_not_bring_back_an_old_read_1766(silent: bool) -> None:
+    """*silent*: agy's second refusal of a turn ends DONE with no output."""
+    runner = AntigravityRunner(antigravity_cmd="agy")
+    state = runner.new_state("x", None)
+    read = schema.DeniedAction(action="read_file", display_name="ReadFile")
+    write = schema.DeniedAction(action="write_file", display_name="Edit")
+
+    def refuse(idx: int, tool: str, *, silent: bool = False) -> None:
+        info: dict[str, Any] = {"parameters": {"Path": f"/x{idx}"}}
+        if not silent:
+            text = f'permission check failed for {tool} "/x{idx}": user denied'
+            info["error"] = {"type": "TOOL_ERROR", "message": text}
+        step = {
+            "step_index": idx,
+            "state": "DONE" if silent else "ERROR",
+            "step_type": "tool",
+            "tool_name": tool,
+            "tool_info": info,
+        }
+        runner.translate(
+            schema.decode_event(
+                json.dumps({"event": "step_update", "step_update": step})
+            ),
+            state=state,
+            resume=None,
+            found_session=None,
+        )
+
+    refuse(1, "read_file")
+    refuse(2, "write_file")
+    rows, _labels = runner._resolve_denials(state, [read, write])
+    assert len(rows) == 2
+    state.refused_steps.clear()  # the next turn
+    refuse(4, "write_file", silent=silent)
+    rows, labels = runner._resolve_denials(state, [read, write])
+    assert [e.action.detail["denied_action"] for e in rows] == ["write_file"]
+    assert len(labels) == 1
+
+
+def test_a_plain_tool_error_is_not_a_repeat_denial_1766() -> None:
+    state = AntigravityRunner(antigravity_cmd="agy").new_state("x", None)
+    runner = AntigravityRunner(antigravity_cmd="agy")
+    listed = [schema.DeniedAction(action="read_file", display_name="ReadFile")]
+    assert runner._resolve_denials(state, listed)[1]
+    step = {
+        "event": "step_update",
+        "step_update": {
+            "step_index": 9,
+            "state": "ERROR",
+            "step_type": "tool",
+            "tool_name": "read_file",
+            "tool_info": {"error": {"type": "TOOL_ERROR", "message": "no such file"}},
+        },
+    }
+    runner.translate(
+        schema.decode_event(json.dumps(step)),
+        state=state,
+        resume=None,
+        found_session=None,
+    )
+    assert runner._resolve_denials(state, listed) == ([], [])
 
 
 def test_step_index_keeps_counting() -> None:
@@ -833,6 +943,36 @@ async def test_idle_process_that_dies_gives_the_died_notice(
     assert [k for k, _ in listener.calls] == ["died"]
     assert listener.calls[0][1]["signal_name"] == "SIGKILL"
     assert len(_ev(logs, "antigravity.live_session.died_unexpectedly")) == 1
+
+
+@pytest.mark.anyio
+async def test_refused_model_is_a_failed_start_not_a_crash_1770(
+    project: Path,  # noqa: F811
+    warm: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """agy answers an unknown model with an error result before its init line
+    and exits 1. A slow delivery of that error (a busy group) isn't a child
+    holding stdout either."""
+    monkeypatch.setenv(
+        "UNTETHER_FAKE_AGY_SCRIPT", str(FIXTURES / "invalid_model.script")
+    )
+    monkeypatch.setattr(AntigravityRunner, "_POST_EXIT_DRAIN_SECONDS", 0.2)
+    monkeypatch.setattr(AntigravityRunner, "_WATCHDOG_POLL_SECONDS", 0.05)
+    runner = _runner()
+    ends: list[CompletedEvent] = []
+    with structlog.testing.capture_logs() as logs, anyio.fail_after(20):
+        async for evt in runner.run("ONE", None):
+            if isinstance(evt, CompletedEvent):
+                ends.append(evt)
+                await anyio.sleep(1)
+    (done,) = ends
+    assert done.ok is False
+    (closed,) = _ev(logs, "antigravity.live_session.closed")
+    assert closed["reason"] == "start_failed" and closed["log_level"] == "info"
+    assert not _ev(logs, "antigravity.live_session.died_unexpectedly")
+    assert not _ev(logs, "subprocess.stdout_held_after_exit")
+    assert agy_live._ENTRIES == []
 
 
 @pytest.mark.anyio

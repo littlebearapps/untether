@@ -856,7 +856,7 @@ def test_hold_notes_follow_the_listed_tasks() -> None:
     )
     assert block is not None
     assert block.split(HARD_BREAK)[-1] == (
-        "agy sends its answer when this work finishes \\(up to 30 min\\)"
+        "agy sends its answer when this work finishes"
     )
     # #1372: without the gate's Stop signal nothing says an answer existed.
     assert state.cancelled_hold_note() == (
@@ -884,6 +884,36 @@ def test_1372_cancel_note_says_answer_held_only_after_gate_stop() -> None:
         " it wasn't shown. The conversation kept it: send a message such as"
         ' "repeat your last answer" to see it.'
     )
+
+
+def test_1831_hold_agy_reports_outlasts_the_cap() -> None:
+    """The gate's ``Stop`` hook says agy is waiting. That excuses the wait for
+    as long as something is listed as running, a subagent included."""
+    runner, state = _gated(required=False)
+    _feed(runner, state, [_tool(2, "run_command", "ACTIVE", {"CommandLine": "x"})])
+    state.bg_steps[2] -= agy._AGY_BACKGROUND_CAP_S * 3
+    assert state.awaiting_background() is False
+    state.gate.stop_not_idle = True
+    assert state.awaiting_background() is True
+    silent = time.monotonic() - agy._AGY_HOLD_SILENCE_S
+    state.last_line_at = state.gate.last_hook_at = silent - 1  # gone quiet for good
+    assert state.awaiting_background() is False
+    state.gate.last_hook_at = silent + 60  # either one is a sign of life
+    assert state.awaiting_background() is True
+    state.gate.last_hook_at = 0.0
+    _feed(runner, state, [_step(9, "system_message", "DONE")])
+    assert state.awaiting_background() is True
+    state.gate.dead = True  # hooks stopped: the signal can't be trusted
+    assert state.awaiting_background() is False
+    state.gate.dead = False
+    state.result_seen = True  # the answer is out
+    assert state.awaiting_background() is False
+    state.result_seen = False
+    state.bg_steps.clear()
+    assert state.awaiting_background() is True
+    for task in state.tasks.values():  # nothing left to wait for
+        task.status = "completed"
+    assert state.awaiting_background() is False
 
 
 def test_background_block_without_a_note_is_unchanged() -> None:

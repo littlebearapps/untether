@@ -1,6 +1,6 @@
 """Small persisted state for the Antigravity runner (#558, REVIEW-2 B2/M14).
 
-Both files live beside ``chat_prefs.json`` (the config file's directory):
+These files live beside ``chat_prefs.json`` (the config file's directory):
 
 - ``antigravity_seen_config.json`` — per project root, the digest of agy's
   executable workspace config an *attended* run last showed (first-sight ⚠️
@@ -8,9 +8,13 @@ Both files live beside ``chat_prefs.json`` (the config file's directory):
 - ``antigravity_notices.json`` — chats that have seen the one-time Google
   sign-in (OAuth) ToS notice.
 
+- ``antigravity_cancelled.json`` — conversations whose last prompt was stopped
+  before the model answered it (#1841).
+
 Without a config path (tests, ad-hoc runners) both stay in memory. A read or
-write failure is logged and the store carries on in memory: losing it only
-means a notice or warning is shown once more.
+write failure is logged: losing the first two only means a notice or warning is
+shown once more; losing the third, that agy may carry out a cancelled prompt
+(so an unsaved change is kept and written later, ``CancelledStore``).
 
 ``antigravity_trust.json`` (#1032, :class:`TrustStore`) is different: it can
 let Ask me run beside config that runs outside the gate, so it fails closed.
@@ -33,9 +37,11 @@ logger = get_logger(__name__)
 
 SEEN_CONFIG_FILENAME = "antigravity_seen_config.json"
 NOTICES_FILENAME = "antigravity_notices.json"
+CANCELLED_FILENAME = "antigravity_cancelled.json"
 TRUST_FILENAME = "antigravity_trust.json"
 _MAX_PROJECTS = 500
 _MAX_CHATS = 5000
+_MAX_CANCELLED = 500
 _MAX_TRUST = 500
 
 
@@ -54,9 +60,9 @@ def _load(path: Path | None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _save(path: Path | None, payload: dict[str, Any]) -> None:
+def _save(path: Path | None, payload: dict[str, Any]) -> bool:
     if path is None:
-        return
+        return True
     try:
         atomic_write_json(path, payload)
     except (OSError, TypeError, ValueError) as exc:
@@ -65,6 +71,8 @@ def _save(path: Path | None, payload: dict[str, Any]) -> None:
             path=str(path),
             error_type=exc.__class__.__name__,
         )
+        return False
+    return True
 
 
 class SeenConfigStore:
@@ -128,6 +136,46 @@ class NoticeStore:
         self._chats.append(chat_id)
         del self._chats[:-_MAX_CHATS]
         _save(self.path, {"version": 1, "oauth_notice_chats": self._chats})
+
+
+# Changes that couldn't be written yet, per file: id → cancelled. Shared, so a
+# runner that replaces another one on a config reload still sees them.
+_UNSAVED_CANCELLED: dict[Path, dict[str, bool]] = {}
+
+
+class CancelledStore:
+    """Conversations whose last prompt was stopped before any answer (#1841).
+    Read from the file each time: a warm run outlives the runner that a
+    config reload replaces, and both must see the same list. A change that
+    can't be written is kept in memory and written with the next one."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self._unsaved: dict[str, bool] = (
+            {} if path is None else _UNSAVED_CANCELLED.setdefault(path, {})
+        )
+
+    def _read(self) -> list[str]:
+        raw = _load(self.path).get("conversations")
+        ids = [c for c in raw if isinstance(c, str)] if isinstance(raw, list) else []
+        ids = [c for c in ids if c not in self._unsaved]
+        return ids + [c for c, cancelled in self._unsaved.items() if cancelled]
+
+    def __contains__(self, conversation_id: object) -> bool:
+        return conversation_id in self._read()
+
+    def set(self, conversation_id: str, cancelled: bool) -> bool:
+        """False: the change holds, but only until Untether restarts."""
+        if (conversation_id in self) != cancelled:
+            self._unsaved.pop(conversation_id, None)  # newest last
+            self._unsaved[conversation_id] = cancelled
+        if not self._unsaved or self.path is None:
+            return True
+        ids = self._read()[-_MAX_CANCELLED:]
+        if not _save(self.path, {"version": 1, "conversations": ids}):
+            return False
+        self._unsaved.clear()
+        return True
 
 
 _FP_HEX = re.compile(r"[0-9a-f]{64}")
