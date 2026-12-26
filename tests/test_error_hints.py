@@ -817,6 +817,19 @@ def test_1718_plain_provider_errors(raw: str, pattern: str) -> None:
         ("429 Too Many Requests: The usage limit has been reached", "usage limit"),
         ("402 Insufficient Balance", "insufficient balance"),
         ("TypeError: fetch failed", "fetch failed"),
+        # The live texts: Pi, then OpenCode.
+        (
+            "Connection error.: connect ECONNREFUSED 127.0.0.1:18978",
+            "connect econnrefused",
+        ),
+        ("Connection error.: getaddrinfo ENOTFOUND api.x", "connection error.: "),
+        (
+            "Cannot connect to API: ECONNREFUSED: Unable to connect. Is the"
+            " computer able to access the url?",
+            "econnrefused: unable to connect",
+        ),
+        ("Cannot connect to API: socket hang up", "cannot connect to api: "),
+        ("Forbidden: Forbidden", "forbidden: forbidden"),
         ('529: {"message":"Overloaded","type":"error"}', '"overloaded"'),
         ("503 The model is overloaded", "is overloaded"),
         ("Provider is overloaded", "is overloaded"),
@@ -843,3 +856,16 @@ def test_1718_plain_provider_errors(raw: str, pattern: str) -> None:
 )
 def test_1783_limit_balance_and_connection(raw: str, pattern: str) -> None:
     assert get_error_hint(raw) == _hint_for(pattern)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The client raises ConnectionError when the socket is unable to connect.",
+        "I handled ECONNREFUSED in the retry loop",
+        "This endpoint is forbidden for guests; forbidden words are listed",
+        "Fixed the connection error. The API works now.",
+    ],
+)
+def test_1783_ordinary_text_gets_no_connection_or_403_hint(text: str) -> None:
+    assert get_error_hint(text) is None

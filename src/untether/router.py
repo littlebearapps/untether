@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
+from .markdown import starts_with_pictograph
 from .model import EngineId, ResumeToken
 from .runner import Runner
 
@@ -110,10 +111,16 @@ class AutoRouter:
         token = self.extract_resume(text)
         if token is not None:
             return token
-        if reply_text is None:
-            return None
-        cleaned = _RESUME_EMOJI_PREFIX.sub("", reply_text)
-        return self.extract_resume(cleaned)
+        # #1828: a reply names the session in its message's own footer. As with
+        # the 🏷 line (``parse_context_line``), a resume line with more of the
+        # answer below it is one the answer quotes.
+        for raw in reversed((reply_text or "").splitlines()):
+            line = _RESUME_EMOJI_PREFIX.sub("", raw)
+            if (token := self.extract_resume(line)) is not None:
+                return token
+            if line.strip() and not starts_with_pictograph(line):
+                return None
+        return None
 
     def is_resume_line(self, line: str) -> bool:
         cleaned = _RESUME_EMOJI_PREFIX.sub("", line)
