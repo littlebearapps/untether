@@ -990,7 +990,8 @@ publishes for that model:
   7,902 to 9,501 input tokens and reported 42,593; the next turn on the same conversation ended on a call of 11,290
   and reported 84,958.
 - *Window*: a small table in Untether, because agy reports no window in a run (see the register below). It holds only
-  figures read from Google's own model pages or from agy itself:
+  figures read from Google's own model pages. Where two of them disagree, the smaller one is used, because a percentage
+  that reads low hides a conversation that is nearly full:
 
 | agy model id (any effort suffix) | Window used | Where the figure is from |
 |---|---|---|
@@ -998,8 +999,8 @@ publishes for that model:
 | `gemini-3.1-pro` | 1,048,576 | The page for the API model `gemini-3.1-pro-preview`. That agy's `gemini-3.1-pro` is that model is assumed from the name |
 | `claude-opus-5-5`, `claude-sonnet-5-5` | 1,000,000 | Google Cloud's pages for its hosted Claude models |
 | `gpt-oss-120b` | 131,072 | Google Cloud's page for its hosted `gpt-oss-120b` |
-| `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen` | 1,048,576 | Google AI Studio's "What's new in Gemini 4 Carbon" and "… Neon" pages, read 2026-12-06: one window shared by input, thinking and output ([#1475](https://github.com/littlebearapps/untether/issues/1475); agy 1.5.25 lists only these Gemini models). agy 1.6.4 gives the same figure for each |
-| `gemini-helium`, `gemini-pro-orchestrator`, `gemini-pro-orchestrator-neon` | 1,048,576 | agy 1.6.4's own `context_window_size`, read 2026-12-24 ([#1749](https://github.com/littlebearapps/untether/issues/1749)). Google AI Studio's token page gives the same for `gemini-helium`; no Google page names a window for the Orchestrator ids |
+| `gemini-4-carbon`, `gemini-4-hydrogen` | 1,048,576 | Google AI Studio's "What's new in Gemini 4 Carbon" and "… Neon" pages, read 2026-12-06: one window shared by input, thinking and output ([#1475](https://github.com/littlebearapps/untether/issues/1475); agy 1.5.25 lists only these Gemini models). agy 1.6.4 gives the same figure for each |
+| `gemini-4-neon`, `gemini-helium`, `gemini-pro-orchestrator`, `gemini-pro-orchestrator-neon` | 512,000 | Google's [Antigravity models page](https://antigravity.google/docs/models/), read 2026-12-26: "Up to 512K tokens" for Neon and Helium ([#1749](https://github.com/littlebearapps/untether/issues/1749)). It names no window for the Orchestrator ids; Helium is their default executor, in the same conversation |
 
 **When it is shown.**
 
@@ -1014,10 +1015,9 @@ publishes for that model:
 
 **Read it with these limits in mind.**
 
-- It is measured against the model's full window. Google's [Antigravity models page](https://antigravity.google/docs/models/)
-  says "up to 512K tokens" for Gemini Neon and Gemini Helium, while agy 1.6.4 itself reports 1,048,576 for both (read
-  2026-12-24, [#1749](https://github.com/littlebearapps/untether/issues/1749)). Untether uses agy's figure, so if 512K is the real limit the percentage reads
-  about half of what it should on those two.
+- For Neon, Helium and the Orchestrator ids, Google's API pages and agy 1.6.4's own status line say 1,048,576, not
+  512K. If that is the real limit, their percentage reads about twice what it should
+  ([#1749](https://github.com/littlebearapps/untether/issues/1749)). For Carbon and Hydrogen no Google page says what window Antigravity itself gives a conversation.
 - agy compacts a conversation on its own schedule. Its binary carries a checkpoint setting around 256,000 tokens,
   which is not verified (`AGY_CLI_AUTO_COMPACT_OVERRIDE` changes it). On a 1,048,576 window that would be about 24 %,
   so the figure may never get high, and a low figure does not mean compaction is far off. agy does say when it

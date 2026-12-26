@@ -116,15 +116,15 @@ def _init(model: str | None) -> str:
         ("claude-sonnet-5-5-medium", 1_000_000),
         ("gpt-oss-120b-medium", 131_072),
         # #1475: agy 1.5.25 lists only Gemini 4 (and Claude) models.
-        ("gemini-4-neon-xhigh", 1_048_576),
+        ("gemini-4-neon-xhigh", 512_000),
         ("gemini-4-carbon-medium", 1_048_576),
         ("gemini-4-hydrogen-low", 1_048_576),
         ("gemini-4-hydrogen", 1_048_576),
-        # #1749: agy 1.6.4 reports these itself (its status-line JSON).
-        ("gemini-helium", 1_048_576),
-        ("gemini-helium-xhigh", 1_048_576),
-        ("gemini-pro-orchestrator", 1_048_576),
-        ("gemini-pro-orchestrator-neon", 1_048_576),
+        # #1749: the smaller of Google's two figures (its Antigravity page).
+        ("gemini-helium", 512_000),
+        ("gemini-helium-xhigh", 512_000),
+        ("gemini-pro-orchestrator", 512_000),
+        ("gemini-pro-orchestrator-neon", 512_000),
     ],
 )
 def test_seeded_windows_by_agy_model_id(model: str, window: int) -> None:

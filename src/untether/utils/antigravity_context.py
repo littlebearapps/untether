@@ -7,10 +7,10 @@ window, and ``/context`` is refused in print mode. See the register in
 reports a window in the stream.
 
 The figures are the input limits on Google's own model pages, read
-2026-10-12. For every model agy 1.6.4 lists they match the
-``context_window_size`` its terminal UI gives a status-line script (read
-2026-12-24, #1749; not available in print mode). agy compacts on its own
-schedule, so a percentage of these can read low.
+2026-10-12. Where Google's Antigravity models page names a smaller window
+(Helium and Neon, "up to 512K tokens", read 2026-12-26, #1749), the smaller
+one is used: a % that reads low hides a conversation that is nearly full.
+agy compacts on its own schedule, so a percentage of these can read low.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 
 _GEMINI_WINDOW = 1_048_576
+_ANTIGRAVITY_512K = 512_000  # Google's page doesn't say which "K"
 
 # agy's base model id (``agy models``, ``-p /model``) → published input
 # limit in tokens. Only verified figures: a model missing here shows no
@@ -36,16 +37,17 @@ AGY_CONTEXT_WINDOWS: dict[str, int] = {
     "gpt-oss-120b": 131_072,
     # #1475: the ids agy 1.5.25 lists (``agy models``). Google AI Studio's
     # "What's new in Gemini 4 Carbon" / "... Neon" pages (read 2026-12-06):
-    # Carbon, Neon and Hydrogen share one 1,048,576-token window for input,
-    # thinking and output.
-    "gemini-4-neon": _GEMINI_WINDOW,
+    # one 1,048,576-token window for input, thinking and output. For Neon the
+    # Antigravity page is smaller (#1749).
+    "gemini-4-neon": _ANTIGRAVITY_512K,
     "gemini-4-carbon": _GEMINI_WINDOW,
     "gemini-4-hydrogen": _GEMINI_WINDOW,
-    # #1749: agy 1.6.4's own ``context_window_size``. Google's Antigravity
-    # models page says "up to 512K" for Helium and Neon; agy's figure wins.
-    "gemini-helium": _GEMINI_WINDOW,
-    "gemini-pro-orchestrator": _GEMINI_WINDOW,
-    "gemini-pro-orchestrator-neon": _GEMINI_WINDOW,
+    # #1749: Google's API pages and agy 1.6.4's status line say 1,048,576 for
+    # Helium. An Orchestrator conversation is shared by a planner and an
+    # executor (Helium by default), so it gets the smaller window too.
+    "gemini-helium": _ANTIGRAVITY_512K,
+    "gemini-pro-orchestrator": _ANTIGRAVITY_512K,
+    "gemini-pro-orchestrator-neon": _ANTIGRAVITY_512K,
 }
 
 # agy's ids can carry the effort as a suffix (``gemini-3.8-flash-low``).
