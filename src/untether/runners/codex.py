@@ -1032,7 +1032,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if (
             resume is not None
             and not (run_options and run_options.model)
-            and not self._model_in_extra_args()
+            and not self.model_in_extra_args()
         ):
             from . import codex_reads
 
@@ -1162,7 +1162,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
         ]
 
-    def _model_in_extra_args(self) -> bool:
+    def model_in_extra_args(self) -> bool:
         """shortcut: a config read can't apply these (a profile can name its
         own model, DEC-19); show no model rather than a wrong one."""
         return any(
@@ -1177,7 +1177,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     def _codex_config_model(self) -> str | None:
         """#1360: the model Codex runs with no chat override, from the cached
         config/read + model/list for this run's cwd. Peek only."""
-        if self._model_in_extra_args():
+        if self.model_in_extra_args():
             return None
         from . import codex_reads
 

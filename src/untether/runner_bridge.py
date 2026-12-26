@@ -7540,12 +7540,15 @@ class FollowupTurnRouter:
         deliver_cancelled: Callable[[_TurnCtx], Awaitable[None]] | None = None,
         on_turn_started: Callable[[], None] | None = None,
         discard_progress: Callable[[_TurnCtx], Awaitable[None]] | None = None,
+        on_turn_opened: Callable[[_TurnCtx], None] | None = None,
     ) -> None:
         self._new_tracker = new_tracker
         # Re-reads ``[progress]`` so a hot-reloaded toggle reaches turns of
         # a live session, not only the next spawned run (rc15 integration
         # finding: ``show_context_usage = false`` was ignored by follow-ups).
         self._on_turn_started = on_turn_started
+        # Sees the turn as soon as it is open, before any Telegram wait.
+        self._on_turn_opened = on_turn_opened
         self._create_progress = create_progress
         self._close_progress = close_progress
         self._deliver = deliver
@@ -7629,6 +7632,8 @@ class FollowupTurnRouter:
         self.current = ctx
         self.last_reply_to = ctx.reply_to
         self._turn_anchors[ctx.turn] = ctx.reply_to
+        if self._on_turn_opened is not None:
+            self._on_turn_opened(ctx)
         if self._tg is not None:
             self._tg.start_soon(self._lazy_progress, ctx)
         return ctx
@@ -10095,6 +10100,18 @@ async def handle_message(
         tracker.resume = progress_tracker.resume
         return tracker
 
+    def _register_turn_card(ctx: _TurnCtx) -> None:
+        """Replies, /cancel and the cancel button on this turn's message reach
+        the live run. A follow-up's "⏳ queued" card counts from the turn's
+        start: the scheduler has let go of it, and its first edit can wait on
+        Telegram's pacing. ``_close_turn_progress`` takes it out again."""
+        if (
+            ctx.progress_ref is not None
+            and running_task is not None
+            and running_tasks is not None
+        ):
+            running_tasks[ctx.progress_ref] = running_task
+
     async def _create_turn_progress(ctx: _TurnCtx) -> None:
         st = await send_initial_progress(
             cfg,
@@ -10136,7 +10153,11 @@ async def handle_message(
         if running_task is not None:
             turn_edits.cancel_event = running_task.cancel_requested
         ctx.edits = turn_edits
+        if ctx.progress_ref is not None and running_tasks is not None:
+            # The edit may have failed over to a new message.
+            running_tasks.pop(ctx.progress_ref, None)
         ctx.progress_ref = st.ref
+        _register_turn_card(ctx)
         scope = anyio.CancelScope()
         ctx.edits_scope = scope
 
@@ -10149,9 +10170,6 @@ async def handle_message(
 
         if turn_task_group["tg"] is not None:
             turn_task_group["tg"].start_soon(_run_turn_edits)
-        if running_task is not None and running_tasks is not None:
-            # Replies / /cancel on this turn's messages reach the live run.
-            running_tasks[st.ref] = running_task
 
     async def _close_turn_progress(ctx: _TurnCtx) -> None:
         if ctx.edits is not None:
@@ -10356,6 +10374,7 @@ async def handle_message(
         new_tracker=_new_turn_tracker,
         create_progress=_create_turn_progress,
         close_progress=_close_turn_progress,
+        on_turn_opened=_register_turn_card,
         discard_progress=_discard_turn_progress,
         deliver=_deliver_turn,
         default_reply_to=user_ref,

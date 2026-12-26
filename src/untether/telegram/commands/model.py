@@ -81,7 +81,24 @@ _NEW_SESSION_HINT = "If you want a clean start on the new model, run `/new`."
 _KEEPS_RESUMED_MODEL = frozenset({"claude", "pi"})
 
 
-def _after_clear_line(engine: str, remaining: tuple[str, str] | None) -> str:
+def _uses_codex_config_model(cfg: TelegramBridgeConfig, engine: str) -> bool:
+    """#1747 / #1369: with no override, a resumed Codex thread runs on the
+    model in Codex's own config, on both transports. Not with a ``--model`` or
+    ``--profile`` in ``extra_args``, which Untether leaves alone."""
+    from ...runners.codex import CodexRunner
+
+    try:
+        runner = cfg.runtime.resolve_runner(
+            resume_token=None, engine_override=engine
+        ).runner
+    except Exception:  # noqa: BLE001 — a reply line must never break /model
+        return False
+    return isinstance(runner, CodexRunner) and not runner.model_in_extra_args()
+
+
+def _after_clear_line(
+    engine: str, remaining: tuple[str, str] | None, *, codex_config: bool = False
+) -> str:
     """#998: what the next run gets. Every runner passes a model it knows on
     resumed runs too; with none, the engine decides and a resumed session can
     keep the cleared model (Claude Code 2.1.296 and Pi 0.78.0 do), so the
@@ -93,8 +110,14 @@ def _after_clear_line(engine: str, remaining: tuple[str, str] | None) -> str:
             f"`{redact_url_secrets(model)}`.\n"
             f"{_NEW_SESSION_HINT}"
         )
-    # #1445: Claude Code and Pi keep it for sure; Codex resumes on its own
-    # configured model, and other engines aren't documented.
+    if codex_config:
+        return (
+            f"Untether no longer chooses a model for `{engine}`. From the next run "
+            "Codex uses the model in its own config, in this session too. If its "
+            "config sets none, run `/new` to go back to Codex's default."
+        )
+    # #1445: Claude Code and Pi keep it for sure; other engines aren't
+    # documented.
     stays = "stays" if engine in _KEEPS_RESUMED_MODEL else "may stay"
     return (
         f"Untether no longer chooses a model for `{engine}`, and a resumed "
@@ -325,7 +348,11 @@ async def _handle_model_command(
         await reply(
             text=(
                 f"{scope} model override **cleared** for `{engine}`.\n"
-                f"{_after_clear_line(engine, remaining)}"
+                + _after_clear_line(
+                    engine,
+                    remaining,
+                    codex_config=_uses_codex_config_model(cfg, engine),
+                )
             )
         )
         return
