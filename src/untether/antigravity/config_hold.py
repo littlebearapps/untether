@@ -27,6 +27,8 @@ from ..scheduler import JobHold
 from ..utils import antigravity_scan
 from ..utils.paths import get_run_channel_id
 
+type Place = tuple[object, object]  # chat id, thread id
+
 
 @dataclass(slots=True)
 class _Change:
@@ -38,9 +40,10 @@ class _Change:
     # A run that found it ended without telling anyone: a held card has to.
     unseen: bool = False
     chats: set[int | None] = field(default_factory=set)  # of the runs above
-    ended_at: float = math.inf  # when the last such run did
     # Set while a notice of its own is being sent.
     announcing: anyio.Event | None = None
+    # Where that notice is, and the ``found_at`` it covers.
+    noticed: tuple[Place, float] | None = None
     # When the last of those finals, or that card, was out.
     told_at: float = math.inf
     # Someone let a queue go on after it, so a later change stands alone.
@@ -66,7 +69,6 @@ def run_ended(token: Token[object | None]) -> None:
         if run in change.untold:
             change.untold.discard(run)
             change.unseen = True
-            change.ended_at = time.monotonic()
     _RUN.reset(token)
 
 
@@ -154,9 +156,9 @@ def _what(change: _Change) -> str:
     return ", and ".join(parts)
 
 
-def notice_for(root: str) -> tuple[str, Callable[[bool], None]]:
+def notice_for(root: str, place: Place) -> tuple[str, Callable[[bool], None]]:
     """Markdown naming the unannounced change, and what to call once it is in
-    the chat (True) or couldn't be sent (False). Until then nobody else
+    the chat, at *place* (True), or couldn't be sent (False). Until then nobody else
     announces it."""
     change = _CHANGES[root]
     found_at = change.found_at
@@ -167,11 +169,8 @@ def notice_for(root: str) -> tuple[str, Callable[[bool], None]]:
             return
         change.announcing = None
         if delivered and change.found_at == found_at:
+            change.noticed = place, found_at
             _card_shown(change)
-            if change.told_at < math.inf:
-                # A message sent since the run ended isn't held as well: like
-                # any run after the notice, it starts with the change named.
-                change.told_at = change.ended_at
         event.set()
 
     text = (
@@ -181,11 +180,16 @@ def notice_for(root: str) -> tuple[str, Callable[[bool], None]]:
     return text, settle
 
 
-def hold_for(root: str) -> JobHold | None:
+def hold_for(root: str, place: Place | None = None) -> JobHold | None:
+    """``place``: where its card goes. A message sent before the notice there
+    was read is still held, but its card needn't list the files again."""
     change = _CHANGES.get(root)
     if change is None:
         return None
-    hold = _hold(change.found_at, change.told_at, _what(change))
+    what = _what(change)
+    if change.noticed == (place, change.found_at):
+        what = "agy's config changed (see the ⚠️ message about it here)"
+    hold = _hold(change.found_at, change.told_at, what)
 
     def acknowledge() -> None:
         if change.found_at == hold.since:

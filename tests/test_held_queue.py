@@ -401,10 +401,11 @@ async def test_told_once_when_the_cancelled_run_came_from_the_queue(chat: Any) -
 
 @pytest.mark.parametrize("new", [False, True])
 @pytest.mark.parametrize("arrives", [True, False])
-async def test_a_message_sent_while_the_notice_goes_out_is_told_once(
+async def test_a_message_sent_while_the_notice_goes_out(
     chat: Any, monkeypatch: pytest.MonkeyPatch, new: bool, arrives: bool
 ) -> None:
-    """agy starts only once the change has been named, and it's named once."""
+    """agy starts only once the change has been named, and the files are listed
+    once. The message waits for someone; a run after /new can't be held."""
     send = chat.transport.send
     sending, go = anyio.Event(), anyio.Event()
     tries: list[bool] = []
@@ -435,19 +436,79 @@ async def test_a_message_sent_while_the_notice_goes_out_is_told_once(
             json.loads(chat.record.read_text()).get("stdin", "")
         )
         go.set()
-        if arrives or new:
+        if new:
             await chat.until(lambda: "TWO" in chat.starts)
+            return
+        await chat.held()  # sent before anyone could read the notice
+        (card,) = chat.held_cards()
+        assert (".agents/hooks.json" in card["message"].text) is not arrives
+        assert ("see the ⚠️ message" in card["message"].text) is arrives
+        if arrives:
+            yield chat.msg("THREE", 14)  # a later message releases it
         else:
-            await chat.held()
+            yield chat.tap_run(card)
+        await chat.until(lambda: "TWO" in chat.starts)
 
     await chat.drive(
         script, mode="workspace", warm=chat.warm, queue_two=False, settle_s=0.1
     )
-    told = len(_notices(chat.transport)) + len(chat.held_cards())
-    assert told == 1
-    # A failed notice is still owed: the held card, or a second try.
-    assert len(chat.held_cards()) == (0 if arrives or new else 1)
+    assert len(chat.held_cards()) == (0 if new else 1)
+    # The files are named once: by the notice, or a second try after /new, or
+    # by the held card.
+    assert len(_notices(chat.transport)) == (1 if arrives or new else 0)
     assert len(tries) == (2 if new and not arrives else 1)
+
+
+async def test_the_notices_delivery_decides_which_messages_are_held() -> None:
+    """Received just before it: held, with a short card. Just after: runs."""
+    run = config_hold.run_started()
+    config_hold.note_change("/p", ["a"])
+    config_hold.run_ended(run)
+    before = time.monotonic()
+    await anyio.sleep(0.002)
+    await held_jobs.announce_changes(
+        FakeTransport(), ["/p"], chat_id=CHAT, thread_id=None
+    )
+    await anyio.sleep(0.002)
+    after = time.monotonic()
+    ran_in: dict[str, list[str]] = {}
+    for name, received_at in (("before", before), ("after", after)):
+
+        async def body(
+            s: ThreadScheduler,
+            _ran: list[str],
+            shown: list[tuple],
+            at: float = received_at,
+            held: bool = name == "before",
+        ) -> None:
+            await s.enqueue_resume(CHAT, 1, "m", TOKEN, received_at=at)
+            await anyio.sleep(0.02)
+            assert bool(shown) is held
+            if held:
+                assert "see the ⚠️ message" in shown[0][1] and "`a`" not in shown[0][1]
+
+        ran_in[name] = await _scheduler(
+            body, lambda _job: config_hold.hold_for("/p", (CHAT, None))
+        )
+    assert ran_in == {"before": [], "after": ["m"]}
+
+
+async def test_the_short_card_only_stands_where_the_notice_is() -> None:
+    """Another chat or topic, or a change found since, gets the file names."""
+    config_hold.note_change("/p", ["a"])
+    _text, settle = config_hold.notice_for("/p", (CHAT, 7))
+    settle(True)
+
+    def note(place: Any) -> str:
+        hold = config_hold.hold_for("/p", place)
+        assert hold is not None
+        return hold.note
+
+    assert "`a`" not in note((CHAT, 7))
+    for place in ((CHAT, 8), (CHAT + 1, 7), None):
+        assert "`a`" in note(place)
+    config_hold.note_change("/p", ["b"])
+    assert "`a`, `b`" in note((CHAT, 7))
 
 
 async def test_a_notice_cut_short_is_still_owed() -> None:
@@ -473,7 +534,7 @@ async def test_a_change_found_while_the_notice_goes_out_is_still_owed() -> None:
     run = config_hold.run_started()
     config_hold.note_change("/p", ["a"])
     config_hold.run_ended(run)
-    _text, settle = config_hold.notice_for("/p")
+    _text, settle = config_hold.notice_for("/p", (CHAT, None))
     assert config_hold.unannounced() == []  # on its way: nobody else sends it
     run = config_hold.run_started()
     config_hold.note_change("/p", ["b"])

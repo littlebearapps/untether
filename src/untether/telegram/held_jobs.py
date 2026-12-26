@@ -52,7 +52,7 @@ async def hold_for_job(job: ThreadJob, *, cwd_for: CwdFor) -> JobHold | None:
         await config_hold.notice_settled(None)
         return config_hold.hold_unknown()
     await config_hold.notice_settled(root)
-    return config_hold.hold_for(root)
+    return config_hold.hold_for(root, (job.chat_id, job.thread_id))
 
 
 async def announce_changes(
@@ -60,7 +60,7 @@ async def announce_changes(
 ) -> None:
     """#1803: one message per project whose config a run changed without an
     answer to say so (a cancelled run)."""
-    notices = [config_hold.notice_for(root) for root in roots]
+    notices = [config_hold.notice_for(root, (chat_id, thread_id)) for root in roots]
     try:
         for note, settle in notices:
             text, entities = render_markdown(note)
