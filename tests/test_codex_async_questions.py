@@ -20,13 +20,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 from structlog.testing import capture_logs
 
 from tests import test_codex_app_server_runner as _rt
 from tests.test_antigravity_plan import _ctx, _Executor
 from tests.test_codex_app_server_runner import THREAD, Fake, _completed, _run, _runner
-from untether.model import ResumeToken
+from untether.model import ActionEvent, ResumeToken
 from untether.runner import RETIRED_CARDS_KEY, review_card
 from untether.runners import codex_app_server as gate
 from untether.runners.run_options import EngineRunOptions
@@ -101,6 +102,101 @@ def test_schema_reads_delivery_and_questions() -> None:
     assert isinstance(item, cas.AgentMessageItem)
     assert item.delivery == "async"
     assert item.questions == _QUESTIONS
+
+
+@pytest.mark.anyio
+async def test_question_arriving_during_a_repaint_retires_if_it_lands_late(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_exec_bridge import FakeTransport, _KeyboardPresenter, _make_edits
+
+    runner = _rt._bare_runner()
+    state = _rt._app_state(runner)
+    transport = FakeTransport()
+    edits = _make_edits(transport, _KeyboardPresenter())
+
+    async def during_debounce(delay: float) -> None:
+        item = _async_item([{"title": "🌏" * 3000}])
+        for event in _rt._translate(runner, state, **item):
+            await edits.on_event(event)
+        edits.signal_send.close()
+
+    async def late_send(**kwargs: Any) -> Any:
+        await edits.stop_repaints()
+        return await FakeTransport.send(transport, **kwargs)
+
+    edits._sleep = during_debounce
+    edits._has_rendered = True
+    edits._min_render_interval = 1.0
+    monkeypatch.setattr(transport, "send", late_send)
+    for event in _rt._translate(runner, state, **_rt._cmd_started()):
+        await edits.on_event(event)
+    with anyio.fail_after(3):
+        await edits.run()
+    (push,) = transport.send_calls
+    assert push["ref"] in transport.delete_calls
+    text = push["message"].text
+    assert "/steer" in text
+    assert len(text.encode("utf-16-le")) <= 4096 * 2
+
+
+@pytest.mark.anyio
+async def test_question_shown_while_codex_waits_for_a_steer(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    from tests.test_exec_bridge import FakeTransport, _KeyboardPresenter, _make_edits
+    from untether.runners.run_options import apply_run_options
+
+    fake = Fake(
+        tmp_path,
+        hold_turn=True,
+        notifications=[_async_item(), _async_item(), _rt._cmd_started()],
+        complete_after_steer=True,
+    )
+    pushed = anyio.Event()
+
+    class QuestionTransport(FakeTransport):
+        async def send(self, **kwargs: Any) -> Any:
+            ref = await super().send(**kwargs)
+            pushed.set()
+            return ref
+
+    transport = QuestionTransport()
+    edits = _make_edits(transport, _KeyboardPresenter())
+    events: list[Any] = []
+    outcomes: list[str] = []
+    shown_before_answer = False
+
+    async def answer() -> None:
+        outcomes.append(
+            await gate.STEER_BACKEND.steer(THREAD, "Python", command_uuid="u1")
+        )
+
+    with apply_run_options(_PLAN), anyio.fail_after(15):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(edits.run)
+            async for evt in _runner(fake).run("hello", _RESUME):
+                events.append(evt)
+                await edits.on_event(evt)
+                if _rt._command_started(evt):
+                    # Always release the waiting subprocess, even on a missing push.
+                    with anyio.move_on_after(3):
+                        await pushed.wait()
+                    shown_before_answer = pushed.is_set()
+                    tg.start_soon(answer)
+            edits.signal_send.close()
+
+    assert shown_before_answer
+    (push,) = transport.send_calls
+    assert _TITLE in push["message"].text
+    assert "Python" in push["message"].text and "/steer" in push["message"].text
+    assert push["options"].notify
+    assert outcomes == ["steered"]
+    done = _completed(events)
+    assert done.answer.count(_TITLE) == 1
+    assert review_card(done.usage) is not None
+    await edits.delete_ephemeral()
+    assert push["ref"] in transport.delete_calls
 
 
 @pytest.mark.anyio
@@ -240,7 +336,13 @@ async def test_free_text_or_several_questions_no_card(
 async def test_no_card_when_nobody_can_tap_or_ask_off(
     tmp_path: Path, project: Path, gate_calls: list[str], options: EngineRunOptions
 ) -> None:
-    done = await _ask_run(tmp_path, options=options)
+    fake = Fake(tmp_path, notifications=[_async_item()])
+    events = await _run(_runner(fake), options=options)
+    done = _completed(events)
+    assert not any(
+        isinstance(e, ActionEvent) and e.action.detail.get("async_question")
+        for e in events
+    )
     assert review_card(done.usage) is None
     assert _TITLE in done.answer
 
