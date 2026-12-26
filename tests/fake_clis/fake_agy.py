@@ -280,7 +280,8 @@ def _warm(argv: list[str], lines: list[str]) -> int:
             return 0
         received += line
         _record(argv, received)
-        _play(segment)
+        if rc := _play(segment):
+            return rc  # agy gave up, stdin still open
     while line := sys.stdin.readline():  # unscripted turns: recorded only
         received += line
         _record(argv, received)

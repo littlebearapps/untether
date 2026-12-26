@@ -248,6 +248,7 @@ async def test_ask_question_card_and_typed_answer(harness: Harness) -> None:
             row[0]["text"] for row in card.action.detail["inline_keyboard"]["buttons"]
         ]
         assert labels == ["red", "green", "blue", "Other (type reply)"]
+        assert card.action.detail["wait_s"] == 60  # #1831: the reminder's deadline
         # The registry knows it: stall/watchdog probes and typed replies.
         assert pending_control_requests_for_session(harness.gate.session_key) >= 1
         assert get_pending_ask_request(channel_id=CHAT) == (

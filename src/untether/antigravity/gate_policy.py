@@ -274,6 +274,11 @@ _LABELS: dict[str, str] = {
     "write_file": "write a file",
     "edit_file": "edit a file",
     "sed_file": "edit a file (sed)",
+    "read_file": "read a file",
+    "view_file": "read a file",
+    "list_dir": "list a folder",
+    "find_by_name": "find files",
+    "grep_search": "search in files",
     "notebook_edit": "edit a notebook",
 }
 

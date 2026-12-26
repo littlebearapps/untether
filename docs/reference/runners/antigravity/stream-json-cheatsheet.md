@@ -203,6 +203,12 @@ A turn that stopped at a blocked tool is still `SUCCESS`, with an empty `respons
 `denied_actions[].action` values seen or documented: `command`, `unsandboxed`, `mcp`, `read_url`, `execute_url`,
 `read_file`, `write_file`.
 
+In agy 1.6.3 and 1.6.4 the first blocked step of a turn, file or shell, ends `ERROR` with a
+`permission check failed for …` message (a second one called in parallel still ends `DONE` with no output). `denied_actions` covers the whole agy process and lists each
+action once: with live sessions on, every later `result` repeats it, whether or not that turn was blocked. Untether
+reports a repeated action only when the turn has a blocked step of its own
+([#1766](https://github.com/littlebearapps/untether/issues/1766)).
+
 A background task the model stops with `manage_task` ([#1062](https://github.com/littlebearapps/untether/issues/1062), agy 1.3.3 and 1.3.4): the command's step ends
 `DONE` with an error, then the kill step names the task by step index. agy prints the step's `DONE` only when the
 kill lands (both lines arrive together), so with a short `WaitMsBeforeAsync` the gap can be under 5 s; 1.3.4 follows
@@ -218,6 +224,9 @@ Cancelled (SIGINT or SIGTERM): the open step never closes, and the result is
 ```json
 {"event":"result","result":{"conversation_id":"f40d…","status":"ERROR","response":"","error":"interrupted","duration_seconds":11.9,"num_turns":1,"usage":{"input_tokens":13082,"output_tokens":273,"thinking_tokens":179,"cache_read_tokens":0,"total_tokens":13355}}}
 ```
+
+The prompt stays in the conversation. If no `agent_response` or `tool` step came after its `user_input`, the next turn
+carries it out ([#1841](https://github.com/littlebearapps/untether/issues/1841)).
 
 Cancelled while agy holds its answer for a background command ([#1061](https://github.com/littlebearapps/untether/issues/1061), agy 1.3.3): nothing was printed
 after the command's `ACTIVE` step, and `response` is still `""` although `usage` counts the model call that wrote

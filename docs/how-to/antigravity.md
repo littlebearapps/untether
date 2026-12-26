@@ -19,7 +19,7 @@ flags and sessions, and a Gemini CLI setup doesn't carry over.
 | Permission modes | Workspace (default), Plan first, Ask me, Full access. Full access applies only when you choose it (in `/config`, `[antigravity] permission_mode` or a cron's own setting) |
 | Approval buttons (Ask me), question buttons, `/steer` | Yes, with [Untether's agy plugin](#telegram-questions-and-steer) installed on the host |
 | `/usage` | agy's quota groups and AI credits, at no token cost |
-| `/compact` | agy 1.3.5 to 1.5.18 only: agy's own compaction of the chat's conversation. From agy 1.5.25 on (1.6.2 included) agy doesn't offer it headless, so Untether says so and starts nothing ([what to do instead](#compact-the-conversation)). No other agy slash command is passed through |
+| `/compact` | agy 1.3.5 to 1.5.18 only: agy's own compaction of the chat's conversation. From agy 1.5.25 on (1.6.4 included) agy doesn't offer it headless, so Untether says so and starts nothing ([what to do instead](#compact-the-conversation)). No other agy slash command is passed through |
 | Cost | Tokens only, no dollar figure, so `[cost_budget]` never trips |
 | Live sessions | Opt-in (`live_sessions = true`, off by default): Workspace and Full access chats keep agy running between messages. See [Live sessions](#live-sessions) |
 
@@ -27,11 +27,11 @@ flags and sessions, and a Gemini CLI setup doesn't carry over.
 
 You need:
 
-- **agy 1.3.1 or newer** on the machine that runs Untether (tested on 1.6.2). An older agy is refused before
+- **agy 1.3.1 or newer** on the machine that runs Untether (tested on 1.6.4). An older agy is refused before
   anything starts. agy updates itself; `agy update` forces it.
 - **agy signed in** on that machine. Untether never signs in for you.
 - **A project** for the chat. Antigravity edits files where it runs, so Untether won't run it in a chat with no
-  project bound.
+  project bound. A cron or webhook needs its own `project = "…"`, even when its chat has one.
 - **Optional: Untether's agy plugin**, for approval buttons (Ask me), question buttons and `/steer`. Install it on
   the host with `untether agy-gate install` once agy is signed in; see
   [Telegram questions and steer](#telegram-questions-and-steer).
@@ -122,7 +122,7 @@ When agy finishes, the final message carries the answer, a footer and the resume
   and starts nothing. See [Cross-environment resume](cross-environment-resume.md).
 
 agy sends one answer per run. If it started a background command or a timer, it holds the answer until that
-finishes (up to 30 minutes) and the progress message shows `⏳ Antigravity is waiting for 1 background task …`.
+finishes and the progress message shows `⏳ Antigravity is waiting for 1 background task …`.
 That isn't a stall.
 
 **Background work.** Commands still running in the background, timers and subagents are listed in a
@@ -136,13 +136,14 @@ check for it and stop it yourself when you're done. Details:
 <!-- <img src="../assets/screenshots/antigravity-background-block.jpg" alt="Antigravity progress message with a background block listing a running command and a subagent" width="360" loading="lazy" /> -->
 
 **An answer held for background work.** Nothing of the held answer shows until the background work has finished, so
-the block ends with `agy sends its answer when this work finishes (up to 30 min)`. If you `/cancel` during that
+the block ends with `agy sends its answer when this work finishes`. If you `/cancel` during that
 wait, agy doesn't hand over the answer it was holding; the cancelled message says so. The conversation keeps it,
 though: send a message such as "repeat your last answer" to see it.
 
 **After `/cancel`.** The output of a turn you cancelled can appear at the start of agy's next reply in the same
 conversation. That is how agy behaves (seen on agy 1.3.3), not something Untether adds; send `/new` if you want a
-clean start.
+clean start. If you cancel before agy has started answering, Untether tells agy with your next message not to carry out the
+cancelled one ([#1841](https://github.com/littlebearapps/untether/issues/1841)). If you want it after all, ask again.
 
 <!-- TODO: capture screenshot: antigravity-workspace-final — final message of a Workspace run with the model · effort · workspace footer and the agy resume line -->
 <!-- <img src="../assets/screenshots/antigravity-workspace-final.jpg" alt="Antigravity final message with footer and agy --conversation resume line" width="360" loading="lazy" /> -->
@@ -370,7 +371,8 @@ If a saved level isn't one the model accepts, the run drops it and shows
 
 **Context use.** With a model set for the chat, the first line of a progress message and answer can end with
 `~3% ctx`: the tokens the model last read, as a share of the context window Google publishes for that model. It
-is an estimate. agy doesn't report a window, and it compacts a conversation on its own schedule, so a low figure
+is an estimate, and a deliberately cautious one for Gemini Neon, Helium and Orchestrator: Google's Antigravity page says
+up to 512K tokens, agy's own status line about 1M, and Untether uses 512K. agy doesn't report a window, and it compacts a conversation on its own schedule, so a low figure
 doesn't mean compaction is far off ([`/compact`](#compact-the-conversation) compacts on demand). After a compaction,
 yours or agy's own, a count follows in brackets: `~5% ctx (1)`, or `🗜️ 1` with no model set. The count stays with
 the conversation and starts again after `/new`.
@@ -390,7 +392,7 @@ still reaches the model as text) and answers
 so there is no token figure: the `~N% ctx` on your next message shows the drop. `/compact <message>` compacts and
 then answers the message, under a `🗜️ Context compacted.` line.
 
-- agy 1.5.25 and later (checked up to 1.6.2) don't offer `/compact` headless. Untether checks first, at no token
+- agy 1.5.25 and later (checked up to 1.6.4) don't offer `/compact` headless. Untether checks first, at no token
   cost, and if it isn't offered replies `Compaction isn't available: …`, starts nothing and keeps the conversation.
   What you can do instead, all native to agy:
   - nothing: agy still compacts long conversations on its own, and each compaction is counted in the status line

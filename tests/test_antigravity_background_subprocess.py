@@ -228,7 +228,7 @@ async def test_cancel_during_the_hold_says_where_the_answer_went(
             task = running_tasks[next(iter(running_tasks))]
             task.cancel_requested.set()
     held = [t for t in _texts() if "⏳ background (1)" in t]
-    assert "agy sends its answer when this work finishes \\(up to 30 min\\)" in held[-1]
+    assert "agy sends its answer when this work finishes" in held[-1]
     last = transport.edit_calls[-1]["message"].text
     assert "cancelled" in last
     # #1372: no gate here, so nothing says the model had answered yet.

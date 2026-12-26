@@ -494,8 +494,8 @@ def _uninstall_via_agy(agy_cmd: str, state: InstallState) -> None:
             + (result.stdout + result.stderr).strip()[:2000]
         )
     if os.path.lexists(state.path):
-        # A folder agy doesn't list (dropped in by hand): agy's uninstall is
-        # a no-op for it. Only reached for our own folder or with --force.
+        # Older agy left a folder it doesn't list (dropped in by hand); 1.6.4
+        # removes it itself (#1751). Only our own folder, or with --force.
         if state.path.is_symlink():
             state.path.unlink()
         else:

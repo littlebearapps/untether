@@ -468,6 +468,9 @@ def test_read_card_says_why_1083(root: Path, tmp_path: Path) -> None:
     assert verdict.why == "outside"
     head = gate_policy.card_title("view_file", args, verdict, root=root)
     assert head.splitlines()[0].endswith("(outside this project)")
+    # #1831: plain words, not "tool view_file".
+    for tool in gate_policy.READ_TOOLS:
+        assert not gate_policy.tool_label(tool, args).startswith("tool ")
     # A tool that names no path keeps a plain title.
     shell = gate_policy.card_title(
         "run_command", {"CommandLine": "ls"}, gate_policy.Verdict(False), root=root
