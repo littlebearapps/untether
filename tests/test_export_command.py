@@ -415,6 +415,33 @@ def test_trim_evicts_least_recently_active(clock: _Clock) -> None:
     assert (CHAT_A, "s1") not in _SESSION_HISTORY
 
 
+def _start(session_id: str, chat: int, engine: str = "claude") -> None:
+    record_session_event(
+        session_id, {"type": "started", "engine": engine}, channel_id=chat
+    )
+
+
+def test_1789_busy_chats_keep_a_quiet_chats_latest_sessions(clock: _Clock) -> None:
+    _start("old", CHAT_A)
+    _start("quiet-claude", CHAT_A)
+    _start("quiet-codex", CHAT_A, "codex")
+    for i in range(60):
+        _start(f"busy{i}", CHAT_B)
+    assert len(_SESSION_HISTORY) == 20
+    for engine in ("claude", "codex"):  # /usage asks per engine
+        latest = latest_session_for_chat(CHAT_A, engine=engine)
+        assert latest is not None and latest.session_id == f"quiet-{engine}"
+    assert (CHAT_A, "old") not in _SESSION_HISTORY
+
+
+def test_1789_kept_sessions_are_capped(clock: _Clock) -> None:
+    for chat in range(1, 131):
+        _start("s", chat)
+    assert len(_SESSION_HISTORY) == 100
+    assert latest_session_for_chat(30) is None
+    assert latest_session_for_chat(31) is not None
+
+
 def test_export_usage_header_names_its_scope() -> None:
     """rc15 integration finding: the header showed the last run's cost under a
     transcript of every run; it now says which figure it is."""

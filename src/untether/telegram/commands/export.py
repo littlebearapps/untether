@@ -24,10 +24,30 @@ logger = get_logger(__name__)
 # Store recent completed events for export
 # Keyed by (channel_id, session_id) -> (last_activity_ts, events_list, usage_dict)
 # #417: the timestamp is refreshed on every event/usage record, so "latest"
-# means most recently *active* and trimming is LRU by activity.
+# means most recently *active* and trimming is LRU by activity (_trim_sessions).
 _SessionKey = tuple[ChannelId, str]
 _SESSION_HISTORY: dict[_SessionKey, tuple[float, list[dict], dict | None]] = {}
 _MAX_SESSIONS = 20
+# #1789: past _MAX_SESSIONS each chat keeps its latest session per engine, so
+# busy chats can't push out a quiet one's. This caps those too.
+_MAX_KEPT_SESSIONS = 100
+
+
+def _trim_sessions() -> None:
+    if len(_SESSION_HISTORY) <= _MAX_SESSIONS:
+        return
+    by_age = sorted(_SESSION_HISTORY, key=lambda k: _SESSION_HISTORY[k][0])
+    latest = {
+        (key[0], _session_engine(_SESSION_HISTORY[key][1])): key for key in by_age
+    }
+    kept = set(latest.values())
+    oldest = next((key for key in by_age if key not in kept), None)
+    if oldest is None:
+        if len(by_age) <= _MAX_KEPT_SESSIONS:
+            return
+        oldest = by_age[0]
+    del _SESSION_HISTORY[oldest]
+    logger.info("export.session.trimmed", total_sessions=len(_SESSION_HISTORY))
 
 
 def record_session_event(
@@ -39,15 +59,11 @@ def record_session_event(
     if entry is None:
         logger.debug("export.session.new", session_id=session_id, channel_id=channel_id)
         _SESSION_HISTORY[key] = (time.time(), [event], None)
+        _trim_sessions()
     else:
         _ts, events, usage = entry
         events.append(event)
         _SESSION_HISTORY[key] = (time.time(), events, usage)
-    # Trim old sessions
-    if len(_SESSION_HISTORY) > _MAX_SESSIONS:
-        oldest_key = min(_SESSION_HISTORY, key=lambda k: _SESSION_HISTORY[k][0])
-        _SESSION_HISTORY.pop(oldest_key, None)
-        logger.info("export.session.trimmed", total_sessions=len(_SESSION_HISTORY))
 
 
 def record_session_usage(
