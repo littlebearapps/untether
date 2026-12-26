@@ -40,7 +40,11 @@ from ..interactive.registry import _REQUEST_TO_INPUT, Decision
 from ..logging import get_logger
 from ..markdown import inline_code, utf16_len
 from ..schemas import codex_app_server as cas
-from ..utils.error_display import redact_error_secrets, redact_url_secrets
+from ..utils.error_display import (
+    redact_error_secrets,
+    redact_marked_up_secrets,
+    redact_url_secrets,
+)
 from ..utils.paths import relativize_path
 from .codex_rpc import CodexRpcClosed, CodexRpcPeer, CodexRpcWriteTimeout
 
@@ -608,7 +612,9 @@ def review_row(phase: str, params: dict[str, Any]) -> tuple[str, str, bool, bool
     title = f"{_SHIELD} {verb} {what}"
     rationale = review.get("rationale")
     if not ok and isinstance(rationale, str) and rationale:
-        title += f": {escape_markdown(_short(redact_error_secrets(rationale), 200))}"
+        title += (
+            f": {escape_markdown(_short(redact_marked_up_secrets(rationale), 200))}"
+        )
     return row_id, title, ok, warn
 
 

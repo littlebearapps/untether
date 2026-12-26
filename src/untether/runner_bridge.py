@@ -98,7 +98,11 @@ from .transport import (
     message_kind,
 )
 from .utils import engine_argv
-from .utils.error_display import redact_error_secrets, redact_url_secrets
+from .utils.error_display import (
+    redact_error_secrets,
+    redact_marked_up_secrets,
+    redact_url_secrets,
+)
 
 logger = get_logger(__name__)
 
@@ -4967,12 +4971,12 @@ class ProgressEdits:
         if match is None:
             return None
         title = _ASK_TITLE_PREFIX_RE.sub(
-            "", _trim_line(redact_error_secrets(match.title or ""), 400)
+            "", _trim_line(redact_marked_up_secrets(match.title or ""), 400)
         )
         text = _trim_line(title, 80)
         if not text:
             question = str(match.detail.get("ask_question") or "")
-            text = _trim_line(redact_error_secrets(question), 80)
+            text = _trim_line(redact_marked_up_secrets(question), 80)
         return text or None
 
     def _pending_request_info(self) -> _PendingRequestInfo | None:
@@ -5680,7 +5684,9 @@ class ProgressEdits:
                 name = first_line(title).partition(" - ")[2]
                 if name.startswith("tool: "):
                     name = escape_markdown(str(detail.get("tool_name") or ""))
-        name = markdown_to_plain(redact_error_secrets(" ".join(name.split())))
+        # Masked as sent too: Markdown can hide a secret from the patterns.
+        name = markdown_to_plain(redact_marked_up_secrets(" ".join(name.split())))
+        name = redact_error_secrets(" ".join(name.split()))
         return f"{base}: {_trim_line(name, 100)}" if name.strip() else base
 
     async def _notify_moved_approval(

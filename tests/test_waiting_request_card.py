@@ -282,3 +282,57 @@ def test_1816_the_push_names_the_request_and_masks_secrets() -> None:
     assert key[:20] not in push and "for prod?" in push and len(push) <= 130
     # A row with nothing to name keeps the plain text.
     assert _push(_started("r", "📋 Plan outline (see above)", [[]])) == base
+
+
+_VALUE = "hunter2-Zq81xW"
+_MARKED_UP = [
+    f"**password**: {_VALUE}",
+    f"**token:** {_VALUE}",
+    f"API\\_KEY={_VALUE}",
+    f"__secret__: {_VALUE}",
+    f"`api_key`: {_VALUE}",
+    f"pass**word**: {_VALUE}",
+    f"token`: {_VALUE}` and x`sk-ant-api03-{_VALUE * 3}`",
+]
+
+
+@pytest.mark.parametrize("text", _MARKED_UP)
+def test_1816_markdown_never_hides_a_secret_from_the_mask(text: str) -> None:
+    """In the push, the reminder's question and every card's reason line."""
+    from untether.interactive.preview import plain_reason
+    from untether.telegram.render import markdown_to_plain
+
+    question = _question("r", f"Rotate {text} on *prod* now?")
+    detail = {**question.action.detail, "ask_question": question.action.title}
+    question = replace(question, action=replace(question.action, detail=detail))
+    push = _push(question)
+    assert _VALUE not in push and "[secret]" in push
+    assert "Rotate" in push and "on prod now?" in push
+
+    assert _VALUE not in plain_reason(f"blocked: {text} was read")
+    card = _claude_card("r", command=COMMAND, reason=f"blocked: {text} was read")
+    assert _VALUE not in card.action.title and _VALUE not in str(card.action.detail)
+    assert "was read" in markdown_to_plain(card.action.title)
+    # The command itself is what Approve runs: shown as it is (#1774).
+    assert text in _claude_card("r", command=text).action.title
+
+
+def test_1816_a_long_key_across_the_cut_is_masked_first() -> None:
+    from untether.interactive.preview import plain_reason
+
+    key = "sk-ant-api03-" + "a1B2" * 40
+    question = _question("r", "x" * 70 + f" use {key} or not?")
+    detail = {**question.action.detail, "ask_question": "x"}
+    question = replace(question, action=replace(question.action, detail=detail))
+    push = _push(question)
+    assert "sk-ant" not in push and "a1B2" not in push and "[secret]" in push
+    reason = plain_reason("y" * 590 + f" {key} tail")
+    assert "sk-ant" not in reason and "a1B2" not in reason
+
+
+def test_1816_masking_keeps_ordinary_markup() -> None:
+    from untether.interactive.preview import plain_reason
+
+    assert (
+        plain_reason("rule `Bash(rm *)` in my_file") == "rule `Bash(rm *)` in my_file"
+    )

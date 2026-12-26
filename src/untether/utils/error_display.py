@@ -113,6 +113,26 @@ def redact_error_secrets(text: str) -> str:
     return redact_secrets(redact_url_secrets(text), marker=_SECRET_MARKER)
 
 
+# #1816: Markdown that hides a secret from the patterns: between its name and
+# its value (``**token:** x``, ``API\_KEY=x``), then anywhere in the name.
+_SEPARATOR_MARKUP_RE = re.compile(
+    r"[*`~_]+(?=\s*[:=])|(?<=[:=])[*`~_]+(?=\s)|\\(?=[!-/:-@\[-`{-~])"
+)
+_ANY_MARKUP_RE = re.compile(r"[*`~\\]")
+
+
+def redact_marked_up_secrets(text: str) -> str:
+    """``redact_error_secrets`` for free text that may hold Markdown. The
+    markup goes before the mask, not after: masked first, ``**token:** x``
+    reads ``**token:[secret] x`` and the value is never looked at again. It is
+    dropped only when a secret was behind it."""
+    for markup in (_SEPARATOR_MARKUP_RE, _ANY_MARKUP_RE):
+        masked = redact_error_secrets(text)
+        found = redact_error_secrets(markup.sub("", text))
+        text = masked if found == markup.sub("", masked) else found
+    return text
+
+
 # #1151: an engine's own error text (OpenCode ``error`` event, Codex
 # ``turn.failed`` / API-error JSON, a Claude error ``result``, Pi
 # ``errorMessage``) can quote a URL — a model id the user set, a provider's

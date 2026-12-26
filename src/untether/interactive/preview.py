@@ -12,7 +12,7 @@ from typing import Any
 
 from ..background_status import escape_markdown
 from ..markdown import backtick_fence, inline_code, visible_controls
-from ..utils.error_display import redact_error_secrets
+from ..utils.error_display import redact_marked_up_secrets
 
 _MAX_PREVIEW_LINES = 8
 _MAX_LINE_LEN = 60
@@ -138,7 +138,7 @@ _REASON_MAX = 600
 def plain_reason(text: str) -> str:
     """Why an engine asks (#1816), as plain text on one line: secrets masked
     before the cut, and a cut said out loud."""
-    text = visible_controls(redact_error_secrets(" ".join(text.split())))
+    text = visible_controls(redact_marked_up_secrets(" ".join(text.split())))
     shown = text[:_REASON_MAX]
     cut = len(text) - len(shown)
     return shown + (f"…({cut} more characters not shown)" if cut else "")
