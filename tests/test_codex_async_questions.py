@@ -105,8 +105,10 @@ def test_schema_reads_delivery_and_questions() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cancelled", [False, True])
 async def test_question_arriving_during_a_repaint_retires_if_it_lands_late(
     monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
 ) -> None:
     from tests.test_exec_bridge import FakeTransport, _KeyboardPresenter, _make_edits
 
@@ -122,7 +124,10 @@ async def test_question_arriving_during_a_repaint_retires_if_it_lands_late(
         edits.signal_send.close()
 
     async def late_send(**kwargs: Any) -> Any:
-        await edits.stop_repaints()
+        if cancelled:
+            await edits.delete_ephemeral()  # /cancel without a CompletedEvent
+        else:
+            await edits.stop_repaints()
         return await FakeTransport.send(transport, **kwargs)
 
     edits._sleep = during_debounce
@@ -138,6 +143,32 @@ async def test_question_arriving_during_a_repaint_retires_if_it_lands_late(
     text = push["message"].text
     assert "/steer" in text
     assert len(text.encode("utf-16-le")) <= 4096 * 2
+
+
+@pytest.mark.anyio
+async def test_long_first_turn_retires_questions_after_the_registry_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_exec_bridge import FakeTransport, _KeyboardPresenter, _make_edits
+    from untether import runner_bridge as bridge
+
+    transport = FakeTransport()
+    edits = _make_edits(transport, _KeyboardPresenter())
+    assert edits.progress_ref is not None
+    anchor = edits.progress_ref.message_id
+    await edits._push_async_question("Which language?")
+    await edits._push_async_question("Which version?")
+    # Age only this turn's notes. A live session keeps running past its first turn.
+    key = (edits.channel_id, anchor)
+    monkeypatch.setitem(
+        bridge._EPHEMERAL_MSGS_TS, key, -bridge._REGISTRY_TTL_SECONDS - 1
+    )
+    bridge.sweep_stale_registries()
+    await edits.delete_notes(anchor)
+    assert transport.delete_calls == [call["ref"] for call in transport.send_calls]
+    assert len(transport.delete_calls) == 2
+    await edits.delete_ephemeral()
+    assert len(transport.delete_calls) == 2
 
 
 @pytest.mark.anyio

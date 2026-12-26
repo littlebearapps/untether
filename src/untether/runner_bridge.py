@@ -3301,6 +3301,8 @@ class ProgressEdits:
         self.context_line = context_line
         self.thread_id = thread_id
         self._async_questions: list[str] = []
+        # A turn can outlive the hourly sweep of _EPHEMERAL_MSGS.
+        self._async_question_refs: list[MessageRef] = []
         self._approval_notified: bool = False
         self._approval_notify_ref: MessageRef | None = None
         # #1319: which approval a push belongs to. Bumped once that approval
@@ -5978,7 +5980,7 @@ class ProgressEdits:
         try:
             with (
                 anyio.move_on_after(_NOTIFY_LANDING_TIMEOUT_S, shield=True),
-                message_kind("approval_notify"),
+                message_kind("async_question"),
             ):
                 ref = await self.transport.send(
                     channel_id=self.channel_id,
@@ -5993,9 +5995,7 @@ class ProgressEdits:
                     if self._finalizing:
                         await self.transport.delete(ref=ref)
                     else:
-                        register_ephemeral_message(
-                            self.channel_id, self.progress_ref.message_id, ref
-                        )
+                        self._async_question_refs.append(ref)
         except Exception:  # noqa: BLE001
             logger.warning("progress_edits.async_question_failed", exc_info=True)
 
@@ -6412,7 +6412,11 @@ class ProgressEdits:
 
         key = (self.channel_id, anchor)
         _EPHEMERAL_MSGS_TS.pop(key, None)  # #203: keep ts map in sync
-        for ref in _EPHEMERAL_MSGS.pop(key, []):
+        refs = _EPHEMERAL_MSGS.pop(key, [])
+        if self.progress_ref is not None and anchor == self.progress_ref.message_id:
+            refs.extend(self._async_question_refs)
+            self._async_question_refs.clear()
+        for ref in refs:
             if not run_end and ref in _DISCUSS_FEEDBACK_REFS.values():
                 register_ephemeral_message(self.channel_id, anchor, ref)
                 continue
@@ -6432,6 +6436,9 @@ class ProgressEdits:
         """Delete any tracked ephemeral notification messages."""
         from .telegram.tap_guard import forget_notice
 
+        # /cancel can reach cleanup without a final. Invalidate in-flight previews
+        # before the first await, so a late send retires itself.
+        self._finalizing = True
         await self._close_question_messages()
         for message_id in self._notices:
             forget_notice(cast(int, self.channel_id), message_id)

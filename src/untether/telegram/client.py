@@ -216,9 +216,12 @@ class TelegramClient:
                 note_buttons_sent(chat_id, sent.message_id, reply_markup, text=text)
             return sent
 
-        report_unknown = current_abandoned_followup()
+        kind = current_message_kind()
+        report_unknown = (
+            current_abandoned_followup() if kind == "followup_progress" else None
+        )
 
-        async def discard_abandoned_progress(result: object) -> None:
+        async def discard_abandoned_send(result: object) -> None:
             # The replaced message stays: the turn still owns it, and deleting
             # it would drop a final queued as an edit of it.
             if isinstance(result, Message):
@@ -248,8 +251,8 @@ class TelegramClient:
                 (lambda: on_failure("resendable")) if on_failure is not None else None
             ),
             on_abandoned=(
-                discard_abandoned_progress
-                if current_message_kind() == "followup_progress"
+                discard_abandoned_send
+                if kind in ("followup_progress", "async_question")
                 else None
             ),
         )

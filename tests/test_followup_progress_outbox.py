@@ -109,14 +109,45 @@ async def test_cancelled_queued_progress(kind: str, expected: list[str]) -> None
     assert bot.texts == expected
 
 
-async def test_cancelled_dispatched_progress_is_deleted_after_late_send() -> None:
+async def test_async_question_timeout_withdraws_the_queued_preview(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_exec_bridge import FakeTransport, _KeyboardPresenter, _make_edits
+    from untether import runner_bridge as bridge
+
+    bot = ControlledBot()
+    client = TelegramClient(client=bot, private_chat_rps=0.0)
+    edits = _make_edits(FakeTransport(), _KeyboardPresenter())
+    queue_bot = FakeBot()
+    monkeypatch.setattr(queue_bot, "send_message", client.send_message)
+    edits.transport = TelegramTransport(queue_bot)
+    monkeypatch.setattr(bridge, "_NOTIFY_LANDING_TIMEOUT_S", 0.05)
+    with anyio.fail_after(5):
+        await client._outbox.ensure_worker()
+        try:
+            await client.send_message(123, "blocker", wait=False)
+            await bot.blocker_started.wait()
+            await edits._push_async_question("Which language?")
+            bot.release_blocker.set()
+            await client.send_message(123, "barrier")
+        finally:
+            bot.release_blocker.set()
+            await client.close()
+
+    assert bot.texts == ["blocker", "barrier"]
+
+
+@pytest.mark.parametrize("kind", ["followup_progress", "async_question"])
+async def test_cancelled_dispatched_progress_is_deleted_after_late_send(
+    kind: str,
+) -> None:
     bot = ControlledBot()
     client = TelegramClient(client=bot, private_chat_rps=0.0)
     progress_scope = anyio.CancelScope()
     progress_stopped = anyio.Event()
 
     async def send_progress() -> None:
-        with progress_scope, message_kind("followup_progress"):
+        with progress_scope, message_kind(kind):
             await client.send_message(chat_id=1, text="working")
         progress_stopped.set()
 
