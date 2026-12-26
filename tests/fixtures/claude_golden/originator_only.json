@@ -265,13 +265,14 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-bash-1",
        "request_type": "CanUseTool",
        "tool_name": "Bash"
       },
       "id": "claude.control.1",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: Bash (command=`touch notes.txt`)\n$ `touch notes.txt`"
+      "title": "Claude needs your OK - tool: Bash (command=`touch notes.txt`)\n$ `touch notes.txt`"
      },
      "phase": "started",
      "type": "action"
@@ -340,9 +341,9 @@
     {
      "entities": [
       "code@34+15",
-      "code@106+15",
-      "code@125+15",
-      "code@175+32"
+      "code@95+15",
+      "code@114+15",
+      "code@164+32"
      ],
      "id": 1,
      "keyboard": [
@@ -355,7 +356,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Permission Request [CanUseTool] - tool: Bash (command=touch notes.txt) $ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Claude needs your OK - tool: Bash (command=touch notes.txt)\n$ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "chat": 123,
@@ -442,9 +443,8 @@
     {
      "entities": [
       "code@34+15",
-      "code@106+15",
-      "code@125+15",
-      "code@175+32"
+      "code@95+15",
+      "code@146+32"
      ],
      "id": 1,
      "keyboard": [
@@ -453,7 +453,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Permission Request [CanUseTool] - tool: Bash (command=touch notes.txt) $ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Claude needs your OK - tool: Bash (command=touch notes.txt)\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 2,

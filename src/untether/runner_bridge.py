@@ -42,7 +42,12 @@ from .events import EventFactory
 from .interactive.buttons import CONTROL_CALLBACK_PREFIXES
 from .live_sessions import live_backend, record_session_owner, wait_closing_exited
 from .logging import bind_run_context, get_logger
-from .markdown import _short_model_name, format_meta_line, render_event_cli
+from .markdown import (
+    _short_model_name,
+    first_line,
+    format_meta_line,
+    render_event_cli,
+)
 from .model import (
     TURN_COMPLETE_MARKER,
     ActionEvent,
@@ -279,7 +284,9 @@ def retire_answered_keyboard(request_id: str) -> bool:
     if not detail or "inline_keyboard" not in detail:
         return False
     stripped = {k: v for k, v in detail.items() if k != "inline_keyboard"}
-    if not edits.tracker.update_action(action_id, detail=stripped):
+    # #1823: an answered request gives its room to the next one at once.
+    title = first_line(edits.tracker.action_title(action_id) or "")
+    if not edits.tracker.update_action(action_id, title=title, detail=stripped):
         return False
     edits._bump_heartbeat()
     logger.info(

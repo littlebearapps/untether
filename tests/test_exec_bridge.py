@@ -15665,7 +15665,7 @@ async def test_929_live_idle_approval_surfaced() -> None:
     (sent,) = _surface_sends_929(transport)
     assert sent["message"].extra["reply_markup"] == {"inline_keyboard": _CB_929}
     assert sent["options"].notify is True
-    assert "🪝 R20 test hook: confirm this command" in sent["message"].text
+    assert "Reason: R20 test hook: confirm this command" in sent["message"].text
     assert transport.edit_calls == []  # no progress repaint
     (log,) = [e for e in logs if e.get("event") == "approval_surface.sent"]
     assert log["source"] == "event" and log["agent_id"] == "a1c1"
@@ -15776,7 +15776,7 @@ async def test_1251_rescue_of_followup_turn_request_keeps_agent_and_reason() -> 
     text = sent["message"].text
     assert "A background agent needs your approval" in text
     assert "🤖 Probe agent" in text
-    assert "🪝 outside cwd" in text
+    assert "Reason: outside cwd" in text
 
 
 def test_929_rescue_not_before_grace() -> None:

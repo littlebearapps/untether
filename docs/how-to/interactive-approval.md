@@ -27,7 +27,7 @@ A **background agent** can ask for approval after Claude has already replied —
 
 ## The approval buttons
 
-When a permission request arrives, you see a message with the tool name and a compact diff preview, plus buttons. When Claude Code says why it's asking (a hook, a permission rule or the auto-mode classifier), that reason follows on a `🪝` line ([#939](https://github.com/littlebearapps/untether/issues/939)):
+When a permission request arrives, you see a message with the tool name and a compact diff preview, plus buttons. When Claude Code says why it's asking (a hook, a permission rule or the auto-mode classifier), that reason follows on a `Reason:` line ([#939](https://github.com/littlebearapps/untether/issues/939)). In Claude Code's **auto** mode a card is always an exception, so it reads *Claude's auto mode needs your OK* and always gives a reason, even when Claude Code sends none ([#1816](https://github.com/littlebearapps/untether/issues/1816)):
 
 | Button | What it does |
 |--------|-------------|
@@ -38,12 +38,14 @@ When a permission request arrives, you see a message with the tool name and a co
 
 Buttons clear immediately when you tap them — no waiting for a spinner.
 
+The request the buttons answer is always on the card, however many steps come after it and whatever `max_actions` says. When space is short, other steps are shortened or left out first, oldest first, and the card says how many ([#1816](https://github.com/littlebearapps/untether/issues/1816)). A request too long for one Telegram message says how much is missing and has no **Approve** button: deny it and ask for smaller steps ([#1823](https://github.com/littlebearapps/untether/issues/1823)).
+
 <img src="../assets/screenshots/approval-buttons-howto.jpg" alt="Approval message with Approve / Deny / Pause & Outline Plan buttons" width="360" loading="lazy" />
 
 <div markdown>
 
 !!! untether "Untether"
-    ▸ Permission Request [CanUseTool] - tool: Edit (file_path=src/main.py)
+    ▸ Claude needs your OK - tool: Edit (file_path=src/main.py)
 
     ```diff
     📝 src/main.py
@@ -70,7 +72,7 @@ For tools that modify files, the approval message includes a compact diff, shown
 
 Invisible characters that can reorder or hide text (bidi overrides and isolates, zero-width spaces) show as `\u202e` and the like inside these blocks, in the tool name and in the reason line, and count towards the cut.
 
-Long lines are cut at 60 characters, and a `…(N more added)` line says how much was left out. Before v0.36.0 the preview was rendered as Markdown, so an added `+ x` line could show up as a `- x` bullet; it is now a fenced block that keeps every line as written ([#855](https://github.com/littlebearapps/untether/issues/855)).
+Long lines are cut at 60 characters and say how many more there are, and a `…(N more added)` line says how many lines were left out. An edit that replaces every match in the file says so ([#1834](https://github.com/littlebearapps/untether/issues/1834)). Before v0.36.0 the preview was rendered as Markdown, so an added `+ x` line could show up as a `- x` bullet; it is now a fenced block that keeps every line as written ([#855](https://github.com/littlebearapps/untether/issues/855)).
 
 This lets you make informed approve/deny decisions without leaving Telegram.
 
@@ -79,7 +81,7 @@ You can toggle diff previews on or off via `/config` → **Diff preview**. With 
 Antigravity CLI has the same toggle for [Ask me](#antigravity-ask-me) once Untether's agy plugin is installed ([#1090](https://github.com/littlebearapps/untether/issues/1090)). It only changes Ask me's cards: **on** makes edits inside the project ask too, with the diff; **off** leaves the diff off (an edit card still names the file, and a shell command always shows).
 
 !!! untether "Untether"
-    ▸ Permission Request [CanUseTool] - tool: Edit (file_path=src/main.py)
+    ▸ Claude needs your OK - tool: Edit (file_path=src/main.py)
 
     ```diff
     📝 src/main.py
@@ -284,6 +286,7 @@ The card reads like Claude's:
     ▸ Permission Request [agy] - shell command
     $ `npm test`
     in packages/api · moves to the background after 5 s if still running
+    Reason: Ask me checks with you before anything not on its safe list.
     agy says: Run the test suite
 
 <div class="tg-buttons">

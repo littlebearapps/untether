@@ -10,7 +10,7 @@ command escalation with ``availableDecisions`` on a stable connection;
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -752,6 +752,118 @@ def test_file_change_update_delete_and_move() -> None:
     assert "+world" in card.title and "@@" not in card.title
     assert "🗑 `/tmp/repo/old.txt`" in card.title
     assert "→" in card.title
+    assert _actions(card) == ["approve", "deny", "session", "stop"]
+
+
+def _file_card(changes: list[dict]) -> approvals.Card:
+    token = set_run_base_dir(Path("/tmp/repo"))
+    try:
+        params = _file_request(1, "f")["params"]
+        return _card(approvals.FILE_APPROVAL, params, file_changes=changes)
+    finally:
+        reset_run_base_dir(token)
+
+
+def test_1819_a_rename_is_shown_once() -> None:
+    def move(diff: str) -> dict:
+        return {
+            "path": "/tmp/repo/sample.csv",
+            "kind": {"type": "update", "move_path": "/tmp/repo/data/t.csv"},
+            "diff": diff,
+        }
+
+    pure = _file_card([move("\n\nMoved to: /tmp/repo/data/t.csv")])
+    assert pure.title.count("t.csv") == 1 and "Moved to" not in pure.title
+    edited = _file_card(
+        [move("@@ -1 +1 @@\n-a\n+Moved to: x\n\nMoved to: /tmp/repo/data/t.csv")]
+    )
+    assert edited.title.count("t.csv") == 1
+    assert "-a" in edited.title and "+Moved to: x" in edited.title
+
+
+def _adds(count: int, name: str = "f{:03}.py", size: int = 5) -> list[dict]:
+    return [
+        {
+            "path": f"/tmp/repo/{name.format(n)}",
+            "kind": {"type": "add"},
+            "diff": "line\n" * size,
+        }
+        for n in range(count)
+    ]
+
+
+def test_1823_many_files_are_all_listed_without_diffs() -> None:
+    changes = [
+        *_adds(45),
+        {"path": "/tmp/repo/gone.py", "kind": {"type": "delete"}, "diff": ""},
+        {"path": "/etc/outside.conf", "kind": {"type": "add"}, "diff": "x\n"},
+    ]
+    card = _file_card(changes)
+    for change in changes:
+        assert Path(change["path"]).name in card.title
+    lines = card.title.splitlines()
+    assert "lists the files only" in lines[1]
+    first_two = " ".join(lines[2:4])
+    assert "gone.py" in first_two and "outside.conf" in first_two
+    assert "+ line" not in card.title
+    assert _actions(card) == ["approve", "deny", "session", "stop"]
+
+
+@pytest.mark.anyio
+async def test_1823_files_left_out_means_no_approve_on_card_or_wire() -> None:
+    changes = [
+        *_adds(300, "a-rather-long-file-name-{:03}.py"),
+        {"path": "/tmp/repo/gone.py", "kind": {"type": "delete"}, "diff": ""},
+    ]
+    card = _file_card(changes)
+    listed = sum(Path(c["path"]).name in card.title for c in changes)
+    assert "gone.py" in card.title
+    assert f"+{len(changes) - listed} more files not shown" in card.title
+    assert _actions(card) == ["deny", "stop"]
+    assert set(card.decisions) == {"deny", "stop"}
+
+    class Peer:
+        closed_reason = None
+        replies: ClassVar[list[Any]] = []
+
+        async def reply(self, rpc_id: Any, result: Any) -> bool:
+            self.replies.append(result)
+            return True
+
+    run = approvals.CodexApprovals("codex:t1823", Peer())  # type: ignore[arg-type]
+    run.pending["cx_test"] = approvals.Pending(
+        rpc_id=1,
+        method=approvals.FILE_APPROVAL,
+        action_id="a",
+        label="l",
+        decisions=card.decisions,
+    )
+    approvals._RUNS["codex:t1823"] = run
+    try:
+        respond = approvals.RESPONDER.respond
+        for action in ("approve", "session"):
+            tap = Decision(approved=True, action=action)
+            assert await respond("cx_test", "codex:t1823", tap) is False
+        assert Peer.replies == []
+        tap = Decision(approved=False, action="deny")
+        assert await respond("cx_test", "codex:t1823", tap) is True
+        assert Peer.replies == [{"decision": "decline"}]
+    finally:
+        del approvals._RUNS["codex:t1823"]
+
+
+def test_1816_every_card_says_why() -> None:
+    req = _command_request()["params"]
+    req["reason"] = "needs   the\nnetwork"
+    assert "Reason: needs the network" in _card(approvals.COMMAND_APPROVAL, req).title
+    for method, params in (
+        (approvals.COMMAND_APPROVAL, {**req, "reason": None}),
+        (approvals.FILE_APPROVAL, _file_request(1, "f")["params"] | {"reason": None}),
+        (approvals.PERMISSIONS_APPROVAL, _permissions_request(1)["params"]),
+    ):
+        params.pop("reason", None)
+        card = _card(method, params, file_changes=_adds(1))
+        assert "Reason: Codex didn't say" in card.title.replace("\\", "")
 
 
 def test_permissions_card() -> None:

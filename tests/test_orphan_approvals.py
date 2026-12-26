@@ -165,7 +165,7 @@ def test_render_background_agent_copy() -> None:
     assert "🔐 **A background agent needs your approval**" in md
     assert "🤖 Plan the fix" in md
     assert "Permission Request [CanUseTool] - tool: Bash" in md
-    assert "🪝 confirm this command" in md
+    assert "Reason: confirm this command" in md
     assert "paused until you answer" in md
 
 
@@ -175,7 +175,7 @@ def test_render_generic_without_agent() -> None:
     )
     assert "Claude Code needs your approval" in md
     assert "background agent" not in md
-    assert "🤖" not in md and "🪝" not in md
+    assert "🤖" not in md and "Reason:" not in md
 
 
 def test_render_repost_header_minutes() -> None:
@@ -200,12 +200,12 @@ def test_939_render_skips_reason_already_in_title() -> None:
     """#939: the in-turn title carries the reason line; the surface must not
     repeat it."""
     md = render_surface_markdown(
-        "Permission Request [CanUseTool] - tool: Bash\n🪝 confirm \\*this\\*",
+        "Permission Request [CanUseTool] - tool: Bash\nReason: confirm \\*this\\*",
         label=None,
         reason="confirm *this*",
         agent=True,
     )
-    assert md.count("🪝") == 1
+    assert md.count("Reason:") == 1
 
 
 def test_synth_keyboard_approve_deny() -> None:
@@ -487,7 +487,7 @@ async def test_rescue_without_action_uses_snapshot_agent_and_reason() -> None:
     text = call["message"].text
     assert "A background agent needs your approval" in text
     assert "🤖 Plan the" in text
-    assert "🪝 R1251" in text and "outside cwd" in text
+    assert "Reason: R1251" in text and "outside cwd" in text
     (sent,) = _events(logs, "approval_surface.sent")
     assert sent["agent_id"] == "a1" and sent["source"] == "rescue"
     assert "R1251" not in repr(logs)
@@ -543,3 +543,21 @@ async def test_completion_during_send_retires_the_new_copy() -> None:
     (call,) = transport.send_calls
     assert transport.delete_calls == [call["ref"]]
     assert surface.request_ids() == frozenset()
+
+
+@pytest.mark.anyio
+async def test_1823_a_request_too_long_for_one_message_offers_no_approve() -> None:
+    """It used to fail the send for ever, so nobody saw the request at all."""
+    surface, transport, _ = _surface()
+    assert surface.offer(
+        _action("r-1", title="Head\n" + "🔥" * 3000, buttons=synth_keyboard("r-1"))
+    )
+    await surface.flush()
+    (call,) = transport.send_calls
+    text = call["message"].text
+    assert "Too long to show in full" in text
+    assert len(text.encode("utf-16-le")) // 2 <= 4096
+    rows = call["message"].extra["reply_markup"]["inline_keyboard"]
+    assert [b["callback_data"] for row in rows for b in row] == [
+        "claude_control:deny:r-1"
+    ]

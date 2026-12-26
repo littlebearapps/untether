@@ -55,6 +55,7 @@ from typing import Any
 
 from ..background_status import escape_markdown
 from ..interactive import format_diff_preview
+from ..interactive.preview import reason_line
 from ..settings import DEFAULT_DENY_GLOBS
 from ..utils.paths import relativize_path
 
@@ -1364,6 +1365,8 @@ def _subagents_preview(args: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_WHY_ASK = "Ask me checks with you before anything not on its safe list."
+_WHY_PREVIEW = "Diff preview is on, so every edit asks first."
 _WHY_NOTE = {
     "outside": "outside this project",
     "protected": "a protected file in this project",
@@ -1389,14 +1392,19 @@ def card_title(
     escaped, after the arguments, labelled as agy's words."""
     head = f"Permission Request [agy] - {tool_label(tool, _display(args))}"
     note = _WHY_NOTE.get(verdict.why)
+    # #1816: every card says why.
+    reason: str | None = _WHY_PREVIEW if verdict.why == "preview" else _WHY_ASK
     if note is not None and (tool in EDIT_TOOLS or tool in READ_TOOLS):
         # #1083: a read that asks says why too (outside the project, agy's
         # workspace isn't the project, or paths Untether can't check).
         head += f" ({note})"
+        reason = None
     lines = [head]
     body = preview(tool, args, root=root, diff=diff)
     if body:
         lines.append(body)
+    if reason:
+        lines.append(reason_line(reason))
     if child_role:
         lines.append(f"from subagent: {escape_markdown(_short(child_role, 60))}")
     elif foreign:

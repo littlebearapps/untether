@@ -264,13 +264,14 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-bash-1",
        "request_type": "CanUseTool",
        "tool_name": "Bash"
       },
       "id": "claude.control.1",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: Bash (command=`sleep 8`)\n$ `sleep 8`"
+      "title": "Claude needs your OK - tool: Bash (command=`sleep 8`)\n$ `sleep 8`"
      },
      "phase": "started",
      "type": "action"
@@ -340,9 +341,9 @@
     {
      "entities": [
       "code@34+7",
+      "code@87+7",
       "code@98+7",
-      "code@109+7",
-      "code@148+32"
+      "code@137+32"
      ],
      "id": 1,
      "keyboard": [
@@ -355,7 +356,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ sleep 8\n▸ Permission Request [CanUseTool] - tool: Bash (command=sleep 8) $ sleep 8\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ sleep 8\n▸ Claude needs your OK - tool: Bash (command=sleep 8)\n$ sleep 8\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     },
     {
      "chat": 123,
@@ -428,9 +429,8 @@
     {
      "entities": [
       "code@34+7",
-      "code@98+7",
-      "code@109+7",
-      "code@148+32"
+      "code@87+7",
+      "code@127+32"
      ],
      "id": 1,
      "keyboard": [
@@ -439,7 +439,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ sleep 8\n▸ Permission Request [CanUseTool] - tool: Bash (command=sleep 8) $ sleep 8\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ sleep 8\n▸ Claude needs your OK - tool: Bash (command=sleep 8)\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 2,

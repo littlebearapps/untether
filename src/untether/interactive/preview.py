@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..background_status import escape_markdown
 from ..markdown import backtick_fence, inline_code, visible_controls
+from ..utils.error_display import redact_error_secrets
 
 _MAX_PREVIEW_LINES = 8
 _MAX_LINE_LEN = 60
@@ -117,6 +119,23 @@ def format_diff_preview(tool_name: str, tool_input: dict[str, Any]) -> str:
         return format_input_preview(tool_name, tool_input)
 
     return ""
+
+
+_REASON_MAX = 600
+
+
+def plain_reason(text: str) -> str:
+    """Why an engine asks (#1816), as plain text on one line: secrets masked
+    before the cut, and a cut said out loud."""
+    text = visible_controls(redact_error_secrets(" ".join(text.split())))
+    shown = text[:_REASON_MAX]
+    cut = len(text) - len(shown)
+    return shown + (f"…({cut} more characters not shown)" if cut else "")
+
+
+def reason_line(reason: str) -> str:
+    """An approval card's "why" line, from :func:`plain_reason` text."""
+    return f"Reason: {escape_markdown(reason)}"
 
 
 _INPUT_PREVIEW_MAX = 600

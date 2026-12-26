@@ -11,6 +11,7 @@ import anyio
 from pydantic import SecretStr
 
 from ..context import RunContext
+from ..interactive.buttons import without_approval
 from ..logging import get_logger
 from ..markdown import MarkdownFormatter, MarkdownParts
 from ..model import ResumeToken
@@ -128,15 +129,21 @@ class TelegramPresenter:
             if action_state is not None:
                 kb = action_state.action.detail.get("inline_keyboard")
                 if kb and isinstance(kb, dict) and "buttons" in kb:
+                    buttons = kb["buttons"]
+                    if parts.request_cut:
+                        buttons = without_approval(buttons)  # #1823
+                        logger.info(
+                            "render_progress.request_cut",
+                            request_id=action_state.action.detail.get("request_id"),
+                        )
                     # Merge permission buttons with cancel button
                     reply_markup = {
-                        "inline_keyboard": kb["buttons"]
-                        + CANCEL_MARKUP["inline_keyboard"]
+                        "inline_keyboard": buttons + CANCEL_MARKUP["inline_keyboard"]
                     }
                     logger.info(
                         "render_progress.inline_keyboard_found",
                         action_id=action_state.action.id,
-                        buttons=len(kb["buttons"]),
+                        buttons=len(buttons),
                         # #822: which request / tool the keyboard is for.
                         request_id=action_state.action.detail.get("request_id"),
                         tool_name=action_state.action.detail.get("tool_name"),

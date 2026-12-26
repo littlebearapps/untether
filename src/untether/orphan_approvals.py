@@ -31,9 +31,10 @@ from typing import Any
 import anyio
 
 from .background_status import escape_markdown
-from .interactive.buttons import approval_keyboard
+from .interactive.buttons import approval_keyboard, without_approval
+from .interactive.preview import reason_line
 from .logging import get_logger
-from .markdown import HARD_BREAK
+from .markdown import HARD_BREAK, fit_request, hard_breaks
 from .transport import (
     MessageRef,
     RenderedMessage,
@@ -51,6 +52,8 @@ __all__ = [
 ]
 
 _RETIRED_TEXT = "✅ No longer waiting."
+# #1823: room for the title beside the header, label and reason lines.
+_TITLE_UNITS = 3000
 
 
 def synth_keyboard(request_id: str) -> list[list[dict[str, str]]]:
@@ -89,10 +92,10 @@ def render_surface_markdown(
         head_lines.append(f"🤖 {escape_markdown(label)}")
     blocks = [HARD_BREAK.join(head_lines)]
     if title.strip():
-        blocks.append(title.strip())
+        blocks.append(hard_breaks(title.strip()))
     tail_lines: list[str] = []
     # #939: an in-turn action title already carries the reason line.
-    if reason and (line := f"🪝 {escape_markdown(reason)}") not in title:
+    if reason and (line := reason_line(reason)) not in title:
         tail_lines.append(line)
     if mins is None:
         tail_lines.append(
@@ -364,8 +367,10 @@ class OrphanApprovalSurface:
             label = self._label_for(entry.agent_id)
         except Exception:  # noqa: BLE001 - cosmetic
             logger.debug("approval_surface.label_failed", exc_info=True)
+        title, cut = fit_request(entry.title, _TITLE_UNITS)
+        buttons = without_approval(entry.buttons) if cut else entry.buttons
         md = render_surface_markdown(
-            entry.title,
+            title,
             label=label,
             reason=entry.reason,
             agent=entry.agent_id is not None,
@@ -376,7 +381,7 @@ class OrphanApprovalSurface:
             text=text,
             extra={
                 "entities": entities,
-                "reply_markup": {"inline_keyboard": entry.buttons},
+                "reply_markup": {"inline_keyboard": buttons},
             },
         )
         anchor = None

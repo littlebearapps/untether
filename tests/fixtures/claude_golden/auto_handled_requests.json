@@ -593,13 +593,14 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-edit-1",
        "request_type": "CanUseTool",
        "tool_name": "Edit"
       },
       "id": "claude.control.1",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: Edit (file_path=`/work/project/parser.py`)\n```diff\n📝 /work/project/parser.py\n- def parse(src):\n+ def parse(source):\n```"
+      "title": "Claude needs your OK - tool: Edit (file_path=`/work/project/parser.py`)\n```diff\n📝 /work/project/parser.py\n- def parse(src):\n+ def parse(source):\n```"
      },
      "phase": "started",
      "type": "action"
@@ -672,10 +673,10 @@
      "entities": [
       "code@46+7",
       "code@81+23",
-      "code@163+23",
-      "code@189+66",
-      "pre@189+66",
-      "code@286+32"
+      "code@152+23",
+      "code@178+66",
+      "pre@178+66",
+      "code@275+32"
      ],
      "id": 1,
      "keyboard": [
@@ -688,7 +689,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 4\n\n✓ tool: glob: **/*.py\n✗ ask user\n▸ files: update /work/project/parser.py\n▸ Permission Request [CanUseTool] - tool: Edit (file_path=/work/project/parser.py)\n\n📝 /work/project/parser.py\n- def parse(src):\n+ def parse(source):\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 4\n\n✓ tool: glob: **/*.py\n✗ ask user\n▸ files: update /work/project/parser.py\n▸ Claude needs your OK - tool: Edit (file_path=/work/project/parser.py)\n\n📝 /work/project/parser.py\n- def parse(src):\n+ def parse(source):\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     },
     {
      "chat": 123,

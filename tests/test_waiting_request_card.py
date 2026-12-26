@@ -1,0 +1,254 @@
+"""#1816 / #1823: the request a card's buttons answer is always on the card, whole.
+
+Real runners build the cards (Claude's translator, Codex's ``build_card``,
+Antigravity's ``card_title``); the Telegram presenter draws them.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.test_claude_control import _929_request, _make_state_with_session
+from untether.antigravity import gate_policy
+from untether.interactive.questions import (
+    AskQuestionState,
+    format_question_message,
+    get_question_option_buttons,
+)
+from untether.markdown import ANSWERING_MARK, MarkdownFormatter, utf16_len
+from untether.model import Action, ActionEvent
+from untether.progress import ProgressTracker
+from untether.runners.claude import translate_claude_event
+from untether.runners.codex_approvals import COMMAND_APPROVAL, build_card
+from untether.schemas import codex_app_server as cas
+from untether.telegram.bridge import TelegramPresenter
+
+LONG_QUESTION = "Which way should the sync go? " + "It matters because. " * 40 + "END?"
+COMMAND = "make clean && make all TAG=v9"
+
+
+def _started(
+    action_id: str, title: str, buttons: Any = None, **detail: Any
+) -> ActionEvent:
+    if buttons is not None:
+        detail |= {"request_id": action_id, "inline_keyboard": {"buttons": buttons}}
+    return ActionEvent(
+        engine="claude",
+        action=Action(id=action_id, kind="warning", title=title, detail=detail),
+        phase="started",
+    )
+
+
+def _done(action_id: str, title: str, kind: Any = "command") -> ActionEvent:
+    return ActionEvent(
+        engine="claude",
+        action=Action(id=action_id, kind=kind, title=title, detail={}),
+        phase="completed",
+        ok=True,
+    )
+
+
+def _claude_card(rid: str, **request: Any) -> ActionEvent:
+    state, factory = _make_state_with_session(f"sess-{rid}")
+    state.requested_permission_mode = "auto"
+    state.effective_permission_mode = "auto"
+    events = translate_claude_event(
+        _929_request(rid, **request), title="claude", state=state, factory=factory
+    )
+    event = events[0]
+    assert isinstance(event, ActionEvent)
+    return event
+
+
+def _codex_card(rid: str, command: str = COMMAND) -> ActionEvent:
+    params = cas.decode_request(
+        COMMAND_APPROVAL,
+        {"threadId": "t", "turnId": "u", "itemId": "i", "command": command},
+    )
+    card = build_card(
+        rid,
+        COMMAND_APPROVAL,
+        params,
+        subagent=False,
+        file_changes=None,
+        diff_preview=None,
+    )
+    return _started(rid, card.title, card.buttons, line_breaks=True)
+
+
+def _agy_card(rid: str, command: str = COMMAND) -> ActionEvent:
+    title = gate_policy.card_title(
+        "run_command",
+        {"CommandLine": command},
+        gate_policy.Verdict(False, "tool"),
+        root=Path("/p"),
+    )
+    buttons = [
+        [
+            {"text": "✅ Approve", "callback_data": f"ia:approve:{rid}"},
+            {"text": "❌ Deny", "callback_data": f"ia:deny:{rid}"},
+        ]
+    ]
+    return _started(rid, title, buttons, line_breaks=True)
+
+
+def _question(rid: str, text: str = LONG_QUESTION) -> ActionEvent:
+    flow = AskQuestionState(
+        request_id=rid,
+        channel_id=1,
+        questions=[{"question": text, "options": [{"label": "A"}, {"label": "B"}]}],
+    )
+    return _started(
+        rid,
+        format_question_message(flow),
+        get_question_option_buttons(flow),
+        ask_flow=True,
+    )
+
+
+CARDS: dict[str, tuple[Any, str]] = {
+    "claude_auto": (lambda rid: _claude_card(rid, command=COMMAND), COMMAND),
+    "codex": (_codex_card, COMMAND),
+    "agy": (_agy_card, COMMAND),
+    "question": (_question, "END?"),
+}
+
+
+def _render(
+    events: list[ActionEvent],
+    *,
+    clock: float = 0.0,
+    now: float | None = None,
+    background: str | None = None,
+    **fmt: Any,
+) -> Any:
+    tracker = ProgressTracker(engine="claude", clock=lambda: clock)
+    for event in events:
+        assert tracker.note_event(event)
+    state = replace(tracker.snapshot(context_line="`dir: proj`"), background=background)
+    presenter = TelegramPresenter(formatter=MarkdownFormatter(**fmt))
+    return presenter.render_progress(state, elapsed_s=1.0, now=now)
+
+
+def _data(message: Any) -> list[str]:
+    rows = message.extra["reply_markup"]["inline_keyboard"]
+    return [b["callback_data"] for row in rows for b in row]
+
+
+@pytest.mark.parametrize("later", [0, 4, 5, 30])
+@pytest.mark.parametrize("kind", CARDS)
+@pytest.mark.parametrize(
+    "fmt",
+    [{}, {"max_actions": 0}, {"verbosity": "verbose"}],
+    ids=["compact", "max0", "verbose"],
+)
+def test_1816_the_request_stays_with_its_buttons(
+    kind: str, later: int, fmt: dict[str, Any]
+) -> None:
+    make, shown = CARDS[kind]
+    rows = [_done(f"c{n}", f"echo {n}") for n in range(later)]
+    message = _render([make("r1"), *rows], **fmt)
+    assert any("r1" in d for d in _data(message))
+    assert shown in message.text
+    if later and fmt.get("max_actions") != 0:
+        assert f"echo {later - 1}" in message.text
+
+
+@pytest.mark.parametrize("kind", CARDS)
+def test_1816_with_two_waiting_the_answered_one_is_drawn_and_marked(kind: str) -> None:
+    make, shown = CARDS[kind]
+    rows = [_done(f"c{n}", f"echo {n}") for n in range(6)]
+    message = _render([make("r1"), *rows, _codex_card("r2", "curl example.com")])
+    assert all("r2" not in d for d in _data(message))
+    marked = [
+        line for line in message.text.splitlines() if line.startswith(ANSWERING_MARK)
+    ]
+    assert len(marked) == 1
+    assert message.text.index(ANSWERING_MARK) < message.text.index(shown)
+    assert message.text.index(shown) < message.text.index("curl example.com")
+
+
+def test_1823_long_other_rows_make_room_for_the_request() -> None:
+    """Oldest go first, and the card says how many."""
+    before = [_done(f"o{n}", f"OLD{n} " + "x" * 280) for n in range(8)]
+    after = [_done(f"n{n}", f"NEW{n} " + "y" * 280) for n in range(8)]
+    command = "echo " + "z" * 900 + " LAST"
+    message = _render(
+        [*before, _codex_card("r1", command), *after],
+        max_actions=50,
+        background="🔄 1 background task\n" + "b" * 300,
+    )
+    assert " LAST" in message.text
+    assert "ia:approve:r1" in _data(message)
+    assert "NEW7" in message.text and "OLD0" not in message.text
+    assert "left out" in message.text
+    assert utf16_len(message.text) <= 4096
+
+
+def test_1823_another_waiting_request_shrinks_to_its_first_line() -> None:
+    long = "echo " + "x" * 950
+    message = _render([_agy_card("r1", long + " ONE"), _codex_card("r2", long * 3)])
+    assert " ONE" in message.text
+    assert "ia:approve:r1" in _data(message)
+    many = _render(
+        [_agy_card("r1", long + " ONE"), *(_codex_card(f"q{n}", long) for n in "1234")]
+    )
+    assert " ONE" in many.text and "ia:approve:r1" in _data(many)
+    assert many.text.count("[codex] - Run command") == 4
+
+
+@pytest.mark.parametrize("fill", ["x", "漢", "🔥"], ids=["ascii", "cjk", "emoji"])
+@pytest.mark.parametrize("size", [1500, 3000, 6000])
+def test_1823_a_request_that_cannot_fit_says_so_and_offers_no_approve(
+    fill: str, size: int
+) -> None:
+    buttons = [
+        [
+            {"text": "a", "callback_data": "ia:approve:r1"},
+            {"text": "d", "callback_data": "ia:deny:r1"},
+        ],
+        [{"text": "s", "callback_data": "ia:session:r1"}],
+        [{"text": "w", "callback_data": "ia:always:r1"}],
+        [{"text": "x", "callback_data": "ia:stop:r1"}],
+    ]
+    event = _started("r1", f"Head\n```\n{fill * size}\n```\nTAIL", buttons)
+    message = _render([event, _done("c", "echo later")])
+    assert utf16_len(message.text) <= 4096
+    whole = "TAIL" in message.text
+    assert whole == (utf16_len(fill * size) < 3400)
+    offered = {d.split(":")[1] for d in _data(message)}
+    if whole:
+        assert {"approve", "session", "always", "deny", "stop"} <= offered
+    else:
+        assert offered == {"deny", "stop", "cancel"}
+        assert "Too long to show in full" in message.text
+
+
+def test_1823_the_long_running_tail_never_costs_the_approve_button() -> None:
+    """A row that fits only without its "· 3m 47s" tail keeps its buttons."""
+    buttons = _codex_card("r1").action.detail["inline_keyboard"]["buttons"]
+    for size in range(3380, 3520, 7):
+        event = _started("r1", "Head\n" + "x" * size, buttons)
+        early = _data(_render([event], clock=1.0, now=2.0))
+        late = _data(_render([event], clock=1.0, now=500.0))
+        assert early == late
+
+
+def test_1823_a_card_with_nothing_waiting_is_cut_as_before() -> None:
+    message = _render([_started("p", "Plan\n" + "x" * 4000)])
+    assert "xxx…" in message.text
+    assert _data(message) == ["untether:cancel"]
+
+
+def test_1816_the_reason_reads_on_its_own_line() -> None:
+    event = _claude_card("r1", command=COMMAND, reason_type="classifier")
+    lines = _render([event]).text.splitlines()
+    assert lines[2].startswith("▸ Claude's auto mode needs your OK - tool: Bash")
+    assert (
+        lines[3] == "Reason: auto mode's check didn't clear this, so it's asking you."
+    )
+    assert lines[4] == f"$ {COMMAND}"

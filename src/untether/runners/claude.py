@@ -35,7 +35,12 @@ from ..background_status import CONTINUED_SUFFIX, escape_markdown, format_tokens
 from ..config import ConfigError
 from ..context import WEBHOOK_TRIGGER_PREFIX
 from ..events import EventFactory
-from ..interactive.preview import format_diff_preview, format_input_preview
+from ..interactive.preview import (
+    format_diff_preview,
+    format_input_preview,
+    plain_reason,
+    reason_line,
+)
 
 # #960: AskUserQuestion state lives in ``interactive.questions``.
 from ..interactive.questions import (
@@ -1810,9 +1815,6 @@ async def wait_for_session_handoff(
     return outcome
 
 
-_CONTROL_REASON_MAX_CHARS = 200
-
-
 def _control_reason_type(request: Any) -> str | None:
     """#929: ``decision_reason_type`` of a ``can_use_tool`` request
     (``hook`` / ``classifier`` / ``mode`` / ``rule`` / …), or None."""
@@ -1820,21 +1822,46 @@ def _control_reason_type(request: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _control_reason_text(request: Any) -> str | None:
-    """#929: the request's ``decision_reason`` — first non-empty line, at most
-    200 chars. Hook / classifier text meant for the user; never logged."""
-    value = getattr(request, "decision_reason", None)
-    if not isinstance(value, str):
+# #1816: why Claude Code asks when it sends only a type (every value in CLI
+# 2.1.358; `docs/reference/runners/claude/runner.md` → "Why a card asks").
+_WHY_BY_TYPE = {
+    "rule": "one of your permission rules says to ask first.",
+    "hook": "one of your hooks asked for your OK.",
+    "classifier": "auto mode's check didn't clear this, so it's asking you.",
+    "safetyCheck": "Claude Code always checks this kind of action, such as a "
+    "risky delete or a change to a sensitive file.",
+    "workingDir": "it reaches outside the project folder.",
+    "sandboxOverride": "it wants to run outside the sandbox.",
+    "mode": "the permission mode asks before this.",
+    "subcommandResults": "part of this command needs your OK.",
+    "permissionPromptTool": "a permission tool passed it on to you.",
+    "asyncAgent": "it comes from a background agent, which can't ask you itself.",
+}
+_WHY_UNKNOWN = "Claude Code didn't say why it stopped. Check it before you approve."
+
+
+def _in_auto_mode(state: ClaudeStreamState) -> bool:
+    mode = state.effective_permission_mode or state.requested_permission_mode
+    return mode == "auto"
+
+
+def _control_why(state: ClaudeStreamState, request: Any) -> str | None:
+    """#929 / #1816: why the CLI asks, as plain text: its own words (masked and
+    bounded, never logged), else a sentence for the reason type. A request with
+    neither gets a line in auto mode only, where a card is always an exception;
+    a plan or question card explains itself."""
+    raw = getattr(request, "decision_reason", None)
+    if isinstance(raw, str) and raw.strip():
+        return plain_reason(raw)
+    if getattr(request, "tool_name", "") in ("ExitPlanMode", "AskUserQuestion"):
         return None
-    line = next((ln.strip() for ln in value.splitlines() if ln.strip()), "")
-    if len(line) > _CONTROL_REASON_MAX_CHARS:
-        line = line[: _CONTROL_REASON_MAX_CHARS - 1] + "…"
-    return line or None
-
-
-def _reason_line(reason: str) -> str:
-    """#939: the ``🪝 …`` title line for a ``decision_reason`` (escaped)."""
-    return f"🪝 {escape_markdown(visible_controls(reason))}"
+    reason_type = _control_reason_type(request)
+    if reason_type is None:
+        if getattr(request, "matched_ask_rule", None) is not None:
+            reason_type = "rule"
+        elif not _in_auto_mode(state):
+            return None
+    return _WHY_BY_TYPE.get(reason_type or "", _WHY_UNKNOWN)
 
 
 def _tool_input_details(tool_input: Any) -> str:
@@ -10231,14 +10258,20 @@ def _translate_claude_event_base(
                 details = f"callback: {callback_id}"
 
             warning_text = f"Permission Request [{request_type}]"
+            why: str | None = None
+            if isinstance(request, claude_schema.ControlCanUseToolRequest):
+                # #1816: who asks, in plain words.
+                who = "Claude's auto mode" if _in_auto_mode(state) else "Claude"
+                warning_text = f"{who} needs your OK" + (
+                    " (sub-agent)" if getattr(request, "agent_id", None) else ""
+                )
+                why = _control_why(state, request)
             if details:
                 warning_text += f" - {details}"
             # #939: the CLI's own "why" (hook / rule / classifier text) in the
             # in-turn title, not only on the standalone surface.
-            if isinstance(request, claude_schema.ControlCanUseToolRequest) and (
-                reason := _control_reason_text(request)
-            ):
-                warning_text += f"\n{_reason_line(reason)}"
+            if why:
+                warning_text += f"\n{reason_line(why)}"
             if diff_preview:
                 warning_text += f"\n{diff_preview}"
             is_exit_plan_mode = (
@@ -10266,7 +10299,7 @@ def _translate_claude_event_base(
                     )
                     state.request_origin[request_id] = (
                         getattr(request, "agent_id", None) or None,
-                        _control_reason_text(request),
+                        why,
                     )
                 else:
                     register(request_id, session_key=session_id)
@@ -10436,6 +10469,8 @@ def _translate_claude_event_base(
             }
             if ask_question:
                 detail["ask_question"] = ask_question
+            else:
+                detail["line_breaks"] = True  # #1816: the reason on its own line
             if ask_flow_created:
                 detail["ask_flow"] = True
             # #929: who asks and why — read by the bridge's standalone
@@ -10445,8 +10480,8 @@ def _translate_claude_event_base(
                     detail["agent_id"] = agent_id
                 if reason_type := _control_reason_type(request):
                     detail["decision_reason_type"] = reason_type
-                if reason := _control_reason_text(request):
-                    detail["decision_reason"] = reason
+                if why:
+                    detail["decision_reason"] = why
 
             return [
                 *reconciled_events,
