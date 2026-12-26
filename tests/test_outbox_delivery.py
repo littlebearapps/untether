@@ -1471,6 +1471,7 @@ async def test_a_refused_file_is_kept_and_reported(
     source.write_bytes(b"DATA")
     bot = AsyncMock()
     bot.send_document.return_value = None
+    bot.pop_document_error = lambda _chat: None
     seen: set[od.SeenKey] = set()
     kwargs = _deliver_kwargs(
         tmp_path,
@@ -1484,7 +1485,8 @@ async def test_a_refused_file_is_kept_and_reported(
 
     assert result.sent == []
     assert not [e for e in logs if e["event"] in {"outbox.sent", "outbox.delivered"}]
-    ((name, where),) = result.failed
+    ((name, where, again),) = result.failed
+    assert again
     assert name == ("shots/" if zipped else "a.md")
     assert (tmp_path / where).exists()
     if not zipped:  # the next delivery tries again

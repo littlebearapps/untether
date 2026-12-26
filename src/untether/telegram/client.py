@@ -308,6 +308,11 @@ class TelegramClient:
             return pop("editMessageText", chat_id, message_id)
         return None
 
+    def pop_document_error(self, chat_id: int) -> str | None:
+        """Why the last ``sendDocument`` to the chat failed, if it did."""
+        pop = getattr(self._client, "pop_last_api_error", None)
+        return pop("sendDocument", chat_id, None) if callable(pop) else None
+
     def pop_unconfirmed_send(self, chat_id: int) -> bool:
         """#1029: True once if the last ``sendMessage`` to the chat ended
         with its delivery unknown (a response lost after the request left)."""

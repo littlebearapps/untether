@@ -68,7 +68,15 @@ async def send_outbox_file(
         on_unsent=on_unsent,
     )
     if sent is None:
-        raise RuntimeError("Telegram did not take the file")
+        raise RuntimeError(
+            bot.pop_document_error(chat_id) or "Telegram did not take the file"
+        )
+
+
+def _too_large(exc: Exception) -> bool:
+    """Telegram's 413, which a later ``/file get`` would meet as well."""
+    text = str(exc).lower()
+    return "entity too large" in text or "http 413" in text
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,8 +94,9 @@ class OutboxResult:
 
     sent: list[OutboxFile] = field(default_factory=list)
     skipped: list[tuple[str, str]] = field(default_factory=list)
-    # Not taken by Telegram: (name, where it is now), relative to the project.
-    failed: list[tuple[str, str]] = field(default_factory=list)
+    # Not taken by Telegram: (name, where it is now relative to the project,
+    # whether sending it again could work).
+    failed: list[tuple[str, str, bool]] = field(default_factory=list)
     cleaned: bool = False
     # #924: entries that predate the run (name, changed-at epoch seconds),
     # and where they were quarantined (None = left in place).
@@ -850,7 +859,7 @@ async def _deliver_skipped_dirs_as_zip(
     deny_globs: Sequence[str],
     max_bytes: int,
     max_members: int,
-    failed: list[tuple[str, str]],
+    failed: list[tuple[str, str, bool]],
 ) -> list[tuple[str, str]]:
     """#628: zip each skipped directory and send it as one Telegram document,
     then remove the delivered directory. Directories with no deliverable
@@ -915,10 +924,11 @@ async def _deliver_skipped_dirs_as_zip(
                 reply_to_msg_id,
                 caption,
             )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             logger.warning("outbox.dir_zip_send_failed", directory=name, exc_info=True)
             moved = _move_dir_to_graveyard(run_root, outbox_dir, name)
-            failed.append((f"{name}/", moved or str(Path(outbox_dir) / name)))
+            where = moved or str(Path(outbox_dir) / name)
+            failed.append((f"{name}/", where, not _too_large(exc)))
             continue
         # Delivered — remove the source directory so it isn't re-scanned.
         try:
@@ -1103,9 +1113,11 @@ async def deliver_outbox_files(
                     file=str(f.rel_path),
                     size=f.size,
                 )
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 sent_keys.discard(key)  # still there: the next delivery retries
-                result.failed.append((f.rel_path.name, str(f.rel_path)))
+                result.failed.append(
+                    (f.rel_path.name, str(f.rel_path), not _too_large(exc))
+                )
                 logger.warning(
                     "outbox.send_failed", file=str(f.rel_path), exc_info=True
                 )

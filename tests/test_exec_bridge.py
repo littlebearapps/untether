@@ -8288,7 +8288,8 @@ def _refusing_send(failure: int | Exception):
     def handler(request: httpx.Request) -> httpx.Response:
         if isinstance(failure, Exception):
             raise failure
-        return httpx.Response(failure, json={"ok": False, "description": "no"})
+        why = "Request Entity Too Large" if failure == 413 else "no"
+        return httpx.Response(failure, json={"ok": False, "description": why})
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     client = TelegramClient("123:abcDEF_ghij", http_client=http, private_chat_rps=0)
@@ -8298,7 +8299,7 @@ def _refusing_send(failure: int | Exception):
 @pytest.mark.anyio
 @pytest.mark.parametrize("notify_skipped", [True, False])
 @pytest.mark.parametrize("live", [False, True])
-@pytest.mark.parametrize("failure", [400, 502, httpx.ConnectError("down")])
+@pytest.mark.parametrize("failure", [400, 413, 502, httpx.ConnectError("down")])
 async def test_the_chat_hears_of_a_file_telegram_refused(
     tmp_path, failure: int | Exception, live: bool, notify_skipped: bool
 ) -> None:
@@ -8358,7 +8359,12 @@ async def test_the_chat_hears_of_a_file_telegram_refused(
     assert notice == (
         "📎 1 file couldn't be sent to Telegram:\n"
         f"- report.md — still at {path}\n"
-        f"Untether removes it after 7 days. To try again, send /file get {path}"
+        "Untether removes it after 7 days. "
+        + (
+            "It's too large for Telegram, so /file get can't send it either."
+            if failure == 413
+            else f"To try again, send /file get {path}"
+        )
     )
     assert kinds == ["final"]  # kept and sent again after an outage (#1207)
 
@@ -15645,6 +15651,7 @@ async def _notice_1779(
     working: int,
     running: str | None = None,
     done: str | None = None,
+    note: str | None = None,
     tree_active: bool = True,
 ) -> str:
     """The first stall notice of a Claude run with 9 idle MCP servers (in the
@@ -15689,6 +15696,15 @@ async def _notice_1779(
                 ok=None if running else True,
             )
         )
+    if note:
+        await edits.on_event(
+            ActionEvent(
+                engine="claude",
+                action=Action(id="n-1", kind="note", title=note),
+                phase="completed",
+                ok=True,
+            )
+        )
     edits._stall_check_interval = 0.01
     edits._STALL_THRESHOLD_SUBAGENT = 0.05
     edits._stall_repeat_seconds = 50.0
@@ -15715,6 +15731,10 @@ async def test_1779_notice_names_the_running_bash_command() -> None:
     text = await _notice_1779(running="grep -c x f\nsleep 1100", working=1)
     assert text == (
         "⏳ Bash command still running (15 min)\nLast: grep -c x f …\n/cancel to stop."
+    )
+    # A finished row after it (Claude's "7-day limit 87% used") changes nothing.
+    assert text == await _notice_1779(
+        running="grep -c x f\nsleep 1100", working=1, note="⚠️ 7-day limit 87% used"
     )
 
 

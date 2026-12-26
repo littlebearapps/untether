@@ -56,6 +56,7 @@ from .model import (
 from .orphan_approvals import OrphanApprovalSurface
 from .presenter import Presenter
 from .progress import (
+    ActionState,
     ProgressState,
     ProgressTracker,
     close_open_actions,
@@ -776,19 +777,27 @@ def _format_outbox_overflow_notice(
     )
 
 
-def _format_outbox_failed_notice(failed: list[tuple[str, str]], cleanup: bool) -> str:
+def _format_outbox_failed_notice(
+    failed: list[tuple[str, str, bool]], cleanup: bool
+) -> str:
     """Files Telegram didn't take: which, and where they are now. ``cleanup``:
     their folder is a run's, which ``prune_old_run_folders`` removes."""
     noun = "file" if len(failed) == 1 else "files"
     lines = [f"\U0001f4ce {len(failed)} {noun} couldn't be sent to Telegram:"]
     lines += [
         f"- {name} \N{EM DASH} still at {where}"
-        for name, where in failed[:_OUTBOX_NOTICE_NAME_CAP]
+        for name, where, _retry in failed[:_OUTBOX_NOTICE_NAME_CAP]
     ]
     if len(failed) > _OUTBOX_NOTICE_NAME_CAP:
         lines.append(f"- … and {len(failed) - _OUTBOX_NOTICE_NAME_CAP} more")
-    kept = "Untether removes it after 7 days. " if cleanup else ""
-    lines.append(f"{kept}To try again, send /file get {failed[0][1]}")
+    again = next((where for _, where, retry in failed if retry), None)
+    last = ["Untether removes it after 7 days."] if cleanup else []
+    last.append(
+        f"To try again, send /file get {again}"
+        if again is not None
+        else "It's too large for Telegram, so /file get can't send it either."
+    )
+    lines.append(" ".join(last))
     return "\n".join(lines)
 
 
@@ -4270,7 +4279,8 @@ class ProgressEdits:
                 # #919/#920: set by the pending_approval branch below.
                 _approval_info: _PendingRequestInfo | None = None
                 _is_approval_reminder = False
-                _action_running = self._has_running_tool()
+                _current = self._current_action()
+                _action_running = _current is not None and not _current.completed
                 n_children = 0
                 # #1779: a running shell command is named, not counted.
                 if threshold_reason == "active_children" and not (
@@ -5400,19 +5410,26 @@ class ProgressEdits:
         # Still within recovery_delay — wait for next tick.
         return "recovery"
 
+    def _current_action(self) -> ActionState | None:
+        """The newest action still running, else the newest. #1779: a finished
+        row (a rate-limit note) can come after the command being waited on."""
+        newest_first = list(reversed(self.tracker._actions.values()))
+        running = (a for a in newest_first if not a.completed)
+        return next(running, newest_first[0] if newest_first else None)
+
     def _last_action_summary(self) -> str | None:
-        """Return a short description of the most recent action."""
-        for action_state in reversed(list(self.tracker._actions.values())):
+        """Return a short description of the current action."""
+        if (action_state := self._current_action()) is not None:
             a = action_state.action
             status = "running" if not action_state.completed else "done"
             return f"{a.kind}:{a.title} ({status})"
         return None
 
     def _last_action_display(self) -> str | None:
-        """#919: user-facing ``Last:`` text — the newest action's title, first
+        """#919: user-facing ``Last:`` text — the current action's title, first
         line only, no ``kind:`` prefix and no ``(status)`` suffix. The raw
         :meth:`_last_action_summary` form stays for log fields."""
-        for action_state in reversed(list(self.tracker._actions.values())):
+        if (action_state := self._current_action()) is not None:
             title = redact_error_secrets(action_state.action.title or "")  # #1774
             line = _trim_line(title, 80)
             # #1779: a later line may be the one still running.
@@ -8285,7 +8302,7 @@ async def handle_message(
     def _run_outbox_dir(oc: Any) -> str:
         return _join_outbox(oc.outbox_dir, outbox_subdir)
 
-    failed_told: set[tuple[str, str]] = set()
+    failed_told: set[tuple[str, str, bool]] = set()
 
     def _untold(result: Any) -> Any:
         """A file Telegram keeps refusing is retried by every later delivery of
