@@ -225,6 +225,18 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "Google API quota exhausted. Check your quota at"
         " console.cloud.google.com, then resume.",
     ),
+    (
+        "insufficient balance",
+        "Your account with the model's provider is out of credit. Add credit"
+        " there, or pick another model with /model, then send your message"
+        " again.",
+    ),
+    (
+        "credit balance is too low",
+        "Your account with the model's provider is out of credit. Add credit"
+        " there, or pick another model with /model, then send your message"
+        " again.",
+    ),
     # Antigravity's own quota / credits errors (#558).
     (
         "quota is used up",
@@ -233,6 +245,16 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
     (
         "ai credits balance is too low",
         "/usage shows each quota group and when it resets.",
+    ),
+    # #1783: Pi's and OpenCode's plan limits ("The usage limit has been
+    # reached", "You have hit your ChatGPT usage limit (pro plan)", "5 hour
+    # usage limit reached"). After the engine-specific limits above, before
+    # the "wait a minute" rate limits below: both arrive as a 429.
+    (
+        "usage limit",
+        "The usage limit on this account is reached. Wait for it to reset, or"
+        " switch model with /model or engine with /config, then send your"
+        " message again.",
     ),
     # --- API overload / server errors ---
     (
@@ -253,12 +275,23 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         " again to carry on.",
     ),
     (
-        "server is overloaded",
+        "is overloaded",
+        "The API server is overloaded. This is temporary"
+        " \N{EM DASH} your session is saved. Try again in a few minutes.",
+    ),
+    # #1783: Pi shows a provider's error body (``529: {"message":"Overloaded"``).
+    (
+        '"overloaded"',
         "The API server is overloaded. This is temporary"
         " \N{EM DASH} your session is saved. Try again in a few minutes.",
     ),
     (
         "internal_server_error",
+        "The API returned an internal server error. This is usually temporary"
+        " \N{EM DASH} your session is saved. Try again shortly.",
+    ),
+    (
+        "internal server error",
         "The API returned an internal server error. This is usually temporary"
         " \N{EM DASH} your session is saved. Try again shortly.",
     ),
@@ -276,6 +309,12 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "gateway timeout",
         "The API gateway timed out (504). This is usually temporary"
         " \N{EM DASH} your session is saved. Try again shortly.",
+    ),
+    (
+        "403 forbidden",
+        "The model's provider refused the request (403 Forbidden). Check that"
+        " your account or API key there can use this model, or pick another"
+        " with /model.",
     ),
     # --- Rate limits ---
     (
@@ -379,6 +418,10 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "Request blocked by content safety filter. Try rephrasing your prompt.",
     ),
     (
+        "content filter",
+        "Request blocked by content safety filter. Try rephrasing your prompt.",
+    ),
+    (
         "harm_category",
         "Request blocked by content safety filter. Try rephrasing your prompt.",
     ),
@@ -432,6 +475,12 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "The engine couldn't reach a service it needs (connection refused)."
         " Check that the service (a local model server or proxy, for example)"
         " is running on the host, then send your message again.",
+    ),
+    (
+        "fetch failed",
+        "The engine couldn't reach its model provider (fetch failed). Check"
+        " the host's network and the provider's address, then send your"
+        " message again.",
     ),
     (
         "connecttimeout",

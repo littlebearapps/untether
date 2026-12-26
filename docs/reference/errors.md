@@ -71,6 +71,8 @@ These are checked first. The end-of-life patterns must outrank the generic `inva
 | `resource_exhausted` | Google API quota exhausted. Check console.cloud.google.com. | Gemini |
 | `switch to another model` / `switch models with /model` | Claude Code can't use this model right now (its usage limit or credits). Pick another model with /model, or wait for the reset ([#1439](https://github.com/littlebearapps/untether/issues/1439)). | Claude |
 | `limit · resets` | Subscription usage limit reached — wait for the reset window, then resume (Claude's weekly and session limits). | Claude |
+| `usage limit` | The usage limit on this account is reached. Wait for it to reset, or switch model with /model or engine with /config, then send your message again ([#1783](https://github.com/littlebearapps/untether/issues/1783)). | All, mostly Pi and OpenCode |
+| `insufficient balance` / `credit balance is too low` | Your account with the model's provider is out of credit. Add credit there, or pick another model with /model, then send your message again ([#1783](https://github.com/littlebearapps/untether/issues/1783)). | All |
 | `quota is used up` | /usage shows each quota group and when it resets. | Antigravity |
 | `ai credits balance is too low` | /usage shows each quota group and when it resets. | Antigravity |
 
@@ -79,12 +81,13 @@ These are checked first. The end-of-life patterns must outrank the generic `inva
 | Pattern | Hint | Engines |
 |---------|------|---------|
 | `overloaded_error` | Anthropic API is overloaded — temporary. Try again in a few minutes. | Claude |
-| `api error: overloaded` / `server is overloaded` | The API server is overloaded — temporary. Try again in a few minutes. | All |
+| `api error: overloaded` / `is overloaded` / `"overloaded"` | The API server is overloaded — temporary. Try again in a few minutes. | All |
 | `stream idle timeout` | The API stopped streaming partway through the answer — send your message again to carry on. | Claude |
-| `internal_server_error` | Internal server error — usually temporary. Try again shortly. | All |
+| `internal_server_error` / `internal server error` | Internal server error — usually temporary. Try again shortly. | All |
 | `bad gateway` | Bad gateway error (502) — usually temporary. Try again shortly. | All |
 | `service unavailable` | API temporarily unavailable (503). Try again in a few minutes. | All |
 | `gateway timeout` | API gateway timed out (504) — usually temporary. Try again shortly. | All |
+| `403 forbidden` | The model's provider refused the request (403 Forbidden). Check that your account or API key there can use this model, or pick another with /model ([#1783](https://github.com/littlebearapps/untether/issues/1783)). | All |
 
 ## Rate limits
 
@@ -126,7 +129,7 @@ A model id or session id that could be read as a command-line flag is refused be
 
 | Pattern | Hint | Engines |
 |---------|------|---------|
-| `content_filter` | Request blocked by content safety filter. Try rephrasing your prompt. | Claude, Gemini |
+| `content_filter` / `content filter` | Request blocked by content safety filter. Try rephrasing your prompt. | All |
 | `harm_category` | Request blocked by content safety filter. Try rephrasing your prompt. | Gemini |
 | `prompt_blocked` | Request blocked by content safety filter. Try rephrasing your prompt. | Gemini |
 | `safety_block` | Request blocked by content safety filter. Try rephrasing your prompt. | Gemini |
@@ -157,6 +160,7 @@ These are checked before the generic `invalid_request_error` pattern, because th
 | Pattern | Hint | Engines |
 |---------|------|---------|
 | `connection refused` | The engine couldn't reach a service it needs (connection refused). Check that the service (a local model server or proxy, for example) is running on the host, then send your message again. | All |
+| `fetch failed` | The engine couldn't reach its model provider. Check the host's network and the provider's address, then send your message again ([#1783](https://github.com/littlebearapps/untether/issues/1783)). | Pi, OpenCode |
 | `connecttimeout` | Connection timed out. Check your network, then try again. | All |
 | `readtimeout` | Connection timed out — usually transient. Try again. | All |
 | `name or service not known` | DNS resolution failed — check your network connection. | All |
