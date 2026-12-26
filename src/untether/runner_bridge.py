@@ -5805,14 +5805,22 @@ class ProgressEdits:
                 # Triggers on: buttons disappear (had→!has), OR keyboard
                 # content changes (old approval replaced by new one, e.g.
                 # ExitPlanMode → Write). Not while its own request still
-                # waits: another request's buttons came and went (#1835).
-                if (
-                    self._outline_refs
-                    and had_approval
-                    and (not has_approval or new_kb != old_kb)
-                    and not any(
-                        a.action.id == self._outline_action and not a.completed
+                # waits: another request's buttons came and went (#1835). And
+                # when it's over without a tap (withdrawn, plan sent back).
+                outline_over = next(
+                    (
+                        a.completed
                         for a in state.actions
+                        if a.action.id == self._outline_action
+                    ),
+                    None,
+                )
+                if self._outline_refs and (
+                    outline_over
+                    or (
+                        outline_over is None
+                        and had_approval
+                        and (not has_approval or new_kb != old_kb)
                     )
                 ):
                     outline_refs = list(self._outline_refs)

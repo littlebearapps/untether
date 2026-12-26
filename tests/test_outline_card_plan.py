@@ -626,3 +626,177 @@ async def test_1835_rescue_without_a_tracked_action(plan: str) -> None:
     else:
         assert "couldn't show the plan" in card.text
         assert _buttons(card) == ["deny", "chat"]
+
+
+# ── a plan-file write that failed is no plan ────────────────────────────────
+
+
+def _write(
+    state: Any, use_id: str, path: Path, body: str | None, *, tool: str = "Write"
+) -> None:
+    """The tool call alone; ``body`` None: an Edit."""
+    inp: dict[str, Any] = {"file_path": str(path)}
+    inp |= {"content": body} if body is not None else {"old_string": "a"}
+    use = {"type": "tool_use", "id": use_id, "name": tool, "input": inp}
+    message = {"id": f"m-{use_id}", "role": "assistant", "model": "claude"}
+    _epm._feed(state, {"type": "assistant", "message": message | {"content": [use]}})
+
+
+def _result(state: Any, use_id: str, *, ok: bool) -> list[Any]:
+    block = {
+        "type": "tool_result",
+        "tool_use_id": use_id,
+        "content": "done" if ok else "File has not been read yet.",
+        "is_error": not ok,
+    }
+    return _epm._feed(
+        state, {"type": "user", "message": {"role": "user", "content": [block]}}
+    )
+
+
+@pytest.fixture
+def plan_file(tmp_path: Path) -> Path:
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+async def _outlined() -> tuple[Any, Any]:
+    state, stdin = _epm._live_session()
+    _exit(state, "r1", "x")
+    await _tap("discuss", "r1")
+    return state, stdin
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+@pytest.mark.parametrize("before", ["confirmed", "on_disk", "nothing"])
+async def test_a_failed_plan_write_is_never_shown(
+    plan_file: Path, tool: str, before: str
+) -> None:
+    state, _ = await _outlined()
+    if before == "confirmed":  # nothing on this disk: only its result says so
+        _write(state, "w0", plan_file, _plan("old"))
+        _result(state, "w0", ok=True)
+    elif before == "on_disk":  # from an earlier session, so "not read yet"
+        plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, _plan("new") if tool == "Write" else None, tool=tool)
+    _result(state, "w1", ok=False)
+    shown = _shown(_exit(state, "r2", _plan("input")))
+    assert shown == _plan("input" if before == "nothing" else "old")
+    await _tap("approve", "r2")
+    assert state.last_exitplanmode_plan == shown
+
+
+async def test_a_failed_plan_write_and_no_plan_at_all_has_no_approve(
+    plan_file: Path,
+) -> None:
+    state, _ = await _outlined()
+    _write(state, "w1", plan_file, _plan("new"))
+    _result(state, "w1", ok=False)
+    _exit(state, "r2", "")  # asked for it once
+    assert "claude_control:approve:r3" not in _callbacks(
+        _hold_of(_exit(state, "r3", ""))
+    )
+
+
+async def test_a_write_after_a_failed_one_is_the_plan(plan_file: Path) -> None:
+    state, _ = await _outlined()
+    _write(state, "w1", plan_file, _plan("first"))
+    _result(state, "w1", ok=False)
+    _write(state, "w2", plan_file, _plan("second"))
+    _result(state, "w2", ok=True)
+    assert _shown(_exit(state, "r2", _plan("input"))) == _plan("second")
+
+
+@pytest.mark.parametrize("ok", [True, False])
+async def test_a_write_whose_result_comes_after_the_card(
+    plan_file: Path, ok: bool
+) -> None:
+    """Write and ExitPlanMode in one message: the request's own plan is the
+    previous one (#793), so the card shows what is being written. If that
+    fails, the card must not stay answerable."""
+    state, stdin = await _outlined()
+    plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, _plan("new"))
+    assert _shown(_exit(state, "r2", _plan("old"))) == _plan("new")
+    if ok:
+        plan_file.write_text(_plan("new"))
+    events = _result(state, "w1", ok=ok)
+    written = stdin.send.await_count
+    if ok:
+        assert claude_mod.plan_approval_pending(SID) and not state.auto_deny_queue
+        await _tap("approve", "r2")
+        assert state.last_exitplanmode_plan == _plan("new")
+        return
+    # Taken back on the wire and on screen; a late tap does nothing.
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r2"]
+    (gone,) = [e for e in events if _is_hold(e) or "sent back" in e.action.title]
+    assert gone.phase == "completed"
+    assert not claude_mod.plan_approval_pending(SID)
+    await _tap("approve", "r2")
+    assert stdin.send.await_count == written
+    assert state.last_exitplanmode_plan is None
+    # Claude's next request gets an outline card again, with the real plan.
+    assert _shown(_exit(state, "r3", _plan("old"))) == _plan("old")
+
+
+async def test_an_edit_that_lands_after_the_card_takes_it_back(
+    plan_file: Path,
+) -> None:
+    state, _ = await _outlined()
+    plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, None, tool="Edit")
+    assert _shown(_exit(state, "r2", _plan("old"))) == _plan("old")
+    plan_file.write_text(_plan("edited"))
+    _result(state, "w1", ok=True)
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r2"]
+    assert _shown(_exit(state, "r3", _plan("old"))) == _plan("edited")
+
+
+async def test_other_tool_results_leave_the_card_alone(plan_file: Path) -> None:
+    state, _ = await _outlined()
+    _exit(state, "r2", _plan("one"))
+    _write(state, "w1", plan_file.parent.parent / "notes.md", "x")
+    _result(state, "w1", ok=False)
+    _result(state, "tu_other", ok=True)
+    assert claude_mod.plan_approval_pending(SID) and not state.auto_deny_queue
+
+
+async def test_a_card_taken_back_leaves_no_outline_buttons(plan_file: Path) -> None:
+    """Through the renderer: the outline message with the buttons goes too."""
+    state, _ = await _outlined()
+    plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, _plan("new"))
+    shown = [e for e in _exit(state, "r2", "") if _is_hold(e)]
+    transport, presenter = _LoopTransport(), _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+    presenter.set_approval_buttons()
+    seen: list[int] = []
+
+    async def drive() -> None:
+        async def step(events: list[Any]) -> None:
+            for event in events:
+                edits.tracker.note_event(event)
+            edits.event_seq += 1
+            with contextlib.suppress(anyio.WouldBlock):
+                edits.signal_send.send_nowait(None)
+            with anyio.fail_after(5):
+                while edits.rendered_seq < edits.event_seq:
+                    await anyio.sleep(0.005)
+
+        await step(shown)
+        with anyio.fail_after(5):
+            while not edits._outline_refs:
+                await anyio.sleep(0.005)
+        seen.extend(ref.message_id for ref in edits._outline_refs)
+        presenter.set_no_approval()
+        await step(_result(state, "w1", ok=False))
+        with anyio.fail_after(5):
+            while not transport.delete_calls:
+                await anyio.sleep(0.005)
+        edits.signal_send.close()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        tg.start_soon(drive)
+    assert seen == [ref.message_id for ref in transport.delete_calls]
