@@ -574,6 +574,11 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
     if not isinstance(inp, dict):
         inp = {}
 
+    # The raw request can carry the previous plan (#793); the plan card shows
+    # the one that Approve carries out.
+    if name == "ExitPlanMode":
+        return None
+
     # Bash/command: show command text
     if action.kind == "command":
         cmd = inp.get("command", "") if isinstance(inp, dict) else str(inp)

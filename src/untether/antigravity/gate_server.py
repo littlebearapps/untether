@@ -530,6 +530,11 @@ class GateRun:
         self.steer_open = True
         # #977: ``close_steer_window`` (a cancel) — never reopened per turn.
         self.steer_shut = False
+        # #1824: the chat options and folder the run started with, and what
+        # its spawn took from the config (``live.config_settings``).
+        self.run_options: Any = None
+        self.run_cwd: Path | None = None
+        self.config_settings: Any = None
         self.closed = False
         self.dead = False  # hooks don't run for this run (liveness)
         self.preinvocation_seen = False
@@ -1539,6 +1544,29 @@ RESPONDER = _GateResponder()
 # ── steer backend (#981; ``live_sessions.steer_backend``) ───────────────────
 
 
+def _settings_changed(run: GateRun, wanted: dict[str, Any]) -> bool:
+    """#1824: the chat's options (``run_options``), folder (``cwd``) or the
+    config changed since *run* started: the message can't join its turn."""
+    from ..runners.run_options import steer_options_match
+    from . import live
+
+    if "run_options" in wanted and (
+        not steer_options_match(run.run_options, wanted["run_options"])
+        or live.config_changed(run.config_settings)
+    ):
+        return True
+    if "cwd" in wanted and wanted["cwd"] != run.run_cwd:
+        logger.info(
+            "antigravity.live_session.context_changed",
+            session_id=run.conversation_id,
+            source="steer",
+            spawn_cwd=None if run.run_cwd is None else str(run.run_cwd),
+            cwd=None if wanted["cwd"] is None else str(wanted["cwd"]),
+        )
+        return True
+    return False
+
+
 class _AgySteer:
     """Steer into a running agy turn through ``PreInvocation.injectSteps``.
 
@@ -1565,6 +1593,8 @@ class _AgySteer:
         run = _BY_CONVERSATION.get(session_id)
         if run is None:
             return None
+        if not run.closing and _settings_changed(run, kwargs):
+            return "options_changed"
         command_uuid = kwargs.get("command_uuid") or secrets.token_hex(8)
         if not run.queue_steer(text, str(command_uuid)):
             return "window_closed"

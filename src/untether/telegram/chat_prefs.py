@@ -8,6 +8,7 @@ from ..context import RunContext
 from ..logging import get_logger
 from ..runners.run_options import CLAUDE_PLAN_AUTO_MODE
 from ..transport import ChannelId
+from ..utils.antigravity_plan import end_discussion
 from .engine_overrides import (
     EngineOverrides,
     migrate_legacy_overrides,
@@ -170,6 +171,7 @@ class ChatPrefsStore(JsonStateStore[_ChatPrefsState]):
             return _normalize_text(chat.default_engine)
 
     async def set_default_engine(self, chat_id: ChannelId, engine: str | None) -> None:
+        end_discussion(chat_id)
         normalized = _normalize_text(engine)
         async with self._lock:
             self._reload_for_write_locked()
@@ -275,6 +277,7 @@ class ChatPrefsStore(JsonStateStore[_ChatPrefsState]):
             return RunContext(project=project, branch=branch)
 
     async def set_context(self, chat_id: ChannelId, context: RunContext | None) -> None:
+        end_discussion(chat_id)
         project = _normalize_text(context.project) if context is not None else None
         branch = _normalize_text(context.branch) if context is not None else None
         async with self._lock:
@@ -321,6 +324,11 @@ class ChatPrefsStore(JsonStateStore[_ChatPrefsState]):
         async with self._lock:
             self._reload_for_write_locked()
             chat = self._get_chat_locked(chat_id)
+            old = chat.engine_overrides.get(engine_key) if chat is not None else None
+            if getattr(old, "permission_mode", None) != getattr(
+                normalized, "permission_mode", None
+            ):
+                end_discussion(chat_id, engine=engine_key)
             if normalized is None:
                 if chat is None:
                     return

@@ -38,7 +38,7 @@ Toggle per chat:
 /planmode clear      # remove override, use engine config default
 ```
 
-Mode is stored per chat and persists across sessions. New runs in the chat use the configured mode. The change applies from your next message; until then the current run and any background wake-ups keep the old mode.
+Mode is stored per chat and persists across sessions. New runs in the chat use the configured mode. The change applies from your next message; until then the current run and any background wake-ups keep the old mode. A message sent while a run is working waits for that run, then starts in the new mode, even in a chat set to [steer](steer-follow-ups.md) or with an explicit `/steer` ([#1824](https://github.com/littlebearapps/untether/issues/1824)).
 
 In a group, changing the mode needs a group admin or the creator, the same as the Permission mode page in `/config`; anyone else gets `changing settings is restricted to group admins.` and nothing changes. `/planmode show` is open to everyone. See [Admin-only commands](group-chat.md#admin-only-commands).
 
@@ -54,6 +54,8 @@ When Claude Code tries to exit plan mode (ExitPlanMode), you see three buttons i
 - **✅ Approve Plan** — let Claude Code carry out the plan
 - **❌ Deny** — block and ask Claude Code to explain
 - **📋 Pause & Outline Plan** — require a written plan first (on its own row)
+
+A message you send while this card is open waits for your answer, even in a chat set to steer ([#1822](https://github.com/littlebearapps/untether/issues/1822)): it runs after the turn ends, and in a plan chat it's planned with a card of its own.
 
 In a plan chat the request also says what approving does: *Approving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.* In a chat where Claude Code switched to plan mode on its own (`/planmode off`), it reads *Approving ends planning; Claude still asks before each action.* When you approve after an outline (below), the confirmation reads `✅ Plan approved — Claude will carry it out now · plan mode resumes when it's done` (the second half only when plan mode will come back, as in a plan chat).
 
@@ -84,6 +86,8 @@ Tapping "Pause & Outline Plan" tells Claude Code to stop and write a comprehensi
 5. The expected end result
 
 This is useful when you want to review the approach before Claude Code starts making changes.
+
+The outline card always shows the plan that is waiting for your answer, so Approve carries out what you read ([#1835](https://github.com/littlebearapps/untether/issues/1835)). If Claude comes back with a different plan after you approved one, you get a new card for it. There's no **Approve Plan** on a card that can't show the whole plan (Claude hasn't written it yet, or a part didn't reach Telegram): tap **Let's discuss** and ask for it again.
 
 ## Outline rendering
 
@@ -120,10 +124,10 @@ For long outlines that span multiple messages, **Approve Plan / Let's discuss / 
 
 After you tap "Pause & Outline Plan", Untether gates ExitPlanMode until it has a readable outline to show you:
 
-- On current Claude Code CLIs the plan body arrives with the ExitPlanMode call itself, so the very next attempt is **held open** — the plan is posted to the chat and Claude Code stays alive while you read it.
-- If Claude Code retries **without** providing an outline (no plan body and no substantial chat text), the attempt is automatically denied with an instruction to write the outline first.
+- On current Claude Code CLIs the plan body arrives with the ExitPlanMode call itself, so the very next attempt is **held open** — the plan, long or short, is posted to the chat and Claude Code stays alive while you read it.
+- If Claude Code retries **without** providing an outline (no plan body and no substantial chat text), the attempt is automatically denied once, with an instruction to write the plan. If the next attempt has no plan text either, you get a card that says so, with **Deny** and **Let's discuss** but no Approve.
 
-Either way, **Approve Plan / Let's discuss / Deny buttons** appear in Telegram so you can act as soon as you've read the outline. This keeps the agent from bulldozing through when you've asked it to slow down and explain its approach, while still giving you a one-tap way to approve once you're satisfied.
+Once there's a plan, **Approve Plan / Let's discuss / Deny buttons** appear in Telegram so you can act as soon as you've read it. This keeps the agent from bulldozing through when you've asked it to slow down and explain its approach, while still giving you a one-tap way to approve once you're satisfied.
 
 *(Earlier versions also enforced a 30–120s escalating cooldown here — a workaround for a Claude Code v2.1.72-2.1.74 retry loop that was fixed upstream and retired in v0.35.4.)*
 

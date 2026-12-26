@@ -1417,8 +1417,8 @@ async def test_996_steer_into_idle_session_in_other_cwd_falls_back(
     cleanup, tmp_path
 ) -> None:
     """Steer mode shares the root cause: an idle steer is the next turn, so a
-    changed cwd returns options_changed (the queue path closes + resumes); a
-    mid-turn steer still folds into the running turn, like changed options."""
+    changed cwd returns options_changed (the queue path closes + resumes).
+    #1824: a mid-turn steer does too, like changed options."""
     from untether.runners.claude import steer_into_session
 
     live, pipe = _install("sid-inj", idle=True)
@@ -1438,9 +1438,14 @@ async def test_996_steer_into_idle_session_in_other_cwd_falls_back(
     )
     assert out == "written_idle"
 
-    live.state.turn_open = True  # busy: the steer joins the running turn
+    live.state.turn_open = True  # busy: only the same folder joins the turn
     out = await steer_into_session(
         "sid-inj", "also", command_uuid="u998", cwd=tmp_path / "proj-b"
+    )
+    assert out == "options_changed"
+    assert len(pipe.sent) == 1
+    out = await steer_into_session(
+        "sid-inj", "also", command_uuid="u999", cwd=tmp_path / "proj-a"
     )
     assert out == "steered"
 
@@ -1861,16 +1866,17 @@ async def test_1467_idle_steer_after_reload_takes_queue_path(
     assert pipe.sent == []
 
 
-async def test_1467_mid_turn_steer_after_reload_still_folds(
+async def test_1467_mid_turn_steer_after_reload_queues(
     cleanup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A running turn is never cut short by a reload: a steer folds into it."""
+    """#1824: a running turn keeps the old settings, so a message sent after
+    the reload doesn't join it. The turn itself is never cut short."""
     live, pipe = _install("sid-inj", idle=False)
     live.state.spawn_settings = _OLD
     monkeypatch.setattr(claude_mod, "SPAWN_SETTINGS", _NEW)
     outcome = await claude_mod.steer_into_session("sid-inj", "hi", command_uuid="u1")
-    assert outcome == "steered"
-    assert len(pipe.sent) == 1
+    assert outcome == "options_changed"
+    assert pipe.sent == [] and not live.closing
 
 
 def test_1467_build_runner_records_the_settings_a_spawn_uses(tmp_path) -> None:

@@ -273,9 +273,9 @@ When Claude requests `ExitPlanMode`:
 ### Outline gate (#570 retired the progressive cooldown)
 
 - After "Pause & Outline Plan", `mark_outline_pending(session_id)` arms a
-  purely TEXT-based gate: ExitPlanMode is auto-denied until
-  `max_text_len_since_cooldown >= _OUTLINE_MIN_CHARS` (200), then held open
-  behind synthetic Approve/Deny buttons
+  purely TEXT-based gate: the next ExitPlanMode with any plan text (or 200+
+  characters of chat text) is held open behind Approve/Deny/Let's discuss; one
+  with none is auto-denied once, then held open without Approve (#1835)
 - The former time-based progressive cooldown (30/60/90/120s escalation) was a
   workaround for the v2.1.72–74 immediate-retry-after-denial loop — verified
   fixed on CLI 2.1.215 and removed (#570)

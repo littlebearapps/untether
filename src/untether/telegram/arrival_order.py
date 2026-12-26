@@ -33,6 +33,7 @@ queued (:func:`place`). ``/new`` covers it with the scheduler's
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -57,9 +58,46 @@ class Ticket:
     finished: bool = False
     placed: bool = False
     dropped_by: str | None = None
+    # False while the prompt may be on its way into a running turn: a drop
+    # may then come too late.
+    stoppable: bool = True
 
 
 _LINES: dict[Scope, deque[Ticket]] = {}
+# #1822: messages still on their way to a line: ``(chat_id, thread_id)``.
+_ARRIVING: list[tuple[int, int | None]] = []
+
+
+def arrive(chat_id: int, thread_id: int | None) -> Callable[[], None]:
+    """A message was accepted whose prompt comes later (a voice note being
+    transcribed, an upload being saved). Call the result once it is in line,
+    or won't be (again does nothing)."""
+    entry = [(chat_id, thread_id)]
+    _ARRIVING.extend(entry)
+
+    def placed() -> None:
+        if entry:
+            _ARRIVING.remove(entry.pop())
+
+    return placed
+
+
+def message_waiting(chat_id: int, thread_filter: ThreadFilter | None) -> bool:
+    """#1822: a message in this chat (or topic) hasn't its place yet, so which
+    conversation it goes to isn't known. One that was dropped and only has to
+    say so doesn't count."""
+    scopes = [
+        *_ARRIVING,
+        *(
+            (scope[0], scope[1])
+            for scope, line in _LINES.items()
+            if any(t.dropped_by is None or not t.stoppable for t in line)
+        ),
+    ]
+    return any(
+        chat == chat_id and (thread_filter is None or thread_filter(thread))
+        for chat, thread in scopes
+    )
 
 
 def take(scope: Scope) -> Ticket:

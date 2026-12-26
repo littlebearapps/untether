@@ -552,9 +552,7 @@
     {
      "action": {
       "detail": {
-       "input": {
-        "plan": "# Plan\n1. Rename the argument\n2. Update the callers"
-       },
+       "input": {},
        "name": "ExitPlanMode"
       },
       "id": "toolu_epm_2",
@@ -591,92 +589,33 @@
    "events": [
     {
      "action": {
-      "detail": {
-       "inline_keyboard": {
-        "buttons": [
-         [
-          {
-           "callback_data": "claude_control:approve:da:golden-session-1",
-           "text": "✅ Approve Plan"
-          },
-          {
-           "callback_data": "claude_control:deny:da:golden-session-1",
-           "text": "❌ Deny"
-          }
-         ],
-         [
-          {
-           "callback_data": "claude_control:chat:da:golden-session-1",
-           "text": "💬 Let's discuss"
-          }
-         ]
-        ]
-       },
-       "request_id": "da:golden-session-1",
-       "request_type": "DiscussApproval",
-       "tool_name": "ExitPlanMode"
-      },
-      "id": "claude.discuss_approve.2",
-      "kind": "warning",
-      "title": "Plan outlined — approve to proceed\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished."
+      "detail": {},
+      "id": "claude.outline_asked.2",
+      "kind": "note",
+      "title": "📋 No plan text yet, so Claude was asked for it"
      },
-     "phase": "started",
+     "level": "info",
+     "ok": true,
+     "phase": "completed",
      "type": "action"
     }
    ],
    "logs": [
-    "debug action.recorded kind=\"warning\" +[logger_name,title]",
+    "debug action.recorded kind=\"note\" +[logger_name,title]",
     "debug claude.plan.not_approved reason=\"outline_guard\" request_id=\"req-epm-2\" +[logger_name,plan_source,rejected]",
     "debug runner.event.cli engine=\"claude\" +[event_type,line,logger_name]",
     "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
     "info control_request.outline_guard_deny request_id=\"req-epm-2\" session_id=\"golden-session-1\" +[logger_name]",
     "info control_request.received agent_id=null decision_reason_type=null permission_mode=\"plan\" request_id=\"req-epm-2\" session_id=\"golden-session-1\" tool_name=\"ExitPlanMode\" unattended=null +[logger_name]",
-    "info control_response.auto_denied channel=\"pipe\" request_id=\"req-epm-2\" +[logger_name]",
-    "info progress_edits.keyboard_attach request_id=\"da:golden-session-1\" tool_name=\"ExitPlanMode\" +[channel_id,keyboard_rows,logger_name,message_id]",
-    "info render_progress.inline_keyboard_found request_id=\"da:golden-session-1\" tool_name=\"ExitPlanMode\" +[action_id,buttons,logger_name]"
+    "info control_response.auto_denied channel=\"pipe\" request_id=\"req-epm-2\" +[logger_name]"
    ],
-   "registry": {
-    "request_to_channel": {
-     "da:golden-session-1": 123
-    },
-    "request_to_originator": {
-     "da:golden-session-1": 7001
-    },
-    "request_to_session": {
-     "da:golden-session-1": "golden-session-1"
-    },
-    "states": {
-     "golden-session-1": {
-      "awaiting_user_approval": true,
-      "control_registered": [
-       "da:golden-session-1"
-      ],
-      "control_request_snapshot": [
-       {
-        "agent_id": null,
-        "answerable_by_text": false,
-        "decision_reason": null,
-        "input_details": "",
-        "kind": "synthetic",
-        "request_id": "da:golden-session-1",
-        "session_id": "golden-session-1",
-        "tool_name": "DiscussApproval",
-        "writer_ok": true
-       }
-      ],
-      "request_to_action": {
-       "da:golden-session-1": "claude.discuss_approve.2"
-      }
-     }
-    }
-   },
    "stdin": [
     {
      "response": {
       "request_id": "req-epm-2",
       "response": {
        "behavior": "deny",
-       "message": "REJECTED — your ExitPlanMode call was automatically blocked because you have not written enough visible text yet.\n\nThe user is waiting to read your plan outline on their phone. Write it NOW as your next assistant message — at least 15 lines of visible text covering files, changes, order, and key decisions.\n\nDo NOT call ExitPlanMode again until you have written the outline. Any further calls without visible outline text will also be rejected."
+       "message": "Not approved yet: your ExitPlanMode call had no plan text, so the user has nothing to read.\n\nWrite the plan now as your next assistant message (files, changes, order and key decisions; as short as the task needs), then call ExitPlanMode again."
       },
       "subtype": "success"
      },
@@ -687,31 +626,16 @@
    "telegram": [
     {
      "entities": [
-      "code@373+32"
+      "code@175+32"
      ],
      "id": 1,
      "keyboard": [
-      [
-       "✅ Approve Plan => claude_control:approve:da:golden-session-1",
-       "❌ Deny => claude_control:deny:da:golden-session-1"
-      ],
-      [
-       "💬 Let's discuss => claude_control:chat:da:golden-session-1"
-      ],
       [
        "cancel => untether:cancel"
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 4\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n▸ tool: ExitPlanMode\n▸ Plan outlined — approve to proceed\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
-    },
-    {
-     "chat": 123,
-     "id": 4,
-     "notify": true,
-     "op": "send",
-     "reply_to": 1,
-     "text": "Action required — approval needed"
+     "text": "working · claude · <t> · step 4\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n▸ tool: ExitPlanMode\n📋 No plan text yet, so Claude was asked for it\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     }
    ]
   },
@@ -720,9 +644,7 @@
     {
      "action": {
       "detail": {
-       "input": {
-        "plan": "# Plan\n1. Rename the argument\n2. Update the callers"
-       },
+       "input": {},
        "is_error": true,
        "name": "ExitPlanMode",
        "result_len": 52,
@@ -741,105 +663,27 @@
    "logs": [
     "debug action.recorded kind=\"tool\" +[logger_name,title]",
     "debug runner.event.cli engine=\"claude\" +[event_type,line,logger_name]",
-    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
-    "info render_progress.inline_keyboard_found request_id=\"da:golden-session-1\" tool_name=\"ExitPlanMode\" +[action_id,buttons,logger_name]"
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]"
    ],
    "step": "emit:user/tool_result:toolu_epm_2",
    "telegram": [
     {
      "entities": [
-      "code@373+32"
+      "code@175+32"
      ],
      "id": 1,
      "keyboard": [
-      [
-       "✅ Approve Plan => claude_control:approve:da:golden-session-1",
-       "❌ Deny => claude_control:deny:da:golden-session-1"
-      ],
-      [
-       "💬 Let's discuss => claude_control:chat:da:golden-session-1"
-      ],
       [
        "cancel => untether:cancel"
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 4\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n✗ tool: ExitPlanMode\n▸ Plan outlined — approve to proceed\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
-    }
-   ]
-  },
-  {
-   "logs": [
-    "debug callback.executed command=\"claude_control\" +[chat_id,logger_name]",
-    "info callback.answered command=\"claude_control\" early=true has_toast=true +[chat_id,latency_ms,logger_name,queue_wait_ms,total_ms]",
-    "info callback.dispatch command=\"claude_control\" +[chat_id,logger_name]",
-    "info claude_control.discuss_plan_approved session_id=\"golden-session-1\" +[logger_name]"
-   ],
-   "registry": {
-    "discuss_approved": [
-     "golden-session-1"
-    ],
-    "discuss_feedback_refs": {
-     "golden-session-1": "<removed>"
-    },
-    "handled": [
-     [
-      "req-epm-1",
-      {
-       "action": "discuss",
-       "channel_id": 123,
-       "outcome": "answered"
-      }
-     ],
-     [
-      "da:golden-session-1",
-      {
-       "action": "approve",
-       "channel_id": 123,
-       "outcome": "answered"
-      }
-     ]
-    ],
-    "outline_pending": [],
-    "request_to_session": {
-     "da:golden-session-1": "<removed>"
-    },
-    "states": {
-     "golden-session-1": {
-      "awaiting_user_approval": false,
-      "control_registered": [],
-      "control_request_snapshot": []
-     }
-    }
-   },
-   "step": "do:tap data=claude_control:approve:da:golden-session-1",
-   "telegram": [
-    {
-     "id": 3,
-     "op": "edit",
-     "text": "✅ Plan approved — Claude will carry it out now · plan mode resumes when it's done"
-    },
-    {
-     "callback_query_id": "cb-2",
-     "op": "answer_callback",
-     "show_alert": null,
-     "text": "Approved"
+     "text": "working · claude · <t> · step 4\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n✗ tool: ExitPlanMode\n📋 No plan text yet, so Claude was asked for it\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     }
    ]
   },
   {
    "events": [
-    {
-     "action": {
-      "detail": {},
-      "id": "claude.discuss_approve.2",
-      "kind": "warning",
-      "title": "Permission resolved"
-     },
-     "ok": true,
-     "phase": "completed",
-     "type": "action"
-    },
     {
      "action": {
       "detail": {
@@ -858,26 +702,14 @@
    ],
    "logs": [
     "debug action.recorded kind=\"tool\" +[logger_name,title]",
-    "debug action.recorded kind=\"warning\" +[logger_name,title]",
-    "debug control_request.reconciled request_id=\"da:golden-session-1\" +[action_id,logger_name]",
-    "debug runner.event.cli engine=\"claude\" +[event_type,line,logger_name]",
     "debug runner.event.cli engine=\"claude\" +[event_type,line,logger_name]",
     "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]"
    ],
-   "registry": {
-    "states": {
-     "golden-session-1": {
-      "request_to_action": {
-       "da:golden-session-1": "<removed>"
-      }
-     }
-    }
-   },
    "step": "emit:assistant/tool_use:ExitPlanMode",
    "telegram": [
     {
      "entities": [
-      "code@170+32"
+      "code@196+32"
      ],
      "id": 1,
      "keyboard": [
@@ -886,26 +718,202 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 5\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n✗ tool: ExitPlanMode\n✓ Permission resolved\n▸ tool: ExitPlanMode\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 5\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n✗ tool: ExitPlanMode\n📋 No plan text yet, so Claude was asked for it\n▸ tool: ExitPlanMode\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+    }
+   ]
+  },
+  {
+   "events": [
+    {
+     "action": {
+      "detail": {
+       "inline_keyboard": {
+        "buttons": [
+         [
+          {
+           "callback_data": "claude_control:approve:req-epm-3",
+           "text": "✅ Approve Plan"
+          },
+          {
+           "callback_data": "claude_control:deny:req-epm-3",
+           "text": "❌ Deny"
+          }
+         ],
+         [
+          {
+           "callback_data": "claude_control:chat:req-epm-3",
+           "text": "💬 Let's discuss"
+          }
+         ]
+        ]
+       },
+       "outline_full_text": "# Plan\n1. Rename the argument\n2. Update the callers",
+       "request_id": "req-epm-3",
+       "request_type": "DiscussApproval",
+       "tool_name": "ExitPlanMode"
+      },
+      "id": "claude.discuss_approve.3",
+      "kind": "warning",
+      "title": "📋 Plan outline (see above)\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished."
+     },
+     "phase": "started",
+     "type": "action"
+    }
+   ],
+   "logs": [
+    "debug action.recorded kind=\"warning\" +[logger_name,title]",
+    "debug runner.event.cli engine=\"claude\" +[event_type,line,logger_name]",
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
+    "info control_request.discuss_outline_hold_open request_id=\"req-epm-3\" session_id=\"golden-session-1\" +[logger_name,text_chars]",
+    "info control_request.received agent_id=null decision_reason_type=null permission_mode=\"plan\" request_id=\"req-epm-3\" session_id=\"golden-session-1\" tool_name=\"ExitPlanMode\" unattended=null +[logger_name]",
+    "info render_progress.inline_keyboard_found request_id=\"req-epm-3\" tool_name=\"ExitPlanMode\" +[action_id,buttons,logger_name]"
+   ],
+   "registry": {
+    "outline_pending": [],
+    "request_to_channel": {
+     "req-epm-3": 123
+    },
+    "request_to_input": {
+     "req-epm-3": {
+      "plan": "# Plan\n1. Rename the argument\n2. Update the callers"
+     }
+    },
+    "request_to_originator": {
+     "req-epm-3": 7001
+    },
+    "request_to_session": {
+     "req-epm-3": "golden-session-1"
+    },
+    "request_to_tool_name": {
+     "req-epm-3": "ExitPlanMode"
+    },
+    "states": {
+     "golden-session-1": {
+      "awaiting_user_approval": true,
+      "control_registered": [
+       "req-epm-3"
+      ],
+      "control_request_snapshot": [
+       {
+        "agent_id": null,
+        "answerable_by_text": false,
+        "decision_reason": null,
+        "input_details": "# Plan\n1. Rename the argument\n2. Update the callers",
+        "kind": "outline_hold",
+        "request_id": "req-epm-3",
+        "session_id": "golden-session-1",
+        "tool_name": "ExitPlanMode",
+        "writer_ok": true
+       }
+      ],
+      "exitplanmode_plans": {
+       "req-epm-3": "# Plan\n1. Rename the argument\n2. Update the callers"
+      },
+      "pending_control_requests": [
+       "req-epm-3"
+      ],
+      "request_to_action": {
+       "req-epm-3": "claude.discuss_approve.3"
+      }
+     }
+    }
+   },
+   "step": "emit:control_request/can_use_tool/ExitPlanMode/req-epm-3",
+   "telegram": [
+    {
+     "entities": [
+      "code@414+32"
+     ],
+     "id": 1,
+     "keyboard": [
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 6\n\n✓ Permission resolved\n✗ tool: ExitPlanMode\n📋 No plan text yet, so Claude was asked for it\n▸ tool: ExitPlanMode\n▸ 📋 Plan outline (see above)\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     },
     {
+     "chat": 123,
+     "entities": [
+      "underline@0+4",
+      "bold@0+4"
+     ],
      "id": 4,
-     "op": "delete"
+     "keyboard": [
+      [
+       "✅ Approve Plan => claude_control:approve:req-epm-3",
+       "❌ Deny => claude_control:deny:req-epm-3"
+      ],
+      [
+       "💬 Let's discuss => claude_control:chat:req-epm-3"
+      ],
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "notify": false,
+     "op": "send",
+     "reply_to": 1,
+     "text": "PLAN\n1. Rename the argument\n2. Update the callers"
     }
    ]
   },
   {
    "logs": [
-    "debug claude.plan.approved request_id=\"req-epm-3\" session_id=\"golden-session-1\" source=\"discuss_approved\" +[logger_name,plan_chars,plan_source]",
-    "info control_request.discuss_approved request_id=\"req-epm-3\" session_id=\"golden-session-1\" +[logger_name]",
-    "info control_request.received agent_id=null decision_reason_type=null permission_mode=\"plan\" request_id=\"req-epm-3\" session_id=\"golden-session-1\" tool_name=\"ExitPlanMode\" unattended=null +[logger_name]",
-    "info control_response.auto_approved channel=\"pipe\" request_id=\"req-epm-3\" +[logger_name]"
+    "debug callback.executed command=\"claude_control\" +[chat_id,logger_name]",
+    "debug claude.plan.approved request_id=\"req-epm-3\" session_id=\"golden-session-1\" source=\"telegram\" +[logger_name,plan_chars,plan_source]",
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
+    "info callback.answered command=\"claude_control\" early=true has_toast=true +[chat_id,latency_ms,logger_name,queue_wait_ms,total_ms]",
+    "info callback.dispatch command=\"claude_control\" +[chat_id,logger_name]",
+    "info claude_control.sent approved=true request_id=\"req-epm-3\" tool_name=\"ExitPlanMode\" +[logger_name]",
+    "info control_response.sent approved=true channel=\"pipe\" permission_mode=\"plan\" request_id=\"req-epm-3\" session_id=\"golden-session-1\" tool_name=\"ExitPlanMode\" +[logger_name]",
+    "info progress_edits.keyboard_retired request_id=\"req-epm-3\" +[action_id,logger_name]"
    ],
    "registry": {
-    "discuss_approved": [],
+    "discuss_feedback_refs": {
+     "golden-session-1": "<removed>"
+    },
+    "handled": [
+     [
+      "req-epm-1",
+      {
+       "action": "discuss",
+       "channel_id": 123,
+       "outcome": "answered"
+      }
+     ],
+     [
+      "req-epm-3",
+      {
+       "action": "approve",
+       "channel_id": 123,
+       "outcome": "answered"
+      }
+     ]
+    ],
     "plan_exit_approved": [
      "golden-session-1"
-    ]
+    ],
+    "request_to_input": {
+     "req-epm-3": "<removed>"
+    },
+    "request_to_session": {
+     "req-epm-3": "<removed>"
+    },
+    "request_to_tool_name": {
+     "req-epm-3": "<removed>"
+    },
+    "states": {
+     "golden-session-1": {
+      "awaiting_user_approval": false,
+      "control_registered": [],
+      "control_request_snapshot": [],
+      "exitplanmode_plans": {
+       "req-epm-3": "<removed>"
+      }
+     }
+    }
    },
    "stdin": [
     {
@@ -922,7 +930,37 @@
      "type": "control_response"
     }
    ],
-   "step": "emit:control_request/can_use_tool/ExitPlanMode/req-epm-3"
+   "step": "do:tap data=claude_control:approve:req-epm-3",
+   "telegram": [
+    {
+     "entities": [
+      "code@205+32"
+     ],
+     "id": 1,
+     "keyboard": [
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 6\n\n✓ Permission resolved\n✗ tool: ExitPlanMode\n📋 No plan text yet, so Claude was asked for it\n▸ tool: ExitPlanMode\n▸ 📋 Plan outline (see above)\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+    },
+    {
+     "id": 3,
+     "op": "edit",
+     "text": "✅ Plan approved — Claude will carry it out now · plan mode resumes when it's done"
+    },
+    {
+     "id": 4,
+     "op": "delete"
+    },
+    {
+     "callback_query_id": "cb-2",
+     "op": "answer_callback",
+     "show_alert": null,
+     "text": "Approved"
+    }
+   ]
   },
   {
    "logs": [
@@ -939,6 +977,17 @@
   },
   {
    "events": [
+    {
+     "action": {
+      "detail": {},
+      "id": "claude.discuss_approve.3",
+      "kind": "warning",
+      "title": "Permission resolved"
+     },
+     "ok": true,
+     "phase": "completed",
+     "type": "action"
+    },
     {
      "action": {
       "detail": {
@@ -962,14 +1011,27 @@
    ],
    "logs": [
     "debug action.recorded kind=\"tool\" +[logger_name,title]",
+    "debug action.recorded kind=\"warning\" +[logger_name,title]",
+    "debug control_request.reconciled request_id=\"req-epm-3\" +[action_id,logger_name]",
+    "debug runner.event.cli engine=\"claude\" +[event_type,line,logger_name]",
     "debug runner.event.cli engine=\"claude\" +[event_type,line,logger_name]",
     "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]"
    ],
+   "registry": {
+    "states": {
+     "golden-session-1": {
+      "pending_control_requests": [],
+      "request_to_action": {
+       "req-epm-3": "<removed>"
+      }
+     }
+    }
+   },
    "step": "emit:user/tool_result:toolu_epm_3",
    "telegram": [
     {
      "entities": [
-      "code@170+32"
+      "code@197+32"
      ],
      "id": 1,
      "keyboard": [
@@ -978,7 +1040,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 5\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n✗ tool: ExitPlanMode\n✓ Permission resolved\n✓ tool: ExitPlanMode\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 6\n\n✓ Permission resolved\n✗ tool: ExitPlanMode\n📋 No plan text yet, so Claude was asked for it\n✓ tool: ExitPlanMode\n✓ Permission resolved\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     }
    ]
   },
@@ -1062,7 +1124,7 @@
    "telegram": [
     {
      "entities": [
-      "code@188+32"
+      "code@215+32"
      ],
      "id": 1,
      "keyboard": [
@@ -1071,7 +1133,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 5\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n✗ tool: ExitPlanMode\n✓ Permission resolved\n✓ tool: ExitPlanMode\n\n🏷 claude-golden-1 · plan · ✓ turn complete\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 6\n\n✓ Permission resolved\n✗ tool: ExitPlanMode\n📋 No plan text yet, so Claude was asked for it\n✓ tool: ExitPlanMode\n✓ Permission resolved\n\n🏷 claude-golden-1 · plan · ✓ turn complete\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 3,
@@ -1090,7 +1152,7 @@
      "op": "send",
      "replace": 1,
      "reply_to": 10,
-     "text": "done · claude · <t> · step 5\n\n📋 Plan (approved):\n\nPLAN\n1. Rename the argument\n2. Update the callers\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n\nDone.\n\n🏷 claude-golden-1 · plan · ✓ turn complete\n💰$0.01 · 4 tn · 1.0s · 10/5\n\n↩️ claude --resume golden-session-1"
+     "text": "done · claude · <t> · step 6\n\n📋 Plan (approved):\n\nPLAN\n1. Rename the argument\n2. Update the callers\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n\nDone.\n\n🏷 claude-golden-1 · plan · ✓ turn complete\n💰$0.01 · 4 tn · 1.0s · 10/5\n\n↩️ claude --resume golden-session-1"
     }
    ]
   },

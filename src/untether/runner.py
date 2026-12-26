@@ -190,6 +190,10 @@ def note_review_card_ref(card_id: str, ref: Any) -> None:
     _bounded_put(_REVIEW_CARD_REFS, card_id, ref)
 
 
+def review_card_ref(card_id: str) -> Any:
+    return _REVIEW_CARD_REFS.get(card_id)
+
+
 def pop_review_card_ref(card_id: str) -> Any:
     return _REVIEW_CARD_REFS.pop(card_id, None)
 

@@ -4,7 +4,7 @@ import inspect
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import anyio
@@ -93,6 +93,10 @@ class TelegramPresenter:
     ) -> None:
         self._formatter = formatter or MarkdownFormatter()
         self._message_overflow = message_overflow
+
+    def splitting(self) -> TelegramPresenter:
+        """The same, but a long final is always split, never trimmed."""
+        return TelegramPresenter(formatter=self._formatter, message_overflow="split")
 
     def refresh_progress_settings(self, progress: object) -> None:
         """Push a fresh ``ProgressSettings`` snapshot into the formatter (#269).
@@ -319,16 +323,20 @@ class TelegramTransport:
         message_thread_id: int | None,
         replace_message_id: int | None,
         notify: bool,
+        after: list[RenderedMessage],
     ) -> dict[str, Any]:
         """#1207: ``send_message`` kwargs that keep a final's unsent
         ``chunks()`` when its send certainly failed and is worth repeating
         (never sent, or an HTTP 5xx). The outbox op reports it when it runs,
         so it is kept even after the waiter was cut short (#928). Sets
-        ``state["kept"]``."""
+        ``state["kept"]``. ``after``: the chunks behind this one; a review card
+        among them learns that a part is missing, however the send ended."""
         if current_message_kind() != "final":
             return {}
 
         def keep(outcome: SendOutcome) -> None:
+            for chunk in after:
+                self._if_incomplete(chunk)
             if outcome != "resendable":
                 return
             state["kept"] = True
@@ -439,6 +447,12 @@ class TelegramTransport:
             "notify": bool(message.extra.get("followup_notify", True)),
         }
 
+    @staticmethod
+    def _if_incomplete(chunk: RenderedMessage) -> RenderedMessage:
+        """What to send for *chunk* when one before it didn't arrive."""
+        hook = chunk.extra.get("on_incomplete")
+        return hook() if callable(hook) else chunk
+
     async def _send_followups(
         self,
         *,
@@ -454,7 +468,10 @@ class TelegramTransport:
             "message_thread_id": message_thread_id,
             "notify": notify,
         }
+        lost = False
         for index, followup in enumerate(followups):
+            if lost:
+                followup = self._if_incomplete(followup)
             # #1207: a failed chunk keeps itself and the rest (sent in order
             # by the redelivery); once the rest are queued, only itself.
             state = {"split": False, "kept": False}
@@ -468,6 +485,7 @@ class TelegramTransport:
                 message_thread_id=message_thread_id,
                 replace_message_id=None,
                 notify=notify,
+                after=followups[index + 1 :],
             )
             try:
                 sent = await self._bot.send_message(
@@ -475,6 +493,7 @@ class TelegramTransport:
                 )
                 if sent is None and state["kept"]:
                     return
+                lost = lost or sent is None
                 await self._note_followup_sent(
                     followup, chat_id, sent, message_thread_id
                 )
@@ -483,9 +502,13 @@ class TelegramTransport:
                 # send short. This chunk is already queued; queue the rest
                 # too, or the final would silently end part-way.
                 state["split"] = True
-                await self._queue_followups(followups=followups[index + 1 :], **route)
+                rest = followups[index + 1 :]
+                if lost:
+                    rest = [self._if_incomplete(chunk) for chunk in rest]
+                await self._queue_followups(followups=rest, **route)
                 raise
             except Exception as exc:  # noqa: BLE001
+                lost = True
                 logger.warning(
                     "transport.followup.failed",
                     chat_id=chat_id,
@@ -540,7 +563,7 @@ class TelegramTransport:
             count=len(followups),
         )
         with anyio.CancelScope(shield=True):
-            for followup in followups:
+            for index, followup in enumerate(followups):
                 keep = self._final_keeper(
                     chat_id=chat_id,
                     chunks=lambda f=followup: [f],
@@ -549,6 +572,7 @@ class TelegramTransport:
                     message_thread_id=message_thread_id,
                     replace_message_id=None,
                     notify=notify,
+                    after=followups[index + 1 :],
                 )
                 try:
                     await self._bot.send_message(
@@ -563,6 +587,8 @@ class TelegramTransport:
                         **keep,
                     )
                 except Exception as exc:  # noqa: BLE001
+                    for chunk in followups[index + 1 :]:
+                        self._if_incomplete(chunk)
                     logger.warning(
                         "transport.followup.failed",
                         chat_id=chat_id,
@@ -630,6 +656,7 @@ class TelegramTransport:
             message_thread_id=message_thread_id,
             replace_message_id=replace_message_id,
             notify=notify,
+            after=followups,
         )
 
         def note_abandoned_unconfirmed() -> None:
@@ -746,7 +773,8 @@ class TelegramTransport:
                 message_id=message_id,
                 has_reply_markup=reply_markup is not None,
             )
-            return ref
+            # #1803: marked, for a caller that needs its own text to be shown.
+            return replace(ref, raw=SUPERSEDED)
         if edited is None:
             if wait:
                 # #598: attach the recorded failure reason — previously the

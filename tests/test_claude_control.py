@@ -15,6 +15,7 @@ from untether.events import EventFactory
 from untether.logging import get_logger
 from untether.model import ActionEvent, ResumeToken
 from untether.runner import JsonlStreamState
+from untether.runners import claude as claude_mod
 from untether.runners.claude import (
     _ACTIVE_RUNNERS,
     _DISCUSS_APPROVED,
@@ -1000,7 +1001,7 @@ def test_mark_outline_pending_marks_session() -> None:
 
 def test_exit_plan_mode_auto_denied_while_outline_pending_without_text() -> None:
     """ExitPlanMode while outline-pending with no written text queues an
-    auto-deny and returns a synthetic ActionEvent with Approve/Deny buttons."""
+    auto-deny and says so without buttons: nothing waits for an answer."""
     state, factory = _make_state_with_session("sess-cooldown")
     mark_outline_pending("sess-cooldown")
 
@@ -1019,42 +1020,10 @@ def test_exit_plan_mode_auto_denied_while_outline_pending_without_text() -> None
 
     assert len(state.auto_deny_queue) == 1
     assert state.auto_deny_queue[0][0] == "req-cd-deny"
-    # Synthetic Approve/Deny buttons returned as ActionEvent
-    assert len(events) == 1
-    evt = events[0]
-    assert isinstance(evt, ActionEvent)
-    assert evt.action.kind == "warning"
-    assert "approve to proceed" in evt.action.title.lower()
-    assert evt.action.detail["request_id"] == "da:sess-cooldown"
-    buttons = evt.action.detail["inline_keyboard"]["buttons"]
-    assert len(buttons) == 2  # [Approve + Deny], [Let's discuss]
-    assert len(buttons[0]) == 2
-    assert "Approve" in buttons[0][0]["text"]  # "✅ Approve Plan"
-    assert buttons[1][0]["text"] == "💬 Let's discuss"
-
-
-def test_exit_plan_mode_blocked_without_outline_regardless_of_time() -> None:
-    """ExitPlanMode with no outline written is blocked no matter how much
-    time has passed since the Pause & Outline click (#570: purely text-gated)."""
-    state, factory = _make_state_with_session("sess-cd-expired")
-    mark_outline_pending("sess-cd-expired")
-
-    event = _decode_event(
-        {
-            "type": "control_request",
-            "request_id": "req-cd-ok",
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": "ExitPlanMode",
-                "input": {},
-            },
-        }
-    )
-    translate_claude_event(event, title="claude", state=state, factory=factory)
-
-    # Outline guard blocks ExitPlanMode — auto-denied with escalation
-    assert len(state.auto_deny_queue) == 1
-    assert "REJECTED" in state.auto_deny_queue[0][1]
+    (evt,) = events
+    assert isinstance(evt, ActionEvent) and evt.phase == "completed"
+    assert "Claude was asked for it" in evt.action.title
+    assert "inline_keyboard" not in evt.action.detail
 
 
 def test_exit_plan_mode_with_outline_shows_synthetic_buttons() -> None:
@@ -1068,6 +1037,7 @@ def test_exit_plan_mode_with_outline_shows_synthetic_buttons() -> None:
     mark_outline_pending("sess-cd-outline")
     # Simulate outline written
     state.max_text_len_since_cooldown = 300
+    state.outline_text = "o" * 300
 
     event = _decode_event(
         {
@@ -2741,6 +2711,8 @@ def test_post_outline_title_has_caption(outline_written: bool) -> None:
     if outline_written:
         state.max_text_len_since_cooldown = 500
         state.outline_text = "x" * 300
+    else:
+        state.outline_asked = True
     events = translate_claude_event(
         _exit_plan_request("req-outline-383"),
         title="claude",
@@ -2749,11 +2721,14 @@ def test_post_outline_title_has_caption(outline_written: bool) -> None:
     )
     action = events[-1].action
     head, _, caption = action.title.partition("\n")
-    assert head in {"📋 Plan outline (see above)", "Plan outlined — approve to proceed"}
-    assert caption == _CARRY_OUT + _RESUMES
-    assert action.detail["inline_keyboard"]["buttons"][0][0]["text"] == (
-        "✅ Approve Plan"
-    )
+    first = action.detail["inline_keyboard"]["buttons"][0][0]["text"]
+    if outline_written:
+        assert head == "📋 Plan outline (see above)"
+        assert caption == _CARRY_OUT + _RESUMES
+        assert first == "✅ Approve Plan"
+    else:  # #1835: nothing to approve yet, so no caption and no Approve
+        assert "there's no plan text" in head and caption == ""
+        assert first == "❌ Deny"
 
 
 def _approve_ctx(request_id: str, executor: Any) -> Any:
@@ -3581,7 +3556,7 @@ def test_684_cancel_after_tap_not_yet_reconciled_keeps_answer() -> None:
 
 
 @pytest_684
-def test_684_registered_at_set_on_all_three_paths() -> None:
+def test_684_registered_at_set_while_a_request_waits() -> None:
     state, factory = _make_state_with_session("sess-reg")
     _raise_bash(state, factory, "r-normal")
     assert "r-normal" in state.control_registered_at
@@ -3589,8 +3564,8 @@ def test_684_registered_at_set_on_all_three_paths() -> None:
     state.prompting_mode = False
     mark_outline_pending("sess-reg")
     state.max_text_len_since_cooldown = 0
-    _raise_exit_plan(state, factory, "r-guard")  # outline guard → da:
-    assert "da:sess-reg" in state.control_registered_at
+    _raise_exit_plan(state, factory, "r-guard")  # refused: nothing waits
+    assert "r-guard" not in state.control_registered_at
 
     state.max_text_len_since_cooldown = 500
     _raise_exit_plan(state, factory, "r-hold")  # outline ready → hold-open
@@ -3611,11 +3586,11 @@ def test_684_snapshot_kinds_and_flags() -> None:
     )
     state.prompting_mode = False
     mark_outline_pending("sess-snap")
-    _raise_exit_plan(state, factory, "r-g")  # → da:sess-snap
+    _raise_exit_plan(state, factory, "r-g")
     state.max_text_len_since_cooldown = 500
     mark_outline_pending("sess-snap")
-    _raise_exit_plan(state, factory, "r-h")  # hold-open (supersedes da:)
-    # Re-register a da: entry to see the synthetic kind.
+    _raise_exit_plan(state, factory, "r-h")  # hold-open
+    # A da: entry, to see the synthetic kind.
     _REQUEST_TO_SESSION["da:sess-snap"] = "sess-snap"
     state.control_registered_at["da:sess-snap"] = 0.0
     # A stale timestamp for an answered request is pruned.
@@ -3644,37 +3619,6 @@ def test_684_snapshot_kinds_and_flags() -> None:
     _REQUEST_TO_SESSION.pop("r-tool")
     assert "r-tool" not in {s.request_id for s in state.control_request_snapshot()}
     claude_mod._PENDING_ASK_REQUESTS.clear()
-
-
-@pytest_684
-def test_684_da_superseded_by_hold_open() -> None:
-    from structlog.testing import capture_logs
-
-    from untether.runners.claude import (
-        ControlRequestStatus,
-        classify_control_request,
-        pending_control_requests_for_session,
-    )
-
-    state, factory = _make_state_with_session("sess")
-    mark_outline_pending("sess")
-    guard = _raise_exit_plan(state, factory, "r-guard")
-    da_action = _started_action_id(guard)
-    assert _REQUEST_TO_SESSION["da:sess"] == "sess"
-
-    state.max_text_len_since_cooldown = 500
-    with capture_logs() as logs:
-        events = _raise_exit_plan(state, factory, "r-real")
-    assert "da:sess" not in _REQUEST_TO_SESSION
-    completed = [e for e in events if e.phase == "completed"]
-    assert [e.action.id for e in completed] == [da_action]
-    assert events[0].phase == "completed"  # prepended before the new keyboard
-    assert _events_named(logs, "control_request.da_superseded")
-    assert pending_control_requests_for_session("sess") == 1
-    lookup = classify_control_request("da:sess")
-    assert lookup.status is ControlRequestStatus.ALREADY_HANDLED
-    assert lookup.prior is not None
-    assert (lookup.prior.action, lookup.prior.outcome) == ("superseded", "expired")
 
 
 def test_684_dead_timeout_attrs_removed() -> None:
@@ -3830,27 +3774,6 @@ def _388_outline_round(chat: int, *, outline_chars: int, session_id: str):
     return state, events
 
 
-@pytest.mark.anyio
-async def test_388_synthetic_da_button_bound() -> None:
-    from untether.runners.claude import _REQUEST_TO_CHANNEL
-    from untether.telegram.commands.claude_control import (
-        _NOT_FOUND_TEXT,
-        ClaudeControlCommand,
-    )
-
-    session_id = "sess-388da"
-    _388_outline_round(111, outline_chars=0, session_id=session_id)
-    da = f"da:{session_id}"
-    assert _REQUEST_TO_SESSION.get(da) == session_id
-    assert _REQUEST_TO_CHANNEL[da] == 111
-    result = await ClaudeControlCommand().handle(
-        _ctl_ctx("approve", da, channel_id=222)
-    )
-    assert result is not None and result.text == _NOT_FOUND_TEXT
-    assert session_id not in _DISCUSS_APPROVED  # verdict not applied
-    assert da in _REQUEST_TO_SESSION
-
-
 def test_388_outline_hold_open_request_bound() -> None:
     from untether.runners.claude import (
         _REQUEST_TO_CHANNEL,
@@ -3984,7 +3907,7 @@ def test_388_every_registration_binds_its_channel() -> None:
         and isinstance(node.func, ast.Name)
         and node.func.id == "register"
     ]
-    assert len(sites) >= 4, sites  # outline hold, da:, can_use_tool, other
+    assert len(sites) >= 3, sites  # outline hold, can_use_tool, other
 
     reg_tree = ast.parse(Path(registry.__file__).read_text(encoding="utf-8"))
     writers = direct_assignments(reg_tree)
@@ -4167,6 +4090,7 @@ def test_822_keyboard_detail_has_tool_name() -> None:
     session_id = "sess-822o"
     state2, factory2 = _make_state_with_session(session_id)
     mark_outline_pending(session_id)
+    state2.outline_asked = True
     try:
         events2 = _raise_exit_plan(state2, factory2, "r-822o")
     finally:
@@ -4607,6 +4531,7 @@ def _clean_771(_clean_684):
     _DISCUSS_APPROVED.clear()
     yield
     _DISCUSS_APPROVED.clear()
+    claude_mod._SESSION_BG_STATE.pop(_771_SESSION, None)
 
 
 pytest_771 = pytest.mark.usefixtures("_clean_771")
@@ -4635,6 +4560,7 @@ class _771Run:
         self.presenter = TelegramPresenter()
         _ACTIVE_RUNNERS[_771_SESSION] = (ClaudeRunner(claude_cmd="claude"), 0.0)
         _SESSION_STDIN[_771_SESSION] = AsyncMock()
+        claude_mod._SESSION_BG_STATE[_771_SESSION] = self.state
 
     def feed(self, event: claude_schema.StreamJsonMessage) -> None:
         for evt in translate_claude_event(
@@ -4659,8 +4585,11 @@ class _771Run:
         ]
 
     def plan_request(self, request_id: str, tool_use_id: str) -> None:
-        self.feed(_771_assistant(_771_tool_use(tool_use_id, "ExitPlanMode")))
-        self.feed(_929_request(request_id, "ExitPlanMode", tool_use_id=tool_use_id))
+        plan = {"plan": "create a.py"}
+        self.feed(_771_assistant(_771_tool_use(tool_use_id, "ExitPlanMode", **plan)))
+        self.feed(
+            _929_request(request_id, "ExitPlanMode", tool_use_id=tool_use_id, **plan)
+        )
 
     async def pause_and_outline(self, *, outline_chars: int) -> None:
         """ExitPlanMode → Pause & Outline → outline text → ExitPlanMode again."""
@@ -4700,30 +4629,15 @@ async def test_771_post_outline_verdict_drops_the_plan_keyboard(verdict: str) ->
 @pytest_771
 @pytest.mark.anyio
 @pytest.mark.parametrize("verdict", ["approve", "deny"])
-async def test_771_outline_guard_verdict_drops_the_plan_keyboard(verdict: str) -> None:
-    """Short outline (synthetic ``da:`` id, request already auto-denied)."""
+async def test_771_short_outline_verdict_drops_the_plan_keyboard(verdict: str) -> None:
+    """#1835: a short plan is held open like any other."""
     run = _771Run()
     await run.pause_and_outline(outline_chars=10)
     run.feed(_929_tool_result("toolu_plan2"))
-    assert f"claude_control:{verdict}:da:{_771_SESSION}" in run.callbacks()
+    assert f"claude_control:{verdict}:r-plan2" in run.callbacks()
 
-    await run.tap(verdict, f"da:{_771_SESSION}")
+    await run.tap(verdict, "r-plan2")
     run.work()
-
-    assert _771_plan_buttons(run.callbacks()) == []
-
-
-@pytest_771
-@pytest.mark.anyio
-async def test_771_outline_guard_approve_then_auto_approved_plan_exit() -> None:
-    """After a ``da:`` approve the next ExitPlanMode is auto-approved, an
-    early return that never reached the reconcile pass."""
-    run = _771Run()
-    await run.pause_and_outline(outline_chars=10)
-    run.feed(_929_tool_result("toolu_plan2"))
-
-    await run.tap("approve", f"da:{_771_SESSION}")
-    run.plan_request("r-plan3", "toolu_plan3")
 
     assert _771_plan_buttons(run.callbacks()) == []
 

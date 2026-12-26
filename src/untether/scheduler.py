@@ -4,6 +4,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, Protocol
 
 import anyio
@@ -14,6 +15,16 @@ from .model import ResumeToken
 from .transport import ChannelId, MessageId, MessageRef, ThreadId
 
 logger = get_logger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class FreshStart:
+    """#1839: a message that starts a new conversation, queued only so that it
+    can be held. ``key``: its queue (it has no session yet); ``start`` takes
+    over from there, with the job's card."""
+
+    key: str
+    start: Callable[[MessageRef | None], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +42,10 @@ class ThreadJob:
     superseded: Callable[[], bool] | None = field(default=None, compare=False)
     # When Untether received the message (``time.monotonic()``).
     received_at: float = field(default_factory=time.monotonic, compare=False)
+    # ``resume_token`` then only names the engine.
+    fresh: FreshStart | None = field(default=None, compare=False)
+    # False: one message to another conversation than the topic's own (#1829).
+    save_topic: bool = field(default=True, compare=False)
 
 
 @dataclass(slots=True)
@@ -38,12 +53,14 @@ class JobHold:
     """Why a queued job has to wait for someone (see ``HoldJob``)."""
 
     # Names the hold: a go-ahead carries the ``since`` its card showed, and
-    # covers that hold and older ones, never a newer one.
+    # covers that hold only.
     since: float
     until: float  # a message received after this lets the queue go on
     note: str  # markdown
     # Called once someone has let the queue go on.
     acknowledge: Callable[[], None] = lambda: None
+    # Called once a card with ``note`` is known to be in the chat.
+    shown: Callable[[], None] = lambda: None
 
 
 @dataclass(slots=True)
@@ -71,9 +88,12 @@ RunJob = Callable[[ThreadJob], Awaitable[None]]
 InjectJob = Callable[..., Awaitable[bool]]
 # Asked just before a queued job starts: None lets it run.
 HoldJob = Callable[[ThreadJob], Awaitable[JobHold | None]]
-# Shows a hold on a job's queued card. Returns the card when it had to send
-# one (the job had none).
-ShowHeld = Callable[[ThreadJob, JobHold], Awaitable[MessageRef | None]]
+# Shows a hold on a job's queued card, unless the job isn't waiting any more
+# by then (the predicate). Returns the card when it had to send one (the job
+# had none, or its card couldn't be edited).
+ShowHeld = Callable[
+    [ThreadJob, JobHold, Callable[[], bool]], Awaitable[MessageRef | None]
+]
 
 
 ThreadFilter = Callable[[ThreadId | None], bool]
@@ -116,6 +136,8 @@ class ThreadScheduler:
         # #1164: jobs taken off the queue that haven't started yet (being
         # offered to the live session, or held behind the previous run).
         self._unstarted: dict[str, int] = {}
+        # Run anyway: each ``JobHold.since`` it was tapped for, per queue.
+        self._go_ahead: dict[str, set[float]] = {}
         # #1717: the latest ``/new`` per chat and thread scope.
         self._resets = 0
         self._last_reset: dict[
@@ -126,13 +148,20 @@ class ThreadScheduler:
     def thread_key(token: ResumeToken) -> str:
         return f"{token.engine}:{token.value}"
 
+    @classmethod
+    def _key(cls, job: ThreadJob) -> str:
+        return job.fresh.key if job.fresh else cls.thread_key(job.resume_token)
+
+    def is_waiting(self, key: str) -> bool:
+        """A job of this queue hasn't started."""
+        return bool(self._pending_by_thread.get(key)) or bool(self._unstarted.get(key))
+
     def has_unstarted(self, token: ResumeToken) -> bool:
         """#1164: a job for ``token``'s session is queued or taken but not
         yet running. A later follow-up must queue behind it, not steer into
         the current run ahead of it. Derived from the queue itself, so it
         can't stick."""
-        key = self.thread_key(token)
-        return bool(self._pending_by_thread.get(key)) or bool(self._unstarted.get(key))
+        return self.is_waiting(self.thread_key(token))
 
     def is_idle(self) -> bool:
         """No session's worker is running or about to run a job. A finite
@@ -155,7 +184,7 @@ class ThreadScheduler:
         self._task_group.start_soon(self._clear_busy, key, done)
 
     async def enqueue(self, job: ThreadJob) -> None:
-        key = self.thread_key(job.resume_token)
+        key = self._key(job)
         async with self._lock:
             queue = self._pending_by_thread.get(key)
             if queue is None:
@@ -182,6 +211,8 @@ class ThreadScheduler:
         progress_ref: MessageRef | None = None,
         superseded: Callable[[], bool] | None = None,
         received_at: float | None = None,
+        fresh: FreshStart | None = None,
+        save_topic: bool = True,
     ) -> None:
         """``superseded`` (#1717): the :meth:`reset_guard` taken when the
         message arrived; ``received_at``: when that was. Default: now."""
@@ -197,6 +228,8 @@ class ThreadScheduler:
                 progress_ref=progress_ref,
                 superseded=superseded or self.reset_guard(chat_id, thread_id),
                 received_at=time.monotonic() if received_at is None else received_at,
+                fresh=fresh,
+                save_topic=save_topic,
             )
         )
 
@@ -291,7 +324,7 @@ class ThreadScheduler:
             # #1082: the worker sees it gone and never runs it.
             self._held.discard(progress_key)
             return job
-        thread_key = self.thread_key(job.resume_token)
+        thread_key = self._key(job)
         queue = self._pending_by_thread.get(thread_key)
         if queue is None:
             return None
@@ -309,6 +342,14 @@ class ThreadScheduler:
             if self._busy_until.get(key) is done:
                 self._busy_until.pop(key, None)
 
+    async def _start(self, key: str, job: ThreadJob) -> None:
+        """#1822: "not started yet" ends in the same step as the run begins."""
+        self._mark_unstarted(key, -1)
+        if job.fresh is not None:
+            job.fresh.start(job.progress_ref)
+        else:
+            await self._run_job(job)
+
     async def _run_job_with_live_pump(self, key: str, job: ThreadJob) -> None:
         """Run ``job``; meanwhile offer the thread's next queued jobs to the
         injector (#776).
@@ -318,14 +359,14 @@ class ThreadScheduler:
         — exactly the jobs that should go *into* that live session.
         """
         if self._inject_job is None:
-            await self._run_job(job)
+            await self._start(key, job)
             return
         async with anyio.create_task_group() as tg:
             finished = anyio.Event()
 
             async def run() -> None:
                 try:
-                    await self._run_job(job)
+                    await self._start(key, job)
                 finally:
                     finished.set()
 
@@ -350,18 +391,14 @@ class ThreadScheduler:
             # (#935: or dropped, cancelled from its card before the write).
             with anyio.CancelScope(shield=True):
                 try:
-                    injected = await self._offer(key, job, token)
-                    if injected is False:
-                        async with self._lock:
-                            self._pending_by_thread.setdefault(key, deque()).appendleft(
-                                job
-                            )
-                            if job.progress_ref is not None:
-                                self._queued_by_progress[
-                                    (job.chat_id, job.progress_ref.message_id)
-                                ] = job
+                    if await self._offer(key, job, token) is False:
                         # Not injectable right now (not live yet / closing):
                         # keep FIFO order and look again next tick.
+                        async with self._lock:
+                            if self._unhold(job):
+                                self._pending_by_thread.setdefault(
+                                    key, deque()
+                                ).appendleft(job)
                 finally:
                     self._mark_unstarted(key, -1)
 
@@ -377,14 +414,18 @@ class ThreadScheduler:
         self, key: str, job: ThreadJob, token: InjectCancel
     ) -> bool | None:
         """Offer ``job`` to the injector: True = written into the live
-        session, False = not injectable now, None = cancelled from its queued
-        card before the write (#935)."""
+        session, False = not injectable now (``job`` is held: see
+        :meth:`_unhold`), None = cancelled from its queued card before the
+        write (#935)."""
         inject = self._inject_job
         assert inject is not None
+        injected = False
         try:
             # #1717: a job /new superseded goes to ``run_job``, which drops it.
-            injected = not (job.superseded and job.superseded()) and await inject(
-                job, cancel=token
+            injected = (
+                job.fresh is None
+                and not (job.superseded and job.superseded())
+                and await inject(job, cancel=token)
             )
         except Exception:  # noqa: BLE001 — fall back to resume
             logger.warning("scheduler.inject_failed", key=key, exc_info=True)
@@ -395,8 +436,10 @@ class ThreadScheduler:
                 with anyio.CancelScope(shield=True):
                     async with self._lock:
                         self._injecting.pop(progress_key, None)
-                        if not token.cancelled:
+                        if injected:
                             self._queued_by_progress.pop(progress_key, None)
+                        elif not token.cancelled:
+                            self._held.add(progress_key)
         if injected or not token.cancelled:
             return bool(injected)
         logger.info(
@@ -408,56 +451,87 @@ class ThreadScheduler:
         )
         return None
 
-    async def _hold_until(self, job: ThreadJob, done: anyio.Event) -> bool:
-        """Wait for the session's previous run, keeping ``job`` cancellable
-        from its queued card meanwhile (#1082). False = cancelled."""
+    def _unhold(self, job: ThreadJob) -> bool:
+        """Under ``_lock``: take ``job`` out of the held set (#1082). False =
+        cancelled from its queued card meanwhile; it must not run."""
         if job.progress_ref is None:
-            await done.wait()
             return True
         progress_key = (job.chat_id, job.progress_ref.message_id)
-        async with self._lock:
-            self._queued_by_progress[progress_key] = job
-            self._held.add(progress_key)
-        try:
-            await done.wait()
-        finally:
-            with anyio.CancelScope(shield=True):
-                async with self._lock:
-                    held = progress_key in self._held
-                    self._held.discard(progress_key)
-                    if held:
-                        self._queued_by_progress.pop(progress_key, None)
-        if not held:
-            logger.info(
-                "scheduler.held_job_dropped",
-                chat_id=job.chat_id,
-                progress_message_id=job.progress_ref.message_id,
-            )
-        return held
+        if progress_key in self._held:
+            self._held.discard(progress_key)
+            return True
+        logger.info(
+            "scheduler.held_job_dropped",
+            chat_id=job.chat_id,
+            progress_message_id=job.progress_ref.message_id,
+        )
+        return False
 
-    async def _hold_back(self, key: str, job: ThreadJob, go_ahead: float) -> bool:
+    async def _clear_to_run(
+        self, key: str, job: ThreadJob, done: anyio.Event | None
+    ) -> bool:
+        """Wait until ``job`` (held) needs a run of its own: no live session
+        takes it and the session's previous run is over. False = written into
+        the live session (#776), or cancelled from its queued card, where it
+        stays listed all the while (#935, #1082), and after a True.
+
+        #1805: while the previous run goes on, the job is offered again every
+        tick, as :meth:`_live_pump` does for a run this worker started: a
+        session that can't take it (settings changed) closes once idle."""
+        while True:
+            if self._inject_job is not None:
+                async with self._lock:
+                    if not self._unhold(job):
+                        return False
+                    token = self._take_for_inject(job)
+                if await self._offer(key, job, token) is not False:
+                    return False
+            if done is not None:
+                with anyio.move_on_after(
+                    float("inf")
+                    if self._inject_job is None
+                    else self._live_pump_interval_s
+                ):
+                    await done.wait()
+            if done is None or done.is_set():
+                return True
+
+    async def _hold_back(self, key: str, job: ThreadJob) -> bool | None:
         """Put ``job`` back and stop ``key``'s worker while the queue has to
         wait. It restarts with the next :meth:`enqueue` (a job received after
         ``JobHold.until`` lets the queue go on, in order) or with
-        :meth:`release_held`. Held jobs stay listed for /cancel and /new."""
-        if self._hold_job is None or (job.superseded and job.superseded()):
-            return False
-        hold = await self._hold_job(job)
-        if hold is None:
-            return False
-        if go_ahead >= hold.since:
-            hold.acknowledge()
-            return False
+        :meth:`release_held`. Held jobs stay listed for /cancel and /new, as
+        ``job`` does while it's being decided. None = it was dropped then."""
+
+        def superseded() -> bool:
+            return job.superseded is not None and job.superseded()
+
+        hold = None
+        if self._hold_job is not None and not superseded():
+            hold = await self._hold_job(job)
         async with self._lock:
-            queue = self._pending_by_thread.setdefault(key, deque())
-            if any(j.received_at > hold.until for j in (job, *queue)):
-                hold.acknowledge()
+            if not self._unhold(job):
+                return None
+            queue = self._pending_by_thread.get(key, deque())
+            # Read here: the tap can come while this worker is checking (#1803).
+            tapped = hold is not None and hold.since in self._go_ahead.get(key, ())
+            if hold is not None and tapped:
+                hold.shown()  # on this very card
+            if (
+                hold is None
+                or superseded()
+                or tapped
+                or any(j.received_at > hold.until for j in (job, *queue))
+            ):
+                if hold is not None and not superseded():
+                    hold.acknowledge()
+                if job.progress_ref is not None:
+                    self._queued_by_progress.pop(
+                        (job.chat_id, job.progress_ref.message_id), None
+                    )
                 return False
             queue.appendleft(job)
-            if job.progress_ref is not None:
-                self._queued_by_progress[(job.chat_id, job.progress_ref.message_id)] = (
-                    job
-                )
+            self._pending_by_thread[key] = queue
             held = list(queue)
             self._active_threads.discard(key)
         logger.warning(
@@ -466,36 +540,46 @@ class ThreadScheduler:
         for waiting in held if self._show_held is not None else ():
             if waiting not in queue:
                 continue  # cancelled or started meanwhile
-            card = await self._show_held(waiting, hold)
+            card = await self._show_held(
+                waiting, hold, partial(self._is_queued, key, waiting)
+            )
             if card is None:
                 continue
             async with self._lock:
                 if waiting in queue:
                     listed = replace(waiting, progress_ref=card)
                     queue[queue.index(waiting)] = listed
+                    if waiting.progress_ref is not None:  # couldn't be edited
+                        self._queued_by_progress.pop(
+                            (waiting.chat_id, waiting.progress_ref.message_id), None
+                        )
                     self._queued_by_progress[(waiting.chat_id, card.message_id)] = (
                         listed
                     )
         return True
 
+    def _is_queued(self, key: str, job: ThreadJob) -> bool:
+        return job in self._pending_by_thread.get(key, ())
+
     async def release_held(
         self, chat_id: ChannelId, progress_msg_id: MessageId, since: float
     ) -> bool:
         """Run anyway: start the held queue the card belongs to; ``since`` is
-        the :class:`JobHold` the card showed (a newer one holds the queue
+        the :class:`JobHold` the card showed (another one holds the queue
         again). False when the card's job isn't waiting any more."""
         async with self._lock:
             job = self._queued_by_progress.get((chat_id, progress_msg_id))
             if job is None:
                 return False
-            key = self.thread_key(job.resume_token)
+            key = self._key(job)
+            self._go_ahead.setdefault(key, set()).add(since)
             if key in self._active_threads:
                 return True  # a newer message already restarted it
             self._active_threads.add(key)
-        self._task_group.start_soon(self._thread_worker, key, since)
+        self._task_group.start_soon(self._thread_worker, key)
         return True
 
-    async def _thread_worker(self, key: str, go_ahead: float = float("-inf")) -> None:
+    async def _thread_worker(self, key: str) -> None:
         try:
             while True:
                 async with self._lock:
@@ -504,38 +588,29 @@ class ThreadScheduler:
                     if not queue:
                         self._pending_by_thread.pop(key, None)
                         self._active_threads.discard(key)
+                        self._go_ahead.pop(key, None)
                         return
                     job = queue.popleft()
-                    token = None
-                    if self._inject_job is not None:
-                        token = self._take_for_inject(job)
-                    elif job.progress_ref is not None:
-                        progress_key = (job.chat_id, job.progress_ref.message_id)
-                        self._queued_by_progress.pop(progress_key, None)
+                    if job.progress_ref is not None:
+                        self._held.add((job.chat_id, job.progress_ref.message_id))
                     self._mark_unstarted(key, 1)
 
+                run = False
                 try:
                     # #776: a follow-up for a session whose process is still
                     # live goes into that process (queued until its turn
                     # ends) instead of waiting for it to exit and resuming.
-                    # False (not injectable) falls back to resume; None =
-                    # cancelled from its card meanwhile (#935).
-                    if (
-                        token is not None
-                        and await self._offer(key, job, token) is not False
-                    ):
+                    if not await self._clear_to_run(key, job, done):
                         continue
-
-                    if (
-                        done is not None
-                        and not done.is_set()
-                        and not await self._hold_until(job, done)
-                    ):
-                        continue  # #1082: cancelled from its queued card
-                    if await self._hold_back(key, job, go_ahead):
+                    held = await self._hold_back(key, job)
+                    if held:
                         return
+                    if held is None:
+                        continue
+                    run = True
                 finally:
-                    self._mark_unstarted(key, -1)
+                    if not run:
+                        self._mark_unstarted(key, -1)
 
                 try:
                     await self._run_job_with_live_pump(key, job)

@@ -118,7 +118,8 @@ async def inject_live_followup(
         closed = await backend.close(
             session_id, close_reason, notice=False, only_if_idle=True
         )
-        logger.info(
+        # Polled while the job waits (#1805): only the close is worth INFO.
+        (logger.info if closed else logger.debug)(
             f"{ns}.{close_reason}_closed",
             session_id=session_id,
             closed=closed,
@@ -196,7 +197,7 @@ async def inject_live_followup(
         closed = await backend.close(
             session_id, BUDGET_STOP_REASON, notice=True, only_if_idle=True
         )
-        logger.info(
+        (logger.info if closed else logger.debug)(
             f"{ns}.budget_refused",
             session_id=session_id,
             chat_id=job.chat_id,

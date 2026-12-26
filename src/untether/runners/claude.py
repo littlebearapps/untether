@@ -95,7 +95,7 @@ from ..interactive.registry import (
     control_request_origin,  # noqa: F401 — re-exported
     control_request_originator,  # noqa: F401 — re-exported
     drop_session,
-    mark_request_handled,
+    mark_request_handled,  # noqa: F401 — re-exported
     new_control_claim_owner,  # noqa: F401 — re-exported
     register,
     release_control_claims,  # noqa: F401 — re-exported
@@ -175,6 +175,7 @@ from .run_options import (
     is_claude_prompting_mode,
     normalise_claude_cli_mode,
     permission_mode_source,
+    steer_options_match,
 )
 from .tool_actions import tool_input_path, tool_kind_and_title
 
@@ -454,6 +455,8 @@ _SESSION_BG_STATE: dict[str, ClaudeStreamState] = {}
 
 # Discuss approval: session_ids where user approved the plan via post-outline buttons.
 # When Claude Code next calls ExitPlanMode, it will be auto-approved.
+# #1835: no new ``da:`` card is sent (a plan is always approved on its own
+# request), so an approval here covers no plan: the next one gets its card.
 _DISCUSS_APPROVED: set[str] = set()
 
 # #383: post-outline approvals that have already survived one live-session turn
@@ -1464,6 +1467,8 @@ SteerOutcome = Literal[
     "no_live_session",
     "window_closed",
     "options_changed",
+    "plan_pending",
+    "plan_approved",
     "write_failed",
     "result_pending",
 ]
@@ -1474,6 +1479,29 @@ _UNSET_OPTIONS: Any = object()
 def _cwd_label(cwd: Any) -> str | None:
     """#996: a working directory as logged (None = Untether's own cwd)."""
     return None if cwd is None else str(cwd)
+
+
+_SYNTHETIC_ID_RE = re.compile(r"da\d*:")
+
+
+def synthetic_session(request_id: str) -> str | None:
+    """The session of an outline-guard card's id: ``da:<session>``, or
+    ``da<n>:<session>`` for the n-th in the process; None for a CLI request."""
+    match = _SYNTHETIC_ID_RE.match(request_id)
+    return request_id[match.end() :] if match else None
+
+
+def plan_approval_pending(session_id: str) -> bool:
+    """#1822: a plan card of this session is waiting for its answer: an
+    ExitPlanMode held open, or a ``da:`` one (Pause & Outline)."""
+    return any(
+        owner == session_id
+        and (
+            synthetic_session(rid) is not None
+            or _REQUEST_TO_TOOL_NAME.get(rid) == "ExitPlanMode"
+        )
+        for rid, owner in _REQUEST_TO_SESSION.items()
+    )
 
 
 async def close_steer_window(session_id: str, reason: str) -> bool:
@@ -1505,6 +1533,7 @@ async def steer_into_session(
     command_uuid: str,
     run_options: Any = _UNSET_OPTIONS,
     cwd: Any = _UNSET_OPTIONS,
+    received_at: float | None = None,
 ) -> SteerOutcome:
     """Steer mode (#775): write ``text`` into the live session *now*.
 
@@ -1518,11 +1547,12 @@ async def steer_into_session(
     The window check and the write happen under ``LiveSession.lock``, which
     :func:`close_live_session` and :func:`close_steer_window` also take, so a
     steer can never be written into a pipe that is closing (no orphan turns).
-    ``run_options``: when given and the session is idle between turns, a
-    mismatch with the options the process was spawned with returns
-    ``options_changed`` — the queue path then restarts it with the new ones.
-    ``cwd`` (#996): the same for the chat's resolved working directory — an
-    idle session spawned in another project/branch isn't written into.
+    ``run_options``: when given, a mismatch with the options the process was
+    spawned with returns ``options_changed``, idle or mid-turn (#1824) — the
+    queue path then restarts it with the new ones. ``cwd`` (#996): the same
+    for the chat's resolved working directory. ``received_at``
+    (``time.monotonic()``): when the message reached Untether, not when it was
+    ready to be written (forward window, transcription, settings wait).
     """
     live = _LIVE_SESSIONS.get(session_id)
     if live is None:
@@ -1530,15 +1560,14 @@ async def steer_into_session(
     async with live.lock:
         if not live.accepting_steer:
             return "window_closed"
-        if live.idle and (
-            (
-                run_options is not _UNSET_OPTIONS
-                and run_options != live.state.spawn_run_options
-            )
-            or _settings_changed(live.state)  # #1467
-        ):
+        spawned = live.state.spawn_run_options
+        if (
+            run_options is not _UNSET_OPTIONS
+            and run_options != spawned
+            and (live.idle or not steer_options_match(spawned, run_options))
+        ) or _settings_changed(live.state):  # #1467
             return "options_changed"
-        if cwd is not _UNSET_OPTIONS and live.idle and cwd != live.state.spawn_cwd:
+        if cwd is not _UNSET_OPTIONS and cwd != live.state.spawn_cwd:
             logger.info(
                 "claude.live_session.context_changed",
                 session_id=session_id,
@@ -1547,7 +1576,20 @@ async def steer_into_session(
                 cwd=_cwd_label(cwd),
             )
             return "options_changed"
+        if not live.idle and plan_approval_pending(session_id):
+            # #1822: the CLI would read it only once the plan is answered, so
+            # an Approve would carry out this message under the shown plan.
+            return "plan_pending"
         state = live.state
+        if (
+            not live.idle
+            and received_at is not None
+            and state.plan_approved_at is not None
+            and received_at <= state.plan_approved_at
+        ):
+            # #1822: sent before a plan was approved, so it can't be part of
+            # what was approved: it never joins the turn that carries it out.
+            return "plan_approved"
         if live.idle and live.result_unaccounted:
             # #896: idle, but the bridge hasn't budget-checked the result that
             # closed the turn — an idle write is a new paid turn, so take the
@@ -1918,14 +1960,31 @@ BG_AGENT_MAX_KEEP_S: float = 15 * 60.0  # 900s
 BG_BASH_MAX_KEEP_S: float = 60 * 60.0  # 1h — long builds/deploys are normal
 REMOTE_TRIGGER_MAX_KEEP_S: float = 60 * 60.0  # 1h
 
-_DISCUSS_ESCALATION_MESSAGE = (
-    "REJECTED — your ExitPlanMode call was automatically blocked because you have not "
-    "written enough visible text yet.\n\n"
-    "The user is waiting to read your plan outline on their phone. Write it NOW as your "
-    "next assistant message — at least 15 lines of visible text covering files, changes, "
-    "order, and key decisions.\n\n"
-    "Do NOT call ExitPlanMode again until you have written the outline. "
-    "Any further calls without visible outline text will also be rejected."
+# #1835: only for a request without any plan text; a short plan is shown.
+_NO_PLAN_TEXT_DENY = (
+    "Not approved yet: your ExitPlanMode call had no plan text, so the user has "
+    "nothing to read.\n\n"
+    "Write the plan now as your next assistant message (files, changes, order and "
+    "key decisions; as short as the task needs), then call ExitPlanMode again."
+)
+
+
+# #1822: on a plan card shown while a steered message still isn't reported as
+# read, after the plan was sent back for it once.
+_UNREAD_NOTE = (
+    "⚠️ Claude hasn't read your last message yet; it may act on it after you approve."
+)
+# #1835: the plan file turned out not to hold what the user's card shows.
+_PLAN_CHANGED_DENY = (
+    "Not approved yet: the plan file doesn't hold the plan the user was shown (a "
+    "write to it failed or came late). Check the plan file, write the plan again "
+    "if it's missing, then call ExitPlanMode again."
+)
+# #1822: a steered message Claude hasn't read when it asks to leave plan mode.
+_UNREAD_MESSAGE_DENY = (
+    "The user hasn't seen this plan yet. They sent you a message while you were "
+    "planning, and it reaches you right after this result. Read the new message, "
+    "update the plan if it changes anything, then call ExitPlanMode again."
 )
 
 
@@ -2210,8 +2269,24 @@ class ClaudeStreamState:
     resumed: bool = False
     # Track max text block length seen (for cooldown bypass — survives overwrites)
     max_text_len_since_cooldown: int = 0
-    # Store outline text for embedding in synthetic approve/deny action
+    # Outline text written since Pause & Outline, for the synthetic
+    # approve/deny action. Like the length above it's cleared at the tap, on
+    # a verdict and at every turn start (#1835, #1308: ``_reset_outline``).
     outline_text: str | None = None
+    # #1308: the outline request has outlived one turn; the next one ends it.
+    outline_carried: bool = False
+    # #1835: Claude was asked once for the text of a plan that had none.
+    outline_asked: bool = False
+    # The plan approved on a ``da:`` card (see ``_DISCUSS_APPROVED``).
+    discuss_plan: str | None = None
+    # #1822: when a person last approved a plan (``time.monotonic()``).
+    plan_approved_at: float | None = None
+    # #1822: steers for which a plan was sent back, once each, and the cards
+    # shown while one was still unread.
+    plan_sent_back: set[str] = field(default_factory=set)
+    unread_cards: set[str] = field(default_factory=set)
+    # What each held outline card shows, by request id, for a rescue.
+    outline_shown: dict[str, str] = field(default_factory=dict)
     # #508 ExitPlanMode plan body the user APPROVED in this turn, re-emitted
     # as "📋 Plan (approved)" in the final answer when the post-approval
     # result is brief or empty (research/audit tasks where Claude has nothing
@@ -2233,6 +2308,11 @@ class ClaudeStreamState:
     # lags it by one write when both are issued in the same message.
     plan_file_path: str | None = None
     plan_file_content: str | None = None
+    # Those writes as (path, content) by tool_use id: the last one that went
+    # through, then the ones without a result. A failed one is no plan.
+    plan_writes: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    # #1835: the plan (None: chat text only) under each held card's Approve.
+    outline_plans: dict[str, str | None] = field(default_factory=dict)
     # Cumulative seconds the session spent in Anthropic-side rate-limit waits (#349).
     # #790: only *throttling* events accrue (a `rejected` snapshot, or the
     # legacy retry_after_ms/reset-ts shape) — `allowed` heartbeats never do.
@@ -2760,6 +2840,9 @@ class ClaudeStreamState:
             del registered[rid]
         for rid in [r for r in self.request_origin if r not in _REQUEST_TO_SESSION]:
             del self.request_origin[rid]
+        for rid in [r for r in self.outline_shown if r not in _REQUEST_TO_SESSION]:
+            del self.outline_shown[rid]
+        self.unread_cards &= _REQUEST_TO_SESSION.keys()
         writer_ok = sid in _SESSION_STDIN and sid in _ACTIVE_RUNNERS
         snaps: list[ControlRequestSnapshot] = []
         for rid, owner in list(_REQUEST_TO_SESSION.items()):
@@ -2768,7 +2851,7 @@ class ClaudeStreamState:
             at = registered.get(rid)
             if at is None:
                 continue
-            synthetic = rid.startswith("da:")
+            synthetic = synthetic_session(rid) is not None
             origin = self.request_origin.get(rid, (None, None))
             if synthetic:
                 kind = "synthetic"
@@ -2793,9 +2876,12 @@ class ClaudeStreamState:
                     writer_ok=writer_ok,
                     input_details=""
                     if synthetic
+                    else self.outline_shown.get(rid, "")
+                    if kind == "outline_hold"
                     else _rescue_input_details(
                         _REQUEST_TO_TOOL_NAME.get(rid, ""), _REQUEST_TO_INPUT.get(rid)
-                    ),
+                    )
+                    + (f"\n{_UNREAD_NOTE}" if rid in self.unread_cards else ""),
                     agent_id=origin[0],
                     decision_reason=origin[1],
                 )
@@ -2860,7 +2946,7 @@ class ClaudeStreamState:
         return {
             rid: (
                 None
-                if rid.startswith("da:")
+                if synthetic_session(rid) is not None
                 or rid not in before
                 or _REQUEST_TO_SESSION.get(rid) != sid
                 or rid in _INFLIGHT_CONTROL_RESPONSES
@@ -7759,7 +7845,7 @@ def _is_plan_file_path(path: Path) -> bool:
 
 
 def _observe_plan_file_write(
-    state: ClaudeStreamState, tool_name: str, raw_input: Any
+    state: ClaudeStreamState, tool_use_id: str, tool_name: str, raw_input: Any
 ) -> None:
     """#793: remember the session's plan file, and its full content when the
     CLI writes it whole — that content is the plan the next ExitPlanMode is
@@ -7769,10 +7855,64 @@ def _observe_plan_file_write(
     file_path = raw_input.get("file_path")
     if not isinstance(file_path, str) or not _is_plan_file_path(Path(file_path)):
         return
-    state.plan_file_path = file_path
     content = raw_input.get("content") if tool_name == "Write" else None
     # An Edit/MultiEdit changes part of the file: read it from disk later.
-    state.plan_file_content = content if isinstance(content, str) else None
+    write = file_path, content if isinstance(content, str) else None
+    state.plan_writes[tool_use_id] = write
+    state.plan_file_path, state.plan_file_content = write
+
+
+def _plan_file_write_done(
+    state: ClaudeStreamState, factory: EventFactory, tool_use_id: str, *, ok: bool
+) -> list[UntetherEvent]:
+    """A plan-file write has its result. A failed one never was the plan. The
+    result can come after a card for a request in the same message: one that
+    no longer shows the plan is taken back, and Claude asks again."""
+    if tool_use_id not in state.plan_writes:
+        return []
+    if ok:  # it stands on its own: the ones before it are history
+        for older in list(state.plan_writes):
+            if older == tool_use_id:
+                break
+            del state.plan_writes[older]
+        path, _ = state.plan_writes[tool_use_id]
+        if _read_plan_file(path):  # it's there: from now on the file decides
+            state.plan_writes[tool_use_id] = path, None
+    else:
+        del state.plan_writes[tool_use_id]
+        state.plan_file_content = None  # nothing left: what is on disk
+        if state.plan_writes:
+            last = next(reversed(state.plan_writes.values()))
+            state.plan_file_path, state.plan_file_content = last
+    session_id = factory.resume.value if factory.resume else None
+    events: list[UntetherEvent] = []
+    for rid, shown in list(state.outline_plans.items()):
+        if _REQUEST_TO_SESSION.get(rid) != session_id:
+            del state.outline_plans[rid]  # answered
+            continue
+        if (
+            rid in _INFLIGHT_CONTROL_RESPONSES
+            or _waiting_plan(state, rid, session_id=session_id) == shown
+        ):
+            continue
+        del state.outline_plans[rid]
+        state.pending_control_requests.pop(rid, None)
+        state.control_registered_at.pop(rid, None)
+        state.request_origin.pop(rid, None)
+        _drop_exitplanmode_plan(state, rid, rejected=False, reason="plan_changed")
+        withdraw(rid)
+        state.auto_deny_queue.append((rid, _PLAN_CHANGED_DENY))
+        if session_id is not None:
+            _OUTLINE_PENDING.add(session_id)  # the next one gets such a card too
+        logger.info(
+            "control_request.plan_changed", request_id=rid, session_id=session_id
+        )
+        completed = _complete_control_action(
+            state, rid, title="↩️ Plan sent back: this card didn't show the plan file"
+        )
+        if completed is not None:
+            events.append(completed)
+    return events
 
 
 def _read_plan_file(path_str: str) -> str | None:
@@ -7828,6 +7968,59 @@ def _resolve_exitplanmode_plan(
     return file_body, source
 
 
+def _unread_steers(state: ClaudeStreamState) -> set[str]:
+    """Steers the CLI hasn't reported as read yet."""
+    return state.steered_commands.keys() & state.awaiting_injected.keys()
+
+
+def _send_plan_back(
+    state: ClaudeStreamState,
+    factory: EventFactory,
+    request_id: str,
+    unread: set[str],
+) -> list[UntetherEvent]:
+    state.plan_sent_back |= unread
+    _drop_exitplanmode_plan(state, request_id, rejected=False, reason="unread_message")
+    _REQUEST_TO_INPUT.pop(request_id, None)
+    _REQUEST_TO_TOOL_NAME.pop(request_id, None)
+    state.auto_deny_queue.append((request_id, _UNREAD_MESSAGE_DENY))
+    logger.info(
+        "control_request.plan_sent_back",
+        request_id=request_id,
+        session_id=factory.resume.value if factory.resume else None,
+        unread=len(unread),
+    )
+    state.note_seq += 1
+    return [
+        state.factory.action_completed(
+            action_id=f"claude.plan_sent_back.{state.note_seq}",
+            kind="note",
+            title="↩️ Plan sent back: Claude hadn't read your last message yet",
+            ok=True,
+            level="info",
+        )
+    ]
+
+
+def _waiting_plan(
+    state: ClaudeStreamState, request_id: str, *, session_id: str | None
+) -> str | None:
+    """#1835: the plan an Approve on this waiting ExitPlanMode carries out."""
+    body, _ = _resolve_exitplanmode_plan(
+        state,
+        request_id,
+        state.exitplanmode_plans.get(request_id, ""),
+        session_id=session_id,
+        decision="shown",
+    )
+    return body if body and body.strip() else None
+
+
+def _reset_outline(state: ClaudeStreamState) -> None:
+    state.max_text_len_since_cooldown = 0
+    state.outline_text = None
+
+
 def _approve_exitplanmode_plan(
     state: ClaudeStreamState,
     request_id: str,
@@ -7839,8 +8032,10 @@ def _approve_exitplanmode_plan(
     Approve, the ``plan-auto`` stamp, or the post-outline auto-approve) —
     its plan body becomes the one the final answer may re-show."""
     input_body = state.exitplanmode_plans.pop(request_id, None)
-    if input_body is None:
+    if input_body is None:  # another tool's approval
         return
+    if source != "plan_auto":  # there nobody reads the plan first
+        state.plan_approved_at = time.monotonic()
     body, plan_source = _resolve_exitplanmode_plan(
         state, request_id, input_body, session_id=session_id, decision="approved"
     )
@@ -7974,28 +8169,6 @@ def _reconcile_handled_requests(state: ClaudeStreamState) -> list[UntetherEvent]
             action_id=completed.action.id if completed is not None else None,
         )
     return events
-
-
-def _retire_superseded_discuss_approval(
-    state: ClaudeStreamState, *, session_id: str
-) -> list[UntetherEvent]:
-    """#684 D5: retire the outline-guard ``da:<session>`` escalation button
-    once the same session's real ExitPlanMode is held open with its own
-    buttons. Left alone it stays in ``_REQUEST_TO_SESSION`` for the process's
-    lifetime, pausing the live-session timers until the 4 h cap. A late tap
-    on it reads "This request has expired — replaced by the outlined plan".
-    """
-    stale = f"da:{session_id}"
-    if _REQUEST_TO_SESSION.get(stale) != session_id:
-        return []
-    del _REQUEST_TO_SESSION[stale]
-    state.control_registered_at.pop(stale, None)
-    mark_request_handled(stale, action="superseded", outcome="expired")
-    logger.info("control_request.da_superseded", session_id=session_id)
-    completed = _complete_control_action(
-        state, stale, title="Superseded by the outlined plan"
-    )
-    return [completed] if completed is not None else []
 
 
 def _handle_control_cancel(
@@ -8748,6 +8921,12 @@ def _open_followup_turn(
     _reset_compaction_segment(state)
     # Not idle any more: the stall / post-result logic keys off this.
     state.result_received_at = None
+    outline_session = factory.resume.value if factory.resume else None
+    if outline_session in _OUTLINE_PENDING:
+        if state.outline_carried:  # #1308
+            _OUTLINE_PENDING.discard(outline_session)
+        state.outline_carried = not state.outline_carried
+    _reset_outline(state)
     # #383: the reply a plan approval was given in has ended.
     _scope_plan_approvals_to_turn(
         factory.resume.value if factory.resume else None,
@@ -9431,7 +9610,10 @@ def _translate_claude_event_base(
                         # plan-file writes are tracked as its source of truth.
                         if parent_tool_use_id is None:
                             _observe_plan_file_write(
-                                state, str(content.name or ""), content.input
+                                state,
+                                content.id,
+                                str(content.name or ""),
+                                content.input,
                             )
                         out.append(
                             factory.action_started(
@@ -9542,6 +9724,14 @@ def _translate_claude_event_base(
                     content.content,
                     is_error=bool(getattr(content, "is_error", False)),
                     structured=event.tool_use_result,
+                )
+                out.extend(
+                    _plan_file_write_done(
+                        state,
+                        factory,
+                        tool_use_id,
+                        ok=getattr(content, "is_error", False) is not True,
+                    )
                 )
                 action = state.pending_actions.pop(tool_use_id, None)
                 if action is None:
@@ -10013,14 +10203,45 @@ def _translate_claude_event_base(
                     state.auto_approve_queue.append(request_id)
                     return []
 
+            # #1822: a message steered in before this plan was finished is read
+            # only at this request's answer, so an Approve would carry it out
+            # with no card. Answer now: Claude reads it and plans again.
+            if (
+                isinstance(request, claude_schema.ControlCanUseToolRequest)
+                and getattr(request, "tool_name", "") == "ExitPlanMode"
+                and state.unattended_trigger is None
+                # At most once per message, so this can't loop.
+                and (unread := _unread_steers(state) - state.plan_sent_back)
+            ):
+                return _send_plan_back(state, factory, request_id, unread)
+
             # Auto-approve ExitPlanMode after user approved via post-outline buttons
             if isinstance(request, claude_schema.ControlCanUseToolRequest):
                 tool_name = getattr(request, "tool_name", "")
-                if tool_name == "ExitPlanMode" and factory.resume:
+                if (
+                    tool_name == "ExitPlanMode"
+                    and factory.resume
+                    and factory.resume.value in _DISCUSS_APPROVED
+                ):
                     session_id = factory.resume.value
-                    if session_id in _DISCUSS_APPROVED:
-                        _DISCUSS_APPROVED.discard(session_id)
-                        _DISCUSS_CARRY.discard(session_id)
+                    _DISCUSS_APPROVED.discard(session_id)
+                    _DISCUSS_CARRY.discard(session_id)
+                    plan = _waiting_plan(state, request_id, session_id=session_id)
+                    shown = (state.discuss_plan or "").strip()
+                    if (
+                        not shown
+                        or (plan or "").strip() != shown
+                        or _unread_steers(state)
+                    ):
+                        # #1835: approved on a card that showed another plan
+                        # (or none), or with a message Claude may not have
+                        # read: this one gets a card of its own, below.
+                        logger.info(
+                            "control_request.discuss_approval_other_plan",
+                            request_id=request_id,
+                            session_id=session_id,
+                        )
+                    else:
                         _OUTLINE_PENDING.discard(session_id)
                         # #283: bypass diff_preview gate for subsequent tools
                         # in this reply (#309).
@@ -10067,117 +10288,88 @@ def _translate_claude_event_base(
                     # arrives in ExitPlanMode's `plan` input and NO chat text
                     # is ever written — observed live: 4 consecutive
                     # outline_guard denies until Claude gave up. The plan
-                    # input IS the outline, so let it satisfy the gate and
-                    # render it as the standalone outline message.
-                    _epm_gate_input = getattr(request, "input", {})
-                    _epm_plan_body = (
-                        _epm_gate_input.get("plan")
-                        if isinstance(_epm_gate_input, dict)
-                        else None
-                    )
-                    if isinstance(_epm_plan_body, str):
-                        text_len = max(text_len, len(_epm_plan_body))
-                        if (
-                            state.outline_text is None
-                            and len(_epm_plan_body) >= _OUTLINE_MIN_CHARS
-                        ):
-                            state.outline_text = _epm_plan_body
+                    # IS the outline, so let it satisfy the gate and render
+                    # it as the standalone outline message. #1835: always
+                    # this request's own plan, never one kept from before.
+                    outline = state.outline_text
+                    plan = None
+                    if session_id in _OUTLINE_PENDING:
+                        plan = _waiting_plan(state, request_id, session_id=session_id)
+                        if plan is not None:
+                            text_len = max(text_len, len(plan))
+                            outline = (
+                                f"{outline}\n\n---\n\n{plan}"
+                                if outline and len(plan) < _OUTLINE_MIN_CHARS
+                                else plan
+                            )
+                    if outline is not None and not outline.strip():
+                        outline = None
 
-                    # Guard: outline pending but Claude hasn't written enough
-                    # visible text — auto-deny with the outline instruction.
-                    outline_guard = (
-                        session_id in _OUTLINE_PENDING and text_len < _OUTLINE_MIN_CHARS
-                    )
-                    # Outline written — hold the request open and show the
-                    # synthetic Approve/Deny buttons.
-                    outline_ready = (
+                    # Not one word of a plan: ask for it, once per tap. After
+                    # that the request is held open without an Approve.
+                    if (
                         session_id in _OUTLINE_PENDING
-                        and text_len >= _OUTLINE_MIN_CHARS
-                    )
+                        and text_len < _OUTLINE_MIN_CHARS
+                        and plan is None
+                        and not state.outline_asked
+                    ):
+                        state.outline_asked = True
+                        logger.info(
+                            "control_request.outline_guard_deny",
+                            request_id=request_id,
+                            session_id=session_id,
+                        )
+                        _drop_exitplanmode_plan(
+                            state, request_id, rejected=False, reason="outline_guard"
+                        )
+                        _REQUEST_TO_INPUT.pop(request_id, None)
+                        _REQUEST_TO_TOOL_NAME.pop(request_id, None)
+                        state.auto_deny_queue.append((request_id, _NO_PLAN_TEXT_DENY))
+                        _reset_outline(state)
+                        state.note_seq += 1
+                        # No buttons: nothing waits for an answer.
+                        return [
+                            state.factory.action_completed(
+                                action_id=f"claude.outline_asked.{state.note_seq}",
+                                kind="note",
+                                title="📋 No plan text yet, so Claude was asked for it",
+                                ok=True,
+                                level="info",
+                            )
+                        ]
 
-                    if outline_guard or outline_ready:
-                        pre_events: list[UntetherEvent] = []
-                        if text_len >= _OUTLINE_MIN_CHARS:
-                            # Outline was written — hold the request open.
-                            # Don't auto-deny; keep the control request pending
-                            # so Claude blocks on stdin until the user clicks
-                            # Approve/Deny in Telegram.
-                            logger.info(
-                                "control_request.discuss_outline_hold_open",
-                                request_id=request_id,
-                                session_id=session_id,
-                                text_chars=text_len,
-                            )
-                            _OUTLINE_PENDING.discard(session_id)
-                            state.max_text_len_since_cooldown = 0
-                            # Store as pending so the 5-min timeout safety net
-                            # applies.  Register session/input/tool-name mappings
-                            # here because the early return below skips the normal
-                            # registration at line ~779.
-                            state.pending_control_requests[request_id] = (
-                                event,
-                                time.time(),
-                            )
-                            # #388 / #960: one call registers, binds the
-                            # chat + originator and stores input / tool name.
-                            register(
-                                request_id,
-                                session_key=session_id,
-                                tool_name=getattr(request, "tool_name", ""),
-                                tool_input=getattr(request, "input", {}),
-                            )
-                            state.control_registered_at[request_id] = time.monotonic()
-                            # #684 D5: the real request now carries the
-                            # buttons; an earlier outline-guard ``da:`` entry
-                            # would otherwise pause the live session until
-                            # the 4 h cap.
-                            pre_events.extend(
-                                _retire_superseded_discuss_approval(
-                                    state, session_id=session_id
-                                )
-                            )
-                        else:
-                            # Retry without outline — auto-deny with the
-                            # write-the-outline-first instruction.
-                            logger.info(
-                                "control_request.outline_guard_deny",
-                                request_id=request_id,
-                                session_id=session_id,
-                            )
-                            _drop_exitplanmode_plan(
-                                state,
-                                request_id,
-                                rejected=False,
-                                reason="outline_guard",
-                            )
-                            _REQUEST_TO_INPUT.pop(request_id, None)
-                            _REQUEST_TO_TOOL_NAME.pop(request_id, None)
-                            state.auto_deny_queue.append(
-                                (request_id, _DISCUSS_ESCALATION_MESSAGE)
-                            )
+                    if session_id in _OUTLINE_PENDING:
+                        # Hold the request open: Claude waits until the user
+                        # taps a button in Telegram.
+                        logger.info(
+                            "control_request.discuss_outline_hold_open",
+                            request_id=request_id,
+                            session_id=session_id,
+                            text_chars=text_len,
+                        )
+                        _OUTLINE_PENDING.discard(session_id)
+                        # Store as pending so the 5-min timeout safety net
+                        # applies.  Register session/input/tool-name mappings
+                        # here because the early return below skips the normal
+                        # registration at line ~779.
+                        state.pending_control_requests[request_id] = (
+                            event,
+                            time.time(),
+                        )
+                        # #388 / #960: one call registers, binds the
+                        # chat + originator and stores input / tool name.
+                        register(
+                            request_id,
+                            session_key=session_id,
+                            tool_name=getattr(request, "tool_name", ""),
+                            tool_input=getattr(request, "input", {}),
+                        )
+                        state.control_registered_at[request_id] = time.monotonic()
 
-                        # Show synthetic Approve/Deny buttons (no "Pause" option).
-                        # For outline-ready: uses the REAL request_id so the
-                        # normal approve/deny flow in claude_control.py responds
-                        # directly to the held-open control request.
-                        # For escalation: uses da: prefix (discuss-approve) since
-                        # the request was already auto-denied.
+                        # Show Approve/Deny buttons (no "Pause" option) on the
+                        # request itself.
                         state.note_seq += 1
                         synth_action_id = f"claude.discuss_approve.{state.note_seq}"
-                        if text_len >= _OUTLINE_MIN_CHARS:
-                            button_request_id = request_id
-                        else:
-                            button_request_id = f"da:{session_id}"
-                            register(button_request_id, session_key=session_id)
-                            state.control_registered_at[button_request_id] = (
-                                time.monotonic()
-                            )
-                            # #685: the id is shared by every outline round in
-                            # the session. Drop round 1's handled record, or
-                            # the reconcile loop completes round 2's synthetic
-                            # action (strips its keyboard) at the next
-                            # control_request while it is still pending.
-                            _HANDLED_REQUESTS.pop(button_request_id, None)
                         # #683: map the button's request_id to this synthetic
                         # action so the reconcile loop can COMPLETE it once the
                         # user taps Approve/Deny. The early return below skips
@@ -10185,53 +10377,60 @@ def _translate_claude_event_base(
                         # reconciler resolves no action_id, the action stays
                         # uncompleted for the rest of the run, and its keyboard
                         # shadowed every later approval/option keyboard.
-                        state.request_to_action[button_request_id] = synth_action_id
-                        state.request_turn[button_request_id] = state.turn
+                        state.request_to_action[request_id] = synth_action_id
+                        state.request_turn[request_id] = state.turn
 
                         # Send full outline as a separate ephemeral message
                         # (progress message is limited to 4096 chars and truncates).
                         # The outline_full_text in detail triggers ProgressEdits
                         # to send it as a standalone message.
                         outline_detail: dict[str, object] = {}
-                        if state.outline_text:
+                        _reset_outline(state)
+                        if outline:
                             synth_title = "📋 Plan outline (see above)"
-                            outline_detail["outline_full_text"] = state.outline_text
-                            state.outline_text = None
+                            if _unread_steers(state):
+                                # In the message with the buttons.
+                                outline = f"{outline}\n\n---\n\n{_UNREAD_NOTE}"
+                            state.outline_shown[request_id] = outline
+                            state.outline_plans[request_id] = plan
+                            outline_detail["outline_full_text"] = outline
+                            # #383: say what approving does.
+                            if caption := _plan_approve_caption(state):
+                                synth_title = f"{synth_title}\n{caption}"
                         else:
-                            synth_title = "Plan outlined — approve to proceed"
-                        # #383: say what approving does.
-                        if caption := _plan_approve_caption(state):
-                            synth_title = f"{synth_title}\n{caption}"
+                            synth_title = (
+                                "📋 Claude asks you to approve a plan, but there's no "
+                                "plan text, so you can't approve it here. Tap Let's "
+                                "discuss and ask for the plan."
+                            )
 
+                        # No Approve without the plan.
+                        verdicts = [("❌ Deny", "deny")]
+                        if outline:
+                            verdicts.insert(0, (_PLAN_APPROVE_BUTTON, "approve"))
                         return [
-                            *pre_events,
                             state.factory.action_started(
                                 action_id=synth_action_id,
                                 kind="warning",
                                 title=synth_title,
                                 detail={
                                     **outline_detail,
-                                    "request_id": button_request_id,
+                                    "request_id": request_id,
                                     "request_type": "DiscussApproval",
                                     "tool_name": "ExitPlanMode",  # #822
                                     "inline_keyboard": {
                                         "buttons": [
                                             [
                                                 {
-                                                    "text": _PLAN_APPROVE_BUTTON,
-                                                    "callback_data": f"claude_control:approve:{button_request_id}",
-                                                },
-                                                {
-                                                    "text": "❌ Deny",
-                                                    "callback_data": f"claude_control:deny:{button_request_id}",
-                                                },
-                                            ],
-                                            [
-                                                {
-                                                    "text": "💬 Let's discuss",
-                                                    "callback_data": f"claude_control:chat:{button_request_id}",
-                                                },
-                                            ],
+                                                    "text": text,
+                                                    "callback_data": f"claude_control:{verb}:{request_id}",
+                                                }
+                                                for text, verb in row
+                                            ]
+                                            for row in (
+                                                verdicts,
+                                                [("💬 Let's discuss", "chat")],
+                                            )
                                         ]
                                     },
                                 },
@@ -10292,6 +10491,9 @@ def _translate_claude_event_base(
             # #383: an ExitPlanMode approval says what approving does.
             if is_exit_plan_mode and (caption := _plan_approve_caption(state)):
                 warning_text += f"\n{caption}"
+            if is_exit_plan_mode and _unread_steers(state):
+                state.unread_cards.add(request_id)
+                warning_text += f"\n{_UNREAD_NOTE}"
 
             # Store in pending requests with timestamp
             state.pending_control_requests[request_id] = (event, time.time())
@@ -14002,17 +14204,37 @@ async def send_claude_control_response(
 def mark_outline_pending(session_id: str) -> None:
     """Record that 'Pause & Outline Plan' was clicked for this session.
 
-    Subsequent ExitPlanMode requests are gated on visible outline text
-    (``_OUTLINE_MIN_CHARS``): auto-denied with the write-the-outline-first
-    instruction until enough text is written, then held open behind the
-    synthetic Approve/Deny buttons.
+    The next ExitPlanMode is held open behind Approve/Deny/Let's discuss with
+    its plan, however short. One without any plan text is refused once
+    (#1835), then held open without an Approve.
 
     #570: replaces ``set_discuss_cooldown`` — the time-based progressive
     cooldown it also armed was a v2.1.72-74 upstream-loop workaround,
     removed after verifying the fix on CLI 2.1.215.
     """
+    clear_outline(session_id)
     _OUTLINE_PENDING.add(session_id)
     logger.info("outline_pending.set", session_id=session_id)
+
+
+def approve_outline(session_id: str) -> None:
+    """Approve on a ``da:`` card (see ``_DISCUSS_APPROVED``)."""
+    clear_outline(session_id)
+    state = _SESSION_BG_STATE.get(session_id)
+    if state is not None:
+        state.discuss_plan = None
+    _DISCUSS_APPROVED.add(session_id)
+
+
+def clear_outline(session_id: str) -> None:
+    """A verdict on the plan (or a new Pause & Outline): text written so far
+    can't stand in for a later plan's outline (#1835, #1308)."""
+    _OUTLINE_PENDING.discard(session_id)
+    state = _SESSION_BG_STATE.get(session_id)
+    if state is not None:
+        _reset_outline(state)
+        state.outline_carried = False
+        state.outline_asked = False
 
 
 def _cleanup_session_registries(

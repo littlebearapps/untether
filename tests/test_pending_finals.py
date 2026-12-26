@@ -538,3 +538,130 @@ async def test_1286_final_enqueued_after_close_is_kept_progress_is_not() -> None
 
     (entry,) = transport.pending_finals._entries.values()
     assert [c["text"] for c in entry["chunks"]] == ["answer"]
+
+
+# --- a final that carries a plan awaiting approval --------------------------
+
+
+async def _deliver_plan(
+    engine: str, outcomes: list[str], body: str
+) -> tuple[list[tuple[str, list[str]]], Any]:
+    """Through the real bridge, presenter and transport, with
+    ``message_overflow = "trim"``: each message's text and its buttons."""
+    from untether.runner import REVIEW_CARD_KEY
+    from untether.runner_bridge import ExecBridgeConfig, IncomingMessage, handle_message
+    from untether.runners.mock import Return, ScriptRunner
+    from untether.telegram.bridge import TelegramPresenter
+    from untether.utils import antigravity_plan as plan_mod
+
+    plan_mod._reset_for_tests()
+    plan = plan_mod.register(
+        engine=engine,
+        conversation_id="c",
+        name="p",
+        channel_id=CHAT,
+        thread_id=None,
+        context=None,
+        cwd=None,
+        originator=None,
+    )
+    sent: list[tuple[str, list[str]]] = []
+    finals = 0
+
+    class Bot(_ScriptedBot):
+        async def send_message(self, chat_id: int, text: str, **kw: Any) -> Any:
+            nonlocal finals
+            if current_message_kind() != "final":
+                self.outcomes = []
+            else:
+                self.outcomes = outcomes[finals : finals + 1]
+                finals += 1
+            message = await super().send_message(chat_id, text, **kw)
+            if message is not None and current_message_kind() == "final":
+                rows = (kw.get("reply_markup") or {}).get("inline_keyboard") or []
+                data = [str(b.get("callback_data")) for row in rows for b in row]
+                sent.append((text, [d.split(":")[1] for d in data]))
+            return message
+
+    card = {
+        "id": plan.request_id,
+        "text": plan_mod.card_text("p", engine=engine),
+        "buttons": plan_mod.keyboard(plan.request_id, engine=engine),
+    }
+    runner = ScriptRunner(
+        [Return(answer=body, usage={REVIEW_CARD_KEY: card})],
+        engine=engine,
+        resume_value="c",
+    )
+    await handle_message(
+        ExecBridgeConfig(
+            transport=TelegramTransport(Bot([])),  # type: ignore[arg-type]
+            presenter=TelegramPresenter(message_overflow="trim"),
+            final_notify=True,
+        ),
+        runner=runner,
+        incoming=IncomingMessage(channel_id=CHAT, message_id=10, text="plan it"),
+        resume_token=None,
+    )
+    return sent, plan
+
+
+LONG_PLAN = "\n\n".join(f"{n}. step {n} " + "word " * 30 for n in range(60)) + " END"
+
+
+@pytest.mark.parametrize("engine", ["antigravity", "codex"])
+async def test_a_plan_to_approve_is_split_even_with_trim(engine: str) -> None:
+    sent, _plan = await _deliver_plan(engine, [], LONG_PLAN)
+    text = "".join(t for t, _ in sent)
+    assert len(sent) > 3 and "59. step 59" in text and "END" in text
+    assert sent[-1][1] == ["approve", "deny", "discuss"]
+
+
+@pytest.mark.parametrize("engine", ["antigravity", "codex"])
+@pytest.mark.parametrize("part", [1, 2])
+@pytest.mark.parametrize("outcome", ["rejected", "lost"])
+async def test_a_plan_with_a_part_missing_has_no_approve(
+    engine: str, part: int, outcome: str
+) -> None:
+    from untether.utils import antigravity_plan as plan_mod
+
+    outcomes = ["ok"] * part + [outcome]
+    sent, plan = await _deliver_plan(engine, outcomes, LONG_PLAN)
+    text, buttons = sent[-1]
+    assert "couldn't be sent" in text and buttons == ["deny", "discuss"]
+    assert plan.extra["cut"] is True  # a tap on an older copy is refused too
+    assert plan_mod.claim(plan.request_id, CHAT, "t")[0] == "ok"
+
+
+@pytest.mark.parametrize("raises", [False, True])
+async def test_a_cut_short_delivery_still_marks_a_plan_with_a_part_missing(
+    raises: bool,
+) -> None:
+    """The parts are queued without anyone waiting for them (#928)."""
+    marked: list[str] = []
+
+    def incomplete() -> RenderedMessage:
+        marked.append("card")
+        return RenderedMessage(text="no approve")
+
+    class Bot(_ScriptedBot):
+        async def send_message(self, *args: Any, wait: bool, **kw: Any) -> Any:
+            if raises and kw["text"] == "part 2":
+                raise RuntimeError
+            return await super().send_message(*args, **kw)
+
+    bot = Bot(["ok"] if raises else ["rejected"])
+    transport = TelegramTransport(bot)  # type: ignore[arg-type]
+    parts = [
+        RenderedMessage(text="part 2"),
+        RenderedMessage(text="card", extra={"on_incomplete": incomplete}),
+    ]
+    with message_kind("final"):
+        await transport._queue_followups(
+            chat_id=CHAT,
+            followups=parts,
+            reply_to_message_id=None,
+            message_thread_id=None,
+            notify=True,
+        )
+    assert marked == ["card"]

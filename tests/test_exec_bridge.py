@@ -4177,8 +4177,8 @@ async def test_outline_pending_session_gets_resume_guidance() -> None:
         )
 
         final_text = transport.send_calls[-1]["message"].text
-        assert "Resume and say" in final_text
-        assert "approved" in final_text.lower()
+        assert "Claude stopped without asking you to approve a plan" in final_text
+        assert "go ahead" in final_text
     finally:
         _OUTLINE_PENDING.discard(session_id)
 
@@ -4206,7 +4206,7 @@ async def test_normal_completion_no_outline_guidance() -> None:
     )
 
     final_text = transport.send_calls[-1]["message"].text
-    assert "Resume and say" not in final_text
+    assert "Claude stopped without asking you to approve a plan" not in final_text
 
 
 # ---------------------------------------------------------------------------

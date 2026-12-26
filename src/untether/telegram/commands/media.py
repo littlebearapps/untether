@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ...context import RunContext
 from ...directives import DirectiveError
 from ...transport_runtime import ResolvedMessage
 from ...utils.error_display import DIRECTIVE_NEXT_STEP, error_reply
+from .. import settings_barrier
 from ..context import _merge_topic_context
 from ..files import parse_file_command
 from ..topic_state import TopicStateStore
@@ -41,6 +42,8 @@ async def _handle_media_group(
     ]
     | None = None,
     chat_prefs: ChatPrefsStore | None = None,
+    settled_in_line: Callable[[TelegramIncomingMessage], Awaitable[tuple[bool, Any]]]
+    | None = None,
 ) -> None:
     if not messages:
         return
@@ -51,6 +54,23 @@ async def _handle_media_group(
     )
     reply = make_reply(cfg, command_msg)
     topic_key = _topic_key(command_msg, cfg) if topic_store is not None else None
+    command_id, args_text = _parse_slash_command(command_msg.text)
+    if (
+        resolve_prompt is None
+        or command_id == "file"
+        or not cfg.files.auto_put
+        or cfg.files.auto_put_mode != "prompt"
+        or not command_msg.text.strip()
+    ):
+        # #1804: a /ctx set sent just before the album lands first. A caption
+        # that is a prompt waits in ``resolve_prompt``. /new and /cancel can
+        # drop it from either.
+        if settled_in_line is None:
+            await settings_barrier.wait_before(
+                command_msg.chat_id, ordered[0].message_id
+            )
+        elif (await settled_in_line(command_msg))[0]:
+            return
     # keep in sync with loop.py:build_message_context — same ambient-context
     # fallback ladder: topic-bound → chat_prefs chat-bound → topic-merged default.
     chat_project = _topics_chat_project(cfg, command_msg.chat_id)
@@ -70,7 +90,6 @@ async def _handle_media_group(
         ambient_context = chat_bound_context
     else:
         ambient_context = _merge_topic_context(chat_project=chat_project, bound=None)
-    command_id, args_text = _parse_slash_command(command_msg.text)
     if command_id == "file":
         command, rest, error = parse_file_command(args_text)
         if error is not None:

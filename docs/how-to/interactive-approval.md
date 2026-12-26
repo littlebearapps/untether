@@ -242,7 +242,7 @@ first** in `/config` → **Approval policy**), then ask for a change as usual:
     - **✅ Approve Plan**: Codex carries out the plan in **Ask me** mode, on the same thread. Its footer says
       `ask me` and its answer starts `📋 Plan (approved)`.
     - **❌ Deny**: nothing runs.
-    - **💬 Keep planning**: nothing runs. Reply with what to change, and Codex posts a revised plan with a new card.
+    - **💬 Keep planning**: nothing runs. Reply with what to change, and Codex posts a revised plan with a new card. Your next message goes to that plan's conversation and folder, even if the plan came from another branch or project than the chat's ([#1829](https://github.com/littlebearapps/untether/issues/1829)).
 3. The chat stays in Plan first, so your next request is planned first too. `/planmode off` goes back to the chat's
    usual policy (Full auto unless `untether.toml` sets another), and your next message takes the thread out of plan
    mode.
@@ -253,7 +253,7 @@ Good to know:
   footer) and Codex starts carrying it out with no tap.
 - A newer plan replaces the older card, which loses its buttons. If Codex answers without a plan, there's no card.
 - A card you leave unanswered also loses its buttons when you send a message after `/planmode off`, or send `/new`.
-  It then says `No longer current — nothing was changed.`
+  It then says `No longer current — it can't be approved any more.`
 - Cron and webhook runs in Plan first post the plan and change nothing, with a 🔒 footer. Set
   `permission_mode = "auto"` on a cron that should make the change.
 - If the thread is still in plan mode when it shouldn't be (after a restart, say), you get one
@@ -352,9 +352,11 @@ Good to know:
   replaces a card, the old card loses its buttons and says `Replaced by a newer plan — use the latest card.` Cards
   expire after 24 hours or when Untether restarts; tapping an expired card takes its buttons off. Send a message to
   get a fresh plan.
-- While Antigravity works on a new message, the earlier plan's card is on hold. If that message is cancelled, fails
-  or brings no new plan, you can still approve the earlier one, unless Antigravity had already started rewriting the
-  plan.
+- As soon as you send a new message, the earlier plan's card is on hold ([#1822](https://github.com/littlebearapps/untether/issues/1822)). If that message is cancelled,
+  fails or brings no new plan, you can still approve the earlier one, unless Antigravity had already started
+  rewriting the plan. A message sent after leaving Plan first closes the card once it starts.
+- Approve carries out the plan on that card or nothing. If the plan changed before Antigravity could start, you get
+  `⚠️ The plan you approved wasn't carried out` and nothing is changed.
 - If Antigravity answers without writing a plan, the answer ends with a note saying so. Reply to keep planning.
 - If Antigravity tries to change a file while planning (copying the plan into the project, say), agy blocks it:
   the step shows `⚠️ Blocked: file change` and the answer ends `Plan first doesn't change files until you approve
