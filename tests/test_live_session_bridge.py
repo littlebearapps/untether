@@ -1331,13 +1331,16 @@ async def test_1443_cancelled_errored_turn_renders_cancelled(
     """#1443: /cancel during a later Codex turn renders ``cancelled``, not
     ``error · codex`` with the "send again" line."""
     from untether.error_hints import FALLBACK_HINT
-    from untether.telegram.commands.export import latest_session_for_chat
+    from untether.telegram.commands import export
 
+    export._SESSION_HISTORY.clear()
     texts = await _run_errored_turn(monkeypatch, cancel=True)
-    session = latest_session_for_chat(1)
+    session = export.latest_session_for_chat(1)
     assert session is not None
     # #1815: the engine's own ending is in /export; no second one is added.
-    assert session.events[-1]["type"] == "completed"
+    endings = [e for e in session.events if e["type"] in ("completed", "cancelled")]
+    assert [e.get("error") for e in endings] == [None, "Codex turn interrupted", None]
+    assert all(e["type"] == "completed" for e in endings)
     assert any("cancelled" in t for t in texts)
     assert not any("Codex turn interrupted" in t for t in texts)
     assert not any(FALLBACK_HINT in t for t in texts)
