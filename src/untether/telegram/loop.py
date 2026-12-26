@@ -3764,8 +3764,31 @@ async def run_main_loop(
                 msg: TelegramIncomingMessage,
                 text: str,
                 ambient_context: RunContext | None,
+                *,
+                settings_pending: bool = False,
             ) -> ResolvedMessage | None:
                 reply = make_reply(cfg, msg)
+                topic_key = resolve_topic_key(msg)
+                if settings_pending or settings_barrier.pending_before(
+                    msg.chat_id, msg.message_id
+                ):
+                    # #1804: an upload joins the line for its run only once
+                    # it's saved, so take a place for this wait too: /new and
+                    # /cancel then reach it before anything is saved.
+                    ticket = arrival_order.take(
+                        _arrival_scope(
+                            msg,
+                            _chat_session_key(msg, store=state.chat_session_store),
+                            topic_key,
+                        )
+                    )
+                    try:
+                        _, ambient_context = await settled_ambient_context(msg)
+                    finally:
+                        arrival_order.done(ticket)
+                    if ticket.dropped_by is not None:
+                        await reply(text=dropped_notice(1, command=ticket.dropped_by))
+                        return None
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=text,
@@ -3777,7 +3800,6 @@ async def run_main_loop(
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return None
                 resolved = _route_to_plan(msg, resolved)
-                topic_key = resolve_topic_key(msg)
                 chat_project = (
                     _topics_chat_project(cfg, msg.chat_id)
                     if cfg.topics.enabled
@@ -4410,6 +4432,7 @@ async def run_main_loop(
             async def handle_prompt_upload(
                 msg: TelegramIncomingMessage,
                 caption_text: str,
+                settings_pending: bool,
                 ambient_context: RunContext | None,
                 topic_store: TopicStateStore | None,
             ) -> None:
@@ -4417,6 +4440,7 @@ async def run_main_loop(
                     msg,
                     caption_text,
                     ambient_context,
+                    settings_pending=settings_pending,
                 )
                 if resolved is None:
                     return
@@ -4779,10 +4803,11 @@ async def run_main_loop(
                             start_upload(
                                 msg,
                                 ambient_context,
-                                settings_pending,
+                                False,  # it waits itself, where it can be dropped
                                 handle_prompt_upload,
                                 msg,
                                 caption_text,
+                                settings_pending,
                             )
                         elif not caption_text:
                             start_upload(
