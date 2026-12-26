@@ -46,10 +46,9 @@ class AskQuestionState:
     awaiting_text: bool = False  # True when "Other" was clicked
     # Who clicked it (user ids); empty when Telegram didn't say.
     awaiting_from: set[int] = field(default_factory=set)
-    # When the current question was asked, and when it reached the chat (None
-    # until it has).
+    # When the current question was asked, not when it was on the screen: only
+    # Telegram's answer says that (``tap_guard.first_shown``).
     asked_at: float = field(default_factory=time.monotonic)
-    shown_at: float | None = None
 
 
 # Active AskUserQuestion flows: request_id -> AskQuestionState
@@ -144,7 +143,6 @@ async def answer_ask_question(request_id: str, answer: str) -> bool:
     continues with that information. ``Decision.answer`` carries the raw
     answer for an engine that words its own reply.
     """
-    note_answer_sent(request_id)
     _PENDING_ASK_REQUESTS.pop(request_id, None)
     deny_message = (
         f"The user answered your question via Telegram:\n\n"
@@ -168,7 +166,6 @@ async def answer_ask_question_with_options(request_id: str) -> bool:
 
     Approves the request with updatedInput containing the answers dict.
     """
-    note_answer_sent(request_id)
     flow = _ASK_QUESTION_FLOWS.pop(request_id, None)
     _PENDING_ASK_REQUESTS.pop(request_id, None)
     if flow is None:
@@ -285,6 +282,7 @@ def open_question_text(request_id: str) -> str:
 _BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 # The "· 3m 47s" a waiting row gets after its first line, as a key.
 _ELAPSED_KEY_RE = re.compile(r"(?:\d+m)?\d+s")
+_ELAPSED_TAIL_RE = re.compile(r"(?:\d+m)?\d+s$")
 
 
 def _line_keys(text: str) -> list[tuple[str, bool]]:
@@ -297,8 +295,9 @@ def _line_keys(text: str) -> list[tuple[str, bool]]:
     return keys
 
 
-def _shows_question(question: str, text: str) -> bool:
-    """*text* has the whole of *question*, or its start up to a stated cut."""
+def _shows_question(question: str, text: str, *, whole: bool = False) -> bool:
+    """*text* has the whole of *question*, or its start up to a stated cut
+    (not with ``whole``)."""
     wanted = [key for key, _ in _line_keys(question)]
     lines = _line_keys(text)
     for start, (first, _) in enumerate(lines):
@@ -308,7 +307,7 @@ def _shows_question(question: str, text: str) -> bool:
             first = wanted[0]
         shown = [(first, lines[start][1]), *lines[start + 1 :]]
         for want, (have, cut) in zip(wanted, shown, strict=False):
-            if cut and len(have) > 1 and want.startswith(have):
+            if not whole and cut and len(have) > 1 and want.startswith(have):
                 return True
             if have != want:
                 break
@@ -320,6 +319,26 @@ def _shows_question(question: str, text: str) -> bool:
 
 def questions_in_text(request_id: str, text: str) -> set[int]:
     """Which of *request_id*'s questions a card's text shows, by index."""
+    asked, _current = _asked_texts(request_id)
+    return {n for n, question in enumerate(asked) if _shows_question(question, text)}
+
+
+def questions_behind(approval_id: str, text: str) -> list[tuple[str, int]]:
+    """The open questions, as (request id, index), of *approval_id*'s run that
+    the *text* of its card shows whole while the approval has the buttons."""
+    session = _REQUEST_TO_SESSION.get(approval_id)
+    found = []
+    for request_id in {*_ASK_QUESTION_FLOWS, *_PENDING_ASK_REQUESTS}:
+        if session is None or _REQUEST_TO_SESSION.get(request_id) != session:
+            continue
+        asked, current = _asked_texts(request_id)
+        if current < len(asked) and _shows_question(asked[current], text, whole=True):
+            found.append((request_id, current))
+    return found
+
+
+def _asked_texts(request_id: str) -> tuple[list[str], int]:
+    """*request_id*'s questions as a card words them, and the current index."""
     flow = _ASK_QUESTION_FLOWS.get(request_id)
     if flow is None:
         flow = AskQuestionState(
@@ -329,7 +348,25 @@ def questions_in_text(request_id: str, text: str) -> set[int]:
         "".join(_question_parts(replace(flow, current_index=index))[:2])
         for index in range(len(flow.questions))
     ]
-    return {n for n, question in enumerate(asked) if _shows_question(question, text)}
+    return asked, flow.current_index
+
+
+def quote_is_of_another_question(request_id: str, quote: str, body: str) -> bool:
+    """#1817: the words picked out of the message replied to aren't about
+    *request_id*'s current question: they are another question's, or no longer
+    in *body*, as the card has moved on since."""
+
+    def keys(text: str) -> list[str]:
+        return [_ELAPSED_TAIL_RE.sub("", key) for key, _ in _line_keys(text)]
+
+    def within(text: str) -> bool:
+        whole = "".join(keys(text))
+        return all(line in whole for line in keys(quote))
+
+    asked, current = _asked_texts(request_id)
+    if within(asked[current]):
+        return False
+    return any(map(within, asked)) or not within(body)
 
 
 def reply_is_to_another_question(
@@ -401,41 +438,37 @@ def await_typed_answer(flow: AskQuestionState, sender_id: int | None) -> None:
         flow.awaiting_from.add(sender_id)
 
 
-# #1818: (when, channel, thread, request id) of the latest answers, so text
-# typed right after one isn't taken for another request's question. "When" is
-# when a typed answer arrived, not when it was handled.
-_ANSWERS_SENT: deque[tuple[float, int, int | None, str]] = deque(maxlen=32)
+# #1818: (when, channel, thread, request id) of the latest answers, each
+# question of a series too, so text typed right after one isn't taken for
+# another question. "When" is when it arrived, not when it was handled.
+_ANSWERS: deque[tuple[float, int, int | None, str]] = deque(maxlen=32)
 
 
-def note_answer_sent(request_id: str, at: float | None = None) -> None:
-    """``at``: when the answer arrived, noted before it is sent; without it,
-    now, unless that is known already."""
-    if at is None and any(noted == request_id for *_, noted in _ANSWERS_SENT):
-        return
+def note_answer(request_id: str, at: float | None = None) -> None:
+    """*request_id*'s current question is being answered. ``at``: when the
+    answer arrived. Nothing for a request that asks no question."""
     flow = _ASK_QUESTION_FLOWS.get(request_id)
     pending = _PENDING_ASK_REQUESTS.get(request_id)
     channel = flow.channel_id if flow is not None else pending and pending[0]
     if channel is not None:
         thread = _REQUEST_TO_THREAD.get(request_id)
         at = time.monotonic() if at is None else at
-        _ANSWERS_SENT.append((at, channel, thread, request_id))
+        _ANSWERS.append((at, channel, thread, request_id))
 
 
-def another_just_answered(
-    request_id: str,
+def just_answered(
     arrived: float,
     within_s: float,
     channel_id: int,
     thread_filter: Callable[[int | None], bool] | None = None,
 ) -> bool:
-    """A message that *arrived* so soon after the answer to another request in
-    this chat or topic is most likely the rest of that answer."""
+    """A message that *arrived* so soon after an answer in this chat or topic
+    is most likely the rest of it, not the answer to a question still open."""
     return any(
-        other != request_id
-        and channel == channel_id
+        channel == channel_id
         and (thread_filter is None or thread_filter(thread))
         and arrived - at < within_s
-        for at, channel, thread, other in _ANSWERS_SENT
+        for at, channel, thread, _request in _ANSWERS
     )
 
 
@@ -473,9 +506,12 @@ def ask_tap_is_current(tap: AskTap, flow: AskQuestionState) -> bool:
     return tap.question == flow.current_index
 
 
-def record_ask_answer(flow: AskQuestionState, answer: str) -> bool:
+def record_ask_answer(
+    flow: AskQuestionState, answer: str, *, at: float | None = None
+) -> bool:
     """Answer *flow*'s current question and step on. True while more are left:
-    the caller shows the next one, then calls :func:`note_question_shown`."""
+    the caller shows the next one. ``at``: when the answer arrived."""
+    note_answer(flow.request_id, at)
     question = flow.questions[flow.current_index]
     key = question.get("question", f"Question {flow.current_index + 1}")
     flow.answers[key] = answer
@@ -483,12 +519,7 @@ def record_ask_answer(flow: AskQuestionState, answer: str) -> bool:
     flow.awaiting_text = False
     flow.awaiting_from.clear()
     flow.asked_at = time.monotonic()
-    flow.shown_at = None
     return flow.current_index < len(flow.questions)
-
-
-def note_question_shown(flow: AskQuestionState) -> None:
-    flow.shown_at = time.monotonic()
 
 
 # How long a question that was never confirmed on the screen (a lost edit) can
@@ -511,8 +542,6 @@ def arrived_unread(
     question of *request_id*: before it was on the screen, or within *within_s*
     of that. ``first_shown``: when Telegram took it."""
     flow = _ASK_QUESTION_FLOWS.get(request_id)
-    if first_shown is None and flow is not None:
-        first_shown = flow.shown_at
     if first_shown is not None:
         return arrived - first_shown < within_s
     asked_at = flow.asked_at if flow is not None else _ASKED_AT.get(request_id)
@@ -536,6 +565,23 @@ def ask_flow_for_callback(
 def get_ask_question_flow_by_id(request_id: str) -> AskQuestionState | None:
     """Return a specific AskUserQuestion flow, or None."""
     return _ASK_QUESTION_FLOWS.get(request_id)
+
+
+def note_answer_tap(
+    command_id: str, args_text: str, channel_id: int, at: float
+) -> None:
+    """#1818: a tap that answers an open question, noted as it comes in: a
+    message right behind it can be handled before the tap has been."""
+    if command_id == "aq":
+        tap, flow = (
+            parse_ask_callback(args_text),
+            ask_flow_for_callback(args_text, channel_id),
+        )
+        if flow is not None and tap.action == "opt" and ask_tap_is_current(tap, flow):
+            note_answer(flow.request_id, at)
+    elif command_id in ("claude_control", "ia"):
+        # Approve or Deny on a question without options.
+        note_answer(args_text.partition(":")[2], at)
 
 
 def ask_flow_is_secret(request_id: str) -> bool:

@@ -112,6 +112,13 @@ def _runner() -> ScriptRunner:
     return ScriptRunner([Return(answer="ok")], engine="codex", resume_value="new")
 
 
+def _age_answers() -> None:
+    """The latest answers came 10 s earlier."""
+    sent = [(at - 10, *rest) for at, *rest in questions._ANSWERS]
+    questions._ANSWERS.clear()
+    questions._ANSWERS.extend(sent)
+
+
 def _typed(text: str, message_id: int, **changes: Any) -> Any:
     return replace(_388_msg(text, 1, message_id=message_id), **changes)
 
@@ -156,8 +163,8 @@ async def test_1818_typed_answers_step_through_every_question(
     cards: list[str] = []
 
     def read_it() -> None:
-        assert flow.shown_at is not None
-        flow.shown_at -= 10
+        flow.asked_at -= 3600
+        _age_answers()
         cards.append(tracker.action_title("q") or "")
 
     runner = _runner()
@@ -212,7 +219,7 @@ async def test_1818_other_still_takes_a_quick_answer(responder: _Responder) -> N
 async def test_1818_a_failed_send_says_so(responder: _Responder) -> None:
     responder.written = False
     flow = _ask(responder, "Tree", "Metal")
-    flow.current_index, flow.shown_at = 1, 0.0
+    flow.current_index = 1
     from untether.runner_bridge import note_question_message
     from untether.transport import RenderedMessage
 
@@ -408,7 +415,7 @@ async def test_1818_a_second_message_never_answers_another_request(
     thread = where.get("thread_id")
     one = _ask(responder, *("Tree", "Metal")[:first], thread=thread)
     if first == 2:
-        one.current_index, one.shown_at = 1, 0.0
+        one.current_index = 1
     two = _ask(
         responder,
         *("Deploy", "Region")[:second],
@@ -420,9 +427,7 @@ async def test_1818_a_second_message_never_answers_another_request(
     def later() -> None:
         assert responder.asked == [RID]
         assert two.answers == {} and _open(RID2)
-        sent = [(at - 10, *rest) for at, *rest in questions._ANSWERS_SENT]
-        questions._ANSWERS_SENT.clear()
-        questions._ANSWERS_SENT.extend(sent)
+        _age_answers()
 
     runner = _runner()
     transport = await _drive(
@@ -571,7 +576,7 @@ async def test_1818_someone_else_can_still_answer_an_open_question(
     await _drive(_runner(), _typed("yes", 1, sender_id=3))
     assert responder.asked == [RID2]
     assert questions.awaits_text_from(waiting, 1)
-    questions._ANSWERS_SENT.clear()
+    questions._ANSWERS.clear()
     await _drive(_runner(), _typed("Oak", 2, sender_id=3))
     assert responder.asked == [RID2, RID]
 
@@ -585,7 +590,7 @@ async def test_1818_the_echo_names_the_question_when_several_are_open(
     _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
 
     def later() -> None:
-        questions._ANSWERS_SENT.clear()
+        questions._ANSWERS.clear()
 
     transport = await _drive(_runner(), _typed("Elm", 1), later, _typed("yes", 2))
     first, second = _texts(transport)
@@ -635,7 +640,7 @@ async def test_1818_a_card_that_never_repaints_does_not_block_the_next_answer(
     flow = _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
     flow.asked_at = time.monotonic() - 10
     _on_card(5, RID, for_s=60)
-    questions._ANSWERS_SENT.append((time.monotonic() - 10, 123, None, RID))
+    questions._ANSWERS.append((time.monotonic() - 10, 123, None, RID))
     if own_card_for_s is not None:
         _on_card(6, RID2, for_s=own_card_for_s)
     message = {
@@ -723,7 +728,7 @@ async def test_1817_a_reply_answers_only_the_question_it_shows(
     other: bool,
 ) -> None:
     flow = _ask(responder, "Tree", "Metal", "Cloth")
-    flow.current_index, flow.shown_at, flow.awaiting_text = 1, 0.0, other
+    flow.current_index, flow.awaiting_text = 1, other
     if card is not None:
         _on_card(6, RID, for_s=30, question=card)
     reply = _reply(6, shown) if shown is not None else {"reply_to_message_id": 6}
@@ -743,7 +748,7 @@ async def test_1817_a_reply_to_an_old_question_never_answers_another_run(
     """The other run's question is older, so it used to get the text."""
     older = _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
     flow = _ask(responder, "Tree", "Metal")
-    flow.current_index, flow.shown_at = 1, 0.0
+    flow.current_index = 1
     if known_card:
         _on_card(6, RID, for_s=0, question=0)
         _close_card(6)
@@ -1019,7 +1024,7 @@ async def test_1818_arrival_decides_however_late_it_is_handled(
     done, open_now = order
     now = time.monotonic()
     arrived = now - late_by
-    questions._ANSWERS_SENT.append((arrived - 60, 123, None, done))
+    questions._ANSWERS.append((arrived - 60, 123, None, done))
     questions._ASK_QUESTION_FLOWS.pop(done)
     questions._PENDING_ASK_REQUESTS.pop(done)
     questions._ASK_QUESTION_FLOWS[open_now].asked_at = arrived - after_shown - 1
@@ -1211,7 +1216,7 @@ async def test_1817_a_reply_to_a_question_that_is_over_is_not_recorded(
         questions._PENDING_ASK_REQUESTS.pop(RID)
         _close_card(message_id)
     else:
-        flow.current_index, flow.shown_at = 1, 0.0
+        flow.current_index = 1
     runner = _runner()
     transport = await _drive(runner, _typed("yes", 1, **_reply(message_id, text)))
     assert responder.asked == [] and runner.calls == []
@@ -1274,3 +1279,307 @@ async def test_1817_records_go_with_the_run_and_stay_bounded(
     assert len(tap_guard._NOTICES) == tap_guard._CARDS_MAX
     assert len(tap_guard._FIRST_SHOWN) == tap_guard._CARDS_MAX
     assert len(questions._ASKED_AT) == questions._ANSWERED_ASK_FLOWS_MAX
+
+
+class _Undelivered:
+    """Telegram refuses every send and edit."""
+
+    def __init__(self, how: str) -> None:
+        self.how = how
+
+    async def send(self, *args: Any, **kwargs: Any) -> None:
+        if self.how == "raises":
+            raise RuntimeError("no")
+
+    edit = send
+
+
+@pytest.mark.parametrize("how", ["returns nothing", "raises"])
+@pytest.mark.parametrize("path", ["typed", "tapped"])
+async def test_1818_a_question_that_was_never_displayed_takes_no_text(
+    responder: _Responder, monkeypatch: pytest.MonkeyPatch, path: str, how: str
+) -> None:
+    import contextlib
+    import time
+
+    from tests.test_ask_user_question import _make_command_ctx
+    from untether.telegram.commands.ask_question import send_next_ask_question_message
+
+    flow = _ask(responder, "Tree", "Metal", "Cloth")
+    with contextlib.suppress(RuntimeError):
+        if path == "typed":
+            questions.record_ask_answer(flow, "Elm")
+            await send_next_ask_question_message(
+                _Undelivered(how),  # type: ignore[arg-type]
+                chat_id=123,
+                user_msg_id=1,
+                thread_id=None,
+                flow=flow,
+            )
+        else:
+            ctx = _make_command_ctx(f"opt:0:q0:{RID}", channel_id=123)
+            ctx.executor = _Undelivered(how)
+            await AskQuestionCommand().handle(ctx)
+    assert flow.current_index == 1
+    now = time.monotonic()
+    transport = await _drive(_runner(), _typed("Tin", 2, received_at=now + 5))
+    assert "Metal?" not in flow.answers
+    assert any("That's a new question" in t for t in _texts(transport))
+    # Once Telegram has taken it, it counts from there.
+    _shown(6, RID, ago=0, question=1)
+    later = time.monotonic() + 2.1
+    await _drive(_runner(), _typed("Tin", 3, received_at=later))
+    assert flow.answers["Metal?"] == "Tin"
+
+
+@pytest.mark.parametrize(
+    ("quote", "body", "recorded"),
+    [
+        # The card moved on after the words were picked.
+        ("Tree?", "❓ Question 2 of 3: Metal?", False),
+        ("❓ Question 1 of 3: Tree? · 2m 05s", "❓ Question 2 of 3: Metal?", False),
+        # An earlier question that the message still shows as well.
+        ("Tree?", "✓ ❓ Question 1 of 3: Tree?\n❓ Question 2 of 3: Metal?", False),
+        # Another request's question, on the same card a moment ago.
+        ("Deploy?", "❓ Question 2 of 3: Metal?", False),
+        ("Metal?", "❓ Question 2 of 3: Metal?", True),
+        ("Question 2 of 3: Metal? · 5s", "▸ ❓ Question 2 of 3: Metal? · 9s", True),
+        ("Metal?\n🏷 codex", "❓ Question 2 of 3: Metal?\n🏷 codex", True),
+        ("codex", "❓ Question 2 of 3: Metal?\n🏷 codex", True),
+    ],
+)
+@pytest.mark.parametrize("other", [False, True], ids=["plain", "after-other"])
+async def test_1817_a_quote_from_an_earlier_question_records_nothing(
+    responder: _Responder, quote: str, body: str, recorded: bool, other: bool
+) -> None:
+    flow = _ask(responder, "Tree", "Metal", "Cloth")
+    flow.current_index, flow.awaiting_text = 1, other
+    _shown(6, RID, ago=30, question=1)
+    message = {**_reply(6, body), "reply_quote_text": quote}
+    transport = await _drive(_runner(), _typed("Gold", 1, **message))
+    assert flow.answers == ({"Metal?": "Gold"} if recorded else {})
+    told = any("The open one is: Metal?" in t for t in _texts(transport))
+    assert told is not recorded
+
+
+@pytest.mark.parametrize("secret", [True, False], ids=["secret", "ordinary"])
+@pytest.mark.parametrize("path", ["one question", "after Other", "series", "tapped"])
+async def test_1818_a_secret_that_was_not_delivered_is_never_a_prompt(
+    responder: _Responder, path: str, secret: bool
+) -> None:
+    from tests.test_ask_user_question import _make_command_ctx
+
+    responder.written = False
+    flow = _ask(responder, *(("Tree", "Token") if path == "series" else ("Token",)))
+    flow.questions[-1]["secret"] = secret
+    flow.current_index = len(flow.questions) - 1
+    flow.awaiting_text = path == "after Other"
+    tracker = _tracked("old")
+    runner = _runner()
+    if path == "tapped":
+        ctx = _make_command_ctx(f"opt:0:q0:{RID}", channel_id=123)
+        result = await AskQuestionCommand().handle(ctx)
+        assert result is not None
+        said = [result.text, tracker.action_title("q") or ""]
+    else:
+        transport = await _drive(runner, _typed("hunter2-chat", 1))
+        said = _texts(transport)
+        if path != "one question":
+            said.append(tracker.action_title("q") or "")
+    assert len(responder.calls) == 1
+    if secret:
+        assert runner.calls == []  # it used to run as a prompt
+        assert any("Codex has to ask for it again" in t for t in said)
+        assert not any("Send your answer as a normal message" in t for t in said)
+        assert not any("hunter2-chat" in t for t in said)
+    elif path != "one question":
+        assert any("Send your answer as a normal message" in t for t in said)
+
+
+_ROUTES = ["tap", "typed", "reply", "other"]
+
+
+@pytest.mark.parametrize("where", [{}, _TOPIC], ids=["chat", "topic"])
+@pytest.mark.parametrize("behind", ["older", "newer"])
+@pytest.mark.parametrize("place", ["single", "first", "last"])
+@pytest.mark.parametrize("route", _ROUTES)
+async def test_1818_nothing_quick_answers_a_different_question(
+    responder: _Responder,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    place: str,
+    behind: str,
+    where: dict[str, Any],
+) -> None:
+    """The first answer by every route, on a single question or in a series,
+    with the other run's question long open. The next message is only an answer
+    once it can be one: live, "or mango" deleted the backups."""
+    import time
+
+    from untether.telegram.types import TelegramCallbackQuery
+
+    thread = where.get("thread_id")
+    names = ("Fruit",) if place == "single" else ("Fruit", "Metal", "Cloth")
+    order = [RID2, RID] if behind == "older" else [RID, RID2]
+    for rid in order:
+        if rid == RID:
+            flow = _ask(responder, *names, thread=thread)
+        else:
+            other = _ask(
+                responder, "Delete", rid=RID2, session=OTHER_SESSION, thread=thread
+            )
+    index = {"single": 0, "first": 0, "last": 2}[place]
+    flow.current_index = index
+    _shown(5, RID, ago=60, question=index)
+    _shown(6, RID2, ago=60)
+    now = time.monotonic()
+
+    def tap(data: str) -> TelegramCallbackQuery:
+        message = {"message_id": 5, "message_thread_id": thread}
+        return TelegramCallbackQuery(
+            transport="telegram",
+            chat_id=123,
+            message_id=5,
+            callback_query_id="cb",
+            data=data,
+            sender_id=1,
+            raw={"message": message | {"is_topic_message": thread is not None}},
+            received_at=now - 10,
+        )
+
+    # A plain message goes to the oldest question: there the run's own, or it
+    # is the reply that says which one is meant.
+    name = f"❓ {names[index]}?"
+    if len(names) > 1:
+        name = f"❓ Question {index + 1} of 3: {names[index]}?"
+    typed = {"received_at": now - 10, **where}
+    if route == "reply" or (route == "typed" and behind == "older"):
+        typed |= _reply(5, name)
+    if route == "tap":
+        first: list[Any] = [tap(f"aq:opt:0:q{index}:{RID}")]
+    elif route == "other":
+        wait = lambda: None  # noqa: E731 — the tap is handled in the background
+        first = [tap(f"aq:other:q{index}:{RID}"), wait, _typed("Quince", 1, **typed)]
+    else:
+        first = [_typed("Quince", 1, **typed)]
+
+    def quick_one_was_held() -> None:
+        assert len(flow.answers) == 1 or RID in responder.asked
+        assert other.answers == {} and _open(RID2)
+        assert RID2 not in responder.asked
+        assert len(flow.answers) <= 1
+
+    runner = _runner()
+    # The quick one straight behind: before the tap itself has been handled.
+    transport = await _drive(
+        runner,
+        *first,
+        _typed("or mango", 2, received_at=now - 9.5, **where),
+        quick_one_was_held,
+    )
+    assert runner.calls == []
+    assert sum("That's a new question" in t for t in _texts(transport)) == 1
+    if place == "first":
+        assert list(flow.answers) == ["Fruit?"] and flow.current_index == 1
+        _shown(5, RID, ago=time.monotonic() - now + 8, question=1)
+    # The slow one is taken: by the oldest question that is still open.
+    runner = _runner()
+    await _drive(runner, _typed("yes", 3, received_at=now - 5, **where))
+    assert runner.calls == []
+    if place == "first" and behind == "newer":
+        assert flow.answers.get("Metal?") == "yes" and _open(RID2)
+    else:
+        assert responder.asked[-1] == RID2 and not _open(RID2)
+
+
+@pytest.mark.parametrize("how", ["reply", "other"])
+async def test_1818_a_quick_message_that_says_where_it_goes_is_taken(
+    responder: _Responder, how: str
+) -> None:
+    import time
+
+    flow = _ask(responder, "Fruit", "Metal")
+    other = _ask(responder, "Delete", rid=RID2, session=OTHER_SESSION)
+    _shown(5, RID, ago=60)
+    _shown(6, RID2, ago=60)
+    now = time.monotonic()
+    aimed = _reply(6, "❓ Delete?") if how == "reply" else {}
+
+    def tap_other() -> None:
+        other.awaiting_text = how == "other"
+
+    await _drive(
+        _runner(),
+        _typed("Quince", 1, received_at=now - 5),
+        tap_other,
+        _typed("no", 2, received_at=now - 4.5, **aimed),
+    )
+    assert flow.answers == {"Fruit?": "Quince"}
+    assert responder.asked == [RID2]
+
+
+@pytest.mark.parametrize("action", ["approve", "deny"])
+async def test_1818_approve_or_deny_on_a_question_is_an_answer_too(
+    responder: _Responder, action: str
+) -> None:
+    """Claude's question without options has the approval buttons."""
+    _ask(responder, "Name")
+    questions._ASK_QUESTION_FLOWS.clear()
+    _ask(responder, "Delete", rid=RID2, session=OTHER_SESSION)
+    questions.note_answer_tap("claude_control", f"{action}:{RID}", 123, 100.0)
+    questions.note_answer_tap("ia", f"{action}:cx_an_approval", 123, 200.0)
+    assert [at for at, *_ in questions._ANSWERS] == [100.0]
+
+
+@pytest.mark.parametrize("engine", ["codex", "antigravity", "claude"])
+@pytest.mark.parametrize("drawn", ["whole", "cut", "first line", "another run's card"])
+@pytest.mark.parametrize("as_reply", [False, True], ids=["plain", "reply"])
+async def test_1818_a_question_behind_an_approval_can_be_answered(
+    responder: _Responder, engine: str, drawn: str, as_reply: bool
+) -> None:
+    """Live, Antigravity: it had been on the card for 10 s, without buttons,
+    and "green" was refused for a minute."""
+    import time
+
+    from tests.test_waiting_request_card import (
+        _agy_card,
+        _claude_card,
+        _codex_card,
+        _question,
+        _render,
+    )
+    from untether.telegram import tap_guard
+
+    make = {"codex": _codex_card, "antigravity": _agy_card}.get(engine)
+    long = "echo " + "x" * 3300 if drawn in ("cut", "first line") else "make all"
+    approval = (
+        make("cx_approval", long) if make else _claude_card("cx_approval", command=long)
+    )
+    text = "Which colour? " + "It matters. " * (250 if drawn == "cut" else 40) + "QEND"
+    if drawn == "first line":
+        text = "Which colour?\n" + "It matters. " * 250 + "QEND"
+    flow = _ask(responder, "Colour")
+    flow.questions[0]["question"] = text
+    flow.asked_at = time.monotonic() - 12
+    session = OTHER_SESSION if drawn == "another run's card" else SESSION
+    registry._REQUEST_TO_SESSION["cx_approval"] = f"codex:{session}"
+    try:
+        card = _render([approval, _question(RID, text)])
+        assert ("QEND" in card.text) == (drawn not in ("cut", "first line"))
+        assert ("Which colour?" in card.text) == (drawn != "cut")
+        markup = card.extra["reply_markup"]
+        assert "cx_approval" in str(markup) and RID not in str(markup)
+        tap_guard.note_buttons_sent(123, 5, markup, text=card.text)
+    finally:
+        registry._REQUEST_TO_SESSION.pop("cx_approval")
+    at = tap_guard.first_shown(RID, 0)
+    assert (at is not None) == (drawn == "whole")
+    # Without its context line: that project isn't in this test's config.
+    message = _reply(5, card.text.replace("dir: proj", "")) if as_reply else {}
+    if at is not None:
+        # The same 2 s as for a question with its buttons, from this edit on.
+        await _drive(_runner(), _typed("gre", 1, received_at=at + 1, **message))
+        assert responder.asked == []
+    later = time.monotonic() + 2.1
+    await _drive(_runner(), _typed("green", 2, received_at=later, **message))
+    assert responder.asked == ([RID] if drawn == "whole" else [])

@@ -67,10 +67,7 @@ async def send_next_ask_question_message(
     expects a ``str``, causing a ``TypeError`` and crashing the whole
     Untether process.
     """
-    from ...interactive.questions import (
-        get_ask_question_flow_by_id,
-        note_question_shown,
-    )
+    from ...interactive.questions import get_ask_question_flow_by_id
     from ...runner_bridge import (
         QUESTION_CLOSED,
         QUESTION_NOTED,
@@ -86,24 +83,21 @@ async def send_next_ask_question_message(
     msg_text = format_question_message(flow, escape_html=True)
     buttons = get_question_option_buttons(flow)
     asked = flow.current_index
-    try:
-        ref = await transport.send(
-            channel_id=chat_id,
-            message=RenderedMessage(
-                text=msg_text,
-                extra={
-                    "parse_mode": "HTML",
-                    "reply_markup": {"inline_keyboard": buttons},
-                },
-            ),
-            options=SendOptions(
-                reply_to=MessageRef(channel_id=chat_id, message_id=user_msg_id),
-                notify=notify,
-                thread_id=thread_id,
-            ),
-        )
-    finally:
-        note_question_shown(flow)
+    ref = await transport.send(
+        channel_id=chat_id,
+        message=RenderedMessage(
+            text=msg_text,
+            extra={
+                "parse_mode": "HTML",
+                "reply_markup": {"inline_keyboard": buttons},
+            },
+        ),
+        options=SendOptions(
+            reply_to=MessageRef(channel_id=chat_id, message_id=user_msg_id),
+            notify=notify,
+            thread_id=thread_id,
+        ),
+    )
     if ref is not None:
         note_question_message(flow.request_id, transport, ref, msg_text)
         # The question can end while its message is on the way.
@@ -125,7 +119,6 @@ async def take_typed_answer(
         answer_ask_question_with_options,
         format_question_message,
         get_question_option_buttons,
-        note_answer_sent,
         record_ask_answer,
     )
     from ...runner_bridge import (
@@ -135,7 +128,7 @@ async def take_typed_answer(
     )
 
     request_id = flow.request_id
-    more = record_ask_answer(flow, text)
+    more = record_ask_answer(flow, text, at=at)
     if more:
         # #1817: the card moves on too, or it keeps the answered question's
         # buttons.
@@ -146,7 +139,6 @@ async def take_typed_answer(
         )
         await close_question_messages(request_id, QUESTION_NOTED)
         return None
-    note_answer_sent(request_id, at)
     return await _submit_answers(request_id, answer_ask_question_with_options)
 
 
@@ -154,9 +146,11 @@ async def _submit_answers(
     request_id: str, submit: Callable[[str], Awaitable[bool]]
 ) -> bool:
     """Send a finished flow's answers, then say on its cards what came of it."""
+    from ...interactive.questions import ask_flow_is_secret
     from ...runner_bridge import (
         QUESTION_DONE,
         QUESTION_NOT_SENT,
+        SECRET_NOT_SENT,
         advance_ask_action_model,
         clear_ask_action_model,
         close_question_messages,
@@ -167,14 +161,14 @@ async def _submit_answers(
     # is the model-side half of the #550 keyboard strip, and it narrows #698's
     # race window.
     advance_ask_action_model(request_id, title=None, buttons=None)
+    secret = ask_flow_is_secret(request_id)
     sent = await submit(request_id)
+    not_sent = SECRET_NOT_SENT if secret else QUESTION_NOT_SENT
     advance_ask_action_model(
-        request_id, title=ALL_ANSWERED if sent else QUESTION_NOT_SENT, buttons=None
+        request_id, title=ALL_ANSWERED if sent else not_sent, buttons=None
     )
     clear_ask_action_model(request_id)
-    await close_question_messages(
-        request_id, QUESTION_DONE if sent else QUESTION_NOT_SENT
-    )
+    await close_question_messages(request_id, QUESTION_DONE if sent else not_sent)
     return sent
 
 
@@ -217,15 +211,15 @@ class AskQuestionCommand:
     async def handle(self, ctx: CommandContext) -> CommandResult | None:
         from ...interactive.questions import (
             ask_flow_for_callback,
+            ask_flow_is_secret,
             ask_tap_is_current,
             await_typed_answer,
-            note_answer_sent,
-            note_question_shown,
             parse_ask_callback,
             record_ask_answer,
         )
         from ...runner_bridge import (
             QUESTION_NOTED,
+            SECRET_NOT_SENT,
             advance_ask_action_model,
             close_question_messages,
         )
@@ -324,7 +318,7 @@ class AskQuestionCommand:
             else:
                 selected_label = f"Option {option_idx + 1}"
 
-            if record_ask_answer(flow, selected_label):
+            if record_ask_answer(flow, selected_label, at=ctx.received_at):
                 # Render next question by editing the message.
                 # #713: the same question needs two different encodings. The
                 # model title is rendered through render_markdown (which
@@ -361,14 +355,11 @@ class AskQuestionCommand:
                     keep=ctx.message,
                     keep_text=msg_html,
                 )
-                try:
-                    await ctx.executor.edit(ctx.message, msg)
-                finally:
-                    note_question_shown(flow)
+                await ctx.executor.edit(ctx.message, msg)
                 return None
             else:
                 # All questions answered — send structured response.
-                note_answer_sent(flow.request_id, ctx.received_at)
+                is_secret = ask_flow_is_secret(flow.request_id)
                 success = await _submit_answers(
                     flow.request_id, answer_ask_question_with_options
                 )
@@ -408,7 +399,10 @@ class AskQuestionCommand:
                         text=f"Answers sent:\n\n{answers_summary}",
                         notify=True,
                     )
-                return CommandResult(text=ANSWERS_NOT_SENT, notify=True)
+                return CommandResult(
+                    text=SECRET_NOT_SENT if is_secret else ANSWERS_NOT_SENT,
+                    notify=True,
+                )
 
         elif action == "other":
             # "Other" clicked — switch to text input mode

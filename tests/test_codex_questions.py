@@ -400,7 +400,7 @@ async def test_secret_typed_reply_is_not_echoed_in_chat(
         channel_id=123,
         questions=[question],
         awaiting_text=other,
-        shown_at=0.0,  # read long ago (#1818)
+        asked_at=-3600.0,  # read long ago (#1818)
     )
     _PENDING_ASK_REQUESTS[rid] = (123, "Token?")
     registry._REQUEST_TO_SESSION[rid] = "codex:x"
