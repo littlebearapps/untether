@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from ...commands import CommandBackend, CommandContext, CommandResult
@@ -66,14 +67,23 @@ async def send_next_ask_question_message(
     expects a ``str``, causing a ``TypeError`` and crashing the whole
     Untether process.
     """
-    from ...interactive.questions import note_question_shown
-    from ...runner_bridge import note_question_message
+    from ...interactive.questions import (
+        get_ask_question_flow_by_id,
+        note_question_shown,
+    )
+    from ...runner_bridge import (
+        QUESTION_CLOSED,
+        QUESTION_NOTED,
+        close_question_messages,
+        note_question_message,
+    )
     from ...runners.claude import format_question_message, get_question_option_buttons
 
     # #713: this message is sent with parse_mode="HTML", so the agent-authored
     # question text must be escaped or a stray `<svg>` fails the whole send.
     msg_text = format_question_message(flow, escape_html=True)
     buttons = get_question_option_buttons(flow)
+    asked = flow.current_index
     try:
         ref = await transport.send(
             channel_id=chat_id,
@@ -94,6 +104,11 @@ async def send_next_ask_question_message(
         note_question_shown(flow)
     if ref is not None:
         note_question_message(flow.request_id, transport, ref, msg_text)
+        # The question can end while its message is on the way.
+        if flow.current_index != asked:
+            await close_question_messages(flow.request_id, QUESTION_NOTED)
+        elif get_ask_question_flow_by_id(flow.request_id) is not flow:
+            await close_question_messages(flow.request_id, QUESTION_CLOSED)
 
 
 async def take_typed_answer(
@@ -115,22 +130,22 @@ async def take_typed_answer(
         record_ask_answer,
     )
     from ...runner_bridge import (
-        QUESTION_DONE,
+        QUESTION_NOTED,
         advance_ask_action_model,
-        clear_ask_action_model,
         close_question_messages,
     )
 
     request_id = flow.request_id
     more = record_ask_answer(flow, text)
-    # #1817: the card moves on too, or it keeps the answered question's buttons.
-    advance_ask_action_model(
-        request_id,
-        title=format_question_message(flow) if more else ALL_ANSWERED,
-        buttons=get_question_option_buttons(flow) if more else None,
-    )
-    await close_question_messages(request_id, QUESTION_DONE)
     if more:
+        # #1817: the card moves on too, or it keeps the answered question's
+        # buttons.
+        advance_ask_action_model(
+            request_id,
+            title=format_question_message(flow),
+            buttons=get_question_option_buttons(flow),
+        )
+        await close_question_messages(request_id, QUESTION_NOTED)
         await send_next_ask_question_message(
             transport,
             chat_id=chat_id,
@@ -139,8 +154,34 @@ async def take_typed_answer(
             flow=flow,
         )
         return None
-    sent = await answer_ask_question_with_options(request_id)
+    return await _submit_answers(request_id, answer_ask_question_with_options)
+
+
+async def _submit_answers(
+    request_id: str, submit: Callable[[str], Awaitable[bool]]
+) -> bool:
+    """Send a finished flow's answers, then say on its cards what came of it."""
+    from ...runner_bridge import (
+        QUESTION_DONE,
+        QUESTION_NOT_SENT,
+        advance_ask_action_model,
+        clear_ask_action_model,
+        close_question_messages,
+    )
+
+    # #709: drop the keyboard from the MODEL before the await, so a heartbeat
+    # landing mid-teardown can't repaint the answered question's buttons. This
+    # is the model-side half of the #550 keyboard strip, and it narrows #698's
+    # race window.
+    advance_ask_action_model(request_id, title=None, buttons=None)
+    sent = await submit(request_id)
+    advance_ask_action_model(
+        request_id, title=ALL_ANSWERED if sent else QUESTION_NOT_SENT, buttons=None
+    )
     clear_ask_action_model(request_id)
+    await close_question_messages(
+        request_id, QUESTION_DONE if sent else QUESTION_NOT_SENT
+    )
     return sent
 
 
@@ -190,9 +231,8 @@ class AskQuestionCommand:
             record_ask_answer,
         )
         from ...runner_bridge import (
-            QUESTION_DONE,
+            QUESTION_NOTED,
             advance_ask_action_model,
-            clear_ask_action_model,
             close_question_messages,
         )
         from ...runners.claude import (
@@ -322,7 +362,10 @@ class AskQuestionCommand:
                     },
                 )
                 await close_question_messages(
-                    flow.request_id, QUESTION_DONE, keep=ctx.message
+                    flow.request_id,
+                    QUESTION_NOTED,
+                    keep=ctx.message,
+                    keep_text=msg_html,
                 )
                 try:
                     await ctx.executor.edit(ctx.message, msg)
@@ -331,15 +374,9 @@ class AskQuestionCommand:
                 return None
             else:
                 # All questions answered — send structured response.
-                # #709: drop the keyboard from the MODEL before the await, so
-                # a heartbeat landing mid-teardown can't repaint the answered
-                # question's buttons. This is the model-side half of the #550
-                # keyboard strip below, and it narrows #698's race window.
-                request_id = flow.request_id
-                advance_ask_action_model(request_id, title=ALL_ANSWERED, buttons=None)
-                success = await answer_ask_question_with_options(request_id)
-                clear_ask_action_model(request_id)
-                await close_question_messages(request_id, QUESTION_DONE)
+                success = await _submit_answers(
+                    flow.request_id, answer_ask_question_with_options
+                )
                 if success:
                     # Strip the inline keyboard from the final question message
                     # so the user can no longer click buttons that would fire
@@ -376,7 +413,6 @@ class AskQuestionCommand:
                         text=f"Answers sent:\n\n{answers_summary}",
                         notify=True,
                     )
-                # Preserve buttons on failure so the user can retry.
                 return CommandResult(text=ANSWERS_NOT_SENT, notify=True)
 
         elif action == "other":

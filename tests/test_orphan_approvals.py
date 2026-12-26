@@ -4,6 +4,7 @@ keyboard (a background agent asking while the live session is idle)."""
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
@@ -611,3 +612,27 @@ async def test_1816_a_standalone_question_reads_as_written() -> None:
     shown = transport.send_calls[-1]["message"].text
     assert "```and-drop-the-database" in shown
     assert "[docs](https://evil.example)" in shown
+
+
+@pytest.mark.anyio
+async def test_1823_only_the_buttons_really_sent_count_as_visible() -> None:
+    surface, transport, clock = _surface()
+    action = _action("r-1", title="Head\n" + "x" * 5000, buttons=synth_keyboard("r-1"))
+    assert surface.offer(action)
+    assert surface.callbacks() == frozenset()
+    await surface.flush()
+    deny = frozenset({"claude_control:deny:r-1"})
+    assert surface.callbacks() == deny
+
+    # A re-post that fails leaves the old message, with its own buttons.
+    entry = surface._entries["r-1"]
+    entry.title = "short now"
+    send, transport.send = transport.send, AsyncMock(return_value=None)
+    clock.now += 601
+    await surface.sync({"r-1"})
+    assert transport.send.await_count >= 1
+    assert surface.callbacks() == deny
+    transport.send = send
+    clock.now += 601
+    await surface.sync({"r-1"})
+    assert surface.callbacks() == deny | {"claude_control:approve:r-1"}

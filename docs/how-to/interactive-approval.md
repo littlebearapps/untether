@@ -109,7 +109,7 @@ A plain message always counts as the answer while a question is open. These don'
 - a message that starts with a directive, such as `/codex fix the tests` or `@feature/x fix the tests`
 - a reply to a message from another conversation (with `show_resume_line = false`, only while that conversation is still running)
 
-After you tap **Other (type reply)**, whatever you type next is the answer to that question, even if it looks like a directive or another question is waiting. In a group that goes for the person who tapped it. With several questions open, a plain message answers the oldest one; reply to a question's card to answer that one. The confirmation then names the question ([#1818](https://github.com/littlebearapps/untether/issues/1818)).
+After you tap **Other (type reply)**, whatever you type next is the answer to that question, even if it looks like a directive or another question is waiting. In a group that goes for the person who tapped it. With several questions open, a plain message answers the oldest one; reply to a question's card to answer that one. A reply to a card that asks something else, such as an earlier question, isn't recorded: you're told which question is open. The confirmation then names the question ([#1818](https://github.com/littlebearapps/untether/issues/1818)).
 
 A question too long for one Telegram message says so and has no option buttons: type your answer.
 

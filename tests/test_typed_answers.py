@@ -90,6 +90,22 @@ def _ask(
     return flow
 
 
+def _tracked(title: str) -> ProgressTracker:
+    """RID's row on a progress card."""
+    tracker = ProgressTracker(engine="codex")
+    tracker.note_event(
+        ActionEvent(
+            engine="codex",
+            action=Action(
+                id="q", kind="warning", title=title, detail={"inline_keyboard": {}}
+            ),
+            phase="started",
+        )
+    )
+    register_ask_action_model(RID, tracker, "q")
+    return tracker
+
+
 def _runner() -> ScriptRunner:
     return ScriptRunner([Return(answer="ok")], engine="codex", resume_value="new")
 
@@ -133,17 +149,7 @@ async def test_1818_typed_answers_step_through_every_question(
     responder: _Responder,
 ) -> None:
     flow = _ask(responder, "Tree", "Metal", "Cloth")
-    tracker = ProgressTracker(engine="codex")
-    tracker.note_event(
-        ActionEvent(
-            engine="codex",
-            action=Action(
-                id="q", kind="warning", title="old", detail={"inline_keyboard": {}}
-            ),
-            phase="started",
-        )
-    )
-    register_ask_action_model(RID, tracker, "q")
+    tracker = _tracked("old")
     cards: list[str] = []
 
     def read_it() -> None:
@@ -170,7 +176,10 @@ async def test_1818_typed_answers_step_through_every_question(
     closed = {c["ref"].message_id: c["message"] for c in transport.edit_calls}
     assert set(closed) == {c["ref"].message_id for c in asked}
     for message in closed.values():
-        assert _buttons(message) == [] and message.text.endswith("✅ Answered")
+        assert _buttons(message) == []
+    # Only the last answer sends them all to the agent.
+    ends = [closed[c["ref"].message_id].text.splitlines()[-1] for c in asked]
+    assert ends == ["✅ Answer noted", "✅ Answered"]
     assert RID not in _QUESTION_MESSAGES
     assert "↩️ Answered: W" in _texts(transport)
 
@@ -201,8 +210,20 @@ async def test_1818_a_failed_send_says_so(responder: _Responder) -> None:
     responder.written = False
     flow = _ask(responder, "Tree", "Metal")
     flow.current_index, flow.shown_at = 1, 0.0
+    from untether.runner_bridge import note_question_message
+    from untether.transport import RenderedMessage
+
+    tracker = _tracked("old")
+    cfg_transport = _388_loop_cfg(_runner(), originator_only=False)[1]
+    ref = await cfg_transport.send(channel_id=123, message=RenderedMessage(text="q"))
+    note_question_message(RID, cfg_transport, ref, "❓ Question 2 of 2: Metal?")
     transport = await _drive(_runner(), _typed("Tin", 1))
     assert any("Failed to send answers" in t for t in _texts(transport))
+    # Neither the message nor the card claims it was answered.
+    (call,) = cfg_transport.edit_calls
+    for text in (call["message"].text, tracker.action_title("q") or ""):
+        assert "Not delivered" in text and "nswered" not in text
+    assert _buttons(call["message"]) == []
 
 
 async def test_1820_a_withdrawn_question_loses_its_buttons(
@@ -572,13 +593,19 @@ async def test_1818_the_echo_names_the_question_when_several_are_open(
     assert second == "↩️ Answered: yes"  # the only one left
 
 
-def _on_card(message_id: int, rid: str, *, for_s: float) -> None:
+def _close_card(message_id: int) -> None:
+    from untether.telegram import tap_guard
+
+    tap_guard.note_buttons_sent(123, message_id, None)
+
+
+def _on_card(message_id: int, rid: str, *, for_s: float, question: int = 0) -> None:
     import time
 
     from untether.telegram import tap_guard
 
     tap_guard._CARDS[(123, message_id)] = tap_guard._Card(
-        f"q0:{rid}", since=time.monotonic() - for_s
+        f"q{question}:{rid}", since=time.monotonic() - for_s
     )
 
 
@@ -641,3 +668,183 @@ async def test_1827_a_reply_to_a_question_card_answers_that_question(
     }
     await _drive(_runner(), _typed("yes", 1, **reply))
     assert responder.asked == [RID2] and _open(RID)
+
+
+def _reply(message_id: int, text: str) -> dict[str, Any]:
+    return {
+        "reply_to_message_id": message_id,
+        "reply_to_text": text,
+        "reply_to_sender_id": 999,
+        "reply_to_is_bot": True,
+    }
+
+
+@pytest.mark.parametrize("where", ["typed text", "replied-to message"])
+async def test_1827_a_named_session_beats_the_card_replied_to(
+    responder: _Responder, where: str
+) -> None:
+    _ask(responder, "Tree")
+    _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+    _on_card(6, RID2, for_s=30)
+    line = f"codex resume {SESSION}"
+    text, shown = ("Oak", f"❓ Deploy?\n\n↩️ {line}")
+    if where == "typed text":
+        text, shown = f"Oak\n{line}", "❓ Deploy?"
+    await _drive(_runner(), _typed(text, 1, **_reply(6, shown)))
+    assert responder.asked == [RID] and _open(RID2)
+
+
+@pytest.mark.parametrize(
+    ("shown", "card", "recorded"),
+    [
+        # Its text settles it, whatever the buttons say by now.
+        ("❓ Question 1 of 3: Tree?", 1, False),
+        ("❓ Question 1 of 3: Tree?\n\n✅ Answer noted", None, False),
+        ("working · codex\n\n▸ ❓ Question 2 of 3: Metal?", 0, True),
+        ("❓ Question 2 of 3: Metal?", None, True),
+        # No text: what its buttons answer, or last answered.
+        (None, 1, True),
+        (None, 0, False),
+        # Not a question at all: a notice, or the run's last answer.
+        ("Type your answer as a reply...", None, True),
+        ("done", 0, True),
+    ],
+)
+@pytest.mark.parametrize("other", [False, True], ids=["plain", "after-other"])
+async def test_1817_a_reply_answers_only_the_question_it_shows(
+    responder: _Responder,
+    shown: str | None,
+    card: int | None,
+    recorded: bool,
+    other: bool,
+) -> None:
+    flow = _ask(responder, "Tree", "Metal", "Cloth")
+    flow.current_index, flow.shown_at, flow.awaiting_text = 1, 0.0, other
+    if card is not None:
+        _on_card(6, RID, for_s=30, question=card)
+    reply = _reply(6, shown) if shown is not None else {"reply_to_message_id": 6}
+    transport = await _drive(_runner(), _typed("Gold", 1, **reply))
+    assert flow.answers == ({"Metal?": "Gold"} if recorded else {})
+    refused = [t for t in _texts(transport) if "a different question" in t]
+    assert len(refused) == (0 if recorded else 1)
+    if refused:
+        assert "The open one is: Metal?" in refused[0]
+        assert flow.awaiting_text is other and _open(RID)
+
+
+@pytest.mark.parametrize("known_card", [True, False], ids=["card", "text-only"])
+async def test_1817_a_reply_to_an_old_question_never_answers_another_run(
+    responder: _Responder, known_card: bool
+) -> None:
+    """The other run's question is older, so it used to get the text."""
+    older = _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+    flow = _ask(responder, "Tree", "Metal")
+    flow.current_index, flow.shown_at = 1, 0.0
+    if known_card:
+        _on_card(6, RID, for_s=0, question=0)
+        _close_card(6)
+    message = _reply(6, "❓ Question 1 of 2: Tree?\n\n✅ Answer noted")
+    transport = await _drive(_runner(), _typed("Elm", 1, **message))
+    assert responder.asked == [] and flow.answers == {} and older.answers == {}
+    assert any("The open one is: Metal?" in t for t in _texts(transport))
+
+
+async def test_1817_a_reply_to_a_closed_question_answers_nothing(
+    responder: _Responder,
+) -> None:
+    _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+    _on_card(6, "cx_gone", for_s=0)
+    _close_card(6)
+    await _drive(_runner(), _typed("Elm", 1, **_reply(6, "❓ Tree?\n\n✅ Answered")))
+    assert responder.asked == [] and _open(RID2)
+
+
+@pytest.mark.parametrize("ending", ["withdrawn", "answered by a tap", "none"])
+async def test_1820_a_question_that_ends_while_its_message_is_sent(
+    responder: _Responder, ending: str
+) -> None:
+    from untether.telegram.commands.ask_question import send_next_ask_question_message
+
+    flow = _ask(responder, "Tree", "Metal", "Cloth")
+    flow.current_index = 1
+    transport = _388_loop_cfg(_runner(), originator_only=False)[1]
+    send = transport.send
+
+    async def slow_send(**kwargs: Any) -> Any:
+        if ending == "withdrawn":
+            registry.withdraw(RID, channel_id=123)
+        elif ending != "none":
+            questions.record_ask_answer(flow, "Gold")
+        return await send(**kwargs)
+
+    transport.send = slow_send
+    await send_next_ask_question_message(
+        transport, chat_id=123, user_msg_id=1, thread_id=None, flow=flow
+    )
+    if ending == "none":
+        assert transport.edit_calls == [] and RID in _QUESTION_MESSAGES
+        return
+    (call,) = transport.edit_calls
+    assert _buttons(call["message"]) == [] and RID not in _QUESTION_MESSAGES
+    end = "No longer needed" if ending == "withdrawn" else "Answer noted"
+    assert call["message"].text.endswith(end)
+
+
+async def test_1820_a_kept_message_closes_with_the_question_it_shows(
+    responder: _Responder,
+) -> None:
+    """Tapped on its own message, which then moves from question 2 to 3."""
+    from tests.test_ask_user_question import _make_command_ctx
+    from untether.runner_bridge import close_question_messages
+
+    _ask(responder, "Tree", "Metal", "Cloth")
+    transport = await _drive(_runner(), _typed("Elm", 1))
+    ((_, ref, _),) = _QUESTION_MESSAGES[RID]
+    ctx = _make_command_ctx(f"opt:0:q1:{RID}", channel_id=123)
+    ctx.message = ref
+    await AskQuestionCommand().handle(ctx)
+    assert "Cloth?" in ctx.executor.edit.await_args.args[1].text
+    assert transport.edit_calls == []
+    await close_question_messages(RID, "⏹️ No longer needed")
+    (call,) = transport.edit_calls
+    assert "Question 3 of 3: Cloth?" in call["message"].text
+    assert "Metal?" not in call["message"].text
+
+
+@pytest.mark.parametrize("open_still", [True, False])
+async def test_1820_the_hourly_sweep_keeps_an_open_questions_message(
+    responder: _Responder, open_still: bool
+) -> None:
+    import time
+
+    from untether.runner_bridge import _KEYBOARD_ACTIONS, sweep_stale_registries
+
+    _ask(responder, "Tree", "Metal")
+    transport = await _drive(_runner(), _typed("Elm", 1))
+    tracker = _tracked("q")
+    edits = ProgressEdits(
+        transport=transport,
+        presenter=None,  # type: ignore[arg-type]
+        channel_id=123,
+        progress_ref=MessageRef(channel_id=123, message_id=5),
+        tracker=tracker,
+        started_at=0.0,
+        clock=lambda: 0.0,
+        last_rendered=None,
+    )
+    _KEYBOARD_ACTIONS[RID] = (edits, "q")
+    from untether import runner_bridge
+
+    runner_bridge._KEYBOARD_ACTIONS_TS[RID] = time.monotonic()
+    if not open_still:
+        registry._REQUEST_TO_SESSION.pop(RID)
+    try:
+        sweep_stale_registries(now=time.monotonic() + 4000)
+        assert (RID in _ASK_ACTION_MODEL) == open_still
+        assert (RID in _KEYBOARD_ACTIONS) == open_still
+        assert (RID in _QUESTION_MESSAGES) == open_still  # a crashed run's goes too
+        await edits.delete_ephemeral()
+    finally:
+        _KEYBOARD_ACTIONS.pop(RID, None)
+        runner_bridge._KEYBOARD_ACTIONS_TS.pop(RID, None)
+    assert len(transport.edit_calls) == (1 if open_still else 0)

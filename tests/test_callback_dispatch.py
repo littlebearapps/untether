@@ -1933,3 +1933,77 @@ async def test_1833_buttons_that_just_appeared_can_be_tapped(
     await telegram.edit(_keyboard("ia:approve:r1"))
     await _dispatch_control(cfg, "ia:approve:r1", "cb-1")
     assert answered == [("r1", "approve")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tapped", [True, False], ids=["tapped", "withdrawn"])
+async def test_1833_a_delete_after_the_buttons_went_holds_the_chat(
+    clock, tapped
+) -> None:
+    """The card loses its buttons first and goes later: another one moves up."""
+    from untether.telegram import tap_guard
+
+    telegram = _SlowTelegram(clock, delay=0.0)
+    await telegram.edit(_keyboard("ia:approve:r1"), 44)
+    if tapped:
+        tap_guard.note_card_tapped(123, 44, "ia:approve:r1")
+    await telegram.edit(_CANCEL_ONLY, 44)
+    clock.now += 100  # not only for as long as a tap is remembered
+    if tapped:
+        tap_guard.note_card_tapped(123, 44, "ia:approve:r1")
+        clock.now += 5
+    assert not tap_guard.new_request_tapped(123, 45, "ia:approve:r2")
+
+    await telegram.client.delete_message(123, 44)
+    clock.now += 0.3
+    assert tap_guard.new_request_tapped(123, 45, "ia:approve:r2")
+    assert not tap_guard.new_request_tapped(124, 45, "ia:approve:r2")
+    clock.now += tap_guard.TAP_GUARD_S
+    assert not tap_guard.new_request_tapped(123, 45, "ia:approve:r2")
+
+
+@pytest.mark.anyio
+async def test_1833_edits_without_buttons_never_renew_the_hold(clock) -> None:
+    from untether.telegram import tap_guard
+
+    telegram = _SlowTelegram(clock, delay=0.0)
+    await telegram.edit(_keyboard("ia:approve:r1"))
+    tap_guard.note_card_tapped(123, 42, "ia:approve:r1")
+    await telegram.edit(_CANCEL_ONLY)
+    for _ in range(3):
+        clock.now += 0.8
+        await telegram.edit(_CANCEL_ONLY)
+    assert not tap_guard.new_request_tapped(123, 42, "ia:approve:r2")
+    assert not tap_guard.just_tapped(123, 42)
+
+
+def test_1833_remembered_cards_are_bounded_oldest_spent_first(clock) -> None:
+    from untether.telegram import tap_guard
+
+    tap_guard.note_buttons_sent(123, 1, _keyboard("ia:approve:live"))
+    for message_id in range(2, tap_guard._CARDS_MAX + 50):
+        data = f"ia:approve:r{message_id}"
+        tap_guard.note_buttons_sent(123, message_id, _keyboard(data))
+        tap_guard.note_buttons_sent(123, message_id, _CANCEL_ONLY)
+    assert len(tap_guard._CARDS) == tap_guard._CARDS_MAX
+    assert (123, 1) in tap_guard._CARDS and (123, 2) not in tap_guard._CARDS
+
+
+@pytest.mark.anyio
+async def test_1833_an_outline_deleted_later_still_holds_its_progress_card(
+    clock,
+) -> None:
+    """Its buttons went first; the card moves up only with the delete."""
+    from untether.telegram import tap_guard
+
+    cfg = make_cfg(FakeTransport())
+    telegram = _SlowTelegram(clock, delay=0.0)
+    tap_guard.note_card_tapped(123, 44, _APPROVE, card_id=42)
+    await telegram.edit(_CANCEL_ONLY, 44)
+    clock.now += 10
+    await telegram.client.delete_message(123, 44)
+    clock.now += 0.3
+    assert not await _tap_cancel(cfg, message_id=42)
+    assert await _tap_cancel(cfg, message_id=43)
+    clock.now += tap_guard.TAP_GUARD_S
+    assert await _tap_cancel(cfg, message_id=42)

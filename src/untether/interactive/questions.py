@@ -16,7 +16,7 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
 from ..markdown import literal_markdown, utf16_len, visible_controls
@@ -278,6 +278,46 @@ def open_question_text(request_id: str) -> str:
     if flow is not None and flow.current_index < len(flow.questions):
         return str(flow.questions[flow.current_index].get("question", ""))
     return _PENDING_ASK_REQUESTS.get(request_id, (0, ""))[1]
+
+
+def _question_key(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum() or ch == "❓")
+
+
+def questions_in_text(request_id: str, text: str) -> set[int]:
+    """Which of *request_id*'s questions a card's text shows, by index."""
+    flow = _ASK_QUESTION_FLOWS.get(request_id)
+    if flow is None:
+        flow = AskQuestionState(
+            request_id, 0, [{"question": open_question_text(request_id)}]
+        )
+    shown = _question_key(text)
+    total = len(flow.questions)
+    return {
+        index
+        for index in range(total)
+        if _question_key(
+            "".join(_question_parts(replace(flow, current_index=index))[:2])
+        )[:60]
+        in shown
+    }
+
+
+def reply_is_to_another_question(
+    request_id: str, text: str | None, on_card: tuple[str, int] | None
+) -> bool:
+    """#1817: the message replied to asks something other than *request_id*'s
+    current question. *text* is what the reply carries of it, so it settles it;
+    else ``on_card``, the question its buttons answer or last answered."""
+    flow = _ASK_QUESTION_FLOWS.get(request_id)
+    current = flow.current_index if flow is not None else 0
+    if text:
+        asked = questions_in_text(request_id, text)
+        if asked:
+            return current not in asked
+        if "❓" not in text:
+            return False  # an answer, a notice: no question on it
+    return on_card is not None and on_card != (request_id, current)
 
 
 def awaits_text_from(flow: AskQuestionState, sender_id: int | None) -> bool:

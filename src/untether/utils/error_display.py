@@ -160,9 +160,14 @@ _REST_OF_KEY_RE = re.compile(
 _HEAD_OF_KEY_RE = re.compile(r"(?<![\w-])[\w-]{4,}+[\x00\x01](?=\[secret\])")
 # A bot token run on by the word after it, longer than the shared pattern takes.
 _LONG_BOT_TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}")
-# The scheme was cut, so it was masked as the credential.
-_SPLIT_SCHEME_RE = re.compile(
-    r"(?i)(authorization\s*+[:=]\s*+\[secret\])\s++(?=\S*\d)\S{8,}"
+# A scheme cut by markup would be masked as if it were the credential, which
+# then stayed (``Authorization: Ba**sic** x``).
+_SCHEME_RE = re.compile(
+    r"(?i)("
+    + "\x00?".join("authorization")
+    + r"[_\x00]*+\s*+[:=]\s*+)[_\x00]*+("
+    + "|".join("\x00?".join(s) for s in ("bearer", "basic", "token", "digest"))
+    + r")[_\x00]*+(?=\s)"
 )
 
 
@@ -180,8 +185,7 @@ def _join_secret_start(match: re.Match[str]) -> str:
 def _mask_with_rest(text: str) -> str:
     masked = _REST_OF_KEY_RE.sub(r"\1", redact_error_secrets(text))
     masked = _HEAD_OF_KEY_RE.sub("", masked)
-    masked = _LONG_BOT_TOKEN_RE.sub(_SECRET_MARKER, masked)
-    return _SPLIT_SCHEME_RE.sub(r"\1", masked)
+    return _LONG_BOT_TOKEN_RE.sub(_SECRET_MARKER, masked)
 
 
 def _readings(text: str, mask: Callable[[str], str]) -> str:
@@ -190,7 +194,8 @@ def _readings(text: str, mask: Callable[[str], str]) -> str:
     nowhere; then the underscores around a word go. A secret that starts right
     after a word keeps an edge (``\\x01``) until the last reading."""
     text = _TRAILING_MARKUP_RE.sub("", _SHOWN_CONTROL_RE.sub("\u200b", text))
-    text = mask(_MARKUP_RUN_RE.sub("\x00", text))
+    text = _MARKUP_RUN_RE.sub("\x00", text)
+    text = mask(_SCHEME_RE.sub(lambda m: m[1] + m[2].replace("\x00", ""), text))
     text = _SECRET_START_RE.sub(_join_secret_start, text)
     text = mask(_UNDERSCORE_BEFORE_MARK_RE.sub("", text))
     text = mask(re.sub("\x00(?!_)", "", text))
@@ -204,14 +209,13 @@ def _readings(text: str, mask: Callable[[str], str]) -> str:
 MARKED_UP_MAX = 4000
 
 
-def _bounded(text: str) -> str:
-    """At most :data:`MARKED_UP_MAX` characters, cut before a whole word: part
-    of a key no longer looks like one."""
+def bounded(text: str) -> str:
+    """The start of *text*, at most :data:`MARKED_UP_MAX` characters, cut before
+    a whole word: part of a key no longer looks like one."""
     if len(text) <= MARKED_UP_MAX:
         return text
-    head = text[: MARKED_UP_MAX + 1]
-    kept = head[: max(head.rfind(" "), head.rfind("\n"), 0)]
-    return f"{kept}…"
+    head = text[:MARKED_UP_MAX]
+    return head[: max(head.rfind(" "), head.rfind("\n"), 0)]
 
 
 def redact_marked_up_secrets(text: str) -> str:
@@ -219,7 +223,8 @@ def redact_marked_up_secrets(text: str) -> str:
     masked in any reading stays masked, as each reading starts from the masked
     text of the one before. The markup is dropped only when a secret was
     behind it."""
-    text = _bounded(text)
+    if len(text) > MARKED_UP_MAX:
+        return f"{redact_marked_up_secrets(bounded(text))}…"
     masked = redact_error_secrets(text)
     if "_" not in text and not _MARKUP_RUN_RE.search(text):
         return masked

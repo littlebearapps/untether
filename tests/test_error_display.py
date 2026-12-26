@@ -176,6 +176,9 @@ def test_1816_ordinary_markup_is_left_alone(text: str) -> None:
 
 
 _UNITS = [
+    "authorization: ",
+    "authorization:_",
+    "a\u200bu",
     "_",
     "\\_",
     "*",
@@ -210,8 +213,8 @@ def test_1816_masking_long_markup_is_linear(unit: str, last: str) -> None:
         text = unit * count + last
         return _best_of(3, lambda: _readings(text, _mask_with_rest))
 
-    # 3 ms of slack: the shortest units take less than a timer can compare.
-    assert read(10000) < 3 * read(5000) + 0.003
+    # 30 ms of slack for a busy host; a quadratic one took 500 ms longer.
+    assert read(10000) < 3 * read(5000) + 0.03
 
 
 @pytest.mark.parametrize("unit", _UNITS)
@@ -233,6 +236,8 @@ def test_1816_the_bound_never_leaves_half_a_key() -> None:
         assert "ghp_" not in shown and "a1B" not in shown
     # One word longer than the bound isn't shown at all.
     assert redact_marked_up_secrets("x" * 5000 + key) == "…"
+    assert plain_reason("x" * 5000) == "…(5000 more characters not shown)"
+    assert plain_reason("ab " + "x" * 5000) == "ab…(5001 more characters not shown)"
     # A reason still says how much is missing.
     assert plain_reason("word " * 2000).endswith("…(9399 more characters not shown)")
 
@@ -271,6 +276,9 @@ class _SecretsInMarkup:
         # Ends in a digit: a short all-letter value is taken for prose.
         return "".join(self.rnd.choice(chars) for _ in range(length - 1)) + "7"
 
+    def _letters(self, length: int) -> str:
+        return "".join(self.rnd.choice(string.ascii_letters) for _ in range(length))
+
     def _secret(self) -> tuple[str, str]:
         """(what names it, the value)."""
         body, any_of = self._body, self.rnd.choice
@@ -289,6 +297,13 @@ class _SecretsInMarkup:
                 lambda: ("", f"{self.rnd.randint(10**8, 10**10)}:A{body(33, wide)}x"),
                 lambda: (any_of(["GROQ_API_KEY=", "password=", "token: "]), body(12)),
                 lambda: (any_of(["Bearer ", "Authorization: Basic "]), body(30)),
+                lambda: (
+                    any_of(["Authorization: ", "Proxy-Authorization:"])
+                    + any_of(["Basic ", "Bearer ", "Token ", "Digest "]),
+                    self._letters(any_of([12, 30])),
+                ),
+                lambda: (any_of(["password=", "token: "]), self._letters(12)),
+                lambda: ("Bearer ", self._letters(20)),
                 lambda: ("--password ", body(14)),
                 lambda: ("https://h.example/cb?code=", body(20)),
             ]
@@ -356,3 +371,19 @@ def test_1816_random_markup_never_uncovers_a_secret() -> None:
         value, text = cases.case()
         shown = redact_marked_up_secrets(text)
         assert cases.longest_shown(value, shown) <= 5, (text, shown)
+
+
+@pytest.mark.parametrize("scheme", ["Basic", "Bearer", "Token", "Digest"])
+@pytest.mark.parametrize("mark", ["**", "`", "\u200b", "\\u200b"])
+def test_1816_a_cut_scheme_name_never_uncovers_the_credential(
+    scheme: str, mark: str
+) -> None:
+    from untether.utils.error_display import redact_marked_up_secrets
+
+    cut = scheme[:2] + mark + scheme[2:]
+    for header in (f"Authorization: {cut}", f"Autho{mark}rization: {cut}"):
+        shown = redact_marked_up_secrets(f"sent {header} dXNlcjpwYXNz to it")
+        assert "dXNlcjpwYXNz" not in shown and "[secret] to it" in shown
+    if scheme != "Bearer":  # any long word after a bare one is masked
+        prose = f"see {cut} settings for it"
+        assert "settings for it" in redact_marked_up_secrets(prose)

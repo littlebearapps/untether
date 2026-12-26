@@ -97,7 +97,10 @@ def note_buttons_sent(
     data = [button.get("callback_data") or "" for row in rows for button in row]
     _note_card(chat_id, message_id, data, deleted=deleted)
     tap = _RECENT_TAPS.get((chat_id, message_id))
-    if tap is None or tap.gone or tap.data in data:
+    if tap is None or tap.data in data:
+        return
+    # A delete counts by itself: the buttons can have gone well before it.
+    if tap.deleted or (tap.gone and not deleted):
         return
     now = time.monotonic()
     tap.gone = True
@@ -115,16 +118,13 @@ def _note_card(
     if card is None:
         if shown:
             _CARDS[(chat_id, message_id)] = _Card(shown, since=now)
-    elif card.answers != shown:
-        if card.answers:
-            card.left, card.left_at = card.answers, now
+    elif card.answers != shown or (deleted and not card.deleted):
+        card.left, card.left_at = card.answers or card.left, now
         card.answers, card.since, card.deleted = shown, now, deleted
-    for key in [
-        k for k, c in _CARDS.items() if not c.answers and now - c.left_at >= _FORGET_S
-    ]:
-        del _CARDS[key]
     while len(_CARDS) > _CARDS_MAX:
-        del _CARDS[next(iter(_CARDS))]
+        # The oldest one without buttons, else the oldest.
+        spent = (key for key, c in _CARDS.items() if not c.answers)
+        del _CARDS[next(spent, next(iter(_CARDS)))]
 
 
 def _answers(data: str | None) -> str:
@@ -163,10 +163,14 @@ def _request_id(answers: str) -> str:
     return re.sub(r"^q\d+:", "", answers)
 
 
-def request_on_card(chat_id: int, message_id: int) -> str | None:
-    """The request a message's buttons answer now, if any."""
+def question_on_card(chat_id: int, message_id: int) -> tuple[str, int] | None:
+    """The question a message's buttons answer now, else the last one they did:
+    its request id and index."""
     card = _CARDS.get((chat_id, message_id))
-    return _request_id(card.answers) or None if card is not None else None
+    if card is None:
+        return None
+    question = re.fullmatch(r"q(\d+):(.+)", card.answers or card.left)
+    return (question[2], int(question[1])) if question is not None else None
 
 
 def text_was_for_another(
