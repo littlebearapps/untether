@@ -11,6 +11,7 @@
 
 ### fixes
 
+- **fix(bridge):** when a run stops responding after a tool finishes and recovery fails, auto-cancel now stops a process that stays alive and keeps the chat busy [#1321](https://github.com/littlebearapps/untether/issues/1321)
 - **fix(opencode, pi):** after `/ctx set`, your next message starts a new session in the new project, and switching back picks up the old one. OpenCode refused every message until `/new`, and Pi lost the first [#1843](https://github.com/littlebearapps/untether/issues/1843)
 - **fix(telegram):** a resume line pasted as the chat shows it, with the `↩️`, now resumes that session. It used to be ignored without a word [#1849](https://github.com/littlebearapps/untether/issues/1849)
 - **fix(codex):** on the exec transport, a message sent after `/model clear` now runs on the model in your Codex config, the one the footer names. The chat used to stay on the old model, even one that didn't work. A resumed thread with no chat model now goes back to the configured one too. Reading it can add a second or two before a message starts, about once an hour or after a config change. If it can't be read, the thread keeps its old model and the footer shows none: use `/new` [#1747](https://github.com/littlebearapps/untether/issues/1747)

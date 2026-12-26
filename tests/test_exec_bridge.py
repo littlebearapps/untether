@@ -9118,9 +9118,21 @@ class TestHandleStuckAfterToolResult:
         assert not edits.cancel_event.is_set()
 
     @pytest.mark.anyio
+    @pytest.mark.cancel_enforcement
     async def test_tier3_cancels_after_recovery_delay(self, monkeypatch) -> None:
+        import signal
+
         edits, clock = self._prepare()
+        edits.pid = 88888
+        edits.stream.proc_returncode = None
+        edits._CANCEL_ESCALATION_S = 0
+        edits._CANCEL_SIGKILL_GRACE_S = 0
+        signals = []
         monkeypatch.setattr("untether.runner_bridge.os.kill", lambda pid, sig: None)
+        monkeypatch.setattr(
+            "untether.utils.subprocess.signal_pid_group",
+            lambda pid, sig: signals.append((pid, sig)),
+        )
 
         # Tier 1
         await edits._handle_stuck_after_tool_result(
@@ -9134,6 +9146,7 @@ class TestHandleStuckAfterToolResult:
             diag=diag, mcp_server=None, last_action=None
         )
         assert edits._stuck_state.recovery_attempted is True
+        assert not signals
 
         # Advance clock past recovery_delay; Tier 3 should cancel.
         clock.set(1000.0 + 120.0)
@@ -9143,6 +9156,7 @@ class TestHandleStuckAfterToolResult:
         assert result == "cancelled"
         assert edits._stuck_state.cancelled is True
         assert edits.cancel_event.is_set()
+        assert signals == [(edits.pid, signal.SIGTERM), (edits.pid, signal.SIGKILL)]
         # The cancellation message was sent to the transport
         texts = [c["message"].text for c in edits.transport.send_calls]
         assert any("stopped responding after a tool finished" in t for t in texts)

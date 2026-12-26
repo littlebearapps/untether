@@ -5404,6 +5404,7 @@ class ProgressEdits:
                     "progress_edits.stuck_after_tool_result.notify_failed",
                     exc_info=True,
                 )
+            await self._enforce_cancel_teardown()
             self.signal_send.close()
             return "cancelled"
 
