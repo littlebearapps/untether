@@ -20,9 +20,9 @@ import re
 _GEMINI_WINDOW = 1_048_576
 _ANTIGRAVITY_512K = 512_000  # Google's page doesn't say which "K"
 
-# agy's base model id (``agy models``, ``-p /model``) → published input
-# limit in tokens. Only verified figures: a model missing here shows no
-# percentage at all.
+# agy's base model id (``agy models``, ``-p /model``) → window in tokens. A
+# model missing here shows no percentage at all. The figures are Google's
+# published ones, except where a comment says a row is assumed or chosen.
 AGY_CONTEXT_WINDOWS: dict[str, int] = {
     "gemini-3.8-flash": _GEMINI_WINDOW,
     "gemini-3.7-flash": _GEMINI_WINDOW,
@@ -44,7 +44,8 @@ AGY_CONTEXT_WINDOWS: dict[str, int] = {
     "gemini-4-hydrogen": _GEMINI_WINDOW,
     # #1749: Google's API pages and agy 1.6.4's status line say 1,048,576 for
     # Helium. An Orchestrator conversation is shared by a planner and an
-    # executor (Helium by default), so it gets the smaller window too.
+    # executor (Helium by default), so it gets the smaller window too: that is
+    # inferred, no Google page gives one.
     "gemini-helium": _ANTIGRAVITY_512K,
     "gemini-pro-orchestrator": _ANTIGRAVITY_512K,
     "gemini-pro-orchestrator-neon": _ANTIGRAVITY_512K,

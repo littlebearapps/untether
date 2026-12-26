@@ -492,6 +492,46 @@ def test_blocked_notice_only_on_the_turn_that_was_blocked_1766() -> None:
     assert denied == [["write_file"], ["write_file"], ["write_file", "read_file"]]
 
 
+@pytest.mark.parametrize("silent", [False, True])
+def test_a_refused_write_does_not_bring_back_an_old_read_1766(silent: bool) -> None:
+    """*silent*: agy's second refusal of a turn ends DONE with no output."""
+    runner = AntigravityRunner(antigravity_cmd="agy")
+    state = runner.new_state("x", None)
+    read = schema.DeniedAction(action="read_file", display_name="ReadFile")
+    write = schema.DeniedAction(action="write_file", display_name="Edit")
+
+    def refuse(idx: int, tool: str, *, silent: bool = False) -> None:
+        info: dict[str, Any] = {"parameters": {"Path": f"/x{idx}"}}
+        if not silent:
+            text = f'permission check failed for {tool} "/x{idx}": user denied'
+            info["error"] = {"type": "TOOL_ERROR", "message": text}
+        step = {
+            "step_index": idx,
+            "state": "DONE" if silent else "ERROR",
+            "step_type": "tool",
+            "tool_name": tool,
+            "tool_info": info,
+        }
+        runner.translate(
+            schema.decode_event(
+                json.dumps({"event": "step_update", "step_update": step})
+            ),
+            state=state,
+            resume=None,
+            found_session=None,
+        )
+
+    refuse(1, "read_file")
+    refuse(2, "write_file")
+    rows, _labels = runner._resolve_denials(state, [read, write])
+    assert len(rows) == 2
+    state.refused_steps.clear()  # the next turn
+    refuse(4, "write_file", silent=silent)
+    rows, labels = runner._resolve_denials(state, [read, write])
+    assert [e.action.detail["denied_action"] for e in rows] == ["write_file"]
+    assert len(labels) == 1
+
+
 def test_a_plain_tool_error_is_not_a_repeat_denial_1766() -> None:
     state = AntigravityRunner(antigravity_cmd="agy").new_state("x", None)
     runner = AntigravityRunner(antigravity_cmd="agy")

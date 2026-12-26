@@ -323,7 +323,7 @@ def test_step_without_usable_usage_changes_nothing() -> None:
     assert [d["context_used"] for d in _context(_replay(lines))] == [14580]
 
 
-def test_over_window_clamped_and_warned_once() -> None:
+def test_over_window_clamped_and_logged_once() -> None:
     lines = [
         _init("gpt-oss-120b-medium"),
         _step(1, {"input_tokens": 140_000}),
@@ -332,9 +332,9 @@ def test_over_window_clamped_and_warned_once() -> None:
     with structlog.testing.capture_logs() as logs:
         events = _replay(lines)
     assert [d["context_pct"] for d in _context(events)] == [100]
-    warned = [e for e in logs if e["event"] == "antigravity.context.over_window"]
-    assert len(warned) == 1
-    assert warned[0]["log_level"] == "warning"
+    logged = [e for e in logs if e["event"] == "antigravity.context.over_window"]
+    assert len(logged) == 1
+    assert logged[0]["log_level"] == "info"
 
 
 def test_context_event_reaches_the_shared_tracker() -> None:

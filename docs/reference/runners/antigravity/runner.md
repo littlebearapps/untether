@@ -1015,9 +1015,11 @@ publishes for that model:
 
 **Read it with these limits in mind.**
 
-- For Neon, Helium and the Orchestrator ids, Google's API pages and agy 1.6.4's own status line say 1,048,576, not
-  512K. If that is the real limit, their percentage reads about twice what it should
-  ([#1749](https://github.com/littlebearapps/untether/issues/1749)). For Carbon and Hydrogen no Google page says what window Antigravity itself gives a conversation.
+- The 512,000 for Neon, Helium and the Orchestrator ids is deliberately cautious: agy 1.6.4's own status line (and
+  Google's API pages) say about 1M, while Google's Antigravity page says up to 512K
+  ([#1749](https://github.com/littlebearapps/untether/issues/1749)). If 1M is right, their percentage reads about twice
+  what it should, and a very long conversation shows 100 %. For Carbon and Hydrogen no Google page says what window
+  Antigravity itself gives a conversation.
 - agy compacts a conversation on its own schedule. Its binary carries a checkpoint setting around 256,000 tokens,
   which is not verified (`AGY_CLI_AUTO_COMPACT_OVERRIDE` changes it). On a 1,048,576 window that would be about 24 %,
   so the figure may never get high, and a low figure does not mean compaction is far off. agy does say when it
@@ -1145,8 +1147,8 @@ minutes; 1.6.4 held an answer for 34 minutes and then sent it ([#1831](https://g
 - a shell command that counts as background is also retitled `⏳ background: <command>` on the next line agy
   prints;
 - where a stall warning would otherwise appear, the progress message shows `⏳ Antigravity is waiting for 1 background task
-  (N min) — agy holds its answer until they finish.` The run is not auto-cancelled for it
-  (`subprocess.background_wait` in the logs, stall reason `background_waiting`);
+  (N min) — agy holds its answer until they finish.` The run is not auto-cancelled while
+  that shows (`subprocess.background_wait` in the logs, stall reason `background_waiting`; see "How long Untether waits" below);
 - when the run ends or is cancelled, Untether also stops the child processes it saw agy start;
 - the `⏳ background` block ends with `agy sends its answer when this work finishes`
   ([#1061](https://github.com/littlebearapps/untether/issues/1061)). agy prints nothing while it holds its answer, and when it is stopped during the hold its
@@ -1155,8 +1157,12 @@ minutes; 1.6.4 held an answer for 34 minutes and then sent it ([#1831](https://g
   wasn't shown and the conversation kept it (a resumed "repeat your previous answer" returns it word for word). The
   answer text would need agy's transcript file, which Untether doesn't read.
 
-Every running shell command is treated as possible background work, so a foreground command that hangs delays
-ordinary stall warnings for up to 31 minutes. One common hang is gone from agy 1.3.6: it sets `GIT_EDITOR`,
+**How long Untether waits** ([#1831](https://github.com/littlebearapps/untether/issues/1831)). With Untether's agy plugin
+installed, agy says itself that it has ended its turn and is waiting (`Stop` with `fullyIdle: false`), and Untether leaves
+the run alone for as long as that holds and something is listed as running. Without the plugin there is no such signal, and
+a foreground command that hangs looks the same. So every running shell command counts as background work for 31 minutes;
+after that ordinary stall warnings start, and a run whose processes use no CPU is cancelled at about 57 minutes, which
+loses the held answer. One common hang is gone from agy 1.3.6: it sets `GIT_EDITOR`,
 `HGEDITOR` and `JJ_EDITOR` to `false` for the agent's commands, so a `git commit` without `-m` fails at once instead
 of waiting for an editor nobody can see ([#1156](https://github.com/littlebearapps/untether/issues/1156)).
 
@@ -1325,7 +1331,7 @@ messages waiting after a change), `held_jobs.run_anyway` (`started`), `antigravi
 `antigravity.background.started` / `.finished` (`task_id`, `status`, `attribution=fifo` for a subagent) / `.outlived`
 (a command still running when the answer arrived), `antigravity.quota.fetched` / `.failed`,
 `antigravity.credits.fetched` / `.failed`, `antigravity.context.window_miss` (DEBUG, once per run: the model has
-no known window) / `.over_window` (WARN: more tokens than the table's window, shown as 100 %). `runner.completed`
+no known window) / `.over_window` (INFO, once per run: more tokens than the table's window, shown as 100 %). `runner.completed`
 carries `context_pct` when a percentage was shown. Live sessions (#977): `antigravity.live_session.eligible` (`warm`,
 `reason`), `.written` (`command_uuid`, `queued`), `.injected` (from `live_followup`), `.turn_started`, `.closing` /
 `.closed` (`reason`, `turns`), `.continue_closed`, `.options_changed`, `.inject_unavailable`, `.config_changed`,

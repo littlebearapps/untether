@@ -14802,6 +14802,29 @@ async def test_reminder_names_the_engines_deadline_1831(event, kind, tail) -> No
     assert text.endswith("The session is paused, not stuck." + tail)
 
 
+@pytest.mark.anyio
+async def test_sent_reminder_names_the_deadline_1831() -> None:
+    """Through the stall monitor, not just the two helpers."""
+    transport = FakeTransport()
+    clock = _FakeClock(start=100.0)
+    edits = _make_edits(transport, _KeyboardPresenter(), clock=clock)
+    edits._stall_check_interval = 0.01
+    edits._STALL_THRESHOLD_APPROVAL_FIRST = 0.1
+    event = _tool_action_919(tool_name="run_command")
+    event.action.detail["wait_s"] = 900
+    await edits.on_event(event)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        clock.set(101.0)
+        with anyio.fail_after(5):
+            while not transport.send_calls:
+                await anyio.sleep(0.01)
+        edits.signal_send.close()
+    assert "Once it has waited 15 min, the request is denied." in (
+        transport.send_calls[0]["message"].text
+    )
+
+
 @pytest.mark.parametrize("which", ["tool_unnamed", "unknown", "none"])
 def test_919_headline_tool_unnamed_and_unknown(which) -> None:
     from untether.runner_bridge import _approval_reminder_headline
@@ -16434,6 +16457,60 @@ async def test_stall_monitor_background_waiting_is_expected_wait() -> None:
     assert all("session may be stuck" not in t for t in texts)
     assert all("warned" not in t for t in texts)
     assert texts[0].rstrip().endswith("/cancel to stop.")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("held", [True, False])
+async def test_answer_agy_still_holds_is_not_auto_cancelled_1831(
+    held: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A quiet 100-minute background command. While the gate's ``Stop`` hook
+    says agy is waiting, the run is left alone; with no such signal a hung
+    command looks the same, so the cap and the auto-cancel still apply."""
+    from untether.antigravity.gate_server import GateRun
+    from untether.runners import antigravity as agy
+
+    clock = _FakeClock(start=1000.0)
+    transport = FakeTransport()
+    edits = _make_edits(transport, _KeyboardPresenter(), clock, engine="antigravity")
+    monkeypatch.setattr(agy, "time", SimpleNamespace(monotonic=clock))
+    state = agy.AntigravityRunner(antigravity_cmd="agy").new_state("x", None)
+    state.gate = GateRun(config_path=None, factory=state.factory)
+    state.gate.stop_not_idle = held
+    state.bg_steps[1] = clock()
+
+    async def no_teardown(*_a: Any, **_k: Any) -> None:
+        return None
+
+    monkeypatch.setattr(ProgressEdits, "_enforce_cancel_teardown", no_teardown)
+    child = await anyio.open_process(["sleep", "60"])
+    try:
+        edits.stream = _make_stream(last_event_type="step_update", engine_state=state)
+        edits.pid = child.pid
+        edits.cancel_event = anyio.Event()
+        edits.engine_event_count = 5
+        edits._last_event_at = clock()
+        edits._stall_check_interval = 0.005
+        cancelled_at = None
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(edits._stall_monitor)
+            for minute in range(100):
+                clock.set(1000.0 + minute * 60)
+                await anyio.sleep(0.03)
+                if edits.cancel_event.is_set():
+                    cancelled_at = minute
+                    break
+            tg.cancel_scope.cancel()
+    finally:
+        child.kill()
+        await child.wait()
+    texts = _sent_texts(edits)
+    assert any("Antigravity is waiting for 1 background task" in t for t in texts)
+    if held:
+        assert cancelled_at is None
+        assert not any("warned" in t or "No progress" in t for t in texts)
+    else:
+        assert cancelled_at is not None and cancelled_at > 31
 
 
 @pytest.mark.anyio

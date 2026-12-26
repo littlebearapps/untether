@@ -3589,9 +3589,9 @@ class ProgressEdits:
                 threshold_reason = "compacting"
             elif self._is_background_waiting():
                 # #975: agy holds its answer (and prints nothing) until a
-                # background task finishes — up to 30 min, bounded by the
-                # engine's own cap, after which the branches below apply
-                # again. Before ``running_tool``: the open background row
+                # background task finishes — for as long as agy says so, else
+                # up to the engine's own cap (#1831), after which the
+                # branches below apply again. Before ``running_tool``: the open background row
                 # counts as a running action.
                 threshold = self._STALL_THRESHOLD_APPROVAL
                 threshold_reason = "background_waiting"
@@ -5054,8 +5054,8 @@ class ProgressEdits:
 
     def _is_background_waiting(self) -> bool:
         """#975: True while the engine holds its answer for a background
-        task (Antigravity's ``awaiting_background``, bounded by its own
-        30 min + 60 s cap). Duck-typed like :meth:`_is_compacting`; engines
+        task (Antigravity's ``awaiting_background``, which bounds a wait agy
+        hasn't confirmed itself). Duck-typed like :meth:`_is_compacting`; engines
         without the probe → False."""
         es = getattr(self.stream, "engine_state", None) if self.stream else None
         probe = getattr(es, "awaiting_background", None)

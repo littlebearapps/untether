@@ -308,6 +308,9 @@ _FILE_TOOLS = frozenset(
         "edit_file",
     }
 )
+_FILE_READ_TOOLS = frozenset(
+    {"view_file", "list_dir", "find_by_name", "grep_search", "read_file"}
+)
 _DENIABLE_TOOLS = _FILE_TOOLS | {
     "run_command",
     "read_url_content",
@@ -482,8 +485,9 @@ def _log_scalar(value: Any) -> Any:
 _BACKGROUND_TOOLS = frozenset({"run_command", "schedule", "manage_task"})
 # 08 §6 (#975, D26/D27): agy holds its answer for a background task. 1.2.9
 # gave up after 30 min; 1.6.4 held one for 34 min and then answered (#1831).
-# Past this the wait is no longer expected and ordinary liveness / stall
-# handling resumes.
+# This bounds only a wait agy hasn't confirmed: without the gate's ``Stop``
+# signal a hung foreground command looks the same, so past it ordinary
+# liveness / stall handling resumes.
 _AGY_BACKGROUND_CAP_S = 1860.0
 # D33 / P-B6 (#978): agy picks ``WaitMsBeforeAsync`` per ``run_command`` call
 # (5000, 10000 and 0 seen on 1.3.3) but the 1.3.3 stream carries only
@@ -1463,7 +1467,7 @@ class AntigravityStreamState:
     ctx_used: int | None = None
     ctx_emitted: tuple[int, int] | None = None
     ctx_miss_logged: bool = False
-    ctx_over_warned: bool = False
+    ctx_over_logged: bool = False
     # #1062: this run's own token use — the sum of its model calls'
     # ``agent_response`` usage. ``result.usage`` is the conversation's running
     # total, which also counts a cancelled run that never reported a result.
@@ -1476,7 +1480,8 @@ class AntigravityStreamState:
     # #1766: ``denied_actions`` covers agy's whole process and lists an action
     # once, so a warm turn needs a refused step of its own to repeat one.
     denials_reported: set[str] = field(default_factory=set)
-    refused_tools: set[str] = field(default_factory=set)  # this turn
+    # This turn's, as (tool, :func:`_file_action`).
+    refused_steps: set[tuple[str, str | None]] = field(default_factory=set)
     # 08 §6 (#975): step_index → monotonic time the background-capable tool
     # went ACTIVE. Cleared on its DONE/ERROR or at the result.
     bg_steps: dict[int, float] = field(default_factory=dict)
@@ -1662,7 +1667,18 @@ class AntigravityStreamState:
     def awaiting_background(self) -> bool:
         """08 §6 (#975): agy is holding its answer for a background task —
         an expected wait for the liveness watchdog and the stall monitor.
-        False once the oldest task is past agy's own cap (D27)."""
+        For as long as agy says so itself (#1831: the gate's ``Stop`` hook,
+        with work still listed); else until the oldest task passes the cap."""
+        gate = self.gate
+        if (
+            gate is not None
+            and gate.stop_not_idle
+            and not (gate.dead or gate.closed or self.result_seen)
+            and (
+                self.bg_steps or any(t.status == "running" for t in self.tasks.values())
+            )
+        ):
+            return True
         if not self.bg_steps:
             return False
         oldest = min(self.bg_steps.values())
@@ -3594,7 +3610,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             del state.tasks[key]  # ended at the last result (``_end_tasks``)
         state.approval_steps.clear()
         state.approval_held.clear()
-        state.refused_tools.clear()
+        state.refused_steps.clear()
         state.ctx_emitted = None  # #1830: the turn's header starts empty
         state.result_seen = False
         state.checkpoint_seen = False
@@ -4099,9 +4115,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     model=model[:_MODEL_ROW_CHARS],
                 )
             return None
-        if used > window and not state.ctx_over_warned:
-            state.ctx_over_warned = True
-            logger.warning(
+        if used > window and not state.ctx_over_logged:
+            state.ctx_over_logged = True
+            logger.info(
                 "antigravity.context.over_window",
                 session_id=state.session_id,
                 model=model[:_MODEL_ROW_CHARS],
@@ -4215,8 +4231,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 detail={"tool_name": tool_name, "input": params},
             )
         if failed:
-            if err is not None and _PERMISSION_REFUSED in (err.message or ""):
-                state.refused_tools.add(tool_name)
+            refusal = err.message or "" if err is not None else ""
+            if _PERMISSION_REFUSED in refusal:
+                state.refused_steps.add((tool_name, _file_action(tool_name, refusal)))
             message = _gate_block_text(
                 err.message if err and err.message else "tool failed"
             )[:_ERROR_MESSAGE_CHARS]
@@ -4972,22 +4989,34 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         labels: list[str] = []
         actions: list[str] = []
         names: list[str] = []
+        listed = {item.action for item in denied}
+
+        def covers(action: str, tool: Any, file_action: str | None) -> bool:
+            # Reads and writes share a family: a step refused as one of them
+            # isn't the other's, when both are listed.
+            return _in_family(tool, _DENIED_FAMILY.get(action, frozenset())) and (
+                file_action in (None, action) or file_action not in listed
+            )
+
         for item in denied:
             action = item.action or "unknown"
             display = item.display_name or action
             label = _denied_label(action, state.effective_mode)
-            family = _DENIED_FAMILY.get(action, frozenset())
             hits = [
                 action_id
                 for action_id, parked in state.verdict_pending.items()
-                if _in_family(parked.detail.get("tool_name"), family)
+                if covers(
+                    action,
+                    tool := parked.detail.get("tool_name"),
+                    _file_action(tool),
+                )
             ]
             if (
                 action in state.denials_reported
                 and not hits
                 and not any(
-                    not family or _in_family(tool, family)
-                    for tool in state.refused_tools
+                    action not in _DENIED_FAMILY or covers(action, *step)
+                    for step in state.refused_steps
                 )
             ):
                 continue  # an earlier turn's
@@ -5393,6 +5422,17 @@ def _warning_event(
         detail=detail or {},
         level="warning",
     )
+
+
+def _file_action(tool_name: Any, refusal: str = "") -> str | None:
+    """Which ``denied_actions`` entry a refused file step belongs to: the one
+    agy's error names, else the tool's own; None for any other tool."""
+    if tool_name not in _FILE_TOOLS:
+        return None
+    for action in ("read_file", "write_file"):
+        if f"{_PERMISSION_REFUSED} for {action}" in refusal:
+            return action
+    return "read_file" if tool_name in _FILE_READ_TOOLS else "write_file"
 
 
 def _in_family(tool_name: Any, family: frozenset[str]) -> bool:

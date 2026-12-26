@@ -886,6 +886,28 @@ def test_1372_cancel_note_says_answer_held_only_after_gate_stop() -> None:
     )
 
 
+def test_1831_hold_agy_reports_outlasts_the_cap() -> None:
+    """The gate's ``Stop`` hook says agy is waiting. That excuses the wait for
+    as long as something is listed as running, a subagent included."""
+    runner, state = _gated(required=False)
+    _feed(runner, state, [_tool(2, "run_command", "ACTIVE", {"CommandLine": "x"})])
+    state.bg_steps[2] -= agy._AGY_BACKGROUND_CAP_S * 3
+    assert state.awaiting_background() is False
+    state.gate.stop_not_idle = True
+    assert state.awaiting_background() is True
+    state.gate.dead = True  # hooks stopped: the signal can't be trusted
+    assert state.awaiting_background() is False
+    state.gate.dead = False
+    state.result_seen = True  # the answer is out
+    assert state.awaiting_background() is False
+    state.result_seen = False
+    state.bg_steps.clear()
+    assert state.awaiting_background() is True
+    for task in state.tasks.values():  # nothing left to wait for
+        task.status = "completed"
+    assert state.awaiting_background() is False
+
+
 def test_background_block_without_a_note_is_unchanged() -> None:
     runner, state = _state()
     _feed(runner, state, [_tool(2, "schedule", "ACTIVE", {"DurationSeconds": 60})])

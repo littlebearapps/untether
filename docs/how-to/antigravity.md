@@ -370,7 +370,8 @@ If a saved level isn't one the model accepts, the run drops it and shows
 
 **Context use.** With a model set for the chat, the first line of a progress message and answer can end with
 `~3% ctx`: the tokens the model last read, as a share of the context window Google publishes for that model. It
-is an estimate. agy doesn't report a window, and it compacts a conversation on its own schedule, so a low figure
+is an estimate, and a deliberately cautious one for Gemini Neon, Helium and Orchestrator: Google's Antigravity page says
+up to 512K tokens, agy's own status line about 1M, and Untether uses 512K. agy doesn't report a window, and it compacts a conversation on its own schedule, so a low figure
 doesn't mean compaction is far off ([`/compact`](#compact-the-conversation) compacts on demand). After a compaction,
 yours or agy's own, a count follows in brackets: `~5% ctx (1)`, or `🗜️ 1` with no model set. The count stays with
 the conversation and starts again after `/new`.
