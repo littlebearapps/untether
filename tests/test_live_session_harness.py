@@ -26,7 +26,11 @@ from untether.runner_bridge import (
 )
 from untether.runners import claude as claude_mod
 from untether.runners.claude import ClaudeRunner
-from untether.session_quarantine import QuarantineStore, set_quarantine_store
+from untether.session_quarantine import (
+    QuarantineStore,
+    get_quarantine_store,
+    set_quarantine_store,
+)
 from untether.settings import ProgressSettings, WatchdogSettings
 from untether.telegram.bridge import TelegramPresenter
 from untether.transport import MessageRef, RenderedMessage
@@ -1307,8 +1311,9 @@ async def test_1591_live_session_owned_before_the_bridge_sees_it(
 async def test_1732_new_stops_a_written_followup_that_has_not_started(
     monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
-    """The follow-up is already in Claude's stdin when ``/new`` lands, so
-    closing stdin alone lets it run. ``/cancel`` still leaves it to run."""
+    """The follow-up is already in Claude's stdin when ``/new`` (#1765: or
+    ``/cancel``) lands, so closing stdin alone lets it run. It never starts,
+    its card says so, and the session isn't quarantined."""
     from untether.live_followup import inject_live_followup
     from untether.model import ResumeToken
     from untether.scheduler import ThreadJob
@@ -1339,11 +1344,7 @@ async def test_1732_new_stops_a_written_followup_that_has_not_started(
         assert claude_mod._LIVE_SESSIONS[sid].state.awaiting_injected
         if "cancel" in command:
             next(iter(running.values())).cancel_requested.set()
-        if command == "cancel, new":  # while the close is still finishing
-            while not claude_mod._LIVE_SESSIONS[sid].closing:
-                await anyio.sleep(0.02)
-            await anyio.sleep(0.1)
-        if "new" in command:
+        if "new" in command:  # after a /cancel: while the process is stopping
             counts = _cancel_chat_tasks_counted(123, running)
             assert counts.cancelled == (command == "new")
 
@@ -1365,30 +1366,31 @@ async def test_1732_new_stops_a_written_followup_that_has_not_started(
             )
 
     ran = any("ECHO: AFTER" in text for _, text, _ in transport.log)
-    notices = [
-        c["message"].text
-        for c in transport.edit_calls
-        if c["ref"] == card and c["message"].text.startswith("🗑️ Dropped 1 message")
-    ]
+    card_texts = [c["message"].text for c in transport.edit_calls if c["ref"] == card]
     assert sid not in claude_mod._LIVE_SESSIONS
     # The answer already delivered stays delivered.
     assert any(e["event"] == "handle.cancelled_after_delivery" for e in logs)
+    assert not ran
+    assert len(card_texts) == 1
     if "new" in command:
-        assert not ran
-        assert len(notices) == 1 and "just before /new" in notices[0]
+        assert card_texts[0].startswith("🗑️ Dropped 1 message sent just before /new")
     else:
-        assert ran
-        assert notices == []
+        assert "session ended before this message ran" in card_texts[0]
+    # #1765: a stop the user asked for keeps the chat's context.
+    assert not get_quarantine_store().is_quarantined("claude", sid)
+    assert not [e for e in logs if e["event"].endswith("close_grace_expired")]
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("command", ["new", "cancel"])
 @pytest.mark.parametrize("answer", [1, 2])
 async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
-    monkeypatch: pytest.MonkeyPatch, answer: int
+    monkeypatch: pytest.MonkeyPatch, answer: int, command: str
 ) -> None:
     """The live failure: the previous answer (the run's first or a later one)
-    is still going out when ``/new`` lands. The process must go at once, not
-    after the send, and that answer must still arrive."""
+    is still going out when ``/new`` (#1765: or ``/cancel``) lands. The
+    process must go at once, not after the send, and that answer must still
+    arrive."""
     import untether.runner_bridge as rb
     from untether.live_followup import inject_live_followup
     from untether.model import ResumeToken
@@ -1435,7 +1437,10 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
         await write("TWO", card)
         pid = claude_mod._LIVE_SESSIONS[sid].pid
         assert pid is not None
-        _cancel_chat_tasks_counted(123, running)
+        if command == "new":
+            _cancel_chat_tasks_counted(123, running)
+        else:
+            next(iter(running.values())).cancel_requested.set()
         with anyio.fail_after(0.7):  # before TWO's turn would have started
             with contextlib.suppress(ProcessLookupError):
                 while True:
@@ -1464,8 +1469,50 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
     assert any(("ECHO: ONE" if answer == 2 else "FIRST") in t for t in texts), texts
     assert not any("ECHO: TWO" in t or "cancelled" in t for t in texts)
     dropped = [c for c in transport.edit_calls if c["ref"] == card]
-    assert "just before /new" in dropped[-1]["message"].text
+    assert (
+        "just before /new" if command == "new" else "ended before this message ran"
+    ) in dropped[-1]["message"].text
+    assert not get_quarantine_store().is_quarantined("claude", sid)
     # Untether's own stop is not reported as a crash.
     assert not [e for e in logs if e["event"].endswith("died_unexpectedly")]
     names = [e["event"] for e in logs]  # #1744
     assert names.count("subprocess.exit") == names.count("subprocess.spawn") == 1
+
+
+async def test_1732_new_stops_a_turn_that_opens_while_cancel_is_closing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``/cancel`` closes an idle session over a background agent, which
+    ignores stdin EOF and may still run its wake turn. ``/new`` stops that
+    turn at once instead of leaving it the close grace."""
+    from untether.telegram.commands.topics import _cancel_chat_tasks_counted
+
+    _watchdog(monkeypatch)
+    os.environ["FAKE_CLAUDE_EOF_MODE"] = "until_sigint"
+    running: dict[MessageRef, RunningTask] = {}
+    took: list[float] = []
+
+    async def interfere() -> None:
+        while (
+            live := claude_mod._LIVE_SESSIONS.get("fake-live-session")
+        ) is None or not live.idle:
+            await anyio.sleep(0.02)
+        (task,) = {id(t): t for t in running.values()}.values()
+        task.cancel_requested.set()
+        while not live.closing:
+            await anyio.sleep(0.02)
+        live.state.turn_open = True  # the agent's wake turn
+        assert _cancel_chat_tasks_counted(123, running).cancelled == 0
+        started = anyio.current_time()
+        while "fake-live-session" in claude_mod._LIVE_SESSIONS:
+            await anyio.sleep(0.02)
+        took.append(anyio.current_time() - started)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(interfere)
+        await _drive(
+            "bg_agent_silent",
+            running_tasks=running,
+            timings={"_live_close_grace_s": 15.0},
+        )
+    assert took[0] < 7  # the grace alone is 15 s

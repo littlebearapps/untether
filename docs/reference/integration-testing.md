@@ -2392,3 +2392,11 @@ Temporary crons and webhooks on `untether-dev`, `[triggers] default_timezone` se
 | R363-1781 very long prompt ([#1781](https://github.com/littlebearapps/untether/issues/1781)) | Pi and OpenCode: a cron with a `file_read` fetch of a 200 KB text file whose last line is `The code word is KOALA.`, prompt `What is the code word?`; then `curl` a webhook with a `\u0000` in a payload field the prompt uses; then send `-x reply OK` in the chat | All runs start and answer (`KOALA`, no `embedded null byte`, `OK`); `runner.start args` has no prompt; no `handle.runner_failed` |
 | R363-1300 Pi folder variables ([#1300](https://github.com/littlebearapps/untether/issues/1300)) | With `PI_CODING_AGENT_SESSION_DIR` set to an empty folder in the dev service's environment, send Pi `Remember the word KOALA`, then `Which word?` | Pi answers KOALA; the session file is directly in that folder; the first Pi run logs `env_policy.dropped engine=pi` without either name |
 | R363-1553 model in the trigger journal ([#1553](https://github.com/littlebearapps/untether/issues/1553)) | OpenCode cron with `model` set and `max_elapsed_s = 60`, prompt `Run sleep 300 in the shell`; a second one cancelled with `/cancel`; then `tail -2 ~/.untether-dev/triggers_runs.jsonl \| jq -c '{outcome, model}'` | `max_elapsed` and `cancelled`, both with the cron's model, not `null` |
+
+## 0.36.3rc9 scenarios
+
+### Core, transport, OpenCode and Pi
+
+| ID | Steps | Pass |
+|---|---|---|
+| R363-1765 `/cancel` just after an answer ([#1765](https://github.com/littlebearapps/untether/issues/1765)) | As R363-1732, but send `/cancel` between `claude.live_session.injected` and the follow-up's `claude.turn.started` (at least 5 tries), then ask what the chat was about. Repeat on Codex app-server and on Antigravity with `[antigravity] live_sessions = true`. Then `/cancel` in the middle of a run with a follow-up still queued | In the window: no `claude.turn.started` after the `/cancel`, no marker file, the card reads "⚠️ The session ended before this message ran — please send it again.", no `close_grace_expired` and no `session.quarantined`; the next prompt resumes the same session and knows the context. Mid-run: the queued follow-up still runs |

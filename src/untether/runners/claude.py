@@ -1391,8 +1391,8 @@ async def inject_when_idle(
         if cancel is not None and cancel.cancelled:
             return False
         live = _LIVE_SESSIONS.get(session_id)
-        if live is None or not live.accepting_input:
-            return False
+        if live is None or not live.accepting_steer:
+            return False  # #1765: also once a /cancel is stopping the run
         if live.idle and not _awaiting_injected(live.state):
             if live.result_unaccounted:
                 # #896: the bridge hasn't budget-checked the result that just
@@ -1412,7 +1412,7 @@ async def inject_when_idle(
                 )
                 live.accounted_turns = live.state.completed_turns
             async with live.lock:
-                if not live.accepting_input:
+                if not live.accepting_steer:
                     return False
                 if live.idle and not live.state.awaiting_injected:
                     if live.state.plan_rearm_failed:

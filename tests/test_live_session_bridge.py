@@ -1210,6 +1210,9 @@ async def _run_errored_turn(
         async def close_steer_window(self, *a) -> bool:
             return False
 
+        def followup_unstarted(self, sid: str) -> bool:
+            return False
+
         async def interrupt_pending_turn(self, sid: str, **kw) -> bool:
             release.set()
             return True

@@ -220,9 +220,12 @@ async def test_935_cancel_loses_to_a_claimed_write(cleanup) -> None:
     assert other.claim() is False
 
 
-async def test_injection_after_closing_falls_back(cleanup) -> None:
+@pytest.mark.parametrize("stopping", ["closing", "steer_closed"])
+async def test_injection_after_closing_falls_back(cleanup, stopping: str) -> None:
+    """#1765: ``steer_closed`` is set the moment a /cancel begins, so a message
+    still queued then resumes as its own run instead of dying in the pipe."""
     live, pipe = _install("sid-inj", idle=True)
-    live.closing = True
+    setattr(live, stopping, True)
     assert (
         await inject_when_idle("sid-inj", "x", command_uuid="u1", poll_s=0.01) is False
     )

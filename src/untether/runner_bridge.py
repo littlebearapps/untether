@@ -2885,8 +2885,8 @@ class RunningTask:
     # #1412: the time limit only closed an answered session with nothing in
     # flight (no work was stopped).
     stopped_idle: bool = False
-    # #1732: set by /new (after a /cancel too): a follow-up already written
-    # into its live session must not run (a plain /cancel leaves it to run).
+    # #1732: set by /new (after a /cancel too): nothing may run on in its live
+    # session, not even a turn that opens while the close is finishing.
     reset: anyio.Event = field(default_factory=anyio.Event)
 
 
@@ -6559,15 +6559,19 @@ async def run_runner_with_cancel(
                 )
 
                 def must_stop() -> bool:
-                    # #1732: after /new, a follow-up written but not started
-                    # counts as an active turn: closing stdin lets it run.
+                    # #1732, #1765: a follow-up written but not started counts
+                    # as an active turn: closing stdin would let it run until
+                    # the close grace cut it off. After /new so does a turn
+                    # that opens while the close is finishing.
                     return (
-                        task.reset.is_set()
-                        and task.resume is not None
+                        task.resume is not None
                         and live is not None
                         and (
-                            not running_task_is_live_idle(task)
-                            or live.followup_unstarted(task.resume.value)
+                            live.followup_unstarted(task.resume.value)
+                            or (
+                                task.reset.is_set()
+                                and not running_task_is_live_idle(task)
+                            )
                         )
                     )
 
@@ -6621,7 +6625,7 @@ async def run_runner_with_cancel(
                             closing.start_soon(stop_on_reset)
                             await runner_finished.wait()
                             closing.cancel_scope.cancel()
-                elif interrupted:
+                elif interrupted and not must_stop():
                     # The turn is over (an errored first result closes its
                     # own stdin): let the CLI exit before falling back.
                     with anyio.move_on_after(_INTERRUPTED_EXIT_WAIT_S):
