@@ -839,6 +839,7 @@ def resolve(request_id: str, decision: str) -> PendingPlan | None:
         plan.status = decision
         plan.claim_owner = None
         plan.extra.pop("prior_status", None)
+        plan.extra["discussing"] = decision == "discuss"
         if decision == "approve" and not plan.extra.get("outdated"):
             _APPROVED[plan.conversation_id] = plan
         return plan
@@ -877,6 +878,42 @@ def drop_approval(request_id: str) -> tuple[PendingPlan | None, PendingPlan | No
             None,
         )
         return plan, newer
+
+
+def note_card_message(request_id: str, message_id: int) -> None:
+    """Where the card was posted, for a reply to it (#1829)."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is not None:
+            plan.extra["message_id"] = message_id
+
+
+def reply_plan(
+    channel_id: int,
+    reply_id: int | None,
+    sender_id: int | None,
+    thread_filter: Callable[[int | None], bool] | None,
+) -> PendingPlan | None:
+    """#1829: the plan a message is about: the card it replies to, else (a
+    message that replies to nothing) the plan its sender just tapped Let's
+    discuss on, once. Its conversation need not be the chat's own."""
+    with _LOCK:
+        _sweep(_now())
+        plans = [p for p in _PENDING.values() if p.channel_id == channel_id]
+        if reply_id is not None:
+            return next(
+                (p for p in plans if p.extra.get("message_id") == reply_id), None
+            )
+        for plan in reversed(plans):
+            if (
+                plan.status == "discuss"
+                and plan.extra.get("discussing")
+                and plan.originator in (None, sender_id)
+                and (thread_filter is None or thread_filter(plan.thread_id))
+            ):
+                plan.extra.pop("discussing")
+                return plan
+    return None
 
 
 def take_approved(conversation_id: str) -> PendingPlan | None:

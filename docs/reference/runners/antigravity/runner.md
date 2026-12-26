@@ -480,8 +480,10 @@ by resuming the conversation; there is no hook gate and nothing is held open.
    `workspace · plan approved` and the final starts `📋 Plan (approved) — <file>`. The chat stays in Plan first,
    so the next message plans again.
 5. **Deny** runs nothing. The conversation is kept: a message carries on planning, `/new` starts over.
-6. **Let's discuss** runs nothing either. Your next message is a plan turn on the same conversation; agy rewrites
-   the plan (probed 2026-10-13: the same file, project untouched) and a new card appears.
+6. **Let's discuss** runs nothing either. Your next message is a plan turn on the same conversation, in the plan's
+   project and branch, even when that isn't the chat's own conversation; so is any reply to the card
+   (`prompt.plan_conversation`, [#1829](https://github.com/littlebearapps/untether/issues/1829). A resume line or a `/<project>`, `@branch` or `/<engine>` in the message
+   still decides. The message after that goes to the chat's conversation again. agy rewrites the plan (probed 2026-10-13: the same file, project untouched) and a new card appears.
 7. **An older card once a newer message has arrived** ([#1299](https://github.com/littlebearapps/untether/issues/1299),
    [#1822](https://github.com/littlebearapps/untether/issues/1822)) is on hold: from its arrival in the chat (read off
    the arrival line and the queue: `loop.message_waiting`), through the pre-launch checks (`run_starting`), to the end

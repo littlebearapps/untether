@@ -29,6 +29,8 @@ from tests.test_antigravity_plan import (
 from tests.test_codex_app_server_runner import THREAD, Fake
 from tests.test_codex_app_server_turns import LiveRun, _live, _turn_done
 from tests.test_new_drops_queue import CardGatedTransport, _msg, _texts, _wait_for
+from untether.config import ProjectConfig, ProjectsConfig
+from untether.context import RunContext
 from untether.markdown import MarkdownPresenter
 from untether.model import CompletedEvent, ResumeToken, StartedEvent, UntetherEvent
 from untether.runner import (
@@ -53,6 +55,7 @@ from untether.telegram.types import (
 from untether.transport import MessageRef
 from untether.transport_runtime import TransportRuntime
 from untether.utils import antigravity_plan as plan_mod
+from untether.utils.paths import get_run_base_dir
 
 pytestmark = pytest.mark.anyio
 
@@ -87,6 +90,7 @@ class PlanRunner(MockRunner):
         self.plan_mode, self.replan = plan_mode, replan
         self.asked: list[str] = []  # in the pre-launch checks
         self.ran: list[str] = []  # reached the engine
+        self.where: list[tuple[str | None, Path | None]] = []
         self.checks, self.turn = anyio.Event(), anyio.Event()
         self.checks.set()
         self.turn.set()
@@ -97,6 +101,7 @@ class PlanRunner(MockRunner):
     ) -> AsyncIterator[UntetherEvent]:
         text = prompt.rsplit("\n", 1)[-1]
         self.asked.append(text)
+        self.where.append((resume.value if resume else None, get_run_base_dir()))
         await self.checks.wait()
         token = resume or ResumeToken(self.engine, "fresh")
         approved = text == PROMPTS[self.engine]
@@ -159,6 +164,7 @@ async def _drive(
     replan: bool = False,
     transport: FakeTransport | None = None,
     coalesce_s: float = 0.0,
+    projects: ProjectsConfig | None = None,
 ) -> tuple[PlanRunner, FakeTransport]:
     state_path = tmp_path / "untether.toml"
     store = ChatSessionStore(resolve_sessions_path(state_path))
@@ -169,7 +175,7 @@ async def _drive(
         bot=FakeBot(),
         runtime=TransportRuntime(
             router=_make_router(runner),
-            projects=_empty_projects(),
+            projects=projects or _empty_projects(),
             config_path=state_path,
         ),
         chat_id=CHAT,
@@ -405,6 +411,103 @@ async def test_the_approved_run_checks_the_plan_again_when_it_starts(
     assert "nothing was changed" in card
     # The newer plan can still be approved.
     assert plan_mod.claim(runner.new_plan.request_id, CHAT, "t")[0] == "ok"
+
+
+# ── #1829: a plan from another conversation than the chat's ─────────────────
+
+
+def _two_projects(tmp_path: Path) -> ProjectsConfig:
+    projects = {}
+    for alias in ("main", "side"):
+        (tmp_path / alias).mkdir()
+        projects[alias] = ProjectConfig(
+            alias=alias, path=tmp_path / alias, worktrees_dir=Path(".worktrees")
+        )
+    return ProjectsConfig(projects=projects, default_project="main")
+
+
+def _side_card(engine: str, message_id: int = 900) -> Any:
+    plan = plan_mod.register(
+        engine=engine,
+        conversation_id="side-conv",
+        name="alpha",
+        channel_id=CHAT,
+        thread_id=None,
+        context=RunContext(project="side"),
+        cwd=None,
+        originator=CHAT,
+    )
+    plan_mod.note_card_message(plan.request_id, message_id)
+    return plan
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("how", ["next_message", "reply_to_card"])
+async def test_1829_discussing_a_side_plan_stays_in_its_conversation(
+    tmp_path: Path, engine: str, how: str
+) -> None:
+    plan = _side_card(engine)
+
+    async def script(runner: PlanRunner, _t: FakeTransport):
+        if how == "next_message":
+            yield _tap(plan, "discuss")
+            await _wait_for(lambda: plan.status == "discuss")
+        yield _msg(
+            "use beta",
+            11,
+            reply_to_message_id=900 if how == "reply_to_card" else None,
+        )
+        await _wait_for(lambda: len(runner.ran) == 1)
+        # One message only: the chat's own conversation is untouched.
+        yield _msg("back to the main work", 12)
+        await _wait_for(lambda: len(runner.ran) == 2)
+
+    runner, _ = await _drive(tmp_path, engine, script, projects=_two_projects(tmp_path))
+    assert runner.where == [
+        ("side-conv", tmp_path / "side"),
+        (CONV, tmp_path / "main"),
+    ]
+
+
+async def test_1829_other_messages_keep_their_own_route(tmp_path: Path) -> None:
+    """No Let's discuss, a denied plan, or a project named in the message."""
+    plan = _side_card("codex")
+
+    async def script(runner: PlanRunner, _t: FakeTransport):
+        yield _msg("hello", 11)
+        await _wait_for(lambda: len(runner.ran) == 1)
+        yield _tap(plan, "discuss")
+        await _wait_for(lambda: plan.status == "discuss")
+        yield _msg("/main do this", 12)
+        await _wait_for(lambda: len(runner.ran) == 2)
+        yield _tap(plan, "deny", n=2)
+        await _wait_for(lambda: plan.status == "deny")
+        yield _msg("and now?", 13)
+        await _wait_for(lambda: len(runner.ran) == 3)
+
+    runner, _ = await _drive(
+        tmp_path, "codex", script, projects=_two_projects(tmp_path)
+    )
+    assert [conv for conv, _ in runner.where] == [CONV, CONV, CONV]
+
+
+async def test_1829_lets_discuss_belongs_to_the_sender_and_topic() -> None:
+    plan = _side_card("codex")
+    plan_mod.resolve(plan.request_id, "discuss")
+    assert plan_mod.reply_plan(CHAT, None, 999, None) is None
+    assert plan_mod.reply_plan(CHAT + 1, None, CHAT, None) is None
+    assert plan_mod.reply_plan(CHAT, None, CHAT, lambda t: t == 7) is None
+    assert plan_mod.reply_plan(CHAT, 11, CHAT, None) is None  # a reply elsewhere
+    assert plan_mod.reply_plan(CHAT, None, CHAT, None) is plan
+    assert plan_mod.reply_plan(CHAT, None, CHAT, None) is None  # once
+
+
+async def test_1829_the_bridge_records_where_the_card_landed() -> None:
+    from untether.runner_bridge import _note_review_card_sent
+
+    plan = _card("codex")
+    await _note_review_card_sent(FakeTransport(), plan.request_id, MessageRef(CHAT, 77))
+    assert plan_mod.reply_plan(CHAT, 77, None, None) is plan
 
 
 # ── the store ───────────────────────────────────────────────────────────────

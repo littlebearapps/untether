@@ -223,7 +223,7 @@ first** in `/config` → **Approval policy**), then ask for a change as usual:
     - **✅ Approve Plan**: Codex carries out the plan in **Ask me** mode, on the same thread. Its footer says
       `ask me` and its answer starts `📋 Plan (approved)`.
     - **❌ Deny**: nothing runs.
-    - **💬 Keep planning**: nothing runs. Reply with what to change, and Codex posts a revised plan with a new card.
+    - **💬 Keep planning**: nothing runs. Reply with what to change, and Codex posts a revised plan with a new card. Your next message goes to that plan's conversation and folder, even if the plan came from another branch or project than the chat's ([#1829](https://github.com/littlebearapps/untether/issues/1829)).
 3. The chat stays in Plan first, so your next request is planned first too. `/planmode off` goes back to the chat's
    usual policy (Full auto unless `untether.toml` sets another), and your next message takes the thread out of plan
    mode.

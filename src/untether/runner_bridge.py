@@ -2405,6 +2405,9 @@ async def _note_review_card_sent(
 ) -> None:
     """#1074: remember where a card landed. #1506: a card retired while it
     was still queued (``/new`` before the outbox posted it) is closed now."""
+    from .utils.antigravity_plan import note_card_message
+
+    note_card_message(card_id, int(ref.message_id))
     text = pop_pending_retire(card_id)
     if text is None:
         note_review_card_ref(card_id, ref)

@@ -3756,6 +3756,7 @@ async def run_main_loop(
                 except DirectiveError as exc:
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return None
+                resolved = _route_to_plan(msg, resolved)
                 topic_key = resolve_topic_key(msg)
                 chat_project = (
                     _topics_chat_project(cfg, msg.chat_id)
@@ -4232,6 +4233,45 @@ async def run_main_loop(
                     arrival_order.done(ticket)
                     first_start.close_route(route)
 
+            def _route_to_plan(
+                msg: TelegramIncomingMessage, resolved: ResolvedMessage
+            ) -> ResolvedMessage:
+                """#1829: a reply to a plan card, or the message after Let's
+                discuss, goes to the plan's own conversation and project,
+                which needn't be the chat's. A resume line, ``/<engine>``,
+                ``/<project>`` or ``@branch`` in the message still decides."""
+                if (
+                    resolved.resume_token is not None
+                    or resolved.engine_override is not None
+                    or resolved.context_source in ("directives", "reply_ctx")
+                ):
+                    return resolved
+                plan = antigravity_plan.reply_plan(
+                    msg.chat_id,
+                    msg.reply_to_message_id,
+                    msg.sender_id,
+                    thread_filter_for(msg),
+                )
+                if plan is None:
+                    return resolved
+                context = attended_context(plan.context) or resolved.context
+                logger.info(
+                    "prompt.plan_conversation",
+                    chat_id=msg.chat_id,
+                    user_msg_id=msg.message_id,
+                    engine=plan.engine,
+                    session_id=plan.conversation_id,
+                    request_id=plan.request_id,
+                )
+                return replace(
+                    resolved,
+                    resume_token=ResumeToken(
+                        engine=plan.engine, value=plan.conversation_id
+                    ),
+                    context=context,
+                    leaves_chat_context=context != resolved.context,
+                )
+
             async def _dispatch_pending_prompt_routed(
                 pending: _PendingPrompt,
                 route: first_start.Route,
@@ -4249,6 +4289,7 @@ async def run_main_loop(
                 except DirectiveError as exc:
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return
+                resolved = _route_to_plan(msg, resolved)
                 if pending.is_voice_transcribed:
                     # replace(), so leaves_chat_context comes along (#1755).
                     resolved = replace(
