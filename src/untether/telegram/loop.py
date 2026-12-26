@@ -4183,6 +4183,36 @@ async def run_main_loop(
                 except DirectiveError as exc:
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return
+                if (
+                    not resolved.prompt.strip()
+                    and resolved.resume_token is None
+                    and not pending.forwards
+                    and (
+                        not (
+                            msg.reply_quote_text
+                            or msg.reply_reference_text
+                            or msg.reply_to_text
+                        )
+                        or _reply_targets_running_progress(
+                            state.running_tasks, msg.chat_id, msg.reply_to_message_id
+                        )
+                    )
+                ):
+                    # #1810: one tap in the command menu sends a bare
+                    # `/<project>`; it used to run with the prompt "continue".
+                    # Before the topic below is bound to that project, too.
+                    logger.info(
+                        "prompt.directive_only",
+                        chat_id=msg.chat_id,
+                        user_msg_id=msg.message_id,
+                    )
+                    text = pending.text.strip()
+                    await reply(
+                        text=f"Nothing was started: there's no message after"
+                        f" {text}. Add what you want done, for example:"
+                        f" {text} fix the failing tests"
+                    )
+                    return
                 if pending.is_voice_transcribed:
                     # replace(), so leaves_chat_context comes along (#1755).
                     resolved = replace(

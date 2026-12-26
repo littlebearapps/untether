@@ -6380,6 +6380,70 @@ async def test_run_main_loop_command_directive_error_keeps_polling(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("text", "reply_to_text", "prompt_end"),
+    [
+        ("/codex", None, None),
+        ("/alpha", None, None),
+        ("/alpha@untether_bot /codex @feat/x", None, None),
+        ("@untether_bot", None, None),
+        # Still runs: a resume line alone, /continue, or a reply to a message.
+        ("`codex resume abc123`", None, "continue"),
+        ("/codex\n`codex resume abc123`", None, "continue"),
+        ("/continue", None, "continue"),
+        ("/codex", "please check this", "</telegram_reply_context>"),
+    ],
+)
+async def test_1810_a_bare_directive_starts_nothing(
+    text: str, reply_to_text: str | None, prompt_end: str | None, tmp_path: Path
+) -> None:
+    """One tap on a project or engine in the command menu sent `/<project>`,
+    which started a run with the prompt "continue"."""
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = replace(
+        make_cfg(transport, runner),
+        runtime=TransportRuntime(
+            router=_make_router(runner),
+            projects=ProjectsConfig(
+                projects={
+                    "alpha": ProjectConfig(
+                        alias="Alpha", path=tmp_path, worktrees_dir=Path(".worktrees")
+                    )
+                },
+                default_project=None,
+            ),
+        ),
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text=text,
+            reply_to_message_id=20 if reply_to_text else None,
+            reply_to_text=reply_to_text,
+            reply_to_sender_id=7 if reply_to_text else None,
+            sender_id=123,
+            chat_type="private",
+        )
+
+    await run_main_loop(cfg, poller)
+
+    if prompt_end is None:
+        assert runner.calls == []
+        (reply,) = transport.send_calls
+        assert reply["message"].text == (
+            f"Nothing was started: there's no message after {text}. Add what you"
+            f" want done, for example: {text} fix the failing tests"
+        )
+    else:
+        ((prompt, _resume),) = runner.calls
+        assert prompt.endswith(prompt_end)
+
+
+@pytest.mark.anyio
 async def test_run_main_loop_applies_chat_bound_context(
     tmp_path: Path,
 ) -> None:
