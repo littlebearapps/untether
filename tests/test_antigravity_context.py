@@ -116,10 +116,15 @@ def _init(model: str | None) -> str:
         ("claude-sonnet-5-5-medium", 1_000_000),
         ("gpt-oss-120b-medium", 131_072),
         # #1475: agy 1.5.25 lists only Gemini 4 (and Claude) models.
-        ("gemini-4-neon-xhigh", 1_048_576),
+        ("gemini-4-neon-xhigh", 512_000),
         ("gemini-4-carbon-medium", 1_048_576),
         ("gemini-4-hydrogen-low", 1_048_576),
         ("gemini-4-hydrogen", 1_048_576),
+        # #1749: the smaller of Google's two figures (its Antigravity page).
+        ("gemini-helium", 512_000),
+        ("gemini-helium-xhigh", 512_000),
+        ("gemini-pro-orchestrator", 512_000),
+        ("gemini-pro-orchestrator-neon", 512_000),
     ],
 )
 def test_seeded_windows_by_agy_model_id(model: str, window: int) -> None:
@@ -138,6 +143,9 @@ def test_seed_holds_only_the_verified_models() -> None:
         "gemini-4-neon",
         "gemini-4-carbon",
         "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-neon",
     }
 
 
@@ -149,7 +157,7 @@ def test_seed_holds_only_the_verified_models() -> None:
         "gemini-4.0-flash",
         # Not in agy 1.5.25's list, and its window isn't on Google's pages.
         "gemini-4-argon-high",
-        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-carbon",
         "gemini-3.8-flash-preview",
         "gemini-3.1-pro-preview",
         "claude-opus-4-6",
@@ -315,7 +323,7 @@ def test_step_without_usable_usage_changes_nothing() -> None:
     assert [d["context_used"] for d in _context(_replay(lines))] == [14580]
 
 
-def test_over_window_clamped_and_warned_once() -> None:
+def test_over_window_clamped_and_logged_once() -> None:
     lines = [
         _init("gpt-oss-120b-medium"),
         _step(1, {"input_tokens": 140_000}),
@@ -324,9 +332,9 @@ def test_over_window_clamped_and_warned_once() -> None:
     with structlog.testing.capture_logs() as logs:
         events = _replay(lines)
     assert [d["context_pct"] for d in _context(events)] == [100]
-    warned = [e for e in logs if e["event"] == "antigravity.context.over_window"]
-    assert len(warned) == 1
-    assert warned[0]["log_level"] == "warning"
+    logged = [e for e in logs if e["event"] == "antigravity.context.over_window"]
+    assert len(logged) == 1
+    assert logged[0]["log_level"] == "info"
 
 
 def test_context_event_reaches_the_shared_tracker() -> None:

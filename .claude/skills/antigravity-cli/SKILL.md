@@ -147,7 +147,7 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
   the id came from `/continue`.
 - `/compact` uses agy's native command only when `-p /help` lists `compact` (or agy is 1.5.18 or older,
   `_LAST_HEADLESS_COMPACT_VERSION`); otherwise it replies `Compaction isn't available` (`compact_unavailable`, #1472).
-  agy 1.5.25 to 1.6.2 have no headless `/compact` (only the TUI has it, #1690), so expect the refusal.
+  agy 1.5.25 to 1.6.4 have no headless `/compact` (only the TUI has it, #1690), so expect the refusal.
 - `/continue` never uses agy's `--continue` (it also matches parent/child dirs): it reads
   `~/.gemini/antigravity-cli/cache/last_conversations.json` for the exact realpath of the run directory, refuses an id
   listed under two paths, and never clears the chat's saved session on failure.
@@ -164,7 +164,7 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
 
 ## Gotchas
 
-- agy holds its answer until background commands and timers end (up to 30 min); stall warnings become a
+- agy holds its answer until background commands and timers end (34 min seen on 1.6.4); stall warnings become a
   `background_waiting` notice, and a `/cancel` during the hold loses the answer (`result.response` empty).
 - Every running `run_command` counts as possible background work after 5 s (the stream carries no
   `WaitMsBeforeAsync`); subagent completions are attributed FIFO unless a timer's output names the sender.

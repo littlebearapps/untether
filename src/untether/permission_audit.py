@@ -27,7 +27,8 @@ Three findings, each logged as one WARN per change:
 #1142 adds a trigger security audit (bottom of this module), run from the
 Telegram loop at startup and on each trigger reload because it needs each
 trigger chat's ``/planmode``: ``trigger.cron.inherits_bypass``,
-``trigger.webhook.no_project`` and ``trigger.webhook.preapproved_tools``.
+``trigger.cron.no_project``, ``trigger.webhook.no_project`` and
+``trigger.webhook.preapproved_tools``.
 
 The audit function is pure; :func:`log_permission_audit` owns the dedupe: a
 finding set is logged when it differs from the last one logged, so an
@@ -317,10 +318,12 @@ ANTIGRAVITY_FULL_MODE = "full"
 RISKY_PREAPPROVED_TOOLS: tuple[str, ...] = ("Bash", "Edit", "Write")
 
 CRON_INHERITS_BYPASS = "trigger.cron.inherits_bypass"
+CRON_NO_PROJECT = "trigger.cron.no_project"  # #1786: Antigravity only
 WEBHOOK_NO_PROJECT = "trigger.webhook.no_project"
 WEBHOOK_PREAPPROVED_TOOLS = "trigger.webhook.preapproved_tools"
 WEBHOOK_NO_APPROVAL_ENGINE = "trigger.webhook.no_approval_engine"  # #1597
 WEBHOOK_INHERITS_FULL_AUTO = "trigger.webhook.inherits_full_auto"  # #1597
+_NO_PROJECT_EVENTS = (CRON_NO_PROJECT, WEBHOOK_NO_PROJECT)
 CODEX_ENGINE = "codex"
 CODEX_FULL_AUTO_MODE = "auto"
 
@@ -357,6 +360,11 @@ _RISK_NOTES: dict[str, str] = {
         " a prompting mode"
     ),
 }
+# #1786: Antigravity never runs in Untether's own directory.
+ANTIGRAVITY_NO_PROJECT_NOTE = (
+    "this trigger runs on Antigravity and has no project, so every run is"
+    " refused; set project on it (the chat's own project isn't used)"
+)
 # #1145: the webhook runs in a prompting mode (its own, or `default` after
 # the #1142 bypass downgrade), but [engines.claude] allowed_tools was set
 # explicitly, so the runner still sends it (#749).
@@ -466,6 +474,10 @@ def audit_trigger_permission_risks(
         if kind == "cron":
             if trigger.run_once and trigger.id in spent:
                 continue
+            if engine == ANTIGRAVITY_ENGINE and trigger.project is None:
+                risks.append(
+                    TriggerRisk(event=CRON_NO_PROJECT, trigger=source, engine=engine)
+                )
             risk = _cron_bypass_risk(trigger, source, engine, chat_id, pref, defaults)
             if risk is not None:
                 risks.append(risk)
@@ -628,6 +640,8 @@ def _webhook_tools_risk(
 
 
 def _risk_note(risk: TriggerRisk) -> str:
+    if risk.engine == ANTIGRAVITY_ENGINE and risk.event in _NO_PROJECT_EVENTS:
+        return ANTIGRAVITY_NO_PROJECT_NOTE
     if risk.event == WEBHOOK_PREAPPROVED_TOOLS and (
         risk.outcome == WEBHOOK_BYPASS_OUTCOME or is_claude_prompting_mode(risk.mode)
     ):
@@ -654,7 +668,7 @@ def log_trigger_permission_risks(
             "reason": reason,
             "note": _risk_note(risk),
         }
-        if risk.event != WEBHOOK_NO_PROJECT:
+        if risk.event not in _NO_PROJECT_EVENTS:
             fields.update(mode=risk.mode, origin=risk.origin, chat_id=risk.chat_id)
         if risk.tools:
             fields["tools"] = list(risk.tools)

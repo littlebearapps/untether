@@ -176,6 +176,12 @@ NO_PROJECT_TEXT = (
     "[projects.*] entry. It won't run in the bot's own directory, because it "
     "can edit files there."
 )
+# #1786: a cron or webhook uses its own ``project``, never the chat's.
+TRIGGER_NO_PROJECT_TEXT = (
+    'Antigravity needs a project. Add project = "…" to this {kind} in '
+    "untether.toml; the chat's own project isn't used. It won't run in the "
+    "bot's own directory, because it can edit files there."
+)
 NO_PROJECT_BLOCK = "no_project"
 # /continue (#1039): agy's own ``--continue`` also resumes a parent or child
 # directory's conversation, so Untether looks this directory up itself
@@ -301,6 +307,9 @@ _FILE_TOOLS = frozenset(
         "write_file",
         "edit_file",
     }
+)
+_FILE_READ_TOOLS = frozenset(
+    {"view_file", "list_dir", "find_by_name", "grep_search", "read_file"}
 )
 _DENIABLE_TOOLS = _FILE_TOOLS | {
     "run_command",
@@ -475,9 +484,11 @@ def _log_scalar(value: Any) -> Any:
 
 # 08 §6 (#975): tools that can hold agy's single result while they run.
 _BACKGROUND_TOOLS = frozenset({"run_command", "schedule", "manage_task"})
-# 08 §6 (#975, D26/D27): agy holds its answer for a background task for at
-# most 30 min (1.2.9); past that + 60 s grace the wait is no longer expected
-# and ordinary liveness / stall handling resumes.
+# 08 §6 (#975, D26/D27): agy holds its answer for a background task. 1.2.9
+# gave up after 30 min; 1.6.4 held one for 34 min and then answered (#1831).
+# This bounds only a wait agy hasn't confirmed: without the gate's ``Stop``
+# signal a hung foreground command looks the same, so past it ordinary
+# liveness / stall handling resumes.
 _AGY_BACKGROUND_CAP_S = 1860.0
 # D33 / P-B6 (#978): agy picks ``WaitMsBeforeAsync`` per ``run_command`` call
 # (5000, 10000 and 0 seen on 1.3.3) but the 1.3.3 stream carries only
@@ -538,8 +549,8 @@ _AGY_ENV_EXTRAS: tuple[str, ...] = (
 
 _MIN_AGY_VERSION: tuple[int, ...] = (1, 3, 1)
 # The newest agy the fixtures and drift notes were checked against (#1091,
-# #1156, #1160, #1209, #1272, #977, #1742).
-PROBED_CLI_VERSION = "1.6.2"
+# #1156, #1160, #1209, #1272, #977, #1742, #1769).
+PROBED_CLI_VERSION = "1.6.4"
 # #1472: the last agy seen compacting on a headless ``/compact`` (0.36.2rc6);
 # 1.5.25 hands it to the model instead.
 _LAST_HEADLESS_COMPACT_VERSION: tuple[int, ...] = (1, 5, 18)
@@ -1457,7 +1468,7 @@ class AntigravityStreamState:
     ctx_used: int | None = None
     ctx_emitted: tuple[int, int] | None = None
     ctx_miss_logged: bool = False
-    ctx_over_warned: bool = False
+    ctx_over_logged: bool = False
     # #1062: this run's own token use — the sum of its model calls'
     # ``agent_response`` usage. ``result.usage`` is the conversation's running
     # total, which also counts a cancelled run that never reported a result.
@@ -1467,6 +1478,11 @@ class AntigravityStreamState:
     # DONE + empty output + deniable family → verdict unknown until a later
     # step (→ ok) or the result's ``denied_actions`` (→ denied).
     verdict_pending: dict[str, Action] = field(default_factory=dict)
+    # #1766: ``denied_actions`` covers agy's whole process and lists an action
+    # once, so a warm turn needs a refused step of its own to repeat one.
+    denials_reported: set[str] = field(default_factory=set)
+    # This turn's, as (tool, :func:`_file_action`).
+    refused_steps: set[tuple[str, str | None]] = field(default_factory=set)
     # 08 §6 (#975): step_index → monotonic time the background-capable tool
     # went ACTIVE. Cleared on its DONE/ERROR or at the result.
     bg_steps: dict[int, float] = field(default_factory=dict)
@@ -1652,7 +1668,18 @@ class AntigravityStreamState:
     def awaiting_background(self) -> bool:
         """08 §6 (#975): agy is holding its answer for a background task —
         an expected wait for the liveness watchdog and the stall monitor.
-        False once the oldest task is past agy's own cap (D27)."""
+        For as long as agy says so itself (#1831: the gate's ``Stop`` hook,
+        with work still listed); else until the oldest task passes the cap."""
+        gate = self.gate
+        if (
+            gate is not None
+            and gate.stop_not_idle
+            and not (gate.dead or gate.closed or self.result_seen)
+            and (
+                self.bg_steps or any(t.status == "running" for t in self.tasks.values())
+            )
+        ):
+            return True
         if not self.bg_steps:
             return False
         oldest = min(self.bg_steps.values())
@@ -1708,13 +1735,12 @@ class AntigravityStreamState:
 
 # #1061. The held answer stays in agy's conversation (probe rc4-h2: a
 # resumed "repeat your previous answer" returned it word for word).
-BACKGROUND_HOLD_NOTE = "agy sends its answer when this work finishes (up to 30 min)"
+BACKGROUND_HOLD_NOTE = "agy sends its answer when this work finishes"
 # The gate's ``Stop`` hook reported ``fullyIdle: false`` (probe pb2: the
 # model's turn is over and agy waits for a timer or a background task, which
 # may still start another model call).
 BACKGROUND_TURN_DONE_NOTE = (
     "agy has finished its turn and sends the answer when this work finishes"
-    " (up to 30 min)"
 )
 CANCELLED_HOLD_NOTE = (
     "⏳ Cancelled while agy was holding its answer for background work, so"
@@ -2020,8 +2046,14 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             reason=reason,
             base=str(base) if base is not None else None,
         )
+        options = get_run_options()
+        trigger = (options.unattended_trigger if options is not None else None) or ""
+        kind = trigger.partition(":")[0]
+        error = NO_PROJECT_TEXT
+        if base is None and kind in {"cron", "webhook"}:
+            error = TRIGGER_NO_PROJECT_TEXT.format(kind=kind)
         return EventFactory(ENGINE).completed_error(
-            error=NO_PROJECT_TEXT,
+            error=error,
             resume=resume,
             usage={PRESPAWN_BLOCKED_KEY: NO_PROJECT_BLOCK},
         )
@@ -3116,15 +3148,26 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             tg.start_soon(agy_live.lifecycle, state)
             try:
                 async for raw_line in self.iter_json_lines(stdout):
-                    for evt in self._handle_jsonl_line(
+                    events = self._handle_jsonl_line(
                         raw_line=raw_line,
                         stream=stream,
                         state=state,
                         resume=resume,
                         logger=logger,
                         pid=pid,
-                    ):
+                    )
+                    # #1770: agy refused to start (an unknown model): an
+                    # error result, no init, exit 1. No session to keep.
+                    failed_start = state.t_init is None and any(
+                        isinstance(evt, CompletedEvent) and not evt.ok for evt in events
+                    )
+                    if failed_start:
+                        stream.followup_turns = False
+                        await self.close_warm(state, "start_failed")
+                    for evt in events:
                         yield evt
+                    if failed_start:
+                        break
             finally:
                 tg.cancel_scope.cancel()
         # Idle at EOF with no close asked for: agy died (#1001 notice).
@@ -3568,6 +3611,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             del state.tasks[key]  # ended at the last result (``_end_tasks``)
         state.approval_steps.clear()
         state.approval_held.clear()
+        state.refused_steps.clear()
+        state.ctx_emitted = None  # #1830: the turn's header starts empty
         state.result_seen = False
         state.checkpoint_seen = False
         state.t_spawn = time.monotonic()  # the footer's duration is the turn's
@@ -4071,9 +4116,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     model=model[:_MODEL_ROW_CHARS],
                 )
             return None
-        if used > window and not state.ctx_over_warned:
-            state.ctx_over_warned = True
-            logger.warning(
+        if used > window and not state.ctx_over_logged:
+            state.ctx_over_logged = True
+            logger.info(
                 "antigravity.context.over_window",
                 session_id=state.session_id,
                 model=model[:_MODEL_ROW_CHARS],
@@ -4091,7 +4136,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         sums every call of the turn and, on a resume, the earlier turns.
 
         Emits the ``telemetry`` action the shared header path reads (#819),
-        only when the shown value changed."""
+        when the shown value changed, or first in a live turn (#1830)."""
         if usage is None or not _is_count(usage.input_tokens):
             return []
         used = usage.input_tokens
@@ -4187,6 +4232,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 detail={"tool_name": tool_name, "input": params},
             )
         if failed:
+            refusal = err.message or "" if err is not None else ""
+            if _PERMISSION_REFUSED in refusal:
+                state.refused_steps.add((tool_name, _file_action(tool_name, refusal)))
             message = _gate_block_text(
                 err.message if err and err.message else "tool failed"
             )[:_ERROR_MESSAGE_CHARS]
@@ -4932,27 +4980,48 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state: AntigravityStreamState,
         denied: list[agy_schema.DeniedAction],
     ) -> tuple[list[UntetherEvent], list[str]]:
-        """``result.denied_actions`` → ⚠️ rows (the parked step of that tool
-        family, else a standalone row) and the labels for the final text.
+        """This turn's ``result.denied_actions`` → ⚠️ rows (the parked step of
+        that tool family, else a standalone row) and the labels for the final
+        text.
 
         Matching is by tool family (agy gives no step id); with 1.3.1's
         stop-at-first-denial that is exact (02 risks)."""
-        if not denied:
-            return [], []
         out: list[UntetherEvent] = []
         labels: list[str] = []
         actions: list[str] = []
         names: list[str] = []
+        listed = {item.action for item in denied}
+
+        def covers(action: str, tool: Any, file_action: str | None) -> bool:
+            # Reads and writes share a family: a step refused as one of them
+            # isn't the other's, when both are listed.
+            return _in_family(tool, _DENIED_FAMILY.get(action, frozenset())) and (
+                file_action in (None, action) or file_action not in listed
+            )
+
         for item in denied:
             action = item.action or "unknown"
             display = item.display_name or action
             label = _denied_label(action, state.effective_mode)
-            family = _DENIED_FAMILY.get(action, frozenset())
             hits = [
                 action_id
                 for action_id, parked in state.verdict_pending.items()
-                if _in_family(parked.detail.get("tool_name"), family)
+                if covers(
+                    action,
+                    tool := parked.detail.get("tool_name"),
+                    _file_action(tool),
+                )
             ]
+            if (
+                action in state.denials_reported
+                and not hits
+                and not any(
+                    action not in _DENIED_FAMILY or covers(action, *step)
+                    for step in state.refused_steps
+                )
+            ):
+                continue  # an earlier turn's
+            state.denials_reported.add(action)
             detail = {"denied": True, "denied_action": action}
             for action_id in hits:
                 parked = state.verdict_pending.pop(action_id)
@@ -4977,6 +5046,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 labels.append(label)
             actions.append(action)
             names.append(display)
+        if not actions:
+            return [], []
         logger.info(
             "antigravity.denied_actions",
             actions=actions,
@@ -5247,6 +5318,9 @@ def _kept_shell_agent(state: AntigravityStreamState, labels: list[str]) -> bool:
     return any(arg.startswith("--agent=") for arg in state.argv or ())
 
 
+# agy's error on a tool its own permission policy refused (agy 1.6.3; older
+# versions end the step DONE with no output).
+_PERMISSION_REFUSED = "permission check failed"
 # agy's error on a tool its PreToolUse hook denied (E2, agy 1.3.3).
 _HOOK_DENIED_PREFIX = "tool call denied by pre-tool hook:"
 
@@ -5349,6 +5423,17 @@ def _warning_event(
         detail=detail or {},
         level="warning",
     )
+
+
+def _file_action(tool_name: Any, refusal: str = "") -> str | None:
+    """Which ``denied_actions`` entry a refused file step belongs to: the one
+    agy's error names, else the tool's own; None for any other tool."""
+    if tool_name not in _FILE_TOOLS:
+        return None
+    for action in ("read_file", "write_file"):
+        if f"{_PERMISSION_REFUSED} for {action}" in refusal:
+            return action
+    return "read_file" if tool_name in _FILE_READ_TOOLS else "write_file"
 
 
 def _in_family(tool_name: Any, family: frozenset[str]) -> bool:
