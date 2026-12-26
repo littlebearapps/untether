@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import os
 import time
+from functools import partial
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
 from anyio import fail_after as anyio_fail_after
+from structlog.testing import capture_logs
 
 from untether.telegram import outbox_delivery as od
 from untether.telegram.outbox_delivery import (
@@ -1449,3 +1453,73 @@ def test_scan_ignores_run_folders(tmp_path: Path) -> None:
     stale = [name for name, _ in scan.stale]
     assert "run-0123456789ab" not in stale
     assert sorted(stale) == ["a.md", "run-notahexname"]
+
+
+# -- a file Telegram doesn't take --
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("zipped", [False, True])
+async def test_a_refused_file_is_kept_and_reported(
+    tmp_path: Path, zipped: bool
+) -> None:
+    """The client reports a refusal by returning None. The file was then
+    logged as sent and deleted, and nobody was told."""
+    outbox = tmp_path / ".untether-outbox"
+    source = outbox / ("shots/a.png" if zipped else "a.md")
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"DATA")
+    bot = AsyncMock()
+    bot.send_document.return_value = None
+    seen: set[od.SeenKey] = set()
+    kwargs = _deliver_kwargs(
+        tmp_path,
+        send_file=partial(od.send_outbox_file, bot),
+        deliver_directories="zip" if zipped else "off",
+        seen=seen,
+        sent_keys=set(),
+    )
+    with capture_logs() as logs:
+        result = await deliver_outbox_files(**kwargs)
+
+    assert result.sent == []
+    assert not [e for e in logs if e["event"] in {"outbox.sent", "outbox.delivered"}]
+    ((name, where),) = result.failed
+    assert name == ("shots/" if zipped else "a.md")
+    assert (tmp_path / where).exists()
+    if not zipped:  # the next delivery tries again
+        bot.send_document.return_value = object()
+        assert [f.rel_path.name for f in (await deliver_outbox_files(**kwargs)).sent]
+        assert not source.exists()
+
+
+@pytest.mark.anyio
+async def test_1802_cut_off_before_the_send_is_not_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The time limit passed while the file was being read, so nothing was
+    queued: the next delivery must still send it."""
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "a.md").write_text("a", encoding="utf-8")
+    real = od._read_outbox_file
+
+    def slow(*args: Any) -> bytes | None:
+        time.sleep(0.2)
+        return real(*args)
+
+    monkeypatch.setattr(od, "_read_outbox_file", slow)
+    queued: list[str] = []
+
+    async def send_file(_chat: int, _thread: Any, name: str, *_rest: Any) -> None:
+        await anyio.lowlevel.checkpoint()  # as the client, before it queues
+        queued.append(name)
+
+    seen: set[od.SeenKey] = set()
+    sent: set[od.SeenKey] = set()
+    kwargs = _deliver_kwargs(tmp_path, send_file=send_file, seen=seen, sent_keys=sent)
+    with anyio.move_on_after(0.05):
+        await deliver_outbox_files(**kwargs)
+    assert (queued, seen, sent) == ([], set(), set())
+    await deliver_outbox_files(**kwargs)
+    assert queued == ["a.md"]

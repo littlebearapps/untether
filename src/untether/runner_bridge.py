@@ -776,6 +776,22 @@ def _format_outbox_overflow_notice(
     )
 
 
+def _format_outbox_failed_notice(failed: list[tuple[str, str]], cleanup: bool) -> str:
+    """Files Telegram didn't take: which, and where they are now. ``cleanup``:
+    their folder is a run's, which ``prune_old_run_folders`` removes."""
+    noun = "file" if len(failed) == 1 else "files"
+    lines = [f"\U0001f4ce {len(failed)} {noun} couldn't be sent to Telegram:"]
+    lines += [
+        f"- {name} \N{EM DASH} still at {where}"
+        for name, where in failed[:_OUTBOX_NOTICE_NAME_CAP]
+    ]
+    if len(failed) > _OUTBOX_NOTICE_NAME_CAP:
+        lines.append(f"- … and {len(failed) - _OUTBOX_NOTICE_NAME_CAP} more")
+    kept = "Untether removes it after 7 days. " if cleanup else ""
+    lines.append(f"{kept}To try again, send /file get {failed[0][1]}")
+    return "\n".join(lines)
+
+
 def _format_outbox_outside_notice(count: int, run_folder: str) -> str:
     """#1594: files the agent wrote beside, not into, its run folder."""
     noun, verb = ("file", "was") if count == 1 else ("files", "were")
@@ -807,14 +823,24 @@ async def _surface_outbox_skipped(
 
     #924: pass the delivery's ``OutboxResult`` as ``result`` to add the
     stale-files block and the overflow block. All three blocks go out as one
-    message, all gated by ``outbox_notify_skipped``.
+    message, all gated by ``outbox_notify_skipped``. A file that couldn't be
+    sent (``result.failed``) is always named.
 
     #1594: ``outside`` = (count, run folder) of files written straight into
     the shared outbox instead of the run's folder; counted, never named.
     """
-    if not getattr(outbox_config, "outbox_notify_skipped", True):
-        return
     blocks: list[str] = []
+    if failed := getattr(result, "failed", None):
+        # Not gated: a file that got lost on the way isn't one that was skipped.
+        blocks.append(
+            _format_outbox_failed_notice(
+                failed,
+                getattr(outbox_config, "outbox_cleanup", True)
+                and result.outbox_dir.rsplit("/", 1)[-1].startswith("run-"),
+            )
+        )
+    if not getattr(outbox_config, "outbox_notify_skipped", True):
+        skipped, result, outside = [], None, None
     notable = [(name, reason) for (name, reason) in skipped if name != "..."]
     if notable:
         blocks.append(_format_outbox_skipped_notice(notable))
@@ -847,15 +873,18 @@ async def _surface_outbox_skipped(
     # #1593: outbox names are agent-chosen; no bidi tricks in the notice.
     text = neutralise_controls("\n\n".join(blocks), keep="\n")
     try:
-        await cfg.transport.send(
-            channel_id=incoming.channel_id,
-            message=RenderedMessage(text=text, extra={}),
-            options=SendOptions(
-                reply_to=user_ref,
-                notify=False,
-                thread_id=incoming.thread_id,
-            ),
-        )
+        # What stopped the file may stop this too: kind "final" is kept and sent
+        # again once Telegram is back (#1207).
+        with message_kind("final" if failed else None):
+            await cfg.transport.send(
+                channel_id=incoming.channel_id,
+                message=RenderedMessage(text=text, extra={}),
+                options=SendOptions(
+                    reply_to=user_ref,
+                    notify=False,
+                    thread_id=incoming.thread_id,
+                ),
+            )
     except Exception:  # noqa: BLE001
         logger.warning("outbox.skipped_notice_failed", exc_info=True)
 
@@ -8198,6 +8227,15 @@ async def handle_message(
     def _run_outbox_dir(oc: Any) -> str:
         return _join_outbox(oc.outbox_dir, outbox_subdir)
 
+    failed_told: set[tuple[str, str]] = set()
+
+    def _untold(result: Any) -> Any:
+        """A file Telegram keeps refusing is retried by every later delivery of
+        this run; the chat hears of it once."""
+        result.failed = [f for f in result.failed if f not in failed_told]
+        failed_told.update(result.failed)
+        return result
+
     outside_seen: set[tuple[str, int, int]] = set()
 
     def _outside_and_prune(oc: Any, run_root: Path) -> tuple[int, str] | None:
@@ -9705,7 +9743,6 @@ async def handle_message(
         _release_progress(t_progress_ref, reason="final")
 
     # ── #776 live-session follow-up turns ─────────────────────────────────
-    outbox_early = {"delivered": False}
 
     def _is_live_run() -> bool:
         engine_state = getattr(edits.stream, "engine_state", None)
@@ -9775,7 +9812,6 @@ async def handle_message(
         run_root = get_run_base_dir()
         if run_root is None:
             return
-        outbox_early["delivered"] = True
         send_after, archive_before = _outbox_cutoffs(oc, run_root)
         try:
             result = await deliver_outbox_files(
@@ -9805,7 +9841,7 @@ async def handle_message(
             user_ref,
             result.skipped,
             oc,
-            result=result,
+            result=_untold(result),
             outside=_outside_and_prune(oc, run_root),
         )
 
@@ -11122,7 +11158,7 @@ async def handle_message(
                             user_ref,
                             result.skipped,
                             _oc,
-                            result=result,
+                            result=_untold(result),
                         )
                     except Exception:  # noqa: BLE001
                         logger.warning(
@@ -11277,11 +11313,7 @@ async def handle_message(
         # Delivery of *sent* files still requires a successful run (failures
         # may leave the outbox in a partially-written state), but the user
         # should always learn what the agent intended to send.
-        _end_oc = (
-            _load_outbox_settings(cfg)
-            if cfg.send_file is not None and not outbox_early["delivered"]
-            else None
-        )
+        _end_oc = _load_outbox_settings(cfg) if cfg.send_file is not None else None
         if _end_oc is not None:
             from .telegram.outbox_delivery import (
                 OutboxResult,
@@ -11348,7 +11380,7 @@ async def handle_message(
                         user_ref,
                         _outbox_result.skipped if _outbox_result else [],
                         _oc,
-                        result=_outbox_result,
+                        result=_outbox_result and _untold(_outbox_result),
                         outside=_outside,
                     )
     except BaseException:

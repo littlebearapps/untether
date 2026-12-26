@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import anyio
+import httpx
 import pytest
 import structlog.testing
 
@@ -8209,6 +8210,145 @@ async def test_1806_run_folder_stays_while_its_session_is_open(
 
     assert [c[0][2] for c in send_file.call_args_list] == ["one.md", "bg.md"]
     assert (tmp_path / ".untether-outbox").exists() is not cleanup
+
+
+def _refusing_send(failure: int | Exception):
+    """The real client and outbox over a network where every call fails."""
+    import functools
+
+    from untether.telegram.client import TelegramClient
+    from untether.telegram.outbox_delivery import send_outbox_file
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if isinstance(failure, Exception):
+            raise failure
+        return httpx.Response(failure, json={"ok": False, "description": "no"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = TelegramClient("123:abcDEF_ghij", http_client=http, private_chat_rps=0)
+    return client, functools.partial(send_outbox_file, client)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("notify_skipped", [True, False])
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("failure", [400, 502, httpx.ConnectError("down")])
+async def test_the_chat_hears_of_a_file_telegram_refused(
+    tmp_path, failure: int | Exception, live: bool, notify_skipped: bool
+) -> None:
+    """Once per file, naming it and where it is, even when a live session's
+    later deliveries are refused as well. It stays on disk."""
+    from types import SimpleNamespace
+
+    from untether.runner import JsonlStreamState, publish_run_stream
+    from untether.transport import current_message_kind
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+
+    class _Runner(ScriptRunner):
+        async def run(self, prompt, resume):
+            if live:
+                stream = JsonlStreamState(expected_session=None)
+                stream.engine_state = SimpleNamespace(live_mode=True)
+                publish_run_stream(stream, None)
+            (outbox / "report.md").write_text("text", encoding="utf-8")
+            async for evt in super().run(prompt, resume):
+                yield evt
+
+    kinds: list[str | None] = []
+
+    class _Transport(FakeTransport):
+        async def send(self, **kwargs):
+            if "couldn't be sent" in kwargs["message"].text:
+                kinds.append(current_message_kind())
+            return await super().send(**kwargs)
+
+    client, send_file = _refusing_send(failure)
+    await client._outbox.ensure_worker()  # its task group belongs to this task
+    transport = _Transport()
+    token = set_run_base_dir(tmp_path)
+    try:
+        with structlog.testing.capture_logs() as logs, anyio.fail_after(20):
+            await handle_message(
+                _outbox_cfg(transport, send_file, outbox_notify_skipped=notify_skipped),
+                runner=_Runner([Return(answer="ok")], engine="claude"),
+                incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+                resume_token=None,
+            )
+    finally:
+        reset_run_base_dir(token)
+        await client.close()
+
+    path = f".untether-outbox/{_RUN_OUTBOX}/report.md"
+    assert (tmp_path / path).read_text(encoding="utf-8") == "text"
+    assert not [e for e in logs if e["event"] in {"outbox.sent", "outbox.delivered"}]
+    (notice,) = [
+        c["message"].text
+        for c in transport.send_calls
+        if "couldn't be sent" in c["message"].text
+    ]
+    assert notice == (
+        "📎 1 file couldn't be sent to Telegram:\n"
+        f"- report.md — still at {path}\n"
+        f"Untether removes it after 7 days. To try again, send /file get {path}"
+    )
+    assert kinds == ["final"]  # kept and sent again after an outage (#1207)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("why", ["cut_off", "written_after_the_last_turn"])
+async def test_1802_a_live_runs_last_files_go_out_when_it_ends(
+    tmp_path, monkeypatch, why: str
+) -> None:
+    """With no later turn to deliver them, files left by a cut-off delivery, or
+    written by a background command after the last turn, were never sent."""
+    from types import SimpleNamespace
+
+    import untether.runner_bridge as rb
+    from untether.runner import JsonlStreamState, publish_run_stream
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    names = ["a.md", "b.md", "c.md"]
+
+    class _Runner(ScriptRunner):
+        async def run(self, prompt, resume):
+            stream = JsonlStreamState(expected_session=None)
+            stream.engine_state = SimpleNamespace(live_mode=True)
+            publish_run_stream(stream, None)
+            async for evt in super().run(prompt, resume):
+                if why == "cut_off":
+                    for name in names:
+                        (outbox / name).write_text(name, encoding="utf-8")
+                yield evt
+            if why != "cut_off":  # the answer is out by now
+                for name in names:
+                    (outbox / name).write_text(name, encoding="utf-8")
+
+    calls: list[str] = []
+
+    async def send_file(_chat, _thread, name, *_rest) -> None:
+        calls.append(name)
+        if why == "cut_off" and calls == ["a.md", "b.md"]:
+            await anyio.sleep(5)
+
+    monkeypatch.setattr(rb, "_EARLY_DELIVERY_TIMEOUT_S", 0.3)
+    token = set_run_base_dir(tmp_path)
+    try:
+        with anyio.fail_after(10):
+            await handle_message(
+                _outbox_cfg(FakeTransport(), send_file),
+                runner=_Runner([Return(answer="ok")], engine="claude"),
+                incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+                resume_token=None,
+            )
+    finally:
+        reset_run_base_dir(token)
+
+    assert calls == names
 
 
 @pytest.mark.anyio
