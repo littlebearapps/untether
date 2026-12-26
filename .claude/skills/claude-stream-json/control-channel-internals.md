@@ -130,7 +130,7 @@ After a "Pause & Outline Plan" click, `mark_outline_pending(session_id)` arms a
 purely TEXT-based gate on subsequent `ExitPlanMode` requests:
 - Any plan text in the request, however short, or chat text of 200+ characters
   (`_OUTLINE_MIN_CHARS`) → hold the request open + Approve/Deny/Let's discuss
-- No plan text at all → auto-deny once (`outline_asked`), a note without buttons;
+- Neither (no plan text, and less chat text than that) → auto-deny once (`outline_asked`), a note without buttons;
   the next one is held open on a card without Approve (#1835)
 - Outline and approval state cleaned up on session end
 

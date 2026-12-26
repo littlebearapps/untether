@@ -112,7 +112,7 @@ Tap it to require Claude Code to write a comprehensive plan as a visible message
 2. What specific changes will be made in each file
 3. The execution order and any key decisions or risks
 
-and run to at least 15 lines of visible text. An outline that is too short (under about 200 characters) is rejected and Claude Code is asked again.
+and run to at least 15 lines of visible text. A shorter plan is fine too: you get the same card for it. If Claude Code comes back without a plan, it's asked once more.
 
 The outline renders as **formatted Telegram text** — headings, bold, code blocks, and lists display properly instead of raw markdown:
 
