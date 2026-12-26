@@ -1114,6 +1114,63 @@ async def test_interrupted_turn_final_has_no_turn_complete_marker() -> None:
     assert all(TURN_COMPLETE_MARKER not in t for t in progress)
 
 
+@pytest.mark.parametrize(
+    ("stop_reason", "ending"),
+    [(None, "Cancelled"), ("max_elapsed", "Stopped: time limit")],
+)
+async def test_1815_cancelled_live_turn_is_in_the_export(
+    stop_reason: str | None, ending: str
+) -> None:
+    """#1815: a follow-up or wake turn stopped mid-flight ends in /export too."""
+    from untether.runners.mock import Wait
+    from untether.telegram.commands.export import (
+        _format_export_markdown,
+        latest_session_for_chat,
+    )
+
+    chat_id = 18150
+    token = ResumeToken(engine="claude", value=f"live-1815-{stop_reason}")
+    transport = FakeTransport()
+    runner = ScriptRunner(
+        [
+            Emit(StartedEvent(engine="claude", resume=token)),
+            Emit(CompletedEvent(engine="claude", resume=token, ok=True, answer="ONE")),
+            Emit(_turn("started", reason="followup")),
+            Wait(anyio.Event()),
+        ],
+        engine="claude",
+        resume_value=token.value,
+    )
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    running: dict[MessageRef, rb.RunningTask] = {}
+
+    async def cancel_when_turn_open() -> None:
+        while not any("ONE" in c["message"].text for c in transport.send_calls):
+            await anyio.sleep(0.01)
+        await anyio.sleep(0.05)
+        (_, task), *_ = rb.unique_running_tasks(running)
+        task.stop_reason = stop_reason
+        task.cancel_requested.set()
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(cancel_when_turn_open)
+            await handle_message(
+                cfg,
+                runner=runner,
+                incoming=IncomingMessage(channel_id=chat_id, message_id=10, text="go"),
+                resume_token=None,
+                running_tasks=running,
+            )
+
+    session = latest_session_for_chat(chat_id)
+    assert session is not None
+    export = _format_export_markdown(session.session_id, session.events, None)
+    assert export.endswith(f"\n## Turn 2 (follow-up)\n\n## ✗ {ending}")
+
+
 async def test_806_cancelled_turn_without_progress_replies_cancelled() -> None:
     """#806: /cancel of a follow-up turn that never grew a progress message
     (no tool yet, under the lazy-progress delay) replies ``cancelled`` to the
@@ -1274,8 +1331,13 @@ async def test_1443_cancelled_errored_turn_renders_cancelled(
     """#1443: /cancel during a later Codex turn renders ``cancelled``, not
     ``error · codex`` with the "send again" line."""
     from untether.error_hints import FALLBACK_HINT
+    from untether.telegram.commands.export import latest_session_for_chat
 
     texts = await _run_errored_turn(monkeypatch, cancel=True)
+    session = latest_session_for_chat(1)
+    assert session is not None
+    # #1815: the engine's own ending is in /export; no second one is added.
+    assert session.events[-1]["type"] == "completed"
     assert any("cancelled" in t for t in texts)
     assert not any("Codex turn interrupted" in t for t in texts)
     assert not any(FALLBACK_HINT in t for t in texts)

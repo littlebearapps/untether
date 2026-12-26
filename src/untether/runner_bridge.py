@@ -2270,7 +2270,7 @@ def _record_export_cancelled(
 
         record_session_event(
             resume.value,
-            {"type": "cancelled", "reason": reason},
+            {"type": "cancelled", "reason": reason, "engine": resume.engine},
             channel_id=channel_id,
         )
     except Exception as exc:  # noqa: BLE001
@@ -7765,6 +7765,7 @@ class FollowupTurnRouter:
                 turn=ctx.turn,
                 header=ctx.header,
             )
+        ctx.delivery["ended"] = True  # #1815: /export has this turn's ending
         completed = CompletedEvent(
             engine=evt.engine,
             ok=bool(evt.ok),
@@ -10191,6 +10192,12 @@ async def handle_message(
             ),
             channel_id=incoming.channel_id,
         )
+        if not ctx.delivery.get("ended"):
+            _record_export_cancelled(
+                state.resume,
+                reason=(running_task and running_task.stop_reason) or "cancelled",
+                channel_id=incoming.channel_id,
+            )
         rendered = effective_presenter.render_progress(
             state,
             elapsed_s=clock() - ctx.started_at,

@@ -698,6 +698,8 @@ async def test_1815_cancelled_run_is_in_the_export(
     assert session is not None
     assert session.session_id == token.value
     assert len(session.events) == 1
+    if not completes:
+        assert session.engine == "opencode"  # not "unknown engine"
     export = _format_export_markdown(session.session_id, session.events, None)
     assert export.endswith(f"\n{expected}")
 

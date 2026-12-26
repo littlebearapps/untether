@@ -2392,3 +2392,11 @@ Temporary crons and webhooks on `untether-dev`, `[triggers] default_timezone` se
 | R363-1781 very long prompt ([#1781](https://github.com/littlebearapps/untether/issues/1781)) | Pi and OpenCode: a cron with a `file_read` fetch of a 200 KB text file whose last line is `The code word is KOALA.`, prompt `What is the code word?`; then `curl` a webhook with a `\u0000` in a payload field the prompt uses; then send `-x reply OK` in the chat | All runs start and answer (`KOALA`, no `embedded null byte`, `OK`); `runner.start args` has no prompt; no `handle.runner_failed` |
 | R363-1300 Pi folder variables ([#1300](https://github.com/littlebearapps/untether/issues/1300)) | With `PI_CODING_AGENT_SESSION_DIR` set to an empty folder in the dev service's environment, send Pi `Remember the word KOALA`, then `Which word?` | Pi answers KOALA; the session file is directly in that folder; the first Pi run logs `env_policy.dropped engine=pi` without either name |
 | R363-1553 model in the trigger journal ([#1553](https://github.com/littlebearapps/untether/issues/1553)) | OpenCode cron with `model` set and `max_elapsed_s = 60`, prompt `Run sleep 300 in the shell`; a second one cancelled with `/cancel`; then `tail -2 ~/.untether-dev/triggers_runs.jsonl \| jq -c '{outcome, model}'` | `max_elapsed` and `cancelled`, both with the cron's model, not `null` |
+
+## 0.36.3rc9 scenarios
+
+### Contributor fixes
+
+| ID | Steps | Pass |
+|---|---|---|
+| R363-1815 cancelled and failed runs in `/export` ([#1815](https://github.com/littlebearapps/untether/issues/1815)) | OpenCode: `Reply OK`, then `Run sleep 60 in the shell` and `/cancel` while it runs, then `/export` and `/export json`. Then `/model set nosuch/model`, a prompt, `/export`, `/model clear`. Claude with live sessions: `Reply OK`, then at once `Run sleep 60 in the shell` as a follow-up, `/cancel` while it runs, `/export`. A cron with `max_elapsed_s = 60` and the same sleep, then `/export` | OpenCode: the file ends `- ✗ …sleep 60…`, `## ✗ Cancelled`; the usage line says `last finished run`; the JSON's last event is `"type": "cancelled"`. The failed run shows its error once, with any hint under it. Claude: the follow-up's turn ends with one ending, `## ✗ Cancelled` or the engine's own. Cron: `## ✗ Stopped: time limit`. `/usage` and `/stats` answer as before |
