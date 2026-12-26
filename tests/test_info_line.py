@@ -594,7 +594,7 @@ async def test_1828_reply_finds_the_session_in_every_engines_footer(
     marker = "cancelled" if end == "cancel" else "That was the card."
     card = _last(messages, marker)
     assert router.resolve_resume("and now?", card) == own
-    # #ARROW: its resume line pasted as the chat shows it, arrow and all.
+    # #1849: its resume line pasted as the chat shows it, arrow and all.
     (line,) = [ln for ln in card.splitlines() if ln.startswith("↩️") and own.value in ln]
     assert router.resolve_resume(f"{line}\ncarry on", None) == own
     assert router.resolve_resume(f"carry on\n  {line}", None) == own
