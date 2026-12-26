@@ -2005,8 +2005,24 @@ class CodexAppServerRunner(CodexRunner):
             if item.delivery == "async" and item.questions:
                 # #1688: a later final_answer must not hide the question
                 # (``_answer`` keeps it; ``_plan_outcome`` adds its card).
+                if state.async_question and state.async_question.id == item.id:
+                    return []
                 state.async_question = item
-                return []
+                # #1850: a turn can wait for the answer without ever sending a final.
+                if (
+                    state.unattended
+                    or state.ask_questions is False
+                    or not item.text.strip()
+                ):
+                    return []
+                row = state.factory.action_completed(
+                    action_id=f"codex.question.{item.id}",
+                    kind="note",
+                    title="Codex asked a question",
+                    detail={"async_question": item.text.strip()},
+                    ok=True,
+                )
+                return self._rows(state, [row])
             state.turn_agent_messages.append(
                 _AgentMessageSummary(text=item.text, phase=item.phase)
             )

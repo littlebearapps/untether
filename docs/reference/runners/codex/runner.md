@@ -320,7 +320,11 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   0.177.4 and 0.179.0, `gpt-6.1-sol`). Codex answers the tool `{"accepted": true}` at once and sends the question as an
   `agentMessage` item with `delivery: "async"` and `questions: [{title, options}]` (stable schema fields; `text` is the
   title plus `- option` lines, phase `final_answer`). No server request comes; the reply "arrives asynchronously as a
-  new user message". Untether keeps that text at the top of the final, so a later `final_answer` ("choose … above") can't
+  new user message". In an attended run with Ask mode on, a temporary reply to the progress card shows
+  the question and options as soon as the item completes ([#1850](https://github.com/littlebearapps/untether/issues/1850)).
+  To answer before the turn ends, send `/steer` followed by your answer. A plain message still follows the
+  chat's Follow-up setting, so in Queue mode it waits for the turn to finish. The preview goes away at the end.
+  Untether keeps that text at the top of the final, so a later `final_answer` ("choose … above") can't
   hide it. One question with options, in an attended run with Ask mode on, also gets a card after the final, "❓ Codex
   asked — <title>", with one button per option (up to 4, then "+N more in the message above: type your answer.",
   [#1712](https://github.com/littlebearapps/untether/issues/1712); `codex.app_server.async_question card=True`, `options` is the real count, `buttons` those shown). It shares the
