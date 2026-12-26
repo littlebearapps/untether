@@ -101,7 +101,17 @@ When Claude Code calls `AskUserQuestion`, Untether renders the question with int
 
 - **Option buttons** — one per row, up to four. Tap any option to answer instantly. Claude Code receives your choice and continues.
 - **"Other (type reply)"** — tap this to type a custom answer. Send your reply as a regular message and Untether routes it back to Claude Code.
-- **Multi-question flows** — if Claude Code asks multiple questions, they appear one at a time (e.g. "1 of 3"). Answer each to step through the sequence.
+- **Multi-question flows** — if Claude Code asks multiple questions, they appear one at a time (e.g. "1 of 3"). Tap or type an answer to each; a typed message answers the question on screen and the next one follows ([#1818](https://github.com/littlebearapps/untether/issues/1818)). If the next question has only just appeared, a typed message isn't taken as its answer: you're asked to read it and send it again. A button from an earlier question does nothing ([#1817](https://github.com/littlebearapps/untether/issues/1817)).
+
+A plain message always counts as the answer while a question is open. These don't, and run as a new prompt instead ([#1827](https://github.com/littlebearapps/untether/issues/1827)):
+
+- `/steer <text>` and `/queue <text>`: queued until the question is answered
+- a message that starts with a directive, such as `/codex fix the tests` or `@feature/x fix the tests`
+- a reply to a message from another conversation
+
+After you tap **Other (type reply)**, whatever you type next is the answer, even if it looks like a directive.
+
+A question too long for one Telegram message says so and has no option buttons: type your answer.
 
 Toggle ask mode on or off via `/config` → Ask mode. When off, questions are auto-denied and Claude Code proceeds with defaults.
 

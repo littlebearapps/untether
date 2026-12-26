@@ -192,7 +192,7 @@ async def test_p7_question_renders_buttons(tmp_path: Path, project: Path) -> Non
         "Other (type reply)",
     ]
     data = card.action.detail["inline_keyboard"]["buttons"][0][0]["callback_data"]
-    assert data == f"aq:opt:0:{seen[0]}"
+    assert data == f"aq:opt:0:q0:{seen[0]}"
     shown = [e for e in logs if e["event"] == "codex.app_server.question"]
     assert shown[0]["questions"] == 1 and shown[0]["secret"] is False
     assert _completed(events).ok
@@ -450,7 +450,7 @@ async def test_secret_typed_answer_hidden_in_the_tap_summary(
     )
     try:
         result = await cmd_mod.AskQuestionCommand().handle(
-            _make_command_ctx(f"opt:0:{rid}")
+            _make_command_ctx(f"opt:0:q1:{rid}")
         )
     finally:
         _ASK_QUESTION_FLOWS.pop(rid, None)

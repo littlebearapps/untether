@@ -768,7 +768,7 @@ def test_extra_options_fit_long_multi_question_html_card() -> None:
     card = format_question_message(flow, escape_html=True)
     assert len(card.encode("utf-16-le")) // 2 <= 3500
     assert card.startswith("❓ Question 2 of 2: ")
-    hint = "(tap Other, then type your answer)"
+    hint = "(type your answer)"
     assert "+16 more:" in card and card.endswith(hint)
     assert format_question_message(flow).endswith(hint)
 
@@ -819,11 +819,9 @@ async def test_other_keeps_the_earlier_answers_of_a_question_series(
         tg.start_soon(hook)
         await _wait_for(lambda: any(isinstance(e, ActionEvent) for e in harness.events))
         rid = _card(harness).action.detail["request_id"]
-        await tap(f"opt:1:{rid}")
-        assert result["card"].endswith(
-            "+2 more: colour-4, colour-5 (tap Other, then type your answer)"
-        )
-        await tap(f"other:{rid}")
+        await tap(f"opt:1:q0:{rid}")
+        assert result["card"].endswith("+2 more: colour-4, colour-5 (type your answer)")
+        await tap(f"other:q1:{rid}")
         await run_main_loop(replace(cfg, chat_id=CHAT), poller)
     reason = result["out"]["reason"]
     assert "large" in reason and "colour-5" in reason

@@ -1850,3 +1850,43 @@ async def test_1833_other_messages_are_held_only_when_one_goes_away(
     assert not new_request_tapped(124, 45, "ia:approve:r2")  # another chat
     clock.now += 2.0
     assert not new_request_tapped(123, 45, "ia:approve:r2")
+
+
+@pytest.mark.anyio
+async def test_1817_a_second_tap_never_answers_the_next_question(
+    monkeypatch, control_registries, clock
+) -> None:
+    """The edit has landed, so the second tap carries question 2's number."""
+    from untether.interactive.questions import _ASK_QUESTION_FLOWS, AskQuestionState
+    from untether.telegram.commands.ask_question import AskQuestionCommand
+    from untether.telegram.tap_guard import NEW_REQUEST_TOAST
+
+    flow = AskQuestionState(
+        request_id="req-q",
+        channel_id=123,
+        questions=[
+            {"question": q, "options": [{"label": "a"}, {"label": "b"}]}
+            for q in ("Tree?", "Metal?", "Cloth?")
+        ],
+    )
+    _ASK_QUESTION_FLOWS["req-q"] = flow
+    cfg = make_cfg(FakeTransport())
+    bot: FakeBot = cfg.bot  # type: ignore[assignment]
+    monkeypatch.setattr(
+        dispatch_mod, "get_command", lambda *a, **kw: AskQuestionCommand()
+    )
+    try:
+        await _dispatch_control(cfg, "aq:opt:1:q0:req-q", "cb-1")
+        # Still question 1's button on this phone.
+        await _dispatch_control(cfg, "aq:opt:1:q0:req-q", "cb-2")
+        assert bot.callback_calls[-1]["text"] == "Already answered"
+        await _SlowTelegram(clock, delay=3.0).edit(_keyboard("aq:opt:1:q1:req-q"))
+        clock.now += 0.5
+        await _dispatch_control(cfg, "aq:opt:1:q1:req-q", "cb-3")
+        assert bot.callback_calls[-1]["text"] == NEW_REQUEST_TOAST
+        assert flow.answers == {"Tree?": "b"}
+        clock.now += 2.0
+        await _dispatch_control(cfg, "aq:opt:1:q1:req-q", "cb-4")
+        assert flow.answers == {"Tree?": "b", "Metal?": "b"}
+    finally:
+        _ASK_QUESTION_FLOWS.pop("req-q", None)

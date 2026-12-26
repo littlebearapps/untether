@@ -40,6 +40,7 @@ from .error_hints import codex_error_info_hint as _codex_error_info_hint
 from .error_hints import get_error_hint as _get_error_hint
 from .events import EventFactory
 from .interactive.buttons import CONTROL_CALLBACK_PREFIXES
+from .interactive.registry import _REQUEST_TO_SESSION
 from .live_sessions import live_backend, record_session_owner, wait_closing_exited
 from .logging import bind_run_context, get_logger
 from .markdown import (
@@ -249,12 +250,68 @@ def advance_ask_action_model(
         detail.pop("inline_keyboard", None)
     else:
         detail["inline_keyboard"] = {"buttons": buttons}
-    return tracker.update_action(action_id, title=title, detail=detail)
+    if not tracker.update_action(action_id, title=title, detail=detail):
+        return False
+    if (card := _KEYBOARD_ACTIONS.get(request_id)) is not None:
+        # #1817: the card's buttons are the old question's until it repaints.
+        card[0]._bump_heartbeat()
+    return True
 
 
 def clear_ask_action_model(request_id: str) -> None:
     _ASK_ACTION_MODEL.pop(request_id, None)
     _ASK_ACTION_MODEL_TS.pop(request_id, None)
+
+
+# #1820: question messages sent after a typed answer (request id -> messages
+# and their HTML text), so their buttons go once that question is over.
+_QUESTION_MESSAGES: dict[str, list[tuple[Transport, MessageRef, str]]] = {}
+
+QUESTION_DONE = "✅ Answered"
+QUESTION_CLOSED = "⏹️ No longer needed"
+
+
+def note_question_message(
+    request_id: str, transport: Transport, ref: MessageRef, html_text: str
+) -> None:
+    _QUESTION_MESSAGES.setdefault(request_id, []).append((transport, ref, html_text))
+
+
+async def close_question_messages(
+    request_id: str, outcome: str, *, keep: MessageRef | None = None
+) -> None:
+    """Take the buttons off *request_id*'s own question messages (#1820).
+    ``keep``: the tapped message, which its handler edits itself."""
+    for transport, ref, text in _QUESTION_MESSAGES.pop(request_id, []):
+        if ref == keep:
+            note_question_message(request_id, transport, ref, text)
+            continue
+        try:
+            with message_kind("keyboard"):
+                await transport.edit(
+                    ref=ref,
+                    message=RenderedMessage(
+                        text=f"{text}\n\n{outcome}",
+                        extra={
+                            "parse_mode": "HTML",
+                            "reply_markup": {"inline_keyboard": []},
+                        },
+                    ),
+                    wait=False,
+                )
+        except Exception:  # noqa: BLE001 — a stale button is refused anyway
+            logger.debug("question_message.close_failed", exc_info=True)
+
+
+def asking_session_is(request_id: str, session_id: str) -> bool:
+    """#1827: *request_id* was asked in the engine session *session_id*. The
+    card's session first: Antigravity's registry key isn't the conversation."""
+    card = _KEYBOARD_ACTIONS.get(request_id)
+    resume = card[0].tracker.resume if card is not None else None
+    if resume is not None:
+        return resume.value == session_id
+    key = _REQUEST_TO_SESSION.get(request_id) or ""
+    return key.rpartition(":")[2] == session_id
 
 
 # ---------------------------------------------------------------------------
@@ -5717,6 +5774,9 @@ class ProgressEdits:
             if isinstance(_kb_rid, str) and _kb_rid:
                 _KEYBOARD_ACTIONS[_kb_rid] = (self, str(evt.action.id))
                 _KEYBOARD_ACTIONS_TS[_kb_rid] = time.monotonic()
+        if isinstance(evt, ActionEvent) and evt.phase == "completed":
+            # Withdrawn, timed out or cancelled: an answer has closed them.
+            await self._close_question_messages(str(evt.action.id))
         # #929: a keyboard action reaching the run-level edits after the run's
         # final was delivered (``_finalizing``) has no visible host — the
         # turn router took no turn for it (a background agent asking while
@@ -5932,8 +5992,16 @@ class ProgressEdits:
         if rid not in {snap.request_id for snap in snaps}:
             await self._retire_approval_reminder("superseded")
 
+    async def _close_question_messages(self, action_id: str | None = None) -> None:
+        """#1820: for the question of one card row, or all of this card's."""
+        for rid in list(_QUESTION_MESSAGES):
+            tracker, asked_by = _ASK_ACTION_MODEL.get(rid, (None, None))
+            if tracker is self.tracker and action_id in (None, asked_by):
+                await close_question_messages(rid, QUESTION_CLOSED)
+
     async def delete_ephemeral(self) -> None:
         """Delete any tracked ephemeral notification messages."""
+        await self._close_question_messages()
         self._approval_notify_seq += 1  # #1319: a push still in flight is stale
         if self._approval_notify_ref is not None:
             try:

@@ -88,6 +88,7 @@ from untether.runner_bridge import (
     RunningTask,
     close_idle_live_sessions,
     handle_message,
+    retire_answered_keyboard,
 )
 from untether.runners import claude as claude_mod
 from untether.runners.claude import ClaudeRunner
@@ -155,8 +156,8 @@ NEVER_S = 1_000_000.0
 GOLDEN_SHA256: dict[str, str] = {
     "approval_pending_across_result.json": "03b99e73db93348d8c269645e7a94688c48d85cb4dd5d91f61d1c39b438997f6",
     "approval_pending_across_result.jsonl": "cb679ff7082bf4677a39a9ded3fb4c752fbbdf18f4c1acadc87f2a23cdfcf201",
-    "ask_question_flows.json": "8e8446c15f366b6428b40b39ef853cf0e4a176af01839ce496309bf09beba09b",
-    "ask_question_flows.jsonl": "12c656ff8f8957afa9cb21ade36d36b7693401617cb7fd68abcefdd35b40cdfc",
+    "ask_question_flows.json": "1a6fef7806c9caf38265c767f7a7edc5f86f78ff04b7044adacd6f49e1f12a0b",
+    "ask_question_flows.jsonl": "0a1100f5fa35f8b7c22b7f6b9da6690d52576d53771d6bf18632a948accf5bcb",
     "auto_handled_requests.json": "37ed3b22d7c3c50eeb1776a289dfc3bb3ec3b47a86c711fce04d4113ab9b8127",
     "auto_handled_requests.jsonl": "33d316117774e476785d8b039c68b912cdb0467ab49ad5bdde7f600904ac6894",
     "background_task_cancel.json": "13c707670ca4583cffebf2e31b38a3883689ebbd17d71406826141297dab7223",
@@ -175,8 +176,8 @@ GOLDEN_SHA256: dict[str, str] = {
     "idle_close_no_tasks.jsonl": "518075134a3dac8b7750956f3675d23e6610e2a41004812eae1e1ba759ffe6d6",
     "live_followup_steer_resume.json": "3785697cb31958ec4cca9a34cd08cce60d47bcb1368c5810b6848f3a09813894",
     "live_followup_steer_resume.jsonl": "594d499aa474e70da35d111fc66d16cbcf9f845664e383364f8bcaa0ebf8094c",
-    "originator_only.json": "3778a32c37a3ffe6786a1fbf80255aa377ebe7090e73e28067831673fd4fa6b2",
-    "originator_only.jsonl": "a1673d2a6fcdaf1602868a79739928a2055a2870ca832089b65199df0b374cae",
+    "originator_only.json": "679a6673d376a0c33bc593386177b260b9c4d08a461837519769cf4b0944d0f2",
+    "originator_only.jsonl": "60da4b0edc08d89b2ebc57f3ef1b089306b62db4eff56e77f8e1ae1605d71af5",
     "plan_approve_followup_cancel.json": "26b46d0247723bfc15e3db7392df3545dde0bc77a945e35560d3c954173aaed9",
     "plan_approve_followup_cancel.jsonl": "28d44a364010b367ebaad282c016c087d1fbc1468aefe7f3fd83d79b61d50610",
     "plan_outline_abandoned.json": "ac6ee0a8ec983c1289b2d881b1104e7fff3cf6baa02f0b36870f6a13fa9da61d",
@@ -1017,32 +1018,25 @@ class _Replay:
             # for a pending AskUserQuestion, call for call.
             text = line["text"]
             flow = claude_mod.get_ask_question_flow(channel_id=CHAT_ID)
-            if flow is not None and flow.awaiting_text:
-                flow.awaiting_text = False
-                current = flow.questions[flow.current_index]
-                key = current.get("question", f"Question {flow.current_index + 1}")
-                flow.answers[key] = text
-                flow.current_index += 1
-                if flow.current_index < len(flow.questions):
-                    from untether.telegram.commands.ask_question import (
-                        send_next_ask_question_message,
-                    )
+            if flow is not None and (flow.awaiting_text or len(flow.questions) > 1):
+                from untether.telegram.commands.ask_question import take_typed_answer
 
-                    await send_next_ask_question_message(
-                        self.transport,
-                        chat_id=CHAT_ID,
-                        user_msg_id=line.get("msg_id", 40),
-                        thread_id=None,
-                        flow=flow,
-                    )
-                    return "next_question"
-                return await claude_mod.answer_ask_question_with_options(
-                    flow.request_id
+                sent = await take_typed_answer(
+                    self.transport,
+                    chat_id=CHAT_ID,
+                    user_msg_id=line.get("msg_id", 40),
+                    thread_id=None,
+                    flow=flow,
+                    text=text,
                 )
+                return "next_question" if sent is None else sent
             pending = claude_mod.get_pending_ask_request(channel_id=CHAT_ID)
             if pending is None:
                 return "no_pending_question"
-            return await claude_mod.answer_ask_question(pending[0], text)
+            answered = await claude_mod.answer_ask_question(pending[0], text)
+            if answered:
+                retire_answered_keyboard(pending[0])
+            return answered
         if kind == "followup":
             options = (
                 EngineRunOptions(**line["options"])

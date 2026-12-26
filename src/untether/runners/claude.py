@@ -53,7 +53,7 @@ from ..interactive.questions import (
     _record_answered_ask_flow,
     answer_ask_question,  # noqa: F401 — re-exported
     answer_ask_question_with_options,  # noqa: F401 — re-exported
-    format_question_message,  # noqa: F401 — re-exported
+    format_question_message,
     get_ask_question_flow,  # noqa: F401 — re-exported
     get_ask_question_flow_by_id,  # noqa: F401 — re-exported
     get_pending_ask_request,  # noqa: F401 — re-exported
@@ -10413,21 +10413,16 @@ def _translate_claude_event_base(
                         first_q = questions_list[0]
                         ask_question = first_q.get("question", "")
                         options = first_q.get("options", [])
-                        total = len(questions_list)
-
-                        # Build question header with counter
-                        if total > 1:
-                            warning_text = f"❓ Question 1 of {total}: {ask_question}"
-                        else:
-                            warning_text = f"❓ {ask_question}"
+                        flow = AskQuestionState(
+                            request_id=request_id,
+                            channel_id=_ask_channel,
+                            questions=questions_list,
+                        )
+                        # The question with its counter
+                        warning_text = format_question_message(flow)
 
                         # Create flow state and option buttons
                         if options and isinstance(options, list):
-                            flow = AskQuestionState(
-                                request_id=request_id,
-                                channel_id=_ask_channel,
-                                questions=questions_list,
-                            )
                             _ASK_QUESTION_FLOWS[request_id] = flow
                             ask_flow_created = True
                             # Replace Approve/Deny with option buttons

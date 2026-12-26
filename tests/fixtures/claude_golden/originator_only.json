@@ -616,19 +616,19 @@
         "buttons": [
          [
           {
-           "callback_data": "aq:opt:0:req-ask-1",
+           "callback_data": "aq:opt:0:q0:req-ask-1",
            "text": "pytest"
           }
          ],
          [
           {
-           "callback_data": "aq:opt:1:req-ask-1",
+           "callback_data": "aq:opt:1:q0:req-ask-1",
            "text": "unittest"
           }
          ],
          [
           {
-           "callback_data": "aq:other:req-ask-1",
+           "callback_data": "aq:other:q0:req-ask-1",
            "text": "Other (type reply)"
           }
          ]
@@ -745,13 +745,13 @@
      "id": 1,
      "keyboard": [
       [
-       "pytest => aq:opt:0:req-ask-1"
+       "pytest => aq:opt:0:q0:req-ask-1"
       ],
       [
-       "unittest => aq:opt:1:req-ask-1"
+       "unittest => aq:opt:1:q0:req-ask-1"
       ],
       [
-       "Other (type reply) => aq:other:req-ask-1"
+       "Other (type reply) => aq:other:q0:req-ask-1"
       ],
       [
        "cancel => untether:cancel"
@@ -774,7 +774,7 @@
    "logs": [
     "warning callback.not_originator command=\"aq\" request_id=\"req-ask-1\" +[chat_id,logger_name,originator_id,sender_id]"
    ],
-   "step": "do:tap data=aq:opt:0:req-ask-1",
+   "step": "do:tap data=aq:opt:0:q0:req-ask-1",
    "telegram": [
     {
      "callback_query_id": "cb-3",
@@ -787,6 +787,7 @@
   {
    "logs": [
     "debug callback.executed command=\"aq\" +[chat_id,logger_name]",
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
     "info callback.answered command=\"aq\" early=true has_toast=true +[chat_id,latency_ms,logger_name,queue_wait_ms,total_ms]",
     "info callback.dispatch command=\"aq\" +[chat_id,logger_name]",
     "info control_response.sent approved=true channel=\"pipe\" permission_mode=\"default\" request_id=\"req-ask-1\" session_id=\"golden-session-1\" tool_name=\"AskUserQuestion\" +[logger_name]"
@@ -873,8 +874,22 @@
      "type": "control_response"
     }
    ],
-   "step": "do:tap data=aq:opt:0:req-ask-1",
+   "step": "do:tap data=aq:opt:0:q0:req-ask-1",
    "telegram": [
+    {
+     "entities": [
+      "code@34+15",
+      "code@144+32"
+     ],
+     "id": 1,
+     "keyboard": [
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 4\n\n✓ touch notes.txt\n✓ Permission resolved\n▸ ask user\n▸ ✅ All questions answered\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+    },
     {
      "extra": {
       "parse_mode": "HTML"
@@ -883,6 +898,10 @@
      "keyboard": [],
      "op": "edit",
      "text": "✅ All questions answered"
+    },
+    {
+     "id": 4,
+     "op": "delete"
     },
     {
      "chat": 123,
@@ -986,10 +1005,6 @@
      ],
      "op": "edit",
      "text": "working · claude · <t> · step 4\n\n✓ touch notes.txt\n✓ Permission resolved\n✓ ask user\n✓ Permission resolved\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
-    },
-    {
-     "id": 4,
-     "op": "delete"
     }
    ]
   },

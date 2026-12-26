@@ -12,10 +12,11 @@ be Claude's ``{"label": ...}`` dicts or an engine's plain strings
 from __future__ import annotations
 
 import html
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from .registry import (
     _REQUEST_TO_INPUT,
@@ -41,6 +42,8 @@ class AskQuestionState:
     current_index: int = 0
     answers: dict[str, str] = field(default_factory=dict)
     awaiting_text: bool = False  # True when "Other" was clicked
+    # When the current question reached the chat; None until it has.
+    shown_at: float | None = None
 
 
 # Active AskUserQuestion flows: request_id -> AskQuestionState
@@ -107,18 +110,22 @@ def _in_thread(
 def get_pending_ask_request(
     channel_id: int | None = None,
     thread_filter: Callable[[int | None], bool] | None = None,
+    request_filter: Callable[[str], bool] | None = None,
 ) -> tuple[str, str] | None:
     """Return the oldest pending AskUserQuestion for *channel_id*, or None.
 
     When *channel_id* is provided, only requests from that channel are
     returned — preventing cross-chat message stealing (#144).
     ``thread_filter`` (``telegram.topics.thread_filter_for``) also limits it
-    to the message's forum topic (#1274).
+    to the message's forum topic (#1274); ``request_filter`` to the requests
+    a reply can be about (#1827).
     """
     for request_id, (ch, question) in _PENDING_ASK_REQUESTS.items():
         if channel_id is not None and ch != channel_id:
             continue
         if not _in_thread(request_id, thread_filter):
+            continue
+        if request_filter is not None and not request_filter(request_id):
             continue
         return request_id, question
     return None
@@ -225,30 +232,77 @@ def recently_resolved_ask_flow(
 def get_ask_question_flow(
     channel_id: int | None = None,
     thread_filter: Callable[[int | None], bool] | None = None,
+    request_filter: Callable[[str], bool] | None = None,
 ) -> AskQuestionState | None:
     """Return the active AskUserQuestion flow for *channel_id*, or None
-    (scoped to a forum topic by ``thread_filter``, #1274)."""
+    (scoped as in :func:`get_pending_ask_request`)."""
     for flow in _ASK_QUESTION_FLOWS.values():
         if channel_id is not None and flow.channel_id != channel_id:
             continue
         if not _in_thread(flow.request_id, thread_filter):
             continue
+        if request_filter is not None and not request_filter(flow.request_id):
+            continue
         return flow
     return None
 
 
-def parse_ask_callback(args_text: str) -> tuple[str, str | None, str | None]:
-    """Split ``aq:`` callback args into ``(action, option index, request id)``.
+class AskTap(NamedTuple):
+    action: str
+    option: str | None
+    question: int | None
+    request_id: str | None
 
-    ``opt:N:ID`` / ``other:ID`` (#1274); the request id is absent on a
-    keyboard drawn before it was added (``opt:N`` / ``other``).
+
+_QUESTION_TAG_RE = re.compile(r"q(\d{1,3}):(?=.)")
+
+
+def parse_ask_callback(args_text: str) -> AskTap:
+    """Split ``aq:`` callback args: ``opt:N:qM:ID`` / ``other:qM:ID``, where M
+    is the question's index (#1817). A keyboard drawn before an upgrade has no
+    question (``opt:N:ID``), or no request id either (``opt:N``, #1274).
     """
     action, _, rest = (args_text or "").partition(":")
     action = action.lower()
+    option: str | None = None
     if action == "opt":
-        index, _, request_id = rest.partition(":")
-        return action, index or None, request_id or None
-    return action, None, rest or None
+        option, _, rest = rest.partition(":")
+    question: int | None = None
+    if tag := _QUESTION_TAG_RE.match(rest):
+        question, rest = int(tag[1]), rest[tag.end() :]
+    return AskTap(action, option or None, question, rest or None)
+
+
+def ask_tap_is_current(tap: AskTap, flow: AskQuestionState) -> bool:
+    """#1817: the tap answers the question *flow* is on. Without a number that
+    is only certain when there is one question."""
+    if tap.question is None:
+        return len(flow.questions) == 1
+    return tap.question == flow.current_index
+
+
+def record_ask_answer(flow: AskQuestionState, answer: str) -> bool:
+    """Answer *flow*'s current question and step on. True while more are left:
+    the caller shows the next one, then calls :func:`note_question_shown`."""
+    question = flow.questions[flow.current_index]
+    key = question.get("question", f"Question {flow.current_index + 1}")
+    flow.answers[key] = answer
+    flow.current_index += 1
+    flow.awaiting_text = False
+    flow.shown_at = None
+    return flow.current_index < len(flow.questions)
+
+
+def note_question_shown(flow: AskQuestionState) -> None:
+    flow.shown_at = time.monotonic()
+
+
+def question_just_shown(flow: AskQuestionState, within_s: float) -> bool:
+    """The question only just took the previous one's place, so a message
+    arriving now was written before it could be read (#1818)."""
+    if flow.current_index == 0:
+        return False
+    return flow.shown_at is None or time.monotonic() - flow.shown_at < within_s
 
 
 def ask_flow_for_callback(
@@ -256,7 +310,7 @@ def ask_flow_for_callback(
 ) -> AskQuestionState | None:
     """The flow an ``aq:`` tap answers: the one its callback data names
     (#1274; it must belong to the tapping chat, #715), else the chat's flow."""
-    _action, _index, request_id = parse_ask_callback(args_text)
+    request_id = parse_ask_callback(args_text).request_id
     if request_id is None:
         return get_ask_question_flow(channel_id=channel_id)
     flow = _ASK_QUESTION_FLOWS.get(request_id)
@@ -311,6 +365,39 @@ def _clip_question_card(text: str, budget: int) -> str:
     return "".join(result) + "…"
 
 
+# #1816: a question fits a card beside its header and footer.
+_QUESTION_CARD_UNITS = 3300
+_CUT_NOTE_UNITS = 110
+
+
+def _question_parts(flow: AskQuestionState) -> tuple[str, str, bool]:
+    """(prefix, text, whether the question itself had to be cut)."""
+    q = flow.questions[flow.current_index]
+    text = str(q.get("question", ""))
+    total = len(flow.questions)
+    prefix = (
+        f"❓ Question {flow.current_index + 1} of {total}: " if total > 1 else "❓ "
+    )
+    more = q.get("more") or []
+    count = q.get("more_count", len(more))
+    head, suffix = (f"\n+{count} more: ", " (type your answer)") if more else ("", "")
+    room = _QUESTION_CARD_UNITS - _question_card_units(f"{prefix}{head}{suffix}…")
+    cut = _question_card_units(text) > room
+    if cut:
+        shown = _clip_question_card(text, room - _CUT_NOTE_UNITS)
+        text = (
+            f"{shown}\n⚠️ Too long to show in full: {len(text) - len(shown) + 1} "
+            "characters are missing. Type your answer instead."
+        )
+    if more:
+        names = ", ".join(more) + (", …" if count > len(more) else "")
+        left = _QUESTION_CARD_UNITS - _question_card_units(
+            f"{prefix}{text}{head}{suffix}"
+        )
+        text += head + _clip_question_card(names, left) + suffix
+    return prefix, text, cut
+
+
 def format_question_message(
     flow: AskQuestionState, *, escape_html: bool = False
 ) -> str:
@@ -339,33 +426,7 @@ def format_question_message(
     quotation marks are legal in HTML text content — escaping them would
     surface a literal ``&quot;`` for a merely quoted question.
     """
-    q = flow.questions[flow.current_index]
-    question_text = q.get("question", "")
-    total = len(flow.questions)
-    prefix = (
-        f"❓ Question {flow.current_index + 1} of {total}: " if total > 1 else "❓ "
-    )
-    if more := q.get("more"):
-        count = q.get("more_count", len(more))
-        shown = ", ".join(more)
-        if count > len(more):
-            shown += ", …"
-        header = f"\n+{count} more: "
-        suffix = " (type your answer)"
-        if "more_count" in q:
-            if total > 1:
-                # Only Other routes a typed reply to the current question.
-                suffix = " (tap Other, then type your answer)"
-            # The Telegram continuation path sends this whole card directly.
-            # Reserve space for the notice before including the option labels.
-            limit = 3500
-            reserved = _question_card_units(prefix + header + suffix + "…")
-            question_text = _clip_question_card(question_text, limit - reserved)
-            available = limit - _question_card_units(
-                prefix + question_text + header + suffix
-            )
-            shown = _clip_question_card(shown, available)
-        question_text += header + shown + suffix
+    prefix, question_text, _cut = _question_parts(flow)
     if escape_html:
         question_text = html.escape(question_text, quote=False)
     return prefix + question_text
@@ -374,20 +435,21 @@ def format_question_message(
 def get_question_option_buttons(flow: AskQuestionState) -> list[list[dict[str, str]]]:
     """Build inline keyboard buttons for the current question's options."""
     q = flow.questions[flow.current_index]
-    options = q.get("options", [])
+    # #1816: no picking an answer to a question that isn't shown whole.
+    options = [] if _question_parts(flow)[2] else q.get("options", [])
+    # #1817: the question's number, so a tap can't answer the next one.
+    target = f"q{flow.current_index}:{flow.request_id}"
     buttons: list[list[dict[str, str]]] = []
     for i, opt in enumerate(options[:4]):
         label = option_label(opt, i)
         # #1274: the request id makes a tap name its own question; it fits
         # the 64-byte limit whenever ``claude_control:approve:ID`` does.
-        buttons.append(
-            [{"text": label, "callback_data": f"aq:opt:{i}:{flow.request_id}"}]
-        )
+        buttons.append([{"text": label, "callback_data": f"aq:opt:{i}:{target}"}])
     buttons.append(
         [
             {
                 "text": "Other (type reply)",
-                "callback_data": f"aq:other:{flow.request_id}",
+                "callback_data": f"aq:other:{target}",
             }
         ]
     )
