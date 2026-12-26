@@ -11,6 +11,7 @@
 
 ### fixes
 
+- **security(redaction):** PGPASSWORD= and MYSQL_PWD= values are masked in logs and on cards [#1816](https://github.com/littlebearapps/untether/issues/1816)
 - **fix(approvals):** an approval or question card always shows the whole request its buttons answer, however many steps come after it. Other steps make room first, and a request too long for one message says so and can't be approved [#1816](https://github.com/littlebearapps/untether/issues/1816) [#1823](https://github.com/littlebearapps/untether/issues/1823)
 - **fix(claude):** auto mode's approval cards say that auto mode is asking, and why, even when Claude Code sends no reason. Codex and Antigravity cards give a reason too, and the notification names the tool or the question [#1816](https://github.com/littlebearapps/untether/issues/1816)
 - **fix(codex):** an edit card with many files lists every file, deletions first. If they still don't fit, it offers Deny and Stop only [#1823](https://github.com/littlebearapps/untether/issues/1823)
@@ -21,7 +22,7 @@
 - **fix(approvals):** an edit card says when the edit replaces every match in the file (Claude and Antigravity), and a shortened line says how much is hidden [#1834](https://github.com/littlebearapps/untether/issues/1834)
 - **fix(approvals):** a quick second tap on Approve no longer also approves the next waiting request. Until you've had 2 seconds to see it, the tap only says there is a new request. The same goes for a request the agent withdraws as you tap [#1833](https://github.com/littlebearapps/untether/issues/1833)
 - **fix(questions):** on a card with several questions, a second tap or an old button no longer answers the next question [#1817](https://github.com/littlebearapps/untether/issues/1817)
-- **fix(questions):** a typed answer now answers the current question and moves on to the next, instead of dropping the rest. With questions from two runs in one chat, text typed after Other goes to that question, and a second quick message no longer answers the other one [#1818](https://github.com/littlebearapps/untether/issues/1818)
+- **fix(questions):** a typed answer now answers the current question and moves on to the next, instead of dropping the rest. With questions from two runs in one chat, text typed after Other goes to that question, and a second quick message no longer answers the other one. In a group it goes to the question that person tapped, a reply to a question's card answers that question, and the confirmation names it [#1818](https://github.com/littlebearapps/untether/issues/1818)
 - **fix(questions):** a question sent as its own message loses its buttons once it's answered or no longer needed [#1820](https://github.com/littlebearapps/untether/issues/1820)
 - **fix(questions):** /steer, /queue, a message starting with /<engine>, /<project> or @branch, and a reply to another conversation are no longer taken as the answer to an open question [#1827](https://github.com/littlebearapps/untether/issues/1827)
 - **fix(approvals):** when several approvals wait at once and you answer one, you get a new notification for the next if it is still waiting 5 seconds later. It used to wait silently [#1793](https://github.com/littlebearapps/untether/issues/1793)
