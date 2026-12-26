@@ -40,9 +40,15 @@ from .error_hints import codex_error_info_hint as _codex_error_info_hint
 from .error_hints import get_error_hint as _get_error_hint
 from .events import EventFactory
 from .interactive.buttons import CONTROL_CALLBACK_PREFIXES
+from .interactive.registry import _REQUEST_TO_SESSION
 from .live_sessions import live_backend, record_session_owner, wait_closing_exited
 from .logging import bind_run_context, get_logger
-from .markdown import _short_model_name, format_meta_line, render_event_cli
+from .markdown import (
+    _short_model_name,
+    first_line,
+    format_meta_line,
+    render_event_cli,
+)
 from .model import (
     TURN_COMPLETE_MARKER,
     ActionEvent,
@@ -55,6 +61,7 @@ from .model import (
 from .orphan_approvals import OrphanApprovalSurface
 from .presenter import Presenter
 from .progress import (
+    ActionState,
     ProgressState,
     ProgressTracker,
     close_open_actions,
@@ -91,7 +98,11 @@ from .transport import (
     message_kind,
 )
 from .utils import engine_argv
-from .utils.error_display import redact_error_secrets, redact_url_secrets
+from .utils.error_display import (
+    redact_error_secrets,
+    redact_marked_up_secrets,
+    redact_url_secrets,
+)
 
 logger = get_logger(__name__)
 
@@ -244,12 +255,68 @@ def advance_ask_action_model(
         detail.pop("inline_keyboard", None)
     else:
         detail["inline_keyboard"] = {"buttons": buttons}
-    return tracker.update_action(action_id, title=title, detail=detail)
+    if not tracker.update_action(action_id, title=title, detail=detail):
+        return False
+    if (card := _KEYBOARD_ACTIONS.get(request_id)) is not None:
+        # #1817: the card's buttons are the old question's until it repaints.
+        card[0]._bump_heartbeat()
+    return True
 
 
 def clear_ask_action_model(request_id: str) -> None:
     _ASK_ACTION_MODEL.pop(request_id, None)
     _ASK_ACTION_MODEL_TS.pop(request_id, None)
+
+
+# #1820: question messages sent after a typed answer (request id -> messages
+# and their HTML text), so their buttons go once that question is over.
+_QUESTION_MESSAGES: dict[str, list[tuple[Transport, MessageRef, str]]] = {}
+
+QUESTION_DONE = "✅ Answered"
+QUESTION_CLOSED = "⏹️ No longer needed"
+
+
+def note_question_message(
+    request_id: str, transport: Transport, ref: MessageRef, html_text: str
+) -> None:
+    _QUESTION_MESSAGES.setdefault(request_id, []).append((transport, ref, html_text))
+
+
+async def close_question_messages(
+    request_id: str, outcome: str, *, keep: MessageRef | None = None
+) -> None:
+    """Take the buttons off *request_id*'s own question messages (#1820).
+    ``keep``: the tapped message, which its handler edits itself."""
+    for transport, ref, text in _QUESTION_MESSAGES.pop(request_id, []):
+        if ref == keep:
+            note_question_message(request_id, transport, ref, text)
+            continue
+        try:
+            with message_kind("keyboard"):
+                await transport.edit(
+                    ref=ref,
+                    message=RenderedMessage(
+                        text=f"{text}\n\n{outcome}",
+                        extra={
+                            "parse_mode": "HTML",
+                            "reply_markup": {"inline_keyboard": []},
+                        },
+                    ),
+                    wait=False,
+                )
+        except Exception:  # noqa: BLE001 — a stale button is refused anyway
+            logger.debug("question_message.close_failed", exc_info=True)
+
+
+def asking_session_is(request_id: str, session_id: str) -> bool:
+    """#1827: *request_id* was asked in the engine session *session_id*. The
+    card's session first: Antigravity's registry key isn't the conversation."""
+    card = _KEYBOARD_ACTIONS.get(request_id)
+    resume = card[0].tracker.resume if card is not None else None
+    if resume is not None:
+        return resume.value == session_id
+    key = _REQUEST_TO_SESSION.get(request_id) or ""
+    return key.rpartition(":")[2] == session_id
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +346,9 @@ def retire_answered_keyboard(request_id: str) -> bool:
     if not detail or "inline_keyboard" not in detail:
         return False
     stripped = {k: v for k, v in detail.items() if k != "inline_keyboard"}
-    if not edits.tracker.update_action(action_id, detail=stripped):
+    # #1823: an answered request gives its room to the next one at once.
+    title = first_line(edits.tracker.action_title(action_id) or "")
+    if not edits.tracker.update_action(action_id, title=title, detail=stripped):
         return False
     edits._bump_heartbeat()
     logger.info(
@@ -3111,6 +3180,10 @@ class ProgressEdits:
         # #1319: which approval a push belongs to. Bumped once that approval
         # is answered or the run/turn ends, so a push landing later is stale.
         self._approval_notify_seq: int = 0
+        # #1793: whose buttons the card shows, to push again when it moves on.
+        self._approval_card_request_id: str | None = None
+        self._approval_moved_notify_delay_s: float = 5.0
+        self._run_loop_done = anyio.Event()
         # #920: the pending-approval stall reminder is owned like
         # ``_approval_notify_ref``: one visible copy (a refire replaces it),
         # deleted once its request resolves or the run/turn ends.
@@ -3258,6 +3331,7 @@ class ProgressEdits:
         async with anyio.create_task_group() as bg_tg:
             bg_tg.start_soon(_monitor)
             await self._run_loop(bg_tg)
+            self._run_loop_done.set()
             stall_scope.cancel()
 
     def _heartbeat_tick(self) -> None:
@@ -4880,6 +4954,7 @@ class ProgressEdits:
         try:
             await self.orphan_approvals.flush()
             self._feed_orphan_completions()
+            await self._delete_card_notes()
         except Exception:  # noqa: BLE001 - never break the render loop
             logger.debug("progress_edits.orphan_flush_failed", exc_info=True)
 
@@ -4895,6 +4970,8 @@ class ProgressEdits:
         else:
             await self.orphan_approvals.sync({s.request_id for s in snaps})
         self._feed_orphan_completions()
+        # A note is often sent after its card has gone: catch up here.
+        await self._delete_card_notes()
 
     def _ask_question_text(self, request_id: str | None) -> str | None:
         """#919: the outstanding question of a pending AskUserQuestion.
@@ -4915,10 +4992,15 @@ class ProgressEdits:
                 match = action_state.action
         if match is None:
             return None
-        title = _ASK_TITLE_PREFIX_RE.sub("", _trim_line(match.title or "", 400))
+        from .telegram.render import markdown_to_plain
+
+        # Sent as plain text; masked as sent, and before any cut.
+        title = redact_marked_up_secrets(markdown_to_plain(match.title or ""))
+        title = _ASK_TITLE_PREFIX_RE.sub("", _trim_line(title, 400))
         text = _trim_line(title, 80)
         if not text:
-            text = _trim_line(str(match.detail.get("ask_question") or ""), 80)
+            question = str(match.detail.get("ask_question") or "")
+            text = _trim_line(redact_marked_up_secrets(question), 80)
         return text or None
 
     def _pending_request_info(self) -> _PendingRequestInfo | None:
@@ -5445,6 +5527,13 @@ class ProgressEdits:
 
             pending_notify: str | None = None
             notify_seq = self._approval_notify_seq
+            card_moved = (
+                has_approval
+                and had_approval
+                and _kb_request_id is not None
+                and _kb_request_id != self._approval_card_request_id
+            )
+            self._approval_card_request_id = _kb_request_id if has_approval else None
             try:
                 # Send full outline as separate message(s) when approval buttons appear
                 if has_approval and not had_approval and not self._outline_sent:
@@ -5486,18 +5575,18 @@ class ProgressEdits:
                     if self._outline_just_resolved:
                         self._outline_just_resolved = False
                     else:
-                        # Contextual notification text
-                        notify_text = "Action required \u2014 approval needed"
-                        for a in state.actions:
-                            if not a.completed and a.action.detail.get("ask_question"):
-                                notify_text = question_notify_text(self.tracker.engine)
-                                break
-
                         # #1083: sent after this cycle's edit (below) has
                         # landed. The outbox sends a new message before a
                         # pending edit, so starting it here let the push
                         # arrive seconds before the buttons it points at.
-                        pending_notify = notify_text
+                        pending_notify = self._approval_notify_text(_a)
+                elif card_moved and _kb_request_id is not None:
+                    bg_tg.start_soon(
+                        self._notify_moved_approval,
+                        _kb_request_id,
+                        self._approval_notify_text(_a),
+                        notify_seq,
+                    )
                 elif had_approval and not has_approval:
                     ref_to_delete = self._approval_notify_ref
                     self._approval_notify_ref = None
@@ -5602,7 +5691,59 @@ class ProgressEdits:
 
             self.rendered_seq = seq_at_render
 
-    async def _send_approval_notify(self, text: str, seq: int) -> None:
+    def _approval_notify_text(self, shown: ActionState | None) -> str:
+        """#1816: the push names the request, secrets masked. Only the tool of
+        a Claude card: its parameters are already cut short there, so a key in
+        them could no longer be told from other text."""
+        from .telegram.render import markdown_to_plain
+
+        base = "Action required \u2014 approval needed"
+        name = ""
+        if shown is not None:
+            title, detail = shown.action.title or "", shown.action.detail
+            if detail.get("ask_question"):
+                base = question_notify_text(self.tracker.engine)
+                name = _ASK_TITLE_PREFIX_RE.sub("", title)
+            else:
+                name = first_line(title).partition(" - ")[2]
+                if name.startswith("tool: "):
+                    name = escape_markdown(str(detail.get("tool_name") or ""))
+        # The mask reads the text as sent, before any cut.
+        name = " ".join(markdown_to_plain(name).split())
+        name = redact_marked_up_secrets(name)
+        return f"{base}: {_trim_line(name, 100)}" if name.strip() else base
+
+    async def _notify_moved_approval(
+        self, request_id: str, text: str, seq: int
+    ) -> None:
+        """#1793: the card moved on to a request that was already waiting. Push
+        again, in place of the last push, unless it is answered first: no ping
+        while the user taps through several."""
+        with anyio.move_on_after(self._approval_moved_notify_delay_s):
+            await self._run_loop_done.wait()
+            return
+        if (
+            self._finalizing
+            or seq != self._approval_notify_seq
+            or request_id != self._approval_card_request_id
+        ):
+            return
+        snaps = self._control_snapshots()
+        if snaps is not None and request_id not in {s.request_id for s in snaps}:
+            return
+        logger.info(
+            "progress_edits.approval_moved_notify",
+            channel_id=self.channel_id,
+            request_id=request_id,
+        )
+        self._approval_notify_seq += 1  # #1319: a push still in flight is stale
+        await self._send_approval_notify(
+            text, self._approval_notify_seq, replace=self._approval_notify_ref
+        )
+
+    async def _send_approval_notify(
+        self, text: str, seq: int, *, replace: MessageRef | None = None
+    ) -> None:
         """The "Action required" push, a reply to the progress message.
 
         #1319: the push can land seconds later (group pacing), after its
@@ -5625,6 +5766,7 @@ class ProgressEdits:
                         notify=True,
                         reply_to=self.progress_ref,
                         thread_id=self.thread_id,
+                        replace=replace,
                     ),
                 )
                 if ref is None:
@@ -5732,6 +5874,9 @@ class ProgressEdits:
             if isinstance(_kb_rid, str) and _kb_rid:
                 _KEYBOARD_ACTIONS[_kb_rid] = (self, str(evt.action.id))
                 _KEYBOARD_ACTIONS_TS[_kb_rid] = time.monotonic()
+        if isinstance(evt, ActionEvent) and evt.phase == "completed":
+            # Withdrawn, timed out or cancelled: an answer has closed them.
+            await self._close_question_messages(str(evt.action.id))
         # #929: a keyboard action reaching the run-level edits after the run's
         # final was delivered (``_finalizing``) has no visible host — the
         # turn router took no turn for it (a background agent asking while
@@ -5947,8 +6092,45 @@ class ProgressEdits:
         if rid not in {snap.request_id for snap in snaps}:
             await self._retire_approval_reminder("superseded")
 
+    async def _close_question_messages(self, action_id: str | None = None) -> None:
+        """#1820: for the question of one card row, or all of this card's."""
+        for rid in list(_QUESTION_MESSAGES):
+            tracker, asked_by = _ASK_ACTION_MODEL.get(rid, (None, None))
+            if tracker is self.tracker and action_id in (None, asked_by):
+                await close_question_messages(rid, QUESTION_CLOSED)
+
+    async def _delete_card_notes(self, *, run_end: bool = False) -> None:
+        if self.orphan_approvals is not None:
+            for card in self.orphan_approvals.gone_card_ids():
+                await self.delete_notes(card, run_end=run_end)
+
+    async def delete_notes(self, anchor: MessageId, *, run_end: bool = False) -> None:
+        """Delete the notes button taps left under one message ("✅ Approved
+        permission request"). Until ``run_end``, "📋 Asked Claude Code to
+        outline the plan" stays while the plan's own buttons still edit it."""
+        from .telegram.commands.claude_control import _DISCUSS_FEEDBACK_REFS
+
+        key = (self.channel_id, anchor)
+        _EPHEMERAL_MSGS_TS.pop(key, None)  # #203: keep ts map in sync
+        for ref in _EPHEMERAL_MSGS.pop(key, []):
+            if not run_end and ref in _DISCUSS_FEEDBACK_REFS.values():
+                register_ephemeral_message(self.channel_id, anchor, ref)
+                continue
+            try:
+                with message_kind("ephemeral"):
+                    await self.transport.delete(ref=ref)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "ephemeral.delete.failed",
+                    chat_id=self.channel_id,
+                    message_id=ref.message_id,
+                    error=str(exc),
+                    error_type=exc.__class__.__name__,
+                )
+
     async def delete_ephemeral(self) -> None:
         """Delete any tracked ephemeral notification messages."""
+        await self._close_question_messages()
         self._approval_notify_seq += 1  # #1319: a push still in flight is stale
         if self._approval_notify_ref is not None:
             try:
@@ -5973,6 +6155,7 @@ class ProgressEdits:
         if self.run_level and self.orphan_approvals is not None:
             try:
                 await self.orphan_approvals.aclose("run_end")
+                await self._delete_card_notes(run_end=True)
             except Exception:  # noqa: BLE001
                 logger.debug("progress_edits.orphan_close_failed", exc_info=True)
         # Safety-net: delete any outline messages not already cleaned up
@@ -6001,21 +6184,7 @@ class ProgressEdits:
         self._outline_refs.clear()
         # Drain messages registered by callback handlers (e.g. approve/deny feedback).
         if self.progress_ref is not None:
-            key = (self.channel_id, self.progress_ref.message_id)
-            refs = _EPHEMERAL_MSGS.pop(key, [])
-            _EPHEMERAL_MSGS_TS.pop(key, None)  # #203: keep ts map in sync
-            for ref in refs:
-                try:
-                    with message_kind("ephemeral"):
-                        await self.transport.delete(ref=ref)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "ephemeral.delete.failed",
-                        chat_id=self.channel_id,
-                        message_id=ref.message_id,
-                        error=str(exc),
-                        error_type=exc.__class__.__name__,
-                    )
+            await self.delete_notes(self.progress_ref.message_id, run_end=True)
         # Note: unregister_progress() is called AFTER send_result_message()
         # in handle_message(), not here, to avoid an orphan window.
 
@@ -10060,6 +10229,10 @@ async def handle_message(
         if not _is_live_run():
             await _budget_stop_close()  # #896
             return
+        # #1794: the session may stay open for hours; off the event pull (#1468).
+        tg = turn_task_group["tg"]
+        if tg is not None:
+            tg.start_soon(_delete_first_turn_notes)
         # #991: the listener first — it never waits on Telegram, so a slow
         # file send below can't keep the session's notices gated.
         sid = completed.resume or run_outcome.resume
@@ -10157,6 +10330,11 @@ async def handle_message(
         # /cancel can't leave the turn's approval push or feedback behind.
         with anyio.move_on_after(60, shield=True):
             await turn_edits.delete_ephemeral()
+
+    async def _delete_first_turn_notes() -> None:
+        if edits.progress_ref is not None:
+            with anyio.move_on_after(60, shield=True):
+                await edits.delete_notes(edits.progress_ref.message_id)
 
     async def _discard_turn_progress(ctx: _TurnCtx) -> None:
         """#1015: delete a turn's progress message that no final will

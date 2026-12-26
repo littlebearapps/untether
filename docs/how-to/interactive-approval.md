@@ -27,7 +27,7 @@ A **background agent** can ask for approval after Claude has already replied —
 
 ## The approval buttons
 
-When a permission request arrives, you see a message with the tool name and a compact diff preview, plus buttons. When Claude Code says why it's asking (a hook, a permission rule or the auto-mode classifier), that reason follows on a `🪝` line ([#939](https://github.com/littlebearapps/untether/issues/939)):
+When a permission request arrives, you see a message with the tool name and a compact diff preview, plus buttons. When Claude Code says why it's asking (a hook, a permission rule or the auto-mode classifier), that reason follows on a `Reason:` line ([#939](https://github.com/littlebearapps/untether/issues/939)). In Claude Code's **auto** mode a card is always an exception, so it reads *Claude's auto mode needs your OK* and always gives a reason, even when Claude Code sends none ([#1816](https://github.com/littlebearapps/untether/issues/1816)):
 
 | Button | What it does |
 |--------|-------------|
@@ -38,12 +38,14 @@ When a permission request arrives, you see a message with the tool name and a co
 
 Buttons clear immediately when you tap them — no waiting for a spinner.
 
+The request the buttons answer is always on the card, however many steps come after it and whatever `max_actions` says. When space is short, other steps are shortened or left out first, oldest first, and the card says how many ([#1816](https://github.com/littlebearapps/untether/issues/1816)). A long command, diff or input is shortened, and the card says how much isn't shown. If the card runs out of room for the request itself, it says how much is missing and has no **Approve** button: deny it and ask for smaller steps ([#1823](https://github.com/littlebearapps/untether/issues/1823)).
+
 <img src="../assets/screenshots/approval-buttons-howto.jpg" alt="Approval message with Approve / Deny / Pause & Outline Plan buttons" width="360" loading="lazy" />
 
 <div markdown>
 
 !!! untether "Untether"
-    ▸ Permission Request [CanUseTool] - tool: Edit (file_path=src/main.py)
+    ▸ Claude needs your OK - tool: Edit (file_path=src/main.py)
 
     ```diff
     📝 src/main.py
@@ -70,7 +72,7 @@ For tools that modify files, the approval message includes a compact diff, shown
 
 Invisible characters that can reorder or hide text (bidi overrides and isolates, zero-width spaces) show as `\u202e` and the like inside these blocks, in the tool name and in the reason line, and count towards the cut.
 
-Long lines are cut at 60 characters, and a `…(N more added)` line says how much was left out. Before v0.36.0 the preview was rendered as Markdown, so an added `+ x` line could show up as a `- x` bullet; it is now a fenced block that keeps every line as written ([#855](https://github.com/littlebearapps/untether/issues/855)).
+Long lines are cut at 60 characters and say how many more there are, and a `…(N more added)` line says how many lines were left out. An edit that replaces every match in the file says so ([#1834](https://github.com/littlebearapps/untether/issues/1834)). Before v0.36.0 the preview was rendered as Markdown, so an added `+ x` line could show up as a `- x` bullet; it is now a fenced block that keeps every line as written ([#855](https://github.com/littlebearapps/untether/issues/855)).
 
 This lets you make informed approve/deny decisions without leaving Telegram.
 
@@ -79,7 +81,7 @@ You can toggle diff previews on or off via `/config` → **Diff preview**. With 
 Antigravity CLI has the same toggle for [Ask me](#antigravity-ask-me) once Untether's agy plugin is installed ([#1090](https://github.com/littlebearapps/untether/issues/1090)). It only changes Ask me's cards: **on** makes edits inside the project ask too, with the diff; **off** leaves the diff off (an edit card still names the file, and a shell command always shows).
 
 !!! untether "Untether"
-    ▸ Permission Request [CanUseTool] - tool: Edit (file_path=src/main.py)
+    ▸ Claude needs your OK - tool: Edit (file_path=src/main.py)
 
     ```diff
     📝 src/main.py
@@ -99,7 +101,17 @@ When Claude Code calls `AskUserQuestion`, Untether renders the question with int
 
 - **Option buttons** — one per row, up to four. Tap any option to answer instantly. Claude Code receives your choice and continues.
 - **"Other (type reply)"** — tap this to type a custom answer. Send your reply as a regular message and Untether routes it back to Claude Code.
-- **Multi-question flows** — if Claude Code asks multiple questions, they appear one at a time (e.g. "1 of 3"). Answer each to step through the sequence.
+- **Multi-question flows** — if Claude Code asks multiple questions, they appear one at a time (e.g. "1 of 3"). Tap or type an answer to each; a typed message answers the question on screen and the next one follows ([#1818](https://github.com/littlebearapps/untether/issues/1818)). If the next question has only just appeared, in the same request or another one, a typed message isn't taken as its answer: you're asked to read it and send it again. A button from an earlier question does nothing ([#1817](https://github.com/littlebearapps/untether/issues/1817)).
+
+A plain message always counts as the answer while a question is open. These don't, and run as a new prompt instead ([#1827](https://github.com/littlebearapps/untether/issues/1827)):
+
+- `/steer <text>` and `/queue <text>`: queued until the question is answered
+- a message that starts with a directive, such as `/codex fix the tests` or `@feature/x fix the tests`
+- a reply to a message from another conversation (with `show_resume_line = false`, only while that conversation is still running)
+
+After you tap **Other (type reply)**, whatever you type next is the answer to that question, even if it looks like a directive or another question is waiting.
+
+A question too long for one Telegram message says so and has no option buttons: type your answer.
 
 Toggle ask mode on or off via `/config` → Ask mode. When off, questions are auto-denied and Claude Code proceeds with defaults.
 
@@ -136,6 +148,8 @@ Each request can be answered once. A second tap (yours or someone else's in a gr
 
 Once you answer, the message can shrink to just its **cancel** button, right where Approve was. So for 2 seconds after you tap an approval, question or plan button, and again for 2 seconds once those buttons have gone, a tap on cancel on that same message doesn't stop the run; a popup says so. In a busy group the buttons can take a few seconds to go. The same goes for the run's progress message when you tap a button under its plan outline. Tap cancel again if you meant it. A typed `/cancel` always works at once ([#1738](https://github.com/littlebearapps/untether/issues/1738)).
 
+The same 2 seconds protect the next request. When several are waiting, or a question card has more than one question, the buttons move on as soon as you answer, so a quick second tap could answer something you haven't read. That tap does nothing except show *That's a new request: check it, then tap again* ([#1833](https://github.com/littlebearapps/untether/issues/1833)). It's the same when the buttons change by themselves, for example because the agent withdrew its request.
+
 Buttons only work in the chat they were posted in: a forged approval sent from another chat reads as expired and changes nothing ([#388](https://github.com/littlebearapps/untether/issues/388)).
 
 An unanswered request waits for you: Claude Code has no deadline on it, and Untether no longer denies it after 5 minutes ([#844](https://github.com/littlebearapps/untether/issues/844)). You get reminders while it waits, and the session closes at its 4-hour cap.
@@ -146,11 +160,13 @@ In a chat with several allowed users, any of them can answer any request by defa
 
 ## Push notifications
 
-When approval buttons appear, Untether sends a separate notification message so you don't miss it — even if your phone is locked or you're in another app.
+When approval buttons appear, Untether sends a separate notification message so you don't miss it — even if your phone is locked or you're in another app. It names the tool, or the start of the question, with keys and tokens masked ([#1816](https://github.com/littlebearapps/untether/issues/1816)).
+
+When several requests are waiting, answering one moves the buttons on to the next. If that one is still unanswered about 5 seconds later, a new notification replaces the old one, so you get no extra pings while you tap through several in a row ([#1793](https://github.com/littlebearapps/untether/issues/1793)).
 
 ## Ephemeral cleanup
 
-Approval-related messages (notifications, button messages) are automatically deleted when the run finishes, keeping your chat clean.
+Approval-related messages (notifications, button messages) are automatically deleted when the run finishes, keeping your chat clean. In a live session each turn's go at its own final answer, and the notes on a background agent's request go within about a minute of your answer ([#1794](https://github.com/littlebearapps/untether/issues/1794)).
 
 ## Auto-approve configuration
 
@@ -284,6 +300,7 @@ The card reads like Claude's:
     ▸ Permission Request [agy] - shell command
     $ `npm test`
     in packages/api · moves to the background after 5 s if still running
+    Reason: Ask me checks with you before anything not on its safe list.
     agy says: Run the test suite
 
 <div class="tg-buttons">

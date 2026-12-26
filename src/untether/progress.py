@@ -213,6 +213,10 @@ class ProgressTracker:
         existing = self._actions.get(action_id)
         return None if existing is None else existing.action.detail
 
+    def action_title(self, action_id: str) -> str | None:
+        existing = self._actions.get(action_id)
+        return None if existing is None else existing.action.title
+
     def update_action(
         self,
         action_id: str,

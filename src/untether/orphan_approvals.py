@@ -31,10 +31,17 @@ from typing import Any
 import anyio
 
 from .background_status import escape_markdown
-from .interactive.buttons import approval_keyboard
+from .interactive.buttons import approval_keyboard, without_approval
+from .interactive.preview import reason_line
+from .interactive.questions import (
+    format_question_message,
+    get_ask_question_flow_by_id,
+    get_question_option_buttons,
+)
 from .logging import get_logger
-from .markdown import HARD_BREAK
+from .markdown import HARD_BREAK, fit_request, hard_breaks
 from .transport import (
+    MessageId,
     MessageRef,
     RenderedMessage,
     SendOptions,
@@ -51,6 +58,8 @@ __all__ = [
 ]
 
 _RETIRED_TEXT = "✅ No longer waiting."
+# #1823: room for the title beside the header, label and reason lines.
+_TITLE_UNITS = 3000
 
 
 def synth_keyboard(request_id: str) -> list[list[dict[str, str]]]:
@@ -89,10 +98,10 @@ def render_surface_markdown(
         head_lines.append(f"🤖 {escape_markdown(label)}")
     blocks = [HARD_BREAK.join(head_lines)]
     if title.strip():
-        blocks.append(title.strip())
+        blocks.append(hard_breaks(title.strip()))
     tail_lines: list[str] = []
     # #939: an in-turn action title already carries the reason line.
-    if reason and (line := f"🪝 {escape_markdown(reason)}") not in title:
+    if reason and (line := reason_line(reason)) not in title:
         tail_lines.append(line)
     if mins is None:
         tail_lines.append(
@@ -177,6 +186,7 @@ class OrphanApprovalSurface:
         self._lock = anyio.Lock()
         self._retired_actions: list[tuple[str, str]] = []
         self._closed = False
+        self._card_ids: list[MessageId] = []
         self.sent_total = 0
 
     # ── state queries (sync, no I/O) ────────────────────────────────────
@@ -205,6 +215,12 @@ class OrphanApprovalSurface:
             if entry.ref is not None and entry.retire_reason is None:
                 found |= _callbacks_of(entry.buttons)
         return frozenset(found)
+
+    def gone_card_ids(self) -> list[MessageId]:
+        """#1794: cards already answered, withdrawn or re-posted; the notes
+        that taps left under them can go too."""
+        shown = {e.ref.message_id for e in self._entries.values() if e.ref is not None}
+        return [card for card in self._card_ids if card not in shown]
 
     def drain_retired_actions(self) -> list[tuple[str, str]]:
         """``(action_id, reason)`` of retired entries since the last call, so
@@ -364,8 +380,14 @@ class OrphanApprovalSurface:
             label = self._label_for(entry.agent_id)
         except Exception:  # noqa: BLE001 - cosmetic
             logger.debug("approval_surface.label_failed", exc_info=True)
+        if (flow := get_ask_question_flow_by_id(entry.request_id)) is not None:
+            # A re-post shows the question being asked now, not the first one.
+            entry.title = format_question_message(flow)
+            entry.buttons = get_question_option_buttons(flow)
+        title, cut = fit_request(entry.title, _TITLE_UNITS)
+        buttons = without_approval(entry.buttons) if cut else entry.buttons
         md = render_surface_markdown(
-            entry.title,
+            title,
             label=label,
             reason=entry.reason,
             agent=entry.agent_id is not None,
@@ -376,7 +398,7 @@ class OrphanApprovalSurface:
             text=text,
             extra={
                 "entities": entities,
-                "reply_markup": {"inline_keyboard": entry.buttons},
+                "reply_markup": {"inline_keyboard": buttons},
             },
         )
         anchor = None
@@ -402,6 +424,7 @@ class OrphanApprovalSurface:
             # Keep the previous copy (and the queued state) for the next tick.
             return
         entry.ref = ref
+        self._card_ids.append(ref.message_id)
         entry.needs_send = False
         entry.sent_at = now
         if entry.first_sent_at is None:

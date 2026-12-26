@@ -55,6 +55,7 @@ from typing import Any
 
 from ..background_status import escape_markdown
 from ..interactive import format_diff_preview
+from ..interactive.preview import reason_line
 from ..settings import DEFAULT_DENY_GLOBS
 from ..utils.paths import relativize_path
 
@@ -1296,13 +1297,22 @@ def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
                     "file_path": target if n == 0 else "",
                     "old_string": str(chunk.get(old) or ""),
                     "new_string": str(chunk.get(new) or ""),
+                    # Top-level, ``_other_args`` already shows it.
+                    "replace_all": chunk is not args
+                    and _truthy(chunk.get("AllowMultiple")),
                 },
             )
             for n, chunk in enumerate(chunks[:_MULTI_CHUNKS_SHOWN])
         ]
         more = len(chunks) - _MULTI_CHUNKS_SHOWN
         if more > 0:
-            blocks.append(f"…{more} more chunk{'s' if more > 1 else ''}")
+            every = sum(
+                _truthy(c.get("AllowMultiple")) for c in chunks[_MULTI_CHUNKS_SHOWN:]
+            )
+            blocks.append(
+                f"…{more} more chunk{'s' if more > 1 else ''}"
+                + (f" ({every} replacing every match)" if every else "")
+            )
         return "\n".join(b for b in blocks if b)
     if tool in ("write_to_file", "write_file"):
         content = args.get("CodeContent" if tool == "write_to_file" else "Content")
@@ -1364,6 +1374,8 @@ def _subagents_preview(args: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_WHY_ASK = "Ask me checks with you before anything not on its safe list."
+_WHY_PREVIEW = "Diff preview is on, so every edit asks first."
 _WHY_NOTE = {
     "outside": "outside this project",
     "protected": "a protected file in this project",
@@ -1389,14 +1401,19 @@ def card_title(
     escaped, after the arguments, labelled as agy's words."""
     head = f"Permission Request [agy] - {tool_label(tool, _display(args))}"
     note = _WHY_NOTE.get(verdict.why)
+    # #1816: every card says why.
+    reason: str | None = _WHY_PREVIEW if verdict.why == "preview" else _WHY_ASK
     if note is not None and (tool in EDIT_TOOLS or tool in READ_TOOLS):
         # #1083: a read that asks says why too (outside the project, agy's
         # workspace isn't the project, or paths Untether can't check).
         head += f" ({note})"
+        reason = None
     lines = [head]
     body = preview(tool, args, root=root, diff=diff)
     if body:
         lines.append(body)
+    if reason:
+        lines.append(reason_line(reason))
     if child_role:
         lines.append(f"from subagent: {escape_markdown(_short(child_role, 60))}")
     elif foreign:

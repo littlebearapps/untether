@@ -15,6 +15,7 @@ Mirrors the path/URL regex approach already used by
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from ..logging import URL_USERINFO_RE, redact_secrets
 
@@ -111,6 +112,42 @@ def redact_error_secrets(text: str) -> str:
     # A URL parameter ``redact_url_secrets`` already masked keeps its marker,
     # but only when the marker is the whole value (``key=abc[REDACTED`` is not).
     return redact_secrets(redact_url_secrets(text), marker=_SECRET_MARKER)
+
+
+# #1816: Markdown that hides a secret from the patterns: between its name and
+# its value (``**token:** x``, ``API\_KEY=x``), then anywhere in the name.
+_SEPARATOR_MARKUP_RE = re.compile(
+    r"[*`~_]+(?=\s*[:=])|(?<=[:=])[*`~_]+(?=\s)|\\(?=[!-/:-@\[-`{-~])"
+)
+_LONG_TOKEN_RE = re.compile(r"\S{16,}")
+
+
+# ``markdown.visible_controls`` writes a zero-width space as ``\u200b``.
+_SHOWN_CONTROL_RE = re.compile(r"\\u[0-9a-f]{4}")
+
+
+def _without_markup(text: str) -> str:
+    text = _SEPARATOR_MARKUP_RE.sub("", _SHOWN_CONTROL_RE.sub("", text))
+    return "".join(
+        ch for ch in text if ch not in "*`~\\" and unicodedata.category(ch) != "Cf"
+    )
+
+
+def redact_marked_up_secrets(text: str) -> str:
+    """``redact_error_secrets`` for free text that may hold Markdown. The
+    markup goes before the mask, not after: masked first, ``**token:** x``
+    reads ``**token:[secret] x``, and a key with a ``*`` in it is masked only up
+    to there. It is dropped only when a secret was behind it."""
+    masked = redact_error_secrets(text)
+    found = redact_error_secrets(_without_markup(text))
+    if found == _without_markup(masked):
+        return masked
+    names = redact_error_secrets(_SEPARATOR_MARKUP_RE.sub("", text))
+    if found != _without_markup(names):
+        # Taking markup out can also join a key to the word before it, where
+        # the patterns miss it: with the two readings apart, no long run stays.
+        found = _LONG_TOKEN_RE.sub(_SECRET_MARKER, found)
+    return found
 
 
 # #1151: an engine's own error text (OpenCode ``error`` event, Codex

@@ -5,8 +5,9 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -14,7 +15,14 @@ import structlog.testing
 
 from tests.factories import action_completed, action_started
 from untether.markdown import MarkdownParts, MarkdownPresenter
-from untether.model import CompletedEvent, ResumeToken, StartedEvent, UntetherEvent
+from untether.model import (
+    Action,
+    ActionEvent,
+    CompletedEvent,
+    ResumeToken,
+    StartedEvent,
+    UntetherEvent,
+)
 from untether.progress import ProgressTracker
 from untether.runner_bridge import (
     _EPHEMERAL_MSGS,
@@ -1323,6 +1331,120 @@ async def test_1319_late_push_leaves_the_next_approvals_push_alone(
         edits.signal_send.close()
 
 
+class _Overlap1793:
+    """Two approvals waiting at once on one card (oldest first)."""
+
+    def __init__(self) -> None:
+        from untether.telegram.bridge import TelegramPresenter
+
+        self.transport = FakeTransport()
+        self.edits = _make_edits(
+            self.transport, cast(Any, TelegramPresenter()), engine="claude"
+        )
+        self.edits._approval_moved_notify_delay_s = 0.02
+        self.pending: list[str] = []
+        self.edits.stream = SimpleNamespace(
+            engine_state=SimpleNamespace(
+                control_request_snapshot=lambda: [
+                    SimpleNamespace(request_id=rid) for rid in self.pending
+                ]
+            )
+        )
+
+    async def ask(self, rid: str, **detail: Any) -> None:
+        self.pending.append(rid)
+        await self._event(rid, "started", detail)
+
+    async def answer(self, rid: str) -> None:
+        self.pending.remove(rid)
+        await self._event(rid, "completed", {})
+
+    async def _event(self, rid: str, phase: Any, detail: dict[str, Any]) -> None:
+        keyboard = {"buttons": [[{"text": "Approve", "callback_data": f"a:{rid}"}]]}
+        await self.edits.on_event(
+            ActionEvent(
+                engine=self.edits.tracker.engine,
+                action=Action(
+                    id=rid,
+                    kind="warning",
+                    title=rid,
+                    detail={"request_id": rid, "inline_keyboard": keyboard, **detail}
+                    if phase == "started"
+                    else {"request_id": rid},
+                ),
+                phase=phase,
+                ok=True if phase == "completed" else None,
+            )
+        )
+        await _settle_1319()
+
+    def pushes(self) -> list[str]:
+        return [c["message"].text for c in self.transport.send_calls]
+
+
+@pytest.mark.anyio
+async def test_1793_push_again_when_the_card_moves_to_the_next_request() -> None:
+    chat = _Overlap1793()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(chat.edits.run)
+        await chat.ask("A")
+        await chat.ask("B", ask_question="Which one?")
+        assert len(chat.pushes()) == 1  # the card still shows A
+        await chat.answer("A")
+        assert len(chat.pushes()) == 1  # not straight away
+        await anyio.sleep(0.1)
+        assert chat.pushes() == [
+            "Action required \u2014 approval needed",
+            "Question from Claude Code: B",
+        ]
+        first, second = chat.transport.send_calls
+        assert second["options"].notify is True
+        assert second["options"].replace == first["ref"]  # one push at a time
+        assert chat.edits._approval_notify_ref == second["ref"]
+        await chat.answer("B")
+        assert chat.transport.delete_calls[-1] == second["ref"]
+        await anyio.sleep(0.05)
+        assert len(chat.pushes()) == 2
+        chat.edits.signal_send.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("how", ["answered", "tapped", "run_end"])
+async def test_1793_no_push_for_a_request_answered_within_the_wait(how: str) -> None:
+    """Tapping through several in a row stays quiet."""
+    chat = _Overlap1793()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(chat.edits.run)
+        await chat.ask("A")
+        await chat.ask("B")
+        await chat.ask("C")
+        await chat.answer("A")
+        if how == "answered":  # the card is on C by then, and that is answered too
+            await chat.answer("B")
+            await chat.answer("C")
+        elif how == "tapped":  # answered, the card not repainted yet
+            chat.pending.clear()
+        else:
+            await chat.edits.stop_repaints()
+        await anyio.sleep(0.1)
+        assert len(chat.pushes()) == 1
+        chat.edits.signal_send.close()
+
+
+@pytest.mark.anyio
+async def test_1793_waiting_push_never_holds_up_the_end_of_the_loop() -> None:
+    chat = _Overlap1793()
+    chat.edits._approval_moved_notify_delay_s = 60
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(chat.edits.run)
+            await chat.ask("A")
+            await chat.ask("B")
+            await chat.answer("A")
+            chat.edits.signal_send.close()
+    assert len(chat.pushes()) == 1
+
+
 @pytest.mark.anyio
 async def test_1319_push_in_flight_at_run_end_is_deleted(
     tmp_path, monkeypatch: pytest.MonkeyPatch
@@ -1389,8 +1511,8 @@ async def test_1319_no_push_once_the_run_has_ended() -> None:
 @pytest.mark.parametrize(
     ("engine", "expected"),
     [
-        ("claude", "Question from Claude Code"),
-        ("antigravity", "Question from Antigravity"),
+        ("claude", "Question from Claude Code: Which file?"),
+        ("antigravity", "Question from Antigravity: Which file?"),
     ],
 )
 async def test_progress_edits_question_push_names_the_engine(
@@ -1407,7 +1529,7 @@ async def test_progress_edits_question_push_names_the_engine(
         EventFactory(engine).action_started(
             action_id="q1",
             kind="tool",
-            title="Question",
+            title="❓ Which file?",
             detail={"ask_question": "Which file?", "inline_keyboard": [[]]},
         )
     )
@@ -14511,6 +14633,57 @@ async def _900_drive(
 
 
 @pytest.mark.anyio
+async def test_1794_first_turns_notes_go_at_its_final() -> None:
+    """A live session's first turn cleans up at its final, as later turns do,
+    not when the session closes; and never inside the event pull (#1468)."""
+    note = MessageRef(channel_id=123, message_id=9003)
+    held = anyio.Event()
+
+    class _Transport(FakeTransport):
+        async def delete(self, *, ref: MessageRef) -> bool:
+            if ref == note:
+                await held.wait()  # chat pacing
+            return await super().delete(ref=ref)
+
+    transport = _Transport()
+    resumed = anyio.Event()
+
+    class _LiveRunner(_LiveErrorThenAnswerRunner):
+        async def run(self, prompt, resume):
+            async for evt in super().run(prompt, resume):
+                if isinstance(evt, CompletedEvent):
+                    evt = replace(evt, ok=True, answer="FIRST", error=None)
+                    card = transport.send_calls[0]["ref"]
+                    register_ephemeral_message(123, card.message_id, note)
+                yield evt
+
+    runner = _LiveRunner(hang=anyio.Event())
+    runner.after_result = resumed.set
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=False
+    )
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+
+            async def _run() -> None:
+                await handle_message(
+                    cfg,
+                    runner=runner,
+                    incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+                    resume_token=None,
+                )
+
+            tg.start_soon(_run)
+            await resumed.wait()  # with the delete still held
+            assert note not in transport.delete_calls
+            held.set()
+            while note not in transport.delete_calls:
+                await anyio.sleep(0.01)
+            assert not runner.hang.is_set()  # the session is still open
+            runner.hang.set()
+
+
+@pytest.mark.anyio
 async def test_900_live_error_result_is_delivered_early_and_once() -> None:
     runner = _LiveErrorThenAnswerRunner(hang=anyio.Event())
     transport, early, logs = await _900_drive(runner)
@@ -15730,7 +15903,7 @@ async def test_929_live_idle_approval_surfaced() -> None:
     (sent,) = _surface_sends_929(transport)
     assert sent["message"].extra["reply_markup"] == {"inline_keyboard": _CB_929}
     assert sent["options"].notify is True
-    assert "🪝 R20 test hook: confirm this command" in sent["message"].text
+    assert "Reason: R20 test hook: confirm this command" in sent["message"].text
     assert transport.edit_calls == []  # no progress repaint
     (log,) = [e for e in logs if e.get("event") == "approval_surface.sent"]
     assert log["source"] == "event" and log["agent_id"] == "a1c1"
@@ -15841,7 +16014,7 @@ async def test_1251_rescue_of_followup_turn_request_keeps_agent_and_reason() -> 
     text = sent["message"].text
     assert "A background agent needs your approval" in text
     assert "🤖 Probe agent" in text
-    assert "🪝 outside cwd" in text
+    assert "Reason: outside cwd" in text
 
 
 def test_929_rescue_not_before_grace() -> None:
@@ -15923,6 +16096,50 @@ async def test_929_cancel_completion_retires_immediately() -> None:
     await edits._flush_orphans()
     assert sent["ref"] in transport.delete_calls
     assert edits.orphan_approvals.request_ids() == frozenset()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("late", [False, True])
+async def test_1794_notes_under_an_answered_card_are_deleted(late: bool) -> None:
+    """The "✅ Approved" note goes once its card has, also when it is sent
+    only after that; a card still waiting keeps its notes."""
+    edits, transport, _, holder = _edits_929(snaps=[_snap_919("r-1")])
+    await edits.on_event(_kb_action_929())
+    await edits._flush_orphans()
+    (sent,) = _surface_sends_929(transport)
+    note = MessageRef(channel_id=123, message_id=9001)
+    if not late:
+        register_ephemeral_message(123, sent["ref"].message_id, note)
+        await edits._sync_orphan_approvals()
+        assert note not in transport.delete_calls
+    holder["snaps"] = []
+    await edits._sync_orphan_approvals()
+    assert sent["ref"] in transport.delete_calls
+    if late:
+        register_ephemeral_message(123, sent["ref"].message_id, note)
+        await edits._sync_orphan_approvals()  # the next heartbeat
+    assert transport.delete_calls.count(note) == 1
+
+
+@pytest.mark.anyio
+async def test_1794_outline_note_stays_while_the_plan_buttons_edit_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from untether.telegram.commands import claude_control
+
+    note = MessageRef(channel_id=123, message_id=9002)
+    monkeypatch.setitem(claude_control._DISCUSS_FEEDBACK_REFS, "s", note)
+    edits, transport, _, holder = _edits_929(snaps=[_snap_919("r-1")])
+    await edits.on_event(_kb_action_929())
+    await edits._flush_orphans()
+    (sent,) = _surface_sends_929(transport)
+    register_ephemeral_message(123, sent["ref"].message_id, note)
+    holder["snaps"] = []
+    await edits._sync_orphan_approvals()
+    assert sent["ref"] in transport.delete_calls
+    assert note not in transport.delete_calls
+    await edits.delete_ephemeral()  # the run is over
+    assert transport.delete_calls.count(note) == 1
 
 
 @pytest.mark.anyio

@@ -267,13 +267,14 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-bash-1",
        "request_type": "CanUseTool",
        "tool_name": "Bash"
       },
       "id": "claude.control.1",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: Bash (command=`touch notes.txt`)\n$ `touch notes.txt`"
+      "title": "Claude needs your OK - tool: Bash (command=`touch notes.txt`)\n$ `touch notes.txt`"
      },
      "phase": "started",
      "type": "action"
@@ -342,9 +343,9 @@
     {
      "entities": [
       "code@34+15",
-      "code@106+15",
-      "code@125+15",
-      "code@175+32"
+      "code@95+15",
+      "code@114+15",
+      "code@164+32"
      ],
      "id": 1,
      "keyboard": [
@@ -357,7 +358,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Permission Request [CanUseTool] - tool: Bash (command=touch notes.txt) $ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Claude needs your OK - tool: Bash (command=touch notes.txt)\n$ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "chat": 123,
@@ -365,7 +366,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Action required — approval needed"
+     "text": "Action required — approval needed: Bash"
     }
    ]
   },
@@ -456,9 +457,8 @@
     {
      "entities": [
       "code@34+15",
-      "code@106+15",
-      "code@125+15",
-      "code@175+32"
+      "code@95+15",
+      "code@146+32"
      ],
      "id": 1,
      "keyboard": [
@@ -467,7 +467,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Permission Request [CanUseTool] - tool: Bash (command=touch notes.txt) $ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Claude needs your OK - tool: Bash (command=touch notes.txt)\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 2,
@@ -630,13 +630,14 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-write-1",
        "request_type": "CanUseTool",
        "tool_name": "Write"
       },
       "id": "claude.control.2",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: Write (file_path=`/work/project/notes.txt`)\n```diff\n📝 /work/project/notes.txt\n+ first line\n+ second line\n```"
+      "title": "Claude needs your OK - tool: Write (file_path=`/work/project/notes.txt`)\n```diff\n📝 /work/project/notes.txt\n+ first line\n+ second line\n```"
      },
      "phase": "started",
      "type": "action"
@@ -707,10 +708,10 @@
      "entities": [
       "code@34+15",
       "code@88+23",
-      "code@171+23",
-      "code@197+54",
-      "pre@197+54",
-      "code@285+32"
+      "code@160+23",
+      "code@186+54",
+      "pre@186+54",
+      "code@274+32"
      ],
      "id": 1,
      "keyboard": [
@@ -723,7 +724,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 4\n\n✓ touch notes.txt\n✓ Permission resolved\n▸ files: update /work/project/notes.txt\n▸ Permission Request [CanUseTool] - tool: Write (file_path=/work/project/notes.txt)\n\n📝 /work/project/notes.txt\n+ first line\n+ second line\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 4\n\n✓ touch notes.txt\n✓ Permission resolved\n▸ files: update /work/project/notes.txt\n▸ Claude needs your OK - tool: Write (file_path=/work/project/notes.txt)\n\n📝 /work/project/notes.txt\n+ first line\n+ second line\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "chat": 123,
@@ -731,7 +732,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Action required — approval needed"
+     "text": "Action required — approval needed: Write"
     }
    ]
   },
@@ -800,10 +801,8 @@
      "entities": [
       "code@34+15",
       "code@88+23",
-      "code@171+23",
-      "code@197+54",
-      "pre@197+54",
-      "code@285+32"
+      "code@160+23",
+      "code@219+32"
      ],
      "id": 1,
      "keyboard": [
@@ -812,7 +811,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 4\n\n✓ touch notes.txt\n✓ Permission resolved\n▸ files: update /work/project/notes.txt\n▸ Permission Request [CanUseTool] - tool: Write (file_path=/work/project/notes.txt)\n\n📝 /work/project/notes.txt\n+ first line\n+ second line\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 4\n\n✓ touch notes.txt\n✓ Permission resolved\n▸ files: update /work/project/notes.txt\n▸ Claude needs your OK - tool: Write (file_path=/work/project/notes.txt)\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 5,
@@ -1026,6 +1025,18 @@
    "step": "emit:result/success",
    "telegram": [
     {
+     "id": 4,
+     "op": "delete"
+    },
+    {
+     "id": 6,
+     "op": "delete"
+    },
+    {
+     "id": 7,
+     "op": "delete"
+    },
+    {
      "chat": 123,
      "entities": [
       "code@153+32"
@@ -1091,21 +1102,7 @@
      "golden-session-1": "<removed>"
     }
    },
-   "step": "do:exit rc=0",
-   "telegram": [
-    {
-     "id": 4,
-     "op": "delete"
-    },
-    {
-     "id": 6,
-     "op": "delete"
-    },
-    {
-     "id": 7,
-     "op": "delete"
-    }
-   ]
+   "step": "do:exit rc=0"
   },
   {
    "step": "end"

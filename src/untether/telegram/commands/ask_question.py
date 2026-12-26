@@ -9,6 +9,7 @@ from ...logging import get_logger
 from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 
 if TYPE_CHECKING:
+    from ...interactive.questions import AskTap
     from ...runners.claude import AskQuestionState
 
 logger = get_logger(__name__)
@@ -22,6 +23,21 @@ _EARLY_TOASTS: dict[str, str] = {
 _ALREADY_ANSWERED_TOAST = "Already answered"
 # #684: shown when the CLI withdrew the question (control_cancel_request).
 _NO_LONGER_NEEDED_TOAST = "No longer needed"
+
+
+ALL_ANSWERED = "✅ All questions answered"
+
+ANSWERS_NOT_SENT = (
+    "\N{CROSS MARK} Failed to send answers \N{EM DASH} the session may have ended."
+    " Send your answer as a normal message."
+)
+
+# #1817: a button from before an upgrade doesn't say which question it answers.
+_OLD_BUTTON_TOAST = "Out-of-date button: type your answer instead"
+
+
+def _stale_toast(tap: AskTap) -> str:
+    return _OLD_BUTTON_TOAST if tap.question is None else _ALREADY_ANSWERED_TOAST
 
 
 def _resolved_toast(outcome: str) -> str:
@@ -50,27 +66,82 @@ async def send_next_ask_question_message(
     expects a ``str``, causing a ``TypeError`` and crashing the whole
     Untether process.
     """
+    from ...interactive.questions import note_question_shown
+    from ...runner_bridge import note_question_message
     from ...runners.claude import format_question_message, get_question_option_buttons
 
     # #713: this message is sent with parse_mode="HTML", so the agent-authored
     # question text must be escaped or a stray `<svg>` fails the whole send.
     msg_text = format_question_message(flow, escape_html=True)
     buttons = get_question_option_buttons(flow)
-    await transport.send(
-        channel_id=chat_id,
-        message=RenderedMessage(
-            text=msg_text,
-            extra={
-                "parse_mode": "HTML",
-                "reply_markup": {"inline_keyboard": buttons},
-            },
-        ),
-        options=SendOptions(
-            reply_to=MessageRef(channel_id=chat_id, message_id=user_msg_id),
-            notify=notify,
-            thread_id=thread_id,
-        ),
+    try:
+        ref = await transport.send(
+            channel_id=chat_id,
+            message=RenderedMessage(
+                text=msg_text,
+                extra={
+                    "parse_mode": "HTML",
+                    "reply_markup": {"inline_keyboard": buttons},
+                },
+            ),
+            options=SendOptions(
+                reply_to=MessageRef(channel_id=chat_id, message_id=user_msg_id),
+                notify=notify,
+                thread_id=thread_id,
+            ),
+        )
+    finally:
+        note_question_shown(flow)
+    if ref is not None:
+        note_question_message(flow.request_id, transport, ref, msg_text)
+
+
+async def take_typed_answer(
+    transport: Transport,
+    *,
+    chat_id: int,
+    user_msg_id: int,
+    thread_id: int | None,
+    flow: AskQuestionState,
+    text: str,
+) -> bool | None:
+    """#1818: a typed message answers the question *flow* is on. None: more
+    questions are left and the next one is in the chat; else whether the
+    answers reached the agent."""
+    from ...interactive.questions import (
+        answer_ask_question_with_options,
+        format_question_message,
+        get_question_option_buttons,
+        record_ask_answer,
     )
+    from ...runner_bridge import (
+        QUESTION_DONE,
+        advance_ask_action_model,
+        clear_ask_action_model,
+        close_question_messages,
+    )
+
+    request_id = flow.request_id
+    more = record_ask_answer(flow, text)
+    # #1817: the card moves on too, or it keeps the answered question's buttons.
+    advance_ask_action_model(
+        request_id,
+        title=format_question_message(flow) if more else ALL_ANSWERED,
+        buttons=get_question_option_buttons(flow) if more else None,
+    )
+    await close_question_messages(request_id, QUESTION_DONE)
+    if more:
+        await send_next_ask_question_message(
+            transport,
+            chat_id=chat_id,
+            user_msg_id=user_msg_id,
+            thread_id=thread_id,
+            flow=flow,
+        )
+        return None
+    sent = await answer_ask_question_with_options(request_id)
+    clear_ask_action_model(request_id)
+    return sent
 
 
 class AskQuestionCommand:
@@ -86,25 +157,44 @@ class AskQuestionCommand:
     def early_answer_toast(
         args_text: str, *, channel_id: int | None = None
     ) -> str | None:
-        from ...interactive.questions import ask_flow_for_callback
+        from ...interactive.questions import (
+            ask_flow_for_callback,
+            ask_tap_is_current,
+            parse_ask_callback,
+        )
         from ...runners.claude import recently_resolved_ask_flow
 
-        action = args_text.split(":", 1)[0].lower() if args_text else ""
+        tap = parse_ask_callback(args_text)
         # #698: the early answer fires before `handle` runs, so this toast is
         # the only feedback a late tap on an already-answered keyboard gets.
         # Don't tell the user "Selected" for a tap that will do nothing.
         # #715: both lookups are channel-scoped. Unscoped, a chat with no
         # outstanding question would see another chat's live flow and toast
         # "Selected" for a tap that `handle` then rejects.
-        if ask_flow_for_callback(args_text, channel_id) is None:
+        flow = ask_flow_for_callback(args_text, channel_id)
+        if flow is None:
             resolved = recently_resolved_ask_flow(channel_id=channel_id)
             if resolved is not None:
                 return _resolved_toast(resolved[1])
-        return _EARLY_TOASTS.get(action)
+        elif not ask_tap_is_current(tap, flow):
+            return _stale_toast(tap)
+        return _EARLY_TOASTS.get(tap.action)
 
     async def handle(self, ctx: CommandContext) -> CommandResult | None:
-        from ...interactive.questions import ask_flow_for_callback, parse_ask_callback
-        from ...runner_bridge import advance_ask_action_model, clear_ask_action_model
+        from ...interactive.questions import (
+            ask_flow_for_callback,
+            ask_tap_is_current,
+            await_typed_answer,
+            note_question_shown,
+            parse_ask_callback,
+            record_ask_answer,
+        )
+        from ...runner_bridge import (
+            QUESTION_DONE,
+            advance_ask_action_model,
+            clear_ask_action_model,
+            close_question_messages,
+        )
         from ...runners.claude import (
             answer_ask_question_with_options,
             format_question_message,
@@ -112,7 +202,8 @@ class AskQuestionCommand:
             recently_resolved_ask_flow,
         )
 
-        action, option_idx_str, _request_id = parse_ask_callback(ctx.args_text)
+        tap = parse_ask_callback(ctx.args_text)
+        action, option_idx_str = tap.action, tap.option
 
         # #715: scope the lookup to the chat the tap came from. The resolver
         # returns the FIRST flow in the registry when unscoped, so with two
@@ -142,6 +233,17 @@ class AskQuestionCommand:
                 return CommandResult(text=_resolved_toast(outcome), notify=False)
             logger.warning("ask_question.flow_missing", action=action)
             return CommandResult(text="No active question", notify=False)
+
+        if not ask_tap_is_current(tap, flow):
+            # #1817: this question is answered; the early toast said so.
+            logger.info(
+                "ask_question.stale_tap",
+                action=action,
+                request_id=flow.request_id,
+                question=tap.question,
+                current=flow.current_index,
+            )
+            return None
 
         if action == "opt":
             # Option selected: "opt:N"
@@ -188,15 +290,7 @@ class AskQuestionCommand:
             else:
                 selected_label = f"Option {option_idx + 1}"
 
-            # Record the answer
-            question_key = current_q.get(
-                "question", f"Question {flow.current_index + 1}"
-            )
-            flow.answers[question_key] = selected_label
-            flow.current_index += 1
-
-            # Check if there are more questions
-            if flow.current_index < len(flow.questions):
+            if record_ask_answer(flow, selected_label):
                 # Render next question by editing the message.
                 # #713: the same question needs two different encodings. The
                 # model title is rendered through render_markdown (which
@@ -227,7 +321,13 @@ class AskQuestionCommand:
                         "reply_markup": {"inline_keyboard": buttons},
                     },
                 )
-                await ctx.executor.edit(ctx.message, msg)
+                await close_question_messages(
+                    flow.request_id, QUESTION_DONE, keep=ctx.message
+                )
+                try:
+                    await ctx.executor.edit(ctx.message, msg)
+                finally:
+                    note_question_shown(flow)
                 return None
             else:
                 # All questions answered — send structured response.
@@ -236,11 +336,10 @@ class AskQuestionCommand:
                 # question's buttons. This is the model-side half of the #550
                 # keyboard strip below, and it narrows #698's race window.
                 request_id = flow.request_id
-                advance_ask_action_model(
-                    request_id, title="✅ All questions answered", buttons=None
-                )
+                advance_ask_action_model(request_id, title=ALL_ANSWERED, buttons=None)
                 success = await answer_ask_question_with_options(request_id)
                 clear_ask_action_model(request_id)
+                await close_question_messages(request_id, QUESTION_DONE)
                 if success:
                     # Strip the inline keyboard from the final question message
                     # so the user can no longer click buttons that would fire
@@ -250,7 +349,7 @@ class AskQuestionCommand:
                     # would IndexError) and `MessageRef` does not carry the
                     # original text.
                     cleared = RenderedMessage(
-                        text="✅ All questions answered",
+                        text=ALL_ANSWERED,
                         extra={
                             "parse_mode": "HTML",
                             "reply_markup": {"inline_keyboard": []},
@@ -278,18 +377,11 @@ class AskQuestionCommand:
                         notify=True,
                     )
                 # Preserve buttons on failure so the user can retry.
-                return CommandResult(
-                    text=(
-                        "\N{CROSS MARK} Failed to send answers \N{EM DASH} the"
-                        " session may have ended. Tap again, or send your"
-                        " answer as a normal message."
-                    ),
-                    notify=True,
-                )
+                return CommandResult(text=ANSWERS_NOT_SENT, notify=True)
 
         elif action == "other":
             # "Other" clicked — switch to text input mode
-            flow.awaiting_text = True
+            await_typed_answer(flow)
             return CommandResult(
                 text="Type your answer as a reply...",
                 notify=False,

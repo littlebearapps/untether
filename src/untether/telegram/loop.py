@@ -90,6 +90,7 @@ from .reply_context import (
     strip_reply_routing_lines,
 )
 from .steer import FOLLOWUP_COMMAND_IDS, maybe_steer, split_followup_command
+from .tap_guard import TAP_GUARD_S, text_was_for_another
 from .topic_state import TopicStateStore, resolve_state_path
 from .topics import (
     _maybe_update_topic_context,
@@ -131,6 +132,10 @@ _ANSWERED_ECHO_MAX = 300
 
 # #965 D5: a reply to a secret question (Codex ``isSecret``) is never echoed.
 _SECRET_ANSWER_ECHO = "Answer sent to Codex."
+
+
+# #1818: a typed answer that arrives before the next question could be read.
+_NEW_QUESTION_TEXT = "That's a new question: check it, then send your answer again."
 
 
 def _format_answered_echo(text: str, *, secret: bool = False) -> str:
@@ -4704,15 +4709,24 @@ async def run_main_loop(
                         return
 
                 # A1: Intercept text as AskUserQuestion reply if one is pending
-                if text and not is_voice_transcribed:
+                # (#1827: `/steer` and `/queue` text is a prompt, never one)
+                if text and not is_voice_transcribed and followup_override is None:
                     from ..interactive.questions import (
                         answer_ask_question,
-                        answer_ask_question_with_options,
+                        answers_sent_here,
                         ask_flow_is_secret,
-                        get_ask_question_flow,
-                        get_pending_ask_request,
+                        get_ask_question_flow_by_id,
+                        question_just_shown,
+                        typed_answer_target,
                     )
-                    from .commands.ask_question import send_next_ask_question_message
+                    from ..runner_bridge import (
+                        asking_session_is,
+                        retire_answered_keyboard,
+                    )
+                    from .commands.ask_question import (
+                        ANSWERS_NOT_SENT,
+                        take_typed_answer,
+                    )
 
                     async def _ask_answer_refused(ask_request_id: str) -> bool:
                         # #1133: with approver_user_ids set, only approvers.
@@ -4756,61 +4770,97 @@ async def run_main_loop(
 
                     # #1274: only a question raised in this message's topic.
                     ask_thread_filter = thread_filter_for(msg)
-                    # Check for active option flow in "Other" text mode first
-                    flow = get_ask_question_flow(
-                        channel_id=msg.chat_id, thread_filter=ask_thread_filter
-                    )
-                    if flow is not None and flow.awaiting_text:
-                        if await _ask_answer_refused(flow.request_id):
-                            return
-                        flow.awaiting_text = False
-                        current_q = flow.questions[flow.current_index]
-                        question_key = current_q.get(
-                            "question",
-                            f"Question {flow.current_index + 1}",
+                    # #1827: a reply (or a resume line in the text) that names
+                    # another conversation is for that one, and so is text that
+                    # starts with a directive.
+                    ask_request_filter: Callable[[str], bool] | None = None
+                    starts_new_run = False
+                    try:
+                        aimed = cfg.runtime.resolve_message(
+                            text=text,
+                            reply_text=msg.routing_reply_text,
+                            ambient_context=ambient_context,
+                            chat_id=chat_id,
                         )
-                        flow.answers[question_key] = text
-                        flow.current_index += 1
-
-                        if flow.current_index < len(flow.questions):
-                            # More questions — send next one as a new message
-                            # (callback-button continuation edits in place via
-                            # ctx.executor.edit; see commands/ask_question.py).
-                            await send_next_ask_question_message(
+                    except DirectiveError:
+                        starts_new_run = True  # answered with the error below
+                    else:
+                        starts_new_run = bool(aimed.prompt.strip()) and (
+                            aimed.engine_override is not None
+                            or aimed.context_source == "directives"
+                        )
+                        replied_run = (
+                            state.running_tasks.get(
+                                MessageRef(channel_id=chat_id, message_id=reply_id)
+                            )
+                            if reply_id is not None
+                            else None
+                        )
+                        aimed_at = aimed.resume_token
+                        if aimed_at is None and replied_run is not None:
+                            # A live card with its resume line hidden.
+                            aimed_at = replied_run.resume or ResumeToken(
+                                engine="", value=""
+                            )
+                        if aimed_at is not None:
+                            ask_request_filter = partial(
+                                asking_session_is, session_id=aimed_at.value
+                            )
+                    ask_req_id = typed_answer_target(
+                        msg.chat_id, ask_thread_filter, ask_request_filter
+                    )
+                    flow = (
+                        get_ask_question_flow_by_id(ask_req_id)
+                        if ask_req_id is not None
+                        else None
+                    )
+                    # After a tap on Other, whatever is typed is the answer.
+                    typing = flow is not None and flow.awaiting_text
+                    if ask_req_id is not None and (typing or not starts_new_run):
+                        if await _ask_answer_refused(ask_req_id):
+                            return
+                        if not typing and (
+                            (
+                                flow is not None
+                                and question_just_shown(flow, TAP_GUARD_S)
+                            )
+                            or text_was_for_another(
+                                chat_id,
+                                ask_req_id,
+                                answers_sent_here(chat_id, ask_thread_filter),
+                            )
+                        ):
+                            # #1818: the rest of the last answer, most likely.
+                            logger.info(
+                                "ask_user_question.new_question_held",
+                                request_id=ask_req_id,
+                            )
+                            await reply(text=_NEW_QUESTION_TEXT)
+                            return
+                        secret = ask_flow_is_secret(ask_req_id)
+                        if flow is not None and (typing or len(flow.questions) > 1):
+                            success = await take_typed_answer(
                                 cfg.exec_cfg.transport,
                                 chat_id=chat_id,
                                 user_msg_id=msg.message_id,
                                 thread_id=msg.thread_id,
                                 flow=flow,
+                                text=text,
                             )
-                            return
-                        else:
-                            # All done — send structured answer
-                            secret = ask_flow_is_secret(flow.request_id)
-                            success = await answer_ask_question_with_options(
-                                flow.request_id
-                            )
-                            if success:
+                            if success is not None:
                                 await reply(
                                     text=_format_answered_echo(text, secret=secret)
+                                    if success
+                                    else ANSWERS_NOT_SENT
                                 )
-                            return
-
-                    pending_ask = get_pending_ask_request(
-                        channel_id=msg.chat_id, thread_filter=ask_thread_filter
-                    )
-                    if pending_ask is not None:
-                        ask_req_id, _ask_question = pending_ask
-                        if await _ask_answer_refused(ask_req_id):
                             return
                         logger.info(
                             "ask_user_question.answering",
                             request_id=ask_req_id,
                             answer_len=len(text),
                         )
-                        secret = ask_flow_is_secret(ask_req_id)
-                        success = await answer_ask_question(ask_req_id, text)
-                        if success:
+                        if await answer_ask_question(ask_req_id, text):
+                            retire_answered_keyboard(ask_req_id)
                             await reply(text=_format_answered_echo(text, secret=secret))
                             return
 

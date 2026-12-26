@@ -286,24 +286,25 @@
         "buttons": [
          [
           {
-           "callback_data": "aq:opt:0:req-ask-1",
+           "callback_data": "aq:opt:0:q0:req-ask-1",
            "text": "pytest"
           }
          ],
          [
           {
-           "callback_data": "aq:opt:1:req-ask-1",
+           "callback_data": "aq:opt:1:q0:req-ask-1",
            "text": "unittest"
           }
          ],
          [
           {
-           "callback_data": "aq:other:req-ask-1",
+           "callback_data": "aq:other:q0:req-ask-1",
            "text": "Other (type reply)"
           }
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-ask-1",
        "request_type": "CanUseTool",
        "tool_name": "AskUserQuestion"
@@ -429,13 +430,13 @@
      "id": 1,
      "keyboard": [
       [
-       "pytest => aq:opt:0:req-ask-1"
+       "pytest => aq:opt:0:q0:req-ask-1"
       ],
       [
-       "unittest => aq:opt:1:req-ask-1"
+       "unittest => aq:opt:1:q0:req-ask-1"
       ],
       [
-       "Other (type reply) => aq:other:req-ask-1"
+       "Other (type reply) => aq:other:q0:req-ask-1"
       ],
       [
        "cancel => untether:cancel"
@@ -450,7 +451,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Question from Claude Code"
+     "text": "Question from Claude Code: Which test runner?"
     }
    ]
   },
@@ -464,8 +465,10 @@
   {
    "logs": [
     "debug callback.executed command=\"aq\" +[chat_id,logger_name]",
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
     "info callback.answered command=\"aq\" early=true has_toast=true +[chat_id,latency_ms,logger_name,queue_wait_ms,total_ms]",
-    "info callback.dispatch command=\"aq\" +[chat_id,logger_name]"
+    "info callback.dispatch command=\"aq\" +[chat_id,logger_name]",
+    "info render_progress.inline_keyboard_found request_id=\"req-ask-1\" tool_name=\"AskUserQuestion\" +[action_id,buttons,logger_name]"
    ],
    "registry": {
     "ask_flows": {
@@ -477,7 +480,7 @@
      }
     }
    },
-   "step": "do:tap data=aq:opt:1:req-ask-1",
+   "step": "do:tap data=aq:opt:1:q0:req-ask-1",
    "telegram": [
     {
      "extra": {
@@ -486,17 +489,39 @@
      "id": 1,
      "keyboard": [
       [
-       "3.12 => aq:opt:0:req-ask-1"
+       "3.12 => aq:opt:0:q1:req-ask-1"
       ],
       [
-       "3.14 => aq:opt:1:req-ask-1"
+       "3.14 => aq:opt:1:q1:req-ask-1"
       ],
       [
-       "Other (type reply) => aq:other:req-ask-1"
+       "Other (type reply) => aq:other:q1:req-ask-1"
       ]
      ],
      "op": "edit",
      "text": "❓ Question 2 of 2: Which Python version?"
+    },
+    {
+     "entities": [
+      "code@117+32"
+     ],
+     "id": 1,
+     "keyboard": [
+      [
+       "3.12 => aq:opt:0:q1:req-ask-1"
+      ],
+      [
+       "3.14 => aq:opt:1:q1:req-ask-1"
+      ],
+      [
+       "Other (type reply) => aq:other:q1:req-ask-1"
+      ],
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 2\n\n▸ ask user\n▸ ❓ Question 2 of 2: Which Python version?\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     },
     {
      "callback_query_id": "cb-1",
@@ -519,7 +544,7 @@
      }
     }
    },
-   "step": "do:tap data=aq:other:req-ask-1",
+   "step": "do:tap data=aq:other:q1:req-ask-1",
    "telegram": [
     {
      "chat": 123,
@@ -539,6 +564,7 @@
   },
   {
    "logs": [
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
     "info control_response.sent approved=true channel=\"pipe\" permission_mode=\"plan\" request_id=\"req-ask-1\" session_id=\"golden-session-1\" tool_name=\"AskUserQuestion\" +[logger_name]"
    ],
    "registry": {
@@ -632,7 +658,26 @@
      "type": "control_response"
     }
    ],
-   "step": "do:typed_answer text=3.13, please"
+   "step": "do:typed_answer text=3.13, please",
+   "telegram": [
+    {
+     "entities": [
+      "code@101+32"
+     ],
+     "id": 1,
+     "keyboard": [
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 2\n\n▸ ask user\n▸ ✅ All questions answered\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+    },
+    {
+     "id": 2,
+     "op": "delete"
+    }
+   ]
   },
   {
    "events": [
@@ -734,10 +779,6 @@
      ],
      "op": "edit",
      "text": "working · claude · <t> · step 2\n\n✓ ask user\n✓ Permission resolved\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
-    },
-    {
-     "id": 2,
-     "op": "delete"
     }
    ]
   },
@@ -748,7 +789,7 @@
     "info callback.answered command=\"aq\" early=true has_toast=true +[chat_id,latency_ms,logger_name,queue_wait_ms,total_ms]",
     "info callback.dispatch command=\"aq\" +[chat_id,logger_name]"
    ],
-   "step": "do:tap data=aq:opt:0:req-ask-1",
+   "step": "do:tap data=aq:opt:0:q0:req-ask-1",
    "telegram": [
     {
      "chat": 123,
@@ -826,6 +867,7 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-ask-2",
        "request_type": "CanUseTool",
        "tool_name": "AskUserQuestion"
@@ -927,13 +969,15 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Question from Claude Code"
+     "text": "Question from Claude Code: Any deadline?"
     }
    ]
   },
   {
    "logs": [
-    "info control_response.sent approved=false channel=\"pipe\" permission_mode=\"plan\" request_id=\"req-ask-2\" session_id=\"golden-session-1\" tool_name=\"AskUserQuestion\" +[logger_name]"
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
+    "info control_response.sent approved=false channel=\"pipe\" permission_mode=\"plan\" request_id=\"req-ask-2\" session_id=\"golden-session-1\" tool_name=\"AskUserQuestion\" +[logger_name]",
+    "info progress_edits.keyboard_retired request_id=\"req-ask-2\" +[action_id,logger_name]"
    ],
    "registry": {
     "handled": [
@@ -988,7 +1032,26 @@
      "type": "control_response"
     }
    ],
-   "step": "do:typed_answer text=Friday"
+   "step": "do:typed_answer text=Friday",
+   "telegram": [
+    {
+     "entities": [
+      "code@125+32"
+     ],
+     "id": 1,
+     "keyboard": [
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 4\n\n✓ ask user\n✓ Permission resolved\n▸ ask user\n▸ ❓ Any deadline?\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+    },
+    {
+     "id": 5,
+     "op": "delete"
+    }
+   ]
   },
   {
    "events": [
@@ -1059,10 +1122,6 @@
      ],
      "op": "edit",
      "text": "working · claude · <t> · step 4\n\n✓ ask user\n✓ Permission resolved\n✓ ask user\n✓ Permission resolved\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
-    },
-    {
-     "id": 5,
-     "op": "delete"
     }
    ]
   },
@@ -1133,6 +1192,14 @@
    "step": "emit:result/success",
    "telegram": [
     {
+     "id": 3,
+     "op": "delete"
+    },
+    {
+     "id": 4,
+     "op": "delete"
+    },
+    {
      "chat": 123,
      "entities": [
       "code@143+32"
@@ -1194,17 +1261,7 @@
      "golden-session-1": "<removed>"
     }
    },
-   "step": "do:exit rc=0",
-   "telegram": [
-    {
-     "id": 3,
-     "op": "delete"
-    },
-    {
-     "id": 4,
-     "op": "delete"
-    }
-   ]
+   "step": "do:exit rc=0"
   },
   {
    "step": "end"
