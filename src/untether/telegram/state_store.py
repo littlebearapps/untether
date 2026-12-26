@@ -49,6 +49,15 @@ def save_session(
     sessions[slot] = state
 
 
+def slots_naming(
+    sessions: Mapping[str, Any], engine: str, context: RunContext | None, resume: str
+) -> list[str]:
+    """The slots a failed resume in ``context`` may clear. The same session in
+    another project's slot is healthy: it just can't run here (#1843)."""
+    here = {session_slot(engine, context), engine}
+    return [k for k in sessions if k in here and sessions[k].resume == resume]
+
+
 def engine_slots(sessions: Mapping[str, Any], engine: str) -> list[str]:
     return [key for key in sessions if key.split("@", 1)[0] == engine]
 

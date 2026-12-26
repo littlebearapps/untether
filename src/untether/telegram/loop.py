@@ -194,7 +194,11 @@ async def _clear_failed_session(
     cleared = False
     if topic_store is not None and topic_key is not None:
         cleared = await topic_store.clear_engine_session(
-            topic_key[0], topic_key[1], token.engine, resume=token.value
+            topic_key[0],
+            topic_key[1],
+            token.engine,
+            resume=token.value,
+            context=get_run_context(),
         )
     if chat_session_store is not None and chat_session_key is not None:
         cleared = (
@@ -203,6 +207,7 @@ async def _clear_failed_session(
                 chat_session_key[1],
                 token.engine,
                 resume=token.value,
+                context=get_run_context(),
             )
             or cleared
         )

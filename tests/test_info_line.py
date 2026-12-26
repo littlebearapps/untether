@@ -526,6 +526,8 @@ async def test_1828_reply_to_a_part_that_quotes_a_whole_footer(
     ("text", "refused"),
     [
         (f"done\n\n`ctx: removed`\n\n{RESUME_LINE}", True),  # our old footer
+        (f"done\n\nctx: removed\n🔢 9k in\n\n{RESUME_LINE}", True),
+        ("ctx: removed\n🔢 9k in", False),
         (f"ctx: removed\n\nthe answer\n\n{RESUME_LINE}", False),
         (f"dir: removed\n\n{RESUME_LINE}", False),
     ],

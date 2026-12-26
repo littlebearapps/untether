@@ -13,6 +13,7 @@ from .state_store import (
     save_session,
     saved_session,
     session_kept_elsewhere,
+    slots_naming,
 )
 
 logger = get_logger(__name__)
@@ -158,12 +159,14 @@ class ChatSessionStore(JsonStateStore[_ChatSessionsState]):
         engine: str,
         *,
         resume: str | None = None,
+        context: RunContext | None = None,
     ) -> bool:
         """Clear the saved session for a specific engine in a chat.
 
         With ``resume``, clear only when that is the saved session (#1052):
         a stale resume line names some other session, and its failure says
-        nothing about the chat's own. Returns whether a session was removed.
+        nothing about the chat's own. Nor does one in ``context`` say anything
+        about another project's. Returns whether a session was removed.
         """
         async with self._lock:
             self._reload_locked_if_needed()
@@ -175,7 +178,7 @@ class ChatSessionStore(JsonStateStore[_ChatSessionsState]):
                 return False
             saved = chat.sessions[slots[-1]]
             if resume is not None:
-                slots = [s for s in slots if chat.sessions[s].resume == resume]
+                slots = slots_naming(chat.sessions, engine, context, resume)
             if not slots:
                 logger.info(
                     "session.engine_clear_skipped",

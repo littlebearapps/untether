@@ -8,13 +8,14 @@ import pytest
 from tests.telegram_fakes import FakeTransport, _make_router, make_cfg
 from untether.config import ProjectConfig, ProjectsConfig
 from untether.context import RunContext
-from untether.model import ResumeToken
+from untether.model import CompletedEvent, ResumeToken
 from untether.runners.mock import Return, ScriptRunner
 from untether.telegram.chat_sessions import ChatSessionStore
 from untether.telegram.loop import run_main_loop
 from untether.telegram.topic_state import TopicStateStore
 from untether.telegram.types import TelegramIncomingMessage
 from untether.transport_runtime import TransportRuntime
+from untether.utils.paths import get_run_base_dir
 
 ENGINES = ("claude", "codex", "antigravity", "opencode", "pi")
 
@@ -111,7 +112,12 @@ async def test_1843_saved_session_per_project_where_it_is_bound_to_one(
         assert snapshot is not None and list(snapshot.sessions) == [engine]
 
     # A failed resume clears the one it names; /new clears them all.
-    assert await store.clear_engine_session(1, 7, engine, resume="s2")
+    # One that failed in another project leaves the healthy session there alone.
+    if bound:
+        assert not await store.clear_engine_session(
+            1, 7, engine, resume="s1", context=THERE
+        )
+    assert await store.clear_engine_session(1, 7, engine, resume="s2", context=THERE)
     assert await store.get_session_resume(1, 7, engine, context=THERE) is None
     assert not await store.clear_engine_session(1, 7, engine, resume="gone")
     kept = await store.get_session_resume(1, 7, engine, context=HERE)
@@ -142,18 +148,16 @@ class _SessionPerRun(ScriptRunner):
             yield event
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("engine", ENGINES)
-async def test_1843_plain_messages_after_ctx_set(tmp_path: Path, engine: str) -> None:
-    """A plain message tried to resume the saved session in the new project:
-    OpenCode refused every one until /new, and Pi lost the first."""
+async def _private_chat(
+    tmp_path: Path, runner: ScriptRunner, texts: list[str]
+) -> list[str]:
+    """Send *texts* one after the other; what the bot sent back."""
     projects = {}
     for key in ("mine", "other"):
         (tmp_path / key).mkdir()
         projects[key] = ProjectConfig(
             alias=key, path=tmp_path / key, worktrees_dir=Path(".wt")
         )
-    runner = _SessionPerRun([Return(answer="ok")], engine=engine)
     transport = FakeTransport()
     cfg = replace(make_cfg(transport, runner), session_mode="chat")
     cfg.runtime = TransportRuntime(
@@ -163,8 +167,7 @@ async def test_1843_plain_messages_after_ctx_set(tmp_path: Path, engine: str) ->
     )
 
     async def poller(_cfg: Any):
-        texts = ["/ctx set mine", "one", "/ctx set other", "two", "three"]
-        for n, text in enumerate([*texts, "/ctx set mine", "four"], start=1):
+        for n, text in enumerate(texts, start=1):
             runs, sends = len(runner.calls), len(transport.send_calls)
             yield TelegramIncomingMessage(
                 transport="telegram",
@@ -184,14 +187,64 @@ async def test_1843_plain_messages_after_ctx_set(tmp_path: Path, engine: str) ->
 
     with anyio.fail_after(30):
         await run_main_loop(cfg, poller)
+    return [c["message"].text for c in transport.send_calls]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ENGINES)
+async def test_1843_plain_messages_after_ctx_set(tmp_path: Path, engine: str) -> None:
+    """A plain message tried to resume the saved session in the new project:
+    OpenCode refused every one until /new, and Pi lost the first."""
+    runner = _SessionPerRun([Return(answer="ok")], engine=engine)
+    texts = ["/ctx set mine", "one", "/ctx set other", "two", "three"]
+    sent = await _private_chat(tmp_path, runner, [*texts, "/ctx set mine", "four"])
 
     bound = engine in ("opencode", "pi")
     resumed = [resume.value if resume else None for _, resume in runner.calls]
     assert resumed == ([None, None, "s2", "s1"] if bound else [None, "s1", "s1", "s1"])
-    notes = [c["message"].text for c in transport.send_calls]
-    notes = [text for text in notes if text.startswith("🆕")]
+    notes = [text for text in sent if text.startswith("🆕")]
     assert notes == (
         ["🆕 Started a new session here. Switch back to carry on your session in mine."]
         if bound
         else []
     )
+
+
+class _PiInOneFolder(_SessionPerRun):
+    """Refuses to resume a session outside the folder it started in, as Pi."""
+
+    async def run(self, prompt, resume):
+        if resume is not None and get_run_base_dir() != self.home:
+            self.calls.append((prompt, resume))
+            yield CompletedEvent(
+                engine="pi",
+                ok=False,
+                answer="",
+                resume=resume,
+                error="pi exited cleanly (rc=0) but produced no events; the session"
+                " may have failed to load on resume.\nSession found in different"
+                " project: /x",
+            )
+            return
+        self.home = get_run_base_dir()
+        async for event in super().run(prompt, resume):
+            yield event
+
+
+@pytest.mark.anyio
+async def test_1843_a_refused_line_does_not_forget_the_other_projects_session(
+    tmp_path: Path,
+) -> None:
+    runner = _PiInOneFolder([Return(answer="ok")], engine="pi")
+    sent = await _private_chat(
+        tmp_path,
+        runner,
+        [
+            *("/ctx set mine", "one", "/ctx set other"),
+            f"{runner.format_resume(ResumeToken(engine='pi', value='s1'))}\ntwo",
+            *("/ctx set mine", "three"),
+        ],
+    )
+    (card,) = [text for text in sent if "belongs to another project" in text]
+    assert "cleared" not in card and "starts a new session" not in card
+    assert [r.value if r else None for _, r in runner.calls] == [None, "s1", "s1"]

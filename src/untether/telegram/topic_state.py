@@ -16,6 +16,7 @@ from .state_store import (
     save_session,
     saved_session,
     session_kept_elsewhere,
+    slots_naming,
 )
 
 logger = get_logger(__name__)
@@ -364,10 +365,12 @@ class TopicStateStore(JsonStateStore[_TopicState]):
         engine: str,
         *,
         resume: str | None = None,
+        context: RunContext | None = None,
     ) -> bool:
         """Clear the saved session for a specific engine in a topic thread.
 
-        With ``resume``, clear only when that is the saved session (#1052).
+        With ``resume``, clear only when that is ``context``'s saved session
+        (#1052, #1843).
         Returns whether a session was removed.
         """
         async with self._lock:
@@ -380,7 +383,7 @@ class TopicStateStore(JsonStateStore[_TopicState]):
                 return False
             saved = thread.sessions[slots[-1]]
             if resume is not None:
-                slots = [s for s in slots if thread.sessions[s].resume == resume]
+                slots = slots_naming(thread.sessions, engine, context, resume)
             if not slots:
                 logger.info(
                     "topic_state.session.clear_skipped",
