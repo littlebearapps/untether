@@ -1,8 +1,10 @@
 import sys
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import anyio
 import pytest
+import structlog.testing
 from pydantic import ValidationError
 
 from untether.model import (
@@ -12,6 +14,7 @@ from untether.model import (
     StartedEvent,
     UntetherEvent,
 )
+from untether.runner import JsonlSubprocessRunner
 from untether.runners.codex import CodexRunner, find_exec_only_flag
 
 CODEX_ENGINE = "codex"
@@ -620,6 +623,122 @@ async def test_watchdog_force_closes_orphaned_pipes(tmp_path, monkeypatch) -> No
     # Should have completed (watchdog force-closed the orphaned pipe)
     assert any(isinstance(e, StartedEvent) for e in events)
     assert any(isinstance(e, CompletedEvent) for e in events)
+
+
+# --- #1746: a process that is gone while its result is still unread ----------
+
+
+class _OneShotReader(CodexRunner):
+    """Stops at the first result, like OpenCode and Pi."""
+
+    _iter_jsonl_events = JsonlSubprocessRunner._iter_jsonl_events
+
+
+class _LiveReader(CodexRunner):
+    """Reads past its result, line by line as the consumer asks, like Claude,
+    Codex app-server and a warm Antigravity (Codex exec reads ahead)."""
+
+    async def _iter_jsonl_events(self, *, stdout, stream, **kwargs):
+        stream.followup_turns = True
+        async for raw_line in self.iter_json_lines(stdout):
+            for evt in self._handle_jsonl_line(
+                raw_line=raw_line, stream=stream, **kwargs
+            ):
+                yield evt
+
+
+_READERS = [CodexRunner, _OneShotReader, _LiveReader]
+_DETACHED = "subprocess.Popen([sys.executable, '-c', CHILD], start_new_session=True)\n"
+
+
+def _dead_process_runner(
+    tmp_path: Path, reader: type[CodexRunner], body: str, *, child: str = ""
+) -> CodexRunner:
+    script = tmp_path / "codex"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, subprocess, sys, time\n"
+        "sys.stdin.read()\n"
+        "ONE = [{'type': 'item.completed', 'item': {'id': 'm', 'type': "
+        "'agent_message', 'text': 'ONE'}}, {'type': 'turn.completed', 'usage': "
+        "{'input_tokens': 1, 'cached_input_tokens': 0, 'output_tokens': 1}}]\n"
+        f"CHILD = {child!r}\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': "
+        "'019b73c4-0c3f-7701-a0bb-aac6b4d8a3bc'}), flush=True)\n" + body,
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    runner = reader(codex_cmd=str(script), extra_args=[])
+    runner._WATCHDOG_POLL_SECONDS = 0.05
+    runner._WATCHDOG_GRACE_SECONDS = 0.3
+    runner._POST_EXIT_DRAIN_SECONDS = 0.1
+    runner._DEAD_NO_RESULT_SECONDS = 1.0
+    return runner
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reader", _READERS)
+async def test_1746_no_result_and_a_detached_child_ends_the_run(
+    tmp_path: Path, reader: type[CodexRunner]
+) -> None:
+    """The group kill can't reach a child in its own session, so stdout has
+    to be closed, or the run would last as long as the child."""
+    runner = _dead_process_runner(
+        tmp_path,
+        reader,
+        _DETACHED + "sys.exit(1)\n",
+        child="import time; time.sleep(20)",
+    )
+    with anyio.fail_after(8):
+        events = [evt async for evt in runner.run("hi", None)]
+    assert isinstance(events[-1], CompletedEvent) and events[-1].ok is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reader", _READERS)
+async def test_1746_output_after_the_process_has_gone_is_not_cut_off(
+    tmp_path: Path, reader: type[CodexRunner]
+) -> None:
+    """Lines keep coming for longer than the silence limit, then the result."""
+    runner = _dead_process_runner(
+        tmp_path,
+        reader,
+        "CHILD = 'ONE = ' + repr(ONE) + CHILD\n" + _DETACHED,
+        child=(
+            "\nimport json, time\n"
+            "for n in range(5):\n"
+            "    time.sleep(0.5)\n"
+            "    print(json.dumps({'type': 'turn.started'}), flush=True)\n"
+            "for line in ONE:\n"
+            "    print(json.dumps(line), flush=True)\n"
+        ),
+    )
+    with anyio.fail_after(10):
+        events = [evt async for evt in runner.run("hi", None)]
+    done = events[-1]
+    assert isinstance(done, CompletedEvent) and (done.ok, done.answer) == (True, "ONE")
+
+
+@pytest.mark.anyio
+async def test_1746_no_kill_when_everything_was_read(tmp_path: Path) -> None:
+    """Codex exec reads ahead: at EOF nothing holds stdout, however long the
+    consumer takes."""
+    runner = _dead_process_runner(
+        tmp_path,
+        CodexRunner,
+        "for line in ONE:\n    print(json.dumps(line), flush=True)\n",
+    )
+    with structlog.testing.capture_logs() as logs, anyio.fail_after(8):
+        async for evt in runner.run("hi", None):
+            if isinstance(evt, StartedEvent):
+                await anyio.sleep(0.9)
+    assert isinstance(evt, CompletedEvent) and evt.answer == "ONE"
+    names = {e["event"] for e in logs}
+    assert not names & {
+        "subprocess.died_without_completion",
+        "subprocess.killed_orphan_group",
+        "subprocess.stdout_held_after_exit",
+    }
 
 
 @pytest.mark.anyio
