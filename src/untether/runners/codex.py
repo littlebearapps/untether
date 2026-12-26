@@ -1028,6 +1028,17 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if refusal is not None:
             yield refusal
             return
+        run_options = get_run_options()
+        if (
+            resume is not None
+            and not (run_options and run_options.model)
+            and not self._model_in_extra_args()
+        ):
+            from . import codex_reads
+
+            await codex_reads.ensure_effective_model(
+                self, str(get_run_base_dir() or Path.cwd())
+            )
         async with contextlib.aclosing(
             JsonlSubprocessRunner.run_impl(self, prompt, resume)
         ) as events:
@@ -1054,8 +1065,8 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if resume is not None and not (run_options and run_options.model):
             # #1747: a resumed thread otherwise keeps its saved model (and
             # reasoning level), such as one cleared with `/model clear`.
-            # shortcut: before the first read of this folder is cached the
-            # saved model stays, and the footer names none.
+            # ``run_impl`` had it read; if that failed or took too long, the
+            # saved model stays and the footer names none.
             model = self._codex_config_model()
             if model and engine_argv.model_problem(model) is None:
                 args.append(engine_argv.joined("--model", model))
@@ -1151,19 +1162,22 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
         ]
 
-    def _codex_config_model(self) -> str | None:
-        """#1360: the model Codex runs with no chat override, from the cached
-        config/read + model/list for this run's cwd. Peek only."""
-        if any(
+    def _model_in_extra_args(self) -> bool:
+        """shortcut: a config read can't apply these (a profile can name its
+        own model, DEC-19); show no model rather than a wrong one."""
+        return any(
             tok.flag in {"--model", "--profile"}
             for tok in iter_option_tokens(
                 self.extra_args,
                 short_aliases=_CODEX_SHORT_ALIASES,
                 short_value_flags=_CODEX_SHORT_VALUE_FLAGS,
             )
-        ):
-            # shortcut: the read can't apply these (a profile can name its own
-            # model, DEC-19); show no model rather than a wrong one.
+        )
+
+    def _codex_config_model(self) -> str | None:
+        """#1360: the model Codex runs with no chat override, from the cached
+        config/read + model/list for this run's cwd. Peek only."""
+        if self._model_in_extra_args():
             return None
         from . import codex_reads
 

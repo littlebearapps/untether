@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 import time
 from pathlib import Path
 
+import anyio
 import pytest
 
 from untether.backends import EngineConfig
@@ -1072,77 +1074,183 @@ def test_1747_a_fresh_run_passes_no_model() -> None:
     assert not any("model" in a for a in args)
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("cached", [True, False])
-async def test_1747_model_clear_gets_a_thread_off_an_unusable_model(
-    tmp_path: Path, cached: bool
-) -> None:
-    """A stand-in ``codex`` that keeps a thread's model like the real one: a
-    run without ``--model`` uses the saved one. A bogus model fails; after
-    ``/model clear`` the thread runs on the configured model. Before the
-    config is read it can't, so the hint also names `/new`."""
-    from tests.test_codex_reads import seed_catalogue
-    from untether.error_hints import get_error_hint
-    from untether.model import ResumeToken
-    from untether.runners import codex_reads
-    from untether.runners.run_options import EngineRunOptions, apply_run_options
-    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+class _ThreadModelCodex:
+    """A stand-in ``codex`` that keeps a thread's model like the real one: an
+    ``exec`` run without ``--model`` uses the saved one, and a bogus model
+    fails. The answer is the model it ran on. ``app-server`` answers the
+    config read (configured model: gpt-6.1-sol) after *read_delay*."""
 
-    sid = "019b66fc-64c2-7a71-81cd-081c504cfeb2"
-    fake = tmp_path / "codex"
-    fake.write_text(
-        f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
-        "sys.stdin.read()\n"
-        "saved = pathlib.Path(__file__).with_name('saved-model')\n"
-        "for arg in sys.argv:\n"
-        "    if arg.startswith('--model='):\n"
-        "        saved.write_text(arg[len('--model='):])\n"
-        "model = saved.read_text()\n"
-        f"print(json.dumps({{'type': 'thread.started', 'thread_id': '{sid}'}}))\n"
-        "print(json.dumps({'type': 'turn.started'}))\n"
-        "if 'bogus' in model:\n"
-        "    message = f\"The '{model}' model is not supported when using Codex\"\n"
-        "    message += ' with a ChatGPT account.'\n"
-        "    print(json.dumps({'type': 'turn.failed', 'error': {'message': message}}))\n"
-        "    sys.exit(1)\n"
-        "item = {'id': 'm', 'type': 'agent_message', 'text': model}\n"
-        "print(json.dumps({'type': 'item.completed', 'item': item}))\n"
-        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1,"
-        " 'cached_input_tokens': 0, 'output_tokens': 1}}))\n"
-    )
-    fake.chmod(0o755)
-    runner = CodexRunner(codex_cmd=str(fake), extra_args=[])
-    if cached:
-        catalogue = seed_catalogue(str(tmp_path))
-        codex_reads._CATALOGUE.values[(str(fake), "0.179.0", str(tmp_path))] = (
-            time.monotonic(),
-            catalogue,
+    SID = "019b66fc-64c2-7a71-81cd-081c504cfeb2"
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from tests.test_codex_reads import Fake
+        from untether.runners import codex_app_server, codex_reads
+
+        self.reads = Fake(tmp_path)
+        self.read_delay = tmp_path / "read-delay"
+        self.run_delay = tmp_path / "run-delay"
+        self.saved = tmp_path / "saved-model"
+        self.cmd = tmp_path / "codex"
+        self.cmd.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys, time\n"
+            f"HERE, SID = pathlib.Path({str(tmp_path)!r}), {self.SID!r}\n"
+            "def delay(name):\n"
+            "    path = HERE / name\n"
+            "    time.sleep(float(path.read_text()) if path.exists() else 0)\n"
+            "if 'app-server' in sys.argv:\n"
+            "    delay('read-delay')\n"
+            f"    os.execv({str(self.reads.cmd)!r}, sys.argv)\n"
+            "sys.stdin.read()\n"
+            "saved = HERE / 'saved-model'\n"
+            "for arg in sys.argv:\n"
+            "    if arg.startswith('--model='):\n"
+            "        saved.write_text(arg[len('--model='):])\n"
+            "model = saved.read_text()\n"
+            "def out(line): print(json.dumps(line), flush=True)\n"
+            "out({'type': 'thread.started', 'thread_id': SID})\n"
+            "out({'type': 'turn.started'})\n"
+            "delay('run-delay')\n"
+            "if 'bogus' in model:\n"
+            "    message = f\"The '{model}' model is not supported when using Codex\"\n"
+            "    message += ' with a ChatGPT account.'\n"
+            "    out({'type': 'turn.failed', 'error': {'message': message}})\n"
+            "    sys.exit(1)\n"
+            "out({'type': 'item.completed', 'item': "
+            "{'id': 'm', 'type': 'agent_message', 'text': model}})\n"
+            "out({'type': 'turn.completed', 'usage': {'input_tokens': 1,"
+            " 'cached_input_tokens': 0, 'output_tokens': 1}})\n"
+        )
+        self.cmd.chmod(0o755)
+        self.cwd = tmp_path
+        self.runner = CodexRunner(codex_cmd=str(self.cmd), extra_args=[])
+        monkeypatch.setattr(codex_reads, "WARMUP_ENABLED", True)
+        monkeypatch.setattr(
+            codex_app_server,
+            "codex_app_server_support",
+            lambda cmd: codex_app_server.AppServerSupport("0.179.0", ()),
         )
 
     async def send(
-        model: str | None, resume: ResumeToken | None
+        self, model: str | None = None, *, resume: bool = True
     ) -> tuple[CompletedEvent, str | None]:
-        with apply_run_options(EngineRunOptions(model=model)):
-            events = [e async for e in runner.run("hi", resume)]
-        shown = [(e.meta or {}).get("model") for e in events if hasattr(e, "meta")]
-        done = events[-1]
-        assert isinstance(done, CompletedEvent)
-        return done, shown[-1]
+        """One run: its completed event and the model its footer names."""
+        from untether.model import ResumeToken
+        from untether.runners.run_options import EngineRunOptions, apply_run_options
+        from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
-    token = set_run_base_dir(tmp_path)
-    try:
-        failed, _ = await send("gpt-bogus", None)
-        after_clear, shown = await send(None, failed.resume)
-    finally:
-        reset_run_base_dir(token)
-    hint = get_error_hint(failed.error or "")
-    assert hint is not None and "/model clear" in hint and "/new" in hint
-    if cached:
+        token = set_run_base_dir(self.cwd)
+        try:
+            with apply_run_options(EngineRunOptions(model=model)):
+                events = [
+                    e
+                    async for e in self.runner.run(
+                        "hi",
+                        ResumeToken(engine="codex", value=self.SID) if resume else None,
+                    )
+                ]
+        finally:
+            reset_run_base_dir(token)
+        shown = [
+            m
+            for e in events
+            if isinstance(e, StartedEvent) and (m := (e.meta or {}).get("model"))
+        ]
+        assert isinstance(events[-1], CompletedEvent)
+        return events[-1], shown[-1] if shown else None
+
+    @staticmethod
+    async def reads_done() -> None:
+        from untether.runners import codex_reads
+
+        with anyio.fail_after(15):
+            while codex_reads._WARM_TASKS:
+                await anyio.sleep(0.02)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cache", ["fresh", "expired", "empty", "unreadable"])
+async def test_1747_model_clear_gets_a_thread_off_an_unusable_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache: str
+) -> None:
+    """A bogus model fails; after ``/model clear`` the thread runs on the
+    configured one, also more than an hour after the last read and straight
+    after a restart. When Codex's config can't be read it stays on the bad
+    model, so the footer names none and the hint also names `/new`."""
+    from untether.error_hints import get_error_hint
+    from untether.runners import codex_reads
+
+    codex = _ThreadModelCodex(tmp_path, monkeypatch)
+    failed, shown = await codex.send("gpt-bogus", resume=False)
+    assert failed.ok is False and shown == "gpt-bogus"
+    hint = get_error_hint(failed.error or "") or ""
+    assert "/model clear" in hint and "/new" in hint
+    await codex.reads_done()
+    if cache == "expired":
+        codex_reads._CATALOGUE.values = {
+            key: (at - codex_reads.CATALOGUE_TTL_S - 1, value)
+            for key, (at, value) in codex_reads._CATALOGUE.values.items()
+        }
+    elif cache != "fresh":
+        codex_reads.reset_caches()
+    if cache == "unreadable":
+        codex.reads.cmd.write_text(f"#!{sys.executable}\n")
+
+    after_clear, shown = await codex.send()
+    if cache == "unreadable":
+        assert after_clear.ok is False and shown is None
+    else:
         assert (after_clear.ok, after_clear.answer) == (True, "gpt-6.1-sol")
         assert shown == "gpt-6.1-sol"
-    else:
-        assert after_clear.ok is False and shown is None
+    await codex.reads_done()
+
+
+@pytest.mark.anyio
+async def test_1747_a_slow_config_read_never_holds_the_run_or_misnames_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run goes ahead after the bound, on the thread's saved model, and
+    names none even though the read lands while it runs. Other chats go on
+    meanwhile, and the next message has the value."""
+    from untether.runners import codex_reads
+
+    monkeypatch.setattr(codex_reads, "RESUME_READ_WAIT_S", 0.3)
+    codex = _ThreadModelCodex(tmp_path, monkeypatch)
+    codex.saved.write_text("gpt-6-luna")
+    codex.read_delay.write_text("1.0")
+    codex.run_delay.write_text("2.0")
+    ticks: list[float] = []
+
+    async def other_chat() -> None:
+        while True:
+            ticks.append(time.monotonic())
+            await anyio.sleep(0.02)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(other_chat)
+        done, shown = await codex.send()
+        tg.cancel_scope.cancel()
+    assert (done.answer, shown) == ("gpt-6-luna", None)
+    assert max(b - a for a, b in itertools.pairwise(ticks)) < 0.5
+    await codex.reads_done()
+    codex.run_delay.unlink()
+    done, shown = await codex.send()
+    assert (done.answer, shown) == ("gpt-6.1-sol", "gpt-6.1-sol")
+    await codex.reads_done()
+
+
+@pytest.mark.anyio
+async def test_1747_cancel_while_the_config_is_read_starts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex = _ThreadModelCodex(tmp_path, monkeypatch)
+    codex.read_delay.write_text("1.0")
+    start = time.monotonic()
+    with anyio.move_on_after(0.3) as scope:
+        await codex.send()
+    assert scope.cancelled_caught and time.monotonic() - start < 0.8
+    assert codex.runner.last_pid is None  # no `codex exec` was started
+    await codex.reads_done()
 
 
 def test_1747_an_edited_codex_config_is_not_outvoted_by_the_cache(

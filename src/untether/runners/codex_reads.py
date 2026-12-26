@@ -61,6 +61,9 @@ REASONING_PAGE_MAX_AGE_S = 60.0
 # The run footer accepts a usage snapshot this old; it never fetches.
 FOOTER_MAX_AGE_S = 900.0
 WARMUP_INTERVAL_S = 3600.0
+# #1747: how long a resumed exec run waits for the config read (1 to 1.6 s on
+# codex-cli 0.179.0).
+RESUME_READ_WAIT_S = 4.0
 # Tests switch this off so a fake `codex` never gets an unexpected spawn.
 WARMUP_ENABLED = True
 
@@ -828,6 +831,29 @@ def maybe_warm_up(runner: CodexRunner, cwd: str | None) -> None:
 
 
 _WARM_TASKS: set[asyncio.Task[None]] = set()
+
+
+async def ensure_effective_model(runner: CodexRunner, cwd: str) -> None:
+    """#1747: have the configured model for *cwd* cached before a resumed exec
+    run is started on it. At most ``RESUME_READ_WAIT_S``; the read itself goes
+    on in the background, so a slow one still serves the next run."""
+    if not WARMUP_ENABLED or peek_effective_model(runner.command(), cwd):
+        return
+
+    async def read() -> None:
+        try:
+            await get_catalogue(runner, cwd, max_age_s=_since_config_edit())
+        except CodexReadError:
+            pass  # logged by the cache, which then waits before the next try
+        except Exception as exc:  # noqa: BLE001 — the run goes ahead without it
+            logger.warning("codex.reads.resume_failed", error=type(exc).__name__)
+
+    task = asyncio.get_running_loop().create_task(read())
+    _WARM_TASKS.add(task)
+    task.add_done_callback(_WARM_TASKS.discard)
+    _, pending = await asyncio.wait({task}, timeout=RESUME_READ_WAIT_S)
+    if pending:
+        logger.warning("codex.reads.resume_timeout", wait_s=RESUME_READ_WAIT_S)
 
 
 # --- run footer and cap-hit reset (#966) ------------------------------------
