@@ -433,6 +433,9 @@ _INFO_NOTICES = (
     "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} `/trigger` is now `/listen`",
     # The 💡 hint after it is built at run time and names the next step.
     "\N{WARNING SIGN} Restart timed out",
+    # #1822: always followed by ``_OUTDATED_NEWER`` or ``_OUTDATED_NONE``.
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} The plan you approved wasn't"
+    " carried out",
 )
 
 
