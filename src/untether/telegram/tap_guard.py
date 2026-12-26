@@ -26,7 +26,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..interactive.buttons import CONTROL_CALLBACK_PREFIXES
-from ..interactive.questions import get_ask_question_flow_by_id, open_question_text
+from ..interactive.questions import (
+    get_ask_question_flow_by_id,
+    open_question_text,
+    questions_behind,
+)
 
 __all__ = [
     "NEW_REQUEST_TOAST",
@@ -113,12 +117,17 @@ def note_card_tapped(
 
 
 def note_buttons_sent(
-    chat_id: int, message_id: int, reply_markup: Any, *, deleted: bool = False
+    chat_id: int,
+    message_id: int,
+    reply_markup: Any,
+    *,
+    text: str = "",
+    deleted: bool = False,
 ) -> None:
     """Telegram has taken a send, an edit or a delete of this message."""
     rows = (reply_markup or {}).get("inline_keyboard") or []
     data = [button.get("callback_data") or "" for row in rows for button in row]
-    _note_card(chat_id, message_id, data, deleted=deleted)
+    _note_card(chat_id, message_id, data, text=text, deleted=deleted)
     tap = _RECENT_TAPS.get((chat_id, message_id))
     if tap is None or tap.data in data:
         return
@@ -133,14 +142,20 @@ def note_buttons_sent(
 
 
 def _note_card(
-    chat_id: int, message_id: int, data: list[str], *, deleted: bool
+    chat_id: int, message_id: int, data: list[str], *, text: str, deleted: bool
 ) -> None:
     now = time.monotonic()
     shown = next((_answers(d) for d in data if d.startswith(_ANSWER_PREFIXES)), "")
     about = _about(shown) if shown else None
     question = about is not None and about[1] is not None
-    if about is not None and question and about not in _FIRST_SHOWN:
-        _FIRST_SHOWN[about] = now
+    readable: list[tuple[str, int | None]] = []
+    if about is not None and question:
+        readable = [about]
+    elif about is not None and text:
+        # A question can wait on the card behind an approval, without buttons.
+        readable = [*questions_behind(about[0], text)]
+    for asked in readable:
+        _FIRST_SHOWN.setdefault(asked, now)
         _trim(_FIRST_SHOWN)
     card = _CARDS.get((chat_id, message_id))
     if card is None:

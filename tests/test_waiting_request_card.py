@@ -432,3 +432,26 @@ def test_1816_a_question_is_masked_wherever_its_title_goes(
         assert "[secret]" in shown or "[REDACTED]" in shown, name
     # The waiting card itself shows the question as it is (#1774).
     assert text in _render([event]).text
+
+
+def test_1823_the_left_out_line_shows_whenever_it_fits() -> None:
+    from untether.markdown import HARD_BREAK
+
+    formatter = MarkdownFormatter()
+    for size in range(3300, 3501):
+        tracker = ProgressTracker(engine="claude")
+        for event in (
+            _done("c", "echo " + "y" * 200),
+            _started(
+                "r1",
+                "x" * size,
+                _codex_card("r1").action.detail["inline_keyboard"]["buttons"],
+            ),
+        ):
+            tracker.note_event(event)
+        body, _cut = formatter._format_body(tracker.snapshot(), now=None, units=3500)
+        assert body is not None
+        notice = "…(1 other row left out)" + HARD_BREAK
+        assert utf16_len(body) <= 3500
+        if "yyy" not in body and notice not in body:
+            assert utf16_len(notice + body) > 3500, size

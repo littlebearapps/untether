@@ -2159,6 +2159,48 @@ async def test_1818_a_button_answer_is_noted_from_its_arrival(
     flow = questions.AskQuestionState("req-1", 123, asked)
     monkeypatch.setitem(questions._ASK_QUESTION_FLOWS, "req-1", flow)
     await _tap_at(make_cfg(FakeTransport()), "aq:opt:0:q0:req-1", clock.now - 4)
-    assert [(at, rid) for at, *_, rid in questions._ANSWERS_SENT] == [
+    assert [(at, rid) for at, *_, rid in questions._ANSWERS] == [
         (clock.now - 4, "req-1")
     ]
+
+
+@pytest.mark.anyio
+async def test_1817_an_old_other_button_records_the_question_it_opened(
+    monkeypatch, control_registries
+) -> None:
+    """Drawn before an upgrade: ``aq:other``, without a request."""
+    from untether.interactive.questions import _ASK_QUESTION_FLOWS, AskQuestionState
+    from untether.telegram.commands.ask_question import AskQuestionCommand
+    from untether.telegram.tap_guard import message_about
+
+    transport = FakeTransport()
+    monkeypatch.setattr(
+        dispatch_mod, "get_command", lambda *a, **kw: AskQuestionCommand()
+    )
+    flow = AskQuestionState("req-1", 123, [{"question": "A?"}])
+    monkeypatch.setitem(_ASK_QUESTION_FLOWS, "req-1", flow)
+    await _dispatch_control(make_cfg(transport), "aq:other", "cb-1")
+    about = message_about(123, transport.send_calls[-1]["ref"].message_id)
+    assert about is not None and (about.request_id, about.question) == ("req-1", 0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("how", ["send", "edit"])
+async def test_1818_the_client_passes_on_the_text_telegram_took(
+    monkeypatch, clock, how
+) -> None:
+    """A question drawn behind an approval counts from that send or edit."""
+    from untether.interactive import questions, registry
+    from untether.telegram.tap_guard import first_shown
+
+    flow = questions.AskQuestionState("req-q", 123, [{"question": "A?"}])
+    monkeypatch.setitem(questions._ASK_QUESTION_FLOWS, "req-q", flow)
+    for rid in ("req-q", "req-a"):
+        monkeypatch.setitem(registry._REQUEST_TO_SESSION, rid, "codex:s")
+    client = _SlowTelegram(clock, delay=0.0).client
+    text, markup = "▸ Run command\n▸ ❓ A? · 5s", _keyboard("ia:approve:req-a")
+    if how == "send":
+        await client.send_message(123, text, reply_markup=markup)
+    else:
+        await client.edit_message_text(123, 42, text, reply_markup=markup)
+    assert first_shown("req-q", 0) == clock.now

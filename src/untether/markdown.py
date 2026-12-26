@@ -951,8 +951,9 @@ class MarkdownFormatter:
         if state.background and not background:
             left_out.append("background tasks")
         lines = [kept[n] for n in sorted(kept)]
-        if left_out and left >= 0:
-            lines.insert(0, f"…({' and '.join(left_out)} left out)")
+        notice = f"…({' and '.join(left_out)} left out)"
+        if left_out and utf16_len(notice) + 3 <= left + _LEFT_OUT_UNITS:
+            lines.insert(0, notice)
         body = HARD_BREAK.join(lines)
         return (f"{body}\n\n{background}" if background else body), cut
 

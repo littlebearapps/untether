@@ -9,7 +9,10 @@ import anyio
 from ...commands import CommandContext, CommandResult, get_command, is_callback_only
 from ...config import ConfigError
 from ...context import RunContext
-from ...interactive.questions import parse_ask_callback
+from ...interactive.questions import (
+    ask_flow_for_callback,
+    parse_ask_callback,
+)
 from ...logging import get_logger
 from ...model import EngineId, ResumeToken
 from ...runner_bridge import RunningTasks, _utf16_len, register_ephemeral_message
@@ -794,12 +797,15 @@ async def _dispatch_callback(
                     and (asked := parse_ask_callback(args_text)).action == "other"
                 ):
                     # #1817: a reply to "Type your answer" is for this question.
-                    note_notice(
-                        chat_id,
-                        cast(int, sent_ref.message_id),
-                        asked.request_id or "",
-                        asked.question or 0,
-                    )
+                    flow = ask_flow_for_callback(args_text, chat_id)
+                    request_id = asked.request_id or (flow and flow.request_id)
+                    if request_id:  # an old button names none
+                        note_notice(
+                            chat_id,
+                            cast(int, sent_ref.message_id),
+                            request_id,
+                            asked.question or 0,
+                        )
     finally:
         # #685: a claim the early toast reserved must never outlive this
         # callback — even when handle raised or was cancelled.

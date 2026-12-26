@@ -213,7 +213,7 @@ class TelegramClient:
                 **({"on_failure": on_failure} if on_failure is not None else {}),
             )
             if isinstance(sent, Message):
-                note_buttons_sent(chat_id, sent.message_id, reply_markup)  # #1833
+                note_buttons_sent(chat_id, sent.message_id, reply_markup, text=text)
             return sent
 
         report_unknown = current_abandoned_followup()
@@ -327,7 +327,7 @@ class TelegramClient:
                 wait=wait,
             )
             if edited is not None:
-                note_buttons_sent(chat_id, message_id, reply_markup)  # #1738
+                note_buttons_sent(chat_id, message_id, reply_markup, text=text)
             return edited
 
         # #598: opt this op into the SUPERSEDED disposition so a coalesced edit

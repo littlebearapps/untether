@@ -278,6 +278,8 @@ _QUESTION_MESSAGES: dict[str, list[tuple[Transport, MessageRef, str]]] = {}
 QUESTION_NOTED = "✅ Answer noted"
 QUESTION_DONE = "✅ Answered"
 QUESTION_NOT_SENT = "❌ Not delivered: the session may have ended. Send your answer as a normal message."
+# Codex's secret questions: as a normal message the value would be a prompt.
+SECRET_NOT_SENT = "❌ Not delivered: the session may have ended. Don't send it as a normal message: Codex has to ask for it again."
 QUESTION_CLOSED = "⏹️ No longer needed"
 
 

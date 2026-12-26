@@ -25,6 +25,7 @@ from ..context import (
 )
 from ..directives import DirectiveError, has_context_line, strip_context_lines
 from ..ids import RESERVED_CHAT_COMMANDS, RESERVED_COMMAND_IDS
+from ..interactive.questions import note_answer_tap
 from ..live_sessions import (
     live_backend,
     note_thread_scoped_chat,
@@ -4753,20 +4754,22 @@ async def run_main_loop(
                 # (#1827: `/steer` and `/queue` text is a prompt, never one)
                 if text and not is_voice_transcribed and followup_override is None:
                     from ..interactive.questions import (
-                        another_just_answered,
                         answer_ask_question,
                         arrived_unread,
                         ask_flow_is_secret,
                         awaits_text_from,
                         get_ask_question_flow_by_id,
-                        note_answer_sent,
+                        just_answered,
+                        note_answer,
                         open_ask_requests,
                         open_question_text,
                         questions_in_text,
+                        quote_is_of_another_question,
                         reply_is_to_another_question,
                         typed_answer_target,
                     )
                     from ..runner_bridge import (
+                        SECRET_NOT_SENT,
                         asking_session_is,
                         retire_answered_keyboard,
                     )
@@ -4936,11 +4939,20 @@ async def run_main_loop(
                         if same_question and not typing:
                             say(_SAME_QUESTION_TEXT)
                             return
-                        if reply_id is not None and reply_is_to_another_question(
-                            ask_req_id,
-                            replied_text,
-                            replied_ask,
-                            notice=about is not None and about.notice,
+                        if reply_id is not None and (
+                            reply_is_to_another_question(
+                                ask_req_id,
+                                replied_text,
+                                replied_ask,
+                                notice=about is not None and about.notice,
+                            )
+                            or (
+                                replied_text
+                                and msg.reply_quote_text
+                                and quote_is_of_another_question(
+                                    ask_req_id, msg.reply_quote_text, replied_text
+                                )
+                            )
                         ):
                             logger.info(
                                 "ask_user_question.reply_to_another_question",
@@ -4973,8 +4985,7 @@ async def run_main_loop(
                             # A reply says itself what it's for.
                             or (
                                 ask_request_filter is None
-                                and another_just_answered(
-                                    ask_req_id,
+                                and just_answered(
                                     msg.received_at,
                                     TAP_GUARD_S,
                                     msg.chat_id,
@@ -5016,6 +5027,8 @@ async def run_main_loop(
                                         text, secret=secret, question=answered
                                     )
                                     if success
+                                    else SECRET_NOT_SENT
+                                    if secret
                                     else ANSWERS_NOT_SENT,
                                     asks=asked_here,
                                 )
@@ -5025,7 +5038,7 @@ async def run_main_loop(
                             request_id=ask_req_id,
                             answer_len=len(text),
                         )
-                        note_answer_sent(ask_req_id, msg.received_at)
+                        note_answer(ask_req_id, msg.received_at)
                         if await answer_ask_question(ask_req_id, text):
                             retire_answered_keyboard(ask_req_id)
                             say(
@@ -5034,6 +5047,10 @@ async def run_main_loop(
                                 ),
                                 asks=asked_here,
                             )
+                            return
+                        if secret:
+                            # Never on as a prompt, as other text goes below.
+                            say(SECRET_NOT_SENT, asks=asked_here)
                             return
 
                 # #523: catch `.new`-style leading-dot typos for slash
@@ -5251,6 +5268,12 @@ async def run_main_loop(
                                 update.chat_id, cb_thread_id
                             )
                             cb_stateful_mode = cb_topic_key is not None
+                            note_answer_tap(
+                                cb_command_id,
+                                cb_args_text,
+                                update.chat_id,
+                                update.received_at,
+                            )
                             # #1265: a settings tap (/config pages) holds the
                             # prompts sent after its menu until it lands.
                             (
