@@ -309,6 +309,11 @@ class ThreadScheduler:
             if self._busy_until.get(key) is done:
                 self._busy_until.pop(key, None)
 
+    async def _start(self, key: str, job: ThreadJob) -> None:
+        """#1822: "not started yet" ends in the same step as the run begins."""
+        self._mark_unstarted(key, -1)
+        await self._run_job(job)
+
     async def _run_job_with_live_pump(self, key: str, job: ThreadJob) -> None:
         """Run ``job``; meanwhile offer the thread's next queued jobs to the
         injector (#776).
@@ -318,14 +323,14 @@ class ThreadScheduler:
         — exactly the jobs that should go *into* that live session.
         """
         if self._inject_job is None:
-            await self._run_job(job)
+            await self._start(key, job)
             return
         async with anyio.create_task_group() as tg:
             finished = anyio.Event()
 
             async def run() -> None:
                 try:
-                    await self._run_job(job)
+                    await self._start(key, job)
                 finally:
                     finished.set()
 
@@ -535,6 +540,7 @@ class ThreadScheduler:
                         self._held.add((job.chat_id, job.progress_ref.message_id))
                     self._mark_unstarted(key, 1)
 
+                run = False
                 try:
                     # #776: a follow-up for a session whose process is still
                     # live goes into that process (queued until its turn
@@ -543,8 +549,10 @@ class ThreadScheduler:
                         continue
                     if await self._hold_back(key, job, go_ahead):
                         return
+                    run = True
                 finally:
-                    self._mark_unstarted(key, -1)
+                    if not run:
+                        self._mark_unstarted(key, -1)
 
                 try:
                     await self._run_job_with_live_pump(key, job)

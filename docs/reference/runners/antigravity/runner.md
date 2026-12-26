@@ -482,8 +482,10 @@ by resuming the conversation; there is no hook gate and nothing is held open.
 5. **Deny** runs nothing. The conversation is kept: a message carries on planning, `/new` starts over.
 6. **Let's discuss** runs nothing either. Your next message is a plan turn on the same conversation; agy rewrites
    the plan (probed 2026-10-13: the same file, project untouched) and a new card appears.
-7. **An older card while a new plan turn runs** ([#1299](https://github.com/littlebearapps/untether/issues/1299)) is
-   on hold: a tap runs nothing, says `Antigravity is still working on your last message` and leaves the buttons
+7. **An older card once a newer message has arrived** ([#1299](https://github.com/littlebearapps/untether/issues/1299),
+   [#1822](https://github.com/littlebearapps/untether/issues/1822)) is on hold: from its arrival in the chat (read off
+   the arrival line and the queue: `loop.message_waiting`), through the pre-launch checks (`run_starting`), to the end
+   of a plan turn (`turn_started(hold=True)`). A turn in another mode closes the card when it starts. A tap runs nothing, says `Antigravity is still working on your last message` and leaves the buttons
    (`antigravity.plan.tap_refused reason=planning`). How the turn ends decides the card:
    - A new plan card is posted: the old card loses its buttons and says `Replaced by a newer plan`.
    - The turn is cancelled, stopped, fails or writes no plan, and agy hadn't started writing a plan file: the old
@@ -491,6 +493,11 @@ by resuming the conversation; there is no hook gate and nothing is held open.
    - agy had started writing a plan file (`antigravity.plan.superseded`) but no card came: the old card is closed
      (`No longer current`), because approving it could carry out the unfinished rewrite. After `/cancel` its buttons
      stay until it's tapped.
+
+   **The approved run checks again right before it starts** (`approval_stands`): no turn and no newer plan on the
+   conversation since the tap, and the plan file still has the approved text (a hash: agy reuses
+   `implementation_plan.md`). Otherwise nothing runs: WARNING `antigravity.plan.approval_outdated`, the card reads
+   `Approved, but not carried out`, and a message replies to the newer plan's card if there is one.
 8. **No plan written** (the model answered instead): the answer is shown as usual with a one-line note that there
    is nothing to approve yet, or that the earlier plan still stands when its card is open
    (`antigravity.plan.no_artifact`).

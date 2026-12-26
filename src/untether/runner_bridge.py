@@ -8423,6 +8423,12 @@ async def handle_message(
                         logger.debug("session.clear_failed", exc_info=True)
                 resume_token = None
 
+    if resume_token is None and context is not None and context.approved_plan:
+        # #1822: diverted above to a fresh session, which has no plan.
+        from .utils.antigravity_plan import drop_approval
+
+        drop_approval(context.approved_plan)
+
     # #1717: a /new sent while this waited (cwd lookup, hand-off, a recovery
     # re-entry's gap) found no running task to cancel. Asked right before the
     # run registers below, with no await in between once it says yes.

@@ -33,7 +33,9 @@ queued (:func:`place`). ``/new`` covers it with the scheduler's
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -60,6 +62,27 @@ class Ticket:
 
 
 _LINES: dict[Scope, deque[Ticket]] = {}
+# #1822: messages still on their way to a line: ``(chat_id, thread_id)``.
+_ARRIVING: list[tuple[int, int | None]] = []
+
+
+def arrive(chat_id: int, thread_id: int | None) -> Callable[[], None]:
+    """A message was accepted whose prompt comes later (a voice note being
+    transcribed, an upload being saved). Call the result once it is in line,
+    or won't be."""
+    entry = (chat_id, thread_id)
+    _ARRIVING.append(entry)
+    return partial(_ARRIVING.remove, entry)
+
+
+def message_waiting(chat_id: int, thread_filter: ThreadFilter | None) -> bool:
+    """#1822: a message in this chat (or topic) hasn't its place yet, so which
+    conversation it goes to isn't known."""
+    scopes = [*_ARRIVING, *((s[0], s[1]) for s in _LINES)]
+    return any(
+        chat == chat_id and (thread_filter is None or thread_filter(thread))
+        for chat, thread in scopes
+    )
 
 
 def take(scope: Scope) -> Ticket:

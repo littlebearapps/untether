@@ -24,12 +24,15 @@ approved run's mode (Ask me); "Let's discuss" reads "Keep planning".
 
 from __future__ import annotations
 
+import contextlib
+
 import anyio
 
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...logging import get_logger
 from ...model import ResumeToken
-from ...transport import MessageRef, RenderedMessage
+from ...runner import review_card_ref
+from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 from ...utils import antigravity_plan
 from .ask_question import _ALREADY_ANSWERED_TOAST
 
@@ -44,8 +47,8 @@ _EARLY_TOASTS = {
 _EXPIRED_TOAST = "This plan has expired"
 _SUPERSEDED_TOAST = "A newer plan replaced this one"
 _CLOSED_TOAST = "This plan is no longer current"
-# #1299: a plan turn is running on the conversation.
-_PLANNING_TOAST = "Antigravity is still working on your last message"
+# #1299, #1822: a newer message comes first (arrived, queued, or being planned).
+_PLANNING_TOAST = "{engine} is still working on your last message"
 
 _EXPIRED_TEXT = (
     "⚠️ This plan card has expired (or Untether restarted) — send a message "
@@ -53,10 +56,23 @@ _EXPIRED_TEXT = (
 )
 _SUPERSEDED_TEXT = "ℹ️ A newer plan replaced this one — use the latest card."
 _CLOSED_TEXT = "ℹ️ This plan is no longer current — nothing was changed."
-_PLANNING_TEXT = (
-    "ℹ️ Antigravity is still working on your last message, so this plan is on "
-    "hold. If no new plan comes, you can approve this one afterwards."
+_PLANNING_TEXT = {
+    "antigravity": (
+        "ℹ️ Antigravity is still working on your last message, so this plan is on "
+        "hold. If no new plan comes, you can approve this one afterwards."
+    ),
+    "codex": (
+        "ℹ️ Codex is still working on your last message, so this plan is on hold. "
+        "Your message replaces it, unless it never runs (/cancel)."
+    ),
+}
+# #1822: the approved run found that the conversation had moved on.
+_OUTDATED_TEXT = (
+    "⚠️ The plan you approved wasn't carried out: the conversation moved on, or "
+    "the plan changed, before {engine} could start. Nothing was changed."
 )
+_OUTDATED_NEWER = " The newer plan is on the card above: check it, then approve that."
+_OUTDATED_NONE = " Send a message to get a new plan."
 _ALREADY_TEXT = f"ℹ️ {_ALREADY_ANSWERED_TOAST}"
 _UNAVAILABLE_TEXT = "⚠️ Untether couldn't start the approved run here — try again."
 _MOVED_TEXT = (
@@ -89,25 +105,33 @@ def _early_toast(action: str, plan: antigravity_plan.PendingPlan | None) -> str:
     return _EARLY_TOASTS[_toast_key(action)]
 
 
-def _refusal_toast(reason: str) -> str:
+def _engine_of(plan: antigravity_plan.PendingPlan | None) -> str:
+    return plan.engine if plan is not None else "antigravity"
+
+
+def _planning_toast(plan: antigravity_plan.PendingPlan | None) -> str:
+    return _PLANNING_TOAST.format(engine=antigravity_plan.engine_name(_engine_of(plan)))
+
+
+def _refusal_toast(reason: str, plan: antigravity_plan.PendingPlan | None) -> str:
     if reason == "superseded":
         return _SUPERSEDED_TOAST
     if reason == "closed":
         return _CLOSED_TOAST
     if reason == "planning":
-        return _PLANNING_TOAST
+        return _planning_toast(plan)
     if reason == "expired":
         return _EXPIRED_TOAST
     return _ALREADY_ANSWERED_TOAST
 
 
-def _refusal_text(reason: str) -> str:
+def _refusal_text(reason: str, plan: antigravity_plan.PendingPlan | None) -> str:
     if reason == "superseded":
         return _SUPERSEDED_TEXT
     if reason == "closed":
         return _CLOSED_TEXT
     if reason == "planning":
-        return _PLANNING_TEXT
+        return _PLANNING_TEXT[_engine_of(plan)]
     if reason == "expired":
         return _EXPIRED_TEXT
     return _ALREADY_TEXT
@@ -141,19 +165,22 @@ class AntigravityPlanCommand:
                 if plan is None:
                     return _EXPIRED_TOAST
                 if plan.status in ("pending", "discuss"):
-                    if antigravity_plan.is_planning(plan.conversation_id):
-                        return _PLANNING_TOAST
+                    if antigravity_plan.on_hold(plan):
+                        return _planning_toast(plan)
                     return _early_toast(action, plan)
                 return _refusal_toast(
                     antigravity_plan.superseded_reason(plan)
                     if plan.status == "superseded"
-                    else "answered"
+                    else "answered",
+                    plan,
                 )
             reason, plan = antigravity_plan.claim(request_id, channel_id, claim_owner)
         except Exception:  # noqa: BLE001 — a toast must never take out the tap
             logger.debug("antigravity.plan.early_toast_failed", exc_info=True)
             return _EARLY_TOASTS[_toast_key(action)]
-        return _early_toast(action, plan) if reason == "ok" else _refusal_toast(reason)
+        if reason == "ok":
+            return _early_toast(action, plan)
+        return _refusal_toast(reason, plan)
 
     @staticmethod
     def release_early_claim(owner: str) -> None:
@@ -187,7 +214,7 @@ class AntigravityPlanCommand:
                 # #1074: the card now says why and has no buttons; the toast
                 # said so too, so nothing more is posted.
                 return None
-            return CommandResult(text=_refusal_text(reason), notify=False)
+            return CommandResult(text=_refusal_text(reason, plan), notify=False)
 
         index = antigravity_plan.answer_index(action)
         options = plan.extra.get("options")
@@ -235,7 +262,8 @@ class AntigravityPlanCommand:
             if index is not None:
                 prompt = plan.extra["answer"] = options[index]  # type: ignore[index]
             antigravity_plan.resolve(request_id, decision)
-            await self._edit_card(ctx, card_ref, plan, decision)
+            # #1822: queued before the edit, which can wait on Telegram, so a
+            # message sent meanwhile can't get ahead of it.
             await enqueue(
                 prompt,
                 ResumeToken(engine=plan.engine, value=plan.conversation_id),
@@ -243,6 +271,7 @@ class AntigravityPlanCommand:
                 reply_to_message_id=ctx.message.message_id,
                 thread_id=plan.thread_id,
             )
+            await self._edit_card(ctx, card_ref, plan, decision)
             logger.info(
                 "antigravity.plan.decision",
                 decision=decision,
@@ -317,6 +346,51 @@ class AntigravityPlanCommand:
             logger.debug("antigravity.plan.card_edit_failed", exc_info=True)
             return False
         return edited is not None
+
+
+async def refuse_outdated(
+    transport: Transport,
+    request_id: str,
+    *,
+    chat_id: int,
+    reply_to: int,
+    thread_id: int | None,
+) -> None:
+    """#1822: the approved run was about to start, but the conversation no
+    longer holds the plan that was approved. Nothing runs: the card says so,
+    and a message points at the newer plan's card, if there is one."""
+    plan, newer = antigravity_plan.drop_approval(request_id)
+    logger.warning(
+        "antigravity.plan.approval_outdated",
+        request_id=request_id,
+        session_id=plan.conversation_id if plan is not None else None,
+        newer=newer.request_id if newer is not None else None,
+    )
+    if plan is not None:
+        text = antigravity_plan.plan_card_text(plan, "outdated")
+        ref = review_card_ref(request_id)
+        if ref is not None:
+            with contextlib.suppress(Exception):  # the message below says it too
+                await transport.edit(
+                    ref=ref,
+                    message=RenderedMessage(
+                        text=text,
+                        extra={"entities": [], "reply_markup": {"inline_keyboard": []}},
+                    ),
+                )
+    newer_ref = review_card_ref(newer.request_id) if newer is not None else None
+    text = _OUTDATED_TEXT.format(engine=antigravity_plan.engine_name(_engine_of(plan)))
+    await transport.send(
+        channel_id=chat_id,
+        message=RenderedMessage(
+            text=text + (_OUTDATED_NEWER if newer is not None else _OUTDATED_NONE)
+        ),
+        options=SendOptions(
+            reply_to=newer_ref
+            or MessageRef(channel_id=chat_id, message_id=reply_to, thread_id=thread_id),
+            thread_id=thread_id,
+        ),
+    )
 
 
 BACKEND: CommandBackend = AntigravityPlanCommand()

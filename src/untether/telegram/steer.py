@@ -59,6 +59,7 @@ FallbackReason = Literal[
     "queued",
     "other_chat",
     "options_changed",
+    "plan_pending",
 ]
 
 # Default-mode fallback notices are sent once per (chat, thread, reason, run)
@@ -118,6 +119,12 @@ def fallback_notice(reason: FallbackReason, engine: str) -> str:
         return (
             f"{arrow} Settings changed since this run started, so this is queued "
             "and starts with the new ones."
+        )
+    if reason == "plan_pending":
+        # #1822: also for /steer; never folded in behind the plan card.
+        return (
+            f"{arrow} A plan is waiting for your answer on its card, so this is "
+            "queued. It runs once you've answered and that turn has ended."
         )
     if reason == "starting":
         # #1077: agy binds its gate to the conversation only once the run
@@ -422,8 +429,8 @@ async def maybe_steer(
                 # and writes it as the next turn (or refuses it at the limit).
                 logger.info("steer.fallback", chat_id=chat_id, reason="result_pending")
                 return False
-            if outcome == "options_changed":
-                reason = "options_changed"
+            if outcome in ("options_changed", "plan_pending"):
+                reason = outcome
             else:
                 reason = "closing" if outcome == "window_closed" else "no_live"
 
@@ -445,7 +452,7 @@ async def maybe_steer(
         explicit=explicit is not None,
         busy=active is not None,
     )
-    if explicit is not None or owner_live:
+    if explicit is not None or owner_live or reason == "plan_pending":
         # #1676: queued behind the other chat's run even when this chat is idle.
         notify = True
     elif active is None:

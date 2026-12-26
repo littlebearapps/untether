@@ -57,6 +57,7 @@ Voice notes follow the default: a transcribed voice note sent to a steer chat is
 - Forwarded messages
 - Commands
 - A message sent while Claude is asking you a question — a plain-text reply answers the question instead
+- A message sent to Claude while a plan is waiting for your answer (its **Approve Plan** card), `/steer <text>` included. Claude would only read it after you approve, and act on it with no new card. Answer the card first ([#1822](https://github.com/littlebearapps/untether/issues/1822))
 - A message sent after the chat's permission mode, model, reasoning, other `/config` run settings or project changed while a run was working, `/steer <text>` included. The running turn keeps its old settings, so the message starts as soon as that turn ends, with the new ones ([#1824](https://github.com/littlebearapps/untether/issues/1824)). A cron or webhook run has settings of its own: only its permission mode and folder are compared with the chat's
 
 ## When a steer can't be delivered
@@ -75,6 +76,7 @@ The message is queued as normal and Untether tells you why:
 | `↪️ That session belongs to another chat or topic, so it isn't steered — queued instead.` | The message named a session (a typed or quoted `--resume` line) that a run in another chat, or another topic of a forum group, last used. A steer only reaches a session run from the same chat and topic; the queued message resumes the session as its own run once the other chat's process has closed ([#1591](https://github.com/littlebearapps/untether/issues/1591)). |
 | `↪️ The current run is ending — queued instead.` | The run was cancelled or is shutting down, or (Codex) the turn ended or Codex refused the steer, for example while it compacts. |
 | `↪️ Settings changed since this run started, so this is queued and starts with the new ones.` | The chat's mode, model, reasoning or project no longer matches the running turn (see above). Also shown while an approved plan is carried out in a chat that is still in Plan first: your message is planned after that run. |
+| `↪️ A plan is waiting for your answer on its card, so this is queued. It runs once you've answered and that turn has ended.` | Claude's plan card is open. To change the plan, tap **Deny** (or **Let's discuss** on an outline card): the queued message then runs next. |
 | `↪️ Earlier messages are still waiting to run — queued behind them.` | A message you sent earlier is still queued for this session, so this one waits its turn behind it instead of jumping ahead into the current run (`/steer <text>` still steers) ([#1164](https://github.com/littlebearapps/untether/issues/1164)). |
 
 In a forum group, "running" means running in the topic you sent the message in (General counts as its own topic); a run in another topic doesn't produce a notice ([#990](https://github.com/littlebearapps/untether/issues/990)). Likewise a `/<engine>` message for a different engine from the busy run (say `/codex …` while Claude Code is working) starts on its own without a notice ([#1177](https://github.com/littlebearapps/untether/issues/1177)).
@@ -98,6 +100,6 @@ A message you send while the chat's first run is still starting (a new chat, or 
 ## Related
 
 - [Inline settings menu](inline-settings.md) — the `/config` Follow-up page
-- [Interactive approval](interactive-approval.md) — a steer sent while an approval is pending is read after the tool is approved or denied
+- [Interactive approval](interactive-approval.md) — a steer sent while a tool approval is pending is read after the tool is approved or denied (a plan approval is different: see above)
 - [Commands reference](../reference/commands-and-directives.md)
 - [Claude runner: live sessions](../reference/runners/claude/runner.md#live-sessions-776)

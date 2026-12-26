@@ -1458,6 +1458,7 @@ SteerOutcome = Literal[
     "no_live_session",
     "window_closed",
     "options_changed",
+    "plan_pending",
     "write_failed",
     "result_pending",
 ]
@@ -1468,6 +1469,16 @@ _UNSET_OPTIONS: Any = object()
 def _cwd_label(cwd: Any) -> str | None:
     """#996: a working directory as logged (None = Untether's own cwd)."""
     return None if cwd is None else str(cwd)
+
+
+def plan_approval_pending(session_id: str) -> bool:
+    """#1822: a plan card of this session is waiting for its answer: an
+    ExitPlanMode held open, or a ``da:`` one (Pause & Outline)."""
+    return any(
+        owner == session_id
+        and (rid.startswith("da:") or _REQUEST_TO_TOOL_NAME.get(rid) == "ExitPlanMode")
+        for rid, owner in _REQUEST_TO_SESSION.items()
+    )
 
 
 async def close_steer_window(session_id: str, reason: str) -> bool:
@@ -1539,6 +1550,10 @@ async def steer_into_session(
                 cwd=_cwd_label(cwd),
             )
             return "options_changed"
+        if not live.idle and plan_approval_pending(session_id):
+            # #1822: the CLI would read it only once the plan is answered, so
+            # an Approve would carry out this message under the shown plan.
+            return "plan_pending"
         state = live.state
         if live.idle and live.result_unaccounted:
             # #896: idle, but the bridge hasn't budget-checked the result that

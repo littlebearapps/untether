@@ -55,6 +55,8 @@ When Claude Code tries to exit plan mode (ExitPlanMode), you see three buttons i
 - **❌ Deny** — block and ask Claude Code to explain
 - **📋 Pause & Outline Plan** — require a written plan first (on its own row)
 
+A message you send while this card is open waits for your answer, even in a chat set to steer ([#1822](https://github.com/littlebearapps/untether/issues/1822)): it runs after the turn ends, and in a plan chat it's planned with a card of its own.
+
 In a plan chat the request also says what approving does: *Approving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.* In a chat where Claude Code switched to plan mode on its own (`/planmode off`), it reads *Approving ends planning; Claude still asks before each action.* When you approve after an outline (below), the confirmation reads `✅ Plan approved — Claude will carry it out now · plan mode resumes when it's done` (the second half only when plan mode will come back, as in a plan chat).
 
 <div markdown>

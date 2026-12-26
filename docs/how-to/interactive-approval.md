@@ -332,9 +332,11 @@ Good to know:
   replaces a card, the old card loses its buttons and says `Replaced by a newer plan — use the latest card.` Cards
   expire after 24 hours or when Untether restarts; tapping an expired card takes its buttons off. Send a message to
   get a fresh plan.
-- While Antigravity works on a new message, the earlier plan's card is on hold. If that message is cancelled, fails
-  or brings no new plan, you can still approve the earlier one, unless Antigravity had already started rewriting the
-  plan.
+- As soon as you send a new message, the earlier plan's card is on hold ([#1822](https://github.com/littlebearapps/untether/issues/1822)). If that message is cancelled,
+  fails or brings no new plan, you can still approve the earlier one, unless Antigravity had already started
+  rewriting the plan. A message sent after leaving Plan first closes the card once it starts.
+- Approve carries out the plan on that card or nothing. If the plan changed before Antigravity could start, you get
+  `⚠️ The plan you approved wasn't carried out` and nothing is changed.
 - If Antigravity answers without writing a plan, the answer ends with a note saying so. Reply to keep planning.
 - If Antigravity tries to change a file while planning (copying the plan into the project, say), agy blocks it:
   the step shows `⚠️ Blocked: file change` and the answer ends `Plan first doesn't change files until you approve

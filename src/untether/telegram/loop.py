@@ -28,6 +28,7 @@ from ..live_sessions import (
     live_backend,
     note_thread_scoped_chat,
     session_run_context,
+    topic_filter,
 )
 from ..logging import get_logger
 from ..model import EngineId, ResumeToken
@@ -2024,8 +2025,16 @@ class ResumeResolver:
                         is_resume_line=self._cfg.runtime.is_resume_line,
                     ),
                 )
+                placed = arrival_order.arrive(chat_id, thread_id)  # #1822
+
+                async def send(*args: Any) -> None:
+                    try:
+                        await send_with_resume(*args)
+                    finally:
+                        placed()
+
                 self._task_group.start_soon(
-                    send_with_resume,
+                    send,
                     self._cfg,
                     # #1717: a /new while the queued card is sent drops it.
                     partial(
@@ -2118,11 +2127,23 @@ class MediaGroupBuffer:
         if state is None:
             state = _MediaGroupState(messages=[])
             self._groups[key] = state
-            self._task_group.start_soon(self._flush_media_group, key)
+            self._task_group.start_soon(
+                self._flush_media_group,
+                key,
+                arrival_order.arrive(msg.chat_id, msg.thread_id),  # #1822
+            )
         state.messages.append(msg)
         state.token += 1
 
-    async def _flush_media_group(self, key: tuple[int, str]) -> None:
+    async def _flush_media_group(
+        self, key: tuple[int, str], placed: Callable[[], None]
+    ) -> None:
+        try:
+            await self._flush_when_complete(key)
+        finally:
+            placed()
+
+    async def _flush_when_complete(self, key: tuple[int, str]) -> None:
         while True:
             state = self._groups.get(key)
             if state is None:
@@ -3219,6 +3240,20 @@ async def run_main_loop(
                 async def may_start() -> bool:
                     nonlocal started
                     if not superseded():
+                        plan_id = context.approved_plan if context else None
+                        if plan_id and not started:
+                            from ..utils.antigravity_plan import approval_stands
+                            from .commands.antigravity_plan import refuse_outdated
+
+                            if not approval_stands(plan_id):  # #1822
+                                await refuse_outdated(
+                                    cfg.exec_cfg.transport,
+                                    plan_id,
+                                    chat_id=chat_id,
+                                    reply_to=user_msg_id,
+                                    thread_id=thread_id,
+                                )
+                                return False
                         started = True
                         return True
                     if not started:  # else a recovery re-entry: already told
@@ -3379,20 +3414,23 @@ async def run_main_loop(
                 return True
 
             async def run_thread_job(job: ThreadJob) -> None:
-                await run_job(
-                    cast(int, job.chat_id),
-                    cast(int, job.user_msg_id),
-                    job.text,
-                    job.resume_token,
-                    job.context,
-                    cast(int | None, job.thread_id),
-                    job.session_key,
-                    None,
-                    scheduler.note_thread_known,
-                    None,
-                    job.progress_ref,
-                    superseded=job.superseded,
-                )
+                from ..utils.antigravity_plan import run_starting
+
+                with run_starting(job.resume_token, cast(int, job.chat_id)):
+                    await run_job(
+                        cast(int, job.chat_id),
+                        cast(int, job.user_msg_id),
+                        job.text,
+                        job.resume_token,
+                        job.context,
+                        cast(int | None, job.thread_id),
+                        job.session_key,
+                        None,
+                        scheduler.note_thread_known,
+                        None,
+                        job.progress_ref,
+                        superseded=job.superseded,
+                    )
 
             from ..live_followup import inject_live_followup
 
@@ -3446,6 +3484,34 @@ async def run_main_loop(
             antigravity_plan.install_enqueue(
                 scheduler.enqueue_resume, cfg.runtime.resolve_run_cwd
             )
+
+            def message_waiting(plan: antigravity_plan.PendingPlan) -> bool:
+                """#1822: a message that reached the plan card's chat, or is
+                queued for its conversation, hasn't started its run yet. Read
+                off the queues themselves, so it can't stick."""
+                chat_id = plan.channel_id
+                if chat_id is None:
+                    return False
+                in_topic = topic_filter(chat_id, plan.thread_id)
+                return (
+                    arrival_order.message_waiting(chat_id, in_topic)
+                    or any(
+                        p.msg.chat_id == chat_id
+                        and (in_topic is None or in_topic(p.msg.thread_id))
+                        for p in state.pending_prompts.values()
+                    )
+                    or scheduler.has_unstarted(
+                        ResumeToken(engine=plan.engine, value=plan.conversation_id)
+                    )
+                    # A /continue may resume it: which one isn't known yet.
+                    or any(
+                        job.resume_token.is_continue
+                        and job.resume_token.engine == plan.engine
+                        for job in scheduler.queued_for_chat(chat_id)
+                    )
+                )
+
+            antigravity_plan.install_message_waiting(message_waiting)
 
             # --- /at one-shot delayed runs (#288) ---
             from . import at_scheduler
@@ -4246,6 +4312,8 @@ async def run_main_loop(
                 # Registered before the task starts, so the wait can't miss it.
                 done = anyio.Event()
                 uploads_in_flight.add(done)
+                msg = next(a for a in args if isinstance(a, TelegramIncomingMessage))
+                placed = arrival_order.arrive(msg.chat_id, msg.thread_id)  # #1822
 
                 async def _run() -> None:
                     try:
@@ -4259,6 +4327,7 @@ async def run_main_loop(
                             error_type=type(exc).__name__,
                         )
                     finally:
+                        placed()
                         uploads_in_flight.discard(done)
                         done.set()
 
@@ -4910,6 +4979,7 @@ async def run_main_loop(
                 prev = voice_tails.get(scope)
                 done = anyio.Event()
                 voice_tails[scope] = done
+                placed = arrival_order.arrive(*scope)  # #1822
 
                 async def run() -> None:
                     try:
@@ -4917,6 +4987,7 @@ async def run_main_loop(
                             await prev.wait()
                         await route_message(msg)
                     finally:
+                        placed()
                         done.set()
                         if voice_tails.get(scope) is done:
                             del voice_tails[scope]

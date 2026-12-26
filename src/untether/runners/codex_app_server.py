@@ -2149,7 +2149,18 @@ class CodexAppServerRunner(CodexRunner):
         # #1474: any run on the thread retires its open cards, not only a
         # plan run (after /planmode off an Approve would act outside plan
         # mode). The approved card is already ``approve``, so it's kept.
-        state.superseded_cards = antigravity_plan.supersede(resume.value)
+        state.superseded_cards = antigravity_plan.turn_started(resume.value)
+
+    @staticmethod
+    def _retire_plan_cards(state: AppServerRunState) -> None:
+        """#1822: a later turn of a live session (a follow-up, or one Codex
+        starts itself), or a ``/continue`` once its thread is known."""
+        from ..utils import antigravity_plan
+
+        if state.thread_id is not None:
+            state.superseded_cards.extend(
+                antigravity_plan.turn_started(state.thread_id)
+            )
 
     def _plan_outcome(
         self, state: AppServerRunState, answer: str
@@ -2567,6 +2578,7 @@ class CodexAppServerRunner(CodexRunner):
         self, result: cas.ThreadOpenResult, *, state: AppServerRunState
     ) -> list[UntetherEvent]:
         state.thread_id = result.thread.id
+        self._retire_plan_cards(state)
         _RUNS_BY_THREAD[result.thread.id] = state  # #964 steer target
         if state.unattended is None and state.peer is not None:
             # #963: from here an approval request becomes a card.
@@ -2784,6 +2796,7 @@ class CodexAppServerRunner(CodexRunner):
         state.card_stop = False
         if not (state.live_mode and state.completed_turns):
             return []
+        self._retire_plan_cards(state)
         state.ctx_emitted = None  # re-show % ctx for this turn
         state.compactions = 0  # per turn: else later turns log "auto" (#964)
         state.idle_since = None
@@ -3288,6 +3301,7 @@ async def start_followup(
         return "closed"
     if state.turn_open or _expire_stale_start(state):
         return "busy"
+    CodexAppServerRunner._retire_plan_cards(state)  # #1822
     wait = _StartWait(command_uuid=command_uuid, text=text, compact=compact)
 
     def register(rid: int) -> None:
