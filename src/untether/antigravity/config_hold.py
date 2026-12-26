@@ -40,6 +40,8 @@ class _Change:
 
 # Real project root -> what changed there. One small entry per project.
 _CHANGES: dict[str, _Change] = {}
+# The newest ``since`` a :func:`hold_unknown` card showed, and when.
+_UNKNOWN_SHOWN: list[tuple[float, float]] = []
 
 _RUN: ContextVar[object | None] = ContextVar("untether_config_hold_run", default=None)
 
@@ -86,10 +88,12 @@ def root_of(cwd: Path) -> str:
 def note_change(root: str, paths: list[str]) -> None:
     """``paths``: what changed; empty when the re-scan couldn't tell."""
     change = _CHANGES.get(root)
-    if change is None or change.acknowledged:
-        # Another run may still owe its final about the older change (#1803).
-        untold: set[object] = change.untold if change is not None else set()
-        change = _CHANGES[root] = _Change(untold=set(untold))
+    if change is None or (
+        # What nobody has been told yet stays on the record (#1803).
+        change.acknowledged and not change.untold and not change.unseen
+    ):
+        change = _CHANGES[root] = _Change()
+    change.acknowledged = False
     change.paths.update(paths)
     change.unchecked |= not paths
     change.found_at = time.monotonic()
@@ -127,17 +131,23 @@ def hold_for(root: str) -> JobHold | None:
 
 
 def hold_unknown() -> JobHold:
-    """The job's project couldn't be looked up, so any change may be its."""
+    """The job's project couldn't be looked up, so any change may be its. Its
+    card names no change, so each one still needs a final or a card of its
+    own; once shown, it lets the jobs it holds go on with the next message."""
     changes = list(_CHANGES.values())
-    hold = _hold(
-        max(c.found_at for c in changes),
-        max(c.told_at for c in changes),
-        "Untether couldn't check whether agy's config changed",
-    )
+    # Just past the newest change: Run anyway on that change's own card has
+    # the same time and mustn't pass for one on this card, or the reverse.
+    since = math.nextafter(max(c.found_at for c in changes), math.inf)
+    until = max(c.told_at for c in changes)
+    if _UNKNOWN_SHOWN and not any(c.untold for c in changes):
+        shown_since, shown_at = _UNKNOWN_SHOWN[0]
+        if shown_since == since:
+            until = min(until, shown_at)
+    hold = _hold(since, until, "Untether couldn't check whether agy's config changed")
 
     def shown() -> None:
-        for change in changes:
-            _card_shown(change)
+        if not _UNKNOWN_SHOWN or since > _UNKNOWN_SHOWN[0][0]:
+            _UNKNOWN_SHOWN[:] = [(since, time.monotonic())]
 
     hold.shown = shown
     return hold

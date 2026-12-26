@@ -17,6 +17,7 @@ from ..scheduler import JobHold, ThreadJob, ThreadScheduler
 from ..transport import MessageRef, RenderedMessage, SendOptions
 from .budget_notice import EXPIRED_TOAST
 from .context import queued_context_line
+from .outbox import SUPERSEDED
 from .render import render_markdown
 
 if TYPE_CHECKING:
@@ -93,20 +94,33 @@ async def show_held(
         return None  # dropped while this was built: its card is closed (#1803)
     try:
         if job.progress_ref is not None:
-            if await transport.edit(ref=job.progress_ref, message=message) is not None:
-                hold.shown()
-            return None
+            edited = await transport.edit(ref=job.progress_ref, message=message)
+            if edited is not None:
+                # Not a card a newer edit pushed out, or a dropped message's.
+                if waiting() and edited.raw is not SUPERSEDED:
+                    hold.shown()
+                return None
+            if not waiting():
+                return None
+            # As plain text: nothing left that Telegram could reject.
+            message = RenderedMessage(
+                text=message.text,
+                extra={"reply_markup": message.extra["reply_markup"]},
+            )
         reply_to = MessageRef(channel_id=chat_id, message_id=job.user_msg_id)
-        card_ref = await transport.send(
+        sent = await transport.send(
             channel_id=chat_id,
             message=message,
             options=SendOptions(
                 reply_to=reply_to, notify=False, thread_id=job.thread_id
             ),
         )
-        if card_ref is not None:
+        if sent is not None and not waiting():
+            await transport.delete(ref=sent)  # dropped while it was sent
+            return None
+        if sent is not None:
             hold.shown()
-        return card_ref
+        return sent
     except Exception:  # noqa: BLE001 — a failed card must not stop the queue
         logger.warning("held_jobs.card_failed", chat_id=chat_id, exc_info=True)
         return None

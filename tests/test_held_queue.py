@@ -43,6 +43,7 @@ CHAT = 123
 @pytest.fixture(autouse=True)
 def _clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config_hold, "_CHANGES", {})
+    monkeypatch.setattr(config_hold, "_UNKNOWN_SHOWN", [])
     home = tmp_path / "gemini-config"
     home.mkdir()
     monkeypatch.setattr(scan, "user_config_dir", lambda: home)
@@ -569,6 +570,7 @@ async def test_a_later_change_keeps_what_nobody_has_acknowledged() -> None:
     config_hold.note_change("/p", ["d"])
     hold = config_hold.hold_for("/p")
     assert hold is not None and "`a`, `b`, `c`, `d`" in hold.note
+    config_hold.final_out()
     hold.acknowledge()
     config_hold.note_change("/p", ["e"])
     hold = config_hold.hold_for("/p")
@@ -917,3 +919,232 @@ async def test_1803_a_dropped_card_never_comes_back(
     hold = JobHold(since=0.0, until=float("inf"), note="n")
     assert await _scheduler(body, lambda _job: hold) == []
     assert transport.edit_calls == [] and transport.send_calls == []
+
+
+# --- who has been told (security review of #1803) ---
+
+
+def _cancelled_run(root: str, paths: list[str]) -> None:
+    run = config_hold.run_started()
+    config_hold.note_change(root, paths)
+    config_hold.run_ended(run)
+
+
+def _hold(root: str) -> JobHold:
+    hold = config_hold.hold_for(root)
+    assert hold is not None
+    return hold
+
+
+INF = float("inf")
+
+
+async def test_the_generic_card_discharges_no_named_change() -> None:
+    _cancelled_run("/p", ["a"])
+    generic = config_hold.hold_unknown()
+    assert generic.until == INF
+    generic.shown()
+    assert _hold("/p").until == INF and "`a`" in _hold("/p").note
+    # But it has said its own piece: jobs it holds go on with a new message.
+    assert config_hold.hold_unknown().until < INF
+    # A change found after that card was drawn holds them again.
+    _cancelled_run("/q", ["b"])
+    assert config_hold.hold_unknown().until == INF
+    generic.shown()  # that card, delivered late
+    assert config_hold.hold_unknown().until == INF
+
+
+async def test_the_generic_card_does_not_stand_in_for_a_final_still_owed() -> None:
+    run = config_hold.run_started()
+    config_hold.note_change("/p", ["a"])
+    config_hold.hold_unknown().shown()
+    assert config_hold.hold_unknown().until == INF
+    config_hold.final_out()
+    config_hold.run_ended(run)
+    assert config_hold.hold_unknown().until < INF
+
+
+@pytest.mark.parametrize("ending", ["cancelled", "running"])
+async def test_a_new_record_keeps_what_nobody_was_told(ending: str) -> None:
+    """Run anyway on another card let the queue go on (``acknowledge``)
+    without this change ever being shown."""
+    run = config_hold.run_started()
+    config_hold.note_change("/p", ["a"])
+    config_hold.note_change("/p", [])
+    if ending == "cancelled":
+        config_hold.run_ended(run)
+    _hold("/p").acknowledge()
+    other = config_hold.run_started()
+    config_hold.note_change("/p", ["b"])
+    config_hold.final_out()
+    config_hold.run_ended(other)
+    if ending == "running":
+        config_hold.run_ended(run)  # cancelled after all
+    hold = _hold("/p")
+    assert hold.until == INF
+    assert "`a`, `b`" in hold.note and "couldn't check" in hold.note
+    # Once told and acknowledged, a later change stands alone again.
+    hold.shown()
+    hold.acknowledge()
+    assert _hold("/p").until < INF
+    config_hold.note_change("/p", ["c"])
+    assert "(`c`)" in _hold("/p").note
+
+
+def _held_cfg(transport: Any) -> Any:
+    from types import SimpleNamespace
+
+    from tests.telegram_fakes import _empty_projects
+    from untether.runners.mock import Return, ScriptRunner
+
+    runtime = TransportRuntime(
+        router=_make_router(ScriptRunner([Return(answer="ok")], engine="antigravity")),
+        projects=_empty_projects(),
+    )
+    return SimpleNamespace(
+        runtime=runtime,
+        bot=FakeBot(),
+        exec_cfg=SimpleNamespace(transport=transport, presenter=MarkdownPresenter()),
+    )
+
+
+JOB = ThreadJob(CHAT, 1, "t", TOKEN, progress_ref=MessageRef(CHAT, 2))
+
+
+async def _show(transport: Any, waiting: Callable[[], bool] = lambda: True) -> Any:
+    return await held_jobs.show_held(_held_cfg(transport), JOB, _hold("/p"), waiting)
+
+
+class _Bot(FakeBot):
+    """What the client returns for an edit: SUPERSEDED, a failure, or done."""
+
+    def __init__(self, outcome: Any, *, send_ok: bool = True) -> None:
+        super().__init__()
+        self.outcome, self.send_ok = outcome, send_ok
+
+    async def edit_message_text(self, *args: Any, **kwargs: Any) -> Any:
+        if self.outcome == "ok":
+            return await super().edit_message_text(*args, **kwargs)
+        return self.outcome
+
+    async def send_message(self, *args: Any, **kwargs: Any) -> Any:
+        sent = await super().send_message(*args, **kwargs)
+        return sent if self.send_ok else None
+
+
+async def test_a_superseded_edit_told_nobody() -> None:
+    """Through the real transport: it returns a ref for an edit that a newer
+    one pushed out of the outbox."""
+    from untether.telegram.bridge import TelegramTransport
+    from untether.telegram.outbox import SUPERSEDED
+
+    _cancelled_run("/p", ["a"])
+    bot = _Bot(SUPERSEDED)
+    assert await _show(TelegramTransport(bot)) is None
+    assert _hold("/p").until == INF
+    assert bot.send_calls == []  # the newer edit shows the card
+    bot.outcome = "ok"
+    await _show(TelegramTransport(bot))
+    assert _hold("/p").until < INF
+
+
+async def test_a_card_whose_message_was_dropped_told_nobody() -> None:
+    """/cancel lands while the edit is on its way: its own edit follows."""
+    _cancelled_run("/p", ["a"])
+    still = True
+
+    class Slow(FakeTransport):
+        async def edit(self, **kw: Any) -> Any:
+            nonlocal still
+            ref = await super().edit(**kw)
+            still = False
+            return ref
+
+    await _show(Slow(), lambda: still)
+    assert _hold("/p").until == INF
+
+
+async def test_a_card_that_cannot_be_edited_is_sent_as_a_new_message() -> None:
+    """Else its message would wait with no word and no button."""
+    from untether.telegram.bridge import TelegramTransport
+
+    _cancelled_run("/p", ["a"])
+    bot = _Bot(None)
+    ref = await _show(TelegramTransport(bot))
+    assert ref is not None and ref != JOB.progress_ref
+    (sent,) = bot.send_calls
+    assert "⏸ Held" in sent["text"] and "a" in sent["text"]
+    assert not sent.get("entities")  # nothing Telegram could reject
+    assert _hold("/p").until < INF
+    # Neither arrives: still owed.
+    _cancelled_run("/p", ["b"])
+    assert await _show(TelegramTransport(_Bot(None, send_ok=False))) is None
+    assert _hold("/p").until == INF
+
+
+async def test_a_queue_is_never_stuck_behind_an_undeliverable_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing gets through for a while: every new message tries again, and
+    once a card is out, the next message lets the queue go on."""
+    _cancelled_run("/p", ["a"])
+
+    class Flaky(FakeTransport):
+        down = True
+
+        async def edit(self, **kw: Any) -> Any:
+            return None if self.down else await super().edit(**kw)
+
+        async def send(self, **kw: Any) -> Any:
+            return None if self.down else await super().send(**kw)
+
+    transport = Flaky()
+    cfg = _held_cfg(transport)
+
+    async def body(s: ThreadScheduler, ran: list[str], _shown: list[tuple]) -> None:
+        async def show(*args: Any) -> MessageRef | None:
+            return await held_jobs.show_held(cfg, *args)
+
+        s._show_held = show
+
+        async def send(n: int) -> None:
+            await s.enqueue_resume(
+                CHAT, n, f"m{n}", TOKEN, progress_ref=MessageRef(CHAT, 100 + n)
+            )
+            await anyio.sleep(0.03)
+
+        await send(1)
+        await send(2)
+        assert ran == []
+        transport.down = False
+        await send(3)
+        assert ran == []  # the card is out only now
+        await send(4)
+
+    assert await _scheduler(body, lambda _job: _hold("/p")) == ["m1", "m2", "m3", "m4"]
+
+
+async def test_run_anyway_works_on_the_replacement_card() -> None:
+    _cancelled_run("/p", ["a"])
+
+    class NoEdits(FakeTransport):
+        async def edit(self, **_: Any) -> None:
+            return None
+
+    transport = NoEdits()
+    cfg = _held_cfg(transport)
+
+    async def body(s: ThreadScheduler, ran: list[str], _shown: list[tuple]) -> None:
+        async def show(*args: Any) -> MessageRef | None:
+            return await held_jobs.show_held(cfg, *args)
+
+        s._show_held = show
+        await s.enqueue_resume(CHAT, 1, "m1", TOKEN, progress_ref=MessageRef(CHAT, 101))
+        await anyio.sleep(0.03)
+        (sent,) = transport.send_calls
+        assert [j.progress_ref for j in s.queued_for_chat(CHAT)] == [sent["ref"]]
+        assert await s.release_held(CHAT, sent["ref"].message_id, _hold("/p").since)
+
+    assert await _scheduler(body, lambda _job: _hold("/p")) == ["m1"]
+    # The person tapped that very card: nothing is owed any more.
+    assert _hold("/p").until < INF

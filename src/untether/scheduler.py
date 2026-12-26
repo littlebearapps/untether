@@ -45,7 +45,7 @@ class JobHold:
     note: str  # markdown
     # Called once someone has let the queue go on.
     acknowledge: Callable[[], None] = lambda: None
-    # Called once a card with ``note`` is in the chat.
+    # Called once a card with ``note`` is known to be in the chat.
     shown: Callable[[], None] = lambda: None
 
 
@@ -76,7 +76,7 @@ InjectJob = Callable[..., Awaitable[bool]]
 HoldJob = Callable[[ThreadJob], Awaitable[JobHold | None]]
 # Shows a hold on a job's queued card, unless the job isn't waiting any more
 # by then (the predicate). Returns the card when it had to send one (the job
-# had none).
+# had none, or its card couldn't be edited).
 ShowHeld = Callable[
     [ThreadJob, JobHold, Callable[[], bool]], Awaitable[MessageRef | None]
 ]
@@ -486,7 +486,10 @@ class ThreadScheduler:
         async with self._lock:
             queue = self._pending_by_thread.setdefault(key, deque())
             # Read here: the tap can come while this worker is checking (#1803).
-            if self._go_ahead.get(key, float("-inf")) >= hold.since or any(
+            go_ahead = self._go_ahead.get(key, float("-inf"))
+            if go_ahead == hold.since:
+                hold.shown()  # tapped on this very card
+            if go_ahead >= hold.since or any(
                 j.received_at > hold.until for j in (job, *queue)
             ):
                 hold.acknowledge()
@@ -513,6 +516,10 @@ class ThreadScheduler:
                 if waiting in queue:
                     listed = replace(waiting, progress_ref=card)
                     queue[queue.index(waiting)] = listed
+                    if waiting.progress_ref is not None:  # couldn't be edited
+                        self._queued_by_progress.pop(
+                            (waiting.chat_id, waiting.progress_ref.message_id), None
+                        )
                     self._queued_by_progress[(waiting.chat_id, card.message_id)] = (
                         listed
                     )
