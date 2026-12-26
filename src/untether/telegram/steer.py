@@ -144,14 +144,21 @@ def _active_run_ref(
     running_tasks: Mapping[MessageRef, Any],
     chat_id: int,
     thread_filter: ThreadFilter | None,
+    *,
+    engine: str,
+    token: ResumeToken | None,
 ) -> MessageRef | None:
-    """The progress ref of a run doing work in this chat/topic, if any (a
-    live session idling between turns doesn't count).
+    """The progress ref of the working run in this chat/topic that a message
+    for ``token``'s session queues behind, if any (a live session idling
+    between turns doesn't count).
 
     #990: scoped like ``/new`` and ``/cancel`` (#826) — ``thread_filter``
     (from :func:`~.topics.thread_filter_for`) is matched against the *task's*
     thread, never the echoed ``ref.thread_id``, so a forum's General topic
     never picks up another topic's run. ``None`` = the whole chat.
+
+    #1177, #1821: a run of another engine or session holds nothing up. One
+    that hasn't reported its session yet may be this message's.
     """
     from ..runner_bridge import running_task_is_live_idle
 
@@ -167,19 +174,13 @@ def _active_run_ref(
             continue
         if running_task_is_live_idle(task):
             continue
+        if (getattr(task, "engine", None) or engine) != engine:
+            continue
+        session = getattr(task, "resume", None)
+        if session is not None and session != token:
+            continue
         return ref
     return None
-
-
-def _turn_running(running_tasks: Mapping[MessageRef, Any], session_id: str) -> bool:
-    """A run of this session is working on a turn (not idle between turns)."""
-    from ..runner_bridge import running_task_is_live_idle
-
-    return any(
-        getattr(getattr(task, "resume", None), "value", None) == session_id
-        and not running_task_is_live_idle(task)
-        for task in running_tasks.values()
-    )
 
 
 def _run_starting(task: Any) -> bool:
@@ -416,13 +417,6 @@ async def maybe_steer(
                         else STEERED_ACK,
                     )
                 return True
-            if outcome == "options_changed" and not _turn_running(
-                running_tasks, session_id
-            ):
-                # The queue path closes the idle process and resumes with the
-                # new settings (and says so) — nothing to add here.
-                logger.info("steer.fallback", chat_id=chat_id, reason="options_changed")
-                return False
             if outcome == "result_pending":
                 # #896: the session just went idle and its result hasn't been
                 # budget-checked yet — the queue path waits for that check
@@ -435,7 +429,9 @@ async def maybe_steer(
                 reason = "closing" if outcome == "window_closed" else "no_live"
 
     assert reason is not None
-    active = _active_run_ref(running_tasks, chat_id, thread_filter)
+    active = _active_run_ref(
+        running_tasks, chat_id, thread_filter, engine=target_engine, token=resume_token
+    )
     if (
         reason == "no_live"
         and target_engine == "antigravity"
@@ -452,20 +448,15 @@ async def maybe_steer(
         explicit=explicit is not None,
         busy=active is not None,
     )
-    if explicit is not None or owner_live or reason == "plan_pending":
+    if owner_live or reason == "plan_pending":
         # #1676: queued behind the other chat's run even when this chat is idle.
         notify = True
     elif active is None:
-        # Default steer mode with nothing running: the message simply runs.
-        notify = False
-    elif (active_engine := getattr(running_tasks[active], "engine", None)) and (
-        active_engine != target_engine
-    ):
-        # #1177: a `/<engine>` directive for another engine was never a steer
-        # of the busy run — it starts on its own, so "queued instead" is wrong.
+        # Nothing to queue behind: the message simply runs, also for /steer
+        # (#1821). An idle session whose settings changed says so itself.
         notify = False
     else:
-        notify = _should_notice(
+        notify = explicit is not None or _should_notice(
             (chat_id, thread_id, reason, target_engine, active.message_id)
         )
     if notify:

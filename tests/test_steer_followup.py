@@ -457,14 +457,14 @@ async def test_default_mode_notice_only_once_per_run() -> None:
 
 @pytest.mark.parametrize(
     ("active_engine", "explicit", "noticed"),
-    [("claude", False, False), ("claude", True, True), ("codex", False, True)],
+    [("claude", False, False), ("claude", True, False), ("codex", False, True)],
 )
 async def test_1177_directive_to_other_engine_is_silent(
     active_engine: str, explicit: bool, noticed: bool
 ) -> None:
     """#1177: a default-mode ``/codex`` message while a Claude run is busy
-    starts on its own — no "queued instead" notice. Explicit ``/steer`` and a
-    busy run of the same engine keep it."""
+    starts on its own — no "queued instead" notice, nor for an explicit
+    ``/steer`` (#1821). A busy run of the same engine keeps it."""
     cfg = _cfg("steer")
     running = {MessageRef(channel_id=CHAT, message_id=9): _Busy(active_engine)}
     ok = await _steer(
@@ -603,9 +603,41 @@ async def test_default_mode_silent_when_nothing_running() -> None:
 
 
 async def test_explicit_steer_without_live_session_notices() -> None:
+    """Behind a run that takes no steer (legacy mode); with nothing running
+    the message just starts (#1821)."""
     cfg = _cfg("queue")
-    assert await _steer(cfg, override="steer") is False  # nothing installed
+    running = {MessageRef(channel_id=CHAT, message_id=9): _Busy()}
+    assert await _steer(cfg, override="steer", running=running) is False
     assert _texts(cfg) == [fallback_notice("no_live", "claude")]
+    cfg = _cfg("queue")
+    assert await _steer(cfg, override="steer") is False
+    assert _texts(cfg) == []
+
+
+@pytest.mark.parametrize("engine", ["claude", "codex", "antigravity", "opencode", "pi"])
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("own", ["another-session", None])
+async def test_1821_no_notice_for_a_message_that_starts_at_once(
+    engine: str, explicit: bool, own: str | None
+) -> None:
+    """The busy run works on another conversation: a message for another
+    project (no session here), or beside a webhook's own run."""
+    task = _Busy(engine)
+    task.resume = ResumeToken(engine=engine, value="busy")  # type: ignore[attr-defined]
+    running = {MessageRef(channel_id=CHAT, message_id=9): task}
+    override = "steer" if explicit else None
+    cfg = _cfg("steer")
+    token = ResumeToken(engine=engine, value=own) if own else None
+    assert not await _steer(
+        cfg, engine=engine, token=token, override=override, running=running
+    )
+    assert _texts(cfg) == []
+    # The busy run's own conversation: it does queue, and says why.
+    assert not await _steer(
+        cfg, engine=engine, token=task.resume, override=override, running=running
+    )
+    (said,) = _texts(cfg)
+    assert "queued" in said
 
 
 @pytest.mark.parametrize(
@@ -615,7 +647,8 @@ async def test_explicit_steer_without_live_session_notices() -> None:
 async def test_no_session_token_falls_back(token: ResumeToken | None) -> None:
     _install()
     cfg = _cfg("queue")
-    assert await _steer(cfg, override="steer", token=token) is False
+    running = {MessageRef(channel_id=CHAT, message_id=9): _Busy()}
+    assert await _steer(cfg, override="steer", token=token, running=running) is False
     assert _texts(cfg) == [fallback_notice("no_live", "claude")]
 
 

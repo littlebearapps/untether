@@ -173,7 +173,7 @@ GOLDEN_SHA256: dict[str, str] = {
     "idle_agent_approval.jsonl": "06a22dd133572a3534b268d15cd75f444e2e37f3eaa45df3de8fc60f27a4efb8",
     "idle_close_no_tasks.json": "dcf525994c0fd35349b5ee230ee7b1f91e779f9e2e4ef7a74373872c0441d277",
     "idle_close_no_tasks.jsonl": "518075134a3dac8b7750956f3675d23e6610e2a41004812eae1e1ba759ffe6d6",
-    "live_followup_steer_resume.json": "e201f89c490004bd0c51db72ea1aa4267dee9f0dae073e65ae7391144fad56db",
+    "live_followup_steer_resume.json": "d5b86079f24482810ad582f03fdbe0a2ff4fe3e3150c4795dff570e2086a4ba6",
     "live_followup_steer_resume.jsonl": "594d499aa474e70da35d111fc66d16cbcf9f845664e383364f8bcaa0ebf8094c",
     "originator_only.json": "b404995cc255ab114f3143c14d7e495798cc5a3b25f98950ab2de2533b638be9",
     "originator_only.jsonl": "a1673d2a6fcdaf1602868a79739928a2055a2870ca832089b65199df0b374cae",
