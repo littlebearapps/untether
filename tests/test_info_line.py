@@ -650,9 +650,17 @@ def test_every_routing_caller_reads_the_filtered_reply_text() -> None:
                 seen += 1
                 arg = next(k.value for k in node.keywords if k.arg == "reply_text")
                 assert (
-                    isinstance(arg, ast.Attribute) and arg.attr == "routing_reply_text"
-                ) or (
-                    # the poll loop's own look-up, already without `dir:` lines
-                    isinstance(arg, ast.Name) and arg.id == "reply_text"
+                    (
+                        isinstance(arg, ast.Attribute)
+                        and arg.attr == "routing_reply_text"
+                    )
+                    or (
+                        # the poll loop's own look-up, already without `dir:` lines
+                        isinstance(arg, ast.Name) and arg.id == "reply_text"
+                    )
+                    or (
+                        # `/at` reads no replied-to text
+                        isinstance(arg, ast.Constant) and arg.value is None
+                    )
                 ), f"{path.name}:{node.lineno}"
     assert seen >= 11
