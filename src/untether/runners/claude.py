@@ -7875,6 +7875,9 @@ def _plan_file_write_done(
             if older == tool_use_id:
                 break
             del state.plan_writes[older]
+        path, _ = state.plan_writes[tool_use_id]
+        if _read_plan_file(path):  # it's there: from now on the file decides
+            state.plan_writes[tool_use_id] = path, None
     else:
         del state.plan_writes[tool_use_id]
         state.plan_file_content = None  # nothing left: what is on disk

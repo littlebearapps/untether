@@ -699,6 +699,24 @@ async def test_a_failed_plan_write_and_no_plan_at_all_has_no_approve(
     )
 
 
+@pytest.mark.parametrize("disk", ["changed", "reformatted"])
+async def test_after_a_failed_edit_the_file_decides(plan_file: Path, disk: str) -> None:
+    """Something else (a hook) changed the file after Claude wrote it."""
+    state, _ = await _outlined()
+    _write(state, "w1", plan_file, _plan("old"))
+    now = _plan("new") if disk == "changed" else _plan("old") + "\n\n- by a hook"
+    plan_file.write_text(_plan("old"))
+    _result(state, "w1", ok=True)
+    plan_file.write_text(now)
+    # In the same message as the request: its result comes after the card.
+    _write(state, "e1", plan_file, None, tool="Edit")
+    assert _shown(_exit(state, "r2", now)) == now
+    _result(state, "e1", ok=False)
+    assert not state.auto_deny_queue
+    await _tap("approve", "r2")
+    assert state.last_exitplanmode_plan == now
+
+
 async def test_a_write_after_a_failed_one_is_the_plan(plan_file: Path) -> None:
     state, _ = await _outlined()
     _write(state, "w1", plan_file, _plan("first"))
