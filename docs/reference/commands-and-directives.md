@@ -17,7 +17,7 @@ Notes:
 
 - Directives are only parsed at the start of the first non-empty line.
 - Parsing stops at the first non-directive token.
-- If a reply contains a `dir:` line, Untether ignores new directives and uses the reply context.
+- If you reply to a message whose `🏷` line has a `dir:` part, Untether ignores new directives and uses that project.
 
 See [Context resolution](context-resolution.md) for the full rules.
 
@@ -28,7 +28,7 @@ When a run has project context, Untether appends a footer line as part of the `�
 - With branch: `dir: <project> @<branch>`
 - Without branch: `dir: <project>`
 
-This line is parsed from replies and takes precedence over new directives. If you hide the info line, replies use the project Untether remembers for the session in the resume line, else the chat's or topic's own (see [Context resolution](context-resolution.md#context-footer-dir)). For backwards compatibility, Untether also accepts the older `ctx:` format when parsing replies.
+When you reply to a message, Untether reads its last `🏷` line, and the project there takes precedence over new directives. A `dir:` line anywhere else in the message is ignored ([#1828](https://github.com/littlebearapps/untether/issues/1828)). If you hide the info line, replies use the project Untether remembers for the session in the resume line, else the chat's or topic's own (see [Context resolution](context-resolution.md#context-footer-dir)). For backwards compatibility, Untether also accepts the older `ctx:` format when parsing replies.
 
 ## Telegram in-chat commands
 

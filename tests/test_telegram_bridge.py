@@ -6327,8 +6327,8 @@ async def test_run_main_loop_hides_resume_line_without_context(
     ("command", "reply_to_text", "error"),
     [
         ("/continue /codex /codex", None, "multiple engine directives"),
-        ("/continue", "done\n\ndir: gone", "unknown project 'gone' in ctx line"),
-        ("/ctx", "done\n\ndir: gone", "unknown project 'gone' in ctx line"),
+        ("/continue", "done\n\n🏷 dir: gone", "unknown project 'gone' in ctx line"),
+        ("/ctx", "done\n\n🏷 dir: gone", "unknown project 'gone' in ctx line"),
     ],
 )
 async def test_run_main_loop_command_directive_error_keeps_polling(

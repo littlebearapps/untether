@@ -4437,7 +4437,8 @@ async def run_main_loop(
                     shown = _load_footer_settings().show_info_line
                 if shown:
                     return None
-                return cfg.runtime.format_context_line(ran_in) or ""
+                line = cfg.runtime.format_context_line(ran_in)
+                return f"\N{LABEL} {line}" if line else ""
 
             async def route_message(msg: TelegramIncomingMessage) -> None:
                 if thread_filter_for(msg) is not None:

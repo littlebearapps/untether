@@ -114,21 +114,21 @@ def parse_directives(
     )
 
 
+def _unquote(line: str) -> str:
+    return line.strip().strip("`").strip()
+
+
+def _is_info_line(line: str) -> bool:
+    return _unquote(line).startswith("\N{LABEL} ")
+
+
 def _context_line_tokens(line: str) -> list[str]:
-    """The words after ``dir:`` / ``ctx:``; empty when *line* isn't one."""
-    stripped = line.strip()
-    if stripped.startswith("`") and stripped.endswith("`") and len(stripped) > 1:
-        stripped = stripped[1:-1].strip()
-    elif stripped.startswith("`"):
-        stripped = stripped[1:].strip()
-    elif stripped.endswith("`"):
-        stripped = stripped[:-1].strip()
-    # Strip 🏷 emoji prefix from combined info line
-    if stripped.startswith("\N{LABEL} "):
-        stripped = stripped[2:].strip()
-    if not stripped.lower().startswith(("ctx:", "dir:")):
-        return []
-    return stripped.split(":", 1)[1].split()
+    """The words after ``dir:`` / ``ctx:``; empty when *line* isn't one of
+    Untether's. #1828: a ``dir:`` without the 🏷 is the answer's own text
+    (YAML, say). A plain ``ctx:`` is the footer from before the 🏷."""
+    words = _unquote(line).removeprefix("\N{LABEL} ").strip()
+    prefixes = ("ctx:", "dir:") if _is_info_line(line) else ("ctx:",)
+    return words.split(":", 1)[1].split() if words.lower().startswith(prefixes) else []
 
 
 def has_context_line(text: str) -> bool:
@@ -145,28 +145,31 @@ def strip_context_lines(text: str) -> str:
 def parse_context_line(
     text: str | None, *, projects: ProjectsConfig
 ) -> RunContext | None:
-    if not text:
+    """The project and branch in the footer of one of Untether's messages: its
+    last 🏷 line (an earlier one is a card the answer quotes, #1828), or
+    without any, its last old-style ``ctx:`` line if that project exists."""
+    lines = (text or "").splitlines()
+    info_lines = [line for line in lines if _is_info_line(line)]
+    footer = info_lines[-1:] or [ln for ln in lines if _context_line_tokens(ln)][-1:]
+    tokens = _context_line_tokens(footer[0]) if footer else []
+    if not tokens:
         return None
-    ctx: RunContext | None = None
-    for line in text.splitlines():
-        tokens = _context_line_tokens(line)
-        if not tokens:
-            continue
-        project = tokens[0]
-        branch = None
-        if len(tokens) >= 2:
-            if tokens[1] == "@" and len(tokens) >= 3:
-                branch = tokens[2]
-            elif tokens[1].startswith("@"):
-                branch = tokens[1][1:]
-        project_key = project.lower()
-        if project_key not in projects.projects:
-            raise DirectiveError(
-                f"unknown project {project!r} in ctx line; start a new thread or "
-                "add it back to your config"
-            )
-        ctx = RunContext(project=project_key, branch=branch)
-    return ctx
+    project = tokens[0]
+    branch = None
+    if len(tokens) >= 2:
+        if tokens[1] == "@" and len(tokens) >= 3:
+            branch = tokens[2]
+        elif tokens[1].startswith("@"):
+            branch = tokens[1][1:]
+    project_key = project.lower()
+    if project_key not in projects.projects:
+        if not info_lines:
+            return None
+        raise DirectiveError(
+            f"unknown project {project!r} in ctx line; start a new thread or "
+            "add it back to your config"
+        )
+    return RunContext(project=project_key, branch=branch)
 
 
 def format_context_line(

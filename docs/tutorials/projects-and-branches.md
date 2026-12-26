@@ -232,7 +232,7 @@ Make sure the worktrees directory (default `.worktrees`) is writable. If you've 
 
 **Context not carrying forward**
 
-Make sure you're **replying** to a message with a `dir:` line. If you send a new message (not a reply), context resets unless you have a `default_project`.
+Make sure you're **replying** to a message with a `dir:` line at the bottom. If you send a new message (not a reply), context resets unless you have a `default_project`.
 
 **Worktree conflicts with existing branch**
 

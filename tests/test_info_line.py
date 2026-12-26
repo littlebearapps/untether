@@ -18,6 +18,7 @@ from untether import live_sessions
 from untether import runner_bridge as rb
 from untether.config import ProjectConfig, ProjectsConfig
 from untether.context import RunContext
+from untether.directives import parse_context_line
 from untether.model import (
     Action,
     ActionEvent,
@@ -502,9 +503,62 @@ async def test_shown_routing_is_unchanged(
 
     unknown = tmp_path / "unknown"
     unknown.mkdir()
-    runner, transport = await _reply_to_answer(unknown, "ANSWER\n\ndir: nosuch")
+    runner, transport = await _reply_to_answer(unknown, "ANSWER\n\n🏷 dir: nosuch")
     assert runner.calls == []
     assert any("unknown project" in c["message"].text for c in transport.send_calls)
+
+
+YAML = "name: demo\ndir: dist\ntarget: es2022"
+
+
+@pytest.mark.parametrize(
+    ("footer", "folder"),
+    [
+        ("🏷 dir: other | gpt · workspace", "other"),
+        ("🏷 gpt · workspace", "mine"),  # a chat with no project
+        ("", "mine"),  # the first part of a split answer
+    ],
+)
+async def test_1828_reply_to_an_answer_with_its_own_dir_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, footer: str, folder: str
+) -> None:
+    """YAML in the answer failed the reply with "unknown project 'dist'"
+    before the real footer was read. A card quoted in the answer doesn't
+    route either."""
+    _footer(monkeypatch, show_info_line=True)
+    runner, transport = await _reply_to_answer(
+        tmp_path, f"{YAML}\n\n{footer}\n{RESUME_LINE}"
+    )
+    assert runner.folders == [tmp_path / folder]
+    assert not any("unknown project" in c["message"].text for c in transport.send_calls)
+
+
+@pytest.mark.parametrize(
+    ("text", "project", "branch"),
+    [
+        (f"{YAML}\n🏷 dir: other @feat/x | gpt", "other", "feat/x"),
+        ("dir: mine\n🏷 dir: other", "other", None),
+        ("🏷 dir: gone | gpt\n\ndone\n\n🏷 dir: other", "other", None),
+        ("🏷 dir: other | gpt\n\ndone\n\n🏷 gpt · workspace", None, None),
+        (YAML, None, None),
+        ("dir: other", None, None),
+        # The footer from before the 🏷, still read (documented).
+        ("done\n`ctx: other @main`", "other", "main"),
+        ("ctx: dist\n", None, None),
+        ("ctx: other\n🏷 dir: mine", "mine", None),
+    ],
+)
+def test_1828_only_the_footer_names_the_project(
+    text: str, project: str | None, branch: str | None
+) -> None:
+    projects = ProjectsConfig(
+        projects={
+            key: ProjectConfig(alias=key, path=Path("."), worktrees_dir=Path("."))
+            for key in ("mine", "other")
+        }
+    )
+    found = parse_context_line(text, projects=projects)
+    assert (found and found.project, found and found.branch) == (project, branch)
 
 
 @pytest.mark.parametrize(
@@ -527,7 +581,7 @@ async def test_reply_routing_follows_topic_then_chat_then_setting(
 ) -> None:
     _footer(monkeypatch, show_info_line=setting)
     runner, _ = await _reply_to_answer(
-        tmp_path, "ANSWER\n\ndir: other", chat=chat, topic=topic
+        tmp_path, "ANSWER\n\n🏷 dir: other", chat=chat, topic=topic
     )
     assert runner.folders == [tmp_path / folder]
 
