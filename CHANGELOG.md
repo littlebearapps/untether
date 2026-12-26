@@ -11,6 +11,8 @@
 
 ### fixes
 
+- **fix(opencode, pi):** after `/ctx set`, your next message starts a new session in the new project, and switching back picks up the old one. OpenCode refused every message until `/new`, and Pi lost the first [#1843](https://github.com/littlebearapps/untether/issues/1843)
+- **fix(telegram):** a resume line pasted as the chat shows it, with the `↩️`, now resumes that session. It used to be ignored without a word [#1849](https://github.com/littlebearapps/untether/issues/1849)
 - **fix(codex):** on the exec transport, a message sent after `/model clear` now runs on the model in your Codex config, the one the footer names. The chat used to stay on the old model, even one that didn't work. A resumed thread with no chat model now goes back to the configured one too. Reading it can add a second or two before a message starts, about once an hour or after a config change. If it can't be read, the thread keeps its old model and the footer shows none: use `/new` [#1747](https://github.com/littlebearapps/untether/issues/1747)
 - **fix(telegram):** the cancel button on a queued follow-up works from the moment the follow-up starts. In a busy chat it could say that nothing was running while the follow-up carried on [#1845](https://github.com/littlebearapps/untether/issues/1845)
 - **fix(opencode):** a resume line for a session of another project now gets a reply that names the project and how to carry the session on. OpenCode did the work there without reporting it, and the card stayed on "working" [#1843](https://github.com/littlebearapps/untether/issues/1843)
