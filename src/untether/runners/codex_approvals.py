@@ -38,7 +38,7 @@ from ..interactive.preview import (
 from ..interactive.questions import _ASK_QUESTION_FLOWS
 from ..interactive.registry import _REQUEST_TO_INPUT, Decision
 from ..logging import get_logger
-from ..markdown import inline_code, utf16_len
+from ..markdown import inline_code, utf16_len, visible_controls
 from ..schemas import codex_app_server as cas
 from ..utils.error_display import (
     redact_error_secrets,
@@ -446,7 +446,7 @@ def build_card(
                 decisions["deny"] = "decline"
             elif isinstance(raw, dict) and (rule := _always_rule(raw)) is not None:
                 decisions["always"] = raw
-                short = _short(rule, _PREFIX_MAX)
+                short = _short(visible_controls(rule), _PREFIX_MAX)
                 labels["always"] = f'📌 Always allow "{short}" (saved on this host)'
                 always_line = (
                     f"📌 Always allow saves this rule: {_code(rule, 4000)}"

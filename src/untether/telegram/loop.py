@@ -5,6 +5,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
+from operator import eq
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -30,6 +31,7 @@ from ..live_sessions import (
     session_run_context,
 )
 from ..logging import get_logger
+from ..markdown import visible_controls
 from ..model import EngineId, ResumeToken
 from ..progress import ProgressTracker
 from ..runners.run_options import EngineRunOptions, claude_tap_waits_for
@@ -37,7 +39,11 @@ from ..scheduler import ThreadJob, ThreadScheduler
 from ..settings import TelegramTransportSettings
 from ..transport import MessageRef, RenderedMessage, SendOptions, message_kind
 from ..transport_runtime import ResolvedMessage
-from ..utils.error_display import DIRECTIVE_NEXT_STEP, error_reply
+from ..utils.error_display import (
+    DIRECTIVE_NEXT_STEP,
+    error_reply,
+    redact_marked_up_secrets,
+)
 from . import arrival_order, first_start, held_jobs, settings_barrier
 from .approval_originator import note_message_sender
 from .bridge import CANCEL_CALLBACK_DATA, TelegramBridgeConfig, send_plain
@@ -90,7 +96,7 @@ from .reply_context import (
     strip_reply_routing_lines,
 )
 from .steer import FOLLOWUP_COMMAND_IDS, maybe_steer, split_followup_command
-from .tap_guard import TAP_GUARD_S, text_was_for_another
+from .tap_guard import TAP_GUARD_S, request_on_card, text_was_for_another
 from .topic_state import TopicStateStore, resolve_state_path
 from .topics import (
     _maybe_update_topic_context,
@@ -138,12 +144,20 @@ _SECRET_ANSWER_ECHO = "Answer sent to Codex."
 _NEW_QUESTION_TEXT = "That's a new question: check it, then send your answer again."
 
 
-def _format_answered_echo(text: str, *, secret: bool = False) -> str:
-    if secret:
-        return _SECRET_ANSWER_ECHO
-    if len(text) <= _ANSWERED_ECHO_MAX:
-        return f"↩️ Answered: {text}"
-    return f"↩️ Answered: {text[: _ANSWERED_ECHO_MAX - 1]}…"
+def _format_answered_echo(
+    text: str, *, secret: bool = False, question: str | None = None
+) -> str:
+    """``question``: which one it answered, when several were open."""
+    if len(text) > _ANSWERED_ECHO_MAX:
+        text = f"{text[: _ANSWERED_ECHO_MAX - 1]}…"
+    echo = _SECRET_ANSWER_ECHO if secret else f"↩️ Answered: {text}"
+    return f"{echo}\nQuestion: {question}" if question else echo
+
+
+def _question_name(question: str) -> str:
+    """A question for a chat line: one line, masked before the cut."""
+    name = redact_marked_up_secrets(" ".join(visible_controls(question).split()))
+    return name if len(name) <= 100 else f"{name[:99]}…"
 
 
 def _chat_session_key(
@@ -4715,7 +4729,10 @@ async def run_main_loop(
                         answer_ask_question,
                         answers_sent_here,
                         ask_flow_is_secret,
+                        awaits_text_from,
                         get_ask_question_flow_by_id,
+                        open_ask_requests,
+                        open_question_text,
                         question_just_shown,
                         typed_answer_target,
                     )
@@ -4806,8 +4823,20 @@ async def run_main_loop(
                             ask_request_filter = partial(
                                 asking_session_is, session_id=aimed_at.value
                             )
+                    ask_open = open_ask_requests(msg.chat_id, ask_thread_filter)
+                    replied_ask = (
+                        request_on_card(chat_id, reply_id)
+                        if reply_id is not None
+                        else None
+                    )
+                    if replied_ask in ask_open:
+                        # The card replied to is that question's own.
+                        ask_request_filter = partial(eq, replied_ask)
                     ask_req_id = typed_answer_target(
-                        msg.chat_id, ask_thread_filter, ask_request_filter
+                        msg.chat_id,
+                        ask_thread_filter,
+                        ask_request_filter,
+                        sender_id=msg.sender_id,
                     )
                     flow = (
                         get_ask_question_flow_by_id(ask_req_id)
@@ -4815,7 +4844,7 @@ async def run_main_loop(
                         else None
                     )
                     # After a tap on Other, whatever is typed is the answer.
-                    typing = flow is not None and flow.awaiting_text
+                    typing = flow is not None and awaits_text_from(flow, msg.sender_id)
                     if ask_req_id is not None and (typing or not starts_new_run):
                         if await _ask_answer_refused(ask_req_id):
                             return
@@ -4824,10 +4853,14 @@ async def run_main_loop(
                                 flow is not None
                                 and question_just_shown(flow, TAP_GUARD_S)
                             )
-                            or text_was_for_another(
-                                chat_id,
-                                ask_req_id,
-                                answers_sent_here(chat_id, ask_thread_filter),
+                            # A reply says itself what it's for.
+                            or (
+                                ask_request_filter is None
+                                and text_was_for_another(
+                                    chat_id,
+                                    ask_req_id,
+                                    answers_sent_here(chat_id, ask_thread_filter),
+                                )
                             )
                         ):
                             # #1818: the rest of the last answer, most likely.
@@ -4838,6 +4871,9 @@ async def run_main_loop(
                             await reply(text=_NEW_QUESTION_TEXT)
                             return
                         secret = ask_flow_is_secret(ask_req_id)
+                        answered = None
+                        if len(ask_open) > 1:
+                            answered = _question_name(open_question_text(ask_req_id))
                         if flow is not None and (typing or len(flow.questions) > 1):
                             success = await take_typed_answer(
                                 cfg.exec_cfg.transport,
@@ -4849,7 +4885,9 @@ async def run_main_loop(
                             )
                             if success is not None:
                                 await reply(
-                                    text=_format_answered_echo(text, secret=secret)
+                                    text=_format_answered_echo(
+                                        text, secret=secret, question=answered
+                                    )
                                     if success
                                     else ANSWERS_NOT_SENT
                                 )
@@ -4861,7 +4899,11 @@ async def run_main_loop(
                         )
                         if await answer_ask_question(ask_req_id, text):
                             retire_answered_keyboard(ask_req_id)
-                            await reply(text=_format_answered_echo(text, secret=secret))
+                            await reply(
+                                text=_format_answered_echo(
+                                    text, secret=secret, question=answered
+                                )
+                            )
                             return
 
                 # #523: catch `.new`-style leading-dot typos for slash

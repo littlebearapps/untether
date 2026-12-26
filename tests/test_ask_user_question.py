@@ -955,7 +955,9 @@ async def test_send_next_ask_question_message_no_thread() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _make_command_ctx(args_text: str, *, channel_id: int = CHAT_A):
+def _make_command_ctx(
+    args_text: str, *, channel_id: int = CHAT_A, sender_id: int | None = None
+):
     """Build a minimal CommandContext-like mock for AskQuestionCommand.handle tests.
 
     #715: ``ctx.message.channel_id`` must be a real int — the handler now
@@ -970,6 +972,7 @@ def _make_command_ctx(args_text: str, *, channel_id: int = CHAT_A):
     ctx.executor.edit = AsyncMock(return_value=None)
     ctx.message = MagicMock()
     ctx.message.channel_id = channel_id
+    ctx.message.sender_id = sender_id
     return ctx
 
 
