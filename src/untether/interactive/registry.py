@@ -215,7 +215,8 @@ class ControlRequestSnapshot:
     ``kind``: ``tool`` | ``ask`` | ``outline_hold`` | ``synthetic`` (``da:``).
     ``answerable_by_text``: a text reply in the chat routes to it (a pending
     AskUserQuestion). ``writer_ok``: a live stdin writer exists for the
-    session. ``input_details``: the tool's key parameters, for a title.
+    session. ``input_details``: the tool's key parameters, for a title; for an
+    outline card the whole plan its Approve covers (#1835). Never log it.
     """
 
     request_id: str

@@ -52,7 +52,15 @@ STEER_HELD_ACK = (
 _WRITTEN = ("steered", "steered_held", "written_idle")
 
 FallbackReason = Literal[
-    "engine", "no_live", "closing", "starting", "queued", "other_chat"
+    "engine",
+    "no_live",
+    "closing",
+    "starting",
+    "queued",
+    "other_chat",
+    "options_changed",
+    "plan_pending",
+    "plan_approved",
 ]
 
 # Default-mode fallback notices are sent once per (chat, thread, reason, run)
@@ -107,6 +115,24 @@ def fallback_notice(reason: FallbackReason, engine: str) -> str:
         return (
             f"{arrow} Earlier messages are still waiting to run — queued behind them."
         )
+    if reason == "options_changed":
+        # #1824: also for /steer; the running turn keeps its old settings.
+        return (
+            f"{arrow} Settings changed since this run started, so this is queued "
+            "and starts with the new ones."
+        )
+    if reason == "plan_pending":
+        # #1822: also for /steer; never folded in behind the plan card.
+        return (
+            f"{arrow} A plan is waiting for your answer on its card, so this is "
+            "queued. It runs once you've answered and that turn has ended."
+        )
+    if reason == "plan_approved":
+        # #1822: it arrived before the Approve, so the plan didn't cover it.
+        return (
+            f"{arrow} You sent this before the plan was approved, so it isn't part "
+            "of it — queued; it runs when this turn ends."
+        )
     if reason == "starting":
         # #1077: agy binds its gate to the conversation only once the run
         # reports its session, so nothing can be steered in before that.
@@ -125,14 +151,21 @@ def _active_run_ref(
     running_tasks: Mapping[MessageRef, Any],
     chat_id: int,
     thread_filter: ThreadFilter | None,
+    *,
+    engine: str,
+    token: ResumeToken | None,
 ) -> MessageRef | None:
-    """The progress ref of a run doing work in this chat/topic, if any (a
-    live session idling between turns doesn't count).
+    """The progress ref of the working run in this chat/topic that a message
+    for ``token``'s session queues behind, if any (a live session idling
+    between turns doesn't count).
 
     #990: scoped like ``/new`` and ``/cancel`` (#826) — ``thread_filter``
     (from :func:`~.topics.thread_filter_for`) is matched against the *task's*
     thread, never the echoed ``ref.thread_id``, so a forum's General topic
     never picks up another topic's run. ``None`` = the whole chat.
+
+    #1177, #1821: a run of another engine or session holds nothing up. One
+    that hasn't reported its session yet may be this message's.
     """
     from ..runner_bridge import running_task_is_live_idle
 
@@ -147,6 +180,11 @@ def _active_run_ref(
         if done is not None and done.is_set():
             continue
         if running_task_is_live_idle(task):
+            continue
+        if (getattr(task, "engine", None) or engine) != engine:
+            continue
+        session = getattr(task, "resume", None)
+        if session is not None and session != token:
             continue
         return ref
     return None
@@ -215,6 +253,7 @@ async def maybe_steer(
     run_cwd: Callable[[], Awaitable[Path | None]] | None = None,
     thread_filter: ThreadFilter | None = None,
     queued_ahead: Callable[[ResumeToken], bool] | None = None,
+    received_at: float | None = None,
 ) -> bool:
     """Steer ``prompt_text`` into the chat's live Claude session if the
     resolved follow-up mode says so. Returns True when it was written (the
@@ -225,7 +264,10 @@ async def maybe_steer(
 
     ``queued_ahead(token)`` (#1164): an earlier follow-up for that session is
     queued or held and hasn't run yet. Steering would put this one ahead of
-    it, so (unless ``/steer`` asked for it explicitly) it queues behind."""
+    it, so (unless ``/steer`` asked for it explicitly) it queues behind.
+
+    ``received_at`` (#1822): when the message arrived; one from before a plan
+    was approved never joins the approved turn."""
     explicit = normalize_followup_mode(override)
     mode = explicit or await resolve_followup_mode(
         chat_id=chat_id,
@@ -353,6 +395,8 @@ async def maybe_steer(
                 kwargs["run_options"] = options
             if run_cwd is not None:
                 kwargs["cwd"] = cwd  # #996
+            if received_at is not None and backend.engine == "claude":
+                kwargs["received_at"] = received_at  # #1822
             outcome: str | None = None
             try:
                 outcome = await backend.steer(session_id, prompt_text, **kwargs)
@@ -386,21 +430,21 @@ async def maybe_steer(
                         else STEERED_ACK,
                     )
                 return True
-            if outcome == "options_changed":
-                # The queue path closes the idle process and resumes with the
-                # new settings (and says so) — nothing to add here.
-                logger.info("steer.fallback", chat_id=chat_id, reason="options_changed")
-                return False
             if outcome == "result_pending":
                 # #896: the session just went idle and its result hasn't been
                 # budget-checked yet — the queue path waits for that check
                 # and writes it as the next turn (or refuses it at the limit).
                 logger.info("steer.fallback", chat_id=chat_id, reason="result_pending")
                 return False
-            reason = "closing" if outcome == "window_closed" else "no_live"
+            if outcome in ("options_changed", "plan_pending", "plan_approved"):
+                reason = outcome
+            else:
+                reason = "closing" if outcome == "window_closed" else "no_live"
 
     assert reason is not None
-    active = _active_run_ref(running_tasks, chat_id, thread_filter)
+    active = _active_run_ref(
+        running_tasks, chat_id, thread_filter, engine=target_engine, token=resume_token
+    )
     if (
         reason == "no_live"
         and target_engine == "antigravity"
@@ -417,20 +461,15 @@ async def maybe_steer(
         explicit=explicit is not None,
         busy=active is not None,
     )
-    if explicit is not None or owner_live:
+    if owner_live or reason in ("plan_pending", "plan_approved"):
         # #1676: queued behind the other chat's run even when this chat is idle.
         notify = True
     elif active is None:
-        # Default steer mode with nothing running: the message simply runs.
-        notify = False
-    elif (active_engine := getattr(running_tasks[active], "engine", None)) and (
-        active_engine != target_engine
-    ):
-        # #1177: a `/<engine>` directive for another engine was never a steer
-        # of the busy run — it starts on its own, so "queued instead" is wrong.
+        # Nothing to queue behind: the message simply runs, also for /steer
+        # (#1821). An idle session whose settings changed says so itself.
         notify = False
     else:
-        notify = _should_notice(
+        notify = explicit is not None or _should_notice(
             (chat_id, thread_id, reason, target_engine, active.message_id)
         )
     if notify:

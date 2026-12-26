@@ -20,6 +20,7 @@ from .runner import Runner
 from .worktrees import WorktreeError, branch_exists, resolve_run_cwd
 
 type ContextSource = Literal[
+    "plan_card",  # #1829: the plan's own, for one message
     "reply_ctx",
     "directives",
     "ambient",

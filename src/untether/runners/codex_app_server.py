@@ -96,7 +96,12 @@ from .codex_rpc import (
     Response,
     ServerRequest,
 )
-from .run_options import CODEX_PLAN_MODES, get_run_options, permission_mode_source
+from .run_options import (
+    CODEX_PLAN_MODES,
+    get_run_options,
+    permission_mode_source,
+    steer_options_match,
+)
 
 logger = get_logger(__name__)
 
@@ -1073,8 +1078,7 @@ class CodexAppServerRunner(CodexRunner):
         enabled, state.idle_grace_s, state.live_max_s = _live_settings()
         state.live_mode = self.keep_live and enabled and state.unattended is None
         state.spawn_cwd = get_run_base_dir()  # #996, #1733
-        if state.live_mode:
-            state.spawn_options = run_options
+        state.spawn_options = run_options
         state.extra_args = tuple(self.extra_args)
         args = [*self.extra_args, "app-server", "--listen", "stdio://"]
         state.argv = list(args)
@@ -2188,7 +2192,18 @@ class CodexAppServerRunner(CodexRunner):
         # #1474: any run on the thread retires its open cards, not only a
         # plan run (after /planmode off an Approve would act outside plan
         # mode). The approved card is already ``approve``, so it's kept.
-        state.superseded_cards = antigravity_plan.supersede(resume.value)
+        state.superseded_cards = antigravity_plan.turn_started(resume.value)
+
+    @staticmethod
+    def _retire_plan_cards(state: AppServerRunState) -> None:
+        """#1822: a later turn of a live session (a follow-up, or one Codex
+        starts itself), or a ``/continue`` once its thread is known."""
+        from ..utils import antigravity_plan
+
+        if state.thread_id is not None:
+            state.superseded_cards.extend(
+                antigravity_plan.turn_started(state.thread_id)
+            )
 
     def _plan_outcome(
         self, state: AppServerRunState, answer: str
@@ -2611,6 +2626,7 @@ class CodexAppServerRunner(CodexRunner):
         self, result: cas.ThreadOpenResult, *, state: AppServerRunState
     ) -> list[UntetherEvent]:
         state.thread_id = result.thread.id
+        self._retire_plan_cards(state)
         _RUNS_BY_THREAD[result.thread.id] = state  # #964 steer target
         if state.unattended is None and state.peer is not None:
             # #963: from here an approval request becomes a card.
@@ -2828,6 +2844,7 @@ class CodexAppServerRunner(CodexRunner):
         state.card_stop = False
         if not (state.live_mode and state.completed_turns):
             return []
+        self._retire_plan_cards(state)
         state.ctx_emitted = None  # re-show % ctx for this turn
         state.compactions = 0  # per turn: else later turns log "auto" (#964)
         state.idle_since = None
@@ -3338,6 +3355,27 @@ async def start_followup(
         return "closed"
     if state.turn_open or _expire_stale_start(state):
         return "busy"
+    from ..utils.antigravity_plan import run_starting
+
+    # #1822: no plan card can be approved while this is on its way. They close
+    # when its turn starts; if it never does, they work again.
+    with run_starting(ResumeToken(engine=ENGINE, value=state.thread_id or ""), None):
+        outcome, wait = await _submit_followup(
+            state, peer, text, command_uuid=command_uuid, compact=compact
+        )
+        if outcome in ("started", "unconfirmed") and not wait.started:
+            CodexAppServerRunner._retire_plan_cards(state)
+    return outcome
+
+
+async def _submit_followup(
+    state: AppServerRunState,
+    peer: CodexRpcPeer,
+    text: str,
+    *,
+    command_uuid: str,
+    compact: bool,
+) -> tuple[str, _StartWait]:
     wait = _StartWait(command_uuid=command_uuid, text=text, compact=compact)
 
     def register(rid: int) -> None:
@@ -3368,20 +3406,20 @@ async def start_followup(
         if state.pending_start is wait:
             state.pending_start = None
         logger.info("codex.app_server.followup_unsent", command_uuid=command_uuid)
-        return "unsent"
+        return "unsent", wait
     except CodexRpcWriteTimeout:
         pass  # part of it may have gone out: unconfirmed, below
     with anyio.move_on_after(FOLLOWUP_RESPONSE_S):
         await wait.done.wait()
     if wait.absorbed:
-        return "absorbed"
+        return "absorbed", wait
     if wait.error is not None:
         logger.info(
             "codex.app_server.followup_refused",
             command_uuid=command_uuid,
             reason=wait.error,
         )
-        return "refused"
+        return "refused", wait
     if wait.accepted or wait.turn_id is not None:
         if not wait.accepted:  # its turn started; the answer was lost
             wait.timed_out = True
@@ -3391,7 +3429,7 @@ async def start_followup(
             command_uuid=command_uuid,
             turn_id=wait.turn_id,
         )
-        return "started"
+        return "started", wait
     wait.timed_out = True
     _settle_start(state, wait)
     logger.warning(
@@ -3399,7 +3437,7 @@ async def start_followup(
         command_uuid=command_uuid,
         sent=wait.sent,
     )
-    return "unconfirmed"
+    return "unconfirmed", wait
 
 
 # --- live sessions (#964-3b; ``live_sessions._CodexLive``) --------------------
@@ -3706,32 +3744,33 @@ async def steer_into_session(
 ) -> str:
     """Steer mode into a live session: mid-turn → ``turn/steer`` (964-2's
     target, ``steered`` / ``window_closed``); idle → the same follow-up
-    write as the queue (``written_idle``), unless the chat's options or
-    directory changed since spawn (``options_changed``: the queue path
-    closes and resumes, D8). A per-run (not live) run is steer-only."""
+    write as the queue (``written_idle``). Neither when the chat's options
+    or directory changed since spawn (``options_changed``: the queue path
+    closes and resumes, D8, #1824). A per-run (not live) run is steer-only."""
     state = _RUNS_BY_THREAD.get(session_id)
     live = state is not None and state.live_mode
     trust_changed = False
-    if state is not None and live:
+    if state is not None:
         async with state.lock:
             if state.closing or state.steer_closed:
                 return "window_closed"
-            if _is_idle(state):
-                if (
-                    run_options is not _UNSET and run_options != state.spawn_options
-                ) or _respawn_needed(state):  # #965 D1, #1450
-                    return "options_changed"
-                if cwd is not _UNSET and cwd != state.spawn_cwd:
-                    logger.info(
-                        "codex.live_session.context_changed",
-                        session_id=session_id,
-                        source="steer",
-                        spawn_cwd=None
-                        if state.spawn_cwd is None
-                        else str(state.spawn_cwd),
-                        cwd=None if cwd is None else str(cwd),
-                    )
-                    return "options_changed"
+            idle = live and _is_idle(state)
+            if (
+                run_options is not _UNSET
+                and run_options != state.spawn_options
+                and (idle or not steer_options_match(state.spawn_options, run_options))
+            ) or _respawn_needed(state):  # #965 D1, #1450
+                return "options_changed"
+            if cwd is not _UNSET and cwd != state.spawn_cwd:
+                logger.info(
+                    "codex.live_session.context_changed",
+                    session_id=session_id,
+                    source="steer",
+                    spawn_cwd=None if state.spawn_cwd is None else str(state.spawn_cwd),
+                    cwd=None if cwd is None else str(cwd),
+                )
+                return "options_changed"
+            if idle:
                 if _reader_held(state):
                     # #1447: its answers would go unread; the queue path
                     # waits for the reader, then writes it.

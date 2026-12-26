@@ -247,7 +247,9 @@ App-server only; exec is unchanged. Kill switches: `[watchdog] live_sessions = f
   clientUserMessageId}` (`codex.app_server.steer_accepted`, then `steer_delivered` when Codex echoes the
   `userMessage` with that `clientId`, which gives the `↪️ steer received` row). A refusal (`no active turn`, a turn id
   mismatch, a compact or review turn) logs `codex.app_server.steer_refused` and queues with "The current run is ending".
-  A steer sent but never answered is reported steered and never queued twice.
+  A steer sent but never answered is reported steered and never queued twice. When the chat's options or folder no
+  longer match the ones the run started with (`steer_options_match`), nothing is sent: `options_changed`, the message
+  queues ([#1824](https://github.com/littlebearapps/untether/issues/1824)).
 - **`/compact`.** A bare `/compact` (or `/compact@bot`) with a saved session sends `thread/compact/start` instead of
   `turn/start` (`codex.app_server.compact_started`, no preamble); in a live session it is injected like a follow-up.
   The compaction's completion renders `🗜️ Context compacted (manual)` with no token figure. No session: "Nothing to
@@ -284,9 +286,11 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   Antigravity's card store and `agy_plan:` callback (`utils/antigravity_plan.py`, `engine="codex"`; taps log
   `antigravity.plan.decision decision=approve|deny|discuss engine=codex`). Approve checks the project hasn't moved,
   then queues "Implement the plan." on the same thread in **Ask me** (D2); that run's final starts "📋 Plan (approved)
-  — <title>". Deny runs nothing; Keep planning leaves the card, and the reply plans again. A newer plan on the thread
+  — <title>". Deny runs nothing; Keep planning leaves the card, and the next message (or any reply to the card) goes to the plan's own thread and project, in the chat's current mode: it plans again while plan mode is on (#1829). A newer plan on the thread
   retires the older card (`review_card.retired`, #1074); so does any other run on the thread, such as one after
-  `/planmode off`, and `/new` in the chat or topic (text `No longer current`, #1474). No `plan` item (Codex just answered): no card, no note.
+  `/planmode off`, and `/new` in the chat or topic (text `No longer current`, #1474). Any later turn of a live session retires it too, before it's written, and from a
+  message's arrival until then the card is on hold; the approved run checks that no turn or newer plan came since the
+  tap (`approval_stands`, else `antigravity.plan.approval_outdated` and nothing runs, #1822). No `plan` item (Codex just answered): no card, no note.
 - **plan-auto.** The card posts already approved ("✅ Plan approved (auto)", no buttons; `codex.plan.card auto=True`,
   `codex.plan.auto_approved`) and the bridge queues the same run with no tap (`codex.plan.auto_enqueued`).
 - **Leaving plan mode (D1).** Codex saves the mode on the thread (P7), so a plain `turn/start` after a plan turn plans

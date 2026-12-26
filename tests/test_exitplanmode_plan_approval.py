@@ -277,6 +277,7 @@ async def test_plan_auto_rubber_stamp_labels_the_plan_approved() -> None:
 
 async def test_discuss_approved_auto_approve_labels_the_plan_approved() -> None:
     state, _ = _live_session()
+    state.discuss_plan = PLAN_C1B  # what the ``da:`` card showed (#1835)
     _DISCUSS_APPROVED.add(SID)
     assert _exit_plan_mode(state, "req-da", PLAN_C1B) == []
     assert "req-da" in state.auto_approve_queue
@@ -316,7 +317,7 @@ async def test_lets_discuss_then_approve_same_plan_is_approved() -> None:
 async def test_outline_guard_auto_deny_drops_the_plan() -> None:
     state, _ = _live_session()
     _OUTLINE_PENDING.add(SID)
-    _exit_plan_mode(state, "req-g", "short plan")  # < outline threshold
+    _exit_plan_mode(state, "req-g", "")
     assert state.auto_deny_queue and state.auto_deny_queue[0][0] == "req-g"
     assert state.exitplanmode_plans == {}
     assert LABEL not in _final(state)
@@ -614,3 +615,27 @@ def test_plan_file_path_accepts_claude_config_dir(
     assert claude_mod._is_plan_file_path(config / "plans" / "p.md")
     assert not claude_mod._is_plan_file_path(tmp_path / "other" / "plans" / "p.md")
     assert not claude_mod._is_plan_file_path(config / "plans" / "p.txt")
+
+
+@pytest.mark.parametrize("tool", ["Bash", "ExitPlanMode"])
+async def test_1822_only_a_plan_approval_sets_the_plan_approval_time(tool: str) -> None:
+    """Else a message sent before any approved command could no longer steer."""
+    state, stdin = _live_session()
+    if tool == "Bash":
+        _feed(
+            state,
+            {
+                "type": "control_request",
+                "request_id": "r1",
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "input": {"command": "ls"},
+                },
+            },
+        )
+    else:
+        _exit_plan_mode(state, "r1", "")  # without a plan text too
+    await _tap("approve", "r1")
+    assert stdin.send.await_count == 1
+    assert (state.plan_approved_at is not None) is (tool == "ExitPlanMode")

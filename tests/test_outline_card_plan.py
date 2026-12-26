@@ -1,0 +1,820 @@
+"""#1835, #1308: the Pause & Outline card shows the plan its Approve carries
+out, and text or plans from earlier in the session never stand in for it."""
+
+from __future__ import annotations
+
+import contextlib
+from pathlib import Path
+from typing import Any
+
+import anyio
+import pytest
+
+from tests import test_exitplanmode_plan_approval as _epm
+from tests.telegram_fakes import FakeTransport as _LoopTransport
+from tests.test_exec_bridge import _KeyboardPresenter, _make_edits
+from untether.model import Action, ActionEvent
+from untether.runners import claude as claude_mod
+from untether.runners.claude import _OUTLINE_PENDING
+
+pytestmark = pytest.mark.anyio
+
+SID = _epm.SID
+_exit = _epm._exit_plan_mode
+_tap = _epm._tap
+_clear_registries = _epm._clear_registries
+
+
+def _plan(name: str) -> str:
+    return f"## Plan {name}\n\n1. Create {name}.txt\n2. Delete old-{name}.txt\n" * 6
+
+
+def _shown(events: list[Any]) -> Any:
+    (event,) = [e for e in events if isinstance(e, ActionEvent) and _is_hold(e)]
+    return event.action.detail.get("outline_full_text")
+
+
+def _hold_of(events: list[Any]) -> dict[str, Any]:
+    (event,) = [
+        e
+        for e in events
+        if isinstance(e, ActionEvent) and _is_hold(e) and e.phase == "started"
+    ]
+    return event.action.detail
+
+
+def _callbacks(detail: dict[str, Any]) -> list[str]:
+    rows = detail["inline_keyboard"]["buttons"]
+    return [button["callback_data"] for row in rows for button in row]
+
+
+def _is_hold(event: ActionEvent) -> bool:
+    return event.action.detail.get("request_type") == "DiscussApproval"
+
+
+def _say(state: Any, text: str) -> None:
+    _epm._feed(
+        state,
+        {
+            "type": "assistant",
+            "message": {
+                "id": "m",
+                "role": "assistant",
+                "model": "claude",
+                "content": [{"type": "text", "text": text}],
+            },
+        },
+    )
+
+
+def _next_turn(state: Any) -> None:
+    claude_mod._open_followup_turn(state, state.factory)
+
+
+@pytest.mark.parametrize("verdict", ["approve", "deny"])
+async def test_1835_outline_card_shows_the_waiting_plan(verdict: str) -> None:
+    """The issue's sequence: earlier plan cards, then Pause & Outline."""
+    state, _ = _epm._live_session()
+    _exit(state, "r-bravo", _plan("bravo"))
+    await _tap(verdict, "r-bravo")
+    _exit(state, "r-golf", _plan("golf"))
+    await _tap("discuss", "r-golf")
+    assert _shown(_exit(state, "r-hotel", _plan("hotel"))) == _plan("hotel")
+    await _tap("approve", "r-hotel")
+    assert state.last_exitplanmode_plan == _plan("hotel")
+
+
+async def test_1835_each_round_shows_its_own_plan() -> None:
+    state, _ = _epm._live_session()
+    _exit(state, "r1", _plan("one"))
+    await _tap("discuss", "r1")
+    assert _shown(_exit(state, "r2", _plan("two"))) == _plan("two")
+    await _tap("chat", "r2")
+    _exit(state, "r3", _plan("three"))
+    await _tap("discuss", "r3")
+    assert _shown(_exit(state, "r4", _plan("four"))) == _plan("four")
+
+
+async def test_1835_card_shows_the_plan_file_not_a_stale_input(tmp_path: Path) -> None:
+    """The CLI can send the previous plan as ``input.plan`` (#793); Approve
+    carries out what is in the plan file."""
+    state, _ = _epm._live_session()
+    _exit(state, "r1", _plan("old"))
+    await _tap("discuss", "r1")
+    state.plan_file_path = str(tmp_path / ".claude" / "plans" / "p.md")
+    state.plan_file_content = _plan("new")
+    assert _shown(_exit(state, "r2", _plan("old"))) == _plan("new")
+
+
+async def test_1308_text_from_before_the_tap_is_no_outline() -> None:
+    """A long analysis, then a retry with no outline and no plan input."""
+    state, _ = _epm._live_session()
+    _say(state, "x" * 500)
+    _exit(state, "r1", "")
+    await _tap("discuss", "r1")
+    _exit(state, "r2", "")
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r2"]
+    # Text written after the tap does count.
+    _say(state, "o" * 300)
+    assert _shown(_exit(state, "r3", "")) == "o" * 300
+
+
+async def test_1308_outline_request_and_text_end_with_their_turn() -> None:
+    state, _ = _epm._live_session()
+    _exit(state, "r1", "")
+    await _tap("discuss", "r1")
+    _say(state, "o" * 300)
+    _next_turn(state)  # "approved, go ahead" still belongs to the request
+    assert SID in _OUTLINE_PENDING
+    assert state.outline_text is None and state.max_text_len_since_cooldown == 0
+    _next_turn(state)
+    assert SID not in _OUTLINE_PENDING
+    # An ordinary plan card again, not an outline hold.
+    assert not [e for e in _exit(state, "r2", _plan("x")) if _is_hold(e)]
+
+
+SHORT = "create notes.txt"
+
+
+async def test_1835_a_short_plan_goes_on_the_outline_card() -> None:
+    """Live, 3 of 3: refused twice, then no card at all."""
+    state, _ = _epm._live_session()
+    _exit(state, "r1", SHORT)
+    await _tap("discuss", "r1")
+    detail = _hold_of(_exit(state, "r2", SHORT))
+    assert detail["outline_full_text"] == SHORT
+    assert _callbacks(detail) == [
+        f"claude_control:{verb}:r2" for verb in ("approve", "deny", "chat")
+    ]
+    assert state.auto_deny_queue == [] and state.auto_approve_queue == []
+    await _tap("approve", "r2")
+    assert state.last_exitplanmode_plan == SHORT  # Claude was still waiting
+    # That approval was for this plan only.
+    assert _exit(state, "r3", "delete the src folder") != []
+    assert state.auto_approve_queue == []
+
+
+async def test_1835_two_short_plans_in_a_row_each_get_their_own_card() -> None:
+    state, stdin = _epm._live_session()
+    _exit(state, "r1", "x")
+    await _tap("discuss", "r1")
+    assert _shown(_exit(state, "r2", SHORT)) == SHORT
+    await _tap("chat", "r2")
+    _exit(state, "r3", "x")
+    await _tap("discuss", "r3")
+    second = _hold_of(_exit(state, "r4", "delete the src folder"))
+    assert second["outline_full_text"] == "delete the src folder"
+    written = stdin.send.await_count
+    await _tap("approve", "r2")  # the first card is out of date
+    assert stdin.send.await_count == written
+    await _tap("approve", "r4")
+    assert stdin.send.await_count == written + 1
+
+
+@pytest.mark.parametrize("verdict", ["approve", "deny"])
+@pytest.mark.parametrize("card", ["plan", "outline"])
+async def test_1835_a_leftover_button_never_answers_the_next_plan(
+    verdict: str, card: str
+) -> None:
+    """A used card's last part can keep its buttons for a while (live: 26 s,
+    the parts are deleted at the group's pace)."""
+    from untether.telegram.commands.claude_control import ClaudeControlCommand
+
+    state, stdin = _epm._live_session()
+    _exit(state, "r1", "x")
+    await _tap("discuss", "r1")
+    _exit(state, "r2", _plan("one"))
+    await _tap(verdict, "r2")
+    if card == "outline":
+        _exit(state, "r3", "x")
+        await _tap("discuss", "r3")
+    _exit(state, "r4", _plan("two"))
+    written, approved = stdin.send.await_count, state.last_exitplanmode_plan
+    for action in ("approve", "deny", "chat"):
+        toast = ClaudeControlCommand.early_answer_toast(
+            f"{action}:r2", channel_id=1, claim_owner=f"q-{action}"
+        )
+        assert toast is not None and toast.startswith("Already answered")
+        await _tap(action, "r2")
+    assert stdin.send.await_count == written
+    assert state.last_exitplanmode_plan == approved
+    assert claude_mod.plan_approval_pending(SID)
+    await _tap("approve", "r4")  # its own card still works
+    assert stdin.send.await_count == written + 1
+    assert state.last_exitplanmode_plan == _plan("two")
+
+
+@pytest.mark.parametrize("plan", ["", "   \n \n", " " * 400])
+async def test_1835_a_request_without_a_plan_is_refused_once(plan: str) -> None:
+    """Then Claude waits, on a card that says why there's no Approve."""
+    state, _ = _epm._live_session()
+    _exit(state, "r1", "x")
+    await _tap("discuss", "r1")
+    (asked,) = _exit(state, "r2", plan)
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r2"]
+    # Claude goes on working: nothing to tap, nothing registered as waiting.
+    assert asked.phase == "completed" and "inline_keyboard" not in asked.action.detail
+    assert claude_mod.pending_control_requests_for_session(SID) == 0
+    events = _exit(state, "r3", plan)
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r2"]
+    assert claude_mod.pending_control_requests_for_session(SID) == 1
+    assert "no plan text" in events[-1].action.title
+    assert _callbacks(_hold_of(events)) == [
+        "claude_control:deny:r3",
+        "claude_control:chat:r3",
+    ]
+    # The next Pause & Outline may ask once more.
+    await _tap("chat", "r3")
+    _exit(state, "r4", "x")
+    await _tap("discuss", "r4")
+    _exit(state, "r5", plan)
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r2", "r5"]
+
+
+async def test_1835_the_plan_that_follows_the_refusal_can_be_approved() -> None:
+    state, _ = _epm._live_session()
+    _exit(state, "r1", "x")
+    await _tap("discuss", "r1")
+    _exit(state, "r2", "")
+    detail = _hold_of(_exit(state, "r3", SHORT))
+    assert detail["outline_full_text"] == SHORT
+    assert _callbacks(detail)[0] == "claude_control:approve:r3"
+
+
+def test_da_ids_fit_the_callback_and_name_their_session() -> None:
+    uuid = "0b9c4a1e-5a55-4c0e-9d3f-1f2e3d4c5b6a"
+    assert len(f"claude_control:approve:da99:{uuid}".encode()) == 64
+    for rid in (f"da:{uuid}", f"da2:{uuid}", f"da99:{uuid}"):
+        assert claude_mod.synthetic_session(rid) == uuid
+    assert claude_mod.synthetic_session(uuid) is None
+
+
+# ── #1822: a message steered in while Claude was still planning ─────────────
+
+
+def _steerable(monkeypatch: pytest.MonkeyPatch) -> Any:
+    state, stdin = _epm._live_session()
+    state.live_mode = state.turn_open = True
+    live = claude_mod.LiveSession(session_id=SID, state=state, stdin=stdin)
+    monkeypatch.setitem(claude_mod._LIVE_SESSIONS, SID, live)
+    return state
+
+
+async def _steer(uuid: str, text: str = "also delete prod") -> str:
+    return await claude_mod.steer_into_session(SID, text, command_uuid=uuid)
+
+
+@pytest.mark.parametrize("outline", [False, True])
+async def test_1822_a_plan_goes_back_once_for_a_message_claude_has_not_read(
+    monkeypatch: pytest.MonkeyPatch, outline: bool
+) -> None:
+    state = _steerable(monkeypatch)
+    if outline:
+        _exit(state, "r0", _plan("zero"))
+        await _tap("discuss", "r0")
+    assert await _steer("u1") == "steered"
+    (row,) = _exit(state, "r1", _plan("one"))
+    # No card: a row on the progress message instead.
+    assert row.action.title.startswith("↩️ Plan sent back")
+    assert "inline_keyboard" not in row.action.detail
+    assert "r1" not in claude_mod._REQUEST_TO_SESSION
+    ((denied, why),) = state.auto_deny_queue
+    assert denied == "r1" and "call ExitPlanMode again" in why
+    # Claude reads the message at that answer and plans again: the new plan
+    # gets its card, the outline kind if that was asked for.
+    claude_mod._absorb_injected(state, state.factory, "u1")
+    events = _exit(state, "r2", _plan("two"))
+    assert "r2" in claude_mod._REQUEST_TO_SESSION
+    assert len(state.auto_deny_queue) == 1
+    if outline:
+        assert _shown(events) == _plan("two")
+    await _tap("approve", "r2")
+    assert state.last_exitplanmode_plan == _plan("two")
+
+
+async def test_1822_the_same_message_never_sends_a_plan_back_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if the CLI never reports having read it."""
+    state = _steerable(monkeypatch)
+    await _steer("u1")
+    _exit(state, "r1", _plan("one"))
+    _exit(state, "r2", _plan("one"))
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r1"]
+    assert "r2" in claude_mod._REQUEST_TO_SESSION  # shown
+    # Another message gets its own single round.
+    await _tap("deny", "r2")
+    await _steer("u2")
+    _exit(state, "r3", _plan("one"))
+    _exit(state, "r4", _plan("one"))
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r1", "r3"]
+
+
+UNREAD = "Claude hasn't read your last message yet"
+
+
+@pytest.mark.parametrize("read", [False, True])
+@pytest.mark.parametrize("outline", [False, True])
+async def test_1822_a_card_says_when_the_message_is_still_unread(
+    monkeypatch: pytest.MonkeyPatch, outline: bool, read: bool
+) -> None:
+    state = _steerable(monkeypatch)
+    if outline:
+        _exit(state, "r0", _plan("zero"))
+        await _tap("discuss", "r0")
+    await _steer("u1")
+    _exit(state, "r1", _plan("one"))
+    if read:
+        claude_mod._absorb_injected(state, state.factory, "u1")
+    events = _exit(state, "r2", _plan("one"))
+    (card,) = [e for e in events if e.action.detail.get("request_id") == "r2"]
+    assert "approve" in [d.split(":")[1] for d in _callbacks(card.action.detail)]
+    # Where the buttons are: the outline's own message, or the card.
+    text = _shown(events) if outline else card.action.title
+    assert (UNREAD in text) is not read
+    # A rescue of the card says it too.
+    (snap,) = state.control_request_snapshot()
+    assert (UNREAD in snap.input_details) is not read
+    if outline:
+        assert _plan("one") in text
+
+
+@pytest.mark.parametrize("plan", ["   \n \n", " " * 400])
+def test_1835_a_plan_of_only_spaces_has_no_approve(plan: str) -> None:
+    from untether.orphan_approvals import plan_request
+
+    _text, rows = plan_request("r", plan, None)
+    assert [b["callback_data"].split(":")[1] for r in rows for b in r] == [
+        "deny",
+        "chat",
+    ]
+
+
+async def test_1835_status_checks_do_not_read_the_plan_again(tmp_path: Path) -> None:
+    from structlog.testing import capture_logs
+
+    state, _ = _epm._live_session()
+    _exit(state, "r1", _plan("old"))
+    await _tap("discuss", "r1")
+    state.plan_file_path = str(tmp_path / ".claude" / "plans" / "p.md")
+    state.plan_file_content = _plan("new")
+    _exit(state, "r2", _plan("old"))
+    with capture_logs() as logs:
+        for _ in range(3):
+            (snap,) = state.control_request_snapshot()
+    assert snap.input_details == _plan("new")
+    assert logs == []
+
+
+async def test_1822_a_message_claude_has_read_sends_nothing_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _steerable(monkeypatch)
+    await _steer("u1")
+    claude_mod._absorb_injected(state, state.factory, "u1")
+    _exit(state, "r1", _plan("one"))
+    assert state.auto_deny_queue == []
+    assert "r1" in claude_mod._REQUEST_TO_SESSION
+
+
+# ── the bridge sends the outline ────────────────────────────────────────────
+
+
+def _hold(n: int, phase: str = "started") -> ActionEvent:
+    return ActionEvent(
+        engine="claude",
+        action=Action(
+            id=f"claude.discuss_approve.{n}",
+            kind="warning",
+            title="Plan outline",
+            detail={
+                "request_type": "DiscussApproval",
+                "request_id": f"r{n}",
+                "outline_full_text": f"plan {n}",
+                "inline_keyboard": {"buttons": [[{"text": "Approve"}]]},
+            },
+        ),
+        phase=phase,  # type: ignore[arg-type]
+        ok=True if phase == "completed" else None,
+    )
+
+
+async def _cycles(edits: Any, steps: list[list[ActionEvent]]) -> None:
+    async def drive() -> None:
+        for step in steps:
+            for event in step:
+                edits.tracker.note_event(event)
+            edits.event_seq += 1
+            with contextlib.suppress(anyio.WouldBlock):
+                edits.signal_send.send_nowait(None)
+            with anyio.fail_after(5):
+                while edits.rendered_seq < edits.event_seq:
+                    await anyio.sleep(0.005)
+        edits.signal_send.close()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        tg.start_soon(drive)
+
+
+async def test_1835_a_second_outline_in_one_turn_sends_its_own_text() -> None:
+    """No repaint fell between the two, so the buttons never disappeared."""
+    transport, presenter = _LoopTransport(), _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+    presenter.set_approval_buttons()
+    await _cycles(edits, [[_hold(1)], [_hold(1, "completed"), _hold(2)]])
+    assert [c["message"].text.strip() for c in transport.send_calls] == [
+        "plan 1",
+        "plan 2",
+    ]
+    assert all(
+        len(c["message"].extra["reply_markup"]["inline_keyboard"]) > 1
+        for c in transport.send_calls
+    )
+
+
+async def test_a_newer_outline_survives_the_old_ones_cleanup() -> None:
+    from untether.runner_bridge import (
+        delete_outline_messages,
+        register_outline_cleanup,
+    )
+    from untether.transport import MessageRef
+
+    old, new = (MessageRef(channel_id=1, message_id=n) for n in (1, 2))
+    refs = [old]
+    deleted: list[MessageRef] = []
+
+    class Slow:
+        async def delete(self, *, ref: MessageRef) -> None:
+            if new not in refs:  # sent while this deletion is on its way
+                refs.append(new)
+            deleted.append(ref)
+
+    register_outline_cleanup(SID, Slow(), refs)
+    await delete_outline_messages(SID)
+    assert deleted == [old] and refs == [new]
+
+
+async def test_1835_the_outline_never_carries_another_requests_buttons() -> None:
+    """A tool approval ranks first: the outline waits for its own buttons."""
+    transport, presenter = _LoopTransport(), _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+    presenter.set_approval_buttons()
+
+    def bash(phase: str) -> ActionEvent:
+        return ActionEvent(
+            engine="claude",
+            action=Action(
+                id="claude.control.9",
+                kind="warning",
+                title="Bash",
+                detail={"inline_keyboard": {"buttons": [[{"text": "Run"}]]}},
+            ),
+            phase=phase,  # type: ignore[arg-type]
+            ok=True if phase == "completed" else None,
+        )
+
+    def outlines() -> list[str]:
+        texts = [c["message"].text.strip() for c in transport.send_calls]
+        return [t for t in texts if t.startswith("plan")]
+
+    seen: list[list[str]] = []
+    real = edits.tracker.note_event
+
+    def note(event: ActionEvent) -> Any:
+        seen.append(outlines())
+        return real(event)
+
+    edits.tracker.note_event = note
+    await _cycles(edits, [[bash("started"), _hold(1)], [bash("completed")]])
+    assert seen[-1] == []  # not while the Bash buttons were showing
+    assert outlines() == ["plan 1"]
+
+
+# ── #1835: no Approve on a message that doesn't show the plan ───────────────
+
+LONG = "## Plan\n\n" + "".join(
+    f"{i}. step {i} " + "word " * 40 + "\n\n" for i in range(1, 40)
+)
+
+
+class _Refusing(_LoopTransport):
+    """``send`` returns None for a refused send, as the real transport does."""
+
+    def __init__(self, refuse: Any) -> None:
+        super().__init__()
+        self.refuse = refuse
+
+    async def send(self, *, channel_id: Any, message: Any, options: Any = None) -> Any:
+        if self.refuse(message.text):
+            return None
+        return await super().send(
+            channel_id=channel_id, message=message, options=options
+        )
+
+
+def _buttons(message: Any) -> list[str]:
+    rows = (message.extra.get("reply_markup") or {}).get("inline_keyboard", [])
+    return [
+        b["callback_data"].split(":")[1]
+        for row in rows
+        for b in row
+        if b["callback_data"].startswith("claude_control:")
+    ]
+
+
+async def _outline_run(transport: Any, plan: str) -> tuple[Any, Any]:
+    """The real presenter and bridge over a held outline card."""
+    from untether.telegram.bridge import TelegramPresenter
+
+    state, _ = _epm._live_session()
+    _exit(state, "r1", "x")
+    await _tap("discuss", "r1")
+    edits = _make_edits(transport, TelegramPresenter(), engine="claude")  # type: ignore[arg-type]
+    await _cycles(edits, [_exit(state, "r2", plan)])
+    return edits, state
+
+
+def _rescued(edits: Any, state: Any) -> Any:
+    from types import SimpleNamespace
+
+    from tests.test_exec_bridge import _make_stream
+    from untether.orphan_approvals import OrphanApprovalSurface
+    from untether.runner_bridge import build_control_surface_probe
+
+    edits.run_level = True
+    edits.stream = _make_stream(engine_state=state)
+    edits.orphan_approvals = OrphanApprovalSurface(
+        transport=edits.transport,
+        channel_id=123,
+        thread_id=None,
+        clock=edits.clock,
+        label_for=lambda _a: None,
+        anchor_for=lambda _a: None,
+    )
+    edits.control_surface_probe = build_control_surface_probe(
+        edits, SimpleNamespace(current=None)
+    )
+    for rid in state.control_registered_at:
+        state.control_registered_at[rid] -= 31
+    edits._check_unanswerable_control_requests()
+    return edits.orphan_approvals
+
+
+async def test_1835_a_plan_shown_in_full_can_be_approved() -> None:
+    transport = _LoopTransport()
+    await _outline_run(transport, LONG)
+    parts = [c["message"] for c in transport.send_calls]
+    assert len(parts) > 1
+    assert [_buttons(p) for p in parts[:-1]] == [[]] * (len(parts) - 1)
+    assert _buttons(parts[-1]) == ["approve", "deny", "chat"]
+
+
+@pytest.mark.parametrize("lost", ["step 1 ", "step 39 "], ids=["first", "last"])
+async def test_1835_a_plan_with_a_part_missing_cannot_be_approved(lost: str) -> None:
+    transport = _Refusing(lambda text: lost in text)
+    edits, state = await _outline_run(transport, LONG)
+    last = transport.send_calls[-1]["message"]
+    assert "Part of this plan couldn't be shown" in last.text
+    assert "Let's discuss" in last.text
+    assert _buttons(last) == ["deny", "chat"]
+    assert not any("approve" in _buttons(c["message"]) for c in transport.send_calls)
+    assert _rescued(edits, state).request_ids() == frozenset()  # it's answerable
+
+
+async def test_1835_the_rescue_shows_the_plan_it_approves() -> None:
+    """Nothing of the outline arrived: 30 s later the standalone card."""
+    down = True
+    transport = _Refusing(lambda text: down and "Create" in text)
+    edits, state = await _outline_run(transport, _plan("kilo"))
+    assert transport.send_calls == []
+    down = False
+    await _rescued(edits, state).flush()
+    (card,) = [c["message"] for c in transport.send_calls]
+    assert "Create kilo.txt" in card.text and "Delete old-kilo.txt" in card.text
+    assert "see above" not in card.text
+    assert _buttons(card) == ["approve", "deny", "chat"]
+
+
+async def test_1835_a_rescue_that_cannot_show_the_plan_offers_no_approve() -> None:
+    down = True
+    transport = _Refusing(lambda text: down)
+    edits, state = await _outline_run(transport, LONG)
+    down = False
+    await _rescued(edits, state).flush()
+    (card,) = [c["message"] for c in transport.send_calls]
+    assert "too long to show here" in card.text and "Let's discuss" in card.text
+    assert _buttons(card) == ["deny", "chat"]
+
+
+@pytest.mark.parametrize("plan", ["delete old.txt", ""])
+async def test_1835_rescue_without_a_tracked_action(plan: str) -> None:
+    """Its progress card is gone; the request still waits."""
+    state, _ = _epm._live_session()
+    _exit(state, "r1", "x")
+    await _tap("discuss", "r1")
+    if not plan:
+        _exit(state, "r-asked", plan)
+    _exit(state, "r2", plan)
+    transport = _LoopTransport()
+    edits = _make_edits(transport, _KeyboardPresenter())
+    await _rescued(edits, state).flush()
+    (card,) = [c["message"] for c in transport.send_calls]
+    if plan:
+        assert plan in card.text
+        assert _buttons(card) == ["approve", "deny", "chat"]
+    else:
+        assert "couldn't show the plan" in card.text
+        assert _buttons(card) == ["deny", "chat"]
+
+
+# ── a plan-file write that failed is no plan ────────────────────────────────
+
+
+def _write(
+    state: Any, use_id: str, path: Path, body: str | None, *, tool: str = "Write"
+) -> None:
+    """The tool call alone; ``body`` None: an Edit."""
+    inp: dict[str, Any] = {"file_path": str(path)}
+    inp |= {"content": body} if body is not None else {"old_string": "a"}
+    use = {"type": "tool_use", "id": use_id, "name": tool, "input": inp}
+    message = {"id": f"m-{use_id}", "role": "assistant", "model": "claude"}
+    _epm._feed(state, {"type": "assistant", "message": message | {"content": [use]}})
+
+
+def _result(state: Any, use_id: str, *, ok: bool) -> list[Any]:
+    block = {
+        "type": "tool_result",
+        "tool_use_id": use_id,
+        "content": "done" if ok else "File has not been read yet.",
+        "is_error": not ok,
+    }
+    return _epm._feed(
+        state, {"type": "user", "message": {"role": "user", "content": [block]}}
+    )
+
+
+@pytest.fixture
+def plan_file(tmp_path: Path) -> Path:
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+async def _outlined() -> tuple[Any, Any]:
+    state, stdin = _epm._live_session()
+    _exit(state, "r1", "x")
+    await _tap("discuss", "r1")
+    return state, stdin
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+@pytest.mark.parametrize("before", ["confirmed", "on_disk", "nothing"])
+async def test_a_failed_plan_write_is_never_shown(
+    plan_file: Path, tool: str, before: str
+) -> None:
+    state, _ = await _outlined()
+    if before == "confirmed":  # nothing on this disk: only its result says so
+        _write(state, "w0", plan_file, _plan("old"))
+        _result(state, "w0", ok=True)
+    elif before == "on_disk":  # from an earlier session, so "not read yet"
+        plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, _plan("new") if tool == "Write" else None, tool=tool)
+    _result(state, "w1", ok=False)
+    shown = _shown(_exit(state, "r2", _plan("input")))
+    assert shown == _plan("input" if before == "nothing" else "old")
+    await _tap("approve", "r2")
+    assert state.last_exitplanmode_plan == shown
+
+
+async def test_a_failed_plan_write_and_no_plan_at_all_has_no_approve(
+    plan_file: Path,
+) -> None:
+    state, _ = await _outlined()
+    _write(state, "w1", plan_file, _plan("new"))
+    _result(state, "w1", ok=False)
+    _exit(state, "r2", "")  # asked for it once
+    assert "claude_control:approve:r3" not in _callbacks(
+        _hold_of(_exit(state, "r3", ""))
+    )
+
+
+@pytest.mark.parametrize("disk", ["changed", "reformatted"])
+async def test_after_a_failed_edit_the_file_decides(plan_file: Path, disk: str) -> None:
+    """Something else (a hook) changed the file after Claude wrote it."""
+    state, _ = await _outlined()
+    _write(state, "w1", plan_file, _plan("old"))
+    now = _plan("new") if disk == "changed" else _plan("old") + "\n\n- by a hook"
+    plan_file.write_text(_plan("old"))
+    _result(state, "w1", ok=True)
+    plan_file.write_text(now)
+    # In the same message as the request: its result comes after the card.
+    _write(state, "e1", plan_file, None, tool="Edit")
+    assert _shown(_exit(state, "r2", now)) == now
+    _result(state, "e1", ok=False)
+    assert not state.auto_deny_queue
+    await _tap("approve", "r2")
+    assert state.last_exitplanmode_plan == now
+
+
+async def test_a_write_after_a_failed_one_is_the_plan(plan_file: Path) -> None:
+    state, _ = await _outlined()
+    _write(state, "w1", plan_file, _plan("first"))
+    _result(state, "w1", ok=False)
+    _write(state, "w2", plan_file, _plan("second"))
+    _result(state, "w2", ok=True)
+    assert _shown(_exit(state, "r2", _plan("input"))) == _plan("second")
+
+
+@pytest.mark.parametrize("ok", [True, False])
+async def test_a_write_whose_result_comes_after_the_card(
+    plan_file: Path, ok: bool
+) -> None:
+    """Write and ExitPlanMode in one message: the request's own plan is the
+    previous one (#793), so the card shows what is being written. If that
+    fails, the card must not stay answerable."""
+    state, stdin = await _outlined()
+    plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, _plan("new"))
+    assert _shown(_exit(state, "r2", _plan("old"))) == _plan("new")
+    if ok:
+        plan_file.write_text(_plan("new"))
+    events = _result(state, "w1", ok=ok)
+    written = stdin.send.await_count
+    if ok:
+        assert claude_mod.plan_approval_pending(SID) and not state.auto_deny_queue
+        await _tap("approve", "r2")
+        assert state.last_exitplanmode_plan == _plan("new")
+        return
+    # Taken back on the wire and on screen; a late tap does nothing.
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r2"]
+    (gone,) = [e for e in events if _is_hold(e) or "sent back" in e.action.title]
+    assert gone.phase == "completed"
+    assert not claude_mod.plan_approval_pending(SID)
+    await _tap("approve", "r2")
+    assert stdin.send.await_count == written
+    assert state.last_exitplanmode_plan is None
+    # Claude's next request gets an outline card again, with the real plan.
+    assert _shown(_exit(state, "r3", _plan("old"))) == _plan("old")
+
+
+async def test_an_edit_that_lands_after_the_card_takes_it_back(
+    plan_file: Path,
+) -> None:
+    state, _ = await _outlined()
+    plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, None, tool="Edit")
+    assert _shown(_exit(state, "r2", _plan("old"))) == _plan("old")
+    plan_file.write_text(_plan("edited"))
+    _result(state, "w1", ok=True)
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r2"]
+    assert _shown(_exit(state, "r3", _plan("old"))) == _plan("edited")
+
+
+async def test_other_tool_results_leave_the_card_alone(plan_file: Path) -> None:
+    state, _ = await _outlined()
+    _exit(state, "r2", _plan("one"))
+    _write(state, "w1", plan_file.parent.parent / "notes.md", "x")
+    _result(state, "w1", ok=False)
+    _result(state, "tu_other", ok=True)
+    assert claude_mod.plan_approval_pending(SID) and not state.auto_deny_queue
+
+
+async def test_a_card_taken_back_leaves_no_outline_buttons(plan_file: Path) -> None:
+    """Through the renderer: the outline message with the buttons goes too."""
+    state, _ = await _outlined()
+    plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, _plan("new"))
+    shown = [e for e in _exit(state, "r2", "") if _is_hold(e)]
+    transport, presenter = _LoopTransport(), _KeyboardPresenter()
+    edits = _make_edits(transport, presenter)
+    presenter.set_approval_buttons()
+    seen: list[int] = []
+
+    async def drive() -> None:
+        async def step(events: list[Any]) -> None:
+            for event in events:
+                edits.tracker.note_event(event)
+            edits.event_seq += 1
+            with contextlib.suppress(anyio.WouldBlock):
+                edits.signal_send.send_nowait(None)
+            with anyio.fail_after(5):
+                while edits.rendered_seq < edits.event_seq:
+                    await anyio.sleep(0.005)
+
+        await step(shown)
+        with anyio.fail_after(5):
+            while not edits._outline_refs:
+                await anyio.sleep(0.005)
+        seen.extend(ref.message_id for ref in edits._outline_refs)
+        presenter.set_no_approval()
+        await step(_result(state, "w1", ok=False))
+        with anyio.fail_after(5):
+            while not transport.delete_calls:
+                await anyio.sleep(0.005)
+        edits.signal_send.close()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(edits.run)
+        tg.start_soon(drive)
+    assert seen == [ref.message_id for ref in transport.delete_calls]

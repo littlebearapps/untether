@@ -161,7 +161,8 @@ mode: read-only, asking before anything more, and the plan is the answer. A plan
 
 - **✅ Approve Plan** runs "Implement the plan." on the same thread in Ask me. The answer starts `📋 Plan (approved)`.
 - **❌ Deny** changes nothing.
-- **💬 Keep planning** (or any reply) plans again. A newer plan replaces the older card.
+- **💬 Keep planning** (or any reply) plans again. A newer plan replaces the older card. From the moment you send a
+  message the older card can't be approved, unless that message never runs ([#1822](https://github.com/littlebearapps/untether/issues/1822)).
 
 `/planmode plan-auto` approves the plan for you and starts on it straight away. `/planmode off` leaves Plan mode; the
 next message switches the thread back to Codex's default mode. On exec, `/planmode on` says plan mode needs the

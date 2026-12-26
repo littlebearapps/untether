@@ -28,7 +28,12 @@ from ...runner_bridge import (
 )
 from ...runners.run_options import EngineRunOptions, apply_run_options
 from ...scheduler import ThreadScheduler
-from ...transport import MessageRef, RenderedMessage, SendOptions
+from ...transport import (
+    MessageRef,
+    RenderedMessage,
+    SendOptions,
+    Transport,
+)
 from ...transport_runtime import TransportRuntime
 from ...utils.error_display import (
     ENGINE_UNAVAILABLE_NEXT_STEP,
@@ -237,8 +242,11 @@ async def _run_engine(
     budget_bypass: bool = False,
     may_start: Callable[[], Awaitable[bool]] | None = None,
     on_spawn: Callable[[bool], None] | None = None,
+    chat: tuple[Transport, RunningTasks | None] | None = None,
 ) -> None:
-    """``may_start`` (#1717) and ``on_spawn`` (#1568): see ``handle_message``.
+    """``chat``: the real chat's transport and runs, for a captured run (its
+    own reach nobody).
+    ``may_start`` (#1717) and ``on_spawn`` (#1568): see ``handle_message``.
     Not passed on to a budget refusal's Run anyway: that tap is a new
     decision."""
     reply = partial(
@@ -352,6 +360,17 @@ async def _run_engine(
             resume=resume_token.value if resume_token else None,
             cwd=str(cwd) if cwd is not None else None,
         )
+        if runner.engine == "antigravity":
+            from ..held_jobs import announce_before_run
+
+            chat_transport, chat_tasks = chat or (exec_cfg.transport, running_tasks)
+            await announce_before_run(
+                chat_transport,
+                cwd,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                running_tasks=chat_tasks,
+            )
         run_base_token = set_run_base_dir(cwd)
         run_channel_token = set_run_channel_id(chat_id)
         # #826: loop registrations record the run's topic.
@@ -436,6 +455,8 @@ async def _run_engine(
 
 
 class _CaptureTransport:
+    private = True  # nothing sent here reaches the chat
+
     def __init__(self) -> None:
         self._next_id = 1
         self.last_message: RenderedMessage | None = None
@@ -656,6 +677,7 @@ class _TelegramCommandExecutor(CommandExecutor):
                 thread_id=self._thread_id,
                 show_resume_line=effective_show_resume_line,
                 run_options=run_options,
+                chat=(self._exec_cfg.transport, self._running_tasks),
             )
             return RunResult(engine=engine, message=capture.last_message)
         await _run_engine(

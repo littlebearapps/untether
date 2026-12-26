@@ -1004,17 +1004,7 @@
     "info steer.fallback engine=\"codex\" explicit=true reason=\"engine\" +[busy,chat_id,logger_name,user_msg_id]"
    ],
    "result": false,
-   "step": "do:steer text=not for this engine",
-   "telegram": [
-    {
-     "chat": 123,
-     "id": 8,
-     "notify": false,
-     "op": "send",
-     "reply_to": 32,
-     "text": "↪️ Codex steers on the app-server transport (transport = \"app-server\" under [engines.codex]) — queued instead."
-    }
-   ]
+   "step": "do:steer text=not for this engine"
   },
   {
    "logs": [
@@ -1131,7 +1121,7 @@
    "telegram": [
     {
      "chat": 123,
-     "id": 9,
+     "id": 8,
      "keyboard": [
       [
        "cancel => untether:cancel"
@@ -1226,7 +1216,7 @@
      "entities": [
       "code@53+32"
      ],
-     "id": 9,
+     "id": 8,
      "keyboard": [
       [
        "cancel => untether:cancel"
@@ -1308,11 +1298,11 @@
      "entities": [
       "code@107+32"
      ],
-     "id": 10,
+     "id": 9,
      "keyboard": [],
      "notify": true,
      "op": "send",
-     "replace": 9,
+     "replace": 8,
      "reply_to": 21,
      "text": "done · claude · <t>\n\nResumed.\n\n🏷 claude-golden-1 · plan · ✓ turn complete\n💰$0.01 · 1 tn · 1.0s · 10/5\n\n↩️ claude --resume golden-session-1"
     }

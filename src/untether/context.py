@@ -38,6 +38,9 @@ class RunContext:
     max_elapsed_s: int | None = None
     # #1220: the quiet-end sentinel when ``quiet_unless_output`` is on.
     quiet_sentinel: str | None = None
+    # #1822: the plan card (its request id) this run carries out; checked again
+    # right before it starts.
+    approved_plan: str | None = None
 
 
 # #751 / #835: trigger sources with nobody present to answer a Telegram

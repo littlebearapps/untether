@@ -613,7 +613,7 @@
     {
      "chat": 123,
      "entities": [
-      "code@227+32"
+      "code@265+32"
      ],
      "id": 4,
      "keyboard": [],
@@ -621,7 +621,7 @@
      "op": "send",
      "replace": 1,
      "reply_to": 10,
-     "text": "done · claude · <t> · step 2\n\nI will stop here.\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n\nPlan outline complete. Resume and say \"approved\" to proceed, or send feedback to revise.\n\n🏷 claude-golden-1 · plan · ✓ turn complete\n💰$0.01 · 2 tn · 1.0s · 10/5\n\n↩️ claude --resume golden-session-1"
+     "text": "done · claude · <t> · step 2\n\nI will stop here.\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n\nClaude stopped without asking you to approve a plan. Reply \"go ahead\" to get the plan with its buttons, or say what to change.\n\n🏷 claude-golden-1 · plan · ✓ turn complete\n💰$0.01 · 2 tn · 1.0s · 10/5\n\n↩️ claude --resume golden-session-1"
     }
    ]
   },

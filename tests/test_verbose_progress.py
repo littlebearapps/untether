@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -17,6 +17,53 @@ from untether.progress import ActionState, ProgressState
 from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
 # --- format_verbose_detail tests ---
+
+
+@pytest.mark.parametrize("verbosity", ["compact", "verbose"])
+@pytest.mark.parametrize("age_s", [5.0, 75.0])
+def test_1835_a_plan_row_never_quotes_the_raw_request(
+    verbosity: Literal["compact", "verbose"], age_s: float
+) -> None:
+    """The request can carry the previous plan (#793), and on a plan card the
+    row would be the only plan text on screen."""
+
+    def row(name: str) -> str:
+        action = Action(
+            id="t",
+            kind="tool",
+            title=name,
+            detail={"name": name, "input": {"plan": "Create alpha.txt"}},
+        )
+        state = ProgressState(
+            engine="claude",
+            action_count=1,
+            actions=(
+                ActionState(
+                    action=action,
+                    phase="started",
+                    ok=None,
+                    display_phase="started",
+                    completed=False,
+                    first_seen=0,
+                    last_update=0,
+                    started_at=100.0,
+                ),
+            ),
+            resume=None,
+            resume_line=None,
+            context_line=None,
+        )
+        formatter = MarkdownFormatter(verbosity=verbosity)
+        parts = formatter.render_progress_parts(
+            state, elapsed_s=age_s, now=100.0 + age_s
+        )
+        return parts.body or ""
+
+    body = row("ExitPlanMode")
+    assert "ExitPlanMode" in body and "alpha" not in body
+    assert ("1m 15s" in body) is (age_s > 60)
+    # Another tool's row still says what it works on.
+    assert ("alpha" in row("Other")) is (age_s > 60 or verbosity == "verbose")
 
 
 class TestFormatVerboseDetail:

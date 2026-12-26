@@ -33,12 +33,14 @@ the bridge and the ``agy_plan`` callback backend call into it.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import secrets
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -49,6 +51,7 @@ from ..logging import get_logger
 
 if TYPE_CHECKING:
     from ..context import RunContext
+    from ..model import ResumeToken
 
 logger = get_logger(__name__)
 
@@ -84,8 +87,9 @@ _SIDECAR_SUFFIX = ".metadata.json"
 _MAX_WRITES = 32
 _MAX_PLAN_BYTES = 256 * 1024
 _MAX_SIDECAR_BYTES = 16 * 1024
-# The plan as shown in the final; a long final is split across messages.
-PLAN_BODY_CHARS = 8000
+# The plan as shown in the final; a long final is split across messages. A
+# plan that is cut here can't be approved.
+PLAN_BODY_CHARS = 20_000
 _TRUNCATED_NOTE = "\n\n…\n\n_(plan truncated — ask Antigravity for the rest)_"
 
 PENDING_TTL_S = 24 * 3600.0
@@ -123,6 +127,7 @@ class PlanArtifact:
     body: str  # as shown (capped at PLAN_BODY_CHARS)
     summary: str | None
     truncated: bool
+    digest: str = ""  # of the whole file, not only what is shown
 
 
 def _conversation_dir(conversation_id: str) -> Path | None:
@@ -224,8 +229,13 @@ def find_plan(conversation_id: str | None, writes: list[str]) -> PlanArtifact | 
             body=body,
             summary=summary if isinstance(summary, str) and summary else None,
             truncated=truncated,
+            digest=_digest(raw),
         )
     return None
+
+
+def _digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
 
 
 # ── what the plan turn's final says ────────────────────────────────────────
@@ -324,14 +334,15 @@ def callback_data(action: str, request_id: str) -> str:
 
 
 def keyboard(
-    request_id: str, *, engine: str = "antigravity"
+    request_id: str, *, engine: str = "antigravity", approve: bool = True
 ) -> list[list[dict[str, str]]]:
+    approve_button = {
+        "text": APPROVE_LABEL,
+        "callback_data": callback_data("approve", request_id),
+    }
     return [
         [
-            {
-                "text": APPROVE_LABEL,
-                "callback_data": callback_data("approve", request_id),
-            },
+            *([approve_button] if approve else []),
             {"text": DENY_LABEL, "callback_data": callback_data("deny", request_id)},
         ],
         [
@@ -342,6 +353,15 @@ def keyboard(
         ],
     ]
 
+
+TOO_LONG_CAPTION = (
+    "This plan is too long to show in full, so it can't be approved here. Deny "
+    "changes nothing. Let's discuss: ask for a shorter plan."
+)
+INCOMPLETE_CAPTION = (
+    "Part of this plan couldn't be sent, so it can't be approved here. Send a "
+    "message asking to see it again."
+)
 
 _STATUS_TEXT = {
     "approve": "✅ Plan approved — Antigravity is carrying it out (Workspace).",
@@ -356,7 +376,9 @@ _STATUS_TEXT = {
     # #1074: a newer plan turn on the conversation replaced this card.
     "superseded": "ℹ️ Replaced by a newer plan — use the latest card.",
     # #1474: a run without plan mode, or /new, moved on from this plan.
-    "closed": "ℹ️ No longer current — nothing was changed.",
+    "closed": "ℹ️ No longer current — it can't be approved any more.",
+    # #1822: the conversation moved on before the approved run could start.
+    "outdated": "⚠️ Approved, but not carried out — nothing was changed.",
 }
 
 
@@ -377,6 +399,7 @@ _CODEX_STATUS_TEXT = {
     ),
     "superseded": _STATUS_TEXT["superseded"],
     "closed": _STATUS_TEXT["closed"],
+    "outdated": _STATUS_TEXT["outdated"],
 }
 
 
@@ -389,6 +412,7 @@ class _EngineText:
     discuss_toast: str
     approve_prompt: str
     approve_mode: str  # the approved run's permission mode
+    name: str
 
 
 _ENGINE_TEXT = {
@@ -400,6 +424,7 @@ _ENGINE_TEXT = {
         "Let's discuss…",
         APPROVE_PROMPT,
         "workspace",
+        "Antigravity",
     ),
     "codex": _EngineText(
         "📋 Codex's plan is ready",
@@ -409,6 +434,7 @@ _ENGINE_TEXT = {
         "Keep planning…",
         CODEX_APPROVE_PROMPT,
         "ask",  # D2: Ask me
+        "Codex",
     ),
 }
 
@@ -421,17 +447,25 @@ def approve_prompt(engine: str) -> str:
     return _text(engine).approve_prompt
 
 
+def engine_name(engine: str) -> str:
+    return _text(engine).name
+
+
 def discuss_toast(engine: str) -> str:
     return _text(engine).discuss_toast
 
 
 def card_text(
-    name: str, decision: str | None = None, *, engine: str = "antigravity"
+    name: str,
+    decision: str | None = None,
+    *,
+    engine: str = "antigravity",
+    cut: bool = False,
 ) -> str:
     text = _text(engine)
     head = f"{text.head} — {name}"
     if decision is None:
-        return f"{head}\n\n{text.caption}"
+        return f"{head}\n\n{TOO_LONG_CAPTION if cut else text.caption}"
     return f"{head}\n\n{text.status.get(decision, decision)}"
 
 
@@ -516,16 +550,26 @@ class PendingPlan:
     claim_owner: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
     engine: str = "antigravity"  # #965: "codex" too
+    # #1822: hash of agy's plan file as shown ("" for Codex, whose plan can
+    # only change through a turn).
+    digest: str = ""
 
 
 _LOCK = threading.Lock()
 _PENDING: dict[str, PendingPlan] = {}
 # conversation id → the plan whose Approve is waiting for its resumed run.
+# #1822: dropped by any other turn or a newer plan, so its run won't start.
 _APPROVED: dict[str, PendingPlan] = {}
 # #1299: Antigravity conversations with a plan turn running now. Their open
 # cards can't be answered until it ends: an Approve would wait behind the turn
 # and then carry out whatever plan it wrote.
 _PLANNING: set[str] = set()
+# #1822: queued messages whose run is starting (pre-launch checks), as
+# ``(engine, conversation id, channel id)``; the id is "" for a ``/continue``.
+_STARTING: list[tuple[str, str, int | None]] = []
+# #1822: whether a message that arrived in the card's chat, or is queued for
+# its conversation, hasn't started yet (installed by the Telegram loop).
+_MESSAGE_WAITING: Callable[[PendingPlan], bool] | None = None
 
 
 def _now() -> float:
@@ -551,12 +595,16 @@ def register(
     cwd: str | None,
     originator: int | None,
     engine: str = "antigravity",
+    digest: str = "",
 ) -> PendingPlan:
     """A new plan card; earlier pending cards of the conversation are
     superseded (only the newest plan can be approved)."""
     now = _now()
+    if context is not None:
+        context = replace(context, approved_plan=None)
     with _LOCK:
         _sweep(now)
+        _APPROVED.pop(conversation_id, None)
         superseded = _supersede_locked(lambda p: p.conversation_id == conversation_id)
         rid = secrets.token_hex(6)
         while rid in _PENDING:
@@ -572,6 +620,7 @@ def register(
             name=name,
             created_at=now,
             engine=engine,
+            digest=digest,
         )
         if superseded:
             plan.extra["superseded"] = superseded
@@ -595,10 +644,63 @@ def supersede(conversation_id: str) -> list[str]:
         return _supersede_locked(lambda p: p.conversation_id == conversation_id)
 
 
-def plan_turn_started(conversation_id: str) -> None:
-    """#1299: hold the conversation's open cards while a plan turn runs."""
+def turn_started(conversation_id: str, *, hold: bool = False) -> list[str]:
+    """#1822: a turn starts on the conversation, whatever its mode. Its open
+    cards can't be approved any more (their ids are returned), and an approval
+    whose run hasn't started doesn't stand. ``hold`` (#1299, an Antigravity
+    plan turn): the open cards are only held, see :func:`plan_turn_ended`."""
+    from .paths import get_run_channel_id
+
+    channel_id = get_run_channel_id()
     with _LOCK:
-        _PLANNING.add(conversation_id)
+        _STARTING[:] = [
+            s
+            for s in _STARTING
+            if s[1] != conversation_id and (s[1] or s[2] != channel_id)
+        ]
+        _APPROVED.pop(conversation_id, None)
+        for plan in _PENDING.values():
+            if plan.conversation_id == conversation_id and plan.status == "claimed":
+                # Its Approve is on its way; or its claim is released again.
+                plan.extra["outdated"] = "held" if hold else "superseded"
+        if hold:
+            _PLANNING.add(conversation_id)
+            return []
+        retired = _supersede_locked(lambda p: p.conversation_id == conversation_id)
+        for rid in retired:
+            _PENDING[rid].extra["moved_on"] = True  # no newer plan yet
+        return retired
+
+
+@contextlib.contextmanager
+def run_starting(token: ResumeToken, channel_id: int | None) -> Iterator[None]:
+    """#1822: hold the conversation's cards from here until the run's turn
+    starts (:func:`turn_started`), or it ends without one (refused)."""
+    entry = (token.engine, "" if token.is_continue else token.value, channel_id)
+    with _LOCK:
+        _STARTING.append(entry)
+    try:
+        yield
+    finally:
+        with _LOCK, contextlib.suppress(ValueError):
+            _STARTING.remove(entry)
+
+
+def install_message_waiting(fn: Callable[[PendingPlan], bool] | None) -> None:
+    global _MESSAGE_WAITING
+    _MESSAGE_WAITING = fn
+
+
+def _on_hold_locked(plan: PendingPlan) -> bool:
+    return (
+        plan.conversation_id in _PLANNING
+        or any(
+            engine == plan.engine
+            and (cid == plan.conversation_id if cid else channel_id == plan.channel_id)
+            for engine, cid, channel_id in _STARTING
+        )
+        or (_MESSAGE_WAITING is not None and _MESSAGE_WAITING(plan))
+    )
 
 
 def plan_turn_ended(conversation_id: str) -> None:
@@ -612,9 +714,10 @@ def plan_turn_ended(conversation_id: str) -> None:
                 plan.extra.setdefault("retired", "closed")
 
 
-def is_planning(conversation_id: str) -> bool:
+def on_hold(plan: PendingPlan) -> bool:
+    """A newer message comes first, so the card can't be answered now."""
     with _LOCK:
-        return conversation_id in _PLANNING
+        return _on_hold_locked(plan)
 
 
 def has_open_card(conversation_id: str | None) -> bool:
@@ -632,11 +735,21 @@ def supersede_chat(
 ) -> list[str]:
     """#1474: ``/new`` here, so no open card in the chat can be approved
     (``thread_filter``: only that topic's cards, ``/new``'s own scope)."""
-    with _LOCK:
-        return _supersede_locked(
-            lambda p: p.channel_id == channel_id
-            and (thread_filter is None or thread_filter(p.thread_id))
+
+    def here(plan: PendingPlan) -> bool:
+        return plan.channel_id == channel_id and (
+            thread_filter is None or thread_filter(plan.thread_id)
         )
+
+    with _LOCK:
+        dropped = [p for p in _APPROVED.values() if here(p)]
+        for plan in dropped:  # approved, and its run hasn't started
+            _APPROVED.pop(plan.conversation_id)
+            plan.status = "outdated"
+        for plan in _PENDING.values():
+            if plan.status == "claimed" and here(plan):
+                plan.extra["outdated"] = "superseded"  # its Approve is on its way
+        return [p.request_id for p in dropped] + _supersede_locked(here)
 
 
 def retire(
@@ -645,29 +758,27 @@ def retire(
     """#1074: ``{"id", "text"}`` for each superseded card still showing its
     buttons, for the bridge to edit (``runner.RETIRED_CARDS_KEY``). Each card
     is handed out once; a tap on it retires it too (``mark_retired``).
-    #1474: ``closed`` when no newer plan replaced it."""
+    #1474: ``closed`` when no newer plan replaced it. An approved plan whose
+    run was dropped says so."""
     out: list[dict[str, str]] = []
     with _LOCK:
         for rid in request_ids:
             plan = _PENDING.get(rid)
-            if plan is None or plan.status != "superseded":
+            if plan is None or plan.status not in ("superseded", "outdated"):
                 continue
             if plan.extra.get("retired"):
                 continue
             plan.extra["retired"] = decision  # #1506: a tap's toast matches
-            out.append(
-                {
-                    "id": rid,
-                    "text": plan_card_text(plan, decision),
-                }
-            )
+            shown = "outdated" if plan.status == "outdated" else decision
+            out.append({"id": rid, "text": plan_card_text(plan, shown)})
     return out
 
 
 def superseded_reason(plan: PendingPlan) -> str:
-    """#1506: ``closed`` for a card ``/new`` (or a non-plan run) closed,
-    else ``superseded`` (a newer plan replaced it)."""
-    return "closed" if plan.extra.get("retired") == "closed" else "superseded"
+    """#1506: ``closed`` for a card ``/new`` (or a non-plan run, also while it
+    still runs) closed, else ``superseded`` (a newer plan replaced it)."""
+    retired = plan.extra.get("retired", "closed" if "moved_on" in plan.extra else None)
+    return "closed" if retired == "closed" else "superseded"
 
 
 def mark_retired(request_id: str) -> None:
@@ -717,9 +828,10 @@ def claim(
         if plan.status == "superseded":
             return superseded_reason(plan), plan
         if plan.status in ("pending", "discuss"):
-            if plan.conversation_id in _PLANNING:
+            if _on_hold_locked(plan):
                 return "planning", plan
             plan.extra["prior_status"] = plan.status
+            plan.extra.pop("outdated", None)
             plan.status = "claimed"
             plan.claim_owner = owner
             return "ok", plan
@@ -731,11 +843,15 @@ def release(owner: str) -> None:
     with _LOCK:
         for plan in _PENDING.values():
             if plan.status == "claimed" and plan.claim_owner == owner:
-                plan.status = plan.extra.pop("prior_status", "pending")
+                prior = plan.extra.pop("prior_status", "pending")
+                gone = plan.extra.get("outdated") == "superseded"
+                plan.status = "superseded" if gone else prior
                 plan.claim_owner = None
 
 
-def resolve(request_id: str, decision: str) -> PendingPlan | None:
+def resolve(
+    request_id: str, decision: str, *, tapped_by: int | None = None
+) -> PendingPlan | None:
     """Record the decision; ``approve`` also arms the one-shot marker the
     resumed run picks up (its footer and ``📋 Plan (approved)`` header).
     ``discuss`` leaves the card answerable (the user may still approve)."""
@@ -746,9 +862,125 @@ def resolve(request_id: str, decision: str) -> PendingPlan | None:
         plan.status = decision
         plan.claim_owner = None
         plan.extra.pop("prior_status", None)
-        if decision == "approve":
+        discussed = decision == "discuss"
+        if discussed and plan.extra.get("outdated") == "superseded":
+            # /new (or a turn) came after the tap: nothing left to discuss.
+            plan.status, discussed = "superseded", False
+            plan.extra["moved_on"] = True
+        plan.extra["discussed_by"] = tapped_by if discussed else None
+        plan.extra["discussed_at"] = _now()
+        if decision == "approve" and not plan.extra.get("outdated"):
             _APPROVED[plan.conversation_id] = plan
         return plan
+
+
+def approval_stands(request_id: str) -> bool:
+    """#1822: the plan the approved run would carry out is still the one that
+    was approved: no turn and no newer plan on the conversation since, and
+    (agy, which reads it from its file) the same text."""
+    with _LOCK:
+        _sweep(_now())
+        plan = next((p for p in _APPROVED.values() if p.request_id == request_id), None)
+    if plan is None or not plan.digest:
+        return plan is not None
+    root = _conversation_dir(plan.conversation_id)
+    raw = _read_bounded(root / plan.name, _MAX_PLAN_BYTES) if root else None
+    return raw is not None and _digest(raw) == plan.digest
+
+
+def drop_approval(request_id: str) -> tuple[PendingPlan | None, PendingPlan | None]:
+    """The refused plan (its card now reads ``outdated``) and the open card of
+    the conversation's newer plan, if there is one."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is None:
+            return None, None
+        plan.status = "outdated"
+        if _APPROVED.get(plan.conversation_id) is plan:
+            _APPROVED.pop(plan.conversation_id)
+        newer = next(
+            (
+                p
+                for p in _PENDING.values()
+                if p.conversation_id == plan.conversation_id and p.status == "pending"
+            ),
+            None,
+        )
+        return plan, newer
+
+
+def note_card_message(request_id: str, message_id: int) -> None:
+    """Where the card was posted, for a reply to it (#1829)."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is not None:
+            plan.extra["message_id"] = message_id
+
+
+def note_incomplete(request_id: str) -> str | None:
+    """Part of the final with the plan didn't arrive: nobody could read it
+    all, so it can't be approved. Its card's text then (None: not a plan)."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is None or plan.extra.get("options") is not None:
+            return None
+        plan.extra["cut"] = True
+        return f"{_text(plan.engine).head} — {plan.name}\n\n{INCOMPLETE_CAPTION}"
+
+
+def reply_plan(
+    channel_id: int,
+    reply_id: int | None,
+    sender_id: int | None,
+    thread_filter: Callable[[int | None], bool] | None,
+) -> PendingPlan | None:
+    """#1829: the plan a message is about: the card it replies to, else (a
+    message that replies to nothing) the plan its own sender just tapped Let's
+    discuss on, once. Its conversation need not be the chat's own.
+
+    Any message of that person here uses the tap up, wherever it goes; so does
+    a change of the chat's project, engine or permission mode
+    (:func:`end_discussion`).
+
+    Only where the prompt goes, like a reply to the plan's final: it runs in
+    the chat's own mode and never answers the card."""
+    found: PendingPlan | None = None
+    with _LOCK:
+        _sweep(_now())
+        plans = [p for p in _PENDING.values() if p.channel_id == channel_id]
+        for plan in plans:
+            if (
+                sender_id is not None
+                and plan.extra.get("discussed_by") == sender_id
+                and (thread_filter is None or thread_filter(plan.thread_id))
+            ):
+                plan.extra.pop("discussed_by")
+                if plan.status == "discuss" and (
+                    found is None
+                    or plan.extra["discussed_at"] >= found.extra["discussed_at"]
+                ):
+                    found = plan  # the latest tap wins
+        if reply_id is not None:
+            return next(
+                (p for p in plans if p.extra.get("message_id") == reply_id), None
+            )
+    return found
+
+
+def end_discussion(
+    channel_id: int | str, thread_id: int | None = None, *, engine: str | None = None
+) -> None:
+    """#1829: the chat (``thread_id``: that topic) now has another project,
+    engine or permission mode (*engine*'s), so the next message after Let's
+    discuss is an ordinary one."""
+    with _LOCK:
+        for plan in _PENDING.values():
+            if (
+                plan.channel_id == channel_id
+                and (thread_id is None or (plan.thread_id or 1) == thread_id)
+                and engine in (None, plan.engine)
+            ):
+                plan.extra.pop("discussed_by", None)
 
 
 def take_approved(conversation_id: str) -> PendingPlan | None:
@@ -771,6 +1003,7 @@ def approve_context(plan: PendingPlan) -> RunContext:
         trigger_source=None,
         run_id=None,  # #1120
         strict_webhook=False,  # #1118
+        approved_plan=plan.request_id,
     )
 
 
@@ -831,7 +1064,9 @@ async def enqueue_approved(request_id: str, *, reply_to: int) -> bool:
 
 
 def _reset_for_tests() -> None:
+    install_message_waiting(None)
     with _LOCK:
         _PENDING.clear()
         _APPROVED.clear()
         _PLANNING.clear()
+        _STARTING.clear()
