@@ -6,8 +6,6 @@ from typing import Any, Literal
 
 import pytest
 
-import pytest
-
 from untether.markdown import (
     HARD_BREAK,
     MAX_BODY_CHARS,
