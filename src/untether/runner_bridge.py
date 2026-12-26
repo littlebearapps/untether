@@ -3126,6 +3126,8 @@ class ProgressEdits:
         # #948: held while a repaint is handed to the transport;
         # ``stop_repaints`` takes it so a final edit is ordered after it.
         self._edit_lock = anyio.Lock()
+        # #1812: the lock is held for the "queued" → "starting" edit.
+        self.starting_card: bool = False
         self._last_event_at: float = clock()
         self._stall_warned: bool = False
         self._stall_warn_count: int = 0
@@ -5713,8 +5715,17 @@ class ProgressEdits:
         final supersedes it or follows it, and never the other way round.
         """
         self._finalizing = True
+        await self.drop_starting_card()
         async with self._edit_lock:
             pass
+
+    async def drop_starting_card(self) -> None:
+        """#1812: drop a "starting" edit still waiting for its slot in the
+        group send limit, so the run's end needn't wait for it. One already on
+        its way is not affected; it still holds ``_edit_lock``."""
+        drop = getattr(self.transport, "drop_pending_edit", None)
+        if self.starting_card and self.progress_ref is not None and callable(drop):
+            await drop(ref=self.progress_ref)
 
     def note_final(self, evt: UntetherEvent) -> None:
         """#591: record a terminal CompletedEvent WITHOUT scheduling a repaint.
@@ -10625,6 +10636,7 @@ async def handle_message(
         async with edits._edit_lock:
             if edits._finalizing:
                 return  # the final replaces the placeholder itself
+            edits.starting_card = True
             try:
                 with anyio.move_on_after(_STARTING_CARD_TIMEOUT_S, shield=True):
                     state = await _send_starting_card()
@@ -10643,6 +10655,8 @@ async def handle_message(
                         running_tasks[task_ref] = running_task
             except Exception:  # noqa: BLE001 — the card is best-effort
                 logger.warning("progress.starting_card_failed", exc_info=True)
+            finally:
+                edits.starting_card = False
 
     async def run_edits() -> None:
         try:
@@ -10723,6 +10737,7 @@ async def handle_message(
                 await anyio.lowlevel.checkpoint()
             # Clean up any remaining ephemeral notification messages.
             await edits.delete_ephemeral()
+            await edits.drop_starting_card()
             edits_scope.cancel()
 
     # #810 (D-9): one release for every way out of the run below — final,
