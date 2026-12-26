@@ -281,6 +281,13 @@ def _change(path: str, **kind: Any) -> dict[str, Any]:
             "🔁 Allow for session: " + "x" * 39 + "…",
             "later edits to this file",
         ),
+        (
+            # Many files: a count, never a name the card may have left out.
+            [_change(f"/proj/f{n:02}.txt") for n in range(1, 48)],
+            None,
+            "🔁 Allow for session: 47 files",
+            "later edits to these files",
+        ),
         # Files unknown, or a whole folder asked for: no single file to name.
         (None, None, "🔁 Allow for session", None),
         ([_change("/proj/a.txt")], "/proj", "🔁 Allow for session", None),

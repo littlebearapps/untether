@@ -474,7 +474,8 @@ def build_card(
     reason = getattr(params, "reason", None)
     if reason:
         body.append(f"Reason: {escape_markdown(redact_url_secrets(reason))}")
-    if session_line:
+    # Only with its button: a card that hides a change has neither (#1823).
+    if session_line and "session" in decisions:
         body.append(session_line)
     title = f"Permission Request [codex] - {what}" + (
         " (sub-agent)" if subagent else ""
