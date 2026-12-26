@@ -44,6 +44,8 @@ class AskQuestionState:
     current_index: int = 0
     answers: dict[str, str] = field(default_factory=dict)
     awaiting_text: bool = False  # True when "Other" was clicked
+    # Who clicked it (user ids); empty when Telegram didn't say.
+    awaiting_from: set[int] = field(default_factory=set)
     # When the current question reached the chat; None until it has.
     shown_at: float | None = None
 
@@ -251,41 +253,77 @@ def get_ask_question_flow(
     return None
 
 
+def open_ask_requests(
+    channel_id: int,
+    thread_filter: Callable[[int | None], bool] | None = None,
+    request_filter: Callable[[str], bool] | None = None,
+) -> list[str]:
+    """Requests with a question open here, oldest first (scoped as in
+    :func:`get_pending_ask_request`)."""
+    asked = {rid: channel for rid, (channel, _) in _PENDING_ASK_REQUESTS.items()}
+    for flow in _ASK_QUESTION_FLOWS.values():
+        asked.setdefault(flow.request_id, flow.channel_id)
+    return [
+        rid
+        for rid, channel in asked.items()
+        if channel == channel_id
+        and _in_thread(rid, thread_filter)
+        and (request_filter is None or request_filter(rid))
+    ]
+
+
+def open_question_text(request_id: str) -> str:
+    """The question *request_id* is on now."""
+    flow = _ASK_QUESTION_FLOWS.get(request_id)
+    if flow is not None and flow.current_index < len(flow.questions):
+        return str(flow.questions[flow.current_index].get("question", ""))
+    return _PENDING_ASK_REQUESTS.get(request_id, (0, ""))[1]
+
+
+def awaits_text_from(flow: AskQuestionState, sender_id: int | None) -> bool:
+    """*sender_id* tapped **Other** on *flow*'s question (or it isn't known
+    who did)."""
+    return flow.awaiting_text and (
+        not flow.awaiting_from or sender_id in flow.awaiting_from
+    )
+
+
 def typed_answer_target(
     channel_id: int,
     thread_filter: Callable[[int | None], bool] | None = None,
     request_filter: Callable[[str], bool] | None = None,
+    *,
+    sender_id: int | None = None,
 ) -> str | None:
-    """The request a typed message answers: the one whose **Other** was tapped,
-    else the oldest one waiting (scoped as in :func:`get_pending_ask_request`)."""
-    scope = (channel_id, thread_filter, request_filter)
-    waiting = [
-        flow
-        for flow in _ASK_QUESTION_FLOWS.values()
-        if flow.awaiting_text
-        and flow.channel_id == channel_id
-        and _in_thread(flow.request_id, thread_filter)
-        and (request_filter is None or request_filter(flow.request_id))
-    ]
-    if waiting:
-        return waiting[0].request_id
-    if (pending := get_pending_ask_request(*scope)) is not None:
-        return pending[0]
-    flow = get_ask_question_flow(*scope)
-    return flow.request_id if flow is not None else None
+    """The request *sender_id*'s typed message answers: the one whose **Other**
+    they tapped, else the oldest, one that waits for someone else's text last."""
+    waiting = open_ask_requests(channel_id, thread_filter, request_filter)
+
+    def rank(request_id: str) -> int:
+        flow = _ASK_QUESTION_FLOWS.get(request_id)
+        if flow is None or not flow.awaiting_text:
+            return 1
+        return 0 if awaits_text_from(flow, sender_id) else 2
+
+    return min(waiting, key=rank, default=None)
 
 
-def await_typed_answer(flow: AskQuestionState) -> None:
-    """**Other** was tapped: the next typed message is for this question, not
-    for one whose Other was tapped earlier and left."""
+def await_typed_answer(flow: AskQuestionState, sender_id: int | None) -> None:
+    """*sender_id* tapped **Other**: their next typed message is for this
+    question, not for one whose Other they tapped earlier and left."""
     thread = _REQUEST_TO_THREAD.get(flow.request_id)
     for other in _ASK_QUESTION_FLOWS.values():
         if (
-            other.channel_id == flow.channel_id
+            other is not flow
+            and other.channel_id == flow.channel_id
             and _REQUEST_TO_THREAD.get(other.request_id) == thread
+            and awaits_text_from(other, sender_id)
         ):
-            other.awaiting_text = False
+            other.awaiting_from.discard(sender_id)  # type: ignore[arg-type]
+            other.awaiting_text = bool(other.awaiting_from)
     flow.awaiting_text = True
+    if sender_id is not None:
+        flow.awaiting_from.add(sender_id)
 
 
 # #1818: (when, channel, thread, request id) of the latest answers, so text
@@ -355,6 +393,7 @@ def record_ask_answer(flow: AskQuestionState, answer: str) -> bool:
     flow.answers[key] = answer
     flow.current_index += 1
     flow.awaiting_text = False
+    flow.awaiting_from.clear()
     flow.shown_at = None
     return flow.current_index < len(flow.questions)
 

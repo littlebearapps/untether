@@ -10389,6 +10389,7 @@ def _translate_claude_event_base(
             # action on — `ask_question` alone is absent when extraction
             # produced an empty question string.
             ask_flow_created = False
+            literal_title = False
             if isinstance(request, claude_schema.ControlCanUseToolRequest):
                 tool_name = getattr(request, "tool_name", "")
                 if tool_name == "AskUserQuestion":
@@ -10420,6 +10421,7 @@ def _translate_claude_event_base(
                         )
                         # The question with its counter
                         warning_text = format_question_message(flow)
+                        literal_title = True
 
                         # Create flow state and option buttons
                         if options and isinstance(options, list):
@@ -10464,6 +10466,7 @@ def _translate_claude_event_base(
             }
             if ask_question:
                 detail["ask_question"] = ask_question
+            if literal_title:
                 detail["literal_title"] = True
             detail["line_breaks"] = True  # #1816: e.g. the reason on its own line
             if ask_flow_created:

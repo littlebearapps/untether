@@ -381,7 +381,7 @@ class AskQuestionCommand:
 
         elif action == "other":
             # "Other" clicked — switch to text input mode
-            await_typed_answer(flow)
+            await_typed_answer(flow, ctx.message.sender_id)
             return CommandResult(
                 text="Type your answer as a reply...",
                 notify=False,

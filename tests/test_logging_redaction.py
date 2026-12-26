@@ -991,3 +991,13 @@ def test_by_key_allowlist_keeps_descriptor_values(key: str) -> None:
     # still pattern-redacted
     masked = _redact_event_dict(None, "info", {key: _SK_ANT})
     assert _F not in masked[key]
+
+
+@pytest.mark.parametrize("name", ["PGPASSWORD", "MYSQL_PWD"])
+def test_1816_database_password_variables_are_masked(name: str) -> None:
+    from untether.logging import redact_secrets
+
+    for marker in (None, "[secret]"):
+        shown = redact_secrets(f"{name}=hunter2x psql -h db", marker=marker)
+        assert "hunter2x" not in shown and shown.endswith("psql -h db")
+        assert redact_secrets(f"{name} is unset", marker=marker) == f"{name} is unset"

@@ -1265,3 +1265,20 @@ def test_1816_a_short_saved_rule_is_only_on_the_button() -> None:
     assert "saves this rule" not in card.title
     texts = [b["text"] for r in card.buttons for b in r]
     assert '📌 Always allow "git push" (saved on this host)' in texts
+
+
+def test_1816_a_saved_rule_shows_its_invisible_characters() -> None:
+    req = _command_request()["params"]
+    req["availableDecisions"] = [
+        "accept",
+        {
+            "acceptWithExecpolicyAmendment": {
+                "execpolicy_amendment": ["git", "pu\u200bsh\u202e"]
+            }
+        },
+    ]
+    card = _card(approvals.COMMAND_APPROVAL, req)
+    button = next(b["text"] for r in card.buttons for b in r if ":always:" in str(b))
+    for text in (button, card.title):
+        assert "\u200b" not in text and "\u202e" not in text
+        assert "pu\\u200bsh\\u202e" in text

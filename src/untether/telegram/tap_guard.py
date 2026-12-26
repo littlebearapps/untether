@@ -59,6 +59,7 @@ class _Card:
     """What a message's buttons answer now, and what they last answered."""
 
     answers: str
+    since: float
     left: str = ""
     left_at: float = float("-inf")
     deleted: bool = False
@@ -113,11 +114,11 @@ def _note_card(
     card = _CARDS.get((chat_id, message_id))
     if card is None:
         if shown:
-            _CARDS[(chat_id, message_id)] = _Card(shown)
+            _CARDS[(chat_id, message_id)] = _Card(shown, since=now)
     elif card.answers != shown:
         if card.answers:
             card.left, card.left_at = card.answers, now
-        card.answers, card.deleted = shown, deleted
+        card.answers, card.since, card.deleted = shown, now, deleted
     for key in [
         k for k, c in _CARDS.items() if not c.answers and now - c.left_at >= _FORGET_S
     ]:
@@ -162,12 +163,20 @@ def _request_id(answers: str) -> str:
     return re.sub(r"^q\d+:", "", answers)
 
 
+def request_on_card(chat_id: int, message_id: int) -> str | None:
+    """The request a message's buttons answer now, if any."""
+    card = _CARDS.get((chat_id, message_id))
+    return _request_id(card.answers) or None if card is not None else None
+
+
 def text_was_for_another(
     chat_id: int, request_id: str, answered: Iterable[tuple[str, float]]
 ) -> bool:
     """#1818: text typed now can't be meant for *request_id*'s question: it
     only just took another's place, or another was answered a moment ago
-    (``answered``) and its buttons haven't gone from the chat yet."""
+    (``answered``) and its buttons haven't gone from the chat yet. Those can
+    stay for ever (a lost edit), so they don't count once the question has had
+    a card of its own for long enough to be read."""
     now = time.monotonic()
     cards = [card for (chat, _), card in _CARDS.items() if chat == chat_id]
     if any(
@@ -176,6 +185,11 @@ def text_was_for_another(
     ):
         return True
     on_screen = {_request_id(card.answers) for card in cards}
+    if any(
+        _request_id(card.answers) == request_id and now - card.since >= TAP_GUARD_S
+        for card in cards
+    ):
+        on_screen = set()
     return any(
         now - at < (_FORGET_S if other in on_screen else TAP_GUARD_S)
         for other, at in answered

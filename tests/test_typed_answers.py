@@ -505,3 +505,139 @@ async def test_1827_a_reply_to_a_live_card_without_a_resume_line(
     await run_main_loop(cfg, poller)
     assert responder.calls == [] and _open(RID)
     assert "also run lint" in runner.calls[-1][0]
+
+
+def _tap_other(rid: str, sender_id: int) -> Any:
+    from tests.test_ask_user_question import _make_command_ctx
+
+    return AskQuestionCommand().handle(
+        _make_command_ctx(f"other:q0:{rid}", channel_id=123, sender_id=sender_id)
+    )
+
+
+@pytest.mark.parametrize("count", [1, 2], ids=["one-question", "two-questions"])
+@pytest.mark.parametrize("typist", [1, 2])
+async def test_1818_other_belongs_to_the_person_who_tapped_it(
+    responder: _Responder, typist: int, count: int
+) -> None:
+    """User 1 taps Other on one card, user 2 on the other; either may type
+    first."""
+    names = ("Tree", "Metal")[:count]
+    flows = {
+        1: _ask(responder, *names),
+        2: _ask(responder, *names, rid=RID2, session=OTHER_SESSION),
+    }
+    await _tap_other(RID, 1)
+    await _tap_other(RID2, 2)
+    await _drive(_runner(), _typed("Wool", 1, sender_id=typist))
+    other = 3 - typist
+    assert flows[typist].answers == {"Tree?": "Wool"}
+    assert flows[other].answers == {} and _open(flows[other].request_id)
+    # The other person's Other still waits for them.
+    assert questions.awaits_text_from(flows[other], other)
+    assert not questions.awaits_text_from(flows[other], typist)
+
+
+async def test_1818_someone_else_can_still_answer_an_open_question(
+    responder: _Responder,
+) -> None:
+    """User 3 tapped nothing: their text goes to the question nobody is typing
+    for, and to the only one when there is just one."""
+    waiting = _ask(responder, "Tree")
+    _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+    await _tap_other(RID, 1)
+    await _drive(_runner(), _typed("yes", 1, sender_id=3))
+    assert responder.asked == [RID2]
+    assert questions.awaits_text_from(waiting, 1)
+    questions._ANSWERS_SENT.clear()
+    await _drive(_runner(), _typed("Oak", 2, sender_id=3))
+    assert responder.asked == [RID2, RID]
+
+
+@pytest.mark.parametrize("secret", [False, True])
+async def test_1818_the_echo_names_the_question_when_several_are_open(
+    responder: _Responder, secret: bool
+) -> None:
+    one = _ask(responder, "Which token=hunter2x tree")
+    one.questions[0]["secret"] = secret
+    _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+
+    def later() -> None:
+        questions._ANSWERS_SENT.clear()
+
+    transport = await _drive(_runner(), _typed("Elm", 1), later, _typed("yes", 2))
+    first, second = _texts(transport)
+    assert first.endswith("\nQuestion: Which token=[secret] tree?")
+    assert ("Elm" in first) != secret
+    assert second == "↩️ Answered: yes"  # the only one left
+
+
+def _on_card(message_id: int, rid: str, *, for_s: float) -> None:
+    import time
+
+    from untether.telegram import tap_guard
+
+    tap_guard._CARDS[(123, message_id)] = tap_guard._Card(
+        f"q0:{rid}", since=time.monotonic() - for_s
+    )
+
+
+@pytest.mark.parametrize(
+    ("own_card_for_s", "reply", "answered"),
+    [
+        (30.0, None, True),  # read long ago, on its own card
+        (0.5, None, False),  # only just there
+        (None, None, False),  # not on a card yet: the old one is still up
+        (0.5, "card", True),
+        (0.5, "session", True),
+        (0.5, "wrong session", False),
+    ],
+)
+async def test_1818_a_card_that_never_repaints_does_not_block_the_next_answer(
+    responder: _Responder,
+    own_card_for_s: float | None,
+    reply: str | None,
+    answered: bool,
+) -> None:
+    """The first card's edit was lost, so it shows its old buttons for ever."""
+    import time
+
+    _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+    _on_card(5, RID, for_s=60)
+    questions._ANSWERS_SENT.append((time.monotonic() - 10, 123, None, RID))
+    if own_card_for_s is not None:
+        _on_card(6, RID2, for_s=own_card_for_s)
+    message = {
+        None: {},
+        "card": {
+            "reply_to_message_id": 6,
+            "reply_to_text": "Deploy?",
+            "reply_to_sender_id": 999,
+            "reply_to_is_bot": True,
+        },
+        "session": _reply_to(OTHER_SESSION),
+        "wrong session": _reply_to(SESSION),
+    }[reply]
+    transport = await _drive(_runner(), _typed("yes", 1, **message))
+    assert responder.asked == ([RID2] if answered else [])
+    held = any("That's a new question" in t for t in _texts(transport))
+    assert held == (not answered and reply is None)
+    if not answered:
+        assert _open(RID2)
+
+
+async def test_1827_a_reply_to_a_question_card_answers_that_question(
+    responder: _Responder,
+) -> None:
+    """Not the oldest one."""
+    _ask(responder, "Tree")
+    _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+    _on_card(6, RID2, for_s=30)
+    reply = {
+        "reply_to_message_id": 6,
+        "reply_to_text": "Deploy?",
+        "reply_to_sender_id": 999,
+        "reply_to_is_bot": True,
+    }
+    await _drive(_runner(), _typed("yes", 1, **reply))
+    assert responder.asked == [RID2] and _open(RID)

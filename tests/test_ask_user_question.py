@@ -955,7 +955,9 @@ async def test_send_next_ask_question_message_no_thread() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _make_command_ctx(args_text: str, *, channel_id: int = CHAT_A):
+def _make_command_ctx(
+    args_text: str, *, channel_id: int = CHAT_A, sender_id: int | None = None
+):
     """Build a minimal CommandContext-like mock for AskQuestionCommand.handle tests.
 
     #715: ``ctx.message.channel_id`` must be a real int — the handler now
@@ -970,6 +972,7 @@ def _make_command_ctx(args_text: str, *, channel_id: int = CHAT_A):
     ctx.executor.edit = AsyncMock(return_value=None)
     ctx.message = MagicMock()
     ctx.message.channel_id = channel_id
+    ctx.message.sender_id = sender_id
     return ctx
 
 
@@ -2023,3 +2026,73 @@ def test_1816_invisible_characters_in_a_question_are_shown() -> None:
         text = format_question_message(flow, escape_html=html)
         assert "\u202e" not in text and "\u200b" not in text
         assert "u202e" in text and "u200b" in text
+
+
+@pytest.mark.parametrize("first", ["", "see [docs](https://evil.example)"])
+def test_1816_every_question_title_is_drawn_as_written(first: str) -> None:
+    """Also when the first question of a series is empty, and after a step."""
+    from untether.markdown import title_markdown
+    from untether.runner_bridge import (
+        advance_ask_action_model,
+        clear_ask_action_model,
+        register_ask_action_model,
+    )
+
+    state, factory = _make_state_with_session()
+    event = _decode_event(
+        {
+            "type": "control_request",
+            "request_id": "req-lit",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": {
+                    "questions": [
+                        {"question": q, "options": [{"label": "A"}]}
+                        for q in (first, "[x](https://evil.example/drop)")
+                    ]
+                },
+            },
+        }
+    )
+    (started,) = translate_claude_event(
+        event, title="claude", state=state, factory=factory
+    )
+    assert started.action.detail["literal_title"] is True
+    # A title stored later says so itself, whoever made the row.
+    detail = {k: v for k, v in started.action.detail.items() if k != "literal_title"}
+    tracker = ProgressTracker(engine="claude")
+    tracker.note_event(
+        ActionEvent(
+            engine="claude",
+            action=Action(id="q", kind="warning", title="x", detail=detail),
+            phase="started",
+        )
+    )
+    register_ask_action_model("req-lit", tracker, "q")
+    try:
+        title = "❓ [x](https://evil.example/drop)"
+        assert advance_ask_action_model("req-lit", title=title, buttons=[])
+        (row,) = tracker.snapshot().actions
+        assert markdown_to_plain(title_markdown(row.action)) == title
+    finally:
+        clear_ask_action_model("req-lit")
+
+
+def test_1816_a_tools_own_card_is_still_markdown() -> None:
+    state, factory = _make_state_with_session()
+    event = _decode_event(
+        {
+            "type": "control_request",
+            "request_id": "req-ask-empty",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": {},
+            },
+        }
+    )
+    (started,) = translate_claude_event(
+        event, title="claude", state=state, factory=factory
+    )
+    assert "literal_title" not in started.action.detail

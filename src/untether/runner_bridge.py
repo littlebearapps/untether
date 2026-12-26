@@ -256,6 +256,7 @@ def advance_ask_action_model(
         detail.pop("inline_keyboard", None)
     else:
         detail["inline_keyboard"] = {"buttons": buttons}
+    detail["literal_title"] = True  # the agent's own text
     if not tracker.update_action(action_id, title=title, detail=detail):
         return False
     if (card := _KEYBOARD_ACTIONS.get(request_id)) is not None:
