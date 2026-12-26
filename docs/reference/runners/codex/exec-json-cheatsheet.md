@@ -384,8 +384,9 @@ machine-only metadata.
 - `mcp_tool_call.result.content` can be large and tool-specific; consider showing
   only high-level status unless you know the tool’s schema.
 - `usage` fields (`turn.completed.usage.*`) are the thread's running total on
-  a process's first turn (later goal turns: that turn's own use) —
-  subtract the previous run's total for per-run figures (Untether does, #419).
+  a process's first turn, and that turn's own use on later goal turns (#1746).
+  For per-turn figures, add the later turns to the first one's total, then
+  subtract the total before the turn (Untether does, #419).
 
 ### Success and failure signals
 

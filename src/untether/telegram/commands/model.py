@@ -112,9 +112,10 @@ def _after_clear_line(
         )
     if codex_config:
         return (
-            f"Untether no longer chooses a model for `{engine}`. From the next run "
-            "Codex uses the model in its own config, in this session too. If its "
-            "config sets none, run `/new` to go back to Codex's default."
+            f"Untether no longer chooses a model for `{engine}`. The next run goes "
+            "back to the model in Codex's own config, in this session too, unless "
+            "that model isn't set or can't be read. The session may then keep the "
+            "model it was using: run `/new` to start fresh on Codex's default."
         )
     # #1445: Claude Code and Pi keep it for sure; other engines aren't
     # documented.

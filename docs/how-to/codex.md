@@ -122,7 +122,8 @@ permissions) posts a card in the chat. A command card shows the exact command; a
 - **✅ Approve**: this once.
 - **🔁 Allow for session**: this command (or these files, or this host) without asking again until the Codex session
   closes (see [Steer and live sessions](#steer-and-live-sessions)). A file card's button names the file, or says how many
-  files, and any later edit to them goes through without a card.
+  files, and any later edit to them goes through without a card. If Codex asks for a whole folder, the button just says
+  **Allow for session** and the card names the folder.
 - **📌 Always allow**: saved on this host in Codex's own rules file, when Codex offers it.
 - **❌ Deny**: Codex carries on without it.
 - **🛑 Stop**: ends the turn. Tell Codex what to do differently in your next message.

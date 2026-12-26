@@ -32,6 +32,7 @@ import anyio
 
 from .. import __version__
 from ..logging import get_logger
+from ..model import CompletedEvent, ResumeToken
 from ..utils.env_policy import apply_run_env
 from ..utils.error_display import redact_url_secrets
 from ..utils.streams import LineReader
@@ -733,7 +734,7 @@ async def get_catalogue(
 
     try:
         catalogue, _ = await _CATALOGUE.get(
-            (cmd, version, cwd, _config_stamp()), fetch, max_age_s=max_age_s
+            (cmd, version, cwd, _config_stamp(cwd)), fetch, max_age_s=max_age_s
         )
     except CodexReadError as exc:
         logger.warning("codex.reads.catalogue_failed", kind=exc.kind, code=exc.code)
@@ -741,23 +742,27 @@ async def get_catalogue(
     return catalogue
 
 
-def _config_stamp() -> int | None:
-    """#1747: which version of the user's Codex config is on disk (None: no
-    file). Part of the cache key, so a read made before an edit, or before the
-    file was removed or put back, never chooses a run's model.
-    shortcut: a project's own .codex/config.toml isn't checked; include it if
-    a model set there is reported as slow to apply."""
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    try:
-        return (home / "config.toml").stat().st_mtime_ns
-    except OSError:
-        return None
+def _config_stamp(cwd: str | None) -> tuple[int | None, ...]:
+    """#1747: which versions of the config files Codex can read for *cwd* are
+    on disk (None: no file): the user's, and a ``.codex/config.toml`` in *cwd*
+    or a folder above it. Part of the cache key, so a read made before one was
+    edited, added, removed or put back never chooses a run's model."""
+    dirs = [Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")]
+    if cwd:
+        dirs += [d / ".codex" for d in (Path(cwd), *Path(cwd).parents)]
+    stamps: list[int | None] = []
+    for folder in dirs:
+        try:
+            stamps.append((folder / "config.toml").stat().st_mtime_ns)
+        except OSError:
+            stamps.append(None)
+    return tuple(stamps)
 
 
 def peek_catalogue(cmd: str, cwd: str | None = None) -> CodexCatalogue | None:
-    """The cached catalogue for *cwd* and the user's config as it is now
+    """The cached catalogue for *cwd* and the config files as they are now
     (None: the freshest for any cwd and config)."""
-    stamp = _config_stamp()
+    stamp = _config_stamp(cwd)
     hit = _CATALOGUE.peek(
         lambda key: key[0] == cmd and (cwd is None or key[2:] == (cwd, stamp)),
         CATALOGUE_TTL_S,
@@ -834,12 +839,18 @@ def maybe_warm_up(runner: CodexRunner, cwd: str | None) -> None:
 _WARM_TASKS: set[asyncio.Task[None]] = set()
 
 
-async def ensure_effective_model(runner: CodexRunner, cwd: str) -> None:
+async def ensure_effective_model(
+    runner: CodexRunner, cwd: str, resume: ResumeToken
+) -> CompletedEvent | None:
     """#1747: have the configured model for *cwd* cached before a resumed exec
     run is started on it. At most ``RESUME_READ_WAIT_S``; the read itself goes
-    on in the background, so a slow one still serves the next run."""
+    on in the background, so a slow one still serves the next run. Returns the
+    pre-spawn guard's refusal of the run, checked before the read's probes."""
     if not WARMUP_ENABLED or peek_effective_model(runner.command(), cwd):
-        return
+        return None
+    blocked = runner._check_prespawn_ram_guard(resume)
+    if blocked is not None:
+        return blocked
 
     async def read() -> None:
         try:
@@ -855,6 +866,7 @@ async def ensure_effective_model(runner: CodexRunner, cwd: str) -> None:
     _, pending = await asyncio.wait({task}, timeout=RESUME_READ_WAIT_S)
     if pending:
         logger.warning("codex.reads.resume_timeout", wait_s=RESUME_READ_WAIT_S)
+    return None
 
 
 # --- run footer and cap-hit reset (#966) ------------------------------------
