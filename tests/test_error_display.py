@@ -148,6 +148,8 @@ def test_1740_only_our_own_docs_paths_are_kept(text: str, expected: str) -> None
         "API\\_KEY=hunter2",
         "sk-ant-api03-" + "a1B2" * 5 + "*hunter2" + "a1B2" * 5 + "*",
         "sk-*ant-api03-hunter2" + "a1B2" * 5 + "*",
+        # The second half starts like a key too, and a word follows.
+        "xoxb-hunter2W~~XOXa1B2a1B2a1B27**\\_old",
         "x`sk-ant-api03-hunter2" + "a1B2" * 5 + "`",
     ],
 )
@@ -304,6 +306,11 @@ class _SecretsInMarkup:
                 ),
                 lambda: (any_of(["password=", "token: "]), self._letters(12)),
                 lambda: ("Bearer ", self._letters(20)),
+                lambda: (
+                    any_of(["Authorization: ", "Proxy-Authorization: "])
+                    + any_of(["Negotiate ", "ApiKey ", "NTLM: ", "Custom "]),
+                    "a1B2c3D4e5F6" + body(18),
+                ),
                 lambda: ("--password ", body(14)),
                 lambda: ("https://h.example/cb?code=", body(20)),
             ]
@@ -387,3 +394,31 @@ def test_1816_a_cut_scheme_name_never_uncovers_the_credential(
     if scheme != "Bearer":  # any long word after a bare one is masked
         prose = f"see {cut} settings for it"
         assert "settings for it" in redact_marked_up_secrets(prose)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Authorization: Nego**tiate**",
+        "Authorization: Api**Key**",
+        "Authorization: Ba**sic**:",
+        "Authorization: `Custom`",
+        "Authorization: Negotiate",
+    ],
+)
+def test_1816_any_scheme_name_can_be_cut(header: str) -> None:
+    from untether.utils.error_display import redact_marked_up_secrets
+
+    for secret in ("YIIabc123def456ghi", "abc123def456ghi789"):
+        shown = redact_marked_up_secrets(f"sent {header} {secret} to it")
+        assert secret not in shown and shown.endswith("[secret] to it")
+
+
+def test_1816_a_sentence_with_marks_about_authorization_stays() -> None:
+    from untether.utils.error_display import redact_marked_up_secrets
+
+    for text in (
+        "**authorization**: required for `the next` step",
+        "authorization: **approved** 2026-12-26",
+    ):
+        assert redact_marked_up_secrets(text).replace("*", "") == text.replace("*", "")
