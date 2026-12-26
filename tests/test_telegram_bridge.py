@@ -3087,9 +3087,11 @@ async def test_model_clear_on_codex_names_codexs_own_config(
 
     text = transport.send_calls[-1]["message"].text
     assert "chat model override cleared for codex." in text
-    assert ("Codex uses the model in its own config, in this session too" in text) is (
+    assert ("the model in Codex's own config, in this session too" in text) is (
         own_config
     )
+    # Not a promise: an unreadable config leaves the thread as it was.
+    assert ("can't be read. The session may then keep" in text) is own_config
     assert ("may stay on the model it was using" in text) is not own_config
     assert "/new" in text
 

@@ -1036,9 +1036,12 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         ):
             from . import codex_reads
 
-            await codex_reads.ensure_effective_model(
-                self, str(get_run_base_dir() or Path.cwd())
+            blocked = await codex_reads.ensure_effective_model(
+                self, str(get_run_base_dir() or Path.cwd()), resume
             )
+            if blocked is not None:
+                yield blocked
+                return
         async with contextlib.aclosing(
             JsonlSubprocessRunner.run_impl(self, prompt, resume)
         ) as events:
