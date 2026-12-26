@@ -4136,14 +4136,16 @@ async def test_run_main_loop_persists_topic_sessions_in_project_scope(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("text", ["/other hello", "/other"])
 @pytest.mark.parametrize(
     ("status", "binds"), [("member", False), ("administrator", True)]
 )
 async def test_1588_project_directive_binds_topic_only_for_admin(
-    tmp_path: Path, status: str, binds: bool
+    tmp_path: Path, status: str, binds: bool, text: str
 ) -> None:
     """#1588: a non-admin's `/project` directive in a topic runs that one
-    message in the project but doesn't rebind the topic for everyone."""
+    message in the project but doesn't rebind the topic for everyone. #1810: on
+    its own it runs nothing, and says when it has bound the topic."""
     project_chat_id = -100
     transport = FakeTransport()
     bot = FakeBot()
@@ -4195,7 +4197,7 @@ async def test_1588_project_directive_binds_topic_only_for_admin(
             transport="telegram",
             chat_id=project_chat_id,
             message_id=1,
-            text="/other hello",
+            text=text,
             reply_to_message_id=None,
             reply_to_text=None,
             sender_id=123,
@@ -4206,11 +4208,55 @@ async def test_1588_project_directive_binds_topic_only_for_admin(
     with anyio.fail_after(30):
         await run_main_loop(cfg, poller)
 
-    assert len(runner.calls) == 1  # the message itself still runs
+    if text == "/other hello":
+        assert len(runner.calls) == 1  # the message itself still runs
+    else:
+        assert runner.calls == []
+        texts = [c["message"].text for c in transport.send_calls]
+        assert texts[-1].startswith("This topic now uses other. ") is binds
+        assert "Nothing was started: there's no message after /other." in texts[-1]
+        assert texts[:-1] == (
+            [] if binds else ["this topic's project is unchanged (admins only)."]
+        )
     store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
     snapshot = await store.get_thread(project_chat_id, 77)
     bound = snapshot.context if snapshot is not None else None
     assert (bound == RunContext(project="other", branch=None)) is binds
+
+
+@pytest.mark.anyio
+async def test_1810_a_voice_note_without_speech_says_so(monkeypatch) -> None:
+    import untether.telegram.loop as loop_mod
+    from untether.telegram.types import TelegramVoice
+
+    async def silence(**_kwargs: Any) -> str:
+        return ""
+
+    monkeypatch.setattr(loop_mod, "transcribe_voice", silence)
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text="",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+            voice=TelegramVoice(
+                file_id="f", mime_type="audio/ogg", file_size=3, duration=1, raw={}
+            ),
+        )
+
+    await run_main_loop(make_cfg(transport, runner), poller)
+
+    assert runner.calls == []
+    assert transport.send_calls[-1]["message"].text == (
+        "Nothing was started: the message had no text."
+    )
 
 
 def _1753_raw_update(update_id: int, chat: dict[str, Any], **payload: Any) -> Any:

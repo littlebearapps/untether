@@ -74,6 +74,7 @@ from .commands.parse import addressed_to_other_bot, is_cancel_command, parse_dot
 from .commands.reply import make_reply
 from .commands.topics import _close_dropped_card
 from .context import (
+    _format_context,
     _merge_topic_context,
     _usage_ctx_set,
     _usage_topic,
@@ -4200,17 +4201,33 @@ async def run_main_loop(
                 ):
                     # #1810: one tap in the command menu sends a bare
                     # `/<project>`; it used to run with the prompt "continue".
-                    # Before the topic below is bound to that project, too.
                     logger.info(
                         "prompt.directive_only",
                         chat_id=msg.chat_id,
                         user_msg_id=msg.message_id,
                     )
                     text = pending.text.strip()
+                    if not text:  # a voice note without speech
+                        await reply(
+                            text="Nothing was started: the message had no text."
+                        )
+                        return
+                    # In a topic it still binds the topic, and now says so.
+                    bound = await _maybe_update_topic_context(
+                        cfg=cfg,
+                        msg=msg,
+                        topic_store=state.topic_store,
+                        topic_key=pending.topic_key,
+                        context=resolved.context,
+                        context_source=resolved.context_source,
+                        ran=False,
+                    )
+                    project = _format_context(cfg.runtime, resolved.context)
                     await reply(
-                        text=f"Nothing was started: there's no message after"
-                        f" {text}. Add what you want done, for example:"
-                        f" {text} fix the failing tests"
+                        text=(f"This topic now uses {project}. " if bound else "")
+                        + f"Nothing was started: there's no message after {text}."
+                        f" Add what you want done, for example: {text} fix the"
+                        " failing tests"
                     )
                     return
                 if pending.is_voice_transcribed:
