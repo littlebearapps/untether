@@ -9263,24 +9263,66 @@ class TestHandleStuckAfterToolResult:
         assert not edits.cancel_event.is_set()
 
     @pytest.mark.anyio
-    async def test_tier3_cancels_after_recovery_delay(self, monkeypatch) -> None:
+    async def test_recovery_disabled_only_logs(self) -> None:
         edits, clock = self._prepare()
+        edits._stuck_after_tool_result_recovery_enabled = False
+        for now in (1000.0, 1060.0, 1180.0):
+            clock.set(now)
+            await edits._handle_stuck_after_tool_result(
+                diag=None, mcp_server=None, last_action=None
+            )
+        assert not edits.cancel_event.is_set()
+        assert not edits.transport.send_calls
+
+    @pytest.mark.anyio
+    @pytest.mark.cancel_enforcement
+    @pytest.mark.parametrize(
+        ("exit_at", "signal_count"),
+        [("still_running", 2), ("before_term", 0), ("after_term", 1)],
+    )
+    async def test_tier3_cancels_after_recovery_delay(
+        self, monkeypatch, exit_at, signal_count
+    ) -> None:
+        import signal
+        from types import SimpleNamespace
+
+        edits, clock = self._prepare()
+        edits.pid = 88888
+        edits.stream.proc_returncode = None
+        edits._CANCEL_ESCALATION_S = 0
+        edits._CANCEL_SIGKILL_GRACE_S = 0
+        # The leader can exit before the orphan sweep publishes proc_returncode.
+        # The old PID may still answer a liveness probe.
+        process = SimpleNamespace(pid=edits.pid, returncode=None)
+        edits.stream.process = process
+        signals = []
+
+        def signal_group(pid, sig):
+            signals.append((pid, sig))
+            if exit_at == "after_term":
+                process.returncode = 0
+
         monkeypatch.setattr("untether.runner_bridge.os.kill", lambda pid, sig: None)
+        monkeypatch.setattr(
+            "untether.utils.subprocess.signal_pid_group",
+            signal_group,
+        )
 
         # Tier 1
         await edits._handle_stuck_after_tool_result(
             diag=None, mcp_server=None, last_action=None
         )
         # Tier 2 (with empty child list so no SIGTERM fires)
-        from types import SimpleNamespace
-
         diag = SimpleNamespace(child_pids=[], alive=True, tcp_total=0)
         await edits._handle_stuck_after_tool_result(
             diag=diag, mcp_server=None, last_action=None
         )
         assert edits._stuck_state.recovery_attempted is True
+        assert not signals
 
         # Advance clock past recovery_delay; Tier 3 should cancel.
+        if exit_at == "before_term":
+            process.returncode = 0
         clock.set(1000.0 + 120.0)
         result = await edits._handle_stuck_after_tool_result(
             diag=diag, mcp_server="cloudflare-observability", last_action=None
@@ -9288,6 +9330,8 @@ class TestHandleStuckAfterToolResult:
         assert result == "cancelled"
         assert edits._stuck_state.cancelled is True
         assert edits.cancel_event.is_set()
+        expected = [(edits.pid, signal.SIGTERM), (edits.pid, signal.SIGKILL)]
+        assert signals == expected[:signal_count]
         # The cancellation message was sent to the transport
         texts = [c["message"].text for c in edits.transport.send_calls]
         assert any("stopped responding after a tool finished" in t for t in texts)

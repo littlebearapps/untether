@@ -743,6 +743,9 @@ class JsonlStreamState:
     )
     stderr_capture: list[str] = field(default_factory=list)
     proc_returncode: int | None = None
+    process: anyio.abc.Process | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
     # #631 (W5-diag): set True at the claude.py SIGTERM site
     # (_post_result_subcountdown's sigterm_after_timeout branch) — records
     # whether a forced teardown happened during this run, for the
@@ -2192,7 +2195,7 @@ class JsonlSubprocessRunner(BaseRunner):
             # #510: create the stream before sending the payload and publish
             # pid + stream together, so nobody ever sees this spawn's pid
             # paired with a previous spawn's stream.
-            stream = JsonlStreamState(expected_session=resume)
+            stream = JsonlStreamState(expected_session=resume, process=proc)
             if self._EXPOSE_ENGINE_STATE:
                 stream.engine_state = state
             self.last_pid = proc.pid
