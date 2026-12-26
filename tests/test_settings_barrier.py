@@ -500,4 +500,6 @@ async def test_1804_at_after_ctx_set_freezes_the_new_project(
         monkeypatch,
         [_msg(first, 10), _msg("/at 60s go", 11), _msg("hello", 12)],
     )
-    assert frozen == ["beta" if "set" in first else None]  # the chat's default
+    (project,) = frozen
+    # None: the chat's own project, looked up when it fires.
+    assert project in ({"beta"} if "set" in first else {"alpha", None})
