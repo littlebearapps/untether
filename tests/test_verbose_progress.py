@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from untether.markdown import (
     MarkdownFormatter,
     format_verbose_detail,
 )
 from untether.model import Action, ActionKind
 from untether.progress import ActionState, ProgressState
+from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
 # --- format_verbose_detail tests ---
 
@@ -313,6 +316,106 @@ class TestMarkdownFormatterVerbose:
         lines = formatter._format_actions(state)
         assert lines[1].startswith("  ")
 
+    @pytest.mark.parametrize(
+        ("kind", "title", "detail", "extra"),
+        [
+            # Pi, then Claude and OpenCode: the command or path is the title.
+            (
+                "command",
+                "ls && cat src/x.py",
+                {
+                    "tool_name": "bash",
+                    "args": {"command": "ls && cat {base}/src/x.py"},
+                },
+                None,
+            ),
+            (
+                "tool",
+                "read: `src/x.py`",
+                {"tool_name": "read", "args": {"path": "{base}/src/x.py"}},
+                None,
+            ),
+            (
+                "file_change",
+                "src/x.py",
+                {"tool_name": "write", "args": {"path": "{base}/src/x.py"}},
+                None,
+            ),
+            (
+                "command",
+                "git status",
+                {"name": "Bash", "input": {"command": "git status"}},
+                None,
+            ),
+            (
+                "tool",
+                "read: `src/x.py`",
+                {"name": "read", "input": {"file_path": "{base}/src/x.py"}},
+                None,
+            ),
+            (  # OpenCode with a GPT model
+                "file_change",
+                "add x.txt",
+                {
+                    "name": "apply_patch",
+                    "input": {
+                        "patchText": "*** Begin Patch\n*** Add File: x.txt\n+one\n"
+                    },
+                },
+                None,
+            ),
+            # What the title doesn't say still gets its line.
+            (
+                "tool",
+                "mcp__trello__get_cards",
+                {"tool_name": "mcp__trello__get_cards", "args": {"listId": "card"}},
+                "→ card",
+            ),
+            (
+                "tool",
+                "read: `src/x.py`",
+                {
+                    "name": "Read",
+                    "input": {"file_path": "{base}/src/x.py"},
+                    "result_len": 42,
+                },
+                "→ src/x.py (42 chars)",
+            ),
+            (
+                "command",
+                "echo " + "a" * 60 + " THE END",
+                {
+                    "tool_name": "bash",
+                    "args": {"command": "echo " + "a" * 60 + " THE END"},
+                },
+                "THE END",
+            ),
+        ],
+    )
+    def test_1814_no_detail_line_that_only_repeats_the_title(
+        self, tmp_path, kind, title, detail, extra
+    ):
+        key = "args" if "args" in detail else "input"
+        detail = detail | {
+            key: {k: v.replace("{base}", str(tmp_path)) for k, v in detail[key].items()}
+        }
+        formatter = MarkdownFormatter(verbosity="verbose", command_width=40)
+        state = ProgressState(
+            engine="pi",
+            action_count=1,
+            actions=(_make_action_state("1", kind, title, detail=detail),),
+            resume=None,
+            resume_line=None,
+            context_line=None,
+        )
+        token = set_run_base_dir(tmp_path)
+        try:
+            lines = formatter._format_actions(state)
+        finally:
+            reset_run_base_dir(token)
+        assert len(lines) == (1 if extra is None else 2), lines
+        assert extra is None or extra in lines[1]
+
     def test_verbose_no_detail_for_empty(self):
         """Actions with no extractable detail should not get detail lines."""
         formatter = MarkdownFormatter(verbosity="verbose")
@@ -338,7 +441,7 @@ class TestMarkdownFormatterVerbose:
                     "1",
                     kind="command",
                     title="git status",
-                    detail={"name": "Bash", "input": {"command": "git status"}},
+                    detail={"name": "Bash", "input": {"command": "git status -s"}},
                 ),
                 _make_action_state(
                     "2",

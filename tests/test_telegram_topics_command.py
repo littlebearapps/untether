@@ -112,7 +112,7 @@ async def test_topic_ctx_show_reports_stale_ctx_line(tmp_path: Path) -> None:
     store = TopicStateStore(tmp_path / "topics.json")
     msg = replace(
         _msg("/ctx", thread_id=7, is_topic_message=True),
-        reply_to_text="done\n\ndir: gone",
+        reply_to_text="done\n\n🏷 dir: gone",
         reply_to_is_self=True,
     )
 

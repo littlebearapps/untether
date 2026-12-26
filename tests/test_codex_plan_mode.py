@@ -218,6 +218,56 @@ async def test_default_reset_after_plan_turn(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
+    ("options", "config", "sent"),
+    [
+        (EngineRunOptions(), {"model_reasoning_effort": "low"}, "low"),
+        (EngineRunOptions(reasoning="high"), {"model_reasoning_effort": "low"}, "high"),
+        (EngineRunOptions(), {}, None),
+        # A read-only tier with a chat model needs no config/read otherwise.
+        (
+            EngineRunOptions(model="gpt-chat", permission_mode="ask-writes"),
+            {"model_reasoning_effort": "low"},
+            "low",
+        ),
+    ],
+)
+async def test_1790_reset_sends_the_configured_reasoning_level(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    options: EngineRunOptions,
+    config: dict[str, Any],
+    sent: str | None,
+) -> None:
+    """The field outranks Codex's config, so null would mean the model's own
+    default."""
+    gate._PLAN_THREADS.add(THREAD)
+    fake = Fake(tmp_path, config=config)
+    assert _completed(await _run(_runner(fake), resume=_RESUME, options=options)).ok
+    mode = _turn(fake)["collaborationMode"]
+    assert mode["mode"] == "default"
+    assert mode["settings"]["reasoning_effort"] == sent
+
+
+@pytest.mark.anyio
+async def test_1790_plan_turn_leaves_the_level_to_codexs_plan_preset(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    gate._PLAN_THREADS.add(THREAD)
+    fake = Fake(
+        tmp_path,
+        messages=[],
+        notifications=[_plan_item_frame()],
+        config={"model_reasoning_effort": "low"},
+    )
+    await _run(
+        _runner(fake), resume=_RESUME, options=EngineRunOptions(permission_mode="plan")
+    )
+    assert _turn(fake)["collaborationMode"]["settings"]["reasoning_effort"] is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
     ("trust", "config_sandbox", "sent"),
     [
         ("trusted", None, "workspace-write"),

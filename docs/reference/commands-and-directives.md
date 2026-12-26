@@ -17,7 +17,8 @@ Notes:
 
 - Directives are only parsed at the start of the first non-empty line.
 - Parsing stops at the first non-directive token.
-- If a reply contains a `dir:` line, Untether ignores new directives and uses the reply context.
+- A message that is only a directive, such as `/happy-gadgets` tapped in the command menu, starts nothing: Untether asks you to add a message after it ([#1810](https://github.com/littlebearapps/untether/issues/1810)). Sent as a reply to a message, it still runs on that message, unless that is the progress message of a run still working. In a forum topic, a bare `/<project>` (with or without `@<branch>`) also binds the topic to it, as `/ctx set` does, and the reply says so.
+- If you reply to a message whose `🏷` line has a `dir:` part, Untether ignores new directives and uses that project.
 
 See [Context resolution](context-resolution.md) for the full rules.
 
@@ -28,7 +29,7 @@ When a run has project context, Untether appends a footer line as part of the `�
 - With branch: `dir: <project> @<branch>`
 - Without branch: `dir: <project>`
 
-This line is parsed from replies and takes precedence over new directives. If you hide the info line, replies use the project Untether remembers for the session in the resume line, else the chat's or topic's own (see [Context resolution](context-resolution.md#context-footer-dir)). For backwards compatibility, Untether also accepts the older `ctx:` format when parsing replies.
+When you reply to a message, Untether reads its last `🏷` line, and the project there takes precedence over new directives. A `dir:` line anywhere else in the message is ignored ([#1828](https://github.com/littlebearapps/untether/issues/1828)). If you hide the info line, replies use the project Untether remembers for the session in the resume line, else the chat's or topic's own (see [Context resolution](context-resolution.md#context-footer-dir)). For backwards compatibility, Untether also accepts the older `ctx:` format when parsing replies.
 
 ## Telegram in-chat commands
 
@@ -61,7 +62,7 @@ This line is parsed from replies and takes precedence over new directives. If yo
 | `/new` | Cancel any running task and clear stored sessions for the current scope (topic/chat). Follow-ups still queued there are dropped too, each with a notice on its queued card ([#1717](https://github.com/littlebearapps/untether/issues/1717)). A prompt still waiting in the forward-coalesce window is dropped with a notice rather than carried into the new session ([#807](https://github.com/littlebearapps/untether/issues/807)), and so is a message waiting on a first run that hasn't started its conversation yet ([#1157](https://github.com/littlebearapps/untether/issues/1157)). When the only thing open was Claude's idle live session after an answer, the reply says `🧹 closed the idle session and cleared …` instead of `cancelled run` ([#895](https://github.com/littlebearapps/untether/issues/895)). |
 | `/continue [prompt]` | Resume the most recent session in the project directory. Picks up CLI-started sessions from Telegram. Optional prompt appended. Not supported for AMP. |
 | `/threads [search <query>]` | List, view, resume or archive AMP threads via inline buttons. AMP-only — **deprecated** and no longer supported, together with the AMP engine ([#458](https://github.com/littlebearapps/untether/issues/458)). |
-| `/at <duration> <prompt>` | Schedule a one-shot delayed run. Duration: `Ns`, `Nm` or `Nh`, between 60 s and 24 h. The engine and context a plain message would use are captured at schedule time and used at fire time (mirrors cron freeze-at-dispatch behaviour): the topic's or chat's `/agent` default, then the default of the `/ctx`-bound (or the chat's) project, then the global default ([#950](https://github.com/littlebearapps/untether/issues/950)). Pending delays are cancelled via `/cancel` and lost on restart. Per-chat cap of 20 pending delays. Trigger-source provenance is stamped as `at:<token>` and rendered in the run footer (`⏰ at:<token>`), and the run counts toward `/stats` as triggered ([#271](https://github.com/littlebearapps/untether/issues/271) follow-up). |
+| `/at <duration> <prompt>` | Schedule a one-shot delayed run. Duration: `Ns`, `Nm` or `Nh`, between 60 s and 24 h. The engine and context a plain message would use are captured at schedule time and used at fire time (mirrors cron freeze-at-dispatch behaviour): the topic's or chat's `/agent` default, then the default of the `/ctx`-bound (or the chat's) project, then the global default ([#950](https://github.com/littlebearapps/untether/issues/950)). Directives at the start of the prompt win: `/at 30m /<project> /<engine> @<branch> <prompt>` ([#1811](https://github.com/littlebearapps/untether/issues/1811)). Pending delays are cancelled via `/cancel` and lost on restart. Per-chat cap of 20 pending delays. Trigger-source provenance is stamped as `at:<token>` and rendered in the run footer (`⏰ at:<token>`), and the run counts toward `/stats` as triggered ([#271](https://github.com/littlebearapps/untether/issues/271) follow-up). |
 
 Notes:
 

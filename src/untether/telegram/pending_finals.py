@@ -242,8 +242,9 @@ class PendingFinals:
         card = entry.get("replace_message_id")
         if card is None:
             return
-        # The card may still say "working": finish it with the notice.
-        with message_kind("progress"):
+        # The card may still say "working": finish it with the notice. Kind
+        # "final": no later edit replaces this one (#1832).
+        with message_kind("final"):
             await bot.edit_message_text(
                 chat_id=int(entry["chat_id"]),
                 message_id=int(card),

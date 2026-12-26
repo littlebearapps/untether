@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from .config import ProjectsConfig
 from .context import RunContext
+from .markdown import starts_with_pictograph
 from .model import EngineId
 
 
@@ -114,21 +115,21 @@ def parse_directives(
     )
 
 
+def _unquote(line: str) -> str:
+    return line.strip().strip("`").strip()
+
+
+def _is_info_line(line: str) -> bool:
+    return _unquote(line).startswith("\N{LABEL} ")
+
+
 def _context_line_tokens(line: str) -> list[str]:
-    """The words after ``dir:`` / ``ctx:``; empty when *line* isn't one."""
-    stripped = line.strip()
-    if stripped.startswith("`") and stripped.endswith("`") and len(stripped) > 1:
-        stripped = stripped[1:-1].strip()
-    elif stripped.startswith("`"):
-        stripped = stripped[1:].strip()
-    elif stripped.endswith("`"):
-        stripped = stripped[:-1].strip()
-    # Strip 🏷 emoji prefix from combined info line
-    if stripped.startswith("\N{LABEL} "):
-        stripped = stripped[2:].strip()
-    if not stripped.lower().startswith(("ctx:", "dir:")):
-        return []
-    return stripped.split(":", 1)[1].split()
+    """The words after ``dir:`` / ``ctx:``; empty when *line* isn't one of
+    Untether's. #1828: a ``dir:`` without the 🏷 is the answer's own text
+    (YAML, say). A plain ``ctx:`` is the footer from before the 🏷."""
+    words = _unquote(line).removeprefix("\N{LABEL} ").strip()
+    prefixes = ("ctx:", "dir:") if _is_info_line(line) else ("ctx:",)
+    return words.split(":", 1)[1].split() if words.lower().startswith(prefixes) else []
 
 
 def has_context_line(text: str) -> bool:
@@ -145,28 +146,46 @@ def strip_context_lines(text: str) -> str:
 def parse_context_line(
     text: str | None, *, projects: ProjectsConfig
 ) -> RunContext | None:
-    if not text:
+    """The project and branch in the footer of one of Untether's messages: its
+    last 🏷 line, or without any, its last old-style ``ctx:`` line if that
+    project exists. #1828: a 🏷 line with more of the answer below it is a card
+    the answer quotes. Every footer line Untether adds starts with an emoji."""
+    lines = (text or "").splitlines()
+    info = [i for i, line in enumerate(lines) if _is_info_line(line)]
+    if info:
+        footer = [lines[info[-1]]]
+        if any(
+            below.strip() and not starts_with_pictograph(below)
+            for below in lines[info[-1] + 1 :]
+        ):
+            return None
+    else:
+        footer = [line for line in lines if _context_line_tokens(line)][-1:]
+    tokens = _context_line_tokens(footer[0]) if footer else []
+    if not tokens:
         return None
-    ctx: RunContext | None = None
-    for line in text.splitlines():
-        tokens = _context_line_tokens(line)
-        if not tokens:
-            continue
-        project = tokens[0]
-        branch = None
-        if len(tokens) >= 2:
-            if tokens[1] == "@" and len(tokens) >= 3:
-                branch = tokens[2]
-            elif tokens[1].startswith("@"):
-                branch = tokens[1][1:]
-        project_key = project.lower()
-        if project_key not in projects.projects:
-            raise DirectiveError(
-                f"unknown project {project!r} in ctx line; start a new thread or "
-                "add it back to your config"
-            )
-        ctx = RunContext(project=project_key, branch=branch)
-    return ctx
+    project = tokens[0]
+    branch = None
+    if len(tokens) >= 2:
+        if tokens[1] == "@" and len(tokens) >= 3:
+            branch = tokens[2]
+        elif tokens[1].startswith("@"):
+            branch = tokens[1][1:]
+    project_key = project.lower()
+    if project_key not in projects.projects:
+        if not info:
+            # Ours only above our own ↩️ resume line, with nothing but other
+            # footer lines (🔢, 💰) between.
+            below = [ln for ln in lines[lines.index(footer[0]) + 1 :] if ln.strip()]
+            if not any(ln.lstrip().startswith("\u21a9") for ln in below) or not all(
+                map(starts_with_pictograph, below)
+            ):
+                return None
+        raise DirectiveError(
+            f"unknown project {project!r} in ctx line; start a new thread or "
+            "add it back to your config"
+        )
+    return RunContext(project=project_key, branch=branch)
 
 
 def format_context_line(
