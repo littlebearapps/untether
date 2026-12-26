@@ -470,8 +470,7 @@ def own_schedule_enabled() -> bool:
 def bind_upstream_id(tool_use_id: str, upstream_id: str) -> None:
     """Bind the upstream 8-char cron ID to a previously-registered entry.
 
-    Called from the tool_result decode site after parsing the result text
-    via the ``\\bjob ([0-9a-f]{8})\\b`` regex.  No-op if no matching entry
+    Called from the tool_result decode site with the CLI's own job id.  No-op if no matching entry
     (e.g. registration was rejected or the master toggle was off).
 
     #925 D-E: a bound id means the CLI *accepted* the job (a ``-p`` chat, a

@@ -5647,6 +5647,74 @@ class TestLoopObservation:
         # must succeed.
         assert loop_scheduler.cancel_by_upstream_id("12345678") is True
 
+    @pytest.mark.parametrize("structured", [True, False])
+    @pytest.mark.parametrize("then", ["delete", "list", "fire"])
+    @pytest.mark.usefixtures("_enable_loop", "_set_chat", "_installed_scheduler")
+    async def test_1773_one_off_job_of_cli_2_1_358(self, structured: bool, then: str):
+        """A one-off is a "task" in the CLI's text, so its id was never bound: it
+        ran twice, and after a CronDelete. The frames' real wording and fields."""
+        from untether import loop_scheduler
+
+        state = ClaudeStreamState()
+        _seed_state_for_loop_observation(state)
+
+        def call(name: str, tool_id: str, args: dict, text: str, result: dict) -> None:
+            frame = _make_tool_result_event(tool_id)
+            frame["message"]["content"][0]["content"] = text
+            if structured:
+                frame["tool_use_result"] = result
+            for raw in (_make_tool_use_event(name, tool_id, args), frame):
+                translate_claude_event(
+                    _decode_event(raw),
+                    title="claude",
+                    state=state,
+                    factory=state.factory,
+                )
+
+        schedule = "46 18 26 12 *"
+        call(
+            "CronCreate",
+            "toolu_1",
+            {"cron": schedule, "prompt": "REMIND", "recurring": False},
+            f"Scheduled one-shot task 6958701f ({schedule}). Next run: Dec 26 6:46pm."
+            " Session-only (not written to disk, dies when Claude exits). It will"
+            " fire once then auto-delete.",
+            {"id": "6958701f", "humanSchedule": schedule, "recurring": False},
+        )
+        (entry,) = loop_scheduler._PENDING_BY_TOKEN.values()
+        assert entry.upstream_cron_id == "6958701f"
+        if then == "delete":
+            text = "Cancelled job 6958701f."
+            call("CronDelete", "toolu_2", {"id": "6958701f"}, text, {"id": "6958701f"})
+        elif then == "list":  # changes nothing (text: after a recurring sample)
+            text = f"6958701f — {schedule} [session-only], next run 6:46pm: REMIND"
+            call("CronList", "toolu_2", {}, text, {"jobs": [{"id": "6958701f"}]})
+        else:
+            entry.fire_at_wallclock = time.time()
+            state.turn_open = False
+            _wake_turn(state)
+        assert loop_scheduler.active_count() == (then == "list")
+
+    @pytest.mark.usefixtures("_enable_loop", "_set_chat", "_installed_scheduler")
+    async def test_1773_a_job_whose_id_cannot_be_read_is_logged(self):
+        from structlog.testing import capture_logs
+
+        state = ClaudeStreamState()
+        _seed_state_for_loop_observation(state)
+        args = {"cron": "* * * * *", "prompt": "x", "recurring": False}
+        result = _make_tool_result_event("toolu_1")
+        result["message"]["content"][0]["content"] = "Will do."
+        with capture_logs() as logs:
+            for raw in (_make_tool_use_event("CronCreate", "toolu_1", args), result):
+                translate_claude_event(
+                    _decode_event(raw),
+                    title="claude",
+                    state=state,
+                    factory=state.factory,
+                )
+        events = [e["event"] for e in logs]
+        assert events.count("loop.observe.cron_id_missing") == 1
+
     @pytest.mark.usefixtures("_set_chat")
     async def test_loop_enabled_for_chat_run_options_overrides_global(self):
         """Per-chat run option True overrides global config False (the
@@ -9557,6 +9625,7 @@ class TestLoopHookOwnership:
             "tick",
             "check job deadbeef and report",
             "Scheduled recurring job 0123abcd",
+            "Scheduled one-shot task 0123abcd",
             "x" * 300,
         ],
     )
