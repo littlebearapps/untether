@@ -23,6 +23,13 @@ SESSION_NOT_FOUND_HINT = (
     "The saved session wasn't found \N{EM DASH} it may have been deleted or"
     " expired. Send /new to start a fresh session."
 )
+# #1813: Pi 1.10's own words for a session of another folder. Named so the
+# bridge can prefer it to its "archived or expired" stale resume line hint.
+SESSION_OTHER_PROJECT_HINT = (
+    "That session belongs to another project. To carry it on, send"
+    " /<that project> and the resume line in one message. To stay in this"
+    " chat's project, send your message without the resume line."
+)
 # #1196: the next step on an error card when no hint matches the error text,
 # so every error card says what to do.
 FALLBACK_HINT = (
@@ -637,6 +644,7 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "Pi aborted the run. Your session is saved \N{EM DASH} send your"
         " message again to carry on.",
     ),
+    ("session found in different project", SESSION_OTHER_PROJECT_HINT),
     (
         "but produced no events",
         "Pi exited before doing anything \N{EM DASH} often its MCP servers were"

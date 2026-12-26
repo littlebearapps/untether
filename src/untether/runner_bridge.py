@@ -36,6 +36,7 @@ from .error_hints import CLI_EXIT_HINT as _CLI_EXIT_HINT
 from .error_hints import FALLBACK_HINT
 from .error_hints import SESSION_NOT_FOUND_HINT as _SESSION_NOT_FOUND_HINT
 from .error_hints import SESSION_NOT_LOADED_HINT as _SESSION_NOT_LOADED_HINT
+from .error_hints import SESSION_OTHER_PROJECT_HINT as _SESSION_OTHER_PROJECT_HINT
 from .error_hints import codex_error_info_hint as _codex_error_info_hint
 from .error_hints import get_error_hint as _get_error_hint
 from .events import EventFactory
@@ -9103,19 +9104,17 @@ async def handle_message(
             shown_error = redact_error_secrets(raw_error)
             # #887: the hint depends on why the session ended and on whether
             # the run had any turns, not just on the error text.
-            hint = (
-                _STALE_RESUME_HINT
-                if _stale_resume_kept
-                else _run_error_hint(
-                    raw_error,
-                    usage=completed.usage,
-                    close_reason=getattr(
-                        getattr(edits.stream, "engine_state", None),
-                        "live_close_reason",
-                        None,
-                    ),
-                )
+            hint = _run_error_hint(
+                raw_error,
+                usage=completed.usage,
+                close_reason=getattr(
+                    getattr(edits.stream, "engine_state", None),
+                    "live_close_reason",
+                    None,
+                ),
             )
+            if _stale_resume_kept and hint != _SESSION_OTHER_PROJECT_HINT:
+                hint = _STALE_RESUME_HINT
             # #1168: the saved session was cleared, and the card says so —
             # don't also tell the user to send /new.
             if _session_auto_cleared and hint == _SESSION_NOT_LOADED_HINT:
