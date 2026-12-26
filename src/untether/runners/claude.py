@@ -1459,6 +1459,7 @@ SteerOutcome = Literal[
     "window_closed",
     "options_changed",
     "plan_pending",
+    "plan_approved",
     "write_failed",
     "result_pending",
 ]
@@ -1523,6 +1524,7 @@ async def steer_into_session(
     command_uuid: str,
     run_options: Any = _UNSET_OPTIONS,
     cwd: Any = _UNSET_OPTIONS,
+    received_at: float | None = None,
 ) -> SteerOutcome:
     """Steer mode (#775): write ``text`` into the live session *now*.
 
@@ -1539,7 +1541,9 @@ async def steer_into_session(
     ``run_options``: when given, a mismatch with the options the process was
     spawned with returns ``options_changed``, idle or mid-turn (#1824) — the
     queue path then restarts it with the new ones. ``cwd`` (#996): the same
-    for the chat's resolved working directory.
+    for the chat's resolved working directory. ``received_at``
+    (``time.monotonic()``): when the message reached Untether, not when it was
+    ready to be written (forward window, transcription, settings wait).
     """
     live = _LIVE_SESSIONS.get(session_id)
     if live is None:
@@ -1568,6 +1572,15 @@ async def steer_into_session(
             # an Approve would carry out this message under the shown plan.
             return "plan_pending"
         state = live.state
+        if (
+            not live.idle
+            and received_at is not None
+            and state.plan_approved_at is not None
+            and received_at <= state.plan_approved_at
+        ):
+            # #1822: sent before a plan was approved, so it can't be part of
+            # what was approved: it never joins the turn that carries it out.
+            return "plan_approved"
         if live.idle and live.result_unaccounted:
             # #896: idle, but the bridge hasn't budget-checked the result that
             # closed the turn — an idle write is a new paid turn, so take the
@@ -2232,6 +2245,8 @@ class ClaudeStreamState:
     discuss_plans: dict[str, str | None] = field(default_factory=dict)
     discuss_plan: str | None = None
     discuss_round: int = 0
+    # #1822: when a person last approved a plan (``time.monotonic()``).
+    plan_approved_at: float | None = None
     # #1822: steers for which a plan was sent back, once each, and the cards
     # shown while one was still unread.
     plan_sent_back: set[str] = field(default_factory=set)
@@ -7917,6 +7932,8 @@ def _approve_exitplanmode_plan(
     """#793: the user approved ExitPlanMode request ``request_id`` (Telegram
     Approve, the ``plan-auto`` stamp, or the post-outline auto-approve) —
     its plan body becomes the one the final answer may re-show."""
+    if source != "plan_auto":  # there nobody reads the plan first
+        state.plan_approved_at = time.monotonic()
     input_body = state.exitplanmode_plans.pop(request_id, None)
     if input_body is None:
         return

@@ -1525,6 +1525,70 @@ def scenario_steer_mid_tool(first: dict) -> None:
     serve_followups()
 
 
+def _append(name: str, line: str) -> None:
+    with open(name, "a") as fh:
+        fh.write(line + "\n")
+
+
+PLAN_CARD_PLAN = "## Plan\n\n1. Create approved.txt\n" + "2. Nothing else.\n" * 15
+
+
+def scenario_plan_card(first: dict) -> None:
+    """#1822: an ExitPlanMode held open. Allowed, the turn goes on for
+    ``STEER_WAIT_S`` without plan mode and acts on every user line it reads
+    (``approved_turn.txt``). Pause & Outline: the same plan is asked again; any
+    other deny ends the turn. Later lines are turns of their own
+    (``own_turn.txt``, with the permission mode)."""
+    global _mode
+    init()
+    for n in range(1, 5):
+        rid, tool_id = f"req-plan-{n}", f"toolu_plan_{n}"
+        plan = {"plan": PLAN_CARD_PLAN}
+        tool_use("ExitPlanMode", tool_id, plan)
+        emit(
+            {
+                "type": "control_request",
+                "request_id": rid,
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "ExitPlanMode",
+                    "input": plan,
+                    "tool_use_id": tool_id,
+                },
+            }
+        )
+        while True:  # the initialize handshake may answer too
+            answer = _responses.get(timeout=30)["response"]
+            if answer.get("request_id") == rid:
+                break
+        verdict = answer["response"]
+        if verdict["behavior"] == "allow":
+            _mode = "default"
+            status_frame()
+            tool_use("Bash", "toolu_work", {"command": "touch approved.txt"})
+            _append("approved.txt", "")
+            deadline = time.monotonic() + STEER_WAIT_S
+            while (left := deadline - time.monotonic()) > 0:
+                got = next_user(left)
+                if got is None:
+                    shutdown()
+                if isinstance(got, dict):
+                    lifecycle(got.get("uuid"), "started")
+                    _append("approved_turn.txt", user_text(got))
+            tool_result("toolu_work", "ok")
+            break
+        if "outline" not in verdict["message"]:
+            break
+        tool_result(tool_id, "denied")
+    result("DONE")
+    while isinstance(got := next_user(None), dict):
+        lifecycle(got.get("uuid"), "started")
+        init()
+        _append("own_turn.txt", f"{_mode}: {user_text(got)}")
+        result("OWN TURN")
+    shutdown()
+
+
 def scenario_steer_post_last_tool(first: dict) -> None:
     """#775 / probe F6: a user line written after the turn's last tool call
     (during text generation) becomes the NEXT turn in the same process — a
@@ -2792,6 +2856,7 @@ _SCENARIOS = {
     "hook_flood": scenario_hook_flood,
     "steer_mid_tool": scenario_steer_mid_tool,
     "steer_post_last_tool": scenario_steer_post_last_tool,
+    "plan_card": scenario_plan_card,  # #1822
     "error_first": scenario_error_first,
     "error_first_agent_wake": scenario_error_first_agent_wake,
     "safeguard_refusal_retry": scenario_safeguard_refusal_retry,

@@ -1841,6 +1841,11 @@ class ForwardCoalescer:
         parts = [text for text in (existing.text, pending.text) if text.strip()]
         pending.text = "\n\n".join(parts)
         pending.forwards = [*existing.forwards, *pending.forwards]
+        # #1822: the merged prompt is as old as its first part.
+        pending.msg = replace(
+            pending.msg,
+            received_at=min(existing.msg.received_at, pending.msg.received_at),
+        )
         pending.merged_message_ids = [
             *existing.merged_message_ids,
             existing.msg.message_id,
@@ -4220,6 +4225,7 @@ async def run_main_loop(
                     run_cwd=run_cwd_for,
                     thread_filter=thread_filter_for(msg),
                     queued_ahead=scheduler.has_unstarted,
+                    received_at=msg.received_at,
                 )
 
             async def run_prompt_from_upload(

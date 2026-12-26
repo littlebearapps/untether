@@ -60,6 +60,7 @@ FallbackReason = Literal[
     "other_chat",
     "options_changed",
     "plan_pending",
+    "plan_approved",
 ]
 
 # Default-mode fallback notices are sent once per (chat, thread, reason, run)
@@ -125,6 +126,12 @@ def fallback_notice(reason: FallbackReason, engine: str) -> str:
         return (
             f"{arrow} A plan is waiting for your answer on its card, so this is "
             "queued. It runs once you've answered and that turn has ended."
+        )
+    if reason == "plan_approved":
+        # #1822: it arrived before the Approve, so the plan didn't cover it.
+        return (
+            f"{arrow} You sent this before the plan was approved, so it isn't part "
+            "of it — queued; it runs when this turn ends."
         )
     if reason == "starting":
         # #1077: agy binds its gate to the conversation only once the run
@@ -246,6 +253,7 @@ async def maybe_steer(
     run_cwd: Callable[[], Awaitable[Path | None]] | None = None,
     thread_filter: ThreadFilter | None = None,
     queued_ahead: Callable[[ResumeToken], bool] | None = None,
+    received_at: float | None = None,
 ) -> bool:
     """Steer ``prompt_text`` into the chat's live Claude session if the
     resolved follow-up mode says so. Returns True when it was written (the
@@ -256,7 +264,10 @@ async def maybe_steer(
 
     ``queued_ahead(token)`` (#1164): an earlier follow-up for that session is
     queued or held and hasn't run yet. Steering would put this one ahead of
-    it, so (unless ``/steer`` asked for it explicitly) it queues behind."""
+    it, so (unless ``/steer`` asked for it explicitly) it queues behind.
+
+    ``received_at`` (#1822): when the message arrived; one from before a plan
+    was approved never joins the approved turn."""
     explicit = normalize_followup_mode(override)
     mode = explicit or await resolve_followup_mode(
         chat_id=chat_id,
@@ -384,6 +395,8 @@ async def maybe_steer(
                 kwargs["run_options"] = options
             if run_cwd is not None:
                 kwargs["cwd"] = cwd  # #996
+            if received_at is not None and backend.engine == "claude":
+                kwargs["received_at"] = received_at  # #1822
             outcome: str | None = None
             try:
                 outcome = await backend.steer(session_id, prompt_text, **kwargs)
@@ -423,7 +436,7 @@ async def maybe_steer(
                 # and writes it as the next turn (or refuses it at the limit).
                 logger.info("steer.fallback", chat_id=chat_id, reason="result_pending")
                 return False
-            if outcome in ("options_changed", "plan_pending"):
+            if outcome in ("options_changed", "plan_pending", "plan_approved"):
                 reason = outcome
             else:
                 reason = "closing" if outcome == "window_closed" else "no_live"
@@ -448,7 +461,7 @@ async def maybe_steer(
         explicit=explicit is not None,
         busy=active is not None,
     )
-    if owner_live or reason == "plan_pending":
+    if owner_live or reason in ("plan_pending", "plan_approved"):
         # #1676: queued behind the other chat's run even when this chat is idle.
         notify = True
     elif active is None:
