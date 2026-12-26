@@ -264,13 +264,14 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-bash-1",
        "request_type": "CanUseTool",
        "tool_name": "Bash"
       },
       "id": "claude.control.1",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: Bash (command=`touch notes.txt`)\n$ `touch notes.txt`"
+      "title": "Claude needs your OK - tool: Bash (command=`touch notes.txt`)\n$ `touch notes.txt`"
      },
      "phase": "started",
      "type": "action"
@@ -339,9 +340,9 @@
     {
      "entities": [
       "code@34+15",
-      "code@106+15",
-      "code@125+15",
-      "code@175+32"
+      "code@95+15",
+      "code@114+15",
+      "code@164+32"
      ],
      "id": 1,
      "keyboard": [
@@ -354,7 +355,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Permission Request [CanUseTool] - tool: Bash (command=touch notes.txt) $ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ touch notes.txt\n▸ Claude needs your OK - tool: Bash (command=touch notes.txt)\n$ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "chat": 123,
@@ -362,7 +363,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Action required — approval needed"
+     "text": "Action required — approval needed: Bash"
     }
    ]
   },
@@ -415,14 +416,14 @@
      "entities": [
       "code@0+9",
       "code@36+15",
-      "code@108+15",
-      "code@127+15",
-      "code@177+32"
+      "code@97+15",
+      "code@116+15",
+      "code@166+32"
      ],
      "id": 1,
      "keyboard": [],
      "op": "edit",
-     "text": "cancelled · claude · <t> · step 2\n\n✗ touch notes.txt\n✗ Permission Request [CanUseTool] - tool: Bash (command=touch notes.txt) $ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+     "text": "cancelled · claude · <t> · step 2\n\n✗ touch notes.txt\n✗ Claude needs your OK - tool: Bash (command=touch notes.txt)\n$ touch notes.txt\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 2,

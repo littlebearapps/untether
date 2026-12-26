@@ -13,9 +13,14 @@ from markdown_it.rules_inline.state_inline import StateInline
 from markdown_it.token import Token
 from sulguk import transform_html
 
-from ..markdown import MarkdownParts, assemble_markdown_parts, starts_with_pictograph
-
-MAX_BODY_CHARS = 3500
+from ..markdown import (
+    MAX_BODY_CHARS,
+    MarkdownParts,
+    assemble_markdown_parts,
+    cut_utf16,
+    starts_with_pictograph,
+    utf16_len,
+)
 
 # #1152: markdown-it's inline linkify rule takes linkify-it's match as is,
 # trimming only a trailing `*`. For `**https://x.org/a**:` linkify-it matches
@@ -1066,8 +1071,8 @@ def split_markdown_body(body: str, max_chars: int) -> list[str]:
 def trim_body(body: str | None, *, max_chars: int = MAX_BODY_CHARS) -> str | None:
     if not body:
         return None
-    if len(body) > max_chars:
-        body = body[: max_chars - 1] + "…"
+    if utf16_len(body) > max_chars:
+        body = cut_utf16(body, max_chars - 1) + "…"
     return body if body.strip() else None
 
 

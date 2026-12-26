@@ -22,6 +22,7 @@ button (``ia:`` action)   command             file change     permissions
 
 from __future__ import annotations
 
+import os
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,13 +33,19 @@ from ..interactive.preview import (
     format_command_preview,
     format_diff_preview,
     format_unified_diff_preview,
+    plain_reason,
+    reason_line,
 )
 from ..interactive.questions import _ASK_QUESTION_FLOWS
 from ..interactive.registry import _REQUEST_TO_INPUT, Decision
 from ..logging import get_logger
-from ..markdown import inline_code
+from ..markdown import inline_code, utf16_len, visible_controls
 from ..schemas import codex_app_server as cas
-from ..utils.error_display import redact_error_secrets, redact_url_secrets
+from ..utils.error_display import (
+    redact_error_secrets,
+    redact_marked_up_secrets,
+    redact_url_secrets,
+)
 from ..utils.paths import relativize_path
 from .codex_rpc import CodexRpcClosed, CodexRpcPeer, CodexRpcWriteTimeout
 
@@ -59,6 +66,9 @@ QUESTION_ANSWERED_SECRET = "❓ answered (hidden)"
 QUESTION_WITHDRAWN = "❓ question withdrawn — Codex stopped waiting"
 QUESTION_CANCELLED = "❓ question cancelled"  # #1689: the user's /cancel or /new
 _PREFIX_MAX = 40
+_WHY_UNKNOWN = (
+    "Codex didn't say. It asks when something needs more than its sandbox allows."
+)
 
 # Closing row per answer (the card's title after the tap).
 ANSWER_TITLES: dict[str, str] = {
@@ -181,9 +191,9 @@ def _command_decisions(params: cas.CommandApprovalParams) -> list[Any]:
     return [*listed, "cancel"]
 
 
-def _always_label(decision: dict[str, Any]) -> str | None:
-    """Button text for an object decision, or None for one Untether doesn't
-    know (skipped, never rendered)."""
+def _always_rule(decision: dict[str, Any]) -> str | None:
+    """What an object decision saves (a command prefix or a host), or None for
+    one Untether doesn't know (skipped, never rendered)."""
     if "acceptWithExecpolicyAmendment" in decision:
         inner = decision["acceptWithExecpolicyAmendment"]
         prefix = inner.get("execpolicy_amendment") if isinstance(inner, dict) else None
@@ -192,7 +202,7 @@ def _always_label(decision: dict[str, Any]) -> str | None:
         text = " ".join(str(p) for p in prefix)
         if "\n" in text:
             return None  # the TUI never offers a multi-line prefix either
-        return f'📌 Always allow "{_short(redact_url_secrets(text), _PREFIX_MAX)}" (saved on this host)'
+        return redact_url_secrets(text)
     if "applyNetworkPolicyAmendment" in decision:
         inner = decision["applyNetworkPolicyAmendment"]
         rule = (
@@ -203,7 +213,7 @@ def _always_label(decision: dict[str, Any]) -> str | None:
         host = rule.get("host")
         if not isinstance(host, str) or not host:
             return None
-        return f'📌 Always allow "{_short(host, _PREFIX_MAX)}" (saved on this host)'
+        return host
     return None
 
 
@@ -214,14 +224,9 @@ def _keyboard(
     # (approval_keyboard would read it from the registry).
     rows = [
         [
-            {
-                "text": "✅ Approve",
-                "callback_data": f"{CALLBACK_PREFIX}:approve:{request_id}",
-            },
-            {
-                "text": "❌ Deny",
-                "callback_data": f"{CALLBACK_PREFIX}:deny:{request_id}",
-            },
+            {"text": text, "callback_data": f"{CALLBACK_PREFIX}:{action}:{request_id}"}
+            for action, text in (("approve", "✅ Approve"), ("deny", "❌ Deny"))
+            if action in decisions
         ]
     ]
     for action, default in (
@@ -241,29 +246,65 @@ def _keyboard(
     return rows
 
 
-def _file_change_lines(changes: list[Any], *, diff: bool) -> list[str]:
-    lines: list[str] = []
+# #1823: what the file list may take of a card.
+_FILES_UNITS = 2600
+
+
+def _file_change_lines(changes: list[Any], *, diff: bool) -> tuple[list[str], int]:
+    """(card lines, files that aren't on the card). Too long with the diffs:
+    every path without them, deletions and paths outside the project first
+    (#1823). A card with files left out must not offer to approve them."""
+    # (shown first when space is short, the path's line, the full entry)
+    entries: list[tuple[bool, str, str]] = []
+    hidden = 0
     for change in changes:
         if not isinstance(change, dict):
+            hidden += 1
             continue
         path = str(change.get("path") or "")
         kind = change.get("kind") if isinstance(change.get("kind"), dict) else {}
         kind_type = kind.get("type")
-        text = redact_url_secrets(str(change.get("diff") or ""))
-        shown = _code(relativize_path(path), 200)
+        text = str(change.get("diff") or "")
+        relative = relativize_path(path)
+        first = kind_type == "delete" or _outside(relative)
+        line = f"📝 {_code(relative, 4000)}"
+        preview = ""
         if kind_type == "delete":
-            lines.append(f"🗑 {shown}")
+            line = f"🗑 {_code(relative, 4000)}"
         elif kind_type == "add":
-            preview = format_diff_preview("Write", {"file_path": path, "content": text})
-            lines.append(preview if diff and preview else f"📝 {shown} (new)")
+            preview = format_diff_preview(
+                "Write", {"file_path": path, "content": redact_url_secrets(text)}
+            )
+            line += " (new)"
         else:
             move = kind.get("move_path")
             if isinstance(move, str) and move:
-                lines.append(f"📝 {shown} → {_code(relativize_path(move), 200)}")
-                path = move
-            preview = format_unified_diff_preview(path, text) if diff else ""
-            lines.append(preview or f"📝 {shown}")
-    return lines
+                target = relativize_path(move)
+                first = first or _outside(target)
+                line += f" → {_code(target, 4000)}"
+                path = ""  # #1819: the line above names both files
+                # Codex ends a move's diff with this (0.179.0).
+                text = text.rstrip().removesuffix(f"Moved to: {move}")
+            preview = format_unified_diff_preview(path, redact_url_secrets(text))
+            if preview and not path:
+                preview = f"{line}\n{preview}"
+        entries.append((first, line, (diff and preview) or line))
+    full = [entry for _, _, entry in entries]
+    if utf16_len("\n".join(full)) <= _FILES_UNITS:
+        return full, hidden
+    lines = ["Too many changes to show here, so this lists the files only:"]
+    left = _FILES_UNITS - utf16_len(lines[0])
+    for n, (_, line, _) in enumerate(sorted(entries, key=lambda e: not e[0])):
+        left -= utf16_len(line) + 3
+        if left < 0:
+            hidden += len(entries) - n
+            break
+        lines.append(line)
+    return lines, hidden
+
+
+def _outside(relative: str) -> bool:
+    return os.path.isabs(relative) or relative.startswith("..")
 
 
 def _session_label(changes: list[Any]) -> tuple[str, str] | None:
@@ -404,7 +445,7 @@ def build_card(
         if params.network_approval_context is not None:
             host = str(net.get("host") or "?")
             protocol = net.get("protocol")
-            what = f"Network access to {_code(host)}" + (
+            what = f"Network access to {_code(host, 4000)}" + (
                 f" ({escape_markdown(str(protocol))})" if protocol else ""
             )
             label = _code(host)
@@ -418,8 +459,9 @@ def build_card(
         if summary and summary != command:
             body.append(f"Codex reads it as: {inline_code(_short(summary, 200))}")
         if params.cwd and params.network_approval_context is None:
-            body.append(f"in {_code(relativize_path(params.cwd), 200)}")
+            body.append(f"in {_code(relativize_path(params.cwd), 4000)}")
         decisions = {"deny": "decline"}  # D2: always offered
+        always_line = ""
         for raw in _command_decisions(params):
             if raw == "accept":
                 decisions["approve"] = "accept"
@@ -429,15 +471,29 @@ def build_card(
                 decisions["stop"] = "cancel"
             elif raw == "decline":
                 decisions["deny"] = "decline"
-            elif isinstance(raw, dict) and (text := _always_label(raw)) is not None:
+            elif isinstance(raw, dict) and (rule := _always_rule(raw)) is not None:
                 decisions["always"] = raw
-                labels["always"] = text
+                short = _short(visible_controls(rule), _PREFIX_MAX)
+                labels["always"] = f'📌 Always allow "{short}" (saved on this host)'
+                always_line = (
+                    f"📌 Always allow saves this rule: {_code(rule, 4000)}"
+                    if short != " ".join(rule.split())
+                    else ""
+                )
             # anything else (e.g. a future decision) is skipped, never shown
+        body.append(always_line)  # #1816: the whole rule when the button cuts it
         decisions.setdefault("approve", "accept")
     elif isinstance(params, cas.FileChangeApprovalParams):
         what = "Edit files"
-        lines = _file_change_lines(file_changes or [], diff=diff_preview is not False)
+        lines, hidden = _file_change_lines(
+            file_changes or [], diff=diff_preview is not False
+        )
         body.extend(lines)
+        if hidden:
+            body.append(
+                f"⚠️ +{hidden} more file{'s' if hidden > 1 else ''} not shown, so "
+                "this can't be approved here. Ask Codex for smaller steps."
+            )
         label = next(
             (
                 _code(redact_error_secrets(relativize_path(str(c.get("path")))))
@@ -458,6 +514,9 @@ def build_card(
             "deny": "decline",
             "stop": "cancel",
         }
+        if hidden:
+            # #1823: never approve a change the card doesn't name.
+            del decisions["approve"], decisions["session"]
     else:
         what = "Extra permissions"
         lines, grant = permission_view(params.permissions)
@@ -471,9 +530,8 @@ def build_card(
     if not isinstance(params, cas.PermissionsApprovalParams):
         # Command and file answers are ``{"decision": …}``.
         decisions = {k: {"decision": v} for k, v in decisions.items()}
-    reason = getattr(params, "reason", None)
-    if reason:
-        body.append(f"Reason: {escape_markdown(redact_url_secrets(reason))}")
+    # #1816: every card says why.
+    body.append(reason_line(plain_reason(params.reason or "") or _WHY_UNKNOWN))
     # Only with its button: a card that hides a change has neither (#1823).
     if session_line and "session" in decisions:
         body.append(session_line)
@@ -594,7 +652,9 @@ def review_row(phase: str, params: dict[str, Any]) -> tuple[str, str, bool, bool
     title = f"{_SHIELD} {verb} {what}"
     rationale = review.get("rationale")
     if not ok and isinstance(rationale, str) and rationale:
-        title += f": {escape_markdown(_short(redact_error_secrets(rationale), 200))}"
+        title += (
+            f": {escape_markdown(_short(redact_marked_up_secrets(rationale), 200))}"
+        )
     return row_id, title, ok, warn
 
 

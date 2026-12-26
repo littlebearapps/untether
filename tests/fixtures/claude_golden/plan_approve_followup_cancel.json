@@ -272,13 +272,14 @@
          ]
         ]
        },
+       "line_breaks": true,
        "request_id": "req-epm-1",
        "request_type": "CanUseTool",
        "tool_name": "ExitPlanMode"
       },
       "id": "claude.control.1",
       "kind": "warning",
-      "title": "Permission Request [CanUseTool] - tool: ExitPlanMode\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished."
+      "title": "Claude needs your OK - tool: ExitPlanMode\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished."
      },
      "phase": "started",
      "type": "action"
@@ -349,7 +350,7 @@
    "telegram": [
     {
      "entities": [
-      "code@348+32"
+      "code@337+32"
      ],
      "id": 1,
      "keyboard": [
@@ -365,7 +366,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ tool: ExitPlanMode\n▸ Permission Request [CanUseTool] - tool: ExitPlanMode\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ tool: ExitPlanMode\n▸ Claude needs your OK - tool: ExitPlanMode\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     },
     {
      "chat": 123,
@@ -373,7 +374,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Action required — approval needed"
+     "text": "Action required — approval needed: ExitPlanMode"
     }
    ]
   },
@@ -441,7 +442,7 @@
    "telegram": [
     {
      "entities": [
-      "code@348+32"
+      "code@128+32"
      ],
      "id": 1,
      "keyboard": [
@@ -450,7 +451,7 @@
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 2\n\n▸ tool: ExitPlanMode\n▸ Permission Request [CanUseTool] - tool: ExitPlanMode\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 2\n\n▸ tool: ExitPlanMode\n▸ Claude needs your OK - tool: ExitPlanMode\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     },
     {
      "id": 2,
@@ -778,6 +779,10 @@
      "text": "working · claude · <t> · step 3\n\n✓ tool: ExitPlanMode\n✓ Permission resolved\n✓ files: update /work/project/parser.py\n\n🏷 claude-golden-1 · plan · ✓ turn complete\n\n↩️ claude --resume golden-session-1"
     },
     {
+     "id": 3,
+     "op": "delete"
+    },
+    {
      "chat": 123,
      "entities": [
       "underline@50+4",
@@ -1007,13 +1012,7 @@
      "golden-session-1": "<removed>"
     }
    },
-   "step": "do:exit rc=0",
-   "telegram": [
-    {
-     "id": 3,
-     "op": "delete"
-    }
-   ]
+   "step": "do:exit rc=0"
   },
   {
    "step": "end"
