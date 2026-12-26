@@ -1432,6 +1432,7 @@ class _PendingPrompt:
     merged_message_ids: list[int] = field(default_factory=list)
     # #775: "steer"/"queue" from `/steer <text>` / `/queue <text>`.
     followup_override: str | None = None
+    refresh_context: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -3674,12 +3675,47 @@ async def run_main_loop(
                     return f"{base}\n\n{annotation}"
                 return annotation
 
+            async def context_after_settings(
+                msg: TelegramIncomingMessage, topic_key: tuple[int, int] | None
+            ) -> tuple[str | None, RunContext | None]:
+                # #1804: wait off the update loop, before resolving the project,
+                # directives and reply context for this prompt.
+                await settings_barrier.wait_before(msg.chat_id, msg.message_id)
+                return await resolve_ambient_context(msg.chat_id, topic_key)
+
             async def resolve_prompt_message(
                 msg: TelegramIncomingMessage,
                 text: str,
                 ambient_context: RunContext | None,
+                *,
+                refresh_context: bool = False,
             ) -> ResolvedMessage | None:
                 reply = make_reply(cfg, msg)
+                topic_key = resolve_topic_key(msg)
+                if refresh_context or settings_barrier.pending_before(
+                    msg.chat_id, msg.message_id
+                ):
+                    # Uploads get their dispatch ticket after saving. Let
+                    # /new and /cancel reach this earlier wait too (#1164).
+                    session_key = _chat_session_key(msg, store=state.chat_session_store)
+                    upload = arrival_order.take(
+                        _arrival_scope(msg, session_key, topic_key)
+                    )
+                    try:
+                        chat_project, ambient_context = await context_after_settings(
+                            msg, topic_key
+                        )
+                    finally:
+                        arrival_order.done(upload)
+                    if upload.dropped_by is not None:
+                        await reply(text=dropped_notice(1, command=upload.dropped_by))
+                        return None
+                else:
+                    chat_project = (
+                        _topics_chat_project(cfg, msg.chat_id)
+                        if cfg.topics.enabled
+                        else None
+                    )
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=text,
@@ -3690,12 +3726,6 @@ async def run_main_loop(
                 except DirectiveError as exc:
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return None
-                topic_key = resolve_topic_key(msg)
-                chat_project = (
-                    _topics_chat_project(cfg, msg.chat_id)
-                    if cfg.topics.enabled
-                    else None
-                )
                 _, ok = await ensure_topic_context(
                     msg=msg,
                     resolved=resolved,
@@ -3816,11 +3846,6 @@ async def run_main_loop(
                 # this is on its way to the queue still drops it.
                 superseded = scheduler.reset_guard(chat_id, msg.thread_id)
                 dropped_in_line = await arrival_order.wait_turn(ticket)
-                if ticket is not None:
-                    # #1265: a settings command sent just before this prompt
-                    # (e.g. /planmode) lands first. Not for /continue (no
-                    # ticket), which runs inline in the update loop.
-                    await settings_barrier.wait_before(chat_id, user_msg_id)
                 if resolved.leaves_chat_context and chat_session_key is not None:
                     # #1269: `/<other-project> …` in chat session mode runs
                     # fresh and leaves the chat's own session alone; a reply
@@ -4172,6 +4197,13 @@ async def run_main_loop(
                 ticket: arrival_order.Ticket,
             ) -> None:
                 msg = pending.msg
+                if pending.refresh_context or settings_barrier.pending_before(
+                    msg.chat_id, msg.message_id
+                ):
+                    (
+                        pending.chat_project,
+                        pending.ambient_context,
+                    ) = await context_after_settings(msg, pending.topic_key)
                 reply = make_reply(cfg, msg)
                 try:
                     resolved = cfg.runtime.resolve_message(
@@ -4269,11 +4301,13 @@ async def run_main_loop(
                 caption_text: str,
                 ambient_context: RunContext | None,
                 topic_store: TopicStateStore | None,
+                refresh_context: bool,
             ) -> None:
                 resolved = await resolve_prompt_message(
                     msg,
                     caption_text,
                     ambient_context,
+                    refresh_context=refresh_context,
                 )
                 if resolved is None:
                     return
@@ -4453,6 +4487,11 @@ async def run_main_loop(
                 if classification.is_media_group_document:
                     media_group_buffer.add(msg)
                     return
+                # An earlier /ctx may finish while this message is being
+                # transcribed or coalesced, before dispatch can see it waiting.
+                refresh_context = bool(
+                    settings_barrier.pending_before(msg.chat_id, msg.message_id)
+                )
                 ctx = await build_message_context(msg)
                 chat_id = ctx.chat_id
                 reply_id = ctx.reply_id
@@ -4622,6 +4661,7 @@ async def run_main_loop(
                                 caption_text,
                                 ambient_context,
                                 state.topic_store,
+                                refresh_context,
                             )
                         elif not caption_text:
                             start_upload(
@@ -4850,6 +4890,7 @@ async def run_main_loop(
                 pending = _PendingPrompt(
                     msg=msg,
                     text=text,
+                    refresh_context=refresh_context,
                     ambient_context=ambient_context,
                     chat_project=chat_project,
                     topic_key=topic_key,

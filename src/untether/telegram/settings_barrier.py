@@ -112,11 +112,16 @@ class Guarded:
         )
 
 
-async def wait_before(chat_id: int, message_id: int, *, waiter: str = "prompt") -> None:
-    """Wait for the chat's settings commands sent before *message_id*."""
-    pending = [
+def pending_before(chat_id: int, message_id: int) -> list[anyio.Event]:
+    """The chat's earlier settings commands that have not yet finished."""
+    return [
         done for mid, done in _IN_FLIGHT.get(chat_id, {}).items() if mid < message_id
     ]
+
+
+async def wait_before(chat_id: int, message_id: int, *, waiter: str = "prompt") -> None:
+    """Wait for the chat's settings commands sent before *message_id*."""
+    pending = pending_before(chat_id, message_id)
     if not pending:
         return
     started = anyio.current_time()
