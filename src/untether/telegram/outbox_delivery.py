@@ -22,6 +22,7 @@ from typing import Any
 import anyio
 
 from ..logging import get_logger
+from .client_api import BotClient
 from .files import deny_reason, format_bytes, resolve_path_within_root
 from .reply_context import neutralise_controls
 
@@ -43,6 +44,30 @@ SendFileFunc = Callable[
 ]
 
 
+async def send_outbox_file(
+    bot: BotClient,
+    chat_id: int,
+    thread_id: int | None,
+    filename: str,
+    content: bytes,
+    reply_to: int | None,
+    caption: str | None,
+) -> None:
+    """Send one outbox file. Raises when Telegram didn't take it: the client
+    reports a 4xx, 5xx or network error only by returning None, and a file
+    taken for sent is deleted."""
+    sent = await bot.send_document(
+        chat_id=chat_id,
+        filename=filename,
+        content=content,
+        reply_to_message_id=reply_to,
+        message_thread_id=thread_id,
+        caption=caption,
+    )
+    if sent is None:
+        raise RuntimeError("Telegram did not take the file")
+
+
 @dataclass(frozen=True, slots=True)
 class OutboxFile:
     """A validated file ready to be sent from the outbox."""
@@ -58,6 +83,8 @@ class OutboxResult:
 
     sent: list[OutboxFile] = field(default_factory=list)
     skipped: list[tuple[str, str]] = field(default_factory=list)
+    # Not taken by Telegram: (name, where it is now), relative to the project.
+    failed: list[tuple[str, str]] = field(default_factory=list)
     cleaned: bool = False
     # #924: entries that predate the run (name, changed-at epoch seconds),
     # and where they were quarantined (None = left in place).
@@ -423,9 +450,12 @@ def prune_old_run_folders(
 def cleanup_outbox(
     run_root: Path,
     outbox_dir: str,
-    sent_files: Sequence[OutboxFile],
+    sent_files: Sequence[OutboxFile] = (),
+    *,
+    keep_folder: bool = False,
 ) -> bool:
-    """Delete sent files and remove the outbox directory if empty.
+    """Delete sent files and, unless ``keep_folder``, remove the outbox
+    directory if empty.
 
     Returns True if the directory was removed.
     """
@@ -436,6 +466,8 @@ def cleanup_outbox(
             logger.warning(
                 "outbox.cleanup.unlink_failed", file=str(f.rel_path), exc_info=True
             )
+    if keep_folder:
+        return False
 
     target = run_root / outbox_dir
     try:
@@ -808,6 +840,7 @@ async def _deliver_skipped_dirs_as_zip(
     deny_globs: Sequence[str],
     max_bytes: int,
     max_members: int,
+    failed: list[tuple[str, str]],
 ) -> list[tuple[str, str]]:
     """#628: zip each skipped directory and send it as one Telegram document,
     then remove the delivered directory. Directories with no deliverable
@@ -815,7 +848,8 @@ async def _deliver_skipped_dirs_as_zip(
     #600 archive so they don't re-scan forever. The number of directory
     attachments is capped (``max_members``) so a pathological outbox with
     thousands of directories can't flood the chat. Returns the skipped list
-    with reasons rewritten for the user-facing notice.
+    with reasons rewritten for the user-facing notice; a zip Telegram didn't
+    take goes to ``failed`` instead.
     """
     target = run_root / outbox_dir
     updated: list[tuple[str, str]] = []
@@ -873,9 +907,8 @@ async def _deliver_skipped_dirs_as_zip(
             )
         except Exception:  # noqa: BLE001
             logger.warning("outbox.dir_zip_send_failed", directory=name, exc_info=True)
-            updated.append(
-                _fallback_archive(run_root, outbox_dir, name, reason, "delivery failed")
-            )
+            moved = _move_dir_to_graveyard(run_root, outbox_dir, name)
+            failed.append((f"{name}/", moved or str(Path(outbox_dir) / name)))
             continue
         # Delivered — remove the source directory so it isn't re-scanned.
         try:
@@ -912,6 +945,8 @@ async def deliver_outbox_files(
     send_after: float | None = None,
     archive_before: float | None = None,
     seen: set[SeenKey] | None = None,
+    sent_keys: set[SeenKey] | None = None,
+    keep_folder: bool = False,
 ) -> OutboxResult:
     """Scan outbox, send files as Telegram documents, and optionally clean up.
 
@@ -922,6 +957,8 @@ async def deliver_outbox_files(
     ``overflow`` and, with age classification on, quarantined too. ``None``
     cutoffs keep the legacy behaviour. ``seen`` (run-scoped) skips entries a
     previous delivery in the same run already sent, archived or reported.
+    ``sent_keys`` (#1802) collects the files handed to Telegram, one by one.
+    ``keep_folder`` (#1806): the run goes on and may write there again.
     """
     scan = classify_outbox(
         run_root,
@@ -1002,6 +1039,7 @@ async def deliver_outbox_files(
                     deny_globs=deny_globs,
                     max_bytes=max_download_bytes,
                     max_members=max_files,
+                    failed=result.failed,
                 )
             else:
                 # #600: archive skipped directories once so they don't re-log
@@ -1010,46 +1048,61 @@ async def deliver_outbox_files(
 
     result.skipped = skipped
 
-    for f in files:
-        try:
-            payload = await anyio.to_thread.run_sync(
-                _read_outbox_file,
-                run_root / outbox_dir,
-                f.rel_path.name,
-                scan.dir_key,
-                max_download_bytes,
-            )
-            if payload is None:
-                result.skipped.append((f.rel_path.name, "changed after the scan"))
-                logger.warning("outbox.changed_after_scan", file=str(f.rel_path))
-                continue
-            name = neutralise_controls(f.abs_path.name)
-            caption = f"\U0001f4ce {name} ({format_bytes(len(payload))})"
-            await send_file(
-                channel_id,
-                thread_id,
-                name,
-                payload,
-                reply_to_msg_id,
-                caption,
-            )
-            result.sent.append(f)
-            if seen is not None:
-                seen.add(scan.keys[f.rel_path.name])
-            logger.info(
-                "outbox.sent",
-                file=str(f.rel_path),
-                size=f.size,
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning("outbox.send_failed", file=str(f.rel_path), exc_info=True)
-
-    if cleanup and result.sent:
-        if _dir_key(run_root / outbox_dir) == scan.dir_key:
-            result.cleaned = cleanup_outbox(run_root, outbox_dir, result.sent)
-        else:
-            # #1593: never unlink "sent" names through a swapped folder.
-            logger.warning("outbox.cleanup_skipped", reason="outbox folder changed")
+    handed_over = [keys for keys in (seen, sent_keys) if keys is not None]
+    try:
+        for f in files:
+            key = scan.keys[f.rel_path.name]
+            try:
+                payload = await anyio.to_thread.run_sync(
+                    _read_outbox_file,
+                    run_root / outbox_dir,
+                    f.rel_path.name,
+                    scan.dir_key,
+                    max_download_bytes,
+                )
+                if payload is None:
+                    result.skipped.append((f.rel_path.name, "changed after the scan"))
+                    logger.warning("outbox.changed_after_scan", file=str(f.rel_path))
+                    continue
+                name = neutralise_controls(f.abs_path.name)
+                caption = f"\U0001f4ce {name} ({format_bytes(len(payload))})"
+                # #1802: recorded before the wait. A delivery cancelled at its
+                # time limit still sends the file Telegram's outbox has queued;
+                # one cancelled during the read above never gets that far.
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                for keys in handed_over:
+                    keys.add(key)
+                await send_file(
+                    channel_id,
+                    thread_id,
+                    name,
+                    payload,
+                    reply_to_msg_id,
+                    caption,
+                )
+                result.sent.append(f)
+                logger.info(
+                    "outbox.sent",
+                    file=str(f.rel_path),
+                    size=f.size,
+                )
+            except Exception:  # noqa: BLE001
+                for keys in handed_over:
+                    keys.discard(key)  # still there: the next delivery retries
+                result.failed.append((f.rel_path.name, str(f.rel_path)))
+                logger.warning(
+                    "outbox.send_failed", file=str(f.rel_path), exc_info=True
+                )
+    finally:
+        # In ``finally`` so a cancelled delivery still deletes what it sent.
+        if cleanup and result.sent:
+            if _dir_key(run_root / outbox_dir) == scan.dir_key:
+                result.cleaned = cleanup_outbox(
+                    run_root, outbox_dir, result.sent, keep_folder=keep_folder
+                )
+            else:
+                # #1593: never unlink "sent" names through a swapped folder.
+                logger.warning("outbox.cleanup_skipped", reason="outbox folder changed")
 
     if result.sent:
         logger.info(

@@ -306,6 +306,28 @@ async def test_stale_resume_card_keeps_the_saved_session_in_view(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("resume", [STALE, SAVED])
+async def test_1813_pi_session_of_another_project_says_so(
+    tmp_path: Path, resume: str
+) -> None:
+    """Pi refuses a session of another folder; the card said it "may have been
+    archived or expired" (or, for the saved one, that MCP servers were slow)."""
+    _store, texts, _logs = await _failed_resume(
+        tmp_path,
+        "pi",
+        "pi exited cleanly (rc=0) but produced no events; the session may have"
+        " failed to load on resume.\nSession found in different project: /srv/x\n"
+        "Fork this session into current directory? [y/N] Aborted.",
+        ResumeToken(engine="pi", value=resume),
+    )
+    final = texts[-1]
+    assert "belongs to another project" in final
+    assert "/<that project>" in final
+    assert "archived or expired" not in final
+    assert (CLEARED_TEXT in final) is (resume == SAVED)
+
+
+@pytest.mark.anyio
 async def test_failed_resume_of_the_saved_session_keeps_its_hint(
     tmp_path: Path,
 ) -> None:

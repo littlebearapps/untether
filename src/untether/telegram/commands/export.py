@@ -24,10 +24,44 @@ logger = get_logger(__name__)
 # Store recent completed events for export
 # Keyed by (channel_id, session_id) -> (last_activity_ts, events_list, usage_dict)
 # #417: the timestamp is refreshed on every event/usage record, so "latest"
-# means most recently *active* and trimming is LRU by activity.
+# means most recently *active* and trimming is LRU by activity (_trim_sessions).
 _SessionKey = tuple[ChannelId, str]
 _SESSION_HISTORY: dict[_SessionKey, tuple[float, list[dict], dict | None]] = {}
 _MAX_SESSIONS = 20
+# #1789: past _MAX_SESSIONS each chat keeps its latest session per engine, so
+# busy chats can't push out a quiet one's. This caps those too.
+_MAX_KEPT_SESSIONS = 100
+
+
+# #1789: sessions with a live run, which are never dropped: the run's next
+# event would start a new entry without its beginning.
+_RUNNING: set[_SessionKey] = set()
+
+
+def set_session_running(
+    session_id: str, running: bool, *, channel_id: ChannelId = 0
+) -> None:
+    key: _SessionKey = (channel_id, session_id)
+    (_RUNNING.add if running else _RUNNING.discard)(key)
+
+
+def _trim_sessions() -> None:
+    excess = len(_SESSION_HISTORY) - _MAX_SESSIONS
+    if excess <= 0:
+        return
+    by_age = sorted(_SESSION_HISTORY, key=lambda k: _SESSION_HISTORY[k][0])
+    latest = {
+        (key[0], _session_engine(_SESSION_HISTORY[key][1])): key for key in by_age
+    }
+    kept = _RUNNING.union(latest.values())
+    for key in [k for k in by_age if k not in kept][:excess]:
+        del _SESSION_HISTORY[key]
+    excess = len(_SESSION_HISTORY) - _MAX_KEPT_SESSIONS
+    idle = [k for k in by_age if k in _SESSION_HISTORY and k not in _RUNNING]
+    for key in idle[: max(0, excess)]:
+        del _SESSION_HISTORY[key]
+    if len(_SESSION_HISTORY) < len(by_age):
+        logger.info("export.session.trimmed", total_sessions=len(_SESSION_HISTORY))
 
 
 def record_session_event(
@@ -39,15 +73,11 @@ def record_session_event(
     if entry is None:
         logger.debug("export.session.new", session_id=session_id, channel_id=channel_id)
         _SESSION_HISTORY[key] = (time.time(), [event], None)
+        _trim_sessions()
     else:
         _ts, events, usage = entry
         events.append(event)
         _SESSION_HISTORY[key] = (time.time(), events, usage)
-    # Trim old sessions
-    if len(_SESSION_HISTORY) > _MAX_SESSIONS:
-        oldest_key = min(_SESSION_HISTORY, key=lambda k: _SESSION_HISTORY[k][0])
-        _SESSION_HISTORY.pop(oldest_key, None)
-        logger.info("export.session.trimmed", total_sessions=len(_SESSION_HISTORY))
 
 
 def record_session_usage(
@@ -238,7 +268,10 @@ def _format_export_markdown(
                 lines.append(f"- {symbol} 🔧 {title}")
             elif kind == "note":
                 # Skip thinking blocks for brevity; keep compactions (#1739)
-                if action.get("compaction") is True:
+                # and Pi's provider retries (#1785, ids ``retry_N``).
+                if action.get("compaction") is True or str(action.get("id")).startswith(
+                    "retry_"
+                ):
                     lines.append(f"- {symbol} {title}")
             elif kind == "warning":
                 # #987: a title that already leads with ⚠️ (Codex warnings)

@@ -390,6 +390,23 @@ class HttpBotClient:
             chat_ids=sorted({c for _, c, _ in hits if c is not None})[:5],
         )
 
+    def _failure_log(
+        self, method: str, *, transient: bool
+    ) -> tuple[Callable[..., Any], dict[str, Any]]:
+        """The log level and extra fields for a failed request: ERROR, unless
+        it is ``transient`` (HTTP 5xx, network) and something makes up for it."""
+        if transient and method == "getUpdates":
+            return self._poll_failure_log()
+        if (
+            transient
+            and method == "editMessageText"
+            and current_message_kind() == "progress"
+        ):
+            # #1832: the message's next edit replaces the lost one. Edits that
+            # change approval buttons are kind "keyboard", so they stay ERROR.
+            return logger.warning, {"transient": True}
+        return logger.error, {}
+
     def _poll_failure_log(self) -> tuple[Callable[..., Any], dict[str, Any]]:
         """#1111: count a transient getUpdates failure; pick its log level.
 
@@ -561,10 +578,9 @@ class HttpBotClient:
                     self._unconfirmed_sends.pop()
             if isinstance(exc, _UNSENT_ERRORS):
                 self._note_resendable_send(method, request_payload)
-            log: Callable[..., Any] = logger.error
-            poll_fields: dict[str, Any] = {}
-            if method == "getUpdates" and isinstance(exc, httpx.TransportError):
-                log, poll_fields = self._poll_failure_log()
+            log, log_fields = self._failure_log(
+                method, transient=isinstance(exc, httpx.TransportError)
+            )
             log(
                 "telegram.network_error",
                 method=method,
@@ -575,7 +591,7 @@ class HttpBotClient:
                 message_id=message_id,
                 kind=current_message_kind(),
                 delivery_unknown=delivery_unknown,
-                **poll_fields,
+                **log_fields,
             )
             self._record_api_error(
                 method, request_payload, f"network error: {exc.__class__.__name__}"
@@ -635,10 +651,9 @@ class HttpBotClient:
                 )
                 self._note_benign_rejection(method, benign, chat_id, message_id)
             else:
-                log = logger.error
-                poll_fields = {}
-                if method == "getUpdates" and resp.status_code >= 500:
-                    log, poll_fields = self._poll_failure_log()
+                log, log_fields = self._failure_log(
+                    method, transient=resp.status_code >= 500
+                )
                 log(
                     "telegram.http_error",
                     method=method,
@@ -651,7 +666,7 @@ class HttpBotClient:
                     chat_id=chat_id,
                     message_id=message_id,
                     kind=current_message_kind(),
-                    **poll_fields,
+                    **log_fields,
                 )
             # #746 D4: record the readable Telegram description when there is
             # one (matches the envelope path), else the raw body.

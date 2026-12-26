@@ -146,9 +146,13 @@ async def handle_cancel(
         # #902: live sessions idling after their answer are not runs the user
         # can see. Close them, then carry on to the pending /at and /loop
         # cancel below (the /at confirmation says "Cancel with /cancel"), and
-        # always reply. Any real work in scope keeps the behaviour below.
+        # always reply. With real work in scope they are left alone and don't
+        # count towards it (#1767).
         idle_closed = 0
-        if matches and all(running_task_is_idle_after_result(t) for _, t in matches):
+        working = [m for m in matches if not running_task_is_idle_after_result(m[1])]
+        if working:
+            matches = working
+        elif matches:
             claimed = [
                 (ref, t) for ref, t in matches if _claim_cancel(chat_id, ref.message_id)
             ]

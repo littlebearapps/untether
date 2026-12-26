@@ -3610,15 +3610,15 @@ async def inject_when_idle(
         if cancel is not None and cancel.cancelled:
             return False
         state = _live(session_id)
-        if state is None or not _accepting(state):
-            return False
+        if state is None or not _accepting(state) or state.steer_closed:
+            return False  # #1765: also once a /cancel is stopping the run
         if (
             not _expire_stale_start(state)
             and _is_idle(state)
             and not _reader_held(state)
         ):
             async with state.lock:
-                if not _accepting(state):
+                if not _accepting(state) or state.steer_closed:
                     return False
                 if _is_idle(state) and not _reader_held(state):
                     if await _trust_drift(state) is not None:

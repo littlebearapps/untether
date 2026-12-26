@@ -425,7 +425,7 @@ The stall watchdog monitors engine subprocesses for periods of inactivity (no JS
 | Normal (thinking/generation) | 5 min | Model is generating a response |
 | Local tool running (Bash, Read, etc.) | 10 min | Long test suite or build |
 | MCP tool running | 15 min | External API call (Cloudflare, GitHub, web search) |
-| Child processes / subagents running | 15 min (`subagent_timeout`) | `⏳ Waiting for child processes (…)` or `⏳ Child processes idle (…)` |
+| Child processes / subagents running | 15 min (`subagent_timeout`) | `⏳ Waiting for child processes (…)` or `⏳ Child processes idle (…)`. On Claude Code, MCP servers aren't counted, and a running command is named instead: `⏳ Bash command still running (15 min)` |
 | Engine process stopped (`kill -STOP`, state `T`) or blocked on I/O (state `D`) | 5 min (10 min while a tool runs) | `⏳ Engine process is stopped (N min) — something on the host paused it` or `⏳ Engine process is waiting on disk or network (N min)` (the state letter is in the logs, [#1439](https://github.com/littlebearapps/untether/issues/1439)) |
 | Pending user approval / question | 10 min, then every 30 min | `⏳ Waiting for your approval to use Write (N min) — tap Approve or Deny above. The session is paused, not stuck.` |
 
@@ -434,6 +434,8 @@ The pending-approval reminder names what it's waiting for: a question reads "⏳
 While Antigravity holds its answer for a background command, the stall warning is replaced by a `⏳ Antigravity is waiting for 1 background task …` line and the run isn't auto-cancelled; see [Antigravity seems stuck after answering](#antigravity-seems-stuck-after-answering).
 
 For Codex, OpenCode and Pi, a child process only earns the 15 min threshold while the process tree is using CPU: Codex's npm wrapper and OpenCode's MCP servers are always there, so an idle engine falls back to 5 min ([#953](https://github.com/littlebearapps/untether/issues/953)).
+
+A stall warning is removed within about 30 seconds of the run doing something again, and when the run ends ([#1779](https://github.com/littlebearapps/untether/issues/1779)).
 
 **If the warning says "Engine process is stopped"**, the engine process itself has been suspended — for example by `kill -STOP` or a debugger — and won't produce anything until it is resumed. Resume it with `kill -CONT <pid>` or `/cancel` the run. A stopped engine never gets the longer child-process threshold. **"Engine process is waiting on disk or network"** means it is waiting on the disk or a network filesystem.
 
@@ -701,6 +703,8 @@ Since v0.36.0 `/browse` only works in a chat bound to a project (`chat_id` under
 **Symptoms:** You send a follow-up (or voice note) and it shows a `queued` notice instead of running immediately.
 
 A follow-up waits for the current Claude turn to finish; it isn't mixed into a turn that's still running. Since v0.36.0, if the session is still open (for example, background tasks are running after the reply), the message goes into **that same session** as soon as the turn ends, usually within seconds, even while the background tasks keep going ([#776](https://github.com/littlebearapps/untether/issues/776), [#647](https://github.com/littlebearapps/untether/issues/647)). If the session is sitting idle between turns, the message goes in straight away and its card shows no queued note ([#1154](https://github.com/littlebearapps/untether/issues/1154)); when it has to wait behind a turn that hasn't started yet, the notice reads `⏳ Queued — sent as soon as Claude's current turn ends (background tasks keep running).` ([#781](https://github.com/littlebearapps/untether/issues/781)). With `[watchdog] live_sessions = false` the follow-up really does wait for the background work, and the notice says `⏳ Queued behind the previous run's N background task(s) — starts when they finish …` instead. If you see `⚠️ The session ended before this message ran — please send it again`, the session closed before your message started; resend it. If a queue is genuinely stuck, `/cancel` and resend.
+
+Editing a queued message has no effect: the text you first sent still runs. Cancel it from its queued card and send a new one ([#1784](https://github.com/littlebearapps/untether/issues/1784)).
 
 Codex on the app-server transport and Antigravity with `[antigravity] live_sessions = true` keep their session open between messages too, so a follow-up sent while they're idle goes straight in. To mix a message into a turn that's still running, use `/steer` (see [Steer follow-ups](steer-follow-ups.md)). A message that names a session id (a typed or quoted resume line) last run from another chat or topic always queues, with a notice, and runs as its own resume once that session's process has closed ([#1591](https://github.com/littlebearapps/untether/issues/1591)).
 
@@ -1032,6 +1036,7 @@ Loop mode (`/config → 🔁 Loop mode`) decides whether Claude can schedule rep
 | `⏰ Loop finished — it reached its limit of 20 runs`, or the loop stopped after 20 iterations | Hit the iteration cap (`[loop] max_iterations`, 20 by default). The notice is new in v0.36.1; earlier versions stopped silently ([#1004](https://github.com/littlebearapps/untether/issues/1004)) | Restart the loop with a fresh `/loop`, or raise `max_iterations` in `untether.toml` |
 | `⏰ Self-paced wake-up limit reached` and the session closed | A chain of self-paced wake-ups (`ScheduleWakeup`, a dynamic `/loop`) hit `[loop] max_iterations` in a row, in either Loop mode | Send a message to carry on (it resets the count), or raise `max_iterations` |
 | A loop fired inside an open session, ignored the caps, or came back after a resume | Untether older than v0.36.0, or `[loop] own_schedule = false`: Claude Code's own scheduler ran the task | Upgrade and leave `own_schedule` at its default (`true`); `/new` starts a session that can't bring the old task back |
+| Each loop run comes twice, once as `⏰ /loop · iter` and once as `⏰ Scheduled wake-up` | `[loop] own_schedule = false`, and the session had closed: Untether and Claude Code both run the job (a known limit, [#1773](https://github.com/littlebearapps/untether/issues/1773)) | Set `own_schedule = true`, then `/new` |
 | `⏰ Loop finished — it reached its time limit of 4 hours` or `… it expired 7 days after it was created` | Hit the wall-clock cap (`max_total_duration_hours`, 4 h) or the expiry (`expiry_days`, 7) | Restart the loop with a fresh `/loop` |
 | `⏰ Scheduled run cancelled — …` | A one-off run Claude scheduled was dropped at a `[loop]` cap before it ran | Ask Claude to schedule it again, or use `/at <delay> <prompt>` |
 | Loop fire refused with `🛑 Daily budget reached` | **Stop at limit** is on and the daily budget is spent | Raise `[cost_budget] max_cost_per_day` in `untether.toml`, or wait for the daily reset |

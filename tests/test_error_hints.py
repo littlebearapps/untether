@@ -797,3 +797,48 @@ def test_claude_logged_out_hint_without_a_hostname(monkeypatch) -> None:
 )
 def test_1718_plain_provider_errors(raw: str, pattern: str) -> None:
     assert get_error_hint(raw) == _hint_for(pattern)
+
+
+# --- #1783: plan limits, empty accounts and lost connections -----------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "pattern"),
+    [
+        ("The usage limit has been reached", "usage limit"),
+        (
+            "You have hit your ChatGPT usage limit (pro plan). Try again in ~120 min.",
+            "usage limit",
+        ),
+        ("Usage limit reached. It will reset in 2 hours", "usage limit"),
+        ("5 hour usage limit reached. It will reset in 2 hours", "usage limit"),
+        # Waiting a minute doesn't help, so it outranks the plain 429 hint.
+        ("429 Too Many Requests: The usage limit has been reached", "usage limit"),
+        ("402 Insufficient Balance", "insufficient balance"),
+        ("TypeError: fetch failed", "fetch failed"),
+        ('529: {"message":"Overloaded","type":"error"}', '"overloaded"'),
+        ("503 The model is overloaded", "is overloaded"),
+        ("Provider is overloaded", "is overloaded"),
+        (
+            "The response was blocked by the provider's content filter",
+            "content filter",
+        ),
+        ("403 Forbidden", "403 forbidden"),
+        ("Internal Server Error", "internal server error"),
+        (
+            "Your credit balance is too low to access the API",
+            "credit balance is too low",
+        ),
+        # The hints that were there first still win.
+        ("You've hit your limit for the usage limit window", "hit your limit"),
+        (
+            "Your AI credits balance is too low",
+            "ai credits balance is too low",
+        ),
+        ("You exceeded your current quota", "exceeded your current quota"),
+        ("fetch failed: connection refused", "connection refused"),
+        ("429 rate limit exceeded", "rate limit"),
+    ],
+)
+def test_1783_limit_balance_and_connection(raw: str, pattern: str) -> None:
+    assert get_error_hint(raw) == _hint_for(pattern)

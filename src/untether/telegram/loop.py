@@ -74,6 +74,7 @@ from .commands.parse import addressed_to_other_bot, is_cancel_command, parse_dot
 from .commands.reply import make_reply
 from .commands.topics import _close_dropped_card
 from .context import (
+    _format_context,
     _merge_topic_context,
     _usage_ctx_set,
     _usage_topic,
@@ -4183,6 +4184,52 @@ async def run_main_loop(
                 except DirectiveError as exc:
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return
+                if (
+                    not resolved.prompt.strip()
+                    and resolved.resume_token is None
+                    and not pending.forwards
+                    and (
+                        not (
+                            msg.reply_quote_text
+                            or msg.reply_reference_text
+                            or msg.reply_to_text
+                        )
+                        or _reply_targets_running_progress(
+                            state.running_tasks, msg.chat_id, msg.reply_to_message_id
+                        )
+                    )
+                ):
+                    # #1810: one tap in the command menu sends a bare
+                    # `/<project>`; it used to run with the prompt "continue".
+                    logger.info(
+                        "prompt.directive_only",
+                        chat_id=msg.chat_id,
+                        user_msg_id=msg.message_id,
+                    )
+                    text = pending.text.strip()
+                    if not text:  # a voice note without speech
+                        await reply(
+                            text="Nothing was started: the message had no text."
+                        )
+                        return
+                    # In a topic it still binds the topic, and now says so.
+                    bound = await _maybe_update_topic_context(
+                        cfg=cfg,
+                        msg=msg,
+                        topic_store=state.topic_store,
+                        topic_key=pending.topic_key,
+                        context=resolved.context,
+                        context_source=resolved.context_source,
+                        ran=False,
+                    )
+                    project = _format_context(cfg.runtime, resolved.context)
+                    await reply(
+                        text=(f"This topic now uses {project}. " if bound else "")
+                        + f"Nothing was started: there's no message after {text}."
+                        f" Add what you want done, for example: {text} fix the"
+                        " failing tests"
+                    )
+                    return
                 if pending.is_voice_transcribed:
                     # replace(), so leaves_chat_context comes along (#1755).
                     resolved = replace(
@@ -4437,7 +4484,8 @@ async def run_main_loop(
                     shown = _load_footer_settings().show_info_line
                 if shown:
                     return None
-                return cfg.runtime.format_context_line(ran_in) or ""
+                line = cfg.runtime.format_context_line(ran_in)
+                return f"\N{LABEL} {line}" if line else ""
 
             async def route_message(msg: TelegramIncomingMessage) -> None:
                 if thread_filter_for(msg) is not None:

@@ -713,7 +713,8 @@ def test_871_verbose_command_line_fenced() -> None:
                 id=str(i),
                 kind="command",
                 title=title,
-                detail={"name": "Bash", "input": {"command": title}},
+                # Longer than the title, or there is no detail line (#1814).
+                detail={"name": "Bash", "input": {"command": f"{title} -v"}},
             ),
             phase="completed",
             ok=True,
@@ -736,9 +737,10 @@ def test_871_verbose_command_line_fenced() -> None:
     text, entities = render_markdown(assemble_markdown_parts(parts))
     body = text.splitlines()[1:]
     assert "✓ echo `date`" in body
-    assert "echo `date`" in body
+    assert "echo `date` -v" in body
     assert "✓ git status" in body
-    assert _code_texts(text, entities).count("echo `date`") == 2
+    codes = _code_texts(text, entities)
+    assert codes.count("echo `date`") == codes.count("echo `date` -v") == 1
 
 
 def test_871_verbose_line_with_double_backticks_stays_inline() -> None:

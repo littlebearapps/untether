@@ -29,7 +29,7 @@ When the delay expires, the prompt runs as a normal agent session. Send `/cancel
     Pending `/at` delays are held in memory. They are lost if Untether restarts. For persistent scheduled tasks, use [cron triggers](#cron-triggers) instead.
 
 !!! note "Engine and project frozen at schedule time"
-    When you run `/at`, Untether snapshots the engine and project that a plain message in that chat (or forum topic) would use at that moment: the topic's or chat's `/agent` default first, then the default of the project bound with `/ctx` (or the chat's project), then the global default ([#950](https://github.com/littlebearapps/untether/issues/950)). That snapshot is what fires when the delay expires — changing `/agent`, `/ctx`, or `/planmode` afterwards does **not** affect already-scheduled delays. Cancel with `/cancel` and re-schedule if you change your mind. ([#362](https://github.com/littlebearapps/untether/issues/362))
+    When you run `/at`, Untether snapshots the engine and project that a plain message in that chat (or forum topic) would use at that moment: the topic's or chat's `/agent` default first, then the default of the project bound with `/ctx` (or the chat's project), then the global default ([#950](https://github.com/littlebearapps/untether/issues/950)). That snapshot is what fires when the delay expires — changing `/agent`, `/ctx`, or `/planmode` afterwards does **not** affect already-scheduled delays. A directive at the start of the prompt wins, as in a plain message: `/at 30m /happy-gadgets run the tests` runs in that project, and `/<engine>` and `@<branch>` work too ([#1811](https://github.com/littlebearapps/untether/issues/1811)). Cancel with `/cancel` and re-schedule if you change your mind. ([#362](https://github.com/littlebearapps/untether/issues/362))
 
 ## Loop mode
 
@@ -52,7 +52,7 @@ A schedule that can never fire (such as `0 9 31 2 *`, 31 February) is refused st
 
 Only runs you start from the chat can schedule. A Claude run started by a cron or webhook can't, even with Loop mode on: its `CronCreate` is declined, Claude is told that unattended runs can't schedule, and no wake-up is registered as an Untether loop ([#1576](https://github.com/littlebearapps/untether/issues/1576)). Put a recurring job in a [cron trigger](#cron-triggers) instead.
 
-To switch this off, set `[loop] own_schedule = false`: Untether then only observes Claude's schedule (the behaviour before v0.36.0), and a Claude-side job can fire uncapped while the session is open.
+To switch this off, set `[loop] own_schedule = false`: Untether then only observes Claude's schedule (the behaviour before v0.36.0), and a Claude-side job can fire uncapped while the session is open. Untether runs the job itself only once that session has closed. **Known limits:** after that, a job can still run twice. Untether's run resumes the session, and Claude Code then restores its own copy of the job and runs it too. A run can also be missed: Claude Code fires a recurring job a little late, and if the session closes in between, that run is skipped and the next one goes ahead as usual. To avoid both, leave `own_schedule` at `true` ([#1773](https://github.com/littlebearapps/untether/issues/1773)).
 
 ### Runaway-safety caps
 

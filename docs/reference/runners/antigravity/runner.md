@@ -1093,7 +1093,8 @@ for anything else, it would be counted too.
 ## `/export`
 
 `/export` works in an Antigravity chat as it does for every engine: it renders what Untether itself saw of the
-session (the commands, file changes and answers), kept in memory for the 20 most recently active sessions. Its
+session (the commands, file changes and answers), kept in memory for the 20 most recently active sessions, plus
+each chat's latest one per engine and any still running ([#1789](https://github.com/littlebearapps/untether/issues/1789)). Its
 `Model:` line is the model the chat set (`--model`, which agy echoes as `init.model`). With none set, agy names no
 model in its stream, so the export has no `Model:` line ([#1058](https://github.com/littlebearapps/untether/issues/1058), [#1410](https://github.com/littlebearapps/untether/issues/1410)).
 Its `**Usage:**` line labels each figure's scope: the duration is the last run's, the tokens are agy's running

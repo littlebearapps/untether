@@ -301,7 +301,8 @@ class _CodexLive:
         return live if live is not None else self._cas().STEER_BACKEND.get(session_id)
 
     def is_accepting(self, session_id: str) -> bool:
-        return bool(self._cas()._accepting(self._live(session_id)))
+        live = self._live(session_id)
+        return bool(self._cas()._accepting(live)) and not live.steer_closed
 
     def idle_count(self) -> int:
         cas = self._cas()

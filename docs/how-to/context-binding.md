@@ -75,7 +75,7 @@ When Untether receives a message, it resolves context using the first match from
 4. **`default_project`** — configured in your `untether.toml`
 5. **Startup directory** — the working directory when Untether started
 
-The first match wins. A topic binding always takes priority over a chat-level binding, which takes priority over the chat's project and then the global default. A reply to a message carrying a `dir:` line, or a `/<project>` / `@branch` directive at the start of a message, overrides all of these for that one message (see [Context resolution](../reference/context-resolution.md)).
+The first match wins. A topic binding always takes priority over a chat-level binding, which takes priority over the chat's project and then the global default. A reply to a message whose `🏷` line has a `dir:` part, or a `/<project>` / `@branch` directive at the start of a message, overrides all of these for that one message (see [Context resolution](../reference/context-resolution.md)).
 
 ## Related
 
