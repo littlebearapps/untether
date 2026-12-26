@@ -39,7 +39,13 @@ from .interactive.questions import (
     get_question_option_buttons,
 )
 from .logging import get_logger
-from .markdown import HARD_BREAK, fit_request, hard_breaks
+from .markdown import (
+    HARD_BREAK,
+    fit_request,
+    hard_breaks,
+    literal_markdown,
+    title_markdown,
+)
 from .transport import (
     MessageId,
     MessageRef,
@@ -242,7 +248,7 @@ class OrphanApprovalSurface:
         self._entries[request_id] = _Entry(
             request_id=request_id,
             action_id=_opt_str(str(getattr(action, "id", "") or "")),
-            title=str(getattr(action, "title", "") or ""),
+            title=title_markdown(action),
             buttons=rows,
             tool_name=_opt_str(detail.get("tool_name")),
             agent_id=_opt_str(detail.get("agent_id")),
@@ -270,7 +276,7 @@ class OrphanApprovalSurface:
             detail.get("tool_name")
         )
         if action is not None and str(getattr(action, "title", "") or "").strip():
-            title = str(action.title)
+            title = title_markdown(action)
         elif getattr(snap, "kind", "") in ("outline_hold", "synthetic"):
             title = "Plan approval"
         else:
@@ -382,7 +388,7 @@ class OrphanApprovalSurface:
             logger.debug("approval_surface.label_failed", exc_info=True)
         if (flow := get_ask_question_flow_by_id(entry.request_id)) is not None:
             # A re-post shows the question being asked now, not the first one.
-            entry.title = format_question_message(flow)
+            entry.title = literal_markdown(format_question_message(flow))
             entry.buttons = get_question_option_buttons(flow)
         title, cut = fit_request(entry.title, _TITLE_UNITS)
         buttons = without_approval(entry.buttons) if cut else entry.buttons

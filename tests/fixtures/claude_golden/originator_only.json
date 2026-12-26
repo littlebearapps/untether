@@ -635,6 +635,7 @@
         ]
        },
        "line_breaks": true,
+       "literal_title": true,
        "request_id": "req-ask-1",
        "request_type": "CanUseTool",
        "tool_name": "AskUserQuestion"

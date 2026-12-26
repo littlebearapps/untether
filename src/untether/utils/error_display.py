@@ -114,40 +114,37 @@ def redact_error_secrets(text: str) -> str:
     return redact_secrets(redact_url_secrets(text), marker=_SECRET_MARKER)
 
 
-# #1816: Markdown that hides a secret from the patterns: between its name and
-# its value (``**token:** x``, ``API\_KEY=x``), then anywhere in the name.
+# #1816: Markdown that hides a secret from the patterns, between its name and
+# its value: ``**token:** x``, ``API\_KEY=x``. Each run is tried once, from its
+# start, so a long one stays linear.
 _SEPARATOR_MARKUP_RE = re.compile(
-    r"[*`~_]+(?=\s*[:=])|(?<=[:=])[*`~_]+(?=\s)|\\(?=[!-/:-@\[-`{-~])"
+    r"(?<![*`~_])[*`~_]++(?=\s*+[:=])|(?<=[:=])[*`~_]++(?=\s)"
+    r"|\\(?=[!-/:-@\[-`{-~])"
 )
-_LONG_TOKEN_RE = re.compile(r"\S{16,}")
-
-
 # ``markdown.visible_controls`` writes a zero-width space as ``\u200b``.
 _SHOWN_CONTROL_RE = re.compile(r"\\u[0-9a-f]{4}")
+# The rest of a key that markup cut in two, once its first half is masked.
+_REST_OF_KEY_RE = re.compile(r"(\[secret\]|\[REDACTED\])[*`~\\\u200b]++(?=\w)\S++")
 
 
 def _without_markup(text: str) -> str:
-    text = _SEPARATOR_MARKUP_RE.sub("", _SHOWN_CONTROL_RE.sub("", text))
     return "".join(
         ch for ch in text if ch not in "*`~\\" and unicodedata.category(ch) != "Cf"
     )
 
 
 def redact_marked_up_secrets(text: str) -> str:
-    """``redact_error_secrets`` for free text that may hold Markdown. The
-    markup goes before the mask, not after: masked first, ``**token:** x``
-    reads ``**token:[secret] x``, and a key with a ``*`` in it is masked only up
-    to there. It is dropped only when a secret was behind it."""
+    """``redact_error_secrets`` for free text that may hold Markdown: a value
+    masked in any reading stays masked. First with the markup in place, where
+    it still ends a word (``x`password: y```), then with it gone, where it may
+    have split a name or a key (``pass**word**: y``). The markup is dropped only
+    when a secret was behind it."""
     masked = redact_error_secrets(text)
-    found = redact_error_secrets(_without_markup(text))
-    if found == _without_markup(masked):
-        return masked
-    names = redact_error_secrets(_SEPARATOR_MARKUP_RE.sub("", text))
-    if found != _without_markup(names):
-        # Taking markup out can also join a key to the word before it, where
-        # the patterns miss it: with the two readings apart, no long run stays.
-        found = _LONG_TOKEN_RE.sub(_SECRET_MARKER, found)
-    return found
+    bare = _SEPARATOR_MARKUP_RE.sub("", _SHOWN_CONTROL_RE.sub("\u200b", text))
+    bare = _REST_OF_KEY_RE.sub(r"\1", redact_error_secrets(bare))
+    found = redact_error_secrets(_without_markup(bare))
+    plain = _SEPARATOR_MARKUP_RE.sub("", _SHOWN_CONTROL_RE.sub("\u200b", masked))
+    return masked if found == _without_markup(plain) else found
 
 
 # #1151: an engine's own error text (OpenCode ``error`` event, Codex

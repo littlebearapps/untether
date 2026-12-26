@@ -129,3 +129,54 @@ def test_strips_inline_token_assignment() -> None:
 )
 def test_1740_only_our_own_docs_paths_are_kept(text: str, expected: str) -> None:
     assert user_safe_error(text, fallback="x") == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x`password: hunter2`",
+        "user\u200bpassword: hunter2",
+        "user\\u200bpassword: hunter2",
+        "**token:** hunter2",
+        "pass**word**: hunter2",
+        "a~~password~~: hunter2",
+        "API\\_KEY=hunter2",
+        "sk-ant-api03-" + "a1B2" * 5 + "*hunter2" + "a1B2" * 5 + "*",
+        "sk-*ant-api03-hunter2" + "a1B2" * 5 + "*",
+        "x`sk-ant-api03-hunter2" + "a1B2" * 5 + "`",
+    ],
+)
+def test_1816_a_value_masked_in_any_reading_stays_masked(text: str) -> None:
+    from untether.utils.error_display import redact_marked_up_secrets
+
+    shown = redact_marked_up_secrets(f"see {text} now")
+    assert "hunter2" not in shown and "a1B2" not in shown
+    assert "[secret]" in shown
+    assert shown.startswith("see ") and shown.endswith(" now")
+    assert redact_marked_up_secrets(shown) == shown
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "use `Bash(rm *)` in **my_file** and _this_ one: ok",
+        "a ~~struck~~ path C:\\\\tmp and __init__.py = fine",
+        "family \U0001f468\u200d\U0001f469 here",
+    ],
+)
+def test_1816_ordinary_markup_is_left_alone(text: str) -> None:
+    from untether.utils.error_display import redact_marked_up_secrets
+
+    assert redact_marked_up_secrets(text) == text
+
+
+@pytest.mark.parametrize("unit", ["_", "*", "* ", "`a`", ":_", "\\_", "[secret]*"])
+def test_1816_masking_long_markup_is_linear(unit: str) -> None:
+    """20,000 underscores took 37 seconds: every start tried every length."""
+    import time
+
+    from untether.utils.error_display import redact_marked_up_secrets
+
+    started = time.monotonic()
+    redact_marked_up_secrets(unit * 20000)
+    assert time.monotonic() - started < 5

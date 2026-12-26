@@ -10464,6 +10464,7 @@ def _translate_claude_event_base(
             }
             if ask_question:
                 detail["ask_question"] = ask_question
+                detail["literal_title"] = True
             detail["line_breaks"] = True  # #1816: e.g. the reason on its own line
             if ask_flow_created:
                 detail["ask_flow"] = True

@@ -48,6 +48,7 @@ from .markdown import (
     first_line,
     format_meta_line,
     render_event_cli,
+    title_markdown,
 )
 from .model import (
     TURN_COMPLETE_MARKER,
@@ -4973,7 +4974,7 @@ class ProgressEdits:
         from .telegram.render import markdown_to_plain
 
         # Sent as plain text; masked as sent, and before any cut.
-        title = redact_marked_up_secrets(markdown_to_plain(match.title or ""))
+        title = redact_marked_up_secrets(markdown_to_plain(title_markdown(match)))
         title = _ASK_TITLE_PREFIX_RE.sub("", _trim_line(title, 400))
         text = _trim_line(title, 80)
         if not text:
@@ -5681,7 +5682,7 @@ class ProgressEdits:
             title, detail = shown.action.title or "", shown.action.detail
             if detail.get("ask_question"):
                 base = question_notify_text(self.tracker.engine)
-                name = _ASK_TITLE_PREFIX_RE.sub("", title)
+                name = _ASK_TITLE_PREFIX_RE.sub("", title_markdown(shown.action))
             else:
                 name = first_line(title).partition(" - ")[2]
                 if name.startswith("tool: "):

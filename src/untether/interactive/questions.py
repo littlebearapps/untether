@@ -19,8 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from ..background_status import escape_markdown
-from ..markdown import utf16_len, visible_controls
+from ..markdown import literal_markdown, utf16_len, visible_controls
 from .registry import (
     _REQUEST_TO_INPUT,
     _REQUEST_TO_SESSION,
@@ -410,27 +409,11 @@ def option_label(opt: Any, index: int) -> str:
     return opt.get("label", f"Option {index + 1}")
 
 
-_LINE_START_RE = re.compile(r"(?m)^(?:([-+=])|(\d+)([.)]))")
-
-
-def _as_markdown(text: str) -> str:
-    """*text* so that Markdown shows it as written (#1816): a fence line or a
-    link definition would vanish from the card, and a list be renumbered."""
-    lines = []
-    # "\\://": the URL is linked once the escapes are gone, not with them in it.
-    for line in escape_markdown(text).replace("://", "\\://").split("\n"):
-        body = line.lstrip(" \t")
-        body = _LINE_START_RE.sub(
-            lambda m: f"\\{m[1]}" if m[1] else f"{m[2]}\\{m[3]}", body
-        )
-        # Not spaces: four of them would start a code block.
-        lines.append("\u00a0" * (len(line) - len(line.lstrip(" \t"))) + body)
-    return "\n".join(lines)
-
-
 def _question_card_units(text: str) -> int:
     # Conservative for both the Markdown and HTML paths, astral symbols too.
-    return max(utf16_len(html.escape(text, quote=False)), utf16_len(_as_markdown(text)))
+    return max(
+        utf16_len(html.escape(text, quote=False)), utf16_len(literal_markdown(text))
+    )
 
 
 def _clip_question_card(text: str, budget: int) -> str:
@@ -501,9 +484,10 @@ def format_question_message(
       (#713 — same class as the #199 fix in ``commands/auth.py``).
     * the default, ``escape_html=False`` — the caller stores the string as a
       progress action title (``advance_ask_action_model``, #709), which is
-      rendered via ``render_markdown``. It is escaped as Markdown, not HTML
-      (that would show a literal ``&lt;svg&gt;``), so that no part of the
-      question can disappear from the card (#1816).
+      rendered via ``render_markdown``. It stays as written, so that whatever
+      masks a title (``/export``, a finished row, a notice) reads the real
+      text; ``detail["literal_title"]`` has the card escape it when it is
+      drawn (``markdown.literal_markdown``, #1816).
 
     Only the agent's text is escaped; the bot-authored ``❓ Question N of M:``
     prefix contains no HTML-special characters. ``quote=False`` because
@@ -511,11 +495,8 @@ def format_question_message(
     surface a literal ``&quot;`` for a merely quoted question.
     """
     prefix, question_text, _cut = _question_parts(flow)
-    question_text = (
-        html.escape(question_text, quote=False)
-        if escape_html
-        else _as_markdown(question_text)
-    )
+    if escape_html:
+        question_text = html.escape(question_text, quote=False)
     return prefix + question_text
 
 

@@ -58,6 +58,39 @@ def cut_utf16(text: str, units: int) -> str:
     return head.decode("utf-16-le", "ignore")
 
 
+_MD_SPECIAL = frozenset("\\`*_[]()~|<>#!&")
+
+
+def escape_markdown(text: str) -> str:
+    return "".join(f"\\{ch}" if ch in _MD_SPECIAL else ch for ch in text)
+
+
+_LINE_START_RE = re.compile(r"(?m)^(?:([-+=])|(\d+)([.)]))")
+
+
+def literal_markdown(text: str) -> str:
+    """*text* so that Markdown shows it as written (#1816): a fence line or a
+    link definition would vanish from the card, and a list be renumbered."""
+    lines = []
+    # "\\://": the URL is linked once the escapes are gone, not with them in it.
+    for line in escape_markdown(text).replace("://", "\\://").split("\n"):
+        body = line.lstrip(" \t")
+        body = _LINE_START_RE.sub(
+            lambda m: f"\\{m[1]}" if m[1] else f"{m[2]}\\{m[3]}", body
+        )
+        # Not spaces: four of them would start a code block.
+        lines.append("\u00a0" * (len(line) - len(line.lstrip(" \t"))) + body)
+    return "\n".join(lines)
+
+
+def title_markdown(action: Action) -> str:
+    """An action's title as Markdown. A question's is the agent's own text
+    (``literal_title``), shown as written."""
+    title = str(action.title or "")
+    literal = (action.detail or {}).get("literal_title") is True
+    return literal_markdown(title) if literal else title
+
+
 def first_line(text: str) -> str:
     return text.partition("\n")[0].rstrip()
 
@@ -345,9 +378,10 @@ def format_action_title(action: Action, *, command_width: int | None) -> str:
     if kind in {"note", "warning"}:
         # Multi-line titles (e.g. plan outlines) are intentionally long;
         # don't truncate them — the body trim (3500 chars) handles overflow.
-        if "\n" in title:
-            return title
-        return shorten(title, command_width)
+        if "\n" not in title:
+            title = shorten(title, command_width)
+        # Escaped last: masked and shortened as plain text.
+        return title_markdown(replace(action, title=title))
     return shorten(title, command_width)
 
 
