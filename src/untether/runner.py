@@ -727,6 +727,12 @@ class JsonlStreamState:
     # pauses while an answer is delivered), so nothing holds the fd. Only a
     # runner that reads ahead of its consumer (Codex exec) sets it.
     stdout_eof: bool = False
+    # #1746: such a reader has stopped at its memory limit until the consumer
+    # catches up, so lines may be waiting in the pipe although nothing is read.
+    stdout_paused: bool = False
+    # #1746: the process can start another turn by itself and has no native
+    # close (Codex exec with a goal), so a cancel has to stop it at once.
+    starts_own_turns: bool = False
     event_count: int = 0
     recent_events: deque[tuple[float, str]] = field(
         default_factory=lambda: deque(maxlen=10)
@@ -2040,7 +2046,7 @@ class JsonlSubprocessRunner(BaseRunner):
             # is only slow to get to it.
             if reader_done.is_set() or stream.stdout_eof:
                 return
-        if not stream.did_emit_completed:
+        if not stream.did_emit_completed and not stream.stdout_paused:
             # Reader still blocked — pipes likely held open by orphan children.
             logger.warning(
                 "subprocess.died_without_completion",
@@ -2072,11 +2078,15 @@ class JsonlSubprocessRunner(BaseRunner):
         # "stop at the first result" protection no longer applies. Once the
         # process is gone, give the reader a short drain for the final lines,
         # then close our read end so a grandchild holding the inherited stdout
-        # fd can't block it.
-        with anyio.move_on_after(self._POST_EXIT_DRAIN_SECONDS):
-            await reader_done.wait()
-        if reader_done.is_set() or stream.stdout_eof:
-            return
+        # fd can't block it. A paused reader gets a full drain once it reads on.
+        paused = True
+        while paused:
+            paused = stream.stdout_paused
+            with anyio.move_on_after(self._POST_EXIT_DRAIN_SECONDS):
+                await reader_done.wait()
+            if reader_done.is_set() or stream.stdout_eof:
+                return
+            paused = paused or stream.stdout_paused
         stream.stdout_held_after_exit = True
         logger.warning("subprocess.stdout_held_after_exit", pid=pid)
         stdout = getattr(proc, "stdout", None)

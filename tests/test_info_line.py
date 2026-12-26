@@ -508,6 +508,72 @@ async def test_shown_routing_is_unchanged(
     assert any("unknown project" in c["message"].text for c in transport.send_calls)
 
 
+@pytest.mark.parametrize("shown", [True, False])
+async def test_1828_reply_to_a_part_that_quotes_a_whole_footer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shown: bool
+) -> None:
+    """The quoted project was ignored but the quoted session wasn't: the reply
+    resumed another project's session in the chat's own folder."""
+    _footer(monkeypatch, show_info_line=shown)
+    runner, _ = await _reply_to_answer(
+        tmp_path, f"🏷 dir: other | gpt\n\n{RESUME_LINE}\n\nThe rest of part one."
+    )
+    assert runner.folders == [tmp_path / "mine"]
+    assert runner.calls[0][1] == ResumeToken(engine="codex", value="mine-session")
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("shown", [True, False])
+@pytest.mark.parametrize("end", ["final", "error", "cancel"])
+async def test_1828_reply_finds_the_session_in_every_engines_footer(
+    monkeypatch: pytest.MonkeyPatch, engine: str, shown: bool, end: str
+) -> None:
+    """Each engine's own resume line on its cards, below an answer that quotes
+    another engine's footer."""
+    from untether.router import AutoRouter, RunnerEntry
+    from untether.runners.antigravity import AntigravityRunner
+    from untether.runners.claude import ClaudeRunner
+    from untether.runners.codex import CodexRunner
+    from untether.runners.opencode import OpenCodeRunner
+    from untether.runners.pi import PiRunner
+
+    real: dict[str, Any] = {
+        "claude": ClaudeRunner(claude_cmd="claude"),
+        "codex": CodexRunner(codex_cmd="codex", extra_args=[]),
+        "opencode": OpenCodeRunner(opencode_cmd="opencode"),
+        "pi": PiRunner(extra_args=[], model=None, provider=None),
+        "antigravity": AntigravityRunner(),
+    }
+    router = AutoRouter(
+        entries=[RunnerEntry(engine=key, runner=r) for key, r in real.items()],
+        default_engine="claude",
+    )
+    own = ResumeToken(
+        engine=engine,
+        value="ses_4f2a9c1b7"
+        if engine == "opencode"
+        else "8b2d2b30-abcd-4234-9678-deadbeef0000",
+    )
+    other = "codex" if engine == "claude" else "claude"
+    quoted = real[other].format_resume(
+        ResumeToken(engine=other, value="11111111-abcd-4234-9678-deadbeef0000")
+    )
+    answer = f"🏷 dir: other | gpt\n\n↩️ {quoted}\n\nThat was the card."
+    step: ScriptStep = {
+        "final": Return(answer=answer, usage={"total_cost_usd": 0.5}),
+        "error": ErrorReturn(error="boom", answer=answer),
+        "cancel": Wait(anyio.Event()),
+    }[end]
+    runner = _script(engine, step)
+    monkeypatch.setattr(
+        runner, "format_resume", lambda _t: real[engine].format_resume(own)
+    )
+    _footer(monkeypatch, show_info_line=shown)
+    messages = await _run(runner, cancel=end == "cancel")
+    marker = "cancelled" if end == "cancel" else "That was the card."
+    assert router.resolve_resume("and now?", _last(messages, marker)) == own
+
+
 YAML = "name: demo\ndir: dist\ntarget: es2022"
 
 

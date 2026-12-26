@@ -617,9 +617,9 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
     if server:
         return f"→ {_mask(str(server))}:{_mask(str(tool))}"
 
-    # Fallback: show first short string arg
+    # Fallback: show first short string arg (a patch or script isn't one line)
     for v in inp.values():
-        if isinstance(v, str) and v and len(v) < 200:
+        if isinstance(v, str) and v and len(v) < 200 and "\n" not in v.strip():
             return f"→ {shorten(_mask(relativize_path(v)), 80)}"
     return None
 

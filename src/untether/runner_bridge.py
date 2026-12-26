@@ -56,6 +56,7 @@ from .model import (
 from .orphan_approvals import OrphanApprovalSurface
 from .presenter import Presenter
 from .progress import (
+    ActionState,
     ProgressState,
     ProgressTracker,
     close_open_actions,
@@ -776,19 +777,27 @@ def _format_outbox_overflow_notice(
     )
 
 
-def _format_outbox_failed_notice(failed: list[tuple[str, str]], cleanup: bool) -> str:
+def _format_outbox_failed_notice(
+    failed: list[tuple[str, str, bool]], cleanup: bool
+) -> str:
     """Files Telegram didn't take: which, and where they are now. ``cleanup``:
     their folder is a run's, which ``prune_old_run_folders`` removes."""
     noun = "file" if len(failed) == 1 else "files"
     lines = [f"\U0001f4ce {len(failed)} {noun} couldn't be sent to Telegram:"]
     lines += [
         f"- {name} \N{EM DASH} still at {where}"
-        for name, where in failed[:_OUTBOX_NOTICE_NAME_CAP]
+        for name, where, _retry in failed[:_OUTBOX_NOTICE_NAME_CAP]
     ]
     if len(failed) > _OUTBOX_NOTICE_NAME_CAP:
         lines.append(f"- … and {len(failed) - _OUTBOX_NOTICE_NAME_CAP} more")
-    kept = "Untether removes it after 7 days. " if cleanup else ""
-    lines.append(f"{kept}To try again, send /file get {failed[0][1]}")
+    again = next((where for _, where, retry in failed if retry), None)
+    last = ["Untether removes it after 7 days."] if cleanup else []
+    last.append(
+        f"To try again, send /file get {again}"
+        if again is not None
+        else "It's too large for Telegram, so /file get can't send it either."
+    )
+    lines.append(" ".join(last))
     return "\n".join(lines)
 
 
@@ -4281,7 +4290,8 @@ class ProgressEdits:
                 # #919/#920: set by the pending_approval branch below.
                 _approval_info: _PendingRequestInfo | None = None
                 _is_approval_reminder = False
-                _action_running = self._has_running_tool()
+                _current = self._current_action()
+                _action_running = _current is not None and not _current.completed
                 n_children = 0
                 # #1779: a running shell command is named, not counted.
                 if threshold_reason == "active_children" and not (
@@ -5426,19 +5436,26 @@ class ProgressEdits:
         # Still within recovery_delay — wait for next tick.
         return "recovery"
 
+    def _current_action(self) -> ActionState | None:
+        """The newest action still running, else the newest. #1779: a finished
+        row (a rate-limit note) can come after the command being waited on."""
+        newest_first = list(reversed(self.tracker._actions.values()))
+        running = (a for a in newest_first if not a.completed)
+        return next(running, newest_first[0] if newest_first else None)
+
     def _last_action_summary(self) -> str | None:
-        """Return a short description of the most recent action."""
-        for action_state in reversed(list(self.tracker._actions.values())):
+        """Return a short description of the current action."""
+        if (action_state := self._current_action()) is not None:
             a = action_state.action
             status = "running" if not action_state.completed else "done"
             return f"{a.kind}:{a.title} ({status})"
         return None
 
     def _last_action_display(self) -> str | None:
-        """#919: user-facing ``Last:`` text — the newest action's title, first
+        """#919: user-facing ``Last:`` text — the current action's title, first
         line only, no ``kind:`` prefix and no ``(status)`` suffix. The raw
         :meth:`_last_action_summary` form stays for log fields."""
-        for action_state in reversed(list(self.tracker._actions.values())):
+        if (action_state := self._current_action()) is not None:
             title = redact_error_secrets(action_state.action.title or "")  # #1774
             line = _trim_line(title, 80)
             # #1779: a later line may be the one still running.
@@ -6739,6 +6756,17 @@ async def run_runner_with_cancel(
                         with anyio.move_on_after(1):
                             await live.close(task.resume.value, "cancel")
                         signal_pid_group(stream_handle.pid, _signal.SIGTERM)
+                    elif (
+                        edits.stream is not None
+                        and edits.stream.starts_own_turns
+                        and not edits.stream.stdout_eof
+                        and stream_handle.pid is not None
+                    ):
+                        # #1746: Codex exec may be on a goal's next turn, or
+                        # about to start it, before its lines get here.
+                        from .utils.subprocess import signal_pid_group
+
+                        signal_pid_group(stream_handle.pid, _signal.SIGTERM)
                     with anyio.move_on_after(_EARLY_DELIVERY_TIMEOUT_S):
                         await delivered.wait()
 
@@ -7672,12 +7700,15 @@ class FollowupTurnRouter:
         deliver_cancelled: Callable[[_TurnCtx], Awaitable[None]] | None = None,
         on_turn_started: Callable[[], None] | None = None,
         discard_progress: Callable[[_TurnCtx], Awaitable[None]] | None = None,
+        on_turn_opened: Callable[[_TurnCtx], None] | None = None,
     ) -> None:
         self._new_tracker = new_tracker
         # Re-reads ``[progress]`` so a hot-reloaded toggle reaches turns of
         # a live session, not only the next spawned run (rc15 integration
         # finding: ``show_context_usage = false`` was ignored by follow-ups).
         self._on_turn_started = on_turn_started
+        # Sees the turn as soon as it is open, before any Telegram wait.
+        self._on_turn_opened = on_turn_opened
         self._create_progress = create_progress
         self._close_progress = close_progress
         self._deliver = deliver
@@ -7761,6 +7792,8 @@ class FollowupTurnRouter:
         self.current = ctx
         self.last_reply_to = ctx.reply_to
         self._turn_anchors[ctx.turn] = ctx.reply_to
+        if self._on_turn_opened is not None:
+            self._on_turn_opened(ctx)
         if self._tg is not None:
             self._tg.start_soon(self._lazy_progress, ctx)
         return ctx
@@ -8082,6 +8115,7 @@ _PLAIN_PRESPAWN_BLOCKS = frozenset(
         "compact_no_conversation",
         "compact_unavailable",  # #1472
         "codex_mode_needs_app_server",  # #1444
+        "session_other_project",  # OpenCode
     }
 )
 
@@ -8272,7 +8306,7 @@ async def handle_message(
     _auto_continued_count: int = 0,
     _empty_resent_count: int = 0,
     _stream_idle_retried_count: int = 0,
-    _outbox_sent: frozenset[tuple[str, int, int]] = frozenset(),
+    _outbox_sent: set[tuple[str, int, int]] | None = None,
 ) -> None:
     """``on_spawn`` (#1568) is called with True as the engine is launched, and
     with False if a pre-spawn guard then refused or /cancel came first, so a
@@ -8285,8 +8319,9 @@ async def handle_message(
     run_outbox_since = outbox_since if outbox_since is not None else time.time()
     # #1801: a recovery re-entry reads the same folder, so it starts with what
     # was sent before it. Files over the limit aren't carried: it may send them.
-    outbox_seen: set[tuple[str, int, int]] = set(_outbox_sent)
-    outbox_sent: set[tuple[str, int, int]] = set(_outbox_sent)
+    # The same set, as a send still on its way may yet turn out to have failed.
+    outbox_seen: set[tuple[str, int, int]] = set()
+    outbox_sent = _outbox_sent if _outbox_sent is not None else set()
     from .telegram.outbox_delivery import run_outbox_subdir
 
     # #1594: this dispatch's own outbox folder, so concurrent runs on one
@@ -8298,7 +8333,7 @@ async def handle_message(
     def _run_outbox_dir(oc: Any) -> str:
         return _join_outbox(oc.outbox_dir, outbox_subdir)
 
-    failed_told: set[tuple[str, str]] = set()
+    failed_told: set[tuple[str, str, bool]] = set()
 
     def _untold(result: Any) -> Any:
         """A file Telegram keeps refusing is retried by every later delivery of
@@ -10240,6 +10275,18 @@ async def handle_message(
         tracker.resume = progress_tracker.resume
         return tracker
 
+    def _register_turn_card(ctx: _TurnCtx) -> None:
+        """Replies, /cancel and the cancel button on this turn's message reach
+        the live run. A follow-up's "⏳ queued" card counts from the turn's
+        start: the scheduler has let go of it, and its first edit can wait on
+        Telegram's pacing. ``_close_turn_progress`` takes it out again."""
+        if (
+            ctx.progress_ref is not None
+            and running_task is not None
+            and running_tasks is not None
+        ):
+            running_tasks[ctx.progress_ref] = running_task
+
     async def _create_turn_progress(ctx: _TurnCtx) -> None:
         st = await send_initial_progress(
             cfg,
@@ -10281,7 +10328,11 @@ async def handle_message(
         if running_task is not None:
             turn_edits.cancel_event = running_task.cancel_requested
         ctx.edits = turn_edits
+        if ctx.progress_ref is not None and running_tasks is not None:
+            # The edit may have failed over to a new message.
+            running_tasks.pop(ctx.progress_ref, None)
         ctx.progress_ref = st.ref
+        _register_turn_card(ctx)
         scope = anyio.CancelScope()
         ctx.edits_scope = scope
 
@@ -10294,9 +10345,6 @@ async def handle_message(
 
         if turn_task_group["tg"] is not None:
             turn_task_group["tg"].start_soon(_run_turn_edits)
-        if running_task is not None and running_tasks is not None:
-            # Replies / /cancel on this turn's messages reach the live run.
-            running_tasks[st.ref] = running_task
 
     async def _close_turn_progress(ctx: _TurnCtx) -> None:
         if ctx.edits is not None:
@@ -10507,6 +10555,7 @@ async def handle_message(
         new_tracker=_new_turn_tracker,
         create_progress=_create_turn_progress,
         close_progress=_close_turn_progress,
+        on_turn_opened=_register_turn_card,
         discard_progress=_discard_turn_progress,
         deliver=_deliver_turn,
         default_reply_to=user_ref,
@@ -10683,7 +10732,8 @@ async def handle_message(
         word = "wake-up" if repeats == 1 else "wake-ups"
         rendered = _insert_footer_line(
             capped_wake_error["rendered"],
-            f"\n+{repeats} more background {word} hit the same limit",
+            # Emoji first, as every footer line (``parse_context_line``).
+            f"\n\N{BELL} +{repeats} more background {word} hit the same limit",
         )
         try:
             # #823: this edits an error final — say so on a failure line.
@@ -11142,7 +11192,7 @@ async def handle_message(
                 quarantine_store=_qstore,
                 # #924: the dispatch's outbox cutoff survives the re-entry.
                 outbox_since=run_outbox_since,
-                _outbox_sent=frozenset(outbox_sent),
+                _outbox_sent=outbox_sent,
                 may_start=may_start,
                 # Carry ALL recovery counters so an alternating empty-resume ↔
                 # auto-continue ↔ stream-idle-retry chain can't reset another
@@ -11309,7 +11359,7 @@ async def handle_message(
                 quarantine_store=_qstore,
                 # #924: files subprocess 1 wrote stay fresh for subprocess 2.
                 outbox_since=run_outbox_since,
-                _outbox_sent=frozenset(outbox_sent),
+                _outbox_sent=outbox_sent,
                 may_start=may_start,
                 _auto_continued_count=_auto_continued_count + 1,
                 # Carry the other recovery guards so they can't be reset by an
@@ -11397,7 +11447,7 @@ async def handle_message(
                 clock=clock,
                 quarantine_store=_qstore,
                 outbox_since=run_outbox_since,  # #924
-                _outbox_sent=frozenset(outbox_sent),
+                _outbox_sent=outbox_sent,
                 may_start=may_start,
                 # Carry the other recovery counters so an alternating chain
                 # can't reset another guard and loop.
@@ -11450,6 +11500,7 @@ async def handle_message(
                             send_after=_send_after,
                             archive_before=_archive_before,
                             seen=outbox_seen,
+                            sent_keys=outbox_sent,
                         )
                     except Exception:  # noqa: BLE001
                         logger.warning("outbox.delivery_failed", exc_info=True)

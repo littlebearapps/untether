@@ -87,7 +87,7 @@ These are checked first. The end-of-life patterns must outrank the generic `inva
 | `bad gateway` | Bad gateway error (502) — usually temporary. Try again shortly. | All |
 | `service unavailable` | API temporarily unavailable (503). Try again in a few minutes. | All |
 | `gateway timeout` | API gateway timed out (504) — usually temporary. Try again shortly. | All |
-| `403 forbidden` | The model's provider refused the request (403 Forbidden). Check that your account or API key there can use this model, or pick another with /model ([#1783](https://github.com/littlebearapps/untether/issues/1783)). | All |
+| `403 forbidden` / `forbidden: forbidden` (OpenCode) | The model's provider refused the request (403 Forbidden). Check that your account or API key there can use this model, or pick another with /model ([#1783](https://github.com/littlebearapps/untether/issues/1783)). | All |
 
 ## Rate limits
 
@@ -159,8 +159,8 @@ These are checked before the generic `invalid_request_error` pattern, because th
 
 | Pattern | Hint | Engines |
 |---------|------|---------|
-| `connection refused` | The engine couldn't reach a service it needs (connection refused). Check that the service (a local model server or proxy, for example) is running on the host, then send your message again. | All |
-| `fetch failed` | The engine couldn't reach its model provider. Check the host's network and the provider's address, then send your message again ([#1783](https://github.com/littlebearapps/untether/issues/1783)). | Pi, OpenCode |
+| `connection refused` / `connect econnrefused` / `econnrefused: unable to connect` | The engine couldn't reach a service it needs (connection refused). Check that the service (a local model server or proxy, for example) is running on the host, then send your message again. | All |
+| `fetch failed` / `connection error.:` (Pi) / `cannot connect to api:` (OpenCode) | The engine couldn't reach its model provider. Check the host's network and the provider's address, then send your message again ([#1783](https://github.com/littlebearapps/untether/issues/1783)). | Pi, OpenCode |
 | `connecttimeout` | Connection timed out. Check your network, then try again. | All |
 | `readtimeout` | Connection timed out — usually transient. Try again. | All |
 | `name or service not known` | DNS resolution failed — check your network connection. | All |

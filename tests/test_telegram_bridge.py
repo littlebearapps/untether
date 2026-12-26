@@ -3033,7 +3033,9 @@ async def test_model_clear_names_the_configured_default(tmp_path: Path) -> None:
     [
         # #1445: Claude Code documents that a resumed session keeps its model.
         ("claude", "resumed session stays on the model it was using"),
-        (CODEX_ENGINE, "resumed session may stay on the model it was using"),
+        ("pi", "resumed session stays on the model it was using"),
+        ("opencode", "resumed session may stay on the model it was using"),
+        ("antigravity", "resumed session may stay on the model it was using"),
     ],
 )
 async def test_model_clear_without_a_default_suggests_new(
@@ -3055,6 +3057,41 @@ async def test_model_clear_without_a_default_suggests_new(
     assert wording in text
     assert "/new" in text
     assert "configured default" not in text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("config", "own_config"),
+    [
+        ({}, True),
+        ({"transport": "app-server"}, True),
+        # Untether passes no model then, so the thread may keep its own.
+        ({"extra_args": ["--profile", "work"]}, False),
+    ],
+)
+async def test_model_clear_on_codex_names_codexs_own_config(
+    tmp_path: Path, config: dict[str, Any], own_config: bool
+) -> None:
+    """#1747 / #1369: a resumed Codex thread goes back to the configured
+    model on both transports, so `/new` isn't needed for that."""
+    from untether.runners.codex import build_runner
+
+    transport = FakeTransport()
+    cfg = make_cfg(transport, build_runner(config, tmp_path))
+    chat_prefs = ChatPrefsStore(tmp_path / "telegram_chat_prefs_state.json")
+    await chat_prefs.set_engine_override(
+        123, CODEX_ENGINE, EngineOverrides(model="gpt-4.1-mini", reasoning=None)
+    )
+
+    await _clear_model(cfg, chat_prefs=chat_prefs)
+
+    text = transport.send_calls[-1]["message"].text
+    assert "chat model override cleared for codex." in text
+    assert ("Codex uses the model in its own config, in this session too" in text) is (
+        own_config
+    )
+    assert ("may stay on the model it was using" in text) is not own_config
+    assert "/new" in text
 
 
 @pytest.mark.anyio

@@ -353,6 +353,17 @@ class TestMarkdownFormatterVerbose:
                 {"name": "read", "input": {"file_path": "{base}/src/x.py"}},
                 None,
             ),
+            (  # OpenCode with a GPT model
+                "file_change",
+                "add x.txt",
+                {
+                    "name": "apply_patch",
+                    "input": {
+                        "patchText": "*** Begin Patch\n*** Add File: x.txt\n+one\n"
+                    },
+                },
+                None,
+            ),
             # What the title doesn't say still gets its line.
             (
                 "tool",

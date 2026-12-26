@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +92,14 @@ def _codex(tmp_path: Path, *steps: Any, tail: str = "") -> CodexRunner:
     )
     script.chmod(0o755)
     return CodexRunner(codex_cmd=str(script), extra_args=[])
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 async def _events(runner: CodexRunner, resume: ResumeToken | None = None) -> list[Any]:
@@ -236,6 +245,65 @@ async def test_a_held_stdout_ends_a_run_whose_answer_was_read_late(
     assert events[-1].answer == "ONE"
 
 
+@pytest.mark.anyio
+async def test_a_slow_consumer_makes_codex_wait_and_loses_nothing(
+    tmp_path: Path,
+) -> None:
+    """Past the read-ahead limit Codex's own writes block, so our memory
+    doesn't grow. Every line still arrives, also those left in the pipe by a
+    Codex that has exited while the reader was paused."""
+    written = tmp_path / "written"
+    written.touch()
+    count, size = 600, 2000
+    runner = _codex(
+        tmp_path,
+        STARTED,
+        TURN,
+        tail=(
+            f"for n in range({count}):\n"
+            "    print(json.dumps({'type': 'item.completed', 'item': {'id': str(n), "
+            "'type': 'command_execution', 'command': str(n), 'aggregated_output': "
+            f"'x' * {size}, 'exit_code': 0, 'status': 'completed'}}}}), flush=True)\n"
+            f"    open({str(written)!r}, 'a').write('.')\n"
+            f"for step in json.loads({json.dumps(json.dumps(ONE[2:]))}):\n"
+            "    print(json.dumps(step), flush=True)\n"
+        ),
+    )
+    runner._READ_AHEAD_BYTES = 100_000
+    runner._WATCHDOG_POLL_SECONDS = 0.05
+    runner._WATCHDOG_GRACE_SECONDS = 0.1
+    runner._POST_EXIT_DRAIN_SECONDS = 0.1
+    runner._DEAD_NO_RESULT_SECONDS = 0.2
+    seen: list[str] = []
+    answer = None
+    with capture_logs() as logs, anyio.fail_after(30):
+        async for evt in runner.run("go", None):
+            if isinstance(evt, StartedEvent):
+                # Until Codex has written nothing more for a while.
+                before, now = -1, 0
+                while now != before or not now:
+                    await anyio.sleep(0.5)
+                    before, now = now, len(written.read_text())
+                assert 0 < now < count  # it is blocked, not finished
+            elif isinstance(evt, ActionEvent) and evt.action.kind == "command":
+                seen.append(evt.action.id)
+                if len(seen) == count - 60:
+                    # Codex can write the rest and exit: the reader is paused.
+                    with anyio.fail_after(10):
+                        while _alive(runner.last_pid):
+                            await anyio.sleep(0.02)
+                    assert runner.current_stream.stdout_paused
+                    await anyio.sleep(1.0)
+            elif isinstance(evt, CompletedEvent):
+                answer = evt.answer
+    assert seen == [str(n) for n in range(count)]
+    assert answer == "ONE"
+    assert not {e["event"] for e in logs} & {
+        "subprocess.killed_orphan_group",
+        "subprocess.stdout_held_after_exit",
+    }
+
+
 # --- through the bridge ------------------------------------------------------
 
 
@@ -309,3 +377,63 @@ async def test_cancel_during_a_goal_turn_stops_codex(tmp_path: Path) -> None:
     assert sum("ONE" in t for t in _texts(transport)) == 1
     with pytest.raises(ProcessLookupError):
         os.kill(runner.last_pid, 0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("turn_two", ["running", "not started"])
+async def test_cancel_while_the_first_answer_is_sent_stops_the_goal(
+    tmp_path: Path, turn_two: str
+) -> None:
+    """The bridge hasn't seen turn 2 yet, because it is still sending ONE.
+    Codex must stop at once, not when that send ends."""
+    started = tmp_path / "turn-2-started"
+    runner = _codex(
+        tmp_path,
+        *ONE,
+        *([] if turn_two == "running" else [1.5]),
+        tail=(
+            "print(json.dumps({'type': 'turn.started'}), flush=True)\n"
+            f"open({str(started)!r}, 'w').close()\n"
+            "time.sleep(60)"
+        ),
+    )
+    sending, release = anyio.Event(), anyio.Event()
+
+    class SlowTransport(FakeTransport):
+        async def send(self, *, channel_id, message, options=None):
+            if "ONE" in message.text:
+                sending.set()
+                await release.wait()
+            return await super().send(
+                channel_id=channel_id, message=message, options=options
+            )
+
+    transport = SlowTransport()
+    _, cfg, running = _bridge(runner)
+    cfg = replace(cfg, transport=transport)
+
+    async def cancel() -> None:
+        await sending.wait()
+        while turn_two == "running" and not started.exists():
+            await anyio.sleep(0.02)
+        assert runner.current_stream.engine_state is None  # not seen yet
+        for task in list(running.values()):
+            task.cancel_requested.set()
+        with anyio.fail_after(5):
+            while _alive(runner.last_pid):
+                await anyio.sleep(0.02)
+        release.set()
+
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(cancel)
+            await handle_message(
+                cfg,
+                runner=runner,
+                incoming=IncomingMessage(channel_id=123, message_id=10, text="goal"),
+                resume_token=None,
+                running_tasks=running,
+            )
+    assert started.exists() is (turn_two == "running")
+    assert sum("ONE" in t for t in _texts(transport)) == 1  # still delivered
+    assert not running

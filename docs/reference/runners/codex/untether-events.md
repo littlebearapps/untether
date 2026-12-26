@@ -168,7 +168,7 @@ Codex includes usage:
 
 This line is what marks the run as succeeded.
 
-While a goal is active, Codex starts another turn in the same process ([#1746](https://github.com/littlebearapps/untether/issues/1746)). From then on `turn.started` → `TurnEvent(started, reason="unknown")`, the turn's items → `action` as usual, and `turn.completed` / `turn.failed` (or the process exiting mid-turn) → `TurnEvent(completed)`. Lines between turns are dropped.
+While a goal is active, Codex starts another turn in the same process ([#1746](https://github.com/littlebearapps/untether/issues/1746)). From then on `turn.started` → `TurnEvent(started, reason="unknown")`, the turn's items → `action` as usual, and `turn.completed` / `turn.failed` (or the process exiting mid-turn) → `TurnEvent(completed)`. Lines between turns are dropped. The runner reads up to 16 MB ahead of a slow Telegram send, then lets Codex's writes block. A `/cancel` during such a send stops Codex at once, even if the next turn's lines haven't been handled yet.
 
 ---
 

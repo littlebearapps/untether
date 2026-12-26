@@ -1032,7 +1032,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if (
             resume is not None
             and not (run_options and run_options.model)
-            and not self._model_in_extra_args()
+            and not self.model_in_extra_args()
         ):
             from . import codex_reads
 
@@ -1162,7 +1162,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
         ]
 
-    def _model_in_extra_args(self) -> bool:
+    def model_in_extra_args(self) -> bool:
         """shortcut: a config read can't apply these (a profile can name its
         own model, DEC-19); show no model rather than a wrong one."""
         return any(
@@ -1177,7 +1177,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     def _codex_config_model(self) -> str | None:
         """#1360: the model Codex runs with no chat override, from the cached
         config/read + model/list for this run's cwd. Peek only."""
-        if self._model_in_extra_args():
+        if self.model_in_extra_args():
             return None
         from . import codex_reads
 
@@ -1280,6 +1280,9 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         out["unattended"] = raw
         return out
 
+    # One line can be up to 10 MB (``utils.streams``).
+    _READ_AHEAD_BYTES: int = 16 * 1024 * 1024
+
     async def _iter_jsonl_events(
         self,
         *,
@@ -1297,15 +1300,25 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
         Lines are read ahead of the consumer: it pauses while an answer is
         delivered, and Codex can finish the goal and exit meanwhile, after
-        which the drain closes stdout."""
-        stream.followup_turns = True
+        which the drain closes stdout. Past ``_READ_AHEAD_BYTES`` it waits for
+        the consumer, so Codex's own writes block instead of using our memory."""
+        stream.followup_turns = stream.starts_own_turns = True
+        held = 0
+        room = anyio.Event()
         send, receive = anyio.create_memory_object_stream[bytes | Exception](math.inf)
 
         async def read_ahead() -> None:
+            nonlocal held, room
             async with send:
                 try:
                     async for raw_line in self.iter_json_lines(stdout):
+                        held += len(raw_line)
                         send.send_nowait(raw_line)
+                        if held > self._READ_AHEAD_BYTES:
+                            room = anyio.Event()
+                            stream.stdout_paused = True
+                            await room.wait()
+                            stream.stdout_paused = False
                 except Exception as exc:  # noqa: BLE001 — raised in the consumer
                     send.send_nowait(exc)
             stream.stdout_eof = True
@@ -1316,6 +1329,9 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 async for raw_line in receive:
                     if isinstance(raw_line, Exception):
                         raise raw_line
+                    held -= len(raw_line)
+                    if held <= self._READ_AHEAD_BYTES // 2:
+                        room.set()
                     for evt in self._handle_jsonl_line(
                         raw_line=raw_line,
                         stream=stream,

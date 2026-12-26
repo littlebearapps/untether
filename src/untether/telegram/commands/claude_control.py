@@ -709,7 +709,8 @@ _IA_EXTRA_ACTIONS: dict[str, tuple[bool, dict[str, str]]] = {
     ),
     "session": (
         True,
-        {"": "✅ Approved — Codex won't ask again for this during this run"},
+        # Only Codex offers it, and keeps it in its process (#1763).
+        {"": "✅ Approved — Codex won't ask again for this until its session closes"},
     ),
     "stop": (
         False,

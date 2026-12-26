@@ -332,6 +332,13 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         " your account or API key there can use this model, or pick another"
         " with /model.",
     ),
+    # OpenCode's words for a plain 403.
+    (
+        "forbidden: forbidden",
+        "The model's provider refused the request (403 Forbidden). Check that"
+        " your account or API key there can use this model, or pick another"
+        " with /model.",
+    ),
     # --- Rate limits ---
     (
         "rate limit",
@@ -491,6 +498,29 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "The engine couldn't reach a service it needs (connection refused)."
         " Check that the service (a local model server or proxy, for example)"
         " is running on the host, then send your message again.",
+    ),
+    # #1783: the wording Node (Pi) and OpenCode give the same thing.
+    (
+        "connect econnrefused",
+        "The engine couldn't reach a service it needs (connection refused)."
+        " Check that the service (a local model server or proxy, for example)"
+        " is running on the host, then send your message again.",
+    ),
+    (
+        "econnrefused: unable to connect",
+        "The engine couldn't reach a service it needs (connection refused)."
+        " Check that the service (a local model server or proxy, for example)"
+        " is running on the host, then send your message again.",
+    ),
+    (
+        "connection error.: ",
+        "The engine couldn't reach its model provider. Check the host's network"
+        " and the provider's address, then send your message again.",
+    ),
+    (
+        "cannot connect to api: ",
+        "The engine couldn't reach its model provider. Check the host's network"
+        " and the provider's address, then send your message again.",
     ),
     (
         "fetch failed",
