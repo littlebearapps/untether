@@ -232,7 +232,11 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
     ),
     (
         # #1752: agy's own wording, when it comes as a result error.
-        "quota reached",
+        "individual quota reached",
+        "/usage shows each quota group and when it resets.",
+    ),
+    (
+        "third-party quota reached",
         "/usage shows each quota group and when it resets.",
     ),
     (
