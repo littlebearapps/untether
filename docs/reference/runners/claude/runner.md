@@ -630,7 +630,7 @@ The session is quarantined (`forced_teardown_after_result`) only when the close 
 - **#829 B2:** an Untether-initiated close (`max_hold`, `abs_cap` since [#887](https://github.com/littlebearapps/untether/issues/887), `cancel`, `new`, `drain`, `options_changed`) of a session whose turn was closed isn't quarantined when the CLI exits **rc 0 on the SIGINT**. Probed 6/6 resumable, no dangling `tool_use`. It logs `claude.live_session.exited_after_sigint stopped_clean=True`, and the decision is taken after the SIGINT wait;
 - an `abs_cap` close of a turn that outlived the cap's grace (mid-turn), the `error` close, a non-zero exit and a CLI that also ignores SIGINT (the SIGTERM path) keep the quarantine.
 
-The #631 empty-resume recovery remains the backstop. `/cancel`, `/new` and drain/restart close idle live sessions the same way with a notice naming the stopped tasks; a turn in progress is still killed by `/cancel`.
+The #631 empty-resume recovery remains the backstop. `/cancel`, `/new` and drain/restart close idle live sessions the same way with a notice naming the stopped tasks; a turn in progress is still killed by `/cancel`. A follow-up that is written but hasn't started counts as a turn in progress ([#1732](https://github.com/littlebearapps/untether/issues/1732) `/new`, [#1765](https://github.com/littlebearapps/untether/issues/1765) `/cancel`): closing stdin would let it run until the close grace cut it off and the session was quarantined. The process is stopped at once, nothing is quarantined and the follow-up's card says it didn't run. Once a `/cancel` has begun, a message still queued isn't written into the session: it resumes as its own run. The restart drain doesn't close such a session until that follow-up's turn has ended. Probed on CLI 2.1.358: SIGTERM 0–1 s after the write, then `--resume`, kept the context 6 of 6 times.
 
 **Notices.** The `closing` notice never promises "reply to continue". Examples: `⏳ Closing session — 2 background tasks still running with no progress for 30 min: A, B. Stopping them.`, `⏹ Stopped 1 background task: A.`, `⏳ Untether is restarting — stopping …`. Once the process has gone, the lifecycle emits one `closed` event (`{"reason", "quarantined", "tasks"}`, logged as `claude.live_session.closed`). If the closing notice named tasks, the bridge follows it with one silent line:
 
@@ -997,7 +997,7 @@ The preview is appended to the `warning_text` in the progress message. Only appl
 
 ### Session export
 
-`commands/export.py` records session events during runs via `record_session_event()` and `record_session_usage()`. Up to 20 sessions are retained. `/export` outputs markdown; `/export json` outputs structured JSON.
+`commands/export.py` records session events during runs via `record_session_event()` and `record_session_usage()`. Once more than 20 sessions are stored, the least recently active are dropped, except any still running and each chat's latest per engine; the latest ones are capped at 100, and a running one is never dropped ([#1789](https://github.com/littlebearapps/untether/issues/1789)). `/export` outputs markdown; `/export json` outputs structured JSON.
 
 [1]: https://code.claude.com/docs/en/headless "Run Claude Code programmatically - Claude Code Docs"
 [2]: https://code.claude.com/docs/en/settings "Claude Code settings - Claude Code Docs"

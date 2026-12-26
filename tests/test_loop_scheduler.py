@@ -1036,6 +1036,122 @@ class TestLiveFirePath:
             finally:
                 tg.cancel_scope.cancel()
 
+    @pytest.mark.parametrize("recurring", [True, False])
+    @pytest.mark.parametrize(
+        "case", ["cli_timer", "suppressed", "not_accepting", "gone"]
+    )
+    async def test_1773_open_session_whose_cli_took_the_job_is_left_alone(
+        self, monkeypatch, case: str, recurring: bool
+    ):
+        """``own_schedule = false``: Claude Code accepted the job, so its own
+        timer runs it while the session is open. Closing the session to run it
+        here too gave two answers. Untether still steps in when that timer
+        can't fire: switched off in the session, or the session has gone."""
+        from structlog.testing import capture_logs
+
+        monkeypatch.setattr(loop_scheduler, "own_schedule_enabled", lambda: False)
+        probes: list[str] = []
+
+        def alive(sid: str) -> bool:
+            probes.append(sid)
+            return case != "gone" and not (case == "not_accepting" and len(probes) > 2)
+
+        closes: list[str] = []
+        _patch_live(
+            monkeypatch,
+            alive=alive,
+            accepting=lambda sid: case != "not_accepting",
+            closeable=lambda sid: case != "not_accepting",
+            closes=closes,
+        )
+        recorder = RunJobRecorder()
+        async with anyio.create_task_group() as tg:
+            loop_scheduler.install(tg, recorder, FakeTransport(), 1)
+            try:
+                token = loop_scheduler.register_pending_cron(
+                    session_id="s-native",
+                    tool_use_id="tu-native",
+                    cron_expression="*/5 * * * *",
+                    recurring=recurring,
+                    prompt="tick",
+                    chat_id=316,
+                )
+                loop_scheduler.bind_upstream_id("tu-native", "abcd1234")
+                entry = loop_scheduler._PENDING_BY_TOKEN[token]
+                generation = entry.generation
+                if case == "suppressed":
+                    loop_scheduler.mark_cron_suppressed(
+                        "s-native", "legacy", until=time.time() + 60, source="test"
+                    )
+                with capture_logs() as logs:
+                    if case == "cli_timer" and not recurring:
+                        entry.fire_at_wallclock = time.time()
+                        tg.start_soon(loop_scheduler._fire, token)
+                        await anyio.sleep(0.05)
+                        assert token in loop_scheduler._PENDING_BY_TOKEN
+                        loop_scheduler.note_cli_cron_fire("s-native")
+                        await anyio.sleep(0.05)
+                    else:
+                        await loop_scheduler._fire(token)
+                ours = case != "cli_timer"
+                assert len(recorder.calls) == ours
+                assert closes == (["s-native"] if case == "suppressed" else [])
+                assert (token in loop_scheduler._PENDING_BY_TOKEN) is recurring
+                events = [e["event"] for e in logs]
+                assert ("loop.fire_left_to_cli" in events) is not ours
+                if recurring:
+                    assert entry.generation == generation + 1  # re-armed
+                    assert entry.iteration_count == ours
+                elif not ours:
+                    (expired,) = [e for e in logs if e["event"] == "loop.expired"]
+                    assert expired["reason"] == "cli_fired_live"
+            finally:
+                tg.cancel_scope.cancel()
+
+    @pytest.mark.parametrize("other_job", [False, True])
+    async def test_1773_one_off_is_not_lost_when_the_session_closes_first(
+        self, monkeypatch, other_job: bool
+    ):
+        """Left to Claude's timer, the one-off was dropped at once: a session
+        that closed before the timer ran it lost the job. With a recurring job
+        in the session too, the turn that opened may have been that one's."""
+        open_session = True
+        _patch_live(monkeypatch, alive=lambda sid: open_session, accepting=lambda _: 1)
+        recorder = RunJobRecorder()
+        async with anyio.create_task_group() as tg:
+            loop_scheduler.install(tg, recorder, FakeTransport(), 1)
+            try:
+                for n in range(1 + other_job):
+                    loop_scheduler.register_pending_cron(
+                        session_id="s-native",
+                        tool_use_id=f"tu-{n}",
+                        cron_expression="*/5 * * * *",
+                        recurring=bool(n),
+                        prompt="job",
+                        chat_id=316,
+                    )
+                    loop_scheduler.bind_upstream_id(f"tu-{n}", f"abcd123{n}")
+                token = loop_scheduler.token_for_tool_use("tu-0")
+                assert token is not None
+                entry = loop_scheduler._PENDING_BY_TOKEN[token]
+                if other_job:
+                    entry.fire_at_wallclock = time.time()
+                    loop_scheduler.note_cli_cron_fire("s-native")
+                else:  # another session's fire, and one long before it is due
+                    loop_scheduler.note_cli_cron_fire("s-other")
+                    entry.fire_at_wallclock = time.time() + 600
+                    loop_scheduler.note_cli_cron_fire("s-native")
+                tg.start_soon(loop_scheduler._fire, token)
+                await anyio.sleep(0.05)
+                assert recorder.calls == []
+                open_session = False
+                with anyio.fail_after(5):
+                    while token in loop_scheduler._PENDING_BY_TOKEN:
+                        await anyio.sleep(0.01)
+                assert len(recorder.calls) == 1
+            finally:
+                tg.cancel_scope.cancel()
+
     async def test_wakeup_alive_expires_cli_fired_live(self, monkeypatch):
         from structlog.testing import capture_logs
 

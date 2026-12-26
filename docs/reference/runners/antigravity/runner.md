@@ -898,7 +898,7 @@ kept.
 |---|---|
 | starts with `authentication required`, `error: authentication required` or `waiting for authentication` | `Antigravity CLI isn't signed in on this host — agy wanted a browser sign-in, which a bot can't complete. …`, ending with a link to the sign-in guide, plus a hint naming the API-key and Enterprise routes |
 | contains `verify your account`, or `terms of service` with `block`, `appeal`, `violat` or `suspend` | `Google is asking this account to verify itself or appeal a Terms of Service block. Sign in with agy in a terminal on the host to see Google's link. Untether won't retry.` |
-| contains `individual quota reached` | `This Antigravity quota is used up. /usage shows when each group resets; Untether won't retry.` |
+| contains `individual quota reached` or `third-party quota reached` (agy 1.5.32+; the phrase is in the 1.6.4 binary, but the real line hasn't been seen, [#1752](https://github.com/littlebearapps/untether/issues/1752)) | `This Antigravity quota is used up. /usage shows when each group resets; Untether won't retry.` |
 | contains `ai credits balance is too low` | `Antigravity's AI credits balance is too low to continue. Top up or wait for the quota reset (/usage).` |
 | starts with `warning: conversation "` or `error: conversation "` and contains `" not found` | The "conversation no longer exists" reply above; the saved session is cleared |
 
@@ -1094,7 +1094,8 @@ for anything else, it would be counted too.
 ## `/export`
 
 `/export` works in an Antigravity chat as it does for every engine: it renders what Untether itself saw of the
-session (the commands, file changes and answers), kept in memory for the 20 most recently active sessions. Its
+session (the commands, file changes and answers), kept in memory. Past 20 sessions the least recently
+active are dropped, except any still running and each chat's latest per engine (up to 100 of those) ([#1789](https://github.com/littlebearapps/untether/issues/1789)). Its
 `Model:` line is the model the chat set (`--model`, which agy echoes as `init.model`). With none set, agy names no
 model in its stream, so the export has no `Model:` line ([#1058](https://github.com/littlebearapps/untether/issues/1058), [#1410](https://github.com/littlebearapps/untether/issues/1410)).
 Its `**Usage:**` line labels each figure's scope: the duration is the last run's, the tokens are agy's running

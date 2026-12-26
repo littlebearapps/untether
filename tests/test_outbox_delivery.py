@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import os
 import time
+from functools import partial
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
 from anyio import fail_after as anyio_fail_after
+from structlog.testing import capture_logs
 
 from untether.telegram import outbox_delivery as od
 from untether.telegram.outbox_delivery import (
@@ -366,7 +370,7 @@ async def test_deliver_continues_on_send_failure(tmp_path: Path) -> None:
 
     call_count = 0
 
-    async def failing_send(*args: object) -> None:
+    async def failing_send(*args: object, **_kw) -> None:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -1221,7 +1225,7 @@ async def _deliver_with_swap(tmp_path: Path, swap) -> tuple[list, od.OutboxResul
     (outbox / "b.txt").write_text("innocent")
     sent: list = []
 
-    async def send_file(chat, thread, name, data, reply, caption):
+    async def send_file(chat, thread, name, data, reply, caption, **_kw):
         sent.append((name, data))
         if name == "a.txt":
             swap(outbox / "b.txt")
@@ -1333,7 +1337,7 @@ async def test_deliver_refuses_outbox_folder_swapped_after_scan(
     (outbox / "b.txt").write_text("innocent")
     sent: list = []
 
-    async def send_file(chat, thread, name, data, reply, caption):
+    async def send_file(chat, thread, name, data, reply, caption, **_kw):
         sent.append((name, data))
         if name == "a.txt":
             swap(outbox / "b.txt")
@@ -1449,3 +1453,179 @@ def test_scan_ignores_run_folders(tmp_path: Path) -> None:
     stale = [name for name, _ in scan.stale]
     assert "run-0123456789ab" not in stale
     assert sorted(stale) == ["a.md", "run-notahexname"]
+
+
+# -- a file Telegram doesn't take --
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("zipped", [False, True])
+async def test_a_refused_file_is_kept_and_reported(
+    tmp_path: Path, zipped: bool
+) -> None:
+    """The client reports a refusal by returning None. The file was then
+    logged as sent and deleted, and nobody was told."""
+    outbox = tmp_path / ".untether-outbox"
+    source = outbox / ("shots/a.png" if zipped else "a.md")
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"DATA")
+    bot = AsyncMock()
+    bot.send_document.return_value = None
+    bot.pop_document_error = lambda _chat: None
+    seen: set[od.SeenKey] = set()
+    kwargs = _deliver_kwargs(
+        tmp_path,
+        send_file=partial(od.send_outbox_file, bot),
+        deliver_directories="zip" if zipped else "off",
+        seen=seen,
+        sent_keys=set(),
+    )
+    with capture_logs() as logs:
+        result = await deliver_outbox_files(**kwargs)
+
+    assert result.sent == []
+    assert not [e for e in logs if e["event"] in {"outbox.sent", "outbox.delivered"}]
+    ((name, where, again),) = result.failed
+    assert again
+    assert name == ("shots/" if zipped else "a.md")
+    assert (tmp_path / where).exists()
+    if not zipped:  # the next delivery tries again
+        bot.send_document.return_value = object()
+        assert [f.rel_path.name for f in (await deliver_outbox_files(**kwargs)).sent]
+        assert not source.exists()
+
+
+@pytest.mark.anyio
+async def test_1802_cut_off_before_the_send_is_not_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The time limit passed while the file was being read, so nothing was
+    queued: the next delivery must still send it."""
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "a.md").write_text("a", encoding="utf-8")
+    real = od._read_outbox_file
+
+    def slow(*args: Any) -> bytes | None:
+        time.sleep(0.2)
+        return real(*args)
+
+    monkeypatch.setattr(od, "_read_outbox_file", slow)
+    queued: list[str] = []
+
+    async def send_file(
+        _chat: int, _thread: Any, name: str, *_rest: Any, **_kw: Any
+    ) -> None:
+        await anyio.lowlevel.checkpoint()  # as the client, before it queues
+        queued.append(name)
+
+    seen: set[od.SeenKey] = set()
+    sent: set[od.SeenKey] = set()
+    kwargs = _deliver_kwargs(tmp_path, send_file=send_file, seen=seen, sent_keys=sent)
+    with anyio.move_on_after(0.05):
+        await deliver_outbox_files(**kwargs)
+    assert (queued, seen, sent) == ([], set(), set())
+    await deliver_outbox_files(**kwargs)
+    assert queued == ["a.md"]
+
+
+@pytest.mark.anyio
+async def test_a_file_rewritten_after_its_upload_is_kept_and_sent_again(
+    tmp_path: Path,
+) -> None:
+    """A background process rewrote a sent file while the next one uploaded;
+    the clean-up then deleted a version nobody had received."""
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    for name in ("a.md", "b.md"):
+        (outbox / name).write_text("v1", encoding="utf-8")
+    got: list[tuple[str, bytes]] = []
+
+    async def send_file(
+        _chat: int, _thread: Any, name: str, data: bytes, *_rest: Any, **_kw: Any
+    ) -> None:
+        got.append((name, data))
+        if (name, data) == ("b.md", b"v1"):
+            (outbox / "a.md").write_text("version 2", encoding="utf-8")
+
+    kwargs = _deliver_kwargs(tmp_path, send_file=send_file, seen=set(), sent_keys=set())
+    await deliver_outbox_files(**kwargs)
+    assert [p.name for p in outbox.iterdir()] == ["a.md"]
+    await deliver_outbox_files(**kwargs)
+    assert got == [("a.md", b"v1"), ("b.md", b"v1"), ("a.md", b"version 2")]
+    assert not outbox.exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("at_the_limit", "refused"),
+    [("queued", False), ("on its way", True), ("on its way", False)],
+)
+async def test_a_send_cut_off_by_the_time_limit_is_sent_once(
+    tmp_path: Path, at_the_limit: str, refused: bool
+) -> None:
+    """Through the real client. One still queued is withdrawn and one Telegram
+    then refuses is taken back, so the next delivery sends it; one Telegram
+    then takes isn't sent again."""
+    from tests.telegram_fakes import FakeBot
+    from untether.telegram.client import TelegramClient
+
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "a.md").write_text("a", encoding="utf-8")
+    bot = FakeBot()
+    sending, release = anyio.Event(), anyio.Event()
+    arrived: list[str] = []
+    refusals = [None] if refused else []
+
+    async def send_document(**kwargs: Any) -> Any:
+        sending.set()
+        await release.wait()
+        if refusals:
+            return refusals.pop()
+        arrived.append(kwargs["filename"])
+        return object()
+
+    async def busy(*_args: Any, **_kwargs: Any) -> None:
+        await release.wait()
+
+    bot.send_document = send_document  # type: ignore[method-assign]
+    client = TelegramClient(client=bot, private_chat_rps=0)
+    await client._outbox.ensure_worker()
+    sent: set[od.SeenKey] = set()
+    kwargs = _deliver_kwargs(
+        tmp_path,
+        send_file=partial(od.send_outbox_file, client),
+        seen=set(),
+        sent_keys=sent,
+    )
+    with anyio_fail_after(10):
+        async with anyio.create_task_group() as tg:
+            if at_the_limit == "queued":  # something else holds the worker
+                bot.send_message = busy  # type: ignore[method-assign]
+                tg.start_soon(client.send_message, 1, "first")
+                await anyio.sleep(0.05)
+            with anyio.move_on_after(0.2):
+                await deliver_outbox_files(**kwargs)
+            assert sending.is_set() is (at_the_limit != "queued")
+            assert bool(sent) is (at_the_limit != "queued")
+            release.set()
+            await client.send_document(1, "barrier", b"x")
+        await deliver_outbox_files(**kwargs)
+    await client.close()
+
+    assert arrived.count("a.md") == 1
+
+
+@pytest.mark.anyio
+async def test_a_dropped_upload_does_not_report_an_earlier_ones_error() -> None:
+    from tests.telegram_fakes import FakeBot
+    from untether.telegram.client import TelegramClient
+
+    bot = FakeBot()
+    errors = {("sendDocument", 1, None): "Request Entity Too Large"}
+    bot.pop_last_api_error = lambda *key: errors.pop(key, None)  # type: ignore[attr-defined]
+    client = TelegramClient(client=bot)
+    await client.close()  # so the upload is dropped before it is sent
+    assert await client.send_document(1, "a.md", b"a") is None
+    assert client.pop_document_error(1) is None

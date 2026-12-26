@@ -255,6 +255,63 @@ async def test_file_change_session_and_diff_from_the_cached_item(
     assert _closed(events)[0].action.title.startswith("🔁 Allowed for session")
 
 
+def _change(path: str, **kind: Any) -> dict[str, Any]:
+    return {"path": path, "kind": {"type": "update", **kind}, "diff": "@@\n+x"}
+
+
+@pytest.mark.parametrize(
+    ("changes", "grant_root", "button", "line"),
+    [
+        (
+            [_change("/proj/docs/notes.txt"), _change("/proj/docs/notes.txt")],
+            None,
+            "🔁 Allow for session: notes.txt",
+            "later edits to this file",
+        ),
+        (
+            # A rename covers both paths.
+            [_change("/proj/a.txt", move_path="/proj/b.txt"), _change("/proj/c.txt")],
+            None,
+            "🔁 Allow for session: 3 files",
+            "later edits to these files",
+        ),
+        (
+            [_change("/proj/" + "x" * 90 + ".txt")],
+            None,
+            "🔁 Allow for session: " + "x" * 39 + "…",
+            "later edits to this file",
+        ),
+        (
+            # Many files: a count, never a name the card may have left out.
+            [_change(f"/proj/f{n:02}.txt") for n in range(1, 48)],
+            None,
+            "🔁 Allow for session: 47 files",
+            "later edits to these files",
+        ),
+        # Files unknown, or a whole folder asked for: no single file to name.
+        (None, None, "🔁 Allow for session", None),
+        ([_change("/proj/a.txt")], "/proj", "🔁 Allow for session", None),
+    ],
+)
+def test_1763_session_button_names_the_files(
+    changes: list[Any] | None,
+    grant_root: str | None,
+    button: str,
+    line: str | None,
+) -> None:
+    params = {"itemId": "i", "threadId": "t", "turnId": "u", "grantRoot": grant_root}
+    card = _card(approvals.FILE_APPROVAL, params, file_changes=changes)
+    texts = {
+        b["callback_data"].split(":")[1]: b["text"] for row in card.buttons for b in row
+    }
+    assert texts["session"] == button
+    last = card.title.splitlines()[-1]
+    if line is None:
+        assert "later edits" not in card.title
+    else:
+        assert line in last and "until the Codex session closes" in last
+
+
 @pytest.mark.anyio
 async def test_permissions_grant_scope(tmp_path: Path, project: Path) -> None:
     fake = Fake(

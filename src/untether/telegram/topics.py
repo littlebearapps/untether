@@ -220,14 +220,17 @@ async def _maybe_update_topic_context(
     topic_key: tuple[int, int] | None,
     context: RunContext | None,
     context_source: str,
-) -> None:
+    ran: bool = True,
+) -> bool:
+    """Bind the topic to a directive's project; False when it wasn't. ``ran``
+    is False for a message that starts nothing (#1810)."""
     if (
         topic_store is None
         or topic_key is None
         or context is None
         or context_source != "directives"
     ):
-        return
+        return False
     # #1588: the message still runs in that project; only an admin (or a
     # private chat) rebinds the topic for everyone's later prompts.
     from .commands.overrides import SETTINGS_ADMIN_GATE, check_admin_or_private
@@ -259,11 +262,11 @@ async def _maybe_update_topic_context(
         )
         await make_reply(cfg, msg)(
             text=(
-                f"ran in {_format_context(cfg.runtime, context)}; "
-                f"this topic's project is unchanged ({why})."
+                (f"ran in {_format_context(cfg.runtime, context)}; " if ran else "")
+                + f"this topic's project is unchanged ({why})."
             )
         )
-        return
+        return False
     await topic_store.set_context(topic_key[0], topic_key[1], context)
     await _maybe_rename_topic(
         cfg,
@@ -272,6 +275,7 @@ async def _maybe_update_topic_context(
         thread_id=topic_key[1],
         context=context,
     )
+    return True
 
 
 async def _validate_topics_setup(cfg: TelegramBridgeConfig) -> None:

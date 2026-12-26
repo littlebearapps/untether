@@ -1425,3 +1425,59 @@ def test_apply_patch_error_without_files_keeps_tool_name_title() -> None:
     assert event.action.kind == "file_change"
     assert event.action.title == "apply_patch"
     assert "changes" not in event.action.detail
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("session_project", "chat_project", "refused"),
+    [
+        ("weather", "mine", True),
+        ("weather", None, True),
+        ("mine", "mine", False),
+        (None, "mine", False),  # not run by this process, or no project
+    ],
+)
+async def test_resume_of_another_projects_session_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    session_project: str | None,
+    chat_project: str | None,
+    refused: bool,
+) -> None:
+    """``opencode run`` did the work in the session's folder, reported nothing
+    and never exited: the card stayed on "working"."""
+    from untether import live_sessions
+    from untether.context import RunContext
+    from untether.runner import JsonlSubprocessRunner
+    from untether.runner_bridge import _plain_prespawn_refusal
+    from untether.runners import opencode as opencode_mod
+    from untether.utils.paths import reset_run_context, set_run_context
+
+    spawned: list[str] = []
+
+    async def spawn(self, prompt, resume):
+        spawned.append(prompt)
+        yield StartedEvent(engine=ENGINE, resume=resume)
+
+    monkeypatch.setattr(opencode_mod, "_probe_opencode_version", lambda path: "1.19.6")
+    monkeypatch.setattr(JsonlSubprocessRunner, "run_impl", spawn)
+    monkeypatch.setattr(
+        live_sessions, "_SESSION_OWNER", type(live_sessions._SESSION_OWNER)()
+    )
+    token = set_run_context(RunContext(project=session_project))
+    live_sessions.record_session_owner(ENGINE, "ses_1", 1)
+    reset_run_context(token)
+
+    token = set_run_context(RunContext(project=chat_project) if chat_project else None)
+    try:
+        runner = OpenCodeRunner(opencode_cmd="opencode")
+        resume = ResumeToken(engine=ENGINE, value="ses_1")
+        events = [evt async for evt in runner.run("hello", resume)]
+    finally:
+        reset_run_context(token)
+
+    assert spawned == ([] if refused else ["hello"])
+    if refused:
+        (completed,) = events
+        assert isinstance(completed, CompletedEvent)
+        assert "another project, /weather." in (completed.error or "")
+        assert _plain_prespawn_refusal(completed.usage) == "session_other_project"

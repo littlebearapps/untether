@@ -1,3 +1,5 @@
+import pytest
+
 from untether.model import ResumeToken
 from untether.router import AutoRouter, RunnerEntry
 from untether.runners.claude import ClaudeRunner
@@ -85,6 +87,33 @@ def test_router_resolves_reply_resume_without_emoji_still_works() -> None:
     token = router.resolve_resume(None, "`codex resume xyz`")
 
     assert token == ResumeToken(engine="codex", value="xyz")
+
+
+@pytest.mark.parametrize(
+    ("reply_text", "expected"),
+    [
+        # The first part of a split answer quotes another card's whole footer.
+        ("🏷 dir: other | gpt\n\n↩️ `codex resume quoted`\n\nand so on", None),
+        ("see `codex resume quoted`:\n`codex resume quoted`\nDone.", None),
+        # The message's own footer below a quoted one, of any engine.
+        ("↩️ claude --resume quoted\n\nDone.\n\n🏷 gpt\n\n↩️ codex resume own", "own"),
+        ("↩️ claude --resume quoted\n\n🏷 gpt\n↩️ codex resume own", "own"),
+        # Footer lines below the resume line: the info line put back while it is
+        # hidden (#243), a queued card's note.
+        ("Done.\n\n↩️ codex resume own\n🏷 dir: other", "own"),
+        ("queued\n\n↩️ codex resume own\n\n⏳ Queued — wait", "own"),
+        ("codex resume own", "own"),
+    ],
+)
+def test_1828_a_reply_resumes_only_the_messages_own_session(
+    reply_text: str, expected: str | None
+) -> None:
+    router, _claude, _codex = _router()
+    token = router.resolve_resume("and now?", reply_text)
+    assert (token and token.value) == expected
+    # A resume line in the message itself still counts wherever it is.
+    typed = router.resolve_resume("codex resume typed\nand carry on", reply_text)
+    assert typed == ResumeToken(engine="codex", value="typed")
 
 
 def test_router_is_resume_line_union() -> None:

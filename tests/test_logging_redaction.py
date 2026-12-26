@@ -993,6 +993,52 @@ def test_by_key_allowlist_keeps_descriptor_values(key: str) -> None:
     assert _F not in masked[key]
 
 
+# --- #1807: Codex Auto-review's "authorization" level is not a credential ----
+
+
+def _card(text: str) -> str:
+    from untether.utils.error_display import redact_error_secrets
+
+    return redact_error_secrets(text)
+
+
+@pytest.mark.parametrize("redact", [_redact_text, _card])
+@pytest.mark.parametrize("level", ["unknown", "low", "medium", "high"])
+def test_1807_auto_review_level_stays_readable(
+    redact: Callable[[str], str], level: str
+) -> None:
+    line = (
+        f"Automatic approval review approved (risk: low, authorization: {level}): "
+        "Auto-review returned a low-risk decision."
+    )
+    assert redact(line) == line
+
+
+@pytest.mark.parametrize("redact", [_redact_text, _card])
+@pytest.mark.parametrize(
+    ("before", "secret", "after"),
+    [
+        ("(Authorization: ", _FAKE_HEX, "): x"),
+        ("(Authorization: ", "hunter2", "): x"),
+        # Letters only, and words that merely start or end like a level.
+        ("(authorization: ", "swordfish", "): x"),
+        ("(authorization: ", "highland", "): x"),
+        ("(authorization: ", "low-key", "): x"),
+        ("(risk: low, authorization: ", "high5", "): x"),
+        ("(risk: low, authorization: ", "high)" + _FAKE_HEX, ": x"),
+        # After a scheme the value is a credential, whatever it says.
+        ("(authorization: Basic ", "high", "): x"),
+        ("(authorization: bearer ", "medium", "): x"),
+    ],
+)
+def test_1807_real_authorization_values_stay_masked(
+    redact: Callable[[str], str], before: str, secret: str, after: str
+) -> None:
+    out = redact(before + secret + after)
+    assert secret not in out
+    assert "[REDACTED]" in out or "[secret]" in out
+
+
 @pytest.mark.parametrize("name", ["PGPASSWORD", "MYSQL_PWD"])
 def test_1816_database_password_variables_are_masked(name: str) -> None:
     from untether.logging import redact_secrets

@@ -657,15 +657,20 @@ def _run_model() -> str | None:
     return None
 
 
+def _config_str(result: Any, key: str) -> str | None:
+    """``config.<key>`` from a config/read result, if it is a non-empty string."""
+    config = result.get("config") if isinstance(result, dict) else None
+    value = config.get(key) if isinstance(config, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
 def _config_model(result: Any) -> str | None:
     """``config.model`` from a config/read result (#1369).
 
     shortcut: with no model in Codex's config a resumed thread stays on its
     saved model (the modelNotFound hint says /new); model/list's
     ``isDefault`` would cover it at one more request."""
-    config = result.get("config") if isinstance(result, dict) else None
-    model = config.get("model") if isinstance(config, dict) else None
-    return model if isinstance(model, str) and model else None
+    return _config_str(result, "model")
 
 
 @dataclass(slots=True)
@@ -683,6 +688,8 @@ class AppServerRunState(CodexRunState):
     # #1369: Codex's configured model (config/read), sent on a resume with no
     # /model override, since a resumed thread otherwise keeps its saved model.
     config_model: str | None = None
+    # #1790: Codex's configured reasoning level (config/read), for the reset.
+    config_effort: str | None = None
     proc: Any = None
     peer: CodexRpcPeer | None = None
     reader: LineReader | None = None
@@ -706,6 +713,8 @@ class AppServerRunState(CodexRunState):
     # thread-cumulative ``total`` (exec's footer meaning, PLAN Q3);
     # ``context`` is (pct, used, window) from ``last``.
     tokens: cas.TokenUsageBreakdown | None = None
+    # #1792: ``tokens`` moved since the last completed event reported it.
+    tokens_unreported: bool = False
     context: tuple[int, int, int] | None = None
     ctx_emitted: tuple[int, int] | None = None
     compactions: int = 0
@@ -737,15 +746,9 @@ class AppServerRunState(CodexRunState):
     # #1412 item 1: thread/status/changed activeFlags per thread (sub-agent
     # threads too), set while ``active``.
     waiting: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    # #964-3a turn state machine (plan §16 items 2-5). ``live_mode``: the
-    # process stays up after the first turn (964-3b decides when); later
-    # turns are TurnEvent segments. ``turn_open`` spans turn/started ..
-    # turn/completed of the main thread; ``completed_turns`` counts them.
-    # ``live_mode`` / ``turn_open`` / ``completed_turns`` are duck-typed by
-    # the bridge's live-session predicates.
-    live_mode: bool = False
-    turn_open: bool = False
-    completed_turns: int = 0
+    # #964-3a turn state machine (plan §16 items 2-5), on top of the base
+    # state's ``live_mode`` (964-3b decides when), ``turn_open`` and
+    # ``completed_turns``.
     turn_reason: str = "unknown"
     turn_command_uuid: str | None = None
     # The follow-up turn/start in flight (one at a time), and the request id
@@ -814,6 +817,13 @@ class AppServerRunState(CodexRunState):
     # bridge's ``_has_pending_approval``): Codex is waiting on the user.
     def awaiting_user_approval(self) -> bool:
         return bool(self.waiting)
+
+    # Duck-typed by the bridge for a cancelled run (#1792).
+    def unreported_usage(self) -> dict[str, int] | None:
+        """The thread's total, if no completed event has carried it yet."""
+        if self.tokens is None or not self.tokens_unreported:
+            return None
+        return {f: getattr(self.tokens, f) for f in codex_schema.CODEX_USAGE_FIELDS}
 
 
 @dataclass(slots=True)
@@ -898,7 +908,7 @@ _PLAN_THREADS: set[str] = set()
 # Paired bold, or a code span (kept as is). ``**`` next to a ``/``, or opening
 # inside a word (``2**8``), is a glob or an operator, not a marker (#1808).
 _PLAN_BOLD_RE = re.compile(
-    r"(`[^`]*`)|(?<![\w/])\*\*(?=[^\s/])((?:`[^`]*`|[^`])+?)(?<=[^\s/])\*\*(?!/)",
+    r"((`+)(?!`).*?(?<!`)\2(?!`))|(?<![\w/])\*\*(?=[^\s/])((?:`[^`]*`|[^`])+?)(?<=[^\s/])\*\*(?!/)",
     re.ASCII,
 )
 
@@ -908,7 +918,7 @@ def _plan_name(text: str) -> str:
     line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
     # Before the bullet, which would take the opening ``**``. Cut first: the
     # scan is quadratic, and only 60 characters are shown.
-    line = _PLAN_BOLD_RE.sub(r"\1\2", line[:500])
+    line = _PLAN_BOLD_RE.sub(r"\1\3", line[:500])
     # Markdown off: a heading/bullet marker and backticks (a cut code span
     # garbles the card, live CX-34).
     line = (
@@ -946,11 +956,16 @@ def _collab_mode(state: AppServerRunState, mode: str) -> dict[str, Any]:
     is required; the effort goes here because the field takes precedence
     over ``turn/start.effort``; ``developer_instructions: None`` = Codex's
     own template for the mode."""
+    effort = state.effort
+    if effort is None and mode == "default":
+        # #1790: it outranks the config too, so null would run (and leave) the
+        # thread on the model's default. Null is right for a plan turn.
+        effort = state.config_effort
     return {
         "mode": mode,
         "settings": {
             "model": state.model,
-            "reasoning_effort": state.effort,
+            "reasoning_effort": effort,
             "developer_instructions": None,
         },
     }
@@ -1340,6 +1355,7 @@ class CodexAppServerRunner(CodexRunner):
                 )
                 while not ok:
                     msg = await self._read_message(state)
+                    self._note_late_usage(msg, state)
                     # An error answer ("no active turn") is ignored; the
                     # target's turn/completed (interrupted, or a finish that
                     # won the race) ends it. Another turn's never does.
@@ -1369,6 +1385,17 @@ class CodexAppServerRunner(CodexRunner):
             elapsed_s=round(time.monotonic() - started, 3),
             open_items_closed=closed,
         )
+
+    def _note_late_usage(self, msg: Any, state: AppServerRunState) -> None:
+        """#1792: a token update still unread when the run was cancelled."""
+        if (
+            isinstance(msg, Notification)
+            and msg.method == "thread/tokenUsage/updated"
+            and msg.params.get("threadId") == state.thread_id
+        ):
+            with contextlib.suppress(msgspec.ValidationError):
+                params = cas.decode_notification(msg.method, msg.params)
+                self._on_token_usage(params.token_usage, state=state)
 
     @staticmethod
     async def _read_message(state: AppServerRunState) -> Any:
@@ -1522,6 +1549,7 @@ class CodexAppServerRunner(CodexRunner):
         out: dict[str, Any] = {}
         if state.tokens is not None:
             out = {f: getattr(state.tokens, f) for f in codex_schema.CODEX_USAGE_FIELDS}
+            state.tokens_unreported = False
         if state.context is not None:
             pct, used, window = state.context
             out["context"] = {
@@ -2360,7 +2388,11 @@ class CodexAppServerRunner(CodexRunner):
                     experimental=state.experimental,
                 )
                 state.outbox.append(("notify", "initialized", {}))
-                if state.check_trust or (resume is not None and not _run_model()):
+                if (
+                    state.check_trust
+                    or state.reset
+                    or (resume is not None and not _run_model())
+                ):
                     state.outbox.append(("request", "config/read", {"cwd": state.cwd}))
                 else:
                     self._open_thread(state, resume)
@@ -2369,6 +2401,7 @@ class CodexAppServerRunner(CodexRunner):
                     self._decide_sandbox(state, msg.result, resume=resume is not None)
                     state.spawn_trust = _trust_view(state.cwd, msg.result)
                 state.config_model = _config_model(msg.result)
+                state.config_effort = _config_str(msg.result, "model_reasoning_effort")
                 self._open_thread(state, resume)
             case "thread/list":
                 listed = cas.decode_result("thread/list", msg.result)
@@ -2826,6 +2859,11 @@ class CodexAppServerRunner(CodexRunner):
                 turn=state.completed_turns + 1,
                 reason=reason,  # type: ignore[arg-type]
                 command_uuid=command_uuid,
+                # #1791: Codex's own turn (a goal) goes on from the turn before
+                # it, so it replies to that turn's message.
+                detail={"origin_turn": state.completed_turns}
+                if reason == "unknown"
+                else None,
                 started_ago_s=started_ago_s,
             )
         ]
@@ -2975,6 +3013,7 @@ class CodexAppServerRunner(CodexRunner):
         and kept for the footer. The telemetry action goes out only when
         (pct, window) changes."""
         state.tokens = usage.total
+        state.tokens_unreported = True
         window = usage.model_context_window
         if not window or window <= 0:
             return []
@@ -3612,15 +3651,15 @@ async def inject_when_idle(
         if cancel is not None and cancel.cancelled:
             return False
         state = _live(session_id)
-        if state is None or not _accepting(state):
-            return False
+        if state is None or not _accepting(state) or state.steer_closed:
+            return False  # #1765: also once a /cancel is stopping the run
         if (
             not _expire_stale_start(state)
             and _is_idle(state)
             and not _reader_held(state)
         ):
             async with state.lock:
-                if not _accepting(state):
+                if not _accepting(state) or state.steer_closed:
                     return False
                 if _is_idle(state) and not _reader_held(state):
                     if await _trust_drift(state) is not None:

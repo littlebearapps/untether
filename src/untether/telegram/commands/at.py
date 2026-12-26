@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 
 from ...commands import CommandBackend, CommandContext, CommandResult
+from ...directives import DirectiveError
+from ...utils.error_display import DIRECTIVE_NEXT_STEP, error_reply
 from ..at_scheduler import (
     MAX_DELAY_SECONDS,
     MIN_DELAY_SECONDS,
@@ -96,12 +98,29 @@ class AtCommand:
         # drift the frozen run.
         # #950: the same chain as a plain prompt — the topic/chat `/agent`
         # default first, then the ambient (topic/chat `/ctx`-bound) project's
-        # default, then the global default.
-        context = ctx.ambient_context
-        if context is None:
-            context = ctx.runtime.default_context_for_chat(chat_id)
+        # default, then the global default. #1811: directives in front of the
+        # prompt win, as they do there.
+        try:
+            resolved = ctx.runtime.resolve_message(
+                text=prompt,
+                reply_text=None,
+                ambient_context=ctx.ambient_context,
+                chat_id=chat_id,
+            )
+        except DirectiveError as exc:
+            return CommandResult(
+                text=error_reply(exc, DIRECTIVE_NEXT_STEP), notify=True
+            )
+        prompt = resolved.prompt.strip()
+        if not prompt:
+            return CommandResult(
+                text=f"\u274c add a prompt after the directive.\n{_USAGE}",
+                notify=True,
+            )
+        context = resolved.context
         engine_override = ctx.runtime.resolve_engine(
-            engine_override=ctx.default_engine_override, context=context
+            engine_override=resolved.engine_override or ctx.default_engine_override,
+            context=context,
         )
 
         try:

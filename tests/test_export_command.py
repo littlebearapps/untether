@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import cast
 
+import anyio
 import pytest
 
 from untether.commands import CommandContext
+from untether.telegram.commands import export as export_mod
 from untether.telegram.commands.export import (
     _SESSION_HISTORY,
     ExportCommand,
@@ -16,6 +18,7 @@ from untether.telegram.commands.export import (
     latest_session_for_chat,
     record_session_event,
     record_session_usage,
+    set_session_running,
 )
 
 
@@ -449,6 +452,109 @@ def test_trim_evicts_least_recently_active(clock: _Clock) -> None:
     assert (CHAT_A, "s1") not in _SESSION_HISTORY
 
 
+def _start(session_id: str, chat: int, engine: str = "claude") -> None:
+    record_session_event(
+        session_id, {"type": "started", "engine": engine}, channel_id=chat
+    )
+
+
+def test_1789_busy_chats_keep_a_quiet_chats_latest_sessions(clock: _Clock) -> None:
+    _start("old", CHAT_A)
+    _start("quiet-claude", CHAT_A)
+    _start("quiet-codex", CHAT_A, "codex")
+    for i in range(60):
+        _start(f"busy{i}", CHAT_B)
+    assert len(_SESSION_HISTORY) == 20
+    for engine in ("claude", "codex"):  # /usage asks per engine
+        latest = latest_session_for_chat(CHAT_A, engine=engine)
+        assert latest is not None and latest.session_id == f"quiet-{engine}"
+    assert (CHAT_A, "old") not in _SESSION_HISTORY
+
+
+def test_1789_kept_sessions_are_capped(clock: _Clock) -> None:
+    for chat in range(1, 131):
+        _start("s", chat)
+    assert len(_SESSION_HISTORY) == 100
+    assert latest_session_for_chat(30) is None
+    assert latest_session_for_chat(31) is not None
+
+
+def test_1789_a_running_session_is_never_dropped(clock: _Clock) -> None:
+    """A long quiet run in a busy forum isn't its chat's latest session."""
+    set_session_running("long", True, channel_id=CHAT_A)
+    _start("long", CHAT_A)
+    for i in range(60):
+        _start(f"busy{i}", CHAT_A)
+    assert (CHAT_A, "long") in _SESSION_HISTORY
+    assert len(_SESSION_HISTORY) == 20
+    # Nor by the second cap, which counts each chat's latest.
+    for chat in range(1, 131):
+        _start("s", chat)
+    assert (CHAT_A, "long") in _SESSION_HISTORY
+    assert len(_SESSION_HISTORY) == 100
+    set_session_running("long", False, channel_id=CHAT_A)
+    _start("one more", 500)
+    assert (CHAT_A, "long") not in _SESSION_HISTORY
+
+
+@pytest.mark.anyio
+async def test_1789_busy_chat_during_a_quiet_command_keeps_the_whole_run() -> None:
+    """The Pi webhook run: 12 minutes in one command, and /export then showed
+    "unknown engine" with only the events after it."""
+    from tests.factories import action_completed, action_started
+    from tests.telegram_fakes import FakeTransport
+    from untether.markdown import MarkdownPresenter
+    from untether.model import CompletedEvent, ResumeToken
+    from untether.runner_bridge import ExecBridgeConfig, IncomingMessage, handle_message
+    from untether.runners.mock import Emit, ScriptRunner, Wait
+
+    _reset()
+    go_on = anyio.Event()
+
+    async def busy() -> None:
+        while (CHAT_A, "long") not in _SESSION_HISTORY:
+            await anyio.sleep(0.01)
+        await anyio.sleep(0.05)
+        for i in range(60):
+            _start(f"busy{i}", CHAT_A, "pi")
+        go_on.set()
+
+    runner = ScriptRunner(
+        [
+            Emit(action_started("a1", "command", "sleep 700")),
+            Wait(go_on),
+            Emit(action_completed("a1", "command", "sleep 700", ok=True)),
+            # The end may name another session; "long" still stops counting.
+            Emit(
+                CompletedEvent(
+                    engine="pi",
+                    ok=True,
+                    answer="DONE",
+                    resume=ResumeToken(engine="pi", value="renamed"),
+                )
+            ),
+        ],
+        engine="pi",
+        resume_value="long",
+    )
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(busy)
+            await handle_message(
+                ExecBridgeConfig(
+                    transport=FakeTransport(),
+                    presenter=MarkdownPresenter(),
+                    final_notify=False,
+                ),
+                runner=runner,
+                incoming=IncomingMessage(channel_id=CHAT_A, message_id=1, text="go"),
+                resume_token=None,
+            )
+    types = [e["type"] for e in _SESSION_HISTORY[(CHAT_A, "long")][1]]
+    assert types == ["started", "action", "action", "completed"]
+    assert not export_mod._RUNNING
+
+
 def test_export_usage_header_names_its_scope() -> None:
     """rc15 integration finding: the header showed the last run's cost under a
     transcript of every run; it now says which figure it is."""
@@ -776,6 +882,56 @@ def test_1715_export_leaves_a_successful_answer_as_written() -> None:
     _record_export_event(factory.completed_ok(answer=answer, resume=token), token)
     _, events, _ = _SESSION_HISTORY[(0, "sess-1715b")]
     assert events[-1]["answer"] == answer
+
+
+def test_1785_export_lists_pi_retries() -> None:
+    """The retry rows the card showed, from Pi's own events."""
+    import json
+
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+    from untether.runners.pi import PiStreamState, translate_pi_event
+    from untether.schemas.pi import decode_event
+
+    _reset()
+    token = ResumeToken(engine="pi", value="sess-1785")
+    state = PiStreamState(resume=token)
+    raw_events: list[dict] = [
+        {
+            "type": "auto_retry_start",
+            "attempt": 1,
+            "maxAttempts": 2,
+            "delayMs": 2000,
+            "errorMessage": "429",
+        },
+        {
+            "type": "auto_retry_start",
+            "attempt": 2,
+            "maxAttempts": 2,
+            "delayMs": 4000,
+            "errorMessage": "429",
+        },
+        {
+            "type": "auto_retry_end",
+            "success": False,
+            "attempt": 2,
+            "finalError": "429 limit",
+        },
+    ]
+    for raw in raw_events:
+        event = decode_event(json.dumps(raw).encode())
+        for evt in translate_pi_event(event, title="pi", meta=None, state=state):
+            _record_export_event(evt, token)
+
+    _, events, usage = _SESSION_HISTORY[(0, "sess-1785")]
+    md = _format_export_markdown("sess-1785", events, usage)
+    rows = [line for line in md.splitlines() if "retry" in line]
+    assert rows == [
+        "- ▸ retrying provider (attempt 1/2, ~2s delay)",
+        "- ✗ retry attempt 1/2 failed",
+        "- ▸ retrying provider (attempt 2/2, ~4s delay)",
+        "- ✗ retry exhausted: 429 limit",
+    ]
 
 
 def test_1739_export_lists_compactions_but_not_thinking() -> None:

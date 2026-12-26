@@ -113,8 +113,8 @@ Rules:
   `@untether_bot` that addresses the bot in a `/listen mentions` group, is dropped from
   the prompt ([#1278](https://github.com/littlebearapps/untether/issues/1278),
   [#1383](https://github.com/littlebearapps/untether/issues/1383)).
-- If a reply contains a `dir:` line, Untether **ignores new directives** and uses
-  the reply context.
+- If you reply to a message whose `🏷` line has a `dir:` part, Untether **ignores new
+  directives** and uses that project.
 
 ## Context footer (`dir:`)
 
@@ -123,7 +123,9 @@ When a run has project context, Untether appends a footer as part of the `🏷` 
 - With branch: `dir: <project> @<branch>`
 - Without branch: `dir: <project>`
 
-The `dir:` line is parsed from replies and takes precedence over new directives.
+When you reply to a message, Untether reads its last `🏷` line, and the project there takes
+precedence over new directives. A `dir:` line anywhere else, such as in YAML the agent wrote, is
+ignored, and so is a `🏷` or `↩️` line the agent quoted in the middle of its answer ([#1828](https://github.com/littlebearapps/untether/issues/1828)).
 With `[footer] show_info_line = false`, or **🏷 Info line** off in `/config`
 for the engine that wrote the message (it is saved per engine)
 ([#243](https://github.com/littlebearapps/untether/issues/243)), messages carry no
@@ -133,7 +135,8 @@ to the project and branch that session last ran in, from Untether's own record. 
 covers sessions run in the same chat and is kept in memory, so it is lost at a restart. In
 every other case the reply resolves like any other message in that chat or topic (steps 2
 onwards below), even if the message was sent while the line was on.
-For backwards compatibility, Untether also accepts the older `ctx:` format when parsing replies.
+For backwards compatibility, Untether also accepts the older `ctx:` format when parsing replies,
+if the message has no `🏷` line and the project exists.
 
 When a message arrives in a chat whose `chat_id` matches `projects.<alias>.chat_id`,
 Untether defaults the project context to that alias unless a reply `dir:` or explicit
@@ -146,7 +149,7 @@ ambient context instead.
 
 Precedence, highest first:
 
-1. a `dir:` (or `ctx:`) line in the replied-to message
+1. the `dir:` (or older `ctx:`) footer of the replied-to message
 2. `/<project-alias>` and `@branch` directives
 3. the ambient context (topic binding, else `/ctx` binding)
 4. the chat's project (`projects.<alias>.chat_id`), else `default_project`

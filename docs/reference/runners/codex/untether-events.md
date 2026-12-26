@@ -16,7 +16,7 @@ codex [extra_args] [--profile <p>] [--model=<m>] [-c model_reasoning_effort=<lev
 
 * **`extra_args`** default to `["-c", "notify=[]"]` and sit at the root, before `exec`. A deny-list rejects managed flags (`--json`, `--skip-git-repo-check`, `--color`, `--output-schema`, `--output-last-message`, `--ask-for-approval`/`-a`, exec-only `--ignore-rules`/`--ignore-user-config`), bypass flags (`--yolo`, `--dangerously-bypass-approvals-and-sandbox`, `--approve-for-me`, `--not-so-yolo`, `--dangerously-bypass-hook-trust`, `--sandbox danger-full-access`, `-c` values mentioning `danger-full-access`, `:danger`, `bypass` or `dangerously`, checked both as written and TOML-decoded, so `\uXXXX` escapes and quoted keys don't hide them, [#1602](https://github.com/littlebearapps/untether/issues/1602)), workspace flags (`--cd`/`-C`, `--worktree`, exec-level `--trust` from codex-cli 0.169.0, which would save project trust for future chats, [#1040](https://github.com/littlebearapps/untether/issues/1040), and `--remote` / `--remote-auth-token-env`, which from codex-cli 0.171.0 run the turn on another app server outside Untether's permission modes, [#1394](https://github.com/littlebearapps/untether/issues/1394)) and a bare `--`, in every spelling. A blocked flag stops the Codex engine loading, and the error names the flag ([#209](https://github.com/littlebearapps/untether/issues/209), see [Engine CLI flags](../../../how-to/security.md#engine-cli-flags-extra_args)). Root `--sandbox read-only|workspace-write` stays allowed.
 * **Approval policy** (`/config` → Approval policy): **full auto** (default) adds no sandbox flag, so Codex uses its own sandbox setting. **safe** adds `--sandbox read-only` at the `exec` level (before `resume`, which has no `--sandbox`), so it outranks root-level sandbox flags and `config.toml`. Untether never passes `--ask-for-approval`: `codex exec` ignores it and forces approval to `never` ([#830](https://github.com/littlebearapps/untether/issues/830)). Any other `permission_mode` value logs `codex.permission_mode.unknown` once per value and runs full auto, except on a webhook run, which runs safe instead and logs `codex.webhook_unknown_mode_safe` ([#1142](https://github.com/littlebearapps/untether/issues/1142)).
-* **Model and resume id** are validated before spawn (no leading dash, no control characters; `runner.argv.invalid_value`). The model is joined to its flag; the thread id is positional in `exec resume`, where clap (0.160.1) reads a dash-leading token as an option, so validation is the whole defence there ([#1034](https://github.com/littlebearapps/untether/issues/1034)).
+* **Model and resume id** are validated before spawn (no leading dash, no control characters; `runner.argv.invalid_value`). The model is joined to its flag; the thread id is positional in `exec resume`, where clap (0.160.1) reads a dash-leading token as an option, so validation is the whole defence there ([#1034](https://github.com/littlebearapps/untether/issues/1034)). With no chat override, a resumed run gets `--model=<Codex's configured model>`, read before the spawn when it isn't cached (at most 4 s, and not when the pre-spawn guard refuses the run), so the thread doesn't keep a cleared model. If the read fails or takes longer, no model is passed, the thread keeps its saved one and `/new` starts fresh ([#1747](https://github.com/littlebearapps/untether/issues/1747)).
 * **Resume value = thread UUID only** ([#1065](https://github.com/littlebearapps/untether/issues/1065), checked on codex-cli 0.162.1, 2026-10-13). `codex exec resume [SESSION_ID]` natively takes a thread id **or a thread name**, but an unknown name (or any other non-UUID value, such as a URL) silently starts a **new** thread instead of failing, while an unknown UUID fails cleanly (`no rollout found for thread id …`). Untether keys sessions on the `thread.started` UUID, so a name never resumed under Untether anyway (the run failed the "emitted session id … but expected …" check after the new thread was created). `CodexRunner.check_resume_value` therefore refuses anything but a UUID before spawning. Native gap recorded here: thread names are not available on Untether's surface; revisit if Codex adds a strict lookup (fail when the name is unknown) or reports the name with the thread id.
 * **Reasoning** (`/config` → Reasoning): the levels the model lists in Codex's `model/list` (`low` … `max`, and `ultra` / `persistent` where listed, [#1664](https://github.com/littlebearapps/untether/issues/1664), [#846](https://github.com/littlebearapps/untether/issues/846)), passed as `-c model_reasoning_effort=<level>`; the usual four when the catalogue can't be read or doesn't list the model. `/reasoning` and the buttons share that list, so no other level can be set ([#1700](https://github.com/littlebearapps/untether/issues/1700)). `minimal` is not offered ([#416](https://github.com/littlebearapps/untether/issues/416)).
 * **Web search** (`/config` → Web search, [#423](https://github.com/littlebearapps/untether/issues/423)): Live adds `-c web_search="live"`, Off `-c web_search="disabled"`, after `extra_args` so it wins over an operator's own `-c web_search`; Codex default adds nothing.
@@ -40,7 +40,7 @@ Emitted **as soon as the resume token is known** (Codex: `thread.started.thread_
 }
 ```
 
-Note: Codex JSONL does not include model or permission info in its event stream. The runner populates `meta.model` from the `/config` model override, else the model Codex's own config resolves to from a cached zero-token app-server read (`runners/codex_reads.py`; a later supplementary `started` carries it when that read lands mid-run), else leaves it out — never a guessed name ([#1360](https://github.com/littlebearapps/untether/issues/1360)). `meta.effort` is set when a reasoning level is set, and `meta.permissionMode` only when the approval policy is `safe` (non-default). See [Invocation](#invocation) for what each setting does to argv.
+Note: Codex JSONL does not include model or permission info in its event stream. The runner populates `meta.model` from the `/config` model override, else the model Codex's own config resolves to from a cached zero-token app-server read (`runners/codex_reads.py`; a later supplementary `started` carries it when that read lands mid-run), else leaves it out — never a guessed name ([#1360](https://github.com/littlebearapps/untether/issues/1360)). On a resumed run it names only a model that was passed ([#1747](https://github.com/littlebearapps/untether/issues/1747)). `meta.effort` is set when a reasoning level is set, and `meta.permissionMode` only when the approval policy is `safe` (non-default). See [Invocation](#invocation) for what each setting does to argv.
 
 ### 2) `action`
 
@@ -80,7 +80,7 @@ Emitted once at end-of-run with the **final answer** (from `agent_message`) and 
 }
 ```
 
-The runner forwards `turn.completed.usage` unchanged: all five fields, as the thread's running total. The bridge then rewrites the five flat fields to **this run's delta** using the per-thread ledger in `session_costs.json`, and adds `thread_total_usage` (the running total) and `token_delta_source` ([#419](https://github.com/littlebearapps/untether/issues/419); details in the [cheatsheet](exec-json-cheatsheet.md)). `/usage` in a Codex chat shows Codex's plan quota (both transports, [#966](https://github.com/littlebearapps/untether/issues/966)), then the token totals of the chat's last Codex session, with cached input and reasoning output shown as subsets ([#417](https://github.com/littlebearapps/untether/issues/417)).
+The runner forwards all five fields of `turn.completed.usage` as the thread's running total: unchanged for the process's first turn, summed over its turns for a goal's later ones ([#1746](https://github.com/littlebearapps/untether/issues/1746)). The bridge then rewrites the five flat fields to **this run's delta** using the per-thread ledger in `session_costs.json`, and adds `thread_total_usage` (the running total) and `token_delta_source` ([#419](https://github.com/littlebearapps/untether/issues/419); details in the [cheatsheet](exec-json-cheatsheet.md)). `/usage` in a Codex chat shows Codex's plan quota (both transports, [#966](https://github.com/littlebearapps/untether/issues/966)), then the token totals of the chat's last Codex session, with cached input and reasoning output shown as subsets ([#417](https://github.com/littlebearapps/untether/issues/417)).
 
 How the three events are used:
 
@@ -104,7 +104,7 @@ From the bridge/runner point of view:
 6. Runner must (per Untether’s concurrency invariant) **acquire the per-thread lock as soon as the new thread token is known**, before emitting `started`. 
 7. Runner translates subsequent Codex JSONL lines into `action` events for progress rendering.
 8. Runner captures the final answer from `item.completed` where `item.type="agent_message"`. 
-9. Runner emits exactly one `completed` event when the run ends (`turn.completed` or failure), including the captured final answer.
+9. Runner emits exactly one `completed` event, on the first `turn.completed` or failure, including the captured final answer. It reads on until Codex exits: while a goal is active Codex starts more turns, and each is a `TurnEvent` segment delivered as its own message ([#1746](https://github.com/littlebearapps/untether/issues/1746)).
 
 ---
 
@@ -167,6 +167,8 @@ Codex includes usage:
   * `usage = usage` (optional)
 
 This line is what marks the run as succeeded.
+
+While a goal is active, Codex starts another turn in the same process ([#1746](https://github.com/littlebearapps/untether/issues/1746)). From then on `turn.started` → `TurnEvent(started, reason="unknown")`, the turn's items → `action` as usual, and `turn.completed` / `turn.failed` (or the process exiting mid-turn) → `TurnEvent(completed)`. Lines between turns are dropped. The runner reads up to 16 MB ahead of a slow Telegram send, then lets Codex's writes block. A `/cancel` during such a send stops Codex at once, even if the next turn's lines haven't been handled yet.
 
 ---
 
@@ -461,7 +463,7 @@ This design preserves the Untether ordering/serialisation principles: `started` 
 The answer text arrives in `agent_message`, but `completed` is emitted at the **turn boundary** (`turn.completed` / `turn.failed`), because:
 
 * only `turn.completed` carries the usage,
-* items can still follow an `agent_message`, and `completed` must be the run's last event.
+* items can still follow an `agent_message`, and after `completed` only a goal's `TurnEvent` segments may come.
 
 ---
 

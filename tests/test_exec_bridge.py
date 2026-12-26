@@ -10,10 +10,12 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import anyio
+import httpx
 import pytest
 import structlog.testing
 
 from tests.factories import action_completed, action_started
+from untether.events import EventFactory
 from untether.markdown import MarkdownParts, MarkdownPresenter
 from untether.model import (
     Action,
@@ -8285,6 +8287,288 @@ async def test_1801_empty_resume_does_not_resend_a_live_turns_files(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("sent_before_the_limit", [True, False])
+async def test_1802_a_retry_skips_files_sent_before_the_time_limit(
+    tmp_path, quarantine_store, monkeypatch, sent_before_the_limit: bool
+) -> None:
+    """The limit on work after an answer cancelled the delivery between two
+    files, and the automatic retry sent the first one again: files were only
+    recorded once the whole batch was done. One cancelled while it waited
+    counts as sent too: Telegram's outbox still delivers it."""
+    import time
+    from types import SimpleNamespace
+
+    import untether.runner_bridge as rb
+    from untether.runner import JsonlStreamState, publish_run_stream
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    class _LiveEmptyThenAnswerRunner(_EmptyThenAnswerRunner):
+        async def run(self, prompt, resume):
+            if not self.calls:
+                stream = JsonlStreamState(expected_session=None)
+                stream.engine_state = SimpleNamespace(live_mode=True)
+                publish_run_stream(stream, None)
+            async for evt in super().run(prompt, resume):
+                yield evt
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    names = ["a.md", "b.md"] if sent_before_the_limit else ["b.md", "c.md"]
+    for name in names:
+        (outbox / name).write_text(name, encoding="utf-8")
+    calls: list[str] = []
+
+    async def send_file(_chat, _thread, name, *_rest, **_kw) -> None:
+        calls.append(name)
+        if name == "b.md":
+            await anyio.sleep(5)
+
+    monkeypatch.setattr(rb, "_EARLY_DELIVERY_TIMEOUT_S", 0.2)
+    runner = _LiveEmptyThenAnswerRunner()
+    cfg = _outbox_cfg(FakeTransport(), send_file, outbox_cleanup=False)
+    token = set_run_base_dir(tmp_path)
+    try:
+        with anyio.fail_after(10):
+            await handle_message(
+                cfg,
+                runner=runner,
+                incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+                resume_token=ResumeToken(engine=CODEX_ENGINE, value="sess-596"),
+                outbox_since=time.time() - 60,
+            )
+    finally:
+        reset_run_base_dir(token)
+
+    assert len(runner.calls) == 2
+    assert calls == names
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup", [True, False])
+async def test_1806_run_folder_stays_while_its_session_is_open(
+    tmp_path, cleanup: bool
+) -> None:
+    """Untether removed the empty folder after sending a live turn's file, so
+    a later background command that writes there failed. It goes once the
+    session has closed."""
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from untether.model import TURN_COMPLETE_MARKER, TurnEvent
+    from untether.runner import JsonlStreamState, publish_run_stream
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    (outbox / "one.md").write_text("one", encoding="utf-8")
+    token_ = ResumeToken(engine="claude", value="sess-1806")
+
+    class _BgRunner(ScriptRunner):
+        async def run(self, prompt, resume):
+            stream = JsonlStreamState(expected_session=None)
+            stream.engine_state = SimpleNamespace(live_mode=True)
+            publish_run_stream(stream, None)
+            async for evt in super().run(prompt, resume):
+                if isinstance(evt, TurnEvent) and evt.phase == "started":
+                    # ``echo bg > <folder>/bg.md``, with no ``mkdir -p``.
+                    (outbox / "bg.md").write_text("bg", encoding="utf-8")
+                yield evt
+
+    runner = _BgRunner(
+        [
+            Emit(StartedEvent(engine="claude", resume=token_)),
+            Emit(
+                StartedEvent(
+                    engine="claude",
+                    resume=token_,
+                    meta={"complete": TURN_COMPLETE_MARKER},
+                )
+            ),
+            Emit(CompletedEvent(engine="claude", ok=True, answer="ONE", resume=token_)),
+            Emit(
+                TurnEvent(
+                    engine="claude", phase="started", turn=2, reason="task_finished"
+                )
+            ),
+            Emit(
+                TurnEvent(
+                    engine="claude",
+                    phase="completed",
+                    turn=2,
+                    reason="task_finished",
+                    ok=True,
+                    answer="BG DONE",
+                )
+            ),
+        ],
+        engine="claude",
+        resume_value=token_.value,
+    )
+    send_file = AsyncMock()
+    token = set_run_base_dir(tmp_path)
+    try:
+        with anyio.fail_after(10):
+            await handle_message(
+                _outbox_cfg(FakeTransport(), send_file, outbox_cleanup=cleanup),
+                runner=runner,
+                incoming=IncomingMessage(channel_id=1, message_id=10, text="go"),
+                resume_token=None,
+                outbox_since=time.time() - 60,
+            )
+    finally:
+        reset_run_base_dir(token)
+
+    assert [c[0][2] for c in send_file.call_args_list] == ["one.md", "bg.md"]
+    assert (tmp_path / ".untether-outbox").exists() is not cleanup
+
+
+def _refusing_send(failure: int | Exception):
+    """The real client and outbox over a network where every call fails."""
+    import functools
+
+    from untether.telegram.client import TelegramClient
+    from untether.telegram.outbox_delivery import send_outbox_file
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if isinstance(failure, Exception):
+            raise failure
+        why = "Request Entity Too Large" if failure == 413 else "no"
+        return httpx.Response(failure, json={"ok": False, "description": why})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = TelegramClient("123:abcDEF_ghij", http_client=http, private_chat_rps=0)
+    return client, functools.partial(send_outbox_file, client)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("notify_skipped", [True, False])
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("failure", [400, 413, 502, httpx.ConnectError("down")])
+async def test_the_chat_hears_of_a_file_telegram_refused(
+    tmp_path, failure: int | Exception, live: bool, notify_skipped: bool
+) -> None:
+    """Once per file, naming it and where it is, even when a live session's
+    later deliveries are refused as well. It stays on disk."""
+    from types import SimpleNamespace
+
+    from untether.runner import JsonlStreamState, publish_run_stream
+    from untether.transport import current_message_kind
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+
+    class _Runner(ScriptRunner):
+        async def run(self, prompt, resume):
+            if live:
+                stream = JsonlStreamState(expected_session=None)
+                stream.engine_state = SimpleNamespace(live_mode=True)
+                publish_run_stream(stream, None)
+            (outbox / "report.md").write_text("text", encoding="utf-8")
+            async for evt in super().run(prompt, resume):
+                yield evt
+
+    kinds: list[str | None] = []
+
+    class _Transport(FakeTransport):
+        async def send(self, **kwargs):
+            if "couldn't be sent" in kwargs["message"].text:
+                kinds.append(current_message_kind())
+            return await super().send(**kwargs)
+
+    client, send_file = _refusing_send(failure)
+    await client._outbox.ensure_worker()  # its task group belongs to this task
+    transport = _Transport()
+    token = set_run_base_dir(tmp_path)
+    try:
+        with structlog.testing.capture_logs() as logs, anyio.fail_after(20):
+            await handle_message(
+                _outbox_cfg(transport, send_file, outbox_notify_skipped=notify_skipped),
+                runner=_Runner([Return(answer="ok")], engine="claude"),
+                incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+                resume_token=None,
+            )
+    finally:
+        reset_run_base_dir(token)
+        await client.close()
+
+    path = f".untether-outbox/{_RUN_OUTBOX}/report.md"
+    assert (tmp_path / path).read_text(encoding="utf-8") == "text"
+    assert not [e for e in logs if e["event"] in {"outbox.sent", "outbox.delivered"}]
+    (notice,) = [
+        c["message"].text
+        for c in transport.send_calls
+        if "couldn't be sent" in c["message"].text
+    ]
+    assert notice == (
+        "📎 1 file couldn't be sent to Telegram:\n"
+        f"- report.md — still at {path}\n"
+        "Untether removes it after 7 days. "
+        + (
+            "It's too large for Telegram, so /file get can't send it either."
+            if failure == 413
+            else f"To try again, send /file get {path}"
+        )
+    )
+    assert kinds == ["final"]  # kept and sent again after an outage (#1207)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("why", ["cut_off", "written_after_the_last_turn"])
+async def test_1802_a_live_runs_last_files_go_out_when_it_ends(
+    tmp_path, monkeypatch, why: str
+) -> None:
+    """With no later turn to deliver them, files left by a cut-off delivery, or
+    written by a background command after the last turn, were never sent."""
+    from types import SimpleNamespace
+
+    import untether.runner_bridge as rb
+    from untether.runner import JsonlStreamState, publish_run_stream
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    names = ["a.md", "b.md", "c.md"]
+
+    class _Runner(ScriptRunner):
+        async def run(self, prompt, resume):
+            stream = JsonlStreamState(expected_session=None)
+            stream.engine_state = SimpleNamespace(live_mode=True)
+            publish_run_stream(stream, None)
+            async for evt in super().run(prompt, resume):
+                if why == "cut_off":
+                    for name in names:
+                        (outbox / name).write_text(name, encoding="utf-8")
+                yield evt
+            if why != "cut_off":  # the answer is out by now
+                for name in names:
+                    (outbox / name).write_text(name, encoding="utf-8")
+
+    calls: list[str] = []
+
+    async def send_file(_chat, _thread, name, *_rest, **_kw) -> None:
+        calls.append(name)
+        if why == "cut_off" and calls == ["a.md", "b.md"]:
+            await anyio.sleep(5)
+
+    monkeypatch.setattr(rb, "_EARLY_DELIVERY_TIMEOUT_S", 0.3)
+    token = set_run_base_dir(tmp_path)
+    try:
+        with anyio.fail_after(10):
+            await handle_message(
+                _outbox_cfg(FakeTransport(), send_file),
+                runner=_Runner([Return(answer="ok")], engine="claude"),
+                incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+                resume_token=None,
+            )
+    finally:
+        reset_run_base_dir(token)
+
+    assert calls == names
+
+
+@pytest.mark.anyio
 async def test_924_live_turn_uses_run_since_not_turn_start(
     tmp_path, monkeypatch
 ) -> None:
@@ -10467,7 +10751,7 @@ async def test_1719_outbox_files_stand_in_for_the_text(tmp_path) -> None:
     (outbox / "result.txt").write_text("hello", encoding="utf-8")
     sent: list[str] = []
 
-    async def send_file(_ch, _th, filename, _content, _reply, _caption):
+    async def send_file(_ch, _th, filename, _content, _reply, _caption, **_kw):
         sent.append(filename)
 
     token = set_run_base_dir(tmp_path)
@@ -15535,6 +15819,138 @@ async def test_1711_stall_notice_goes_once_a_live_run_has_its_final() -> None:
 
 
 @pytest.mark.anyio
+async def test_1779_stall_notice_goes_once_the_run_recovers() -> None:
+    """The notice outlived the wait it described: the run moved on for hours
+    under "/cancel to stop.". It goes at the next tick, and a later stall
+    sends a new one."""
+    transport = FakeTransport()
+    clock = _FakeClock(start=100.0)
+    edits = _stalled_1711(transport, clock)
+    done = ActionEvent(
+        engine="codex",
+        action=Action(id="a-1", kind="command", title="ls"),
+        phase="completed",
+        ok=True,
+    )
+    await _run_920(
+        edits,
+        [lambda: clock.set(100.1), 1, lambda: edits.on_event(done), 1]
+        + [lambda: clock.set(100.9), 1],
+    )
+    first, second = transport.send_calls
+    assert transport.delete_calls == [first["ref"]]
+    assert second["options"].replace is None
+
+
+async def _notice_1779(
+    *,
+    working: int,
+    running: str | None = None,
+    done: str | None = None,
+    note: str | None = None,
+    tree_active: bool = True,
+) -> str:
+    """The first stall notice of a Claude run with 9 idle MCP servers (in the
+    CLI's own process group) and ``working`` Bash shells (in their own)."""
+    from unittest.mock import patch
+
+    from untether.utils.proc_diag import CliChild, CliScan, ProcessDiag
+
+    mcp = range(5001, 5010)
+    shells = range(6001, 6001 + working)
+    scan = CliScan(
+        cli_pid=12345,
+        cli_pgid=12345,
+        children={
+            pid: CliChild(argv=["x"], pgid=pgid, start_id=1, started_by=1.0)
+            for pid, pgid in [(p, 12345) for p in mcp] + [(p, p) for p in shells]
+        },
+    )
+    ticks = iter(range(1_000_000))
+
+    def diag(pid: int) -> ProcessDiag:
+        return ProcessDiag(
+            pid=pid,
+            alive=True,
+            state="S",
+            cpu_utime=1000,
+            cpu_stime=200,
+            child_pids=[*mcp, *shells],
+            tree_cpu_utime=3000 + (next(ticks) * 300 if tree_active else 0),
+            tree_cpu_stime=600,
+        )
+
+    transport = FakeTransport()
+    clock = _FakeClock(start=100.0)
+    edits = _make_edits(transport, _KeyboardPresenter(), clock=clock, engine="claude")
+    if title := running or done:
+        await edits.on_event(
+            ActionEvent(
+                engine="claude",
+                action=Action(id="a-1", kind="command", title=title),
+                phase="started" if running else "completed",
+                ok=None if running else True,
+            )
+        )
+    if note:
+        await edits.on_event(
+            ActionEvent(
+                engine="claude",
+                action=Action(id="n-1", kind="note", title=note),
+                phase="completed",
+                ok=True,
+            )
+        )
+    edits._stall_check_interval = 0.01
+    edits._STALL_THRESHOLD_SUBAGENT = 0.05
+    edits._stall_repeat_seconds = 50.0
+    edits.pid = 12345
+
+    with (
+        patch("untether.utils.proc_diag.collect_proc_diag", side_effect=diag),
+        patch("untether.utils.proc_diag.cli_children", return_value=scan),
+        anyio.fail_after(5),
+    ):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(edits._stall_monitor)
+            await anyio.sleep(0.05)  # a CPU baseline before the threshold
+            clock.set(1000.0)
+            while not transport.send_calls:
+                await anyio.sleep(0.005)
+            tg.cancel_scope.cancel()
+    return transport.send_calls[0]["message"].text
+
+
+@pytest.mark.anyio
+async def test_1779_notice_names_the_running_bash_command() -> None:
+    """The first line of a multi-line command is marked as only its start."""
+    text = await _notice_1779(running="grep -c x f\nsleep 1100", working=1)
+    assert text == (
+        "⏳ Bash command still running (15 min)\nLast: grep -c x f …\n/cancel to stop."
+    )
+    # A finished row after it (Claude's "7-day limit 87% used") changes nothing.
+    assert text == await _notice_1779(
+        running="grep -c x f\nsleep 1100", working=1, note="⚠️ 7-day limit 87% used"
+    )
+
+
+@pytest.mark.anyio
+async def test_1779_notice_counts_only_working_children() -> None:
+    """MCP servers aren't work being waited on."""
+    text = await _notice_1779(working=2)
+    assert text.startswith("⏳ Waiting for child processes (2 children, 15 min)")
+
+
+@pytest.mark.anyio
+async def test_1779_only_mcp_servers_left_is_not_a_child_wait() -> None:
+    """Nor is the command that finished before the silence still running."""
+    text = await _notice_1779(done="ls", working=0, tree_active=False)
+    assert text.startswith("⏳ No progress for 15 min")
+    assert "Bash" not in text
+    assert "child" not in text
+
+
+@pytest.mark.anyio
 async def test_920_cadence_every_30_min() -> None:
     """Regression: after 30 min the reminder repeated every 3 min."""
     transport = FakeTransport()
@@ -17277,3 +17693,96 @@ def test_1594_user_text_naming_the_folder_is_not_told() -> None:
     ):
         _, told = _apply_preamble_named("go", "claude", outbox_dir=run)
     assert told is True
+
+
+# --- #1792: a run's result is accounted once, delivered or not --------------
+
+
+class _AnswerThenHold:
+    """A runner whose process outlives its answer, like a live session or a
+    child holding the pipe."""
+
+    def __init__(self, engine: str) -> None:
+        self.engine = engine
+        self.runner = ScriptRunner([], engine=engine)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.runner, name)
+
+    async def run(self, prompt: str, resume: ResumeToken | None):
+        token = ResumeToken(engine=self.engine, value="s-1792")
+        factory = EventFactory(self.engine)
+        yield factory.started(token, title=self.engine)
+        yield factory.completed_ok(
+            answer="ANSWER",
+            resume=token,
+            usage={"input_tokens": 1000, "output_tokens": 10},
+        )
+        await anyio.sleep_forever()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancelled", [True, False])
+@pytest.mark.parametrize("engine", ["codex", "antigravity", "opencode"])
+async def test_1792_a_failed_send_never_records_the_tokens_twice(
+    engine: str, cancelled: bool
+) -> None:
+    """The send raises after the accounting. Then the user cancels, or the
+    process ends and the delivery is tried again."""
+    from untether.runner_bridge import RunningTask
+    from untether.session_costs import get_session_cost_ledger
+
+    class Transport(FakeTransport):
+        failed = 0
+
+        async def send(self, *, channel_id, message, options=None):
+            if "ANSWER" in message.text and not self.failed:
+                self.failed += 1
+                raise RuntimeError("send failed")
+            return await super().send(
+                channel_id=channel_id, message=message, options=options
+            )
+
+    transport = Transport()
+    runner = _AnswerThenHold(engine)
+    if not cancelled:
+        hold = runner.run
+
+        async def run(prompt: str, resume: ResumeToken | None):
+            async for evt in hold(prompt, resume):
+                yield evt
+                if isinstance(evt, CompletedEvent):
+                    return
+
+        runner.run = run  # type: ignore[method-assign]
+    running: dict[Any, RunningTask] = {}
+
+    async def cancel() -> None:
+        while not transport.failed:
+            await anyio.sleep(0.01)
+        for task in list(running.values()):
+            task.cancel_requested.set()
+
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    # Captured: rendering the logged traceback would take seconds.
+    with structlog.testing.capture_logs(), anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            if cancelled:
+                tg.start_soon(cancel)
+            await handle_message(
+                cfg,
+                runner=runner,  # type: ignore[arg-type]
+                incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+                resume_token=None,
+                running_tasks=running,
+            )
+    assert transport.failed == 1
+    delivered = any("ANSWER" in c["message"].text for c in transport.send_calls)
+    assert delivered is not cancelled
+    session = get_session_cost_ledger().session_tokens(engine, "s-1792")
+    assert session is not None
+    assert session.totals["input_tokens"] == 1000
+    assert session.last_run["input_tokens"] == 1000
+    assert session.runs == 1

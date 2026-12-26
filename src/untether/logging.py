@@ -64,6 +64,10 @@ AUTHORIZATION_RE = re.compile(
     r"(?=[a-z]*+[0-9])(?=[0-9]*+[a-z])[a-z0-9]{12})))?"
     r"([^\s\"',;}\]]+)"
 )
+# #1807: not a credential but Codex Auto-review's own rating, "(risk: low,
+# authorization: high): …" (its ``GuardianUserAuthorization`` levels, 0.179.0).
+# Only a whole level with its closing bracket.
+_CODEX_AUTHORIZATION_LEVEL_RE = re.compile(r"(?:unknown|low|medium|high)\):?")
 # A bare ``Bearer <credential>`` (no Authorization prefix).
 BEARER_RE = re.compile(r"(?i)\b(bearer(?:\s+|\s*[:=]\s*))([A-Za-z0-9._~+/=-]+)")
 # #1599: ``--api-key <value>`` / ``--auth-token <value>`` on a command line.
@@ -219,7 +223,10 @@ def _redact_authorization(match: re.Match[str], marker: str) -> str:
         return match.group(0)
     # With an explicit scheme the value is a credential by construction;
     # without one (``Authorization: failed``) fall back to the heuristic.
-    if scheme is None and not _looks_like_credential(value):
+    if scheme is None and (
+        not _looks_like_credential(value)
+        or _CODEX_AUTHORIZATION_LEVEL_RE.fullmatch(value)
+    ):
         return match.group(0)
     return f"{prefix}{scheme or ''}{marker}"
 

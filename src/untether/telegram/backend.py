@@ -5,6 +5,7 @@ import sys
 import time
 from collections.abc import Collection
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -33,6 +34,7 @@ from .bridge import (
 )
 from .client import TelegramClient
 from .onboarding import check_setup, interactive_setup
+from .outbox_delivery import send_outbox_file
 from .topics import _resolve_topics_scope_raw
 
 logger = get_logger(__name__)
@@ -378,29 +380,12 @@ class TelegramBackend(TransportBackend):
         )
         _files_enabled = settings.files.enabled and settings.files.outbox_enabled
 
-        async def _send_file_via_bot(
-            chat_id: int,
-            thread_id: int | None,
-            filename: str,
-            content: bytes,
-            reply_to: int | None,
-            caption: str | None,
-        ) -> None:
-            await bot.send_document(
-                chat_id=chat_id,
-                filename=filename,
-                content=content,
-                reply_to_message_id=reply_to,
-                message_thread_id=thread_id,
-                caption=caption,
-            )
-
         exec_cfg = ExecBridgeConfig(
             transport=transport,
             presenter=presenter,
             final_notify=final_notify,
             min_render_interval=progress_cfg.min_render_interval,
-            send_file=_send_file_via_bot if _files_enabled else None,
+            send_file=partial(send_outbox_file, bot) if _files_enabled else None,
             outbox_config=settings.files if _files_enabled else None,
         )
         cfg = TelegramBridgeConfig(

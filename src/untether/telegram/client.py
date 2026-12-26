@@ -271,7 +271,19 @@ class TelegramClient:
         message_thread_id: int | None = None,
         disable_notification: bool | None = False,
         caption: str | None = None,
+        *,
+        on_unsent: Callable[[], None] | None = None,
     ) -> Message | None:
+        """``on_unsent``: called when the file certainly won't arrive although
+        its waiter was cancelled. One still queued then is withdrawn; one on its
+        way reports a failure when it ends."""
+
+        async def report(result: object) -> None:
+            if result is None and on_unsent is not None:
+                on_unsent()
+
+        self.pop_document_error(chat_id)  # an earlier upload's
+
         async def execute() -> Message | None:
             return await self._client.send_document(
                 chat_id=chat_id,
@@ -289,6 +301,8 @@ class TelegramClient:
             execute=execute,
             priority=SEND_PRIORITY,
             chat_id=chat_id,
+            on_dropped=on_unsent,
+            on_abandoned=report if on_unsent is not None else None,
         )
 
     def pop_edit_error(self, chat_id: int, message_id: int) -> str | None:
@@ -298,6 +312,11 @@ class TelegramClient:
         if callable(pop):
             return pop("editMessageText", chat_id, message_id)
         return None
+
+    def pop_document_error(self, chat_id: int) -> str | None:
+        """Why the last ``sendDocument`` to the chat failed, if it did."""
+        pop = getattr(self._client, "pop_last_api_error", None)
+        return pop("sendDocument", chat_id, None) if callable(pop) else None
 
     def pop_unconfirmed_send(self, chat_id: int) -> bool:
         """#1029: True once if the last ``sendMessage`` to the chat ended
