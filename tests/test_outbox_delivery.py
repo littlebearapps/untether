@@ -1615,3 +1615,17 @@ async def test_a_send_cut_off_by_the_time_limit_is_sent_once(
     await client.close()
 
     assert arrived.count("a.md") == 1
+
+
+@pytest.mark.anyio
+async def test_a_dropped_upload_does_not_report_an_earlier_ones_error() -> None:
+    from tests.telegram_fakes import FakeBot
+    from untether.telegram.client import TelegramClient
+
+    bot = FakeBot()
+    errors = {("sendDocument", 1, None): "Request Entity Too Large"}
+    bot.pop_last_api_error = lambda *key: errors.pop(key, None)  # type: ignore[attr-defined]
+    client = TelegramClient(client=bot)
+    await client.close()  # so the upload is dropped before it is sent
+    assert await client.send_document(1, "a.md", b"a") is None
+    assert client.pop_document_error(1) is None

@@ -6142,8 +6142,9 @@ def _is_terminal_tool_result(
 
 
 # Result-text patterns extracted in ``_observe_loop_tool_result``.
-# CronCreate / CronDelete share the ``\bjob ([0-9a-f]{8})\b`` form (Probe 5).
-_LOOP_CRON_ID_RE = re.compile(r"\bjob ([0-9a-f]{8})\b")
+# The text fallback for CronCreate: "Scheduled recurring job <id>", "Scheduled
+# one-shot task <id>" (CLI 2.1.358).
+_LOOP_CRON_ID_RE = re.compile(r"\b(?:job|task) ([0-9a-f]{8})\b")
 # ScheduleWakeup result text reports the runtime-clamped delay as ``(in Ns)``.
 _LOOP_WAKEUP_DELAY_RE = re.compile(r"\(in (\d+)s\)")
 
@@ -6460,7 +6461,7 @@ def _loop_schedule_text(cron_expression: str | None) -> str:
 def _no_bind_match(text: str) -> str:
     """Keep ``_LOOP_CRON_ID_RE`` from matching model-facing text (a prompt
     quoting "job deadbeef" would otherwise mis-bind an upstream id)."""
-    return _LOOP_CRON_ID_RE.sub(lambda m: f"job #{m.group(1)}", text)
+    return _LOOP_CRON_ID_RE.sub(lambda m: m.group(0).replace(" ", " #"), text)
 
 
 def _loop_deny_reason(token: str) -> str:
@@ -6634,6 +6635,7 @@ def _observe_loop_tool_result(
     result_content: object,
     *,
     is_error: bool = False,
+    structured: object = None,
 ) -> None:
     """Observe ``CronCreate`` ``tool_result`` events and bind the upstream
     8-character cron ID to the matching pending entry (#289).
@@ -6642,21 +6644,25 @@ def _observe_loop_tool_result(
     matching entry exists (e.g. master toggle was off when tool_use was
     observed).  Idempotent — bind_upstream_id is a no-op for unknown
     tool_use_ids. #925: an error result (a hook-denied CronCreate) never
-    binds — the CLI holds no job for it.
+    binds — the CLI holds no job for it. #1773: ``structured`` is the frame's
+    own ``tool_use_result`` (``{"id": …, "recurring": …}``), read first; the
+    text's wording differs between recurring and one-off jobs.
     """
-    if is_error:
-        return
-    if not isinstance(result_content, str):
-        # tool_result.content can be list[dict] for multi-block results.
-        # CronCreate / ScheduleWakeup return free-form strings, so anything
-        # else is irrelevant.
-        return
     from .. import loop_scheduler
 
-    match = _LOOP_CRON_ID_RE.search(result_content)
-    if match is None:
+    token = loop_scheduler.token_for_tool_use(tool_use_id)
+    if is_error or token is None:
         return
-    upstream_id = match.group(1)
+    if (loop_scheduler.entry_summary(token) or {}).get("kind") != "cron":
+        return
+    upstream_id = structured.get("id") if isinstance(structured, dict) else None
+    if not isinstance(upstream_id, str) or not upstream_id:
+        match = _LOOP_CRON_ID_RE.search(str(result_content))
+        upstream_id = match.group(1) if match is not None else None
+    if upstream_id is None:
+        # Without the id a CronDelete can't stop our copy, and it may run twice.
+        logger.warning("loop.observe.cron_id_missing", loop=token)
+        return
     loop_scheduler.bind_upstream_id(tool_use_id, upstream_id)
 
 
@@ -8544,6 +8550,8 @@ def _note_wake_turn(
         turn=state.turn + 1,
         suppress=suppress,
     )
+    if session_id is not None:
+        loop_scheduler.note_cli_cron_fire(session_id)
     if suppress and session_id is not None:
         loop_scheduler.mark_cron_suppressed(
             session_id,
@@ -9505,6 +9513,7 @@ def _translate_claude_event_base(
                     tool_use_id,
                     content.content,
                     is_error=bool(getattr(content, "is_error", False)),
+                    structured=event.tool_use_result,
                 )
                 action = state.pending_actions.pop(tool_use_id, None)
                 if action is None:

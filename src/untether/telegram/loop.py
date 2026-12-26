@@ -38,6 +38,7 @@ from ..settings import TelegramTransportSettings
 from ..transport import MessageRef, RenderedMessage, SendOptions, message_kind
 from ..transport_runtime import ResolvedMessage
 from ..utils.error_display import DIRECTIVE_NEXT_STEP, error_reply
+from ..utils.paths import get_run_context
 from . import arrival_order, first_start, held_jobs, settings_barrier
 from .approval_originator import note_message_sender
 from .bridge import CANCEL_CALLBACK_DATA, TelegramBridgeConfig, send_plain
@@ -90,6 +91,7 @@ from .reply_context import (
     reply_is_from_self,
     strip_reply_routing_lines,
 )
+from .state_store import session_slot
 from .steer import FOLLOWUP_COMMAND_IDS, maybe_steer, split_followup_command
 from .topic_state import TopicStateStore, resolve_state_path
 from .topics import (
@@ -192,7 +194,11 @@ async def _clear_failed_session(
     cleared = False
     if topic_store is not None and topic_key is not None:
         cleared = await topic_store.clear_engine_session(
-            topic_key[0], topic_key[1], token.engine, resume=token.value
+            topic_key[0],
+            topic_key[1],
+            token.engine,
+            resume=token.value,
+            context=get_run_context(),
         )
     if chat_session_store is not None and chat_session_key is not None:
         cleared = (
@@ -201,6 +207,7 @@ async def _clear_failed_session(
                 chat_session_key[1],
                 token.engine,
                 resume=token.value,
+                context=get_run_context(),
             )
             or cleared
         )
@@ -2007,6 +2014,7 @@ class ResumeResolver:
         reply_reference_text: str | None = None,
         superseded: Callable[[], bool] | None = None,
         received_at: float | None = None,
+        context: RunContext | None = None,
     ) -> ResumeDecision:
         if resume_token is not None:
             return ResumeDecision(
@@ -2048,6 +2056,7 @@ class ResumeResolver:
             chat_session_key=chat_session_key,
             topic_key=topic_key,
             engine_for_session=engine_for_session,
+            context=context,
         )
         return ResumeDecision(resume_token=resume_token, handled_by_running_task=False)
 
@@ -2057,13 +2066,16 @@ class ResumeResolver:
         chat_session_key: tuple[int, int | None] | None,
         topic_key: tuple[int, int] | None,
         engine_for_session: EngineId,
+        context: RunContext | None = None,
     ) -> ResumeToken | None:
-        """The topic's (else the chat's) stored session for this engine."""
+        """The topic's (else the chat's) stored session for this engine, in
+        ``context``'s project if the engine can't take it to another."""
         if self._topic_store is not None and topic_key is not None:
             stored = await self._topic_store.get_session_resume(
                 topic_key[0],
                 topic_key[1],
                 engine_for_session,
+                context=context,
             )
             if stored is not None:
                 return stored
@@ -2072,8 +2084,42 @@ class ResumeResolver:
                 chat_session_key[0],
                 chat_session_key[1],
                 engine_for_session,
+                context=context,
             )
         return None
+
+    async def note_kept_elsewhere(
+        self,
+        *,
+        reply: Callable[..., Awaitable[None]],
+        chat_session_key: tuple[int, int | None] | None,
+        topic_key: tuple[int, int] | None,
+        engine_for_session: EngineId,
+        context: RunContext | None,
+    ) -> None:
+        """Say in one line that a run starts a new session because the saved
+        one belongs to another project."""
+        there: RunContext | None = None
+        if self._topic_store is not None and topic_key is not None:
+            there = await self._topic_store.session_kept_elsewhere(
+                *topic_key, engine_for_session, context
+            )
+        elif self._chat_session_store is not None and chat_session_key is not None:
+            there = await self._chat_session_store.session_kept_elsewhere(
+                *chat_session_key, engine_for_session, context
+            )
+        if there is None:
+            return
+        runtime = self._cfg.runtime
+        place = (
+            f"your session in {_format_context(runtime, there)}"
+            if there.project is not None
+            else "your earlier session"
+        )
+        logger.info("session.kept_elsewhere", engine=engine_for_session)
+        await reply(
+            text=f"🆕 Started a new session here. Switch back to carry on {place}."
+        )
 
 
 class MediaGroupBuffer:
@@ -3158,14 +3204,20 @@ async def run_main_loop(
                             return
                         if state.topic_store is not None and topic_key is not None:
                             await state.topic_store.set_session_resume(
-                                topic_key[0], topic_key[1], token
+                                topic_key[0],
+                                topic_key[1],
+                                token,
+                                context=get_run_context(),
                             )
                         if (
                             state.chat_session_store is not None
                             and chat_session_key is not None
                         ):
                             await state.chat_session_store.set_session_resume(
-                                chat_session_key[0], chat_session_key[1], token
+                                chat_session_key[0],
+                                chat_session_key[1],
+                                token,
+                                context=get_run_context(),
                             )
                     finally:
                         # #1157: the token is known even if saving it
@@ -3890,6 +3942,7 @@ async def run_main_loop(
                     reply_reference_text=reply_reference_text,
                     superseded=superseded,
                     received_at=msg.received_at,
+                    context=context,
                 )
                 if resume_decision.handled_by_running_task:
                     return
@@ -3903,7 +3956,9 @@ async def run_main_loop(
                     ),
                 )
                 start_key = first_start.first_start_key(
-                    topic_key, chat_session_key, engine_resolution.engine
+                    topic_key,
+                    chat_session_key,
+                    session_slot(engine_resolution.engine, context),
                 )
                 while resume_token is None and start_key is not None:
                     # #1157: no check-then-register gap — nothing awaits
@@ -3953,6 +4008,7 @@ async def run_main_loop(
                             chat_session_key=chat_session_key,
                             topic_key=topic_key,
                             engine_for_session=engine_resolution.engine,
+                            context=context,
                         )
                 if ticket is not None and ticket.dropped_by is not None:
                     # #1727: /cancel while it was on its way here.
@@ -3964,6 +4020,17 @@ async def run_main_loop(
                 # covers this message from here.
                 first_start.close_route(route)
                 if resume_token is None:
+                    # Beside the run: no await may come before ``register``.
+                    tg.start_soon(
+                        partial(
+                            resume_resolver.note_kept_elsewhere,
+                            reply=make_reply(cfg, msg),
+                            chat_session_key=chat_session_key,
+                            topic_key=topic_key,
+                            engine_for_session=engine_resolution.engine,
+                            context=context,
+                        )
+                    )
                     if start_key is None:
                         arrival_order.done(ticket)
                         await run_job(
@@ -4076,6 +4143,7 @@ async def run_main_loop(
                             chat_session_key=chat_session_key,
                             topic_key=topic_key,
                             engine_for_session=engine,
+                            context=resolved.context,
                         )
                     return token
 

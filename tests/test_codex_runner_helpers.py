@@ -1287,9 +1287,53 @@ async def test_1747_cancel_while_the_config_is_read_starts_nothing(
     assert not (tmp_path / "run-started").exists()
 
 
+@pytest.mark.anyio
+async def test_1747_a_run_the_guard_refuses_starts_no_config_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#838: the guard comes before any spawn, the read's version and support
+    probes included. It refuses the run once, with its own event."""
+    from untether.model import ResumeToken
+    from untether.runner import PRESPAWN_BLOCKED_KEY
+    from untether.runners import codex_app_server, codex_reads
+
+    codex = _ThreadModelCodex(tmp_path, monkeypatch)
+    probes: list[str] = []
+    checks: list[ResumeToken | None] = []
+
+    async def version(cmd: str) -> str:
+        probes.append("version")
+        return "0.179.0"
+
+    def support(cmd: str) -> codex_app_server.AppServerSupport:
+        probes.append("support")
+        return codex_app_server.AppServerSupport("0.179.0", ())
+
+    def refuse(self: CodexRunner, resume: ResumeToken | None) -> CompletedEvent:
+        checks.append(resume)
+        return CompletedEvent(
+            engine="codex",
+            ok=False,
+            answer="",
+            resume=resume,
+            error="full",
+            usage={PRESPAWN_BLOCKED_KEY: "ram"},
+        )
+
+    monkeypatch.setattr(codex_reads, "_version", version)
+    monkeypatch.setattr(codex_app_server, "codex_app_server_support", support)
+    monkeypatch.setattr(CodexRunner, "_check_prespawn_ram_guard", refuse)
+    done, _ = await codex.send()
+    assert (done.usage or {})[PRESPAWN_BLOCKED_KEY] == "ram"
+    assert done.resume == ResumeToken(engine="codex", value=codex.SID)
+    assert probes == [] and len(checks) == 1
+    assert codex.runner.last_pid is None
+
+
+@pytest.mark.parametrize("where", ["user", "project", "parent"])
 @pytest.mark.parametrize("change", ["edited", "restored", "removed", "added"])
 def test_1747_a_changed_codex_config_is_not_outvoted_by_the_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, where: str
 ) -> None:
     """A thread started on the new configured model must not be moved back to
     the one read before the change: no model is passed or named until the read
@@ -1297,14 +1341,22 @@ def test_1747_a_changed_codex_config_is_not_outvoted_by_the_cache(
     from tests.test_codex_reads import seed_catalogue
     from untether.runners import codex_reads
 
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    config = tmp_path / "config.toml"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
+    cwd = tmp_path / "repo" / "sub"
+    folder = {
+        "user": tmp_path / "home",
+        "project": cwd / ".codex",
+        "parent": tmp_path / "repo" / ".codex",
+    }[where]
+    cwd.mkdir(parents=True)
+    folder.mkdir()
+    config = folder / "config.toml"
     if change != "added":
         config.write_text('model = "gpt-6.1-sol"\n')
     runner = CodexRunner(codex_cmd="codex", extra_args=[])
-    seed_catalogue("/proj")
+    seed_catalogue(str(cwd))
     # Unchanged, or still without a file: the read is reused.
-    args, _ = _resumed(runner, cwd="/proj")
+    args, _ = _resumed(runner, cwd=str(cwd))
     assert "--model=gpt-6.1-sol" in args
 
     if change == "removed":
@@ -1313,11 +1365,11 @@ def test_1747_a_changed_codex_config_is_not_outvoted_by_the_cache(
         config.write_text('model = "gpt-6-luna"\n')
         when = time.time() + (-3600 if change == "restored" else 5)
         os.utime(config, (when, when))
-    args, shown = _resumed(runner, cwd="/proj")
+    args, shown = _resumed(runner, cwd=str(cwd))
     assert not any("model" in a for a in args)
     assert shown == [None]
     # The next run therefore reads the config again.
-    assert codex_reads.peek_catalogue("codex", "/proj") is None
+    assert codex_reads.peek_catalogue("codex", str(cwd)) is None
 
 
 def test_codex_mini_latest_is_gone() -> None:

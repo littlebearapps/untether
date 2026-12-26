@@ -60,7 +60,7 @@ Voice notes follow the default: a transcribed voice note sent to a steer chat is
 
 ## Change a message you've already sent
 
-Editing a message in Telegram changes nothing: Untether doesn't see edits, so the text you first sent is what runs, even if it was still queued ([#1784](https://github.com/littlebearapps/untether/issues/1784)). To change a queued message, tap **cancel** on its queued card (or reply `/cancel` to that card), then send the new text.
+Editing a message in Telegram changes nothing: Untether doesn't see edits, so the text you first sent is what runs, even if it was still queued ([#1784](https://github.com/littlebearapps/untether/issues/1784)). To change a queued message, tap **cancel** on its queued card (or reply `/cancel` to that card), then send the new text. A message still waiting for the chat's first run to start its conversation has no queued card: `/cancel` or `/new` then drops it along with that run.
 
 ## When a steer can't be delivered
 

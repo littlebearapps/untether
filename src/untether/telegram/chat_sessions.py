@@ -4,9 +4,17 @@ from pathlib import Path
 
 import msgspec
 
+from ..context import RunContext
 from ..logging import get_logger
 from ..model import ResumeToken
-from .state_store import JsonStateStore
+from .state_store import (
+    JsonStateStore,
+    engine_slots,
+    save_session,
+    saved_session,
+    session_kept_elsewhere,
+    slots_naming,
+)
 
 logger = get_logger(__name__)
 
@@ -53,7 +61,12 @@ class ChatSessionStore(JsonStateStore[_ChatSessionsState]):
         )
 
     async def get_session_resume(
-        self, chat_id: int, owner_id: int | None, engine: str
+        self,
+        chat_id: int,
+        owner_id: int | None,
+        engine: str,
+        *,
+        context: RunContext | None = None,
     ) -> ResumeToken | None:
         async with self._lock:
             self._reload_locked_if_needed()
@@ -61,14 +74,27 @@ class ChatSessionStore(JsonStateStore[_ChatSessionsState]):
             if chat is None:
                 logger.debug("session.get.no_chat", chat_id=chat_id, engine=engine)
                 return None
-            entry = chat.sessions.get(engine)
-            if entry is None or not entry.resume:
+            resume = saved_session(chat.sessions, engine, context)
+            if resume is None:
                 logger.debug("session.get.no_resume", chat_id=chat_id, engine=engine)
                 return None
             logger.debug(
-                "session.get.found", chat_id=chat_id, engine=engine, resume=entry.resume
+                "session.get.found", chat_id=chat_id, engine=engine, resume=resume
             )
-            return ResumeToken(engine=engine, value=entry.resume)
+            return ResumeToken(engine=engine, value=resume)
+
+    async def session_kept_elsewhere(
+        self,
+        chat_id: int,
+        owner_id: int | None,
+        engine: str,
+        context: RunContext | None,
+    ) -> RunContext | None:
+        async with self._lock:
+            self._reload_locked_if_needed()
+            chat = self._get_chat_locked(chat_id, owner_id)
+            sessions = chat.sessions if chat is not None else {}
+            return session_kept_elsewhere(sessions, engine, context)
 
     async def sync_startup_cwd(self, cwd: Path) -> bool:
         normalized = str(cwd.expanduser().resolve())
@@ -93,14 +119,20 @@ class ChatSessionStore(JsonStateStore[_ChatSessionsState]):
             return cleared
 
     async def set_session_resume(
-        self, chat_id: int, owner_id: int | None, token: ResumeToken
+        self,
+        chat_id: int,
+        owner_id: int | None,
+        token: ResumeToken,
+        *,
+        context: RunContext | None = None,
     ) -> None:
         async with self._lock:
             self._reload_locked_if_needed()
             if self._state.cwd is None:
                 self._state.cwd = str(Path.cwd().expanduser().resolve())
             chat = self._ensure_chat_locked(chat_id, owner_id)
-            chat.sessions[token.engine] = _SessionState(resume=token.value)
+            state = _SessionState(resume=token.value)
+            save_session(chat.sessions, token.engine, context, state)
             self._save_locked()
             logger.info(
                 "session.resume.saved",
@@ -127,22 +159,27 @@ class ChatSessionStore(JsonStateStore[_ChatSessionsState]):
         engine: str,
         *,
         resume: str | None = None,
+        context: RunContext | None = None,
     ) -> bool:
         """Clear the saved session for a specific engine in a chat.
 
         With ``resume``, clear only when that is the saved session (#1052):
         a stale resume line names some other session, and its failure says
-        nothing about the chat's own. Returns whether a session was removed.
+        nothing about the chat's own. Nor does one in ``context`` say anything
+        about another project's. Returns whether a session was removed.
         """
         async with self._lock:
             self._reload_locked_if_needed()
             chat = self._get_chat_locked(chat_id, owner_id)
             if chat is None:
                 return False
-            saved = chat.sessions.get(engine)
-            if saved is None:
+            slots = engine_slots(chat.sessions, engine)
+            if not slots:
                 return False
-            if resume is not None and saved.resume != resume:
+            saved = chat.sessions[slots[-1]]
+            if resume is not None:
+                slots = slots_naming(chat.sessions, engine, context, resume)
+            if not slots:
                 logger.info(
                     "session.engine_clear_skipped",
                     chat_id=chat_id,
@@ -152,7 +189,8 @@ class ChatSessionStore(JsonStateStore[_ChatSessionsState]):
                     saved=saved.resume,
                 )
                 return False
-            chat.sessions.pop(engine, None)
+            for slot in slots:
+                saved = chat.sessions.pop(slot)
             self._save_locked()
             logger.info(
                 "session.engine_cleared",

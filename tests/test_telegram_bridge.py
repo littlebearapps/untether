@@ -3087,9 +3087,11 @@ async def test_model_clear_on_codex_names_codexs_own_config(
 
     text = transport.send_calls[-1]["message"].text
     assert "chat model override cleared for codex." in text
-    assert ("Codex uses the model in its own config, in this session too" in text) is (
+    assert ("the model in Codex's own config, in this session too" in text) is (
         own_config
     )
+    # Not a promise: an unreadable config leaves the thread as it was.
+    assert ("can't be read. The session may then keep" in text) is own_config
     assert ("may stay on the model it was using" in text) is not own_config
     assert "/new" in text
 
@@ -8830,6 +8832,27 @@ async def test_1176_cancel_after_final_alone_says_nothing_running() -> None:
     )
 
     assert task.cancel_requested.is_set()
+    assert [c["message"].text for c in transport.send_calls] == [
+        "nothing running in this chat."
+    ]
+
+
+@pytest.mark.anyio
+async def test_1746_cancel_after_codex_exec_has_ended_says_nothing_running() -> None:
+    """Its output has ended, so /cancel stopped nothing."""
+    from types import SimpleNamespace
+
+    from untether.runner import JsonlStreamState
+
+    transport = FakeTransport()
+    stream = JsonlStreamState(expected_session=None)
+    stream.starts_own_turns = stream.stdout_eof = True
+    edits = cast(Any, SimpleNamespace(stream=stream))
+    task = RunningTask(final_sent=True, edits=edits)
+    ref = MessageRef(channel_id=123, message_id=42)
+
+    await handle_cancel(make_cfg(transport), _plain_cancel_msg(), {ref: task})
+
     assert [c["message"].text for c in transport.send_calls] == [
         "nothing running in this chat."
     ]

@@ -131,6 +131,12 @@ async def handle_cancel(
         delivered = [
             (ref, t) for ref, t in matches if running_task_is_delivered_teardown(t)
         ]
+        # #1746: Codex exec can still be going on with a goal, whose next turn
+        # has no card yet, so the reply below is the only sign it was stopped.
+        streams = [getattr(t.edits, "stream", None) for _ref, t in delivered]
+        stopped = any(
+            getattr(s, "starts_own_turns", False) and not s.stdout_eof for s in streams
+        )
         if delivered:
             for _ref, task in delivered:
                 task.cancel_requested.set()
@@ -262,6 +268,11 @@ async def handle_cancel(
             # carry, so this reply is always sent.
             text = f"nothing running in this {thread_scope_label(msg)}"
             await reply(text=f"{text} \u2014 {_idle_closed_label(idle_closed)}.")
+            return
+        if stopped:
+            await reply(
+                text="stopped Codex. An answer it had already finished still arrives."
+            )
             return
         await _reply_nothing_running(
             reply,

@@ -18,7 +18,7 @@ from untether import live_sessions
 from untether import runner_bridge as rb
 from untether.config import ProjectConfig, ProjectsConfig
 from untether.context import RunContext
-from untether.directives import parse_context_line
+from untether.directives import DirectiveError, parse_context_line
 from untether.model import (
     Action,
     ActionEvent,
@@ -522,6 +522,27 @@ async def test_1828_reply_to_a_part_that_quotes_a_whole_footer(
     assert runner.calls[0][1] == ResumeToken(engine="codex", value="mine-session")
 
 
+@pytest.mark.parametrize(
+    ("text", "refused"),
+    [
+        (f"done\n\n`ctx: removed`\n\n{RESUME_LINE}", True),  # our old footer
+        (f"done\n\nctx: removed\n🔢 9k in\n\n{RESUME_LINE}", True),
+        ("ctx: removed\n🔢 9k in", False),
+        (f"ctx: removed\n\nthe answer\n\n{RESUME_LINE}", False),
+        (f"dir: removed\n\n{RESUME_LINE}", False),
+    ],
+)
+def test_1828_an_old_footer_of_a_removed_project_is_refused(
+    text: str, refused: bool
+) -> None:
+    projects = ProjectsConfig(projects={})
+    if refused:
+        with pytest.raises(DirectiveError, match="unknown project 'removed'"):
+            parse_context_line(text, projects=projects)
+    else:
+        assert parse_context_line(text, projects=projects) is None
+
+
 @pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("shown", [True, False])
 @pytest.mark.parametrize("end", ["final", "error", "cancel"])
@@ -571,7 +592,12 @@ async def test_1828_reply_finds_the_session_in_every_engines_footer(
     _footer(monkeypatch, show_info_line=shown)
     messages = await _run(runner, cancel=end == "cancel")
     marker = "cancelled" if end == "cancel" else "That was the card."
-    assert router.resolve_resume("and now?", _last(messages, marker)) == own
+    card = _last(messages, marker)
+    assert router.resolve_resume("and now?", card) == own
+    # #1849: its resume line pasted as the chat shows it, arrow and all.
+    (line,) = [ln for ln in card.splitlines() if ln.startswith("↩️") and own.value in ln]
+    assert router.resolve_resume(f"{line}\ncarry on", None) == own
+    assert router.resolve_resume(f"carry on\n  {line}", None) == own
 
 
 YAML = "name: demo\ndir: dist\ntarget: es2022"

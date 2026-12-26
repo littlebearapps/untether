@@ -470,8 +470,7 @@ def own_schedule_enabled() -> bool:
 def bind_upstream_id(tool_use_id: str, upstream_id: str) -> None:
     """Bind the upstream 8-char cron ID to a previously-registered entry.
 
-    Called from the tool_result decode site after parsing the result text
-    via the ``\\bjob ([0-9a-f]{8})\\b`` regex.  No-op if no matching entry
+    Called from the tool_result decode site with the CLI's own job id.  No-op if no matching entry
     (e.g. registration was rejected or the master toggle was off).
 
     #925 D-E: a bound id means the CLI *accepted* the job (a ``-p`` chat, a
@@ -659,6 +658,29 @@ def expire_wakeups_for_session(session_id: str, *, reason: str = "wake_cap") -> 
             _expire(entry, reason=reason)
             expired += 1
     return expired
+
+
+# Claude Code may run a one-off up to 90 s before its minute.
+_CLI_EARLY_FIRE_S = 120.0
+
+
+def note_cli_cron_fire(session_id: str) -> None:
+    """#1773: the CLI's own timer just ran a job in ``session_id``: drop the
+    due one-off it holds. The turn doesn't name its job, so with a recurring
+    job there too the one-off is kept: running it twice beats losing it."""
+    held = [
+        e
+        for e in _PENDING_BY_TOKEN.values()
+        if e.kind == "cron"
+        and e.upstream_cron_id is not None
+        and e.resume_token == session_id
+        and not e.cancelled
+    ]
+    if any(e.recurring for e in held):
+        return
+    due = [e for e in held if e.fire_at_wallclock - _CLI_EARLY_FIRE_S <= time.time()]
+    if due:
+        _expire(min(due, key=lambda e: e.fire_at_wallclock), reason="cli_fired_live")
 
 
 def _drop_indexes(entry: _LoopEntry) -> None:
@@ -936,7 +958,9 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
       (§13 amendment 3), so keep retrying and fire once it has exited.
     - ``cron`` the CLI accepted (``own_schedule = false``) in a session that
       accepts input → the CLI's own timer runs it (#1773): leave this one to
-      it. Not once its scheduling is switched off in the session (#926).
+      it. Not once its scheduling is switched off in the session (#926). A
+      one-off is kept until it has run, so a session that closes first
+      doesn't lose it.
     - ``cron`` and the live session is clean-idle → close it (``loop_fire``)
       and spawn the iteration; a refused close (a follow-up got in first,
       §13 amendment 2) counts as busy.
@@ -949,7 +973,7 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
     session_id = entry.resume_token
     deadline = _busy_retry_deadline(entry)
     interval = max(0.0, float(_redundancy_check_interval()))
-    deferred_logged = False
+    deferred_logged = left_to_cli = False
     while True:
         current = _PENDING_BY_TOKEN.get(token)
         if current is not entry or entry.cancelled or entry.generation != generation:
@@ -972,12 +996,14 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
             and cron_suppressed_until(session_id) is None
             and _is_session_accepting_safe(session_id)
         ):
-            logger.info("loop.fire_left_to_cli", loop=token, session=session_id)
+            if not left_to_cli:
+                left_to_cli = True
+                logger.info("loop.fire_left_to_cli", loop=token, session=session_id)
             if entry.recurring:
                 _rearm_or_expire(entry)
-            else:
-                _expire(entry, reason="cli_fired_live")
-            return
+                return
+            # A one-off stays until the CLI has run it (``note_cli_cron_fire``).
+            # If the session goes first, it is spawned above.
         elif (
             not chat_busy
             and _live_session_loop_closeable_safe(session_id)

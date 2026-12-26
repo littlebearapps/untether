@@ -174,7 +174,13 @@ def parse_context_line(
     project_key = project.lower()
     if project_key not in projects.projects:
         if not info:
-            return None
+            # Ours only above our own ↩️ resume line, with nothing but other
+            # footer lines (🔢, 💰) between.
+            below = [ln for ln in lines[lines.index(footer[0]) + 1 :] if ln.strip()]
+            if not any(ln.lstrip().startswith("\u21a9") for ln in below) or not all(
+                map(starts_with_pictograph, below)
+            ):
+                return None
         raise DirectiveError(
             f"unknown project {project!r} in ctx line; start a new thread or "
             "add it back to your config"
