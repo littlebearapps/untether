@@ -1621,3 +1621,39 @@ def test_1816_every_card_says_why_once(
     )
     assert expected in title
     assert (title.count("Reason: ") == 1) == expected.startswith("Reason")
+
+
+def test_1834_allow_multiple_is_said(root: Path) -> None:
+    def chunk(old: str, every: bool) -> dict:
+        return {
+            "TargetContent": old,
+            "ReplacementContent": "new",
+            "AllowMultiple": every,
+        }
+
+    def card(*chunks: dict) -> str:
+        return gate_policy.preview(
+            "multi_replace_file_content",
+            {"TargetFile": str(root / "a.py"), "ReplacementChunks": list(chunks)},
+            root=root,
+        )
+
+    text = card(chunk("one", False), chunk("two", True))
+    assert text.count("Replaces every match in this file") == 1
+    assert text.index("- two") < text.index("Replaces every match")
+    assert "Replaces every match" not in card(chunk("one", False))
+    # Chunks past the first two aren't shown: the count line says it.
+    hidden = card(*(chunk(n, n == "d") for n in "abcd"))
+    assert "…2 more chunks (1 replacing every match)" in hidden
+    # One edit whose own argument already shows it isn't told twice.
+    single = gate_policy.preview(
+        "edit_file",
+        {
+            "Path": str(root / "a.py"),
+            "Target": "x",
+            "Replacement": "y",
+            "AllowMultiple": True,
+        },
+        root=root,
+    )
+    assert "AllowMultiple" in single and "Replaces every match" not in single

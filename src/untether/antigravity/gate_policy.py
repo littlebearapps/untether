@@ -1297,13 +1297,22 @@ def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
                     "file_path": target if n == 0 else "",
                     "old_string": str(chunk.get(old) or ""),
                     "new_string": str(chunk.get(new) or ""),
+                    # Top-level, ``_other_args`` already shows it.
+                    "replace_all": chunk is not args
+                    and _truthy(chunk.get("AllowMultiple")),
                 },
             )
             for n, chunk in enumerate(chunks[:_MULTI_CHUNKS_SHOWN])
         ]
         more = len(chunks) - _MULTI_CHUNKS_SHOWN
         if more > 0:
-            blocks.append(f"…{more} more chunk{'s' if more > 1 else ''}")
+            every = sum(
+                _truthy(c.get("AllowMultiple")) for c in chunks[_MULTI_CHUNKS_SHOWN:]
+            )
+            blocks.append(
+                f"…{more} more chunk{'s' if more > 1 else ''}"
+                + (f" ({every} replacing every match)" if every else "")
+            )
         return "\n".join(b for b in blocks if b)
     if tool in ("write_to_file", "write_file"):
         content = args.get("CodeContent" if tool == "write_to_file" else "Content")
