@@ -18,12 +18,14 @@ the cache records the auth kind and plan only.
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -59,6 +61,9 @@ REASONING_PAGE_MAX_AGE_S = 60.0
 # The run footer accepts a usage snapshot this old; it never fetches.
 FOOTER_MAX_AGE_S = 900.0
 WARMUP_INTERVAL_S = 3600.0
+# #1747: how long a resumed exec run waits for the config read (1 to 1.6 s on
+# codex-cli 0.179.0).
+RESUME_READ_WAIT_S = 4.0
 # Tests switch this off so a fake `codex` never gets an unexpected spawn.
 WARMUP_ENABLED = True
 
@@ -736,11 +741,25 @@ async def get_catalogue(
     return catalogue
 
 
+def _since_config_edit() -> float:
+    """#1747: seconds since the user's Codex config was last edited, capped at
+    the cache's lifetime. An older read must not choose a run's model.
+    shortcut: a project's own .codex/config.toml isn't checked; include it if
+    a model set there is reported as slow to apply."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        age = time.time() - (home / "config.toml").stat().st_mtime
+    except OSError:
+        return CATALOGUE_TTL_S
+    return min(age, CATALOGUE_TTL_S) if age > 0 else CATALOGUE_TTL_S
+
+
 def peek_catalogue(cmd: str, cwd: str | None = None) -> CodexCatalogue | None:
-    """The cached catalogue for *cwd* (None: the freshest for any cwd)."""
+    """The cached catalogue for *cwd*, if read since the user's config was
+    last edited (None: the freshest for any cwd)."""
     hit = _CATALOGUE.peek(
         lambda key: key[0] == cmd and (cwd is None or key[2] == cwd),
-        CATALOGUE_TTL_S,
+        CATALOGUE_TTL_S if cwd is None else _since_config_edit(),
     )
     return hit[0] if hit else None
 
@@ -795,7 +814,7 @@ def maybe_warm_up(runner: CodexRunner, cwd: str | None) -> None:
         _LAST_WARM[key] = now
 
     async def warm() -> None:
-        reads = [get_catalogue(runner, cwd)]
+        reads = [get_catalogue(runner, cwd, max_age_s=_since_config_edit())]
         if not within_hour:
             reads.append(get_usage(runner))
         for read in reads:
@@ -812,6 +831,29 @@ def maybe_warm_up(runner: CodexRunner, cwd: str | None) -> None:
 
 
 _WARM_TASKS: set[asyncio.Task[None]] = set()
+
+
+async def ensure_effective_model(runner: CodexRunner, cwd: str) -> None:
+    """#1747: have the configured model for *cwd* cached before a resumed exec
+    run is started on it. At most ``RESUME_READ_WAIT_S``; the read itself goes
+    on in the background, so a slow one still serves the next run."""
+    if not WARMUP_ENABLED or peek_effective_model(runner.command(), cwd):
+        return
+
+    async def read() -> None:
+        try:
+            await get_catalogue(runner, cwd, max_age_s=_since_config_edit())
+        except CodexReadError:
+            pass  # logged by the cache, which then waits before the next try
+        except Exception as exc:  # noqa: BLE001 — the run goes ahead without it
+            logger.warning("codex.reads.resume_failed", error=type(exc).__name__)
+
+    task = asyncio.get_running_loop().create_task(read())
+    _WARM_TASKS.add(task)
+    task.add_done_callback(_WARM_TASKS.discard)
+    _, pending = await asyncio.wait({task}, timeout=RESUME_READ_WAIT_S)
+    if pending:
+        logger.warning("codex.reads.resume_timeout", wait_s=RESUME_READ_WAIT_S)
 
 
 # --- run footer and cap-hit reset (#966) ------------------------------------

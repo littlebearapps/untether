@@ -673,6 +673,7 @@ class TestCodexErrorInfoHints:
             "rateLimitExceeded",
             "serverOverloaded",
             "policyCapacityUnavailable",
+            "gatewaySpendLimitExceeded",
             "contextWindowExceeded",
             "modelNotFound",
             "unauthorized",

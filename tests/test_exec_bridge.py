@@ -14,6 +14,7 @@ import pytest
 import structlog.testing
 
 from tests.factories import action_completed, action_started
+from untether.events import EventFactory
 from untether.markdown import MarkdownParts, MarkdownPresenter
 from untether.model import (
     Action,
@@ -17432,3 +17433,96 @@ def test_1594_user_text_naming_the_folder_is_not_told() -> None:
     ):
         _, told = _apply_preamble_named("go", "claude", outbox_dir=run)
     assert told is True
+
+
+# --- #1792: a run's result is accounted once, delivered or not --------------
+
+
+class _AnswerThenHold:
+    """A runner whose process outlives its answer, like a live session or a
+    child holding the pipe."""
+
+    def __init__(self, engine: str) -> None:
+        self.engine = engine
+        self.runner = ScriptRunner([], engine=engine)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.runner, name)
+
+    async def run(self, prompt: str, resume: ResumeToken | None):
+        token = ResumeToken(engine=self.engine, value="s-1792")
+        factory = EventFactory(self.engine)
+        yield factory.started(token, title=self.engine)
+        yield factory.completed_ok(
+            answer="ANSWER",
+            resume=token,
+            usage={"input_tokens": 1000, "output_tokens": 10},
+        )
+        await anyio.sleep_forever()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancelled", [True, False])
+@pytest.mark.parametrize("engine", ["codex", "antigravity", "opencode"])
+async def test_1792_a_failed_send_never_records_the_tokens_twice(
+    engine: str, cancelled: bool
+) -> None:
+    """The send raises after the accounting. Then the user cancels, or the
+    process ends and the delivery is tried again."""
+    from untether.runner_bridge import RunningTask
+    from untether.session_costs import get_session_cost_ledger
+
+    class Transport(FakeTransport):
+        failed = 0
+
+        async def send(self, *, channel_id, message, options=None):
+            if "ANSWER" in message.text and not self.failed:
+                self.failed += 1
+                raise RuntimeError("send failed")
+            return await super().send(
+                channel_id=channel_id, message=message, options=options
+            )
+
+    transport = Transport()
+    runner = _AnswerThenHold(engine)
+    if not cancelled:
+        hold = runner.run
+
+        async def run(prompt: str, resume: ResumeToken | None):
+            async for evt in hold(prompt, resume):
+                yield evt
+                if isinstance(evt, CompletedEvent):
+                    return
+
+        runner.run = run  # type: ignore[method-assign]
+    running: dict[Any, RunningTask] = {}
+
+    async def cancel() -> None:
+        while not transport.failed:
+            await anyio.sleep(0.01)
+        for task in list(running.values()):
+            task.cancel_requested.set()
+
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    # Captured: rendering the logged traceback would take seconds.
+    with structlog.testing.capture_logs(), anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            if cancelled:
+                tg.start_soon(cancel)
+            await handle_message(
+                cfg,
+                runner=runner,  # type: ignore[arg-type]
+                incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+                resume_token=None,
+                running_tasks=running,
+            )
+    assert transport.failed == 1
+    delivered = any("ANSWER" in c["message"].text for c in transport.send_calls)
+    assert delivered is not cancelled
+    session = get_session_cost_ledger().session_tokens(engine, "s-1792")
+    assert session is not None
+    assert session.totals["input_tokens"] == 1000
+    assert session.last_run["input_tokens"] == 1000
+    assert session.runs == 1

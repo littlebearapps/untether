@@ -669,6 +669,51 @@ async def test_806_abs_cap_mid_turn_still_renders_error(reason: str | None) -> N
     assert rec.closed == [2]
 
 
+async def test_1791_codexs_own_turn_names_codex_and_replies_to_the_latest_turn() -> (
+    None
+):
+    """Codex app-server frames: a follow-up sets a goal, then Codex starts the
+    next turn itself. It isn't "Claude continued", nor a reply to the run's
+    first message."""
+    from tests.test_codex_app_server_runner import (
+        THREAD,
+        _app_state,
+        _bare_runner,
+        _translate,
+    )
+
+    runner = _bare_runner()
+    state = _app_state(runner)
+    state.live_mode = True
+    state.completed_turns = 2  # the first turn and the follow-up below
+    anchor = MessageRef(channel_id=1, message_id=55)
+    rec = _Recorder()
+    router = _router(rec, anchors={"cmd-1": (anchor, None)})
+    for phase, kw in (("started", {}), ("completed", {"ok": True, "answer": "ONE"})):
+        await router.on_turn(
+            TurnEvent(
+                engine="codex",
+                phase=phase,
+                turn=2,
+                reason="followup",
+                command_uuid="cmd-1",
+                **kw,
+            )
+        )
+    for method, status in (
+        ("turn/started", "inProgress"),
+        ("turn/completed", "completed"),
+    ):
+        turn = {"id": "turn-g", "status": status, "items": []}
+        params = {"threadId": THREAD, "turn": turn}
+        for evt in _translate(runner, state, method, params):
+            await router.on_turn(evt)
+    turn_no, ok, _, header, notify, reply = rec.delivered[1]
+    assert (turn_no, ok, notify, reply) == (3, True, True, 55)
+    assert header == "\N{BELL} Codex continued"
+    assert router.last_reply_to == anchor
+
+
 async def test_router_followup_turn_anchors_to_its_message() -> None:
     rec = _Recorder()
     anchor = MessageRef(channel_id=1, message_id=55)

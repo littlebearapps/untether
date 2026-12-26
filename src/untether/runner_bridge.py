@@ -1731,6 +1731,17 @@ def _apply_token_delta(
     }
 
 
+def _record_cancelled_tokens(
+    engine: str, resume: ResumeToken | None, stream: Any, *, resumed: bool
+) -> None:
+    """#1792: a cancelled turn has no completed event, so its share of a
+    running thread total would be counted as the next run's. The engine state
+    offers that total (duck-typed; Codex app-server only)."""
+    probe = getattr(getattr(stream, "engine_state", None), "unreported_usage", None)
+    if resume is not None and callable(probe):
+        _apply_token_delta(engine, resume.value, probe(), resumed=resumed)
+
+
 def _format_run_cost(
     usage: dict[str, Any] | None, *, thread_cumulative: bool = False
 ) -> str | None:
@@ -6775,6 +6786,14 @@ async def run_runner_with_cancel(
         for started in export_running:
             _note_export_running(started, False, channel_id)
 
+    if outcome.cancelled:
+        _record_cancelled_tokens(
+            runner.engine,
+            outcome.resume,
+            edits.stream,
+            resumed=resume_token is not None or outcome.completed is not None,
+        )
+
     # Session completion summary
     duration = time.monotonic() - start_time
     event_count = edits.stream.event_count if edits.stream else 0
@@ -7237,7 +7256,6 @@ _TURN_HEADERS: dict[str, str] = {
     # #812: an asyncRewake hook's findings (e.g. security-guidance's commit
     # review). Always pushed, never folded (D-4 — see FOLDABLE_REASONS).
     "hook_rewake": "\N{HOOK} Hook feedback",
-    "unknown": "\N{BELL} Claude continued",
 }
 # Reasons whose final is pushed (the user is waiting for it); Monitor ticks
 # can be many per minute, so they arrive silently (#776 D-6).
@@ -7522,7 +7540,9 @@ def _turn_header(evt: TurnEvent) -> str | None:
 def _turn_title(evt: TurnEvent) -> str | None:
     if evt.reason == "followup":
         return None
-    base = _TURN_HEADERS.get(evt.reason, _TURN_HEADERS["unknown"])
+    base = _TURN_HEADERS.get(
+        evt.reason, f"\N{BELL} {evt.engine.capitalize()} continued"
+    )
     tasks = [t for t in (evt.detail or {}).get("tasks", []) if isinstance(t, str)]
     if evt.reason == "hook_rewake":
         hook_event = (evt.detail or {}).get("hook_event")
@@ -8851,6 +8871,10 @@ async def handle_message(
                 message_id=ref.message_id,
             )
 
+    # #1792: the run's own result is accounted once, however often its
+    # delivery is tried (a turn keeps its own in ``_TurnCtx.accounting``).
+    run_accounting: _CompletionAccounting | None = None
+
     # #896: this run's cumulative spend (every turn of a live session) and,
     # once "Stop at limit" fires, the session to close after delivery.
     budget_stop: dict[str, Any] = {
@@ -8895,9 +8919,11 @@ async def handle_message(
         ``runner.completed`` log and /stats. Shared by ``_deliver_final`` and
         the aborted-turn path, which renders ``cancelled`` instead of a final
         but still spent money."""
-        if turn is not None and turn.accounting is not None:
-            logger.debug("live_turn.already_accounted", turn=turn.turn)
-            return turn.accounting
+        nonlocal run_accounting
+        done = turn.accounting if turn is not None else run_accounting
+        if done is not None:
+            logger.debug("completion.already_accounted", turn=turn.turn if turn else 1)
+            return done
         t_tracker = turn.tracker if turn is not None else progress_tracker
         resume_value = final_resume.value if final_resume is not None else None
         # #778: Claude's total_cost_usd is cumulative per session (across
@@ -9022,6 +9048,8 @@ async def handle_message(
         )
         if turn is not None:
             turn.accounting = acct
+        else:
+            run_accounting = acct
         return acct
 
     async def _deliver_final(
@@ -10936,6 +10964,20 @@ async def handle_message(
                 resume=resume.value if resume else None,
                 elapsed_s=elapsed,
             )
+            if (
+                outcome.completed is not None
+                and resume is not None
+                and run_accounting is None
+            ):
+                # #1792: ended by the engine's own interrupt (an approval was
+                # waiting, a time limit), so the total came with a result that
+                # no final accounts for.
+                _apply_token_delta(
+                    runner.engine,
+                    resume.value,
+                    outcome.completed.usage,
+                    resumed=resume_token is not None,
+                )
             # #1125: a trigger's time limit stopped it, not a user.
             time_limit = running_task is not None and (
                 running_task.stop_reason == "max_elapsed"

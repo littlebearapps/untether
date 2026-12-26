@@ -250,6 +250,15 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "/usage shows each quota group and when it resets.",
     ),
     (
+        # #1752: agy's own wording, when it comes as a result error.
+        "individual quota reached",
+        "/usage shows each quota group and when it resets.",
+    ),
+    (
+        "third-party quota reached",
+        "/usage shows each quota group and when it resets.",
+    ),
+    (
         "ai credits balance is too low",
         "/usage shows each quota group and when it resets.",
     ),
@@ -369,7 +378,7 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "not supported when using codex with a chatgpt account",
         "That model isn't available when Codex signs in with a ChatGPT"
         " account. Pick another with /model, or `/model clear` for Codex's"
-        " default.",
+        " default (then `/new` if this session stays on the old model).",
     ),
     (
         "model_not_found",
@@ -737,6 +746,10 @@ def _needs_effort_hint(error_message: str) -> str:
 CODEX_ERROR_INFO_HINTS: dict[str, str] = {
     "usageLimitExceeded": "Codex usage limit reached. Your session is saved"
     " \N{EM DASH} wait for the limit to reset, then resume.",
+    # #1752 (0.179.0): an admin's limit, so there may be no reset to wait for.
+    "gatewaySpendLimitExceeded": "Your organisation's spend limit for Codex has"
+    " been reached. Your session is saved \N{EM DASH} ask your admin to raise the"
+    " limit, then resume.",
     "rateLimitExceeded": "Codex is rate limiting requests. Your session is saved"
     " \N{EM DASH} try again in a minute.",
     "serverOverloaded": "The Codex service is overloaded. This is temporary"
