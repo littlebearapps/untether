@@ -16,6 +16,7 @@ don't wait.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 import anyio
@@ -112,21 +113,43 @@ class Guarded:
         )
 
 
-async def wait_before(chat_id: int, message_id: int, *, waiter: str = "prompt") -> None:
-    """Wait for the chat's settings commands sent before *message_id*."""
-    pending = [
+def pending_before(chat_id: int, message_id: int) -> list[anyio.Event]:
+    """The chat's earlier settings commands that have not yet finished."""
+    return [
         done for mid, done in _IN_FLIGHT.get(chat_id, {}).items() if mid < message_id
     ]
-    if not pending:
+
+
+@dataclass(slots=True)
+class WaitBudget:
+    """Only time waiting for settings counts, not uploads or queueing."""
+
+    spent_s: float = 0.0
+
+
+async def wait_before(
+    chat_id: int,
+    message_id: int,
+    *,
+    waiter: str = "prompt",
+    budget: WaitBudget | None = None,
+) -> None:
+    """Wait for the chat's settings commands sent before *message_id*."""
+    pending = pending_before(chat_id, message_id)
+    remaining = WAIT_S - (budget.spent_s if budget is not None else 0.0)
+    if not pending or remaining <= 0:
         return
     started = anyio.current_time()
-    with anyio.move_on_after(WAIT_S) as scope:
+    with anyio.move_on_after(remaining) as scope:
         for done in pending:
             await done.wait()
+    elapsed = anyio.current_time() - started
+    if budget is not None:
+        budget.spent_s += elapsed
     logger.info(
         f"{waiter}.settings_wait",
         chat_id=chat_id,
         commands=len(pending),
-        waited_s=round(anyio.current_time() - started, 2),
+        waited_s=round(elapsed, 2),
         timed_out=scope.cancelled_caught,
     )
