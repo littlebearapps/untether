@@ -1344,6 +1344,8 @@ def anyio_backend() -> str:
 async def test_claude_golden_replay(
     name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A main-loop test run earlier leaves this set, which adds a log line.
+    monkeypatch.setattr("untether.runner_bridge._PROGRESS_PERSISTENCE_PATH", None)
     actual = _dump(await _replay(name, tmp_path, monkeypatch))
     golden_path = GOLDEN_DIR / f"{name}.json"
     if _updating():
