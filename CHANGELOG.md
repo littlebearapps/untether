@@ -220,6 +220,7 @@
 
 ### docs
 
+- **docs:** four headings in the inline settings, plan mode and schedule tasks guides no longer carry a `{#id}` anchor, which the help centre showed as part of the heading text. Links to them now use the heading's own anchor, so they open at the section [#848](https://github.com/littlebearapps/untether/issues/848)
 - **docs:** editing a message after you've sent it doesn't change what runs. The docs now say so, and how to replace a queued message: tap cancel on its card, then send it again [#1784](https://github.com/littlebearapps/untether/issues/1784)
 - **outbox:** the agent instructions and docs no longer say older files in the outbox are moved aside. Each run has its own empty folder, so outbox_stale_policy only matters for a run whose preamble names no folder [#1772](https://github.com/littlebearapps/untether/issues/1772)
 - **antigravity:** the example model is now one agy accepts (`gemini-4-hydrogen-medium`) [#1750](https://github.com/littlebearapps/untether/issues/1750)

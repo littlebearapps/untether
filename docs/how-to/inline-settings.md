@@ -149,7 +149,7 @@ In an Antigravity chat, Diff preview only changes [Ask me](interactive-approval.
 
 Approval policy appears instead of Permission mode when the engine is Codex CLI. Approval mode appears instead of Permission mode when the engine is the deprecated Gemini CLI.
 
-### Triggers page {#triggers-page}
+### Triggers page
 
 When `[triggers]` is enabled, the home page gains a bottom row with a `⏰ Triggers` button that opens the Triggers page (`config:tg`), even when nothing is configured yet (the page then explains how to add one). When at least one cron or webhook is configured, the same row also carries the one-tap **⏸ Pause triggers** / **▶️ Resume triggers** toggle ([#296](https://github.com/littlebearapps/untether/issues/296)) ([#271](https://github.com/littlebearapps/untether/issues/271) Tier 2 + [#294](https://github.com/littlebearapps/untether/issues/294)).
 
@@ -164,7 +164,7 @@ Lists are scoped to the current chat (`crons_for_chat()` / `webhooks_for_chat()`
 
 See [Schedule tasks](schedule-tasks.md#pausing-all-triggers) for the pause flow end-to-end.
 
-### Loop mode page {#loop-mode}
+### Loop mode page
 
 When the active engine is Claude Code, the home page gains a `🔁 Loop mode` button that opens the Loop sub-page ([#289](https://github.com/littlebearapps/untether/issues/289)). Loop mode is **off by default** — turning it on lets Claude schedule repeated runs: Untether declines Claude Code's own `CronCreate` and runs the schedule itself, with the `[loop]` caps, firing each iteration with `claude --resume` whether or not the session is still open ([#925](https://github.com/littlebearapps/untether/issues/925)). With it off, Claude can't schedule recurring or timed tasks and points you here, or to `/at` for a one-off. Self-paced wake-ups (`ScheduleWakeup`) work in both modes, up to `max_iterations` in a row.
 
