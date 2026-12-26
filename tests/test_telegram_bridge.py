@@ -1343,12 +1343,16 @@ async def test_1267_codex_plugin_job_hold_is_not_idle(
 
 
 @pytest.mark.anyio
-async def test_902_idle_plus_busy_still_ambiguous() -> None:
-    """Mixed idle + busy keeps the existing ambiguity prompt."""
+@pytest.mark.parametrize("held", [False, True], ids=["working", "background-task"])
+async def test_1767_one_working_run_beside_an_idle_session_is_cancelled(
+    held: bool,
+) -> None:
+    """An idle session of another project isn't a run the user can see: a typed
+    /cancel stops the only one working and leaves the idle session open."""
     transport = FakeTransport()
     cfg = make_cfg(transport)
     idle = _idle_live_task(sid="a")
-    busy = RunningTask()
+    busy = _idle_live_task(sid="b", background=True) if held else RunningTask()
     running = {
         MessageRef(channel_id=123, message_id=42): idle,
         MessageRef(channel_id=123, message_id=43): busy,
@@ -1357,7 +1361,23 @@ async def test_902_idle_plus_busy_still_ambiguous() -> None:
     await handle_cancel(cfg, _plain_cancel_msg(), running)
 
     assert not idle.cancel_requested.is_set()
-    assert not busy.cancel_requested.is_set()
+    assert busy.cancel_requested.is_set()
+    assert transport.send_calls == []
+
+
+@pytest.mark.anyio
+async def test_1767_two_working_runs_beside_an_idle_session_stay_ambiguous() -> None:
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    tasks = [_idle_live_task(sid="a"), RunningTask(), RunningTask()]
+    running = {
+        MessageRef(channel_id=123, message_id=42 + n): task
+        for n, task in enumerate(tasks)
+    }
+
+    await handle_cancel(cfg, _plain_cancel_msg(), running)
+
+    assert not any(task.cancel_requested.is_set() for task in tasks)
     assert "multiple runs active" in transport.send_calls[-1]["message"].text
 
 
