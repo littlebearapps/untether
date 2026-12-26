@@ -11,7 +11,7 @@ from .runner import Runner
 
 # Strip Untether's ↩️ prefix from resume footer lines so engine regexes can match.
 # Handles both ↩️ (U+21A9 + U+FE0F) and ↩ (U+21A9 alone).
-_RESUME_EMOJI_PREFIX = re.compile(r"(?m)^[\u21a9][\ufe0f]?\s*")
+_RESUME_EMOJI_PREFIX = re.compile(r"(?m)^[ \t]*[\u21a9][\ufe0f]?\s*")
 
 
 class RunnerUnavailableError(RuntimeError):
@@ -108,7 +108,8 @@ class AutoRouter:
     def resolve_resume(
         self, text: str | None, reply_text: str | None
     ) -> ResumeToken | None:
-        token = self.extract_resume(text)
+        # Pasted as the chat shows it, with the ↩️.
+        token = self.extract_resume(_RESUME_EMOJI_PREFIX.sub("", text or ""))
         if token is not None:
             return token
         # #1828: a reply names the session in its message's own footer. As with
