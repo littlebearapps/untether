@@ -45,6 +45,8 @@ class JobHold:
     note: str  # markdown
     # Called once someone has let the queue go on.
     acknowledge: Callable[[], None] = lambda: None
+    # Called once a card with ``note`` is in the chat.
+    shown: Callable[[], None] = lambda: None
 
 
 @dataclass(slots=True)

@@ -93,16 +93,20 @@ async def show_held(
         return None  # dropped while this was built: its card is closed (#1803)
     try:
         if job.progress_ref is not None:
-            await transport.edit(ref=job.progress_ref, message=message)
+            if await transport.edit(ref=job.progress_ref, message=message) is not None:
+                hold.shown()
             return None
         reply_to = MessageRef(channel_id=chat_id, message_id=job.user_msg_id)
-        return await transport.send(
+        card_ref = await transport.send(
             channel_id=chat_id,
             message=message,
             options=SendOptions(
                 reply_to=reply_to, notify=False, thread_id=job.thread_id
             ),
         )
+        if card_ref is not None:
+            hold.shown()
+        return card_ref
     except Exception:  # noqa: BLE001 — a failed card must not stop the queue
         logger.warning("held_jobs.card_failed", chat_id=chat_id, exc_info=True)
         return None

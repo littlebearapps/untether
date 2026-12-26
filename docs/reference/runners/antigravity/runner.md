@@ -643,7 +643,9 @@ for this, as a tripwire and not a sandbox:
   Plan first run in the project has found another change since, the queue is held again and the card lists every change
   so far. Tapping it doesn't check the files again, so an edit made outside a run isn't listed. The files named first are hooks, MCP servers and
   plugins. If Untether can't look up the project while a change is waiting, it holds the message and says so. **cancel** drops one message and `/new` drops them all. A run stopped with
-  `/cancel` is checked too. It works the same with live sessions on or off, and when nothing changed a queued
+  `/cancel` is checked too. When nobody was told about a change (the run was cancelled, or its final never reached the
+  chat), the next message is held once, even with nothing queued at the time, so agy never loads the new config
+  unannounced; a message sent after that card runs as usual. It works the same with live sessions on or off, and when nothing changed a queued
   message starts at once. Full access and Ask me runs never cause a hold (Full access already has a shell, and Ask me
   refuses changed config itself), but a message queued in either mode waits too when a Workspace or Plan first run in
   the same project caused one. The hold is kept in memory, like the queue (`antigravity/config_hold.py`).

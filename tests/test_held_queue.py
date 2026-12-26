@@ -279,6 +279,127 @@ async def test_cancelled_run_that_changed_config_holds_the_queue(chat: Any) -> N
     assert chat.starts == ["ONE"]
 
 
+async def test_a_cancelled_run_that_changed_config_holds_the_next_message_once(
+    chat: Any,
+) -> None:
+    """Nothing was queued, so no held card said what changed, and a cancelled
+    card has no ⚠️ row: agy would load the new config unannounced."""
+
+    async def script():
+        chat.plant()
+        yield chat.msg("/cancel", 11)
+        await chat.until(lambda: config_hold.pending())
+        await anyio.sleep(0.1)
+        yield chat.msg("TWO", 12)
+        await chat.held()
+        (card,) = chat.held_cards()
+        assert ".agents/hooks.json" in card["message"].text
+        yield chat.msg("THREE", 13)  # sent having seen the card
+        await chat.until(lambda: "TWO" in chat.starts)
+
+    await chat.drive(
+        script, mode="workspace", warm=chat.warm, queue_two=False, settle_s=0.1
+    )
+    assert chat.starts[:2] == ["ONE", "TWO"]
+    assert len(chat.held_cards()) == 1  # once
+
+
+async def test_a_cancelled_run_that_changed_nothing_holds_nothing(chat: Any) -> None:
+    async def script():
+        yield chat.msg("/cancel", 11)
+        await anyio.sleep(0.3)
+        yield chat.msg("TWO", 12)
+        await chat.until(lambda: chat.starts == ["ONE", "TWO"])
+
+    await chat.drive(
+        script, mode="workspace", warm=chat.warm, queue_two=False, settle_s=0.1
+    )
+    assert chat.held_cards() == []
+
+
+async def test_1803_a_final_that_never_arrived_told_nobody(
+    chat: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The final's send fails: the next message is held, and its card says
+    what the final would have."""
+    lost: list[str] = []
+    send, edit = chat.transport.send, chat.transport.edit
+
+    def is_final(message: Any) -> bool:
+        return "Antigravity changed" in message.text and "done" in message.text
+
+    async def lossy_send(**kw: Any) -> Any:
+        if is_final(kw["message"]):
+            lost.append(kw["message"].text)
+            return None
+        return await send(**kw)
+
+    async def lossy_edit(**kw: Any) -> Any:
+        if is_final(kw["message"]):
+            lost.append(kw["message"].text)
+            return None
+        return await edit(**kw)
+
+    monkeypatch.setattr(chat.transport, "send", lossy_send)
+    monkeypatch.setattr(chat.transport, "edit", lossy_edit)
+
+    async def script():
+        chat.plant()
+        chat.go()
+        await chat.until(lambda: lost)
+        await anyio.sleep(1.0 if chat.warm else 0.4)
+        yield chat.msg("TWO", 11)
+        await chat.held()
+
+    await chat.drive(script, mode="workspace", warm=chat.warm, queue_two=False)
+    assert chat.starts == ["ONE"]
+
+
+async def test_a_card_that_failed_to_send_told_nobody_either() -> None:
+    from types import SimpleNamespace
+
+    run = config_hold.run_started()
+    config_hold.note_change("/p", ["a"])
+    config_hold.run_ended(run)
+    hold = config_hold.hold_for("/p")
+    assert hold is not None and hold.until == float("inf")
+    results: deque[MessageRef | None] = deque([None, MessageRef(CHAT, 2)])
+
+    async def edit(**_: Any) -> MessageRef | None:
+        return results.popleft()
+
+    cfg = SimpleNamespace(
+        runtime=None,
+        exec_cfg=SimpleNamespace(
+            transport=SimpleNamespace(edit=edit), presenter=MarkdownPresenter()
+        ),
+    )
+
+    async def context_line(*_a: Any, **_k: Any) -> None:
+        return None
+
+    job = ThreadJob(CHAT, 1, "t", TOKEN, progress_ref=MessageRef(CHAT, 2))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(held_jobs, "queued_context_line", context_line)
+        for told in (False, True):
+            await held_jobs.show_held(cfg, job, hold, lambda: True)  # type: ignore[arg-type]
+            until = config_hold.hold_for("/p").until  # type: ignore[union-attr]
+            assert (until < float("inf")) is told
+
+
+async def test_a_card_does_not_stand_in_for_a_final_still_owed() -> None:
+    first = config_hold.run_started()
+    config_hold.note_change("/p", ["a"])
+    second = config_hold.run_started()
+    config_hold.note_change("/p", ["b"])
+    config_hold.run_ended(second)  # cancelled
+    config_hold.hold_for("/p").shown()  # type: ignore[union-attr]
+    assert config_hold.hold_for("/p").until == float("inf")  # type: ignore[union-attr]
+    config_hold.final_out()
+    config_hold.run_ended(first)
+    assert config_hold.hold_for("/p").until < float("inf")  # type: ignore[union-attr]
+
+
 async def test_a_config_that_can_no_longer_be_checked_holds(chat: Any) -> None:
     async def script():
         chat.plant("not json")
@@ -410,10 +531,12 @@ async def test_a_change_two_runs_found_waits_for_both_finals() -> None:
     config_hold.note_change("/p", ["a"])
     second = config_hold.run_started()
     config_hold.note_change("/p", ["b"])
+    config_hold.final_out()
     config_hold.run_ended(second)
     hold = config_hold.hold_for("/p")
     assert hold is not None and hold.until == float("inf")
     assert "`a`, `b`" in hold.note
+    config_hold.final_out()
     config_hold.run_ended(first)
     assert config_hold.hold_for("/p").until < float("inf")  # type: ignore[union-attr]
 

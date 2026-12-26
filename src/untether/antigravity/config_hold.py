@@ -4,7 +4,8 @@ A run in Workspace or Plan first whose re-scan finds agy's own config changed
 (or can't rule that out) says so in its final. A message sent before that
 final waits in the queue: ``ThreadScheduler`` asks :func:`hold_for` before it
 starts one, and a message sent after the final, or a tap on Run anyway, lets
-the queue go on. Full access and Ask me never note a change here.
+the queue go on. When no final said so (the run was cancelled, or its final
+never arrived), the next message is held once and its card says it. Full access and Ask me never note a change here.
 
 Everything but :func:`root_of` runs on the event loop.
 """
@@ -29,7 +30,9 @@ class _Change:
     found_at: float = 0.0
     # Runs that found it and haven't sent their final yet.
     untold: set[object] = field(default_factory=set)
-    # When the last of those finals was out.
+    # A run that found it ended without telling anyone: a held card has to.
+    unseen: bool = False
+    # When the last of those finals, or that card, was out.
     told_at: float = math.inf
     # Someone let a queue go on after it, so a later change stands alone.
     acknowledged: bool = False
@@ -46,8 +49,12 @@ def run_started() -> Token[object | None]:
 
 
 def run_ended(token: Token[object | None]) -> None:
-    """However it ended: a cancelled run has no final to wait for."""
-    final_out()
+    """However it ended: whoever still waits for its final won't get one."""
+    run = _RUN.get()
+    for change in _CHANGES.values():
+        if run in change.untold:
+            change.untold.discard(run)
+            change.unseen = True
     _RUN.reset(token)
 
 
@@ -57,8 +64,18 @@ def final_out() -> None:
     for change in _CHANGES.values():
         if run in change.untold:
             change.untold.discard(run)
-            if not change.untold:
-                change.told_at = time.monotonic()
+            _told(change)
+
+
+def _told(change: _Change) -> None:
+    if not change.untold and not change.unseen:
+        change.told_at = time.monotonic()
+
+
+def _card_shown(change: _Change) -> None:
+    if change.unseen:
+        change.unseen = False
+        _told(change)
 
 
 def root_of(cwd: Path) -> str:
@@ -71,7 +88,7 @@ def note_change(root: str, paths: list[str]) -> None:
     change = _CHANGES.get(root)
     if change is None or change.acknowledged:
         # Another run may still owe its final about the older change (#1803).
-        untold = change.untold if change is not None else set()
+        untold: set[object] = change.untold if change is not None else set()
         change = _CHANGES[root] = _Change(untold=set(untold))
     change.paths.update(paths)
     change.unchecked |= not paths
@@ -100,17 +117,30 @@ def hold_for(root: str) -> JobHold | None:
         if change.found_at == hold.since:
             change.acknowledged = True
 
+    def shown() -> None:
+        if change.found_at == hold.since:
+            _card_shown(change)
+
     hold.acknowledge = acknowledge
+    hold.shown = shown
     return hold
 
 
 def hold_unknown() -> JobHold:
     """The job's project couldn't be looked up, so any change may be its."""
-    return _hold(
-        max(c.found_at for c in _CHANGES.values()),
-        max(c.told_at for c in _CHANGES.values()),
+    changes = list(_CHANGES.values())
+    hold = _hold(
+        max(c.found_at for c in changes),
+        max(c.told_at for c in changes),
         "Untether couldn't check whether agy's config changed",
     )
+
+    def shown() -> None:
+        for change in changes:
+            _card_shown(change)
+
+    hold.shown = shown
+    return hold
 
 
 def _hold(since: float, until: float, what: str) -> JobHold:
