@@ -413,7 +413,8 @@ async def test_a_newer_outline_survives_the_old_ones_cleanup() -> None:
 
     class Slow:
         async def delete(self, *, ref: MessageRef) -> None:
-            refs.append(new)  # sent while this deletion is on its way
+            if new not in refs:  # sent while this deletion is on its way
+                refs.append(new)
             deleted.append(ref)
 
     register_outline_cleanup(SID, Slow(), refs)

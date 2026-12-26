@@ -2436,10 +2436,26 @@ def _append_review_card(
     if isinstance(card_id, str) and card_id:
         # #1074: remember where it landed, so a newer card can retire it.
         extra["on_sent"] = functools.partial(_note_review_card_sent, transport, card_id)
+        # No Approve under a plan of which a part didn't arrive.
+        extra["on_incomplete"] = functools.partial(
+            _incomplete_review_card, card_id, card["text"], extra
+        )
     chunk = RenderedMessage(text=card["text"], extra=extra)
     return RenderedMessage(
         text=msg.text, extra={**msg.extra, "followups": [*existing, chunk]}
     )
+
+
+def _incomplete_review_card(
+    card_id: str, text: str, extra: dict[str, Any]
+) -> RenderedMessage:
+    from .utils.antigravity_plan import note_incomplete
+
+    said = note_incomplete(card_id)
+    if said is None:
+        return RenderedMessage(text=text, extra=extra)
+    keyboard = _without_approve(extra["reply_markup"])
+    return RenderedMessage(text=said, extra={**extra, "reply_markup": keyboard})
 
 
 async def _note_review_card_sent(
@@ -9456,7 +9472,13 @@ async def handle_message(
                     {**(t_tracker.meta or {}), "complete": TURN_COMPLETE_MARKER}
                 ),
             )
-        final_rendered = effective_presenter.render_final(
+        final_presenter = effective_presenter
+        decision_card = review_card(completed.usage)
+        if decision_card is not None and decision_card["buttons"]:
+            # What the card decides on is shown whole: never trimmed.
+            whole = getattr(effective_presenter, "splitting", None)
+            final_presenter = whole() if whole is not None else effective_presenter
+        final_rendered = final_presenter.render_final(
             state,
             elapsed_s=elapsed_final,
             status=status,

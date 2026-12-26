@@ -884,7 +884,7 @@ async def test_an_approve_on_a_cut_plan_runs_nothing() -> None:
     result = await AntigravityPlanCommand().handle(
         _plan_ctx("approve", plan.request_id, executor=executor)
     )
-    assert result is not None and "too long" in result.text
+    assert result is not None and "wasn't shown in full" in result.text
     assert executor.enqueued == [] and executor.edits == []
     assert plan_mod.claim(plan.request_id, 4242, "t")[0] == "ok"  # Deny still works
 

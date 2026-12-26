@@ -73,7 +73,10 @@ _OUTDATED_TEXT = (
 )
 _OUTDATED_NEWER = " The newer plan is on the card above: check it, then approve that."
 _OUTDATED_NONE = " Send a message to get a new plan."
-_TOO_LONG_TEXT = "⚠️ This plan was too long to show in full, so it can't be approved."
+_NOT_WHOLE_TEXT = (
+    "⚠️ This plan wasn't shown in full, so it can't be approved. Send a message "
+    "asking for a shorter plan, or to see it again."
+)
 _ALREADY_TEXT = f"ℹ️ {_ALREADY_ANSWERED_TOAST}"
 _UNAVAILABLE_TEXT = "⚠️ Untether couldn't start the approved run here — try again."
 _MOVED_TEXT = (
@@ -227,7 +230,7 @@ class AntigravityPlanCommand:
             return CommandResult(text="Invalid plan callback", notify=False)
         if action == "approve" and plan.extra.get("cut"):
             antigravity_plan.release(owner)
-            return CommandResult(text=_TOO_LONG_TEXT, notify=False)
+            return CommandResult(text=_NOT_WHOLE_TEXT, notify=False)
         if action == "approve" or index is not None:
             enqueue = getattr(ctx.executor, "enqueue_resume", None)
             if enqueue is None:

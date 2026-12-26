@@ -358,6 +358,10 @@ TOO_LONG_CAPTION = (
     "This plan is too long to show in full, so it can't be approved here. Deny "
     "changes nothing. Let's discuss: ask for a shorter plan."
 )
+INCOMPLETE_CAPTION = (
+    "Part of this plan couldn't be sent, so it can't be approved here. Send a "
+    "message asking to see it again."
+)
 
 _STATUS_TEXT = {
     "approve": "✅ Plan approved — Antigravity is carrying it out (Workspace).",
@@ -911,6 +915,17 @@ def note_card_message(request_id: str, message_id: int) -> None:
         plan = _PENDING.get(request_id)
         if plan is not None:
             plan.extra["message_id"] = message_id
+
+
+def note_incomplete(request_id: str) -> str | None:
+    """Part of the final with the plan didn't arrive: nobody could read it
+    all, so it can't be approved. Its card's text then (None: not a plan)."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is None or plan.extra.get("options") is not None:
+            return None
+        plan.extra["cut"] = True
+        return f"{_text(plan.engine).head} — {plan.name}\n\n{INCOMPLETE_CAPTION}"
 
 
 def reply_plan(

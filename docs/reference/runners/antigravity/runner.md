@@ -468,7 +468,8 @@ by resuming the conversation; there is no hook gate and nothing is held open.
    `write_file` / `edit_file`, [#1272](https://github.com/littlebearapps/untether/issues/1272)) whose `TargetFile` (1.5.x: `Path`) resolves (after `realpath`) to a `.md` file directly inside that folder. Untether reads that one
    file and its sidecar, nothing else under `~/.gemini`: never a link out of the folder, another conversation's
    folder, `walkthrough.md` or `task.md`, and never a file whose sidecar says `requestFeedback` is not true. The
-   plan is capped at 20,000 characters in Telegram; a longer one has no Approve button, because nobody could read it all.
+   plan is capped at 20,000 characters in Telegram; a longer one has no Approve button, because nobody could read it all. The final is split even with
+   `message_overflow = "trim"`, and if a part of it can't be sent the card says so and has no Approve button either.
 3. **The card.** The final shows `📋 Plan — <file>`, the plan, then agy's own reply. Right after it comes a card
    with **✅ Approve Plan**, **❌ Deny** and **💬 Let's discuss**. The card answers only in the chat it was posted
    in, only once, and only while it is the conversation's newest plan (see step 7);
