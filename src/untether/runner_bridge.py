@@ -4963,10 +4963,13 @@ class ProgressEdits:
                 match = action_state.action
         if match is None:
             return None
-        title = _ASK_TITLE_PREFIX_RE.sub("", _trim_line(match.title or "", 400))
+        title = _ASK_TITLE_PREFIX_RE.sub(
+            "", _trim_line(redact_error_secrets(match.title or ""), 400)
+        )
         text = _trim_line(title, 80)
         if not text:
-            text = _trim_line(str(match.detail.get("ask_question") or ""), 80)
+            question = str(match.detail.get("ask_question") or "")
+            text = _trim_line(redact_error_secrets(question), 80)
         return text or None
 
     def _pending_request_info(self) -> _PendingRequestInfo | None:
@@ -5658,9 +5661,24 @@ class ProgressEdits:
             self.rendered_seq = seq_at_render
 
     def _approval_notify_text(self, shown: ActionState | None) -> str:
-        if shown is not None and shown.action.detail.get("ask_question"):
-            return question_notify_text(self.tracker.engine)
-        return "Action required \u2014 approval needed"
+        """#1816: the push names the request, secrets masked. Only the tool of
+        a Claude card: its parameters are already cut short there, so a key in
+        them could no longer be told from other text."""
+        from .telegram.render import markdown_to_plain
+
+        base = "Action required \u2014 approval needed"
+        name = ""
+        if shown is not None:
+            title, detail = shown.action.title or "", shown.action.detail
+            if detail.get("ask_question"):
+                base = question_notify_text(self.tracker.engine)
+                name = _ASK_TITLE_PREFIX_RE.sub("", title)
+            else:
+                name = first_line(title).partition(" - ")[2]
+                if name.startswith("tool: "):
+                    name = escape_markdown(str(detail.get("tool_name") or ""))
+        name = markdown_to_plain(redact_error_secrets(" ".join(name.split())))
+        return f"{base}: {_trim_line(name, 100)}" if name.strip() else base
 
     async def _notify_moved_approval(
         self, request_id: str, text: str, seq: int

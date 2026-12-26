@@ -1329,7 +1329,7 @@ async def test_1793_push_again_when_the_card_moves_to_the_next_request() -> None
         await anyio.sleep(0.1)
         assert chat.pushes() == [
             "Action required \u2014 approval needed",
-            "Question from Claude Code",
+            "Question from Claude Code: B",
         ]
         first, second = chat.transport.send_calls
         assert second["options"].notify is True
@@ -1445,8 +1445,8 @@ async def test_1319_no_push_once_the_run_has_ended() -> None:
 @pytest.mark.parametrize(
     ("engine", "expected"),
     [
-        ("claude", "Question from Claude Code"),
-        ("antigravity", "Question from Antigravity"),
+        ("claude", "Question from Claude Code: Which file?"),
+        ("antigravity", "Question from Antigravity: Which file?"),
     ],
 )
 async def test_progress_edits_question_push_names_the_engine(
@@ -1463,7 +1463,7 @@ async def test_progress_edits_question_push_names_the_engine(
         EventFactory(engine).action_started(
             action_id="q1",
             kind="tool",
-            title="Question",
+            title="❓ Which file?",
             detail={"ask_question": "Which file?", "inline_keyboard": [[]]},
         )
     )

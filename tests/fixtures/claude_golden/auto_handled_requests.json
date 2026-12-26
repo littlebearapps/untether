@@ -697,7 +697,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Action required — approval needed"
+     "text": "Action required — approval needed: Edit"
     }
    ]
   },

@@ -21,7 +21,7 @@ from untether.interactive.questions import (
 )
 from untether.markdown import ANSWERING_MARK, MarkdownFormatter, utf16_len
 from untether.model import Action, ActionEvent
-from untether.progress import ProgressTracker
+from untether.progress import ProgressTracker, keyboard_action
 from untether.runners.claude import translate_claude_event
 from untether.runners.codex_approvals import COMMAND_APPROVAL, build_card
 from untether.schemas import codex_app_server as cas
@@ -252,3 +252,33 @@ def test_1816_the_reason_reads_on_its_own_line() -> None:
         lines[3] == "Reason: auto mode's check didn't clear this, so it's asking you."
     )
     assert lines[4] == f"$ {COMMAND}"
+
+
+def _push(event: ActionEvent, engine: str = "claude") -> str:
+    from untether.runner_bridge import ProgressEdits
+
+    tracker = ProgressTracker(engine=engine)
+    tracker.note_event(event)
+    edits = object.__new__(ProgressEdits)
+    edits.tracker = tracker
+    return edits._approval_notify_text(keyboard_action(tracker.snapshot().actions))
+
+
+def test_1816_the_push_names_the_request_and_masks_secrets() -> None:
+    key = "sk-ant-api03-" + "a1B2" * 10
+    base = "Action required — approval needed"
+    # Claude: the tool only, as its parameters are cut short on the heading.
+    claude = _claude_card("r", command=f"export KEY={key}; run")
+    assert _push(claude) == f"{base}: Bash"
+    mcp = _claude_card("r", tool_name="mcp__crm__delete_contact", id="7")
+    assert _push(mcp) == f"{base}: mcp__crm__delete_contact"
+    assert _push(_codex_card("r"), "codex") == f"{base}: Run command"
+    assert _push(_agy_card("r"), "antigravity") == f"{base}: shell command"
+    question = _question("r", f"Use *{key}* or a new one for *prod*? " + "x" * 200)
+    detail = {**question.action.detail, "ask_question": "Use"}
+    question = replace(question, action=replace(question.action, detail=detail))
+    push = _push(question, "codex")
+    assert push.startswith("Question from Codex: Use ")
+    assert key[:20] not in push and "for prod?" in push and len(push) <= 130
+    # A row with nothing to name keeps the plain text.
+    assert _push(_started("r", "📋 Plan outline (see above)", [[]])) == base

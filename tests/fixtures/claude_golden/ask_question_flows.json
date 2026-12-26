@@ -450,7 +450,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Question from Claude Code"
+     "text": "Question from Claude Code: Which test runner?"
     }
    ]
   },
@@ -967,7 +967,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 1,
-     "text": "Question from Claude Code"
+     "text": "Question from Claude Code: Any deadline?"
     }
    ]
   },
