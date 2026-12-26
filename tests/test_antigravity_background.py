@@ -895,6 +895,14 @@ def test_1831_hold_agy_reports_outlasts_the_cap() -> None:
     assert state.awaiting_background() is False
     state.gate.stop_not_idle = True
     assert state.awaiting_background() is True
+    silent = time.monotonic() - agy._AGY_HOLD_SILENCE_S
+    state.last_line_at = state.gate.last_hook_at = silent - 1  # gone quiet for good
+    assert state.awaiting_background() is False
+    state.gate.last_hook_at = silent + 60  # either one is a sign of life
+    assert state.awaiting_background() is True
+    state.gate.last_hook_at = 0.0
+    _feed(runner, state, [_step(9, "system_message", "DONE")])
+    assert state.awaiting_background() is True
     state.gate.dead = True  # hooks stopped: the signal can't be trusted
     assert state.awaiting_background() is False
     state.gate.dead = False

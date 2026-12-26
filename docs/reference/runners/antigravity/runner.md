@@ -883,7 +883,8 @@ written and no model step after it, Untether remembers the conversation in `anti
 this conversation that you haven't answered. …]`. The mark goes once the model has started on that prompt. It survives a
 restart, a resume line and `/continue`; `/new` starts another conversation, so nothing is added there. `/compact` goes out as it is
 and leaves the mark. A prompt the model had already started on gets no line: agy doesn't repeat those. Log events:
-`antigravity.cancelled_prompt.marked` and `.noted`.
+`antigravity.cancelled_prompt.marked` (`saved=false`: the file couldn't be written, so the mark is kept in memory and
+written with the next change) and `.noted`.
 
 **Gate.** The run's `GateRun` stays open for the process lifetime and closes when it exits; questions and held
 blocked steps are per turn. Steer works as in [Steer](#steer).
@@ -1170,7 +1171,8 @@ minutes; 1.6.4 held an answer for 34 minutes and then sent it ([#1831](https://g
 
 **How long Untether waits** ([#1831](https://github.com/littlebearapps/untether/issues/1831)). With Untether's agy plugin
 installed, agy says itself that it has ended its turn and is waiting (`Stop` with `fullyIdle: false`), and Untether leaves
-the run alone for as long as that holds and something is listed as running. Without the plugin there is no such signal, and
+the run alone for as long as that holds and something is listed as running, up to 4 hours after agy's last line or hook
+(then the limits below apply, in case agy went silent for good). Without the plugin there is no such signal, and
 a foreground command that hangs looks the same. So every running shell command counts as background work for 31 minutes;
 after that ordinary stall warnings start, and a run whose processes use no CPU is cancelled at about 57 minutes, which
 loses the held answer. One common hang is gone from agy 1.3.6: it sets `GIT_EDITOR`,

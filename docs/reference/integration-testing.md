@@ -2458,7 +2458,9 @@ Codex chat `-4929463515`.
 
 ### Antigravity
 
-Live-session rows need `live_sessions = true` under `[engines.antigravity]` and a Workspace or Full access chat.
+Live-session rows need a Workspace or Full access chat and `live_sessions = true` in the Antigravity table the config already
+has: `[engines.antigravity]` or `[antigravity]`. Never add the other one: with both, `[antigravity]` is ignored, its model and
+`cmd` included.
 
 | ID | Steps | Pass |
 |---|---|---|

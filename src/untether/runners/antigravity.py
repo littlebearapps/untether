@@ -500,6 +500,9 @@ _BACKGROUND_TOOLS = frozenset({"run_command", "schedule", "manage_task"})
 # signal a hung foreground command looks the same, so past it ordinary
 # liveness / stall handling resumes.
 _AGY_BACKGROUND_CAP_S = 1860.0
+# The bound while agy has confirmed the wait, from its last line or hook: if it
+# went silent for good, stall handling must come back at some point.
+_AGY_HOLD_SILENCE_S = 4 * 3600.0
 # D33 / P-B6 (#978): agy picks ``WaitMsBeforeAsync`` per ``run_command`` call
 # (5000, 10000 and 0 seen on 1.3.3) but the 1.3.3 stream carries only
 # ``CommandLine``. Where the parameters do carry it, that value decides when
@@ -1584,6 +1587,7 @@ class AntigravityStreamState:
     # wait each held command had before it counts as background.
     approval_steps: set[int] = field(default_factory=set)
     approval_held: dict[str, float | None] = field(default_factory=dict)
+    last_line_at: float = field(default_factory=time.monotonic)  # agy's stdout
     # #1841: a prompt was written and the model hasn't started on it. Still
     # set when the run ends: agy would carry it out on the next turn.
     # ``cancel_noted``: this run's prompt told it not to.
@@ -1684,7 +1688,8 @@ class AntigravityStreamState:
         """08 §6 (#975): agy is holding its answer for a background task —
         an expected wait for the liveness watchdog and the stall monitor.
         For as long as agy says so itself (#1831: the gate's ``Stop`` hook,
-        with work still listed); else until the oldest task passes the cap."""
+        with work still listed) and gave a sign of life in the last 4 hours;
+        else until the oldest task passes the cap."""
         gate = self.gate
         if (
             gate is not None
@@ -1693,6 +1698,8 @@ class AntigravityStreamState:
             and (
                 self.bg_steps or any(t.status == "running" for t in self.tasks.values())
             )
+            and time.monotonic() - max(self.last_line_at, gate.last_hook_at)
+            < _AGY_HOLD_SILENCE_S
         ):
             return True
         if not self.bg_steps:
@@ -1984,8 +1991,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         conversation = state.session_id or state.expected_resume
         if not state.unanswered or conversation is None:
             return
-        self._cancelled().set(conversation, True)
-        logger.info("antigravity.cancelled_prompt.marked", session_id=conversation)
+        saved = self._cancelled().set(conversation, True)
+        logger.info(
+            "antigravity.cancelled_prompt.marked", session_id=conversation, saved=saved
+        )
 
     async def _rescan(
         self, pre: _RunPrecheck, decision: ModeDecision
@@ -3589,6 +3598,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         resume: ResumeToken | None,
         found_session: ResumeToken | None,
     ) -> list[UntetherEvent]:
+        state.last_line_at = time.monotonic()
         if state.conversation_missing or state.permission_refused:
             return []
         match data:
