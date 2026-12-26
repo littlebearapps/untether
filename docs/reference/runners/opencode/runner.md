@@ -169,6 +169,14 @@ runs no model or tools; see [#375](https://github.com/littlebearapps/untether/is
 
 ## Known Limitations
 
+### A session belongs to one folder
+
+`opencode run --session=<id>` in another folder than the session's does the work in the session's own folder, but the
+CLI gets none of its events, prints nothing and never exits (1.19.6). When this Untether process last ran the session
+in another project, Untether refuses instead: `That session belongs to another project, /<project>…`
+(`opencode.session.other_project`), and nothing starts. It can't tell for a session from a terminal, or after Untether
+restarts. The card then stays on "working"; `/cancel` it, and send `/<project>` and the resume line in one message.
+
 ### Compaction isn't shown
 
 OpenCode compacts long sessions itself: v1 auto-compacts (the `compaction.auto` setting) and emits `session.compacted` on its server event bus, and v2 has [checkpoint compaction](https://opencode.ai/v2/docs/compaction). But `opencode run --format json` only forwards `step_start`, `tool_use`, `text`, `step_finish` and `error`, so Untether never sees a compaction. There is no `🗜️` row for OpenCode as there is for Claude Code and Pi, and no session compaction count in the header ([#1182](https://github.com/littlebearapps/untether/issues/1182); checked on 1.19.6, planned with the ACP transport in v0.36.4, #969–#974).

@@ -8067,6 +8067,7 @@ _PLAIN_PRESPAWN_BLOCKS = frozenset(
         "compact_no_conversation",
         "compact_unavailable",  # #1472
         "codex_mode_needs_app_server",  # #1444
+        "session_other_project",  # OpenCode
     }
 )
 

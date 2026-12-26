@@ -32,6 +32,7 @@ import msgspec
 from ..backends import EngineBackend, EngineConfig
 from ..config import ConfigError
 from ..events import EventFactory
+from ..live_sessions import session_run_context
 from ..logging import get_logger
 from ..model import (
     Action,
@@ -63,7 +64,7 @@ from ..utils.env_policy import (
     log_dropped_once,
     log_user_extensions_once,
 )
-from ..utils.paths import relativize_path
+from ..utils.paths import get_run_context, relativize_path
 from ..utils.subprocess import manage_subprocess
 from .run_options import get_run_options
 from .tool_actions import tool_input_path, tool_kind_and_title
@@ -155,6 +156,7 @@ _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 _VERSION_PROBE_TIMEOUT_S = 10.0
 _VERSION_CACHE: dict[tuple[str, float], str | None] = {}
 UNSUPPORTED_VERSION_BLOCK = "unsupported_version"
+OTHER_PROJECT_BLOCK = "session_other_project"
 
 
 def parse_opencode_version(output: str) -> tuple[int, ...] | None:
@@ -696,6 +698,8 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # #970: refuse OpenCode 2.x before anything is spawned. The probe
         # is cached per binary and runs off the event loop.
         blocked = await self._unsupported_version_event(resume)
+        if blocked is None:
+            blocked = self._other_project_event(resume)
         if blocked is not None:
             yield blocked
             return
@@ -732,6 +736,38 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             resume=resume,
             # Never ran the engine: keep the chat's saved session (#838).
             usage={PRESPAWN_BLOCKED_KEY: UNSUPPORTED_VERSION_BLOCK},
+        )
+
+    def _other_project_event(self, resume: ResumeToken | None) -> UntetherEvent | None:
+        """``opencode run`` in one folder with ``--session`` of another does the
+        work there, but gets none of its events and never exits.
+
+        shortcut: only for a session this Untether process ran (its record is
+        in memory); OpenCode has no cheap way to ask for a session's folder."""
+        if resume is None or resume.is_continue:
+            return None
+        ran_in = session_run_context(ENGINE, resume.value)
+        here = get_run_context()
+        if (
+            ran_in is None
+            or ran_in.project is None
+            or ran_in.project == (here.project if here is not None else None)
+        ):
+            return None
+        logger.info(
+            "opencode.session.other_project",
+            session_id=resume.value,
+            session_project=ran_in.project,
+        )
+        return EventFactory(ENGINE).completed_error(
+            error=(
+                f"That session belongs to another project, /{ran_in.project}. To"
+                f" carry it on, send /{ran_in.project} and the resume line in one"
+                " message. To stay in this chat's project, send your message"
+                " without the resume line (/new if it keeps happening)."
+            ),
+            resume=resume,
+            usage={PRESPAWN_BLOCKED_KEY: OTHER_PROJECT_BLOCK},
         )
 
     def format_resume(self, token: ResumeToken) -> str:
