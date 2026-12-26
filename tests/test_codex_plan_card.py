@@ -12,6 +12,7 @@ Cron and webhook runs post the plan with a 🔒 footer and no card.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -363,12 +364,30 @@ def test_live_approve_is_an_options_change() -> None:
         ),
         ("## Count text files\n- step", "Count text files"),
         ("1. First step", "First step"),
+        ("**Build app:** Run tests", "Build app: Run tests"),
+        ("- **Build** and **test**", "Build and test"),
+        ("**Unclosed", "Unclosed"),
+        ("请**构建**应用", "请构建应用"),
+        # #1808: glob stars and ``2**8`` are not bold markers.
+        ("**Build `src/**/*.py`**", "Build src/**/*.py"),
+        ("Copy src/**/a.py and lib/**/b.py", "Copy src/**/a.py and lib/**/b.py"),
+        ("**Copy** `src/**/a` and `lib/**/b`", "Copy src/**/a and lib/**/b"),
+        ("**/*.py files first", "**/*.py files first"),
+        ("Compute 2**8 and 3**4", "Compute 2**8 and 3**4"),
         ("`", "plan"),
     ],
 )
 def test_plan_name_drops_markdown(text: str, name: str) -> None:
     # Live CX-34: a bullet with a cut code span garbled the card title.
     assert gate._plan_name(text) == name
+
+
+@pytest.mark.parametrize("unit", ["**a ", "**`a "])
+def test_1808_plan_name_is_quick_on_a_long_line(unit: str) -> None:
+    # Unclosed markers made the scan quadratic: 32 KB took about 9 s.
+    start = time.perf_counter()
+    assert len(gate._plan_name(unit * 8000)) <= 60
+    assert time.perf_counter() - start < 1
 
 
 def test_question_push_names_codex() -> None:
