@@ -11,6 +11,10 @@
 
 ### fixes
 
+- **fix(questions):** a message sent before a question was on screen, or within 2 seconds of it, is never taken as its answer, however late Untether gets to it; button taps are judged the same way [#1818](https://github.com/littlebearapps/untether/issues/1818)
+- **fix(questions):** a reply to a question's notification, reminder or "Type your answer" message now answers that question, not another run's, and a reply to one that is over is refused with the name of the open one [#1817](https://github.com/littlebearapps/untether/issues/1817)
+- **fix(questions):** while the reply to a typed answer waits for a busy group, messages and taps in other chats are handled as usual [#1818](https://github.com/littlebearapps/untether/issues/1818)
+- **fix(antigravity):** an edit card says when the edit may change every match in the file [#1834](https://github.com/littlebearapps/untether/issues/1834)
 - **security(redaction):** PGPASSWORD= and MYSQL_PWD= values, and the key after any Authorization scheme, are masked in logs and on cards [#1816](https://github.com/littlebearapps/untether/issues/1816)
 - **fix(questions):** a question says "Answered" only once your answer reached the agent, and says so when it couldn't be delivered [#1818](https://github.com/littlebearapps/untether/issues/1818)
 - **fix(questions):** on a card with several questions, a second tap or an old button no longer answers the next question, and neither does a reply to an earlier one [#1817](https://github.com/littlebearapps/untether/issues/1817)
