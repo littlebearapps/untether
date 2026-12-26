@@ -70,7 +70,9 @@ def note_change(root: str, paths: list[str]) -> None:
     """``paths``: what changed; empty when the re-scan couldn't tell."""
     change = _CHANGES.get(root)
     if change is None or change.acknowledged:
-        change = _CHANGES[root] = _Change()
+        # Another run may still owe its final about the older change (#1803).
+        untold = change.untold if change is not None else set()
+        change = _CHANGES[root] = _Change(untold=set(untold))
     change.paths.update(paths)
     change.unchecked |= not paths
     change.found_at = time.monotonic()

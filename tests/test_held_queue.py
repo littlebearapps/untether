@@ -418,6 +418,22 @@ async def test_a_change_two_runs_found_waits_for_both_finals() -> None:
     assert config_hold.hold_for("/p").until < float("inf")  # type: ignore[union-attr]
 
 
+async def test_1803_a_new_record_keeps_the_finals_still_owed() -> None:
+    """One chat let its queue go on; then the same project changes again."""
+    first = config_hold.run_started()
+    config_hold.note_change("/p", ["a"])
+    config_hold.hold_for("/p").acknowledge()  # type: ignore[union-attr]
+    second = config_hold.run_started()
+    config_hold.note_change("/p", ["b"])
+    config_hold.final_out()
+    config_hold.run_ended(second)
+    hold = config_hold.hold_for("/p")
+    assert hold is not None and hold.until == float("inf")  # the first one's
+    config_hold.final_out()
+    config_hold.run_ended(first)
+    assert config_hold.hold_for("/p").until < float("inf")  # type: ignore[union-attr]
+
+
 async def test_a_later_change_keeps_what_nobody_has_acknowledged() -> None:
     config_hold.note_change("/p", ["a"])
     config_hold.note_change("/p", [])
@@ -559,7 +575,9 @@ async def test_the_note_keeps_the_cards_own_formatting() -> None:
     job = ThreadJob(CHAT, 1, "t", TOKEN, progress_ref=MessageRef(CHAT, 2))
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(held_jobs, "queued_context_line", context_line)
-        await held_jobs.show_held(cfg, job, config_hold.hold_for("/p"))  # type: ignore[arg-type]
+        await held_jobs.show_held(  # type: ignore[arg-type]
+            cfg, job, config_hold.hold_for("/p"), lambda: True
+        )
     (message,) = sent
     first, code = message.extra["entities"]
     assert first == bold and code["type"] == "code"
@@ -626,7 +644,9 @@ async def _scheduler(
     async def hold_job(job: ThreadJob) -> JobHold | None:
         return hold(job)
 
-    async def show(job: ThreadJob, hold: JobHold) -> MessageRef | None:
+    async def show(
+        job: ThreadJob, hold: JobHold, _waiting: Callable[[], bool]
+    ) -> MessageRef | None:
         shown.append((job.text, hold.note))
         return MessageRef(1, 900) if job.progress_ref is None else None
 
@@ -692,3 +712,85 @@ async def test_a_second_change_holds_again_and_new_drops_the_rest() -> None:
         assert not s.has_unstarted(TOKEN)
 
     assert await _scheduler(body, lambda _job: holds.popleft()) == ["a"]
+
+
+async def test_1803_run_anyway_reaches_a_worker_that_is_already_checking() -> None:
+    """A newer message restarted the queue; its check is still running when
+    Run anyway is tapped on the held card."""
+    now = time.monotonic()
+    hold = JobHold(since=now, until=float("inf"), note="n")
+    ran: list[str] = []
+    checks = 0
+    checking, go = anyio.Event(), anyio.Event()
+
+    async def run_job(job: ThreadJob) -> None:
+        ran.append(job.text)
+
+    async def hold_job(_job: ThreadJob) -> JobHold | None:
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            checking.set()
+            await go.wait()
+        return hold
+
+    async def show(*_: Any) -> None:
+        return None
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            s = ThreadScheduler(
+                task_group=tg, run_job=run_job, hold_job=hold_job, show_held=show
+            )
+            refs = [MessageRef(1, 101), MessageRef(1, 102)]
+            await s.enqueue_resume(1, 1, "a", TOKEN, progress_ref=refs[0])
+            await anyio.sleep(0.02)
+            assert ran == [] and s.is_idle()
+            await s.enqueue_resume(1, 2, "b", TOKEN, progress_ref=refs[1])
+            await checking.wait()
+            assert await s.release_held(1, 102, now)
+            go.set()
+            await anyio.sleep(0.05)
+            assert ran == ["a", "b"]
+            # A later hold isn't covered by that tap.
+            hold = JobHold(since=time.monotonic(), until=float("inf"), note="n2")
+            await s.enqueue_resume(1, 3, "c", TOKEN)
+            await anyio.sleep(0.02)
+    assert ran == ["a", "b"]
+
+
+@pytest.mark.parametrize("drop", ["cancel", "new"])
+async def test_1803_a_dropped_card_never_comes_back(
+    monkeypatch: pytest.MonkeyPatch, drop: str
+) -> None:
+    from types import SimpleNamespace
+
+    building, go = anyio.Event(), anyio.Event()
+
+    async def context_line(*_a: Any, **_k: Any) -> None:
+        building.set()
+        await go.wait()
+
+    monkeypatch.setattr(held_jobs, "queued_context_line", context_line)
+    transport = FakeTransport()
+    cfg = SimpleNamespace(
+        runtime=None,
+        exec_cfg=SimpleNamespace(transport=transport, presenter=MarkdownPresenter()),
+    )
+
+    async def body(s: ThreadScheduler, ran: list[str], _shown: list[tuple]) -> None:
+        async def show(*args: Any) -> MessageRef | None:
+            return await held_jobs.show_held(cfg, *args)  # type: ignore[arg-type]
+
+        s._show_held = show
+        await s.enqueue_resume(1, 1, "a", TOKEN, progress_ref=MessageRef(1, 101))
+        await building.wait()
+        if drop == "cancel":
+            assert await s.cancel_queued(1, 101) is not None
+        else:
+            assert len(s.drop_for_new(1)) == 1
+        go.set()
+
+    hold = JobHold(since=0.0, until=float("inf"), note="n")
+    assert await _scheduler(body, lambda _job: hold) == []
+    assert transport.edit_calls == [] and transport.send_calls == []

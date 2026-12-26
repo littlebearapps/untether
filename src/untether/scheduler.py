@@ -4,6 +4,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, Protocol
 
 import anyio
@@ -71,9 +72,12 @@ RunJob = Callable[[ThreadJob], Awaitable[None]]
 InjectJob = Callable[..., Awaitable[bool]]
 # Asked just before a queued job starts: None lets it run.
 HoldJob = Callable[[ThreadJob], Awaitable[JobHold | None]]
-# Shows a hold on a job's queued card. Returns the card when it had to send
-# one (the job had none).
-ShowHeld = Callable[[ThreadJob, JobHold], Awaitable[MessageRef | None]]
+# Shows a hold on a job's queued card, unless the job isn't waiting any more
+# by then (the predicate). Returns the card when it had to send one (the job
+# had none).
+ShowHeld = Callable[
+    [ThreadJob, JobHold, Callable[[], bool]], Awaitable[MessageRef | None]
+]
 
 
 ThreadFilter = Callable[[ThreadId | None], bool]
@@ -116,6 +120,8 @@ class ThreadScheduler:
         # #1164: jobs taken off the queue that haven't started yet (being
         # offered to the live session, or held behind the previous run).
         self._unstarted: dict[str, int] = {}
+        # Run anyway: the latest ``JobHold.since`` it covers, per queue.
+        self._go_ahead: dict[str, float] = {}
         # #1717: the latest ``/new`` per chat and thread scope.
         self._resets = 0
         self._last_reset: dict[
@@ -465,7 +471,7 @@ class ThreadScheduler:
                         )
                 return True
 
-    async def _hold_back(self, key: str, job: ThreadJob, go_ahead: float) -> bool:
+    async def _hold_back(self, key: str, job: ThreadJob) -> bool:
         """Put ``job`` back and stop ``key``'s worker while the queue has to
         wait. It restarts with the next :meth:`enqueue` (a job received after
         ``JobHold.until`` lets the queue go on, in order) or with
@@ -475,12 +481,12 @@ class ThreadScheduler:
         hold = await self._hold_job(job)
         if hold is None:
             return False
-        if go_ahead >= hold.since:
-            hold.acknowledge()
-            return False
         async with self._lock:
             queue = self._pending_by_thread.setdefault(key, deque())
-            if any(j.received_at > hold.until for j in (job, *queue)):
+            # Read here: the tap can come while this worker is checking (#1803).
+            if self._go_ahead.get(key, float("-inf")) >= hold.since or any(
+                j.received_at > hold.until for j in (job, *queue)
+            ):
                 hold.acknowledge()
                 return False
             queue.appendleft(job)
@@ -496,7 +502,9 @@ class ThreadScheduler:
         for waiting in held if self._show_held is not None else ():
             if waiting not in queue:
                 continue  # cancelled or started meanwhile
-            card = await self._show_held(waiting, hold)
+            card = await self._show_held(
+                waiting, hold, partial(self._is_queued, key, waiting)
+            )
             if card is None:
                 continue
             async with self._lock:
@@ -507,6 +515,9 @@ class ThreadScheduler:
                         listed
                     )
         return True
+
+    def _is_queued(self, key: str, job: ThreadJob) -> bool:
+        return job in self._pending_by_thread.get(key, ())
 
     async def release_held(
         self, chat_id: ChannelId, progress_msg_id: MessageId, since: float
@@ -519,13 +530,14 @@ class ThreadScheduler:
             if job is None:
                 return False
             key = self.thread_key(job.resume_token)
+            self._go_ahead[key] = max(since, self._go_ahead.get(key, since))
             if key in self._active_threads:
                 return True  # a newer message already restarted it
             self._active_threads.add(key)
-        self._task_group.start_soon(self._thread_worker, key, since)
+        self._task_group.start_soon(self._thread_worker, key)
         return True
 
-    async def _thread_worker(self, key: str, go_ahead: float = float("-inf")) -> None:
+    async def _thread_worker(self, key: str) -> None:
         try:
             while True:
                 async with self._lock:
@@ -534,6 +546,7 @@ class ThreadScheduler:
                     if not queue:
                         self._pending_by_thread.pop(key, None)
                         self._active_threads.discard(key)
+                        self._go_ahead.pop(key, None)
                         return
                     job = queue.popleft()
                     if job.progress_ref is not None:
@@ -547,7 +560,7 @@ class ThreadScheduler:
                     # ends) instead of waiting for it to exit and resuming.
                     if not await self._clear_to_run(key, job, done):
                         continue
-                    if await self._hold_back(key, job, go_ahead):
+                    if await self._hold_back(key, job):
                         return
                     run = True
                 finally:

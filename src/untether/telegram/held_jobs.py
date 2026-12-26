@@ -20,6 +20,8 @@ from .context import queued_context_line
 from .render import render_markdown
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ..live_followup import CwdFor
     from .bridge import TelegramBridgeConfig
     from .types import TelegramCallbackQuery
@@ -48,7 +50,10 @@ async def hold_for_job(job: ThreadJob, *, cwd_for: CwdFor) -> JobHold | None:
 
 
 async def show_held(
-    cfg: TelegramBridgeConfig, job: ThreadJob, hold: JobHold
+    cfg: TelegramBridgeConfig,
+    job: ThreadJob,
+    hold: JobHold,
+    waiting: Callable[[], bool],
 ) -> MessageRef | None:
     from .bridge import CANCEL_MARKUP
 
@@ -84,6 +89,8 @@ async def show_held(
         },
     )
     transport = cfg.exec_cfg.transport
+    if not waiting():
+        return None  # dropped while this was built: its card is closed (#1803)
     try:
         if job.progress_ref is not None:
             await transport.edit(ref=job.progress_ref, message=message)
