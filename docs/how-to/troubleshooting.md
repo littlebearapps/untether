@@ -425,7 +425,7 @@ The stall watchdog monitors engine subprocesses for periods of inactivity (no JS
 | Normal (thinking/generation) | 5 min | Model is generating a response |
 | Local tool running (Bash, Read, etc.) | 10 min | Long test suite or build |
 | MCP tool running | 15 min | External API call (Cloudflare, GitHub, web search) |
-| Child processes / subagents running | 15 min (`subagent_timeout`) | `⏳ Waiting for child processes (…)` or `⏳ Child processes idle (…)` |
+| Child processes / subagents running | 15 min (`subagent_timeout`) | `⏳ Waiting for child processes (…)` or `⏳ Child processes idle (…)`. On Claude Code, MCP servers aren't counted, and a running command is named instead: `⏳ Bash command still running (15 min)` |
 | Engine process stopped (`kill -STOP`, state `T`) or blocked on I/O (state `D`) | 5 min (10 min while a tool runs) | `⏳ Engine process is stopped (N min) — something on the host paused it` or `⏳ Engine process is waiting on disk or network (N min)` (the state letter is in the logs, [#1439](https://github.com/littlebearapps/untether/issues/1439)) |
 | Pending user approval / question | 10 min, then every 30 min | `⏳ Waiting for your approval to use Write (N min) — tap Approve or Deny above. The session is paused, not stuck.` |
 
@@ -434,6 +434,8 @@ The pending-approval reminder names what it's waiting for: a question reads "⏳
 While Antigravity holds its answer for a background command, the stall warning is replaced by a `⏳ Antigravity is waiting for 1 background task …` line and the run isn't auto-cancelled; see [Antigravity seems stuck after answering](#antigravity-seems-stuck-after-answering).
 
 For Codex, OpenCode and Pi, a child process only earns the 15 min threshold while the process tree is using CPU: Codex's npm wrapper and OpenCode's MCP servers are always there, so an idle engine falls back to 5 min ([#953](https://github.com/littlebearapps/untether/issues/953)).
+
+A stall warning is removed within about 30 seconds of the run doing something again, and when the run ends ([#1779](https://github.com/littlebearapps/untether/issues/1779)).
 
 **If the warning says "Engine process is stopped"**, the engine process itself has been suspended — for example by `kill -STOP` or a debugger — and won't produce anything until it is resumed. Resume it with `kill -CONT <pid>` or `/cancel` the run. A stopped engine never gets the longer child-process threshold. **"Engine process is waiting on disk or network"** means it is waiting on the disk or a network filesystem.
 

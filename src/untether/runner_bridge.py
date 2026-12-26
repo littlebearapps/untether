@@ -3487,8 +3487,9 @@ class ProgressEdits:
                 logger.debug(
                     "progress_edits.approval_reminder_retire_failed", exc_info=True
                 )
-            # #1711: a live session outlives the run's final by hours.
-            if self._finalizing:
+            # #1711: a live session outlives the run's final by hours. #1779:
+            # so does a run the stall it recovered from.
+            if self._finalizing or not self._stall_warned:
                 await self._retire_stall_notice()
             # #929: then the standalone approval surfaces (retire answered,
             # retry failed sends, re-post due) — fixed order after #920's
@@ -4195,6 +4196,13 @@ class ProgressEdits:
                 # #919/#920: set by the pending_approval branch below.
                 _approval_info: _PendingRequestInfo | None = None
                 _is_approval_reminder = False
+                _action_running = self._has_running_tool()
+                n_children = 0
+                # #1779: a running shell command is named, not counted.
+                if threshold_reason == "active_children" and not (
+                    _action_running and (last_action or "").startswith("command:")
+                ):
+                    n_children = await self._working_child_count(diag)
                 if mcp_hung:
                     self._count_stall_warning()
                     logger.warning(
@@ -4287,8 +4295,7 @@ class ProgressEdits:
                         ]
                 elif mcp_server is not None:
                     parts = [f"⏳ MCP tool running: {mcp_server} ({mins} min)"]
-                elif threshold_reason == "active_children":
-                    n_children = len(diag.child_pids) if diag else 0
+                elif n_children:
                     if tree_active is True:
                         parts = [
                             f"⏳ Waiting for child processes ({n_children} children, {mins} min)"
@@ -4301,7 +4308,9 @@ class ProgressEdits:
                     # Extract tool name from last running action for
                     # actionable stall messages ("Bash command still running"
                     # instead of generic "session may be stuck").
-                    if last_action:
+                    if last_action and (
+                        _action_running or threshold_reason != "active_children"
+                    ):
                         for _prefix in ("tool:", "note:", "command:"):
                             if last_action.startswith(_prefix):
                                 _rest = last_action[len(_prefix) :]
@@ -4310,7 +4319,7 @@ class ProgressEdits:
                                 _tool_name = "Bash" if _prefix == "command:" else _raw
                                 break
                     if _tool_name and main_sleeping:
-                        if cpu_active is True:
+                        if cpu_active is True or tree_active is True:
                             parts = [
                                 f"⏳ {_tool_name} command still running ({mins} min)"
                             ]
@@ -5104,6 +5113,24 @@ class ProgressEdits:
             return True
         return diag.tcp_total > self._TCP_ACTIVE_THRESHOLD
 
+    async def _working_child_count(self, diag: Any) -> int:
+        """#1779: direct children that may be doing work. Claude Code starts
+        its MCP servers in its own process group and every shell command in a
+        new one; a child that can't be placed counts."""
+        pids = diag.child_pids if diag is not None else []
+        if not pids or self.tracker.engine not in _CHILD_WORK_ENGINES:
+            return len(pids)
+        from .utils import proc_diag
+
+        try:
+            scan = await anyio.to_thread.run_sync(proc_diag.cli_children, diag.pid)
+        except Exception:  # noqa: BLE001 - monitor loop must not die
+            logger.debug("progress_edits.child_scan_failed", exc_info=True)
+            scan = None
+        if scan is None:
+            return len(pids)
+        return sum(not scan.in_cli_group(pid) for pid in pids)
+
     def _detect_stuck_after_tool_result(
         self,
         *,
@@ -5313,7 +5340,11 @@ class ProgressEdits:
         :meth:`_last_action_summary` form stays for log fields."""
         for action_state in reversed(list(self.tracker._actions.values())):
             title = redact_error_secrets(action_state.action.title or "")  # #1774
-            return _trim_line(title, 80) or None
+            line = _trim_line(title, 80)
+            # #1779: a later line may be the one still running.
+            if "\n" in title.strip() and not line.endswith("…"):
+                line += " …"
+            return line or None
         return None
 
     async def _run_loop(self, bg_tg: anyio.abc.TaskGroup) -> None:
