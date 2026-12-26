@@ -142,7 +142,8 @@ though: send a message such as "repeat your last answer" to see it.
 
 **After `/cancel`.** The output of a turn you cancelled can appear at the start of agy's next reply in the same
 conversation. That is how agy behaves (seen on agy 1.3.3), not something Untether adds; send `/new` if you want a
-clean start.
+clean start. If you cancel before agy has started answering, Untether tells agy with your next message not to carry out the
+cancelled one ([#1841](https://github.com/littlebearapps/untether/issues/1841)). If you want it after all, ask again.
 
 <!-- TODO: capture screenshot: antigravity-workspace-final — final message of a Workspace run with the model · effort · workspace footer and the agy resume line -->
 <!-- <img src="../assets/screenshots/antigravity-workspace-final.jpg" alt="Antigravity final message with footer and agy --conversation resume line" width="360" loading="lazy" /> -->

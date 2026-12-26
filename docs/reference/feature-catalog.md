@@ -220,7 +220,7 @@ See `.claude/skills/claude-stream-json/` and `.claude/rules/control-channel.md` 
 | `utils/antigravity_argv.py` | The one place a value becomes agy argv: per-flag allow-list, joined `--flag=value` form; `native_compact_prompt` (the only agy slash command passed through, #1114) |
 | `utils/engine_argv.py` | Model / resume value checks for every other engine's argv, and the joined `--flag=value` form for Claude, Codex and OpenCode (#1034); runners narrow the resume check through `check_resume_value` — Pi: session id or `.jsonl` under its sessions folder (`runners/pi.py` `check_pi_resume`, #1064), Codex: thread UUID (#1065) |
 | `utils/antigravity_redact.py` | Single redaction pass for all surfaced agy text (URLs, tokens, paths) |
-| `utils/antigravity_state.py` | Seen-config digests and shown-notice chats (`antigravity_seen_config.json`, `antigravity_notices.json`); Ask me trust records (`antigravity_trust.json`, `TrustStore`, fails closed, #1032) |
+| `utils/antigravity_state.py` | Seen-config digests and shown-notice chats (`antigravity_seen_config.json`, `antigravity_notices.json`); conversations with a cancelled, unanswered prompt (`antigravity_cancelled.json`, #1841); Ask me trust records (`antigravity_trust.json`, `TrustStore`, fails closed, #1032) |
 | `telegram/commands/_antigravity_mode_text.py` | Antigravity permission-mode labels, hints and `/config` buttons |
 | `runners/gemini.py` | Gemini CLI runner (⚠️ deprecated) |
 | `runners/amp.py` | AMP CLI runner (Sourcegraph) (⚠️ deprecated) |

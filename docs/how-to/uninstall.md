@@ -64,7 +64,7 @@ This deletes:
 | `last_update_id.json`, `untether.lock` | Telegram update offset and the single-instance lock |
 | `pending_finals.json` | Final answers whose send failed, waiting to be sent again |
 | `context_windows.json` | Context window sizes learned for Claude models, behind `N% ctx` |
-| `antigravity_seen_config.json`, `antigravity_notices.json`, `antigravity_trust.json` | Antigravity: the agy project config each chat has seen, chats already shown the Google sign-in notice, and configs a chat admin trusted for Ask me |
+| `antigravity_seen_config.json`, `antigravity_notices.json`, `antigravity_cancelled.json`, `antigravity_trust.json` | Antigravity: the agy project config each chat has seen, chats already shown the Google sign-in notice, conversations whose last prompt was cancelled before an answer, and configs a chat admin trusted for Ask me |
 
 !!! warning "Bot token"
     `untether.toml` contains your Telegram bot token in plaintext. Deleting the file removes it from disk.

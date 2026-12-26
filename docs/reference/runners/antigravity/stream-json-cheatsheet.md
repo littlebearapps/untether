@@ -225,6 +225,9 @@ Cancelled (SIGINT or SIGTERM): the open step never closes, and the result is
 {"event":"result","result":{"conversation_id":"f40d…","status":"ERROR","response":"","error":"interrupted","duration_seconds":11.9,"num_turns":1,"usage":{"input_tokens":13082,"output_tokens":273,"thinking_tokens":179,"cache_read_tokens":0,"total_tokens":13355}}}
 ```
 
+The prompt stays in the conversation. If no `agent_response` or `tool` step came after its `user_input`, the next turn
+carries it out ([#1841](https://github.com/littlebearapps/untether/issues/1841)).
+
 Cancelled while agy holds its answer for a background command ([#1061](https://github.com/littlebearapps/untether/issues/1061), agy 1.3.3): nothing was printed
 after the command's `ACTIVE` step, and `response` is still `""` although `usage` counts the model call that wrote
 the answer. The answer is in the conversation: the next resumed turn can repeat it.
