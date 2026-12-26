@@ -171,6 +171,39 @@ async def test_1835_two_short_plans_in_a_row_each_get_their_own_card() -> None:
     assert stdin.send.await_count == written + 1
 
 
+@pytest.mark.parametrize("verdict", ["approve", "deny"])
+@pytest.mark.parametrize("card", ["plan", "outline"])
+async def test_1835_a_leftover_button_never_answers_the_next_plan(
+    verdict: str, card: str
+) -> None:
+    """A used card's last part can keep its buttons for a while (live: 26 s,
+    the parts are deleted at the group's pace)."""
+    from untether.telegram.commands.claude_control import ClaudeControlCommand
+
+    state, stdin = _epm._live_session()
+    _exit(state, "r1", "x")
+    await _tap("discuss", "r1")
+    _exit(state, "r2", _plan("one"))
+    await _tap(verdict, "r2")
+    if card == "outline":
+        _exit(state, "r3", "x")
+        await _tap("discuss", "r3")
+    _exit(state, "r4", _plan("two"))
+    written, approved = stdin.send.await_count, state.last_exitplanmode_plan
+    for action in ("approve", "deny", "chat"):
+        toast = ClaudeControlCommand.early_answer_toast(
+            f"{action}:r2", channel_id=1, claim_owner=f"q-{action}"
+        )
+        assert toast is not None and toast.startswith("Already answered")
+        await _tap(action, "r2")
+    assert stdin.send.await_count == written
+    assert state.last_exitplanmode_plan == approved
+    assert claude_mod.plan_approval_pending(SID)
+    await _tap("approve", "r4")  # its own card still works
+    assert stdin.send.await_count == written + 1
+    assert state.last_exitplanmode_plan == _plan("two")
+
+
 @pytest.mark.parametrize("plan", ["", "   \n \n", " " * 400])
 async def test_1835_a_request_without_a_plan_is_refused_once(plan: str) -> None:
     """Then Claude waits, on a card that says why there's no Approve."""
