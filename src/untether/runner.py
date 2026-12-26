@@ -2028,43 +2028,46 @@ class JsonlSubprocessRunner(BaseRunner):
             await anyio.sleep(self._WATCHDOG_POLL_SECONDS)
         if reader_done.is_set():
             return
-        if stream.did_emit_completed and stream.followup_turns:
-            # #776 / #505: a live runner keeps reading after the result, so
-            # the old "stop at the first result" protection no longer
-            # applies. Once the process is gone, give the reader a short
-            # drain for the final lines, then close our read end so a
-            # grandchild holding the inherited stdout fd can't block it.
-            with anyio.move_on_after(self._POST_EXIT_DRAIN_SECONDS):
+        if not stream.did_emit_completed:
+            # Process is dead but reader hasn't finished — wait grace period.
+            with anyio.move_on_after(self._WATCHDOG_GRACE_SECONDS):
                 await reader_done.wait()
-            if reader_done.is_set() or stream.stdout_eof:
+            if reader_done.is_set():
                 return
-            stream.stdout_held_after_exit = True
-            logger.warning("subprocess.stdout_held_after_exit", pid=pid)
-            stdout = getattr(proc, "stdout", None)
-            if stdout is not None:
-                with contextlib.suppress(Exception):
-                    await stdout.aclose()
-            return
-        if stream.did_emit_completed:
-            return
-        # Process is dead but reader hasn't finished — wait grace period.
-        with anyio.move_on_after(self._WATCHDOG_GRACE_SECONDS):
-            await reader_done.wait()
-        if stream.did_emit_completed or reader_done.is_set():
-            return
-        # Reader still blocked — pipes likely held open by orphan children.
-        logger.warning(
-            "subprocess.died_without_completion",
-            pid=pid,
-        )
-        # Kill the process group to terminate orphan children holding pipes open.
-        # manage_subprocess uses start_new_session=True, so the process group
-        # matches the subprocess PID. #590: descendant-aware so pgroup
-        # escapees holding the pipes are also terminated.
-        from .utils.subprocess import signal_pid_group
+        if not stream.did_emit_completed:
+            # Reader still blocked — pipes likely held open by orphan children.
+            logger.warning(
+                "subprocess.died_without_completion",
+                pid=pid,
+            )
+            # Kill the process group to terminate orphan children holding pipes
+            # open. manage_subprocess uses start_new_session=True, so the process
+            # group matches the subprocess PID. #590: descendant-aware so pgroup
+            # escapees holding the pipes are also terminated.
+            from .utils.subprocess import signal_pid_group
 
-        signal_pid_group(pid, signal.SIGKILL)
-        logger.warning("subprocess.killed_orphan_group", pid=pid)
+            signal_pid_group(pid, signal.SIGKILL)
+            logger.warning("subprocess.killed_orphan_group", pid=pid)
+        if not stream.followup_turns:
+            return
+        # #776 / #505: a live runner keeps reading after the result, so the old
+        # "stop at the first result" protection no longer applies. Once the
+        # process is gone, give the reader a short drain for the final lines,
+        # then close our read end so a grandchild holding the inherited stdout
+        # fd can't block it. #1746: a slow consumer can reach the result only
+        # after the process has gone, so wait for it first.
+        while not (stream.did_emit_completed or reader_done.is_set()):  # noqa: ASYNC110
+            await anyio.sleep(self._WATCHDOG_POLL_SECONDS)
+        with anyio.move_on_after(self._POST_EXIT_DRAIN_SECONDS):
+            await reader_done.wait()
+        if reader_done.is_set() or stream.stdout_eof:
+            return
+        stream.stdout_held_after_exit = True
+        logger.warning("subprocess.stdout_held_after_exit", pid=pid)
+        stdout = getattr(proc, "stdout", None)
+        if stdout is not None:
+            with contextlib.suppress(Exception):
+                await stdout.aclose()
 
     async def run_impl(
         self, prompt: str, resume: ResumeToken | None

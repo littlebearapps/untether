@@ -212,6 +212,30 @@ async def test_a_child_holding_stdout_cannot_block_the_run(tmp_path: Path) -> No
     assert isinstance(events[-1], CompletedEvent)
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("pause", [1.0, 2.0])
+async def test_a_held_stdout_ends_a_run_whose_answer_was_read_late(
+    tmp_path: Path, pause: float
+) -> None:
+    """Codex has already exited when the consumer, busy with an earlier event,
+    gets to ``turn.completed``: within the grace wait, and after it."""
+    runner = _codex(
+        tmp_path,
+        *ONE,
+        tail="subprocess.Popen(['sleep', '30'], start_new_session=True)",
+    )
+    runner._WATCHDOG_POLL_SECONDS = 0.05
+    runner._WATCHDOG_GRACE_SECONDS = 1.5
+    runner._POST_EXIT_DRAIN_SECONDS = 0.1
+    events = []
+    with anyio.fail_after(8):
+        async for evt in runner.run("go", None):
+            events.append(evt)
+            if isinstance(evt, StartedEvent):
+                await anyio.sleep(pause)
+    assert events[-1].answer == "ONE"
+
+
 # --- through the bridge ------------------------------------------------------
 
 
