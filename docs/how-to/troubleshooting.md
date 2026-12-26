@@ -472,7 +472,7 @@ A stall warning is removed within about 30 seconds of the run doing something ag
 
 Before v0.36.0 Untether misread Claude Code's routine usage snapshots and showed a brief `Rate limited` note every few minutes on healthy sessions. That no longer happens: routine snapshots are recorded but not shown.
 
-Once a limit is hit, background tasks that finish afterwards don't each push the same limit error: the repeats fold into the first error message as a counter (`+2 more background wake-ups hit the same limit`, [#890](https://github.com/littlebearapps/untether/issues/890)). A failed later turn of a live session shows `live turn N` with that turn's own cost, and the whole session's spend labelled `session cost:` ([#889](https://github.com/littlebearapps/untether/issues/889)).
+Once a limit is hit, background tasks that finish afterwards don't each push the same limit error: the repeats fold into the first error message as a counter (`🔔 +2 more background wake-ups hit the same limit`, [#890](https://github.com/littlebearapps/untether/issues/890)). A failed later turn of a live session shows `live turn N` with that turn's own cost, and the whole session's spend labelled `session cost:` ([#889](https://github.com/littlebearapps/untether/issues/889)).
 
 ## Claude Code hangs after an MCP tool_result
 

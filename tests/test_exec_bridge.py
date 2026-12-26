@@ -8173,7 +8173,7 @@ async def test_1802_a_retry_skips_files_sent_before_the_time_limit(
         (outbox / name).write_text(name, encoding="utf-8")
     calls: list[str] = []
 
-    async def send_file(_chat, _thread, name, *_rest) -> None:
+    async def send_file(_chat, _thread, name, *_rest, **_kw) -> None:
         calls.append(name)
         if name == "b.md":
             await anyio.sleep(5)
@@ -8396,7 +8396,7 @@ async def test_1802_a_live_runs_last_files_go_out_when_it_ends(
 
     calls: list[str] = []
 
-    async def send_file(_chat, _thread, name, *_rest) -> None:
+    async def send_file(_chat, _thread, name, *_rest, **_kw) -> None:
         calls.append(name)
         if why == "cut_off" and calls == ["a.md", "b.md"]:
             await anyio.sleep(5)
@@ -10600,7 +10600,7 @@ async def test_1719_outbox_files_stand_in_for_the_text(tmp_path) -> None:
     (outbox / "result.txt").write_text("hello", encoding="utf-8")
     sent: list[str] = []
 
-    async def send_file(_ch, _th, filename, _content, _reply, _caption):
+    async def send_file(_ch, _th, filename, _content, _reply, _caption, **_kw):
         sent.append(filename)
 
     token = set_run_base_dir(tmp_path)

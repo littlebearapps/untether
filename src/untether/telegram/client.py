@@ -268,7 +268,17 @@ class TelegramClient:
         message_thread_id: int | None = None,
         disable_notification: bool | None = False,
         caption: str | None = None,
+        *,
+        on_unsent: Callable[[], None] | None = None,
     ) -> Message | None:
+        """``on_unsent``: called when the file certainly won't arrive although
+        its waiter was cancelled. One still queued then is withdrawn; one on its
+        way reports a failure when it ends."""
+
+        async def report(result: object) -> None:
+            if result is None and on_unsent is not None:
+                on_unsent()
+
         async def execute() -> Message | None:
             return await self._client.send_document(
                 chat_id=chat_id,
@@ -286,6 +296,8 @@ class TelegramClient:
             execute=execute,
             priority=SEND_PRIORITY,
             chat_id=chat_id,
+            on_dropped=on_unsent,
+            on_abandoned=report if on_unsent is not None else None,
         )
 
     def pop_edit_error(self, chat_id: int, message_id: int) -> str | None:

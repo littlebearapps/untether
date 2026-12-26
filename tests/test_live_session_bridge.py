@@ -998,7 +998,10 @@ def test_run_level_edits_stand_down_during_followup_turns() -> None:
 # path: ScriptRunner's TurnEvents reach the router exactly like a live
 # ClaudeRunner's do.
 
-from untether.markdown import MarkdownPresenter  # noqa: E402
+from untether.markdown import (  # noqa: E402, starts_with_pictograph
+    MarkdownPresenter,
+    starts_with_pictograph,
+)
 from untether.model import (  # noqa: E402
     TURN_COMPLETE_MARKER,
     CompletedEvent,
@@ -2156,6 +2159,9 @@ async def test_890_repeat_capped_wake_errors_fold_into_the_first() -> None:
     assert edits, "the first error final was never updated"
     assert "+1 more background wake-up hit the same limit" in edits[0]
     assert "+2 more background wake-ups hit the same limit" in edits[-1]
+    # Emoji first, as every footer line, or a reply to it loses its project.
+    (line,) = [ln for ln in edits[-1].splitlines() if "more background" in ln]
+    assert starts_with_pictograph(line)
     # The first error's own text survives the edits.
     assert "hit your session limit" in edits[-1]
     assert "Background task finished" in edits[-1]

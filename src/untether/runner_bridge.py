@@ -8246,7 +8246,7 @@ async def handle_message(
     _auto_continued_count: int = 0,
     _empty_resent_count: int = 0,
     _stream_idle_retried_count: int = 0,
-    _outbox_sent: frozenset[tuple[str, int, int]] = frozenset(),
+    _outbox_sent: set[tuple[str, int, int]] | None = None,
 ) -> None:
     """``on_spawn`` (#1568) is called with True as the engine is launched, and
     with False if a pre-spawn guard then refused or /cancel came first, so a
@@ -8259,8 +8259,9 @@ async def handle_message(
     run_outbox_since = outbox_since if outbox_since is not None else time.time()
     # #1801: a recovery re-entry reads the same folder, so it starts with what
     # was sent before it. Files over the limit aren't carried: it may send them.
-    outbox_seen: set[tuple[str, int, int]] = set(_outbox_sent)
-    outbox_sent: set[tuple[str, int, int]] = set(_outbox_sent)
+    # The same set, as a send still on its way may yet turn out to have failed.
+    outbox_seen: set[tuple[str, int, int]] = set()
+    outbox_sent = _outbox_sent if _outbox_sent is not None else set()
     from .telegram.outbox_delivery import run_outbox_subdir
 
     # #1594: this dispatch's own outbox folder, so concurrent runs on one
@@ -10657,7 +10658,8 @@ async def handle_message(
         word = "wake-up" if repeats == 1 else "wake-ups"
         rendered = _insert_footer_line(
             capped_wake_error["rendered"],
-            f"\n+{repeats} more background {word} hit the same limit",
+            # Emoji first, as every footer line (``parse_context_line``).
+            f"\n\N{BELL} +{repeats} more background {word} hit the same limit",
         )
         try:
             # #823: this edits an error final — say so on a failure line.
@@ -11116,7 +11118,7 @@ async def handle_message(
                 quarantine_store=_qstore,
                 # #924: the dispatch's outbox cutoff survives the re-entry.
                 outbox_since=run_outbox_since,
-                _outbox_sent=frozenset(outbox_sent),
+                _outbox_sent=outbox_sent,
                 may_start=may_start,
                 # Carry ALL recovery counters so an alternating empty-resume ↔
                 # auto-continue ↔ stream-idle-retry chain can't reset another
@@ -11283,7 +11285,7 @@ async def handle_message(
                 quarantine_store=_qstore,
                 # #924: files subprocess 1 wrote stay fresh for subprocess 2.
                 outbox_since=run_outbox_since,
-                _outbox_sent=frozenset(outbox_sent),
+                _outbox_sent=outbox_sent,
                 may_start=may_start,
                 _auto_continued_count=_auto_continued_count + 1,
                 # Carry the other recovery guards so they can't be reset by an
@@ -11371,7 +11373,7 @@ async def handle_message(
                 clock=clock,
                 quarantine_store=_qstore,
                 outbox_since=run_outbox_since,  # #924
-                _outbox_sent=frozenset(outbox_sent),
+                _outbox_sent=outbox_sent,
                 may_start=may_start,
                 # Carry the other recovery counters so an alternating chain
                 # can't reset another guard and loop.
@@ -11424,6 +11426,7 @@ async def handle_message(
                             send_after=_send_after,
                             archive_before=_archive_before,
                             seen=outbox_seen,
+                            sent_keys=outbox_sent,
                         )
                     except Exception:  # noqa: BLE001
                         logger.warning("outbox.delivery_failed", exc_info=True)
