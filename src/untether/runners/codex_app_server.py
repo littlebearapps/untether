@@ -96,7 +96,12 @@ from .codex_rpc import (
     Response,
     ServerRequest,
 )
-from .run_options import CODEX_PLAN_MODES, get_run_options, permission_mode_source
+from .run_options import (
+    CODEX_PLAN_MODES,
+    get_run_options,
+    permission_mode_source,
+    steer_options_match,
+)
 
 logger = get_logger(__name__)
 
@@ -1045,8 +1050,7 @@ class CodexAppServerRunner(CodexRunner):
         enabled, state.idle_grace_s, state.live_max_s = _live_settings()
         state.live_mode = self.keep_live and enabled and state.unattended is None
         state.spawn_cwd = get_run_base_dir()  # #996, #1733
-        if state.live_mode:
-            state.spawn_options = run_options
+        state.spawn_options = run_options
         state.extra_args = tuple(self.extra_args)
         args = [*self.extra_args, "app-server", "--listen", "stdio://"]
         state.argv = list(args)
@@ -3652,32 +3656,33 @@ async def steer_into_session(
 ) -> str:
     """Steer mode into a live session: mid-turn → ``turn/steer`` (964-2's
     target, ``steered`` / ``window_closed``); idle → the same follow-up
-    write as the queue (``written_idle``), unless the chat's options or
-    directory changed since spawn (``options_changed``: the queue path
-    closes and resumes, D8). A per-run (not live) run is steer-only."""
+    write as the queue (``written_idle``). Neither when the chat's options
+    or directory changed since spawn (``options_changed``: the queue path
+    closes and resumes, D8, #1824). A per-run (not live) run is steer-only."""
     state = _RUNS_BY_THREAD.get(session_id)
     live = state is not None and state.live_mode
     trust_changed = False
-    if state is not None and live:
+    if state is not None:
         async with state.lock:
             if state.closing or state.steer_closed:
                 return "window_closed"
-            if _is_idle(state):
-                if (
-                    run_options is not _UNSET and run_options != state.spawn_options
-                ) or _respawn_needed(state):  # #965 D1, #1450
-                    return "options_changed"
-                if cwd is not _UNSET and cwd != state.spawn_cwd:
-                    logger.info(
-                        "codex.live_session.context_changed",
-                        session_id=session_id,
-                        source="steer",
-                        spawn_cwd=None
-                        if state.spawn_cwd is None
-                        else str(state.spawn_cwd),
-                        cwd=None if cwd is None else str(cwd),
-                    )
-                    return "options_changed"
+            idle = live and _is_idle(state)
+            if (
+                run_options is not _UNSET
+                and run_options != state.spawn_options
+                and (idle or not steer_options_match(state.spawn_options, run_options))
+            ) or _respawn_needed(state):  # #965 D1, #1450
+                return "options_changed"
+            if cwd is not _UNSET and cwd != state.spawn_cwd:
+                logger.info(
+                    "codex.live_session.context_changed",
+                    session_id=session_id,
+                    source="steer",
+                    spawn_cwd=None if state.spawn_cwd is None else str(state.spawn_cwd),
+                    cwd=None if cwd is None else str(cwd),
+                )
+                return "options_changed"
+            if idle:
                 if _reader_held(state):
                     # #1447: its answers would go unread; the queue path
                     # waits for the reader, then writes it.

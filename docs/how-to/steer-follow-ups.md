@@ -57,6 +57,7 @@ Voice notes follow the default: a transcribed voice note sent to a steer chat is
 - Forwarded messages
 - Commands
 - A message sent while Claude is asking you a question — a plain-text reply answers the question instead
+- A message sent after the chat's permission mode, model, reasoning, other `/config` run settings or project changed while a run was working, `/steer <text>` included. The running turn keeps its old settings, so the message starts as soon as that turn ends, with the new ones ([#1824](https://github.com/littlebearapps/untether/issues/1824)). A cron or webhook run has settings of its own: only its permission mode and folder are compared with the chat's
 
 ## When a steer can't be delivered
 
@@ -73,11 +74,12 @@ The message is queued as normal and Untether tells you why:
 | `↪️ No live Claude run to steer — queued instead.` | Nothing is running, the session has no permission mode (legacy mode can't take input mid-run), live sessions are off (`[watchdog] live_sessions = false`), or there is no session to steer into (for example handoff mode with nothing stored). |
 | `↪️ That session belongs to another chat or topic, so it isn't steered — queued instead.` | The message named a session (a typed or quoted `--resume` line) that a run in another chat, or another topic of a forum group, last used. A steer only reaches a session run from the same chat and topic; the queued message resumes the session as its own run once the other chat's process has closed ([#1591](https://github.com/littlebearapps/untether/issues/1591)). |
 | `↪️ The current run is ending — queued instead.` | The run was cancelled or is shutting down, or (Codex) the turn ended or Codex refused the steer, for example while it compacts. |
+| `↪️ Settings changed since this run started, so this is queued and starts with the new ones.` | The chat's mode, model, reasoning or project no longer matches the running turn (see above). Also shown while an approved plan is carried out in a chat that is still in Plan first: your message is planned after that run. |
 | `↪️ Earlier messages are still waiting to run — queued behind them.` | A message you sent earlier is still queued for this session, so this one waits its turn behind it instead of jumping ahead into the current run (`/steer <text>` still steers) ([#1164](https://github.com/littlebearapps/untether/issues/1164)). |
 
 In a forum group, "running" means running in the topic you sent the message in (General counts as its own topic); a run in another topic doesn't produce a notice ([#990](https://github.com/littlebearapps/untether/issues/990)). Likewise a `/<engine>` message for a different engine from the busy run (say `/codex …` while Claude Code is working) starts on its own without a notice ([#1177](https://github.com/littlebearapps/untether/issues/1177)).
 
-With steer as the chat default you only see these while something is actually running, once per run — a steer chat with nothing running just starts a normal run. An explicit `/steer <text>` tells you too, with two exceptions: while Claude is waiting on a question (`AskUserQuestion`) the text is queued without a note, and if your model or mode changed since the session started, the queued run posts its own notice when it restarts the session with the new settings.
+With steer as the chat default you only see these while something is actually running, once per run — a steer chat with nothing running just starts a normal run. An explicit `/steer <text>` tells you too, with two exceptions: while Claude is waiting on a question (`AskUserQuestion`) the text is queued without a note, and if your settings changed while the session was idle, the new run posts its own notice when it restarts the session with them.
 
 ## When a follow-up didn't run
 

@@ -144,6 +144,19 @@ def _toml_mode() -> Any:
     return _engine_key("permission_mode", object())
 
 
+def config_settings(runner: Any) -> tuple[Any, ...]:
+    """What a spawn takes from the config, for :func:`config_changed`."""
+    return _toml_mode(), spawn_settings(runner)
+
+
+def config_changed(spawned: tuple[Any, ...] | None) -> bool:
+    """The config was reloaded since a spawn that recorded *spawned*."""
+    if spawned is None:
+        return False
+    toml_mode, settings = spawned
+    return _toml_mode() != toml_mode or SPAWN_SETTINGS not in (None, settings)
+
+
 # -- registry -----------------------------------------------------------------
 
 
@@ -402,10 +415,8 @@ async def inject_when_idle(
                     if await _config_changed(e):
                         close_reason = "config_changed"
                         break
-                    if (
-                        _toml_mode() != e.toml_mode
-                        or SPAWN_SETTINGS not in (None, e.settings)
-                        or (recheck is not None and not await recheck())
+                    if config_changed((e.toml_mode, e.settings)) or (
+                        recheck is not None and not await recheck()
                     ):
                         close_reason = "options_changed"
                         break

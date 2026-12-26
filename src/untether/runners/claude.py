@@ -169,6 +169,7 @@ from .run_options import (
     is_claude_prompting_mode,
     normalise_claude_cli_mode,
     permission_mode_source,
+    steer_options_match,
 )
 from .tool_actions import tool_input_path, tool_kind_and_title
 
@@ -1511,11 +1512,10 @@ async def steer_into_session(
     The window check and the write happen under ``LiveSession.lock``, which
     :func:`close_live_session` and :func:`close_steer_window` also take, so a
     steer can never be written into a pipe that is closing (no orphan turns).
-    ``run_options``: when given and the session is idle between turns, a
-    mismatch with the options the process was spawned with returns
-    ``options_changed`` — the queue path then restarts it with the new ones.
-    ``cwd`` (#996): the same for the chat's resolved working directory — an
-    idle session spawned in another project/branch isn't written into.
+    ``run_options``: when given, a mismatch with the options the process was
+    spawned with returns ``options_changed``, idle or mid-turn (#1824) — the
+    queue path then restarts it with the new ones. ``cwd`` (#996): the same
+    for the chat's resolved working directory.
     """
     live = _LIVE_SESSIONS.get(session_id)
     if live is None:
@@ -1523,15 +1523,14 @@ async def steer_into_session(
     async with live.lock:
         if not live.accepting_steer:
             return "window_closed"
-        if live.idle and (
-            (
-                run_options is not _UNSET_OPTIONS
-                and run_options != live.state.spawn_run_options
-            )
-            or _settings_changed(live.state)  # #1467
-        ):
+        spawned = live.state.spawn_run_options
+        if (
+            run_options is not _UNSET_OPTIONS
+            and run_options != spawned
+            and (live.idle or not steer_options_match(spawned, run_options))
+        ) or _settings_changed(live.state):  # #1467
             return "options_changed"
-        if cwd is not _UNSET_OPTIONS and live.idle and cwd != live.state.spawn_cwd:
+        if cwd is not _UNSET_OPTIONS and cwd != live.state.spawn_cwd:
             logger.info(
                 "claude.live_session.context_changed",
                 session_id=session_id,

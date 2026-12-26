@@ -42,7 +42,7 @@ from untether.runner import JsonlStreamState, _approval_pending
 from untether.runners import codex_app_server as gate
 from untether.runners.codex import build_runner
 from untether.runners.codex_rpc import CodexRpcPeer
-from untether.runners.run_options import apply_run_options
+from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.telegram.steer import fallback_notice
 
 project = _rt.project
@@ -128,6 +128,48 @@ async def test_steer_writes_turn_steer_with_expected_turn_id(
     ] == ["u1"]
     done = _completed(events)
     assert done.ok and done.answer == "done steered"
+
+
+@pytest.mark.anyio
+async def test_1824_changed_settings_never_reach_the_running_turn(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run records what it started with (here: no options), per-run too."""
+    fake = Fake(
+        tmp_path,
+        hold_turn=True,
+        notifications=[_cmd_started()],
+        complete_after_steer=True,
+    )
+    real, seen = STEER.steer, []
+
+    async def through_the_session(thread: str, text: str, *, command_uuid: str) -> str:
+        monkeypatch.setattr(STEER, "steer", real)
+        seen.extend(
+            [
+                await gate.steer_into_session(
+                    thread, "no", command_uuid="u0", **changed
+                )
+                for changed in (
+                    {"run_options": EngineRunOptions(permission_mode="plan")},
+                    {"run_options": None, "cwd": tmp_path},
+                )
+            ]
+        )
+        return await gate.steer_into_session(
+            thread, text, command_uuid=command_uuid, run_options=None, cwd=project
+        )
+
+    monkeypatch.setattr(STEER, "steer", through_the_session)
+    _events, outcomes = await _steer_mid_turn(_runner(fake), "also the hostname")
+    assert seen == ["options_changed", "options_changed"]
+    assert outcomes == ["steered"]
+    assert [r["input"][0]["text"] for r in fake.requests("turn/steer")] == [
+        "also the hostname"
+    ]
 
 
 @pytest.mark.anyio

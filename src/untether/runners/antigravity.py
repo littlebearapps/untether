@@ -2528,6 +2528,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             # #1032: a trusted run's every in-project edit asks.
             trusted_config=decision.gated and pre.trusted is not None,
         )
+        gate.run_options, gate.run_cwd = options, get_run_base_dir()  # #1824
+        gate.config_settings = agy_live.config_settings(self)
         try:
             await gate.open()
         except (OSError, gate_server.GateSocketError) as exc:

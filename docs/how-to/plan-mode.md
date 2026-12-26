@@ -38,7 +38,7 @@ Toggle per chat:
 /planmode clear      # remove override, use engine config default
 ```
 
-Mode is stored per chat and persists across sessions. New runs in the chat use the configured mode. The change applies from your next message; until then the current run and any background wake-ups keep the old mode.
+Mode is stored per chat and persists across sessions. New runs in the chat use the configured mode. The change applies from your next message; until then the current run and any background wake-ups keep the old mode. A message sent while a run is working waits for that run, then starts in the new mode, even in a chat set to [steer](steer-follow-ups.md) or with an explicit `/steer` ([#1824](https://github.com/littlebearapps/untether/issues/1824)).
 
 In a group, changing the mode needs a group admin or the creator, the same as the Permission mode page in `/config`; anyone else gets `changing settings is restricted to group admins.` and nothing changes. `/planmode show` is open to everyone. See [Admin-only commands](group-chat.md#admin-only-commands).
 

@@ -694,18 +694,6 @@ async def test_stale_reasoning_steer_not_options_changed(monkeypatch) -> None:
     assert len(pipe.sent) == 1
 
 
-async def test_options_changed_mid_turn_still_steers() -> None:
-    """Mid-turn the steer joins the turn that is already running with the
-    old options — that is the point of steering."""
-    _live, pipe = _install(idle=False)
-
-    async def opts(_token: ResumeToken) -> object:
-        return "opts-B"
-
-    assert await _steer(_cfg("steer"), run_options=opts) is True
-    assert len(pipe.sent) == 1
-
-
 async def test_steers_in_quick_succession_are_written_in_order() -> None:
     _live, pipe = _install()
     cfg = _cfg("steer")

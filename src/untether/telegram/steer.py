@@ -52,7 +52,13 @@ STEER_HELD_ACK = (
 _WRITTEN = ("steered", "steered_held", "written_idle")
 
 FallbackReason = Literal[
-    "engine", "no_live", "closing", "starting", "queued", "other_chat"
+    "engine",
+    "no_live",
+    "closing",
+    "starting",
+    "queued",
+    "other_chat",
+    "options_changed",
 ]
 
 # Default-mode fallback notices are sent once per (chat, thread, reason, run)
@@ -107,6 +113,12 @@ def fallback_notice(reason: FallbackReason, engine: str) -> str:
         return (
             f"{arrow} Earlier messages are still waiting to run — queued behind them."
         )
+    if reason == "options_changed":
+        # #1824: also for /steer; the running turn keeps its old settings.
+        return (
+            f"{arrow} Settings changed since this run started, so this is queued "
+            "and starts with the new ones."
+        )
     if reason == "starting":
         # #1077: agy binds its gate to the conversation only once the run
         # reports its session, so nothing can be steered in before that.
@@ -150,6 +162,17 @@ def _active_run_ref(
             continue
         return ref
     return None
+
+
+def _turn_running(running_tasks: Mapping[MessageRef, Any], session_id: str) -> bool:
+    """A run of this session is working on a turn (not idle between turns)."""
+    from ..runner_bridge import running_task_is_live_idle
+
+    return any(
+        getattr(getattr(task, "resume", None), "value", None) == session_id
+        and not running_task_is_live_idle(task)
+        for task in running_tasks.values()
+    )
 
 
 def _run_starting(task: Any) -> bool:
@@ -386,7 +409,9 @@ async def maybe_steer(
                         else STEERED_ACK,
                     )
                 return True
-            if outcome == "options_changed":
+            if outcome == "options_changed" and not _turn_running(
+                running_tasks, session_id
+            ):
                 # The queue path closes the idle process and resumes with the
                 # new settings (and says so) — nothing to add here.
                 logger.info("steer.fallback", chat_id=chat_id, reason="options_changed")
@@ -397,7 +422,10 @@ async def maybe_steer(
                 # and writes it as the next turn (or refuses it at the limit).
                 logger.info("steer.fallback", chat_id=chat_id, reason="result_pending")
                 return False
-            reason = "closing" if outcome == "window_closed" else "no_live"
+            if outcome == "options_changed":
+                reason = "options_changed"
+            else:
+                reason = "closing" if outcome == "window_closed" else "no_live"
 
     assert reason is not None
     active = _active_run_ref(running_tasks, chat_id, thread_filter)
