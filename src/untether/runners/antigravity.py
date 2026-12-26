@@ -409,7 +409,8 @@ def stderr_kill_kind(line: str) -> str | None:
         "terms of service" in lower and any(w in lower for w in _TOS_WORDS)
     ):
         return "account_blocked"
-    if "individual quota reached" in lower:
+    # #1752: agy (1.5.32+) treats both as used up, not as a brief rate limit.
+    if "individual quota reached" in lower or "third-party quota reached" in lower:
         return "quota"
     if "ai credits balance is too low" in lower:
         return "credits"

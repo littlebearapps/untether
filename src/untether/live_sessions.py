@@ -301,7 +301,8 @@ class _CodexLive:
         return live if live is not None else self._cas().STEER_BACKEND.get(session_id)
 
     def is_accepting(self, session_id: str) -> bool:
-        return bool(self._cas()._accepting(self._live(session_id)))
+        live = self._live(session_id)
+        return bool(self._cas()._accepting(live)) and not live.steer_closed
 
     def idle_count(self) -> int:
         cas = self._cas()
@@ -611,12 +612,14 @@ def session_owned_elsewhere(
 
 
 def session_run_context(
-    engine: str, session_id: str, chat_id: int
+    engine: str, session_id: str, chat_id: int | None = None
 ) -> RunContext | None:
-    """#243: where ``session_id`` last ran, if that was in this chat. None
-    after a restart, or once evicted."""
+    """#243: where ``session_id`` last ran, if that was in ``chat_id`` (None:
+    any chat). None after a restart, or once evicted."""
     owner = _SESSION_OWNER.get((engine, session_id))
-    return owner[2] if owner is not None and owner[0] == chat_id else None
+    if owner is None or (chat_id is not None and owner[0] != chat_id):
+        return None
+    return owner[2]
 
 
 def steer_backend(engine: str | None) -> Any:

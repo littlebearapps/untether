@@ -46,6 +46,8 @@ Model: claude-opus-5-5
 Fixed the import order in main.py and all tests pass.
 ```
 
+The Markdown file leaves out thinking and most status notes, but keeps finished context compactions and Pi's provider retries. The JSON file keeps those notes too.
+
 The usage line is the most recent run's figure (for a Claude live session, its latest turn's running total for that process); the transcript covers every run and every turn of the session. Codex and Antigravity report token use as a running total for the whole thread, so their token figure is the thread total. Codex's header has only tokens, so it ends `· thread total`; Antigravity's also shows the last run's duration, so each figure is labelled `(last run)` or `(thread total)`.
 
 ## Export as JSON
@@ -60,7 +62,7 @@ You get a `.json` file with the same information in a machine-readable format, s
 
 ## What gets exported
 
-Untether keeps the **20 most recently active sessions** in memory, across all chats; the least recently active is dropped first. History is lost on restart. The `/export` command exports the chat's most recently *active* session, so a resumed older session counts as the latest ([#417](https://github.com/littlebearapps/untether/issues/417)). It's the most recent session **in the chat**: in a forum group that means the most recent session in any topic of the group, not just the current topic (topic-scoped export is tracked in [#849](https://github.com/littlebearapps/untether/issues/849)).
+Untether keeps sessions in memory, across all chats. Past **20 sessions** it drops the least recently active first, but not a chat's latest session with each engine (up to 100 sessions in all), so busy chats don't push out a quiet one's. A session that is still running is never dropped ([#1789](https://github.com/littlebearapps/untether/issues/1789)). History is lost on restart. The `/export` command exports the chat's most recently *active* session, so a resumed older session counts as the latest ([#417](https://github.com/littlebearapps/untether/issues/417)). It's the most recent session **in the chat**: in a forum group that means the most recent session in any topic of the group, not just the current topic (topic-scoped export is tracked in [#849](https://github.com/littlebearapps/untether/issues/849)).
 
 An export holds only what Untether itself saw: turns you ran in a terminal (after copying a resume line, say) aren't in it, even when the chat later resumed that session. The `Model:` line names the model the engine reported, such as `Model: gemini-4-hydrogen-medium`. When the engine reported none, as in an Antigravity chat that set no model, the line is left out ([#1058](https://github.com/littlebearapps/untether/issues/1058), [#1410](https://github.com/littlebearapps/untether/issues/1410)).
 

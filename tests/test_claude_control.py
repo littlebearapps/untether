@@ -5290,8 +5290,11 @@ async def test_1411_ia_extras_retire_after_write(
 
     monkeypatch.setattr(claude_control, "respond", fake_respond)
     monkeypatch.setattr(claude_control, "retire_answered_keyboard", retired.append)
-    await claude_control.IaControlCommand().handle(_ctx_1411(f"{action}:rq-ia"))
+    reply = await claude_control.IaControlCommand().handle(_ctx_1411(f"{action}:rq-ia"))
     assert retired == ["rq-ia"]
+    if action == "session":
+        # #1763: the card's own words. Codex keeps it for later runs too.
+        assert reply is not None and "until its session closes" in reply.text
 
     retired.clear()
     result = ControlSendResult(status=ControlRequestStatus.PENDING, sent=False)

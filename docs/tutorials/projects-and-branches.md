@@ -79,12 +79,12 @@ Untether runs the agent in `~/dev/happy-gadgets`, not your current directory.
 The response includes a context footer:
 
 !!! untether "Untether"
-    dir: happy-gadgets<br>
+    🏷 dir: happy-gadgets<br>
     `codex resume abc123`
 
 <img src="../assets/screenshots/project-command.jpg" alt="/<project> command and response with ctx: footer" width="360" loading="lazy" />
 
-That `dir:` line tells you which project is active. When you reply, Untether automatically uses the same project—you don't need to repeat `/happy-gadgets`.
+That `🏷 dir:` line tells you which project is active. When you reply, Untether automatically uses the same project—you don't need to repeat `/happy-gadgets`.
 
 ## 3. Set up worktrees
 
@@ -131,7 +131,7 @@ Untether:
 The response shows both project and branch:
 
 !!! untether "Untether"
-    dir: happy-gadgets @feat/new-login<br>
+    🏷 dir: happy-gadgets @feat/new-login<br>
     `codex resume xyz789`
 
 <!-- TODO: capture screenshot -->
@@ -147,13 +147,13 @@ Once you've set a context (via `/<project-alias> @branch` or by replying), it st
     /happy-gadgets @feat/new-login add tests
 
 !!! untether "Untether"
-    dir: happy-gadgets @feat/new-login
+    🏷 dir: happy-gadgets @feat/new-login
 
 !!! user "reply to the bot's answer"
     also add integration tests
 
 !!! untether "Untether"
-    dir: happy-gadgets @feat/new-login
+    🏷 dir: happy-gadgets @feat/new-login
 
 The `dir:` line in each message carries the context forward.
 
@@ -195,7 +195,7 @@ untether
     /happy-gadgets @feat/caching implement caching
 
 !!! untether "Untether"
-    dir: happy-gadgets @feat/caching
+    🏷 dir: happy-gadgets @feat/caching
 
     !!! user "You"
         also add cache invalidation
@@ -232,7 +232,7 @@ Make sure the worktrees directory (default `.worktrees`) is writable. If you've 
 
 **Context not carrying forward**
 
-Make sure you're **replying** to a message with a `dir:` line. If you send a new message (not a reply), context resets unless you have a `default_project`.
+Make sure you're **replying** to a message with a `🏷 dir:` line at the bottom. If you send a new message (not a reply), context resets unless you have a `default_project`.
 
 **Worktree conflicts with existing branch**
 

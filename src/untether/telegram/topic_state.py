@@ -11,7 +11,14 @@ from ..model import ResumeToken
 from ..utils.antigravity_plan import end_discussion
 from .engine_overrides import EngineOverrides, normalize_overrides
 from .followup_mode import FollowupMode, normalize_followup_mode
-from .state_store import JsonStateStore
+from .state_store import (
+    JsonStateStore,
+    engine_slots,
+    save_session,
+    saved_session,
+    session_kept_elsewhere,
+    slots_naming,
+)
 
 logger = get_logger(__name__)
 
@@ -178,17 +185,29 @@ class TopicStateStore(JsonStateStore[_TopicState]):
             self._save_locked()
 
     async def get_session_resume(
-        self, chat_id: int, thread_id: int, engine: str
+        self,
+        chat_id: int,
+        thread_id: int,
+        engine: str,
+        *,
+        context: RunContext | None = None,
     ) -> ResumeToken | None:
         async with self._lock:
             self._reload_locked_if_needed()
             thread = self._get_thread_locked(chat_id, thread_id)
             if thread is None:
                 return None
-            entry = thread.sessions.get(engine)
-            if entry is None or not entry.resume:
-                return None
-            return ResumeToken(engine=engine, value=entry.resume)
+            resume = saved_session(thread.sessions, engine, context)
+            return ResumeToken(engine=engine, value=resume) if resume else None
+
+    async def session_kept_elsewhere(
+        self, chat_id: int, thread_id: int, engine: str, context: RunContext | None
+    ) -> RunContext | None:
+        async with self._lock:
+            self._reload_locked_if_needed()
+            thread = self._get_thread_locked(chat_id, thread_id)
+            sessions = thread.sessions if thread is not None else {}
+            return session_kept_elsewhere(sessions, engine, context)
 
     async def get_default_engine(self, chat_id: int, thread_id: int) -> str | None:
         async with self._lock:
@@ -314,12 +333,18 @@ class TopicStateStore(JsonStateStore[_TopicState]):
         await self.set_engine_override(chat_id, thread_id, engine, None)
 
     async def set_session_resume(
-        self, chat_id: int, thread_id: int, token: ResumeToken
+        self,
+        chat_id: int,
+        thread_id: int,
+        token: ResumeToken,
+        *,
+        context: RunContext | None = None,
     ) -> None:
         async with self._lock:
             self._reload_locked_if_needed()
             thread = self._ensure_thread_locked(chat_id, thread_id)
-            thread.sessions[token.engine] = _SessionState(resume=token.value)
+            state = _SessionState(resume=token.value)
+            save_session(thread.sessions, token.engine, context, state)
             self._save_locked()
             logger.debug(
                 "topic_state.session.saved",
@@ -349,10 +374,12 @@ class TopicStateStore(JsonStateStore[_TopicState]):
         engine: str,
         *,
         resume: str | None = None,
+        context: RunContext | None = None,
     ) -> bool:
         """Clear the saved session for a specific engine in a topic thread.
 
-        With ``resume``, clear only when that is the saved session (#1052).
+        With ``resume``, clear only when that is ``context``'s saved session
+        (#1052, #1843).
         Returns whether a session was removed.
         """
         async with self._lock:
@@ -360,10 +387,13 @@ class TopicStateStore(JsonStateStore[_TopicState]):
             thread = self._get_thread_locked(chat_id, thread_id)
             if thread is None:
                 return False
-            saved = thread.sessions.get(engine)
-            if saved is None:
+            slots = engine_slots(thread.sessions, engine)
+            if not slots:
                 return False
-            if resume is not None and saved.resume != resume:
+            saved = thread.sessions[slots[-1]]
+            if resume is not None:
+                slots = slots_naming(thread.sessions, engine, context, resume)
+            if not slots:
                 logger.info(
                     "topic_state.session.clear_skipped",
                     chat_id=chat_id,
@@ -374,7 +404,8 @@ class TopicStateStore(JsonStateStore[_TopicState]):
                     saved=saved.resume,
                 )
                 return False
-            thread.sessions.pop(engine, None)
+            for slot in slots:
+                saved = thread.sessions.pop(slot)
             self._save_locked()
             logger.info(
                 "topic_state.session.cleared",
@@ -426,8 +457,8 @@ class TopicStateStore(JsonStateStore[_TopicState]):
         self, thread: _ThreadState, chat_id: int, thread_id: int
     ) -> TopicThreadSnapshot:
         sessions = {
-            engine: entry.resume
-            for engine, entry in thread.sessions.items()
+            slot.split("@", 1)[0]: entry.resume
+            for slot, entry in thread.sessions.items()
             if entry.resume
         }
         return TopicThreadSnapshot(

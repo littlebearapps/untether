@@ -278,7 +278,16 @@ async def test_too_old_final_is_abandoned_unsent() -> None:
     transport = TelegramTransport(bot, wall_clock=lambda: now[0])
     await _send_final(transport, _final("answer"))
     now[0] += pf.MAX_AGE_S
+    kinds: list[str | None] = []
+    edit = bot.edit_message_text
+
+    async def edit_message_text(*args, **kwargs):
+        kinds.append(current_message_kind())
+        return await edit(*args, **kwargs)
+
+    bot.edit_message_text = edit_message_text  # type: ignore[method-assign]
     await transport.pending_finals.redeliver(bot)
+    assert kinds == ["final"]  # #1832: the card's last edit, never replaced
 
     assert len(bot.send_calls) == 1
     assert len(transport.pending_finals) == 0

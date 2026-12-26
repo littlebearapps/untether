@@ -183,7 +183,10 @@ session is kept).
 **The buttons on a Codex card** (each sends Codex's own answer):
 
 - **✅ Approve**: this once.
-- **🔁 Allow for session**: this command (or these files, or this host) without asking again for the rest of this run.
+- **🔁 Allow for session**: this command (or these files, or this host) without asking again until the Codex session
+  closes: about a minute after its last reply, or at the end of the run with live sessions off. On a file card the button
+  names the file, or says how many files, and any later edit to them goes through without a card
+  ([#1763](https://github.com/littlebearapps/untether/issues/1763)).
 - **📌 Always allow `<command prefix>` / `<host>`**: saved to Codex's rules on this host
   (`~/.codex/rules/default.rules`), so it applies to every later Codex session there, including your own terminal.
   Shown only when Codex offers it.

@@ -18,6 +18,7 @@ from untether import live_sessions
 from untether import runner_bridge as rb
 from untether.config import ProjectConfig, ProjectsConfig
 from untether.context import RunContext
+from untether.directives import DirectiveError, parse_context_line
 from untether.model import (
     Action,
     ActionEvent,
@@ -502,9 +503,176 @@ async def test_shown_routing_is_unchanged(
 
     unknown = tmp_path / "unknown"
     unknown.mkdir()
-    runner, transport = await _reply_to_answer(unknown, "ANSWER\n\ndir: nosuch")
+    runner, transport = await _reply_to_answer(unknown, "ANSWER\n\n🏷 dir: nosuch")
     assert runner.calls == []
     assert any("unknown project" in c["message"].text for c in transport.send_calls)
+
+
+@pytest.mark.parametrize("shown", [True, False])
+async def test_1828_reply_to_a_part_that_quotes_a_whole_footer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shown: bool
+) -> None:
+    """The quoted project was ignored but the quoted session wasn't: the reply
+    resumed another project's session in the chat's own folder."""
+    _footer(monkeypatch, show_info_line=shown)
+    runner, _ = await _reply_to_answer(
+        tmp_path, f"🏷 dir: other | gpt\n\n{RESUME_LINE}\n\nThe rest of part one."
+    )
+    assert runner.folders == [tmp_path / "mine"]
+    assert runner.calls[0][1] == ResumeToken(engine="codex", value="mine-session")
+
+
+@pytest.mark.parametrize(
+    ("text", "refused"),
+    [
+        (f"done\n\n`ctx: removed`\n\n{RESUME_LINE}", True),  # our old footer
+        (f"done\n\nctx: removed\n🔢 9k in\n\n{RESUME_LINE}", True),
+        ("ctx: removed\n🔢 9k in", False),
+        (f"ctx: removed\n\nthe answer\n\n{RESUME_LINE}", False),
+        (f"dir: removed\n\n{RESUME_LINE}", False),
+    ],
+)
+def test_1828_an_old_footer_of_a_removed_project_is_refused(
+    text: str, refused: bool
+) -> None:
+    projects = ProjectsConfig(projects={})
+    if refused:
+        with pytest.raises(DirectiveError, match="unknown project 'removed'"):
+            parse_context_line(text, projects=projects)
+    else:
+        assert parse_context_line(text, projects=projects) is None
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("shown", [True, False])
+@pytest.mark.parametrize("end", ["final", "error", "cancel"])
+async def test_1828_reply_finds_the_session_in_every_engines_footer(
+    monkeypatch: pytest.MonkeyPatch, engine: str, shown: bool, end: str
+) -> None:
+    """Each engine's own resume line on its cards, below an answer that quotes
+    another engine's footer."""
+    from untether.router import AutoRouter, RunnerEntry
+    from untether.runners.antigravity import AntigravityRunner
+    from untether.runners.claude import ClaudeRunner
+    from untether.runners.codex import CodexRunner
+    from untether.runners.opencode import OpenCodeRunner
+    from untether.runners.pi import PiRunner
+
+    real: dict[str, Any] = {
+        "claude": ClaudeRunner(claude_cmd="claude"),
+        "codex": CodexRunner(codex_cmd="codex", extra_args=[]),
+        "opencode": OpenCodeRunner(opencode_cmd="opencode"),
+        "pi": PiRunner(extra_args=[], model=None, provider=None),
+        "antigravity": AntigravityRunner(),
+    }
+    router = AutoRouter(
+        entries=[RunnerEntry(engine=key, runner=r) for key, r in real.items()],
+        default_engine="claude",
+    )
+    own = ResumeToken(
+        engine=engine,
+        value="ses_4f2a9c1b7"
+        if engine == "opencode"
+        else "8b2d2b30-abcd-4234-9678-deadbeef0000",
+    )
+    other = "codex" if engine == "claude" else "claude"
+    quoted = real[other].format_resume(
+        ResumeToken(engine=other, value="11111111-abcd-4234-9678-deadbeef0000")
+    )
+    answer = f"🏷 dir: other | gpt\n\n↩️ {quoted}\n\nThat was the card."
+    step: ScriptStep = {
+        "final": Return(answer=answer, usage={"total_cost_usd": 0.5}),
+        "error": ErrorReturn(error="boom", answer=answer),
+        "cancel": Wait(anyio.Event()),
+    }[end]
+    runner = _script(engine, step)
+    monkeypatch.setattr(
+        runner, "format_resume", lambda _t: real[engine].format_resume(own)
+    )
+    _footer(monkeypatch, show_info_line=shown)
+    messages = await _run(runner, cancel=end == "cancel")
+    marker = "cancelled" if end == "cancel" else "That was the card."
+    card = _last(messages, marker)
+    assert router.resolve_resume("and now?", card) == own
+    # #1849: its resume line pasted as the chat shows it, arrow and all.
+    (line,) = [ln for ln in card.splitlines() if ln.startswith("↩️") and own.value in ln]
+    assert router.resolve_resume(f"{line}\ncarry on", None) == own
+    assert router.resolve_resume(f"carry on\n  {line}", None) == own
+
+
+YAML = "name: demo\ndir: dist\ntarget: es2022"
+
+
+@pytest.mark.parametrize(
+    ("footer", "folder"),
+    [
+        ("🏷 dir: other | gpt · workspace", "other"),
+        ("🏷 gpt · workspace", "mine"),  # a chat with no project
+        ("", "mine"),  # the first part of a split answer
+    ],
+)
+async def test_1828_reply_to_an_answer_with_its_own_dir_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, footer: str, folder: str
+) -> None:
+    """YAML in the answer failed the reply with "unknown project 'dist'"
+    before the real footer was read. A card quoted in the answer doesn't
+    route either."""
+    _footer(monkeypatch, show_info_line=True)
+    runner, transport = await _reply_to_answer(
+        tmp_path, f"{YAML}\n\n{footer}\n{RESUME_LINE}"
+    )
+    assert runner.folders == [tmp_path / folder]
+    assert not any("unknown project" in c["message"].text for c in transport.send_calls)
+
+
+@pytest.mark.parametrize(
+    ("text", "project", "branch"),
+    [
+        (f"{YAML}\n🏷 dir: other @feat/x | gpt", "other", "feat/x"),
+        ("dir: mine\n🏷 dir: other", "other", None),
+        ("🏷 dir: gone | gpt\n\ndone\n\n🏷 dir: other", "other", None),
+        ("🏷 dir: other | gpt\n\ndone\n\n🏷 gpt · workspace", None, None),
+        (YAML, None, None),
+        ("dir: other", None, None),
+        # The first part of a split answer: a whole footer quoted, then text.
+        ("🏷 dir: other | gpt\n↩️ codex resume x\n\nand so on", None, None),
+        ("🏷 dir: gone | gpt\nmore text", None, None),
+        ("done\n\n🏷 dir: other | gpt\n💰 $0.10\n\n↩️ codex resume x", "other", None),
+        # The footer from before the 🏷, still read (documented).
+        ("done\n`ctx: other @main`", "other", "main"),
+        ("ctx: dist\n", None, None),
+        ("ctx: other\n🏷 dir: mine", "mine", None),
+    ],
+)
+def test_1828_only_the_footer_names_the_project(
+    text: str, project: str | None, branch: str | None
+) -> None:
+    projects = ProjectsConfig(
+        projects={
+            key: ProjectConfig(alias=key, path=Path("."), worktrees_dir=Path("."))
+            for key in ("mine", "other")
+        }
+    )
+    found = parse_context_line(text, projects=projects)
+    assert (found and found.project, found and found.branch) == (project, branch)
+
+
+def test_1828_every_footer_line_leads_with_an_emoji() -> None:
+    """What ``parse_context_line`` allows below the 🏷 line."""
+    from untether.markdown import starts_with_pictograph
+
+    rb._UNATTENDED_HINTED.clear()
+    rb._SAFEGUARD_HINTED.clear()
+    footers = [
+        rb._TIME_LIMIT_FOOTER,
+        rb._UNTRUSTED_PROJECT_FOOTER,
+        rb._unattended_footer({"trigger": "cron:x", "denied": {"Write": 2}}),
+        rb._unattended_footer({"trigger": "webhook:y", "read_only": "plan"}),
+        rb._safeguard_footer({"stops": 1, "category": "cyber"}, "s1"),
+        rb._safeguard_footer({"stops": 2}, "s2"),
+    ]
+    for line in "\n".join(footers).splitlines():
+        assert not line.strip() or starts_with_pictograph(line), line
 
 
 @pytest.mark.parametrize(
@@ -527,7 +695,7 @@ async def test_reply_routing_follows_topic_then_chat_then_setting(
 ) -> None:
     _footer(monkeypatch, show_info_line=setting)
     runner, _ = await _reply_to_answer(
-        tmp_path, "ANSWER\n\ndir: other", chat=chat, topic=topic
+        tmp_path, "ANSWER\n\n🏷 dir: other", chat=chat, topic=topic
     )
     assert runner.folders == [tmp_path / folder]
 
@@ -596,9 +764,17 @@ def test_every_routing_caller_reads_the_filtered_reply_text() -> None:
                 seen += 1
                 arg = next(k.value for k in node.keywords if k.arg == "reply_text")
                 assert (
-                    isinstance(arg, ast.Attribute) and arg.attr == "routing_reply_text"
-                ) or (
-                    # the poll loop's own look-up, already without `dir:` lines
-                    isinstance(arg, ast.Name) and arg.id == "reply_text"
+                    (
+                        isinstance(arg, ast.Attribute)
+                        and arg.attr == "routing_reply_text"
+                    )
+                    or (
+                        # the poll loop's own look-up, already without `dir:` lines
+                        isinstance(arg, ast.Name) and arg.id == "reply_text"
+                    )
+                    or (
+                        # `/at` reads no replied-to text
+                        isinstance(arg, ast.Constant) and arg.value is None
+                    )
                 ), f"{path.name}:{node.lineno}"
     assert seen >= 11

@@ -1,9 +1,23 @@
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
+import anyio
 import pytest
 
-from untether.model import ResumeToken
+from tests.telegram_fakes import FakeTransport, _make_router, make_cfg
+from untether.config import ProjectConfig, ProjectsConfig
+from untether.context import RunContext
+from untether.model import CompletedEvent, ResumeToken
+from untether.runners.mock import Return, ScriptRunner
 from untether.telegram.chat_sessions import ChatSessionStore
+from untether.telegram.loop import run_main_loop
+from untether.telegram.topic_state import TopicStateStore
+from untether.telegram.types import TelegramIncomingMessage
+from untether.transport_runtime import TransportRuntime
+from untether.utils.paths import get_run_base_dir
+
+ENGINES = ("claude", "codex", "antigravity", "opencode", "pi")
 
 
 @pytest.mark.anyio
@@ -67,3 +81,170 @@ async def test_chat_sessions_store_drops_sessions_on_cwd_change(
     store3 = ChatSessionStore(path)
     assert await store3.sync_startup_cwd(Path.cwd()) is True
     assert await store3.get_session_resume(1, None, "codex") is None
+
+
+# --- #1843: a session that can't leave its project ------------------------------
+
+HERE, THERE = RunContext(project="mine"), RunContext(project="other", branch="dev")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("topic", [False, True])
+async def test_1843_saved_session_per_project_where_it_is_bound_to_one(
+    tmp_path: Path, engine: str, topic: bool
+) -> None:
+    path = tmp_path / "state.json"
+    store = TopicStateStore(path) if topic else ChatSessionStore(path)
+    bound = engine in ("opencode", "pi")
+    first, second = (ResumeToken(engine=engine, value=v) for v in ("s1", "s2"))
+    await store.set_session_resume(1, 7, first, context=HERE)
+    found = await store.get_session_resume(1, 7, engine, context=THERE)
+    assert found == (None if bound else first)
+    place = await store.session_kept_elsewhere(1, 7, engine, THERE)
+    assert place == (HERE if bound else None)
+
+    await store.set_session_resume(1, 7, second, context=THERE)
+    back = await store.get_session_resume(1, 7, engine, context=HERE)
+    assert back == (first if bound else second)
+    if isinstance(store, TopicStateStore):
+        snapshot = await store.get_thread(1, 7)
+        assert snapshot is not None and list(snapshot.sessions) == [engine]
+
+    # A failed resume clears the one it names; /new clears them all.
+    # One that failed in another project leaves the healthy session there alone.
+    if bound:
+        assert not await store.clear_engine_session(
+            1, 7, engine, resume="s1", context=THERE
+        )
+    assert await store.clear_engine_session(1, 7, engine, resume="s2", context=THERE)
+    assert await store.get_session_resume(1, 7, engine, context=THERE) is None
+    assert not await store.clear_engine_session(1, 7, engine, resume="gone")
+    kept = await store.get_session_resume(1, 7, engine, context=HERE)
+    assert kept == (first if bound else None)
+    await store.clear_sessions(1, 7)
+    assert await store.session_kept_elsewhere(1, 7, engine, THERE) is None
+
+
+@pytest.mark.anyio
+async def test_1843_session_saved_before_the_update_is_still_found(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(
+        '{"version":1,"chats":{"1:chat":{"sessions":{"pi":{"resume":"old"}}}}}'
+    )
+    store = ChatSessionStore(path)
+    old = await store.get_session_resume(1, None, "pi", context=HERE)
+    assert old == ResumeToken(engine="pi", value="old")
+    await store.set_session_resume(1, None, old, context=HERE)
+    assert await store.get_session_resume(1, None, "pi", context=THERE) is None
+
+
+class _SessionPerRun(ScriptRunner):
+    async def run(self, prompt, resume):
+        self._resume_value = f"s{len(self.calls) + 1}"
+        async for event in super().run(prompt, resume):
+            yield event
+
+
+async def _private_chat(
+    tmp_path: Path, runner: ScriptRunner, texts: list[str]
+) -> list[str]:
+    """Send *texts* one after the other; what the bot sent back."""
+    projects = {}
+    for key in ("mine", "other"):
+        (tmp_path / key).mkdir()
+        projects[key] = ProjectConfig(
+            alias=key, path=tmp_path / key, worktrees_dir=Path(".wt")
+        )
+    transport = FakeTransport()
+    cfg = replace(make_cfg(transport, runner), session_mode="chat")
+    cfg.runtime = TransportRuntime(
+        router=_make_router(runner),
+        projects=ProjectsConfig(projects=projects),
+        config_path=tmp_path / "untether.toml",
+    )
+
+    async def poller(_cfg: Any):
+        for n, text in enumerate(texts, start=1):
+            runs, sends = len(runner.calls), len(transport.send_calls)
+            yield TelegramIncomingMessage(
+                transport="telegram",
+                chat_id=123,
+                message_id=n,
+                text=text,
+                reply_to_message_id=None,
+                reply_to_text=None,
+                sender_id=123,
+                chat_type="private",
+            )
+            while len(transport.send_calls) == sends or (
+                not text.startswith("/") and len(runner.calls) == runs
+            ):
+                await anyio.sleep(0.01)
+            await anyio.sleep(0.2)  # the run ends and saves its session
+
+    with anyio.fail_after(30):
+        await run_main_loop(cfg, poller)
+    return [c["message"].text for c in transport.send_calls]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ENGINES)
+async def test_1843_plain_messages_after_ctx_set(tmp_path: Path, engine: str) -> None:
+    """A plain message tried to resume the saved session in the new project:
+    OpenCode refused every one until /new, and Pi lost the first."""
+    runner = _SessionPerRun([Return(answer="ok")], engine=engine)
+    texts = ["/ctx set mine", "one", "/ctx set other", "two", "three"]
+    sent = await _private_chat(tmp_path, runner, [*texts, "/ctx set mine", "four"])
+
+    bound = engine in ("opencode", "pi")
+    resumed = [resume.value if resume else None for _, resume in runner.calls]
+    assert resumed == ([None, None, "s2", "s1"] if bound else [None, "s1", "s1", "s1"])
+    notes = [text for text in sent if text.startswith("🆕")]
+    assert notes == (
+        ["🆕 Started a new session here. Switch back to carry on your session in mine."]
+        if bound
+        else []
+    )
+
+
+class _PiInOneFolder(_SessionPerRun):
+    """Refuses to resume a session outside the folder it started in, as Pi."""
+
+    async def run(self, prompt, resume):
+        if resume is not None and get_run_base_dir() != self.home:
+            self.calls.append((prompt, resume))
+            yield CompletedEvent(
+                engine="pi",
+                ok=False,
+                answer="",
+                resume=resume,
+                error="pi exited cleanly (rc=0) but produced no events; the session"
+                " may have failed to load on resume.\nSession found in different"
+                " project: /x",
+            )
+            return
+        self.home = get_run_base_dir()
+        async for event in super().run(prompt, resume):
+            yield event
+
+
+@pytest.mark.anyio
+async def test_1843_a_refused_line_does_not_forget_the_other_projects_session(
+    tmp_path: Path,
+) -> None:
+    runner = _PiInOneFolder([Return(answer="ok")], engine="pi")
+    sent = await _private_chat(
+        tmp_path,
+        runner,
+        [
+            *("/ctx set mine", "one", "/ctx set other"),
+            f"{runner.format_resume(ResumeToken(engine='pi', value='s1'))}\ntwo",
+            *("/ctx set mine", "three"),
+        ],
+    )
+    (card,) = [text for text in sent if "belongs to another project" in text]
+    assert "cleared" not in card and "starts a new session" not in card
+    assert [r.value if r else None for _, r in runner.calls] == [None, "s1", "s1"]

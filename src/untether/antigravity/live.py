@@ -196,6 +196,7 @@ def accepting(e: WarmEntry | None) -> bool:
     return (
         e is not None
         and not e.closing
+        and not e.cancelling  # #1765
         and not e.state.being_killed
         and proc is not None
         and proc.returncode is None

@@ -825,6 +825,14 @@ class TelegramTransport:
             thread_id=thread_id,
         )
 
+    async def drop_pending_edit(self, *, ref: MessageRef) -> None:
+        """#1812: drop an edit of *ref* that hasn't been sent yet, if any."""
+        drop = getattr(self._bot, "drop_pending_edits", None)
+        if callable(drop):
+            await drop(
+                chat_id=cast(int, ref.channel_id), message_id=cast(int, ref.message_id)
+            )
+
     async def delete(self, *, ref: MessageRef) -> bool:
         try:
             return await self._bot.delete_message(

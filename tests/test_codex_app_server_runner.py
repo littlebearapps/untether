@@ -323,6 +323,8 @@ def followup(rid, tid, n):
     for item in FU.get("items", []):
         out({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id,
              "item": item}})
+    for note in FU.get("notifications", []):
+        out(note)
     if FU.get("approval"):
         req = dict(FU["approval"])
         req["params"] = dict(req["params"], turnId=turn_id)
@@ -374,6 +376,8 @@ for line in sys.stdin:
             continue
         if SC.get("partial"):
             sys.stdout.write(SC["partial"][20:] + "\n")
+        for note in SC.get("on_interrupt", []):  # #1792
+            out(note)
         if SC.get("interrupt_error"):
             out({"id": rid, "error": {"code": -32600, "message": "no active turn"}})
         else:
@@ -2455,3 +2459,168 @@ def test_1529_permission_mode_label_matches_the_tier(
     """#1529: the bridge's pre-start seed is the tier's footer label."""
     with apply_run_options(EngineRunOptions(permission_mode=mode)):
         assert _bare_runner().permission_mode_label() == label
+
+
+# --- #1792: a cancelled run's tokens are recorded, not left to the next run ---
+
+
+def _usage_note(total: int, last: int = 1000) -> dict[str, Any]:
+    method, params = _usage_update(last, 475000, total=total)
+    return {"method": method, "params": params}
+
+
+async def _bridge_run(
+    fake: Fake,
+    *,
+    cancel_at: int | None = None,
+    followup: bool = False,
+    waiting: bool = False,
+) -> list[str]:
+    """One message through the bridge; /cancel once the thread's total is
+    *cancel_at* (in a follow-up turn with *followup*; on a live session whose
+    first turn waits for the user with *waiting*). Returns the texts."""
+    from tests.test_exec_bridge import FakeTransport
+    from untether.markdown import MarkdownPresenter
+    from untether.runner_bridge import (
+        ExecBridgeConfig,
+        IncomingMessage,
+        RunningTask,
+        handle_message,
+    )
+
+    transport = FakeTransport()
+    cfg = ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+    running: dict[Any, RunningTask] = {}
+
+    async def cancel() -> None:
+        def total() -> int:
+            state = gate._RUNS_BY_THREAD.get(THREAD)
+            return state.tokens.input_tokens if state and state.tokens else 0
+
+        if followup:
+            while not (
+                (state := gate._RUNS_BY_THREAD.get(THREAD)) and state.completed_turns
+            ):
+                await anyio.sleep(0.01)
+            await gate.start_followup(state, "next", command_uuid="f1")
+        while total() != cancel_at:
+            await anyio.sleep(0.01)
+        while waiting and not gate._RUNS_BY_THREAD[THREAD].waiting:
+            await anyio.sleep(0.01)
+        for task in list(running.values()):
+            task.cancel_requested.set()
+
+    with apply_run_options(_SAFE), anyio.fail_after(30):
+        async with anyio.create_task_group() as tg:
+            if cancel_at is not None:
+                tg.start_soon(cancel)
+            await handle_message(
+                cfg,
+                runner=_runner(fake, keep_live=followup or waiting),
+                incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
+                resume_token=ResumeToken(engine="codex", value=THREAD),
+                running_tasks=running,
+            )
+    return [c["message"].text for c in transport.send_calls]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("followup", [False, True])
+async def test_1792_next_answer_leaves_out_the_cancelled_turns_tokens(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    followup: bool,
+) -> None:
+    from untether.session_costs import get_session_cost_ledger
+
+    ledger = get_session_cost_ledger()
+    ledger.record_tokens(
+        "codex",
+        THREAD,
+        {"input_tokens": 50_000},
+        scope="thread_cumulative",
+        resumed=False,
+    )
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    if followup:
+        monkeypatch.setattr(gate, "_live_settings", lambda: (True, 60.0, 14400.0))
+        cancelled = Fake(
+            tmp_path / "a",
+            notifications=[_usage_note(60_000)],
+            followup={"hold": True, "notifications": [_usage_note(260_000)]},
+        )
+    else:
+        cancelled = Fake(
+            tmp_path / "a", hold_turn=True, notifications=[_usage_note(260_000)]
+        )
+    with capture_logs() as logs:
+        await _bridge_run(cancelled, cancel_at=260_000, followup=followup)
+    assert [e["cancelled"] for e in logs if e["event"] == "session.summary"] == [True]
+    deltas = [e["input_delta"] for e in logs if e["event"] == "usage.token_delta"]
+    assert deltas == ([10_000, 200_000] if followup else [210_000])
+
+    texts = await _bridge_run(
+        Fake(tmp_path / "b", notifications=[_usage_note(275_000)])
+    )
+    assert "15.0k/0" in texts[-1]
+    session = ledger.session_tokens("codex", THREAD)
+    assert session is not None
+    assert session.totals["input_tokens"] == 275_000
+    assert session.last_run["input_tokens"] == 15_000
+
+
+@pytest.mark.anyio
+async def test_1792_a_first_turn_cancelled_at_its_approval_card_counts(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live turn waiting for the user ends through Codex's own interrupt:
+    it has a completed event, but no final that would record its tokens."""
+    monkeypatch.setattr(gate, "_live_settings", lambda: (True, 60.0, 14400.0))
+    waiting = {
+        "method": "thread/status/changed",
+        "params": {
+            "threadId": THREAD,
+            "status": {"type": "active", "activeFlags": ["waitingOnApproval"]},
+        },
+    }
+    fake = Fake(tmp_path, hold_turn=True, notifications=[_usage_note(7000), waiting])
+    with capture_logs() as logs:
+        await _bridge_run(fake, cancel_at=7000, waiting=True)
+    assert "codex.live_session.interrupted" in [e["event"] for e in logs]
+    totals = [e["cumulative_input"] for e in logs if e["event"] == "usage.token_delta"]
+    assert totals == [7000]
+
+
+@pytest.mark.anyio
+async def test_1792_an_update_unread_at_the_cancel_still_counts(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    """Codex sends it on turn/interrupt, before the turn's end, so only the
+    interrupt's own read loop sees it."""
+    fake = Fake(
+        tmp_path,
+        hold_turn=True,
+        notifications=[_cmd_started()],
+        on_interrupt=[_usage_note(7000)],
+    )
+    runner = _runner(fake)
+    await _cancel_when(runner, _command_started)
+    usage = runner.current_stream.engine_state.unreported_usage()
+    assert usage is not None and usage["input_tokens"] == 7000
+
+
+@pytest.mark.anyio
+async def test_1792_a_finished_run_has_nothing_unreported(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    runner = _runner(Fake(tmp_path, notifications=[_usage_note(7000)]))
+    assert (_completed(await _run(runner)).usage or {})["input_tokens"] == 7000
+    assert runner.current_stream.engine_state.unreported_usage() is None

@@ -60,6 +60,10 @@ Voice notes follow the default: a transcribed voice note sent to a steer chat is
 - A message sent to Claude while a plan is waiting for your answer (its **Approve Plan** card), `/steer <text>` included. Claude would only read it after you approve, and act on it with no new card. Answer the card first ([#1822](https://github.com/littlebearapps/untether/issues/1822)). A message steered in while Claude was still planning, which it hasn't read by the time the plan is done, sends that plan back once: the progress message says `↩️ Plan sent back: Claude hadn't read your last message yet`, and you get a card for the updated plan. If the message still isn't reported as read by then, the card says `⚠️ Claude hasn't read your last message yet; it may act on it after you approve.`
 - A message sent after the chat's permission mode, model, reasoning, other `/config` run settings or project changed while a run was working, `/steer <text>` included. The running turn keeps its old settings, so the message starts as soon as that turn ends, with the new ones ([#1824](https://github.com/littlebearapps/untether/issues/1824)). A cron or webhook run has settings of its own: only its permission mode and folder are compared with the chat's
 
+## Change a message you've already sent
+
+Editing a message in Telegram changes nothing: Untether doesn't see edits, so the text you first sent is what runs, even if it was still queued ([#1784](https://github.com/littlebearapps/untether/issues/1784)). To change a queued message, tap **cancel** on its queued card (or reply `/cancel` to that card), then send the new text. A message still waiting for the chat's first run to start its conversation has no queued card: `/cancel` or `/new` then drops it along with that run.
+
 ## When a steer can't be delivered
 
 The message is queued as normal and Untether tells you why:
@@ -92,7 +96,7 @@ In either mode, one notice can appear on a follow-up after the run ends:
 |---|---|
 | `⚠️ The session ended before this message ran — please send it again.` | The follow-up was written into the session, but the session ended before Claude started it. It did not run. |
 
-`/cancel` on a run doesn't drop a follow-up already queued behind it: it runs next, so you don't need to send it again. `/new` does drop it: its queued card changes to `🗑️ Dropped 1 message sent just before /new — send it again if you still need it.`, so nothing you sent before `/new` carries on in the old conversation ([#1717](https://github.com/littlebearapps/untether/issues/1717)). For `/cancel` the one exception is a chat's first run that hasn't started its conversation yet (below).
+`/cancel` on a run doesn't drop a follow-up already queued behind it: it runs next, so you don't need to send it again. If you send `/cancel` just as an answer lands, though, the follow-up may already have gone into the open session. It's then stopped before it starts, its card shows the notice above, and your next message carries on in the same conversation ([#1765](https://github.com/littlebearapps/untether/issues/1765)). `/new` does drop it: its queued card changes to `🗑️ Dropped 1 message sent just before /new — send it again if you still need it.`, so nothing you sent before `/new` carries on in the old conversation ([#1717](https://github.com/littlebearapps/untether/issues/1717)). For `/cancel` the one exception is a chat's first run that hasn't started its conversation yet (below).
 
 On Antigravity in Workspace or Plan first, a queued follow-up is held when agy's own config files (such as `.agents/hooks.json`) changed during the run before it. If you `/cancel` a run that had changed them, a message names the files. A held card says `⏸ Held: …`. Check those files, then tap **Run anyway**, or send a new message: the held ones run first, in order. See [Antigravity: hooks, plugins and MCP servers](../reference/runners/antigravity/runner.md#agy-hooks-plugins-and-mcp-servers).
 

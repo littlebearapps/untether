@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import secrets
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ..background_status import escape_markdown
@@ -265,6 +266,31 @@ def _file_change_lines(changes: list[Any], *, diff: bool) -> list[str]:
     return lines
 
 
+def _session_label(changes: list[Any]) -> tuple[str, str] | None:
+    """#1763: (button text, card line) for "Allow for session" on a file card.
+    Codex remembers it for each path in the change, in its process (0.179.0
+    ``ApplyPatchApprovalKey``). None when the files aren't known."""
+    paths: set[str] = set()
+    for change in changes:
+        if isinstance(change, dict):
+            kind = change.get("kind")
+            moved = kind.get("move_path") if isinstance(kind, dict) else None
+            paths |= {p for p in (change.get("path"), moved) if isinstance(p, str)}
+    paths.discard("")
+    if not paths:
+        return None
+    if len(paths) == 1:
+        name = _short(redact_url_secrets(Path(paths.pop()).name), _PREFIX_MAX)
+        files = "this file"
+    else:
+        name, files = f"{len(paths)} files", "these files"
+    return (
+        f"🔁 Allow for session: {name}",
+        f"🔁 also lets later edits to {files} through without asking, "
+        "until the Codex session closes.",
+    )
+
+
 def _entry_text(entry: Any) -> str | None:
     """One ``FileSystemSandboxEntry`` as a line, or None when Untether can't
     show it (then it isn't granted either)."""
@@ -365,6 +391,7 @@ def build_card(
     """The card for one decoded approval request (plan §5.3)."""
     labels: dict[str, str] = {}
     body: list[str] = []
+    session_line = ""
     decisions: dict[str, Any]
     if isinstance(params, cas.CommandApprovalParams):
         # Always Codex's own command string, the one that runs (redacted);
@@ -423,6 +450,8 @@ def build_card(
             body.append(
                 f"Asks to write under {_code(relativize_path(params.grant_root), 4000)}"
             )
+        elif (session := _session_label(file_changes or [])) is not None:
+            labels["session"], session_line = session
         decisions = {
             "approve": "accept",
             "session": "acceptForSession",
@@ -445,6 +474,9 @@ def build_card(
     reason = getattr(params, "reason", None)
     if reason:
         body.append(f"Reason: {escape_markdown(redact_url_secrets(reason))}")
+    # Only with its button: a card that hides a change has neither (#1823).
+    if session_line and "session" in decisions:
+        body.append(session_line)
     title = f"Permission Request [codex] - {what}" + (
         " (sub-agent)" if subagent else ""
     )

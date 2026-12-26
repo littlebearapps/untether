@@ -35,8 +35,9 @@ type CollabToolCallStatus = Literal[
 
 
 class Usage(msgspec.Struct, kw_only=True):
-    """``turn.completed.usage`` — the thread's RUNNING TOTAL, not this turn's
-    (``usage_from_last_total``; #419). ``cached_input_tokens`` is a subset of
+    """``turn.completed.usage`` — for the process's first turn the thread's
+    RUNNING TOTAL, not this turn's (``usage_from_last_total``; #419); a goal's
+    later turns in one process report only their own use (#1746). ``cached_input_tokens`` is a subset of
     ``input_tokens`` and ``reasoning_output_tokens`` a subset of
     ``output_tokens`` — never add them on top."""
 

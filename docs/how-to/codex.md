@@ -120,7 +120,10 @@ permissions) posts a card in the chat. A command card shows the exact command; a
 (turn **Diff preview** off in `/config` to see only the paths). The buttons send Codex's own answers:
 
 - **✅ Approve**: this once.
-- **🔁 Allow for session**: the same kind of request goes through for the rest of the session.
+- **🔁 Allow for session**: this command (or these files, or this host) without asking again until the Codex session
+  closes (see [Steer and live sessions](#steer-and-live-sessions)). A file card's button names the file, or says how many
+  files, and any later edit to them goes through without a card. If Codex asks for a whole folder, the button just says
+  **Allow for session** and the card names the folder.
 - **📌 Always allow**: saved on this host in Codex's own rules file, when Codex offers it.
 - **❌ Deny**: Codex carries on without it.
 - **🛑 Stop**: ends the turn. Tell Codex what to do differently in your next message.
@@ -189,7 +192,8 @@ project; the next message then resumes the same thread. If Codex exits unexpecte
 - **Turn it off.** `[watchdog] live_sessions = false` turns live sessions off for every engine; `transport = "exec"`
   turns them off for Codex.
 
-On exec, every message is its own `codex exec` run and follow-ups queue.
+On exec, every message is its own `codex exec` run and follow-ups queue. If Codex is working towards a goal, it keeps
+starting turns by itself until the goal is done: each turn's answer arrives as its own message, and `/cancel` stops it.
 
 ## Context and compaction
 
@@ -205,6 +209,9 @@ Exec reports neither context use nor compactions, and `/compact` reaches the mod
 ## Models, reasoning and web search
 
 - **Model.** `/model set <id>` sets the chat's model; `/model clear` goes back to your Codex config's model.
+  With no model set, a resumed chat runs on that configured model too, even if the thread was started on another one.
+  On exec, Untether reads that model from Codex about once an hour, which can add a second or two before a resumed
+  message starts. If Codex can't say in time, the thread keeps its old model and the footer shows none ([#1747](https://github.com/littlebearapps/untether/issues/1747)).
 - **Reasoning.** `/config` → **Reasoning** lists the levels the chat's model supports, with Codex's own description
   of each. Some models add `max` and `ultra` (Codex may start sub-agents), and GPT-6.3 Astra adds
   `persistent` (Codex keeps working on long tasks, so a run can go on for hours). See

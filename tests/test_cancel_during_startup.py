@@ -678,6 +678,85 @@ async def test_1716_engine_starts_while_the_placeholder_edit_is_queued() -> None
 
 
 @pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("on_its_way", [False, True])
+async def test_1812_a_starting_edit_still_queued_is_dropped_at_the_end(
+    cancel: bool, on_its_way: bool
+) -> None:
+    """In a busy group the final waited for the "starting" edit's turn in the
+    send limit, then for its own. One still queued is dropped now; one that is
+    already on its way lands first, never over the final (#1716)."""
+    from tests.telegram_fakes import FakeBot
+    from untether.telegram.bridge import TelegramPresenter, TelegramTransport
+    from untether.telegram.client import TelegramClient
+
+    group = -100123
+    card = MessageRef(channel_id=group, message_id=77)
+    bot = FakeBot()
+    writes: list[str] = []
+    editing, release = anyio.Event(), anyio.Event()
+    send, edit = bot.send_message, bot.edit_message_text
+
+    async def send_message(chat_id: int, text: str, *args: Any, **kwargs: Any) -> Any:
+        writes.append(text)
+        return await send(chat_id, text, *args, **kwargs)
+
+    async def edit_message_text(
+        chat_id: int, message_id: int, text: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        if on_its_way and not editing.is_set():
+            editing.set()
+            await release.wait()
+        writes.append(text)
+        return await edit(chat_id, message_id, text, *args, **kwargs)
+
+    bot.send_message = send_message  # type: ignore[method-assign]
+    bot.edit_message_text = edit_message_text  # type: ignore[method-assign]
+    client = TelegramClient(client=bot, group_chat_rps=0 if on_its_way else 2)
+    await client.send_message(chat_id=group, text="uses this slot")
+    go_on = anyio.Event()
+    runner = ScriptRunner([Wait(go_on), Return(answer="all done")], engine="codex")
+    running_tasks: dict = {}
+
+    async def run() -> None:
+        await handle_message(
+            ExecBridgeConfig(
+                transport=TelegramTransport(client),
+                presenter=TelegramPresenter(),
+                final_notify=True,
+            ),
+            runner=runner,
+            incoming=IncomingMessage(channel_id=group, message_id=5, text="hi"),
+            resume_token=None,
+            running_tasks=running_tasks,
+            progress_ref=card,
+        )
+
+    try:
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run)
+                while not runner.calls:
+                    await anyio.sleep(0.01)
+                if on_its_way:
+                    await editing.wait()
+                if cancel:
+                    running_tasks[card].cancel_requested.set()
+                else:
+                    go_on.set()
+                await anyio.sleep(0.05)
+                release.set()
+    finally:
+        release.set()  # a failure above must not leave the outbox waiting
+        await client.close()
+
+    end = "cancelled" if cancel else "all done"
+    assert ["starting" in text for text in writes] == (
+        [False, True, False] if on_its_way else [False, False]
+    )
+    assert end in writes[-1]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
 async def test_1716_failed_placeholder_edit_still_gets_a_card(cancel: bool) -> None:
     """#103: the first edit fails, so a new card replaces the one stuck on
     "queued". A run that ends (or is cancelled) in that window finishes on

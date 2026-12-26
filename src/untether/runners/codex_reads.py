@@ -18,18 +18,21 @@ the cache records the auth kind and plan only.
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import anyio
 
 from .. import __version__
 from ..logging import get_logger
+from ..model import CompletedEvent, ResumeToken
 from ..utils.env_policy import apply_run_env
 from ..utils.error_display import redact_url_secrets
 from ..utils.streams import LineReader
@@ -59,6 +62,9 @@ REASONING_PAGE_MAX_AGE_S = 60.0
 # The run footer accepts a usage snapshot this old; it never fetches.
 FOOTER_MAX_AGE_S = 900.0
 WARMUP_INTERVAL_S = 3600.0
+# #1747: how long a resumed exec run waits for the config read (1 to 1.6 s on
+# codex-cli 0.179.0).
+RESUME_READ_WAIT_S = 4.0
 # Tests switch this off so a fake `codex` never gets an unexpected spawn.
 WARMUP_ENABLED = True
 
@@ -728,7 +734,7 @@ async def get_catalogue(
 
     try:
         catalogue, _ = await _CATALOGUE.get(
-            (cmd, version, cwd), fetch, max_age_s=max_age_s
+            (cmd, version, cwd, _config_stamp(cwd)), fetch, max_age_s=max_age_s
         )
     except CodexReadError as exc:
         logger.warning("codex.reads.catalogue_failed", kind=exc.kind, code=exc.code)
@@ -736,10 +742,29 @@ async def get_catalogue(
     return catalogue
 
 
+def _config_stamp(cwd: str | None) -> tuple[int | None, ...]:
+    """#1747: which versions of the config files Codex can read for *cwd* are
+    on disk (None: no file): the user's, and a ``.codex/config.toml`` in *cwd*
+    or a folder above it. Part of the cache key, so a read made before one was
+    edited, added, removed or put back never chooses a run's model."""
+    dirs = [Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")]
+    if cwd:
+        dirs += [d / ".codex" for d in (Path(cwd), *Path(cwd).parents)]
+    stamps: list[int | None] = []
+    for folder in dirs:
+        try:
+            stamps.append((folder / "config.toml").stat().st_mtime_ns)
+        except OSError:
+            stamps.append(None)
+    return tuple(stamps)
+
+
 def peek_catalogue(cmd: str, cwd: str | None = None) -> CodexCatalogue | None:
-    """The cached catalogue for *cwd* (None: the freshest for any cwd)."""
+    """The cached catalogue for *cwd* and the config files as they are now
+    (None: the freshest for any cwd and config)."""
+    stamp = _config_stamp(cwd)
     hit = _CATALOGUE.peek(
-        lambda key: key[0] == cmd and (cwd is None or key[2] == cwd),
+        lambda key: key[0] == cmd and (cwd is None or key[2:] == (cwd, stamp)),
         CATALOGUE_TTL_S,
     )
     return hit[0] if hit else None
@@ -812,6 +837,36 @@ def maybe_warm_up(runner: CodexRunner, cwd: str | None) -> None:
 
 
 _WARM_TASKS: set[asyncio.Task[None]] = set()
+
+
+async def ensure_effective_model(
+    runner: CodexRunner, cwd: str, resume: ResumeToken
+) -> CompletedEvent | None:
+    """#1747: have the configured model for *cwd* cached before a resumed exec
+    run is started on it. At most ``RESUME_READ_WAIT_S``; the read itself goes
+    on in the background, so a slow one still serves the next run. Returns the
+    pre-spawn guard's refusal of the run, checked before the read's probes."""
+    if not WARMUP_ENABLED or peek_effective_model(runner.command(), cwd):
+        return None
+    blocked = runner._check_prespawn_ram_guard(resume)
+    if blocked is not None:
+        return blocked
+
+    async def read() -> None:
+        try:
+            await get_catalogue(runner, cwd)
+        except CodexReadError:
+            pass  # logged by the cache, which then waits before the next try
+        except Exception as exc:  # noqa: BLE001 — the run goes ahead without it
+            logger.warning("codex.reads.resume_failed", error=type(exc).__name__)
+
+    task = asyncio.get_running_loop().create_task(read())
+    _WARM_TASKS.add(task)
+    task.add_done_callback(_WARM_TASKS.discard)
+    _, pending = await asyncio.wait({task}, timeout=RESUME_READ_WAIT_S)
+    if pending:
+        logger.warning("codex.reads.resume_timeout", wait_s=RESUME_READ_WAIT_S)
+    return None
 
 
 # --- run footer and cap-hit reset (#966) ------------------------------------
