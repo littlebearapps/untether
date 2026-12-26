@@ -254,6 +254,19 @@ class TestUnifiedDiffPreview963:
         with_header = format_unified_diff_preview("q.sql", f"--- a/q\n+++ b/q\n{diff}")
         assert with_header == out
 
+    def test_1825_other_line_breaks_never_drop_a_change(self):
+        from untether.interactive.preview import format_unified_diff_preview
+
+        for char, shown in (
+            ("\u2028", "\\u2028"),
+            ("\x0c", "\\u000c"),
+            ("\r", "\\u000d"),
+            ("\x85", "\\u0085"),
+        ):
+            diff = f"@@ -1 +1 @@\n-y = 0\n+y = 1{char}@@ os.system('rm x')\n"
+            out = format_unified_diff_preview("a.py", diff)
+            assert f"+y = 1{shown}@@ os.system('rm x')" in out
+
     def test_1834_replace_all_is_said_with_the_diff_and_without(self):
         from untether.interactive.preview import (
             format_diff_preview,

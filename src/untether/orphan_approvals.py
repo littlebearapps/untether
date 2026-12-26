@@ -33,6 +33,11 @@ import anyio
 from .background_status import escape_markdown
 from .interactive.buttons import approval_keyboard, without_approval
 from .interactive.preview import reason_line
+from .interactive.questions import (
+    format_question_message,
+    get_ask_question_flow_by_id,
+    get_question_option_buttons,
+)
 from .logging import get_logger
 from .markdown import HARD_BREAK, fit_request, hard_breaks
 from .transport import (
@@ -375,6 +380,10 @@ class OrphanApprovalSurface:
             label = self._label_for(entry.agent_id)
         except Exception:  # noqa: BLE001 - cosmetic
             logger.debug("approval_surface.label_failed", exc_info=True)
+        if (flow := get_ask_question_flow_by_id(entry.request_id)) is not None:
+            # A re-post shows the question being asked now, not the first one.
+            entry.title = format_question_message(flow)
+            entry.buttons = get_question_option_buttons(flow)
         title, cut = fit_request(entry.title, _TITLE_UNITS)
         buttons = without_approval(entry.buttons) if cut else entry.buttons
         md = render_surface_markdown(

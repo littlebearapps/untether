@@ -19,13 +19,19 @@ from untether.interactive.questions import (
     format_question_message,
     get_question_option_buttons,
 )
-from untether.markdown import ANSWERING_MARK, MarkdownFormatter, utf16_len
+from untether.markdown import ANSWERING_MARK, MarkdownFormatter
 from untether.model import Action, ActionEvent
 from untether.progress import ProgressTracker, keyboard_action
 from untether.runners.claude import translate_claude_event
 from untether.runners.codex_approvals import COMMAND_APPROVAL, build_card
 from untether.schemas import codex_app_server as cas
 from untether.telegram.bridge import TelegramPresenter
+
+
+def utf16_len(text: str) -> int:
+    """As Telegram counts, on its own: not with the function under test."""
+    return len(text.encode("utf-16-le")) // 2
+
 
 LONG_QUESTION = "Which way should the sync go? " + "It matters because. " * 40 + "END?"
 COMMAND = "make clean && make all TAG=v9"
@@ -279,7 +285,7 @@ def test_1816_the_push_names_the_request_and_masks_secrets() -> None:
     question = replace(question, action=replace(question.action, detail=detail))
     push = _push(question, "codex")
     assert push.startswith("Question from Codex: Use ")
-    assert key[:20] not in push and "for prod?" in push and len(push) <= 130
+    assert key[:20] not in push and "for *prod*?" in push and len(push) <= 130
     # A row with nothing to name keeps the plain text.
     assert _push(_started("r", "📋 Plan outline (see above)", [[]])) == base
 
@@ -307,7 +313,7 @@ def test_1816_markdown_never_hides_a_secret_from_the_mask(text: str) -> None:
     question = replace(question, action=replace(question.action, detail=detail))
     push = _push(question)
     assert _VALUE not in push and "[secret]" in push
-    assert "Rotate" in push and "on prod now?" in push
+    assert "Rotate" in push and push.endswith("now?")
 
     assert _VALUE not in plain_reason(f"blocked: {text} was read")
     card = _claude_card("r", command=COMMAND, reason=f"blocked: {text} was read")
@@ -336,3 +342,38 @@ def test_1816_masking_keeps_ordinary_markup() -> None:
     assert (
         plain_reason("rule `Bash(rm *)` in my_file") == "rule `Bash(rm *)` in my_file"
     )
+
+
+def test_1823_emoji_and_cjk_are_counted_as_telegram_does() -> None:
+    """1,750 emoji are 3,500 units: over the body limit with anything else."""
+    from untether.markdown import cut_utf16
+    from untether.markdown import utf16_len as counted
+
+    for text in ("abc", "漢字", "🔥🔥", "a🔥漢"):
+        assert counted(text) == utf16_len(text)
+    assert cut_utf16("🔥🔥", 3) == "🔥"
+    buttons = _codex_card("r1").action.detail["inline_keyboard"]["buttons"]
+    message = _render([_started("r1", "Head\n" + "🔥" * 1900, buttons)])
+    assert utf16_len(message.text) <= 4096
+    assert "Too long to show in full" in message.text
+    assert not any(":approve:" in d for d in _data(message))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sk-ant-api03-" + "a1B" * 9 + "*" + "2a1B" * 9 + "*",
+        "pass\u200bword: " + _VALUE,
+        "x`sk-ant-api03-" + "a1B2" * 10 + "`",
+    ],
+    ids=["split-key", "zero-width", "joined-to-a-word"],
+)
+def test_1816_a_split_key_is_never_half_masked(text: str) -> None:
+    from untether.interactive.preview import plain_reason
+
+    question = _question("r", f"Use {text} ok?")
+    detail = {**question.action.detail, "ask_question": "x"}
+    question = replace(question, action=replace(question.action, detail=detail))
+    for shown in (_push(question), plain_reason(f"blocked: {text} end")):
+        assert "[secret]" in shown
+        assert "a1B" not in shown and _VALUE not in shown

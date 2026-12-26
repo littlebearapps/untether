@@ -38,7 +38,7 @@ When a permission request arrives, you see a message with the tool name and a co
 
 Buttons clear immediately when you tap them — no waiting for a spinner.
 
-The request the buttons answer is always on the card, however many steps come after it and whatever `max_actions` says. When space is short, other steps are shortened or left out first, oldest first, and the card says how many ([#1816](https://github.com/littlebearapps/untether/issues/1816)). A request too long for one Telegram message says how much is missing and has no **Approve** button: deny it and ask for smaller steps ([#1823](https://github.com/littlebearapps/untether/issues/1823)).
+The request the buttons answer is always on the card, however many steps come after it and whatever `max_actions` says. When space is short, other steps are shortened or left out first, oldest first, and the card says how many ([#1816](https://github.com/littlebearapps/untether/issues/1816)). A long command, diff or input is shortened, and the card says how much isn't shown. If the card runs out of room for the request itself, it says how much is missing and has no **Approve** button: deny it and ask for smaller steps ([#1823](https://github.com/littlebearapps/untether/issues/1823)).
 
 <img src="../assets/screenshots/approval-buttons-howto.jpg" alt="Approval message with Approve / Deny / Pause & Outline Plan buttons" width="360" loading="lazy" />
 
@@ -101,15 +101,15 @@ When Claude Code calls `AskUserQuestion`, Untether renders the question with int
 
 - **Option buttons** — one per row, up to four. Tap any option to answer instantly. Claude Code receives your choice and continues.
 - **"Other (type reply)"** — tap this to type a custom answer. Send your reply as a regular message and Untether routes it back to Claude Code.
-- **Multi-question flows** — if Claude Code asks multiple questions, they appear one at a time (e.g. "1 of 3"). Tap or type an answer to each; a typed message answers the question on screen and the next one follows ([#1818](https://github.com/littlebearapps/untether/issues/1818)). If the next question has only just appeared, a typed message isn't taken as its answer: you're asked to read it and send it again. A button from an earlier question does nothing ([#1817](https://github.com/littlebearapps/untether/issues/1817)).
+- **Multi-question flows** — if Claude Code asks multiple questions, they appear one at a time (e.g. "1 of 3"). Tap or type an answer to each; a typed message answers the question on screen and the next one follows ([#1818](https://github.com/littlebearapps/untether/issues/1818)). If the next question has only just appeared, in the same request or another one, a typed message isn't taken as its answer: you're asked to read it and send it again. A button from an earlier question does nothing ([#1817](https://github.com/littlebearapps/untether/issues/1817)).
 
 A plain message always counts as the answer while a question is open. These don't, and run as a new prompt instead ([#1827](https://github.com/littlebearapps/untether/issues/1827)):
 
 - `/steer <text>` and `/queue <text>`: queued until the question is answered
 - a message that starts with a directive, such as `/codex fix the tests` or `@feature/x fix the tests`
-- a reply to a message from another conversation
+- a reply to a message from another conversation (with `show_resume_line = false`, only while that conversation is still running)
 
-After you tap **Other (type reply)**, whatever you type next is the answer, even if it looks like a directive.
+After you tap **Other (type reply)**, whatever you type next is the answer to that question, even if it looks like a directive or another question is waiting.
 
 A question too long for one Telegram message says so and has no option buttons: type your answer.
 
@@ -148,7 +148,7 @@ Each request can be answered once. A second tap (yours or someone else's in a gr
 
 Once you answer, the message can shrink to just its **cancel** button, right where Approve was. So for 2 seconds after you tap an approval, question or plan button, and again for 2 seconds once those buttons have gone, a tap on cancel on that same message doesn't stop the run; a popup says so. In a busy group the buttons can take a few seconds to go. The same goes for the run's progress message when you tap a button under its plan outline. Tap cancel again if you meant it. A typed `/cancel` always works at once ([#1738](https://github.com/littlebearapps/untether/issues/1738)).
 
-The same 2 seconds protect the next request. When several are waiting, or a question card has more than one question, the buttons move on as soon as you answer, so a quick second tap could answer something you haven't read. That tap does nothing except show *That's a new request: check it, then tap again* ([#1833](https://github.com/littlebearapps/untether/issues/1833)).
+The same 2 seconds protect the next request. When several are waiting, or a question card has more than one question, the buttons move on as soon as you answer, so a quick second tap could answer something you haven't read. That tap does nothing except show *That's a new request: check it, then tap again* ([#1833](https://github.com/littlebearapps/untether/issues/1833)). It's the same when the buttons change by themselves, for example because the agent withdrew its request.
 
 Buttons only work in the chat they were posted in: a forged approval sent from another chat reads as expired and changes nothing ([#388](https://github.com/littlebearapps/untether/issues/388)).
 

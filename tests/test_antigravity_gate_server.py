@@ -30,6 +30,7 @@ from untether.interactive import (
 from untether.interactive.questions import _ASK_QUESTION_FLOWS
 from untether.interactive.registry import ControlRequestStatus
 from untether.model import ActionEvent
+from untether.telegram.render import markdown_to_plain
 from untether.utils.paths import reset_run_channel_id, set_run_channel_id
 
 CID = "c752bf1f-9d83-49ad-8a16-e3ae862e6afb"
@@ -721,7 +722,8 @@ async def test_question_card_shows_extra_options_for_typed_answer(
         tg.start_soon(hook)
         await _wait_for(lambda: any(isinstance(e, ActionEvent) for e in harness.events))
         card = _card(harness)
-        assert "+2 more: orange, purple (type your answer)" in card.action.title
+        shown = markdown_to_plain(card.action.title)
+        assert "+2 more: orange, purple (type your answer)" in shown
         labels = [
             row[0]["text"] for row in card.action.detail["inline_keyboard"]["buttons"]
         ]
@@ -747,6 +749,7 @@ def test_extra_question_options_are_bounded_and_counted() -> None:
     title = format_question_message(
         AskQuestionState(request_id="test", channel_id=CHAT, questions=[question])
     )
+    title = markdown_to_plain(title)
     assert "+26 more:" in title
     assert "option-4" in title and "option-19" in title
     assert "option-20" not in title
@@ -770,7 +773,7 @@ def test_extra_options_fit_long_multi_question_html_card() -> None:
     assert card.startswith("❓ Question 2 of 2: ")
     hint = "(type your answer)"
     assert "+16 more:" in card and card.endswith(hint)
-    assert format_question_message(flow).endswith(hint)
+    assert markdown_to_plain(format_question_message(flow)).endswith(hint)
 
     question["question"] = "<&😀" * 2000
     card = format_question_message(flow, escape_html=True)

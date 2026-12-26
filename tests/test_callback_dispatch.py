@@ -1890,3 +1890,46 @@ async def test_1817_a_second_tap_never_answers_the_next_question(
         assert flow.answers == {"Tree?": "b", "Metal?": "b"}
     finally:
         _ASK_QUESTION_FLOWS.pop("req-q", None)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("prefix", ["claude_control", "ia"])
+async def test_1833_a_request_withdrawn_under_the_finger(
+    monkeypatch, control_registries, clock, prefix
+) -> None:
+    """The engine withdraws r1 just before the first tap: it lands on r2, or
+    on cancel. Neither was meant."""
+    from untether.interactive import registry
+    from untether.telegram.tap_guard import NEW_REQUEST_TOAST, TAP_GUARD_S
+
+    cfg, answered = _next_request(monkeypatch, prefix)
+    bot: FakeBot = cfg.bot  # type: ignore[assignment]
+    telegram = _SlowTelegram(clock, delay=0.0)
+    await telegram.edit(_keyboard(f"{prefix}:approve:r1"))
+    clock.now += 30
+    registry.withdraw("r1", channel_id=123)
+    await telegram.edit(_CANCEL_ONLY)
+    await telegram.edit(_keyboard(f"{prefix}:approve:r2"))
+    clock.now += 0.1
+    await _dispatch_control(cfg, f"{prefix}:approve:r2", "cb-1")
+    assert bot.callback_calls[-1]["text"] == NEW_REQUEST_TOAST
+    assert answered == []
+    assert not await _tap_cancel(cfg)
+    assert "r2" in control_registries._REQUEST_TO_SESSION
+
+    clock.now += TAP_GUARD_S
+    await _dispatch_control(cfg, f"{prefix}:approve:r2", "cb-2")
+    assert answered == [("r2", "approve")]
+
+
+@pytest.mark.anyio
+async def test_1833_buttons_that_just_appeared_can_be_tapped(
+    monkeypatch, control_registries, clock
+) -> None:
+    """Nothing was there before, so a first request is never held."""
+    cfg, answered = _next_request(monkeypatch, "ia")
+    telegram = _SlowTelegram(clock, delay=0.0)
+    await telegram.edit(_CANCEL_ONLY)
+    await telegram.edit(_keyboard("ia:approve:r1"))
+    await _dispatch_control(cfg, "ia:approve:r1", "cb-1")
+    assert answered == [("r1", "approve")]

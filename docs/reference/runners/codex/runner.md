@@ -179,7 +179,8 @@ App-server only. Checked against codex-cli 0.171.0 (schema, source, and the toke
   listed, deletions and paths outside the project first. If even the paths don't fit, the card says how many files are
   missing and offers only Deny and Stop (`decisions` has no `approve` or `session`, so a stale tap can't send one). A
   move's trailing `Moved to: <path>` line is Codex's own and isn't previewed ([#1819](https://github.com/littlebearapps/untether/issues/1819)). Every card has a `Reason:`
-  line: Codex's `reason`, masked, else a sentence saying it gave none.
+  line: Codex's `reason`, masked, else a sentence saying it gave none. A host is shown whole, and when the
+  `📌 Always allow` button shortens the rule it saves, the card shows the whole rule ([#1816](https://github.com/littlebearapps/untether/issues/1816)).
 - **Buttons.** ✅ Approve = `accept`, 🔁 Allow for session = `acceptForSession`, 📌 Always allow `<prefix>` / `<host>`
   (saved on this host) = `acceptWithExecpolicyAmendment` / `applyNetworkPolicyAmendment` (Codex writes
   `$CODEX_HOME/rules/default.rules`), ❌ Deny = `decline` (always offered, D2), 🛑 Stop = `cancel` (the turn ends and

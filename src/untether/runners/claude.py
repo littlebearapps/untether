@@ -10464,8 +10464,7 @@ def _translate_claude_event_base(
             }
             if ask_question:
                 detail["ask_question"] = ask_question
-            else:
-                detail["line_breaks"] = True  # #1816: the reason on its own line
+            detail["line_breaks"] = True  # #1816: e.g. the reason on its own line
             if ask_flow_created:
                 detail["ask_flow"] = True
             # #929: who asks and why — read by the bridge's standalone

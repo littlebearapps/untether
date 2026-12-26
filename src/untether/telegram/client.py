@@ -200,7 +200,7 @@ class TelegramClient:
         after its waiter has gone."""
 
         async def execute() -> Message | None:
-            return await self._client.send_message(
+            sent = await self._client.send_message(
                 chat_id=chat_id,
                 text=text,
                 reply_to_message_id=reply_to_message_id,
@@ -212,6 +212,9 @@ class TelegramClient:
                 replace_message_id=replace_message_id,
                 **({"on_failure": on_failure} if on_failure is not None else {}),
             )
+            if isinstance(sent, Message):
+                note_buttons_sent(chat_id, sent.message_id, reply_markup)  # #1833
+            return sent
 
         report_unknown = current_abandoned_followup()
 

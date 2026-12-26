@@ -90,7 +90,7 @@ from .reply_context import (
     strip_reply_routing_lines,
 )
 from .steer import FOLLOWUP_COMMAND_IDS, maybe_steer, split_followup_command
-from .tap_guard import TAP_GUARD_S
+from .tap_guard import TAP_GUARD_S, text_was_for_another
 from .topic_state import TopicStateStore, resolve_state_path
 from .topics import (
     _maybe_update_topic_context,
@@ -4713,10 +4713,11 @@ async def run_main_loop(
                 if text and not is_voice_transcribed and followup_override is None:
                     from ..interactive.questions import (
                         answer_ask_question,
+                        answers_sent_here,
                         ask_flow_is_secret,
-                        get_ask_question_flow,
-                        get_pending_ask_request,
+                        get_ask_question_flow_by_id,
                         question_just_shown,
+                        typed_answer_target,
                     )
                     from ..runner_bridge import (
                         asking_session_is,
@@ -4788,68 +4789,77 @@ async def run_main_loop(
                             aimed.engine_override is not None
                             or aimed.context_source == "directives"
                         )
-                        if aimed.resume_token is not None:
-                            ask_request_filter = partial(
-                                asking_session_is, session_id=aimed.resume_token.value
+                        replied_run = (
+                            state.running_tasks.get(
+                                MessageRef(channel_id=chat_id, message_id=reply_id)
                             )
-                    flow = get_ask_question_flow(
-                        channel_id=msg.chat_id,
-                        thread_filter=ask_thread_filter,
-                        request_filter=ask_request_filter,
+                            if reply_id is not None
+                            else None
+                        )
+                        aimed_at = aimed.resume_token
+                        if aimed_at is None and replied_run is not None:
+                            # A live card with its resume line hidden.
+                            aimed_at = replied_run.resume or ResumeToken(
+                                engine="", value=""
+                            )
+                        if aimed_at is not None:
+                            ask_request_filter = partial(
+                                asking_session_is, session_id=aimed_at.value
+                            )
+                    ask_req_id = typed_answer_target(
+                        msg.chat_id, ask_thread_filter, ask_request_filter
+                    )
+                    flow = (
+                        get_ask_question_flow_by_id(ask_req_id)
+                        if ask_req_id is not None
+                        else None
                     )
                     # After a tap on Other, whatever is typed is the answer.
                     typing = flow is not None and flow.awaiting_text
-                    if flow is not None and (
-                        typing or (len(flow.questions) > 1 and not starts_new_run)
-                    ):
-                        if await _ask_answer_refused(flow.request_id):
+                    if ask_req_id is not None and (typing or not starts_new_run):
+                        if await _ask_answer_refused(ask_req_id):
                             return
-                        if not typing and question_just_shown(flow, TAP_GUARD_S):
+                        if not typing and (
+                            (
+                                flow is not None
+                                and question_just_shown(flow, TAP_GUARD_S)
+                            )
+                            or text_was_for_another(
+                                chat_id,
+                                ask_req_id,
+                                answers_sent_here(chat_id, ask_thread_filter),
+                            )
+                        ):
                             # #1818: the rest of the last answer, most likely.
                             logger.info(
                                 "ask_user_question.new_question_held",
-                                request_id=flow.request_id,
+                                request_id=ask_req_id,
                             )
                             await reply(text=_NEW_QUESTION_TEXT)
                             return
-                        secret = ask_flow_is_secret(flow.request_id)
-                        success = await take_typed_answer(
-                            cfg.exec_cfg.transport,
-                            chat_id=chat_id,
-                            user_msg_id=msg.message_id,
-                            thread_id=msg.thread_id,
-                            flow=flow,
-                            text=text,
-                        )
-                        if success is not None:
-                            await reply(
-                                text=_format_answered_echo(text, secret=secret)
-                                if success
-                                else ANSWERS_NOT_SENT
+                        secret = ask_flow_is_secret(ask_req_id)
+                        if flow is not None and (typing or len(flow.questions) > 1):
+                            success = await take_typed_answer(
+                                cfg.exec_cfg.transport,
+                                chat_id=chat_id,
+                                user_msg_id=msg.message_id,
+                                thread_id=msg.thread_id,
+                                flow=flow,
+                                text=text,
                             )
-                        return
-
-                    pending_ask = (
-                        None
-                        if starts_new_run
-                        else get_pending_ask_request(
-                            channel_id=msg.chat_id,
-                            thread_filter=ask_thread_filter,
-                            request_filter=ask_request_filter,
-                        )
-                    )
-                    if pending_ask is not None:
-                        ask_req_id, _ask_question = pending_ask
-                        if await _ask_answer_refused(ask_req_id):
+                            if success is not None:
+                                await reply(
+                                    text=_format_answered_echo(text, secret=secret)
+                                    if success
+                                    else ANSWERS_NOT_SENT
+                                )
                             return
                         logger.info(
                             "ask_user_question.answering",
                             request_id=ask_req_id,
                             answer_len=len(text),
                         )
-                        secret = ask_flow_is_secret(ask_req_id)
-                        success = await answer_ask_question(ask_req_id, text)
-                        if success:
+                        if await answer_ask_question(ask_req_id, text):
                             retire_answered_keyboard(ask_req_id)
                             await reply(text=_format_answered_echo(text, secret=secret))
                             return

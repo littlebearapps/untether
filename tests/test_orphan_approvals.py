@@ -561,3 +561,40 @@ async def test_1823_a_request_too_long_for_one_message_offers_no_approve() -> No
     assert [b["callback_data"] for row in rows for b in row] == [
         "claude_control:deny:r-1"
     ]
+
+
+@pytest.mark.anyio
+async def test_1817_a_reposted_question_card_shows_the_current_question() -> None:
+    """The 10-minute copy went back to question 1, whose buttons were spent."""
+    from tests.test_ask_user_question import _make_command_ctx
+    from untether.interactive import questions
+    from untether.telegram.commands.ask_question import AskQuestionCommand
+
+    flow = questions.AskQuestionState(
+        request_id="req-o",
+        channel_id=123,
+        questions=[
+            {"question": q, "options": [{"label": "yes"}, {"label": "no"}]}
+            for q in ("Keep staging?", "Delete production?")
+        ],
+    )
+    questions._ASK_QUESTION_FLOWS["req-o"] = flow
+    try:
+        surface, transport, clock = _surface()
+        title = questions.format_question_message(flow)
+        buttons = questions.get_question_option_buttons(flow)
+        assert surface.offer(_action("req-o", title=title, buttons=buttons))
+        await surface.flush()
+        assert "Keep staging?" in transport.send_calls[-1]["message"].text
+        await AskQuestionCommand().handle(
+            _make_command_ctx("opt:0:q0:req-o", channel_id=123)
+        )
+        clock.now += 601
+        await surface.sync({"req-o"})
+        message = transport.send_calls[-1]["message"]
+        assert "Delete production?" in message.text
+        assert "Keep staging?" not in message.text
+        rows = message.extra["reply_markup"]["inline_keyboard"]
+        assert rows[0][0]["callback_data"] == "aq:opt:0:q1:req-o"
+    finally:
+        questions._ASK_QUESTION_FLOWS.pop("req-o", None)

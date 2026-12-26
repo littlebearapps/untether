@@ -14,10 +14,13 @@ from __future__ import annotations
 import html
 import re
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
+from ..background_status import escape_markdown
+from ..markdown import utf16_len, visible_controls
 from .registry import (
     _REQUEST_TO_INPUT,
     _REQUEST_TO_SESSION,
@@ -138,6 +141,7 @@ async def answer_ask_question(request_id: str, answer: str) -> bool:
     continues with that information. ``Decision.answer`` carries the raw
     answer for an engine that words its own reply.
     """
+    _note_answer_sent(request_id)
     _PENDING_ASK_REQUESTS.pop(request_id, None)
     deny_message = (
         f"The user answered your question via Telegram:\n\n"
@@ -161,6 +165,7 @@ async def answer_ask_question_with_options(request_id: str) -> bool:
 
     Approves the request with updatedInput containing the answers dict.
     """
+    _note_answer_sent(request_id)
     flow = _ASK_QUESTION_FLOWS.pop(request_id, None)
     _PENDING_ASK_REQUESTS.pop(request_id, None)
     if flow is None:
@@ -245,6 +250,68 @@ def get_ask_question_flow(
             continue
         return flow
     return None
+
+
+def typed_answer_target(
+    channel_id: int,
+    thread_filter: Callable[[int | None], bool] | None = None,
+    request_filter: Callable[[str], bool] | None = None,
+) -> str | None:
+    """The request a typed message answers: the one whose **Other** was tapped,
+    else the oldest one waiting (scoped as in :func:`get_pending_ask_request`)."""
+    scope = (channel_id, thread_filter, request_filter)
+    waiting = [
+        flow
+        for flow in _ASK_QUESTION_FLOWS.values()
+        if flow.awaiting_text
+        and flow.channel_id == channel_id
+        and _in_thread(flow.request_id, thread_filter)
+        and (request_filter is None or request_filter(flow.request_id))
+    ]
+    if waiting:
+        return waiting[0].request_id
+    if (pending := get_pending_ask_request(*scope)) is not None:
+        return pending[0]
+    flow = get_ask_question_flow(*scope)
+    return flow.request_id if flow is not None else None
+
+
+def await_typed_answer(flow: AskQuestionState) -> None:
+    """**Other** was tapped: the next typed message is for this question, not
+    for one whose Other was tapped earlier and left."""
+    thread = _REQUEST_TO_THREAD.get(flow.request_id)
+    for other in _ASK_QUESTION_FLOWS.values():
+        if (
+            other.channel_id == flow.channel_id
+            and _REQUEST_TO_THREAD.get(other.request_id) == thread
+        ):
+            other.awaiting_text = False
+    flow.awaiting_text = True
+
+
+# #1818: (when, channel, thread, request id) of the latest answers, so text
+# typed right after one isn't taken for another request's question.
+_ANSWERS_SENT: deque[tuple[float, int, int | None, str]] = deque(maxlen=32)
+
+
+def _note_answer_sent(request_id: str) -> None:
+    flow = _ASK_QUESTION_FLOWS.get(request_id)
+    pending = _PENDING_ASK_REQUESTS.get(request_id)
+    channel = flow.channel_id if flow is not None else pending and pending[0]
+    if channel is not None:
+        thread = _REQUEST_TO_THREAD.get(request_id)
+        _ANSWERS_SENT.append((time.monotonic(), channel, thread, request_id))
+
+
+def answers_sent_here(
+    channel_id: int, thread_filter: Callable[[int | None], bool] | None = None
+) -> list[tuple[str, float]]:
+    """``(request id, when)`` of the latest answers in this chat or topic."""
+    return [
+        (request_id, at)
+        for at, channel, thread, request_id in _ANSWERS_SENT
+        if channel == channel_id and (thread_filter is None or thread_filter(thread))
+    ]
 
 
 class AskTap(NamedTuple):
@@ -343,10 +410,27 @@ def option_label(opt: Any, index: int) -> str:
     return opt.get("label", f"Option {index + 1}")
 
 
+_LINE_START_RE = re.compile(r"(?m)^(?:([-+=])|(\d+)([.)]))")
+
+
+def _as_markdown(text: str) -> str:
+    """*text* so that Markdown shows it as written (#1816): a fence line or a
+    link definition would vanish from the card, and a list be renumbered."""
+    lines = []
+    # "\\://": the URL is linked once the escapes are gone, not with them in it.
+    for line in escape_markdown(text).replace("://", "\\://").split("\n"):
+        body = line.lstrip(" \t")
+        body = _LINE_START_RE.sub(
+            lambda m: f"\\{m[1]}" if m[1] else f"{m[2]}\\{m[3]}", body
+        )
+        # Not spaces: four of them would start a code block.
+        lines.append("\u00a0" * (len(line) - len(line.lstrip(" \t"))) + body)
+    return "\n".join(lines)
+
+
 def _question_card_units(text: str) -> int:
-    # Conservative for both the raw and HTML paths, including astral symbols.
-    escaped = html.escape(text, quote=False)
-    return len(escaped.encode("utf-16-le")) // 2
+    # Conservative for both the Markdown and HTML paths, astral symbols too.
+    return max(utf16_len(html.escape(text, quote=False)), utf16_len(_as_markdown(text)))
 
 
 def _clip_question_card(text: str, budget: int) -> str:
@@ -373,7 +457,7 @@ _CUT_NOTE_UNITS = 110
 def _question_parts(flow: AskQuestionState) -> tuple[str, str, bool]:
     """(prefix, text, whether the question itself had to be cut)."""
     q = flow.questions[flow.current_index]
-    text = str(q.get("question", ""))
+    text = visible_controls(str(q.get("question", "")))
     total = len(flow.questions)
     prefix = (
         f"❓ Question {flow.current_index + 1} of {total}: " if total > 1 else "❓ "
@@ -417,9 +501,9 @@ def format_question_message(
       (#713 — same class as the #199 fix in ``commands/auth.py``).
     * the default, ``escape_html=False`` — the caller stores the string as a
       progress action title (``advance_ask_action_model``, #709), which is
-      rendered via ``render_markdown`` where markdown-it (``html: False``)
-      already neutralises tags. Escaping here as well would double-escape and
-      show the user a literal ``&lt;svg&gt;``.
+      rendered via ``render_markdown``. It is escaped as Markdown, not HTML
+      (that would show a literal ``&lt;svg&gt;``), so that no part of the
+      question can disappear from the card (#1816).
 
     Only the agent's text is escaped; the bot-authored ``❓ Question N of M:``
     prefix contains no HTML-special characters. ``quote=False`` because
@@ -427,8 +511,11 @@ def format_question_message(
     surface a literal ``&quot;`` for a merely quoted question.
     """
     prefix, question_text, _cut = _question_parts(flow)
-    if escape_html:
-        question_text = html.escape(question_text, quote=False)
+    question_text = (
+        html.escape(question_text, quote=False)
+        if escape_html
+        else _as_markdown(question_text)
+    )
     return prefix + question_text
 
 

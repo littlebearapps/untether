@@ -4970,9 +4970,11 @@ class ProgressEdits:
                 match = action_state.action
         if match is None:
             return None
-        title = _ASK_TITLE_PREFIX_RE.sub(
-            "", _trim_line(redact_marked_up_secrets(match.title or ""), 400)
-        )
+        from .telegram.render import markdown_to_plain
+
+        # Sent as plain text; masked as sent, and before any cut.
+        title = redact_marked_up_secrets(markdown_to_plain(match.title or ""))
+        title = _ASK_TITLE_PREFIX_RE.sub("", _trim_line(title, 400))
         text = _trim_line(title, 80)
         if not text:
             question = str(match.detail.get("ask_question") or "")
@@ -5684,9 +5686,9 @@ class ProgressEdits:
                 name = first_line(title).partition(" - ")[2]
                 if name.startswith("tool: "):
                     name = escape_markdown(str(detail.get("tool_name") or ""))
-        # Masked as sent too: Markdown can hide a secret from the patterns.
-        name = markdown_to_plain(redact_marked_up_secrets(" ".join(name.split())))
-        name = redact_error_secrets(" ".join(name.split()))
+        # The mask reads the text as sent, before any cut.
+        name = " ".join(markdown_to_plain(name).split())
+        name = redact_marked_up_secrets(name)
         return f"{base}: {_trim_line(name, 100)}" if name.strip() else base
 
     async def _notify_moved_approval(

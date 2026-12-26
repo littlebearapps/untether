@@ -8,6 +8,7 @@ own tools onto those shapes before calling it.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from ..background_status import escape_markdown
@@ -16,6 +17,10 @@ from ..utils.error_display import redact_marked_up_secrets
 
 _MAX_PREVIEW_LINES = 8
 _MAX_LINE_LEN = 60
+
+
+# Characters a client may draw as a line break, or not at all.
+_CONTROL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 def _truncate(text: str, max_len: int) -> str:
@@ -29,7 +34,9 @@ def _fenced(lines: list[str], info: str = "diff") -> str:
     # ``- x`` list items (an added line shown as removed) and the lines ran
     # together. A fenced block keeps them verbatim; the fence outruns any
     # backtick run in the content so it can't close early.
-    body = visible_controls("\n".join(lines))
+    body = _CONTROL_RE.sub(
+        lambda m: f"\\u{ord(m[0]):04x}", visible_controls("\n".join(lines))
+    )
     fence = backtick_fence(body, minimum=3)
     return f"{fence}{info}\n{body}\n{fence}"
 
@@ -60,7 +67,8 @@ def format_command_preview(command: str, max_len: int = 1000) -> str:
 def format_unified_diff_preview(path: str, diff: str) -> str:
     """A unified diff (Codex's ``fileChange`` update, #963) as the same
     compact fenced preview: hunk headers dropped, 8 lines of 60 columns."""
-    lines = [line for line in diff.splitlines() if line]
+    # Not splitlines(): it also breaks on U+2028, a form feed or a lone CR.
+    lines = [line for line in diff.split("\n") if line]
     # #1825: past the first hunk header, "--- x" is a removed "-- x" line.
     hunk = next((n for n, line in enumerate(lines) if line.startswith("@@")), 0)
     lines = [

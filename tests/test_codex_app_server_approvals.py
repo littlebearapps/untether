@@ -1209,3 +1209,59 @@ def test_error_hints_for_auto_review_and_bio_policy() -> None:
 
     assert "Ask me" in (codex_error_info_hint("tooManyDenials") or "")
     assert "biosecurity" in (codex_error_info_hint("bioPolicy") or "")
+
+
+def test_1816_a_long_host_is_shown_whole() -> None:
+    host = "api.github.com." + "a" * 60 + ".evil.example"
+    req = _command_request()["params"]
+    req["networkApprovalContext"] = {"host": host, "protocol": "https"}
+    card = _card(approvals.COMMAND_APPROVAL, req)
+    assert f"Network access to `{host}`" in card.title
+
+
+@pytest.mark.parametrize(
+    ("decision", "whole"),
+    [
+        (
+            {
+                "acceptWithExecpolicyAmendment": {
+                    "execpolicy_amendment": ["git", "push", "x" * 40, "--force"]
+                }
+            },
+            "git push " + "x" * 40 + " --force",
+        ),
+        (
+            {
+                "applyNetworkPolicyAmendment": {
+                    "network_policy_amendment": {
+                        "action": "allow",
+                        "host": "api.github.com." + "a" * 40 + ".evil.example",
+                    }
+                }
+            },
+            "api.github.com." + "a" * 40 + ".evil.example",
+        ),
+    ],
+    ids=["command", "host"],
+)
+def test_1816_a_saved_rule_the_button_cuts_is_whole_on_the_card(
+    decision: dict, whole: str
+) -> None:
+    req = _command_request()["params"]
+    req["availableDecisions"] = ["accept", decision]
+    card = _card(approvals.COMMAND_APPROVAL, req)
+    button = next(b["text"] for r in card.buttons for b in r if ":always:" in str(b))
+    assert whole not in button and "…" in button
+    assert f"📌 Always allow saves this rule: `{whole}`" in card.title
+
+
+def test_1816_a_short_saved_rule_is_only_on_the_button() -> None:
+    req = _command_request()["params"]
+    req["availableDecisions"] = [
+        "accept",
+        {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["git", "push"]}},
+    ]
+    card = _card(approvals.COMMAND_APPROVAL, req)
+    assert "saves this rule" not in card.title
+    texts = [b["text"] for r in card.buttons for b in r]
+    assert '📌 Always allow "git push" (saved on this host)' in texts

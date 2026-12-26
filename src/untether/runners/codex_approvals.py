@@ -190,9 +190,9 @@ def _command_decisions(params: cas.CommandApprovalParams) -> list[Any]:
     return [*listed, "cancel"]
 
 
-def _always_label(decision: dict[str, Any]) -> str | None:
-    """Button text for an object decision, or None for one Untether doesn't
-    know (skipped, never rendered)."""
+def _always_rule(decision: dict[str, Any]) -> str | None:
+    """What an object decision saves (a command prefix or a host), or None for
+    one Untether doesn't know (skipped, never rendered)."""
     if "acceptWithExecpolicyAmendment" in decision:
         inner = decision["acceptWithExecpolicyAmendment"]
         prefix = inner.get("execpolicy_amendment") if isinstance(inner, dict) else None
@@ -201,7 +201,7 @@ def _always_label(decision: dict[str, Any]) -> str | None:
         text = " ".join(str(p) for p in prefix)
         if "\n" in text:
             return None  # the TUI never offers a multi-line prefix either
-        return f'📌 Always allow "{_short(redact_url_secrets(text), _PREFIX_MAX)}" (saved on this host)'
+        return redact_url_secrets(text)
     if "applyNetworkPolicyAmendment" in decision:
         inner = decision["applyNetworkPolicyAmendment"]
         rule = (
@@ -212,7 +212,7 @@ def _always_label(decision: dict[str, Any]) -> str | None:
         host = rule.get("host")
         if not isinstance(host, str) or not host:
             return None
-        return f'📌 Always allow "{_short(host, _PREFIX_MAX)}" (saved on this host)'
+        return host
     return None
 
 
@@ -418,7 +418,7 @@ def build_card(
         if params.network_approval_context is not None:
             host = str(net.get("host") or "?")
             protocol = net.get("protocol")
-            what = f"Network access to {_code(host)}" + (
+            what = f"Network access to {_code(host, 4000)}" + (
                 f" ({escape_markdown(str(protocol))})" if protocol else ""
             )
             label = _code(host)
@@ -432,8 +432,9 @@ def build_card(
         if summary and summary != command:
             body.append(f"Codex reads it as: {inline_code(_short(summary, 200))}")
         if params.cwd and params.network_approval_context is None:
-            body.append(f"in {_code(relativize_path(params.cwd), 200)}")
+            body.append(f"in {_code(relativize_path(params.cwd), 4000)}")
         decisions = {"deny": "decline"}  # D2: always offered
+        always_line = ""
         for raw in _command_decisions(params):
             if raw == "accept":
                 decisions["approve"] = "accept"
@@ -443,10 +444,17 @@ def build_card(
                 decisions["stop"] = "cancel"
             elif raw == "decline":
                 decisions["deny"] = "decline"
-            elif isinstance(raw, dict) and (text := _always_label(raw)) is not None:
+            elif isinstance(raw, dict) and (rule := _always_rule(raw)) is not None:
                 decisions["always"] = raw
-                labels["always"] = text
+                short = _short(rule, _PREFIX_MAX)
+                labels["always"] = f'📌 Always allow "{short}" (saved on this host)'
+                always_line = (
+                    f"📌 Always allow saves this rule: {_code(rule, 4000)}"
+                    if short != " ".join(rule.split())
+                    else ""
+                )
             # anything else (e.g. a future decision) is skipped, never shown
+        body.append(always_line)  # #1816: the whole rule when the button cuts it
         decisions.setdefault("approve", "accept")
     elif isinstance(params, cas.FileChangeApprovalParams):
         what = "Edit files"

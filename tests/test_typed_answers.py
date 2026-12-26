@@ -38,6 +38,7 @@ class _Responder:
     callback_prefix: str = "ia"
     written: bool = True
     calls: list[Decision] = field(default_factory=list)
+    asked: list[str] = field(default_factory=list)
 
     def is_alive(self, session_key: str) -> bool:
         return True
@@ -46,6 +47,7 @@ class _Responder:
         self, request_id: str, session_key: str, decision: Decision
     ) -> bool:
         self.calls.append(decision)
+        self.asked.append(request_id)
         return self.written
 
 
@@ -54,6 +56,7 @@ def responder() -> Iterator[_Responder]:
     made = _Responder()
     yield made
     registry.drop_session(f"codex:{SESSION}")
+    registry.drop_session(f"codex:{OTHER_SESSION}")
     questions._ASK_QUESTION_FLOWS.clear()
     questions._PENDING_ASK_REQUESTS.clear()
     questions._ANSWERED_ASK_FLOWS.clear()
@@ -61,22 +64,29 @@ def responder() -> Iterator[_Responder]:
     _ASK_ACTION_MODEL.clear()
 
 
-def _ask(responder: _Responder, *names: str) -> questions.AskQuestionState:
+def _ask(
+    responder: _Responder,
+    *names: str,
+    rid: str = RID,
+    session: str = SESSION,
+    thread: int | None = None,
+) -> questions.AskQuestionState:
     asked = [
         {"question": f"{n}?", "options": [{"label": f"{n}1"}, {"label": f"{n}2"}]}
         for n in names
     ]
     register(
-        RID,
-        session_key=f"codex:{SESSION}",
+        rid,
+        session_key=f"codex:{session}",
         responder=responder,  # type: ignore[arg-type]
         tool_name="request_user_input",
         tool_input={"questions": asked},
         kind="ask",
     )
-    flow = questions.AskQuestionState(request_id=RID, channel_id=123, questions=asked)
-    questions._ASK_QUESTION_FLOWS[RID] = flow
-    questions._PENDING_ASK_REQUESTS[RID] = (123, asked[0]["question"])
+    registry._REQUEST_TO_THREAD[rid] = thread
+    flow = questions.AskQuestionState(request_id=rid, channel_id=123, questions=asked)
+    questions._ASK_QUESTION_FLOWS[rid] = flow
+    questions._PENDING_ASK_REQUESTS[rid] = (123, asked[0]["question"])
     return flow
 
 
@@ -325,3 +335,173 @@ async def test_1827_the_card_names_the_session_when_the_registry_does_not(
         assert not asking_session_is(RID, SESSION)
     finally:
         del _KEYBOARD_ACTIONS[RID]
+
+
+# Two runs in one chat, each with a question open.
+RID2 = "cx_other"
+_TOPIC = {"chat_type": "supergroup", "is_forum": True, "thread_id": 11}
+
+
+def _open(rid: str) -> bool:
+    return (
+        rid in questions._PENDING_ASK_REQUESTS and rid in registry._REQUEST_TO_SESSION
+    )
+
+
+@pytest.mark.parametrize("where", [{}, _TOPIC], ids=["chat", "topic"])
+@pytest.mark.parametrize("count", [1, 2], ids=["one-question", "two-questions"])
+@pytest.mark.parametrize("tapped", [RID, RID2], ids=["first-card", "second-card"])
+async def test_1818_other_sends_the_text_to_its_own_request(
+    responder: _Responder, tapped: str, count: int, where: dict[str, Any]
+) -> None:
+    from tests.test_ask_user_question import _make_command_ctx
+
+    names = ("Tree", "Metal")[:count]
+    thread = where.get("thread_id")
+    flows = {
+        RID: _ask(responder, *names, thread=thread),
+        RID2: _ask(responder, *names, rid=RID2, session=OTHER_SESSION, thread=thread),
+    }
+    other = RID2 if tapped == RID else RID
+    # Other was tapped on the wrong card first, then on the right one.
+    for rid in (other, tapped):
+        await AskQuestionCommand().handle(
+            _make_command_ctx(f"other:q0:{rid}", channel_id=123)
+        )
+    await _drive(_runner(), _typed("Wool", 1, **where))
+    assert flows[tapped].answers == {"Tree?": "Wool"}
+    assert responder.asked == ([tapped] if count == 1 else [])
+    assert flows[other].answers == {} and flows[other].current_index == 0
+    assert _open(other)
+
+
+@pytest.mark.parametrize("where", [{}, _TOPIC], ids=["chat", "topic"])
+@pytest.mark.parametrize("first", [1, 2], ids=["one-question", "two-questions"])
+@pytest.mark.parametrize("second", [1, 2], ids=["then-one", "then-two"])
+async def test_1818_a_second_message_never_answers_another_request(
+    responder: _Responder, first: int, second: int, where: dict[str, Any]
+) -> None:
+    thread = where.get("thread_id")
+    one = _ask(responder, *("Tree", "Metal")[:first], thread=thread)
+    if first == 2:
+        one.current_index, one.shown_at = 1, 0.0
+    two = _ask(
+        responder,
+        *("Deploy", "Region")[:second],
+        rid=RID2,
+        session=OTHER_SESSION,
+        thread=thread,
+    )
+
+    def later() -> None:
+        assert responder.asked == [RID]
+        assert two.answers == {} and _open(RID2)
+        sent = [(at - 10, *rest) for at, *rest in questions._ANSWERS_SENT]
+        questions._ANSWERS_SENT.clear()
+        questions._ANSWERS_SENT.extend(sent)
+
+    runner = _runner()
+    transport = await _drive(
+        runner,
+        _typed("Elm", 1, **where),
+        _typed("or oak", 2, **where),
+        later,
+        _typed("yes", 3, **where),
+    )
+    assert sum("That's a new question" in t for t in _texts(transport)) == 1
+    assert runner.calls == []
+    # Once it can have been read, the second request takes its answer.
+    if second == 1:
+        assert responder.asked == [RID, RID2]
+        assert responder.calls[1].answer == "yes"
+    else:
+        assert two.answers == {"Deploy?": "yes"} and _open(RID2)
+
+
+async def test_1818_another_topics_answer_holds_nothing(responder: _Responder) -> None:
+    _ask(responder, "Tree", thread=11)
+    _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION, thread=22)
+    other_topic = {**_TOPIC, "thread_id": 22}
+    await _drive(_runner(), _typed("Elm", 1, **_TOPIC), _typed("yes", 2, **other_topic))
+    assert responder.asked == [RID, RID2]
+
+
+async def test_1818_the_oldest_question_is_answered_whatever_its_kind(
+    responder: _Responder,
+) -> None:
+    """An older question without options must not lose to a newer series."""
+    _ask(responder, "Name")
+    questions._ASK_QUESTION_FLOWS.clear()
+    newer = _ask(responder, "Tree", "Metal", rid=RID2, session=OTHER_SESSION)
+    await _drive(_runner(), _typed("Ann", 1))
+    assert responder.asked == [RID]
+    assert newer.answers == {} and _open(RID2)
+
+
+def test_1818_text_waits_until_the_card_has_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a busy group the card can show the answered question for seconds."""
+    from types import SimpleNamespace
+
+    from untether.telegram import tap_guard
+
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(tap_guard.time, "monotonic", lambda: clock.now)
+
+    def show(rid: str) -> None:
+        markup = {"inline_keyboard": [[{"callback_data": f"aq:opt:0:q0:{rid}"}]]}
+        tap_guard.note_buttons_sent(123, 5, markup)
+
+    show(RID)
+    clock.now += 60
+    assert not tap_guard.text_was_for_another(123, RID, [])
+    answered = [(RID, clock.now)]
+    clock.now += 5  # still question 1 on the phone
+    assert tap_guard.text_was_for_another(123, RID2, answered)
+    show(RID2)
+    clock.now += 1
+    assert tap_guard.text_was_for_another(123, RID2, answered)
+    clock.now += 1.5
+    assert not tap_guard.text_was_for_another(123, RID2, answered)
+    assert not tap_guard.text_was_for_another(123, RID, [(RID, clock.now)])
+
+
+async def test_1827_a_reply_to_a_live_card_without_a_resume_line(
+    responder: _Responder,
+) -> None:
+    """``show_resume_line = false``: the card is known by its message."""
+    import anyio
+
+    from untether.runners.mock import Wait
+
+    _ask(responder, "Tree")
+    release = anyio.Event()
+    runner = ScriptRunner(
+        [Wait(release), Return(answer="ok")],
+        engine="codex",
+        resume_value=OTHER_SESSION,
+    )
+    cfg, transport = _388_loop_cfg(runner, originator_only=False)
+    cfg.bot_id, cfg.show_resume_line = 999, False
+
+    async def poller(_cfg: Any) -> AsyncIterator[Any]:
+        yield _typed("/codex long job", 1)
+        with anyio.fail_after(10):
+            while not runner.calls:
+                await anyio.sleep(0.02)
+        await anyio.sleep(0.2)
+        card = transport.send_calls[0]["ref"].message_id
+        reply = {
+            "reply_to_message_id": card,
+            "reply_to_text": "working · codex · 5s",
+            "reply_to_sender_id": 999,
+            "reply_to_is_bot": True,
+        }
+        yield _typed("also run lint", 2, **reply)
+        await anyio.sleep(0.2)
+        release.set()
+
+    await run_main_loop(cfg, poller)
+    assert responder.calls == [] and _open(RID)
+    assert "also run lint" in runner.calls[-1][0]

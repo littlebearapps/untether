@@ -156,7 +156,7 @@ NEVER_S = 1_000_000.0
 GOLDEN_SHA256: dict[str, str] = {
     "approval_pending_across_result.json": "61029e8b7107ac59e25dd133b0188a56f5c26614711fb772da9b6c20ea0c2354",
     "approval_pending_across_result.jsonl": "cb679ff7082bf4677a39a9ded3fb4c752fbbdf18f4c1acadc87f2a23cdfcf201",
-    "ask_question_flows.json": "0e6ae3cf1cdfc99fc74b4e9bfca744d35e138b101f1b3a21511acd6ef79f42fa",
+    "ask_question_flows.json": "88b96ae0e16ace953aeabd6ed05c48ff847f6286692667928439cbba890011af",
     "ask_question_flows.jsonl": "0a1100f5fa35f8b7c22b7f6b9da6690d52576d53771d6bf18632a948accf5bcb",
     "auto_handled_requests.json": "3d9e36747b96c36e77ac3e1c4b07253a1ec4662220cd345fdae1ff3858d125b9",
     "auto_handled_requests.jsonl": "33d316117774e476785d8b039c68b912cdb0467ab49ad5bdde7f600904ac6894",
@@ -176,7 +176,7 @@ GOLDEN_SHA256: dict[str, str] = {
     "idle_close_no_tasks.jsonl": "518075134a3dac8b7750956f3675d23e6610e2a41004812eae1e1ba759ffe6d6",
     "live_followup_steer_resume.json": "fbcda785325e3e51526c16ead38feb315d1d008af7b842e7a4cf82ca5f903f96",
     "live_followup_steer_resume.jsonl": "594d499aa474e70da35d111fc66d16cbcf9f845664e383364f8bcaa0ebf8094c",
-    "originator_only.json": "7bd1215800a4af645d7c83de12d7d997fac3d7186aa4f9b99a086c54b61ea498",
+    "originator_only.json": "7678a41d76a2740d0de55848384b0cef440a2de671bd9c5aab5584db45979b19",
     "originator_only.jsonl": "60da4b0edc08d89b2ebc57f3ef1b089306b62db4eff56e77f8e1ae1605d71af5",
     "plan_approve_followup_cancel.json": "6b22f20063f29932260b3b0a31a65127f8eb0ca05eb5bd24833b9de04259376c",
     "plan_approve_followup_cancel.jsonl": "28d44a364010b367ebaad282c016c087d1fbc1468aefe7f3fd83d79b61d50610",
@@ -650,7 +650,7 @@ _PROCESS_STATE: tuple[tuple[Any, tuple[str, ...]], ...] = (
     ),
     (steer_mod, ("_NOTICED",)),
     (cancel_mod, ("_RECENT_CANCELS",)),
-    (tap_guard_mod, ("_RECENT_TAPS",)),
+    (tap_guard_mod, ("_RECENT_TAPS", "_CARDS")),
     (export_mod, ("_SESSION_HISTORY",)),
     (background_status_mod, ("_COUNT_SOURCES",)),
 )

@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from untether.events import EventFactory
-from untether.model import ActionEvent, ResumeToken
+from untether.markdown import MarkdownFormatter
+from untether.model import Action, ActionEvent, ResumeToken
+from untether.progress import ProgressTracker
 from untether.runners.claude import (
     _ACTIVE_RUNNERS,
     _ANSWERED_ASK_FLOWS,
@@ -32,6 +34,7 @@ from untether.runners.claude import (
     translate_claude_event,
 )
 from untether.schemas import claude as claude_schema
+from untether.telegram.render import markdown_to_plain
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -542,21 +545,16 @@ def test_format_question_message_html_escapes_ampersand() -> None:
     )
 
 
-def test_format_question_message_default_stays_raw() -> None:
-    """The default must NOT escape — it feeds the markdown/entities path.
-
-    ``advance_ask_action_model`` stores this string as the progress action
-    title, which is rendered via ``render_markdown`` (markdown-it with
-    ``html: False`` already neutralises tags). Escaping here too would
-    double-escape and show the user a literal ``&lt;svg&gt;``.
-    """
+def test_format_question_message_default_reads_as_written() -> None:
+    """The default feeds ``render_markdown`` as the progress action title: it
+    is escaped as Markdown, never as HTML (a literal ``&lt;svg&gt;``)."""
     flow = AskQuestionState(
         request_id="req-713",
         channel_id=CHAT_A,
         questions=[{"question": "Guard an inline `<svg>`?"}],
     )
-    assert "<svg>" in format_question_message(flow)
-    assert "&lt;" not in format_question_message(flow)
+    shown = markdown_to_plain(format_question_message(flow))
+    assert shown == "❓ Guard an inline `<svg>`?"
 
 
 def test_format_question_message_html_keeps_multi_question_prefix() -> None:
@@ -1562,7 +1560,8 @@ async def test_713_in_place_edit_escapes_but_model_title_stays_raw() -> None:
     assert "<svg>" not in sent.text
 
     # The progress model: raw, because it renders through markdown.
-    assert "<svg>" in tracker.snapshot().actions[0].action.title
+    title = tracker.snapshot().actions[0].action.title
+    assert "`<svg>`" in markdown_to_plain(title)
 
 
 @pytest.mark.anyio
@@ -1973,3 +1972,51 @@ def test_1816_a_question_too_long_for_a_card_has_no_option_buttons() -> None:
         assert (" END?" in text) == (offered == 2)
         assert ("Too long to show in full" in text) == (offered == 1)
         assert len(get_question_option_buttons(flow)) == offered
+
+
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        "```this-also-deletes-the-database\nlogs\n```",
+        "[warning]: https://this-will-drop-the-database",
+        "see [the docs](https://evil.example/drop)",
+        "Drop it\n===",
+        "use https://my_host.example/a_b?x=1_2&y=*z* or `https://b.example/_c_`",
+        "one\n---\ntwo",
+        "9. nine\n3. three",
+        "    indented\n\n    * code",
+        "<!-- hidden --> <b>bold</b> &amp; ~~gone~~",
+        "| a | b |\n|---|---|\n| c | d |",
+        "a *b* _c_ **d** `e` \\ f",
+    ],
+)
+def test_1816_no_part_of_a_question_disappears_from_the_card(hidden: str) -> None:
+    flow = _three_questions("req-md")
+    flow.questions[0]["question"] = f"Deploy?\n\n{hidden}\n\nEND"
+    tracker = ProgressTracker(engine="claude")
+    tracker.note_event(
+        ActionEvent(
+            engine="claude",
+            action=Action(
+                id="q",
+                kind="warning",
+                title=format_question_message(flow),
+                detail={"line_breaks": True, "inline_keyboard": {"buttons": [[]]}},
+            ),
+            phase="started",
+        )
+    )
+    parts = MarkdownFormatter().render_progress_parts(tracker.snapshot(), elapsed_s=0)
+    shown = markdown_to_plain(parts.body or "")
+    for word in hidden.split():
+        assert word in shown.split(), (word, shown)
+    assert shown.rstrip().endswith("END")
+
+
+def test_1816_invisible_characters_in_a_question_are_shown() -> None:
+    flow = _three_questions("req-cf")
+    flow.questions[0]["question"] = "Keep\u202eprod\u200b?"
+    for html in (True, False):
+        text = format_question_message(flow, escape_html=html)
+        assert "\u202e" not in text and "\u200b" not in text
+        assert "u202e" in text and "u200b" in text

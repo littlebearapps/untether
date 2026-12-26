@@ -184,6 +184,7 @@ class AskQuestionCommand:
         from ...interactive.questions import (
             ask_flow_for_callback,
             ask_tap_is_current,
+            await_typed_answer,
             note_question_shown,
             parse_ask_callback,
             record_ask_answer,
@@ -380,7 +381,7 @@ class AskQuestionCommand:
 
         elif action == "other":
             # "Other" clicked — switch to text input mode
-            flow.awaiting_text = True
+            await_typed_answer(flow)
             return CommandResult(
                 text="Type your answer as a reply...",
                 notify=False,

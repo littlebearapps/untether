@@ -61,7 +61,8 @@ def _claim_cancel(chat_id: int, message_id: int) -> bool:
 
 
 JUST_TAPPED_TOAST = (
-    "not cancelled: another button was just tapped. Tap cancel again to stop the run."
+    "not cancelled: another button was just tapped, or the buttons just changed."
+    " Tap cancel again to stop the run."
 )
 
 
