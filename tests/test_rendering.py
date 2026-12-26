@@ -1498,6 +1498,8 @@ def test_1692_non_alerts_left_alone(body: str) -> None:
         ("[__init__.py](https://x.org/a)", "__init__.py", []),
         ("__my_file__.txt", "__my_file__.txt", []),
         ("`__init__.py`", "__init__.py", []),
+        ("src/__tests__/app.test.js", "src/__tests__/app.test.js", []),
+        ("The __pycache__/ folder", "The __pycache__/ folder", []),
         # still bold
         ("__Done__. Next", "Done. Next", ["Done"]),
         ("__Yes__/__No__", "Yes/No", ["Yes", "No"]),

@@ -94,12 +94,13 @@ def _linkify_inline(state: StateInline, silent: bool) -> bool:
     return True
 
 
-# #1831: `pkg/__init__.py` in plain text is a file name, not bold "init".
-_DUNDER_FILE_RE = re.compile(r"__[^\W_]+(?:_[^\W_]+)*__(?=\.[a-z])")
+# #1831: `pkg/__init__.py` and `__tests__/a.js` in plain text are paths, not
+# bold "init" and "tests". `__Yes__/__No__` stays bold.
+_DUNDER_PATH_RE = re.compile(r"__[^\W_]+(?:_[^\W_]+)*__(?=\.[a-z]|/(?!__))")
 
 
-def _dunder_file(state: StateInline, silent: bool) -> bool:
-    match = _DUNDER_FILE_RE.match(state.src, state.pos)
+def _dunder_path(state: StateInline, silent: bool) -> bool:
+    match = _DUNDER_PATH_RE.match(state.src, state.pos)
     if match is None:
         return False
     if not silent:
@@ -120,7 +121,7 @@ else:
     _MD_RENDERER = MarkdownIt("commonmark", {"html": False})
 
 
-_MD_RENDERER.inline.ruler.before("emphasis", "dunder_file", _dunder_file)
+_MD_RENDERER.inline.ruler.before("emphasis", "dunder_path", _dunder_path)
 
 
 def _validate_link(url: str) -> bool:
