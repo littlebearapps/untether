@@ -828,7 +828,9 @@ def release(owner: str) -> None:
                 plan.claim_owner = None
 
 
-def resolve(request_id: str, decision: str) -> PendingPlan | None:
+def resolve(
+    request_id: str, decision: str, *, tapped_by: int | None = None
+) -> PendingPlan | None:
     """Record the decision; ``approve`` also arms the one-shot marker the
     resumed run picks up (its footer and ``📋 Plan (approved)`` header).
     ``discuss`` leaves the card answerable (the user may still approve)."""
@@ -839,7 +841,7 @@ def resolve(request_id: str, decision: str) -> PendingPlan | None:
         plan.status = decision
         plan.claim_owner = None
         plan.extra.pop("prior_status", None)
-        plan.extra["discussing"] = decision == "discuss"
+        plan.extra["discussed_by"] = tapped_by if decision == "discuss" else None
         if decision == "approve" and not plan.extra.get("outdated"):
             _APPROVED[plan.conversation_id] = plan
         return plan
@@ -895,8 +897,13 @@ def reply_plan(
     thread_filter: Callable[[int | None], bool] | None,
 ) -> PendingPlan | None:
     """#1829: the plan a message is about: the card it replies to, else (a
-    message that replies to nothing) the plan its sender just tapped Let's
-    discuss on, once. Its conversation need not be the chat's own."""
+    message that replies to nothing) the plan its own sender just tapped Let's
+    discuss on, once. Its conversation need not be the chat's own.
+
+    Only where the prompt goes, like a reply to the plan's final: it runs in
+    the chat's own mode and never answers the card."""
+    if reply_id is None and sender_id is None:
+        return None
     with _LOCK:
         _sweep(_now())
         plans = [p for p in _PENDING.values() if p.channel_id == channel_id]
@@ -907,11 +914,10 @@ def reply_plan(
         for plan in reversed(plans):
             if (
                 plan.status == "discuss"
-                and plan.extra.get("discussing")
-                and plan.originator in (None, sender_id)
+                and plan.extra.get("discussed_by") == sender_id
                 and (thread_filter is None or thread_filter(plan.thread_id))
             ):
-                plan.extra.pop("discussing")
+                plan.extra.pop("discussed_by")
                 return plan
     return None
 

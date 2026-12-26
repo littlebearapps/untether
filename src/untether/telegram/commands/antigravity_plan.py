@@ -282,7 +282,7 @@ class AntigravityPlanCommand:
             )
             return None
 
-        antigravity_plan.resolve(request_id, action)
+        antigravity_plan.resolve(request_id, action, tapped_by=ctx.message.sender_id)
         await self._edit_card(ctx, card_ref, plan, action)
         logger.info(
             "antigravity.plan.decision",

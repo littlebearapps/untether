@@ -32,7 +32,7 @@ from untether.runners.antigravity import AntigravityRunner, AntigravityStreamSta
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.schemas import antigravity as schema
 from untether.telegram.commands.antigravity_plan import AntigravityPlanCommand
-from untether.transport import RenderedMessage
+from untether.transport import MessageRef, RenderedMessage
 from untether.utils import antigravity_plan as plan_mod
 from untether.utils.paths import (
     reset_run_base_dir,
@@ -862,7 +862,7 @@ def _ctx(
     )
     return SimpleNamespace(
         args_text=f"{action}:{rid}",
-        message=SimpleNamespace(channel_id=channel, message_id=555, thread_id=None),
+        message=MessageRef(channel_id=channel, message_id=555, sender_id=99),
         callback_query_id=query,
         executor=executor or _Executor(),
         runtime=runtime,
@@ -1030,7 +1030,6 @@ async def test_bridge_edits_a_retired_card_it_posted() -> None:
         handle_message,
     )
     from untether.runners.mock import Return, ScriptRunner
-    from untether.transport import MessageRef
 
     usage = {REVIEW_CARD_KEY: {"id": "old1", "text": "card", "buttons": [[{}]]}}
     transport = FakeTransport()

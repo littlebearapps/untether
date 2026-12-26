@@ -8,6 +8,7 @@ pre-launch checks), then the approved run's own start.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -43,13 +44,16 @@ from untether.runner_bridge import ExecBridgeConfig
 from untether.runners import claude as claude_mod
 from untether.runners import codex_app_server as gate
 from untether.runners.mock import MockRunner
-from untether.runners.run_options import EngineRunOptions
+from untether.runners.run_options import EngineRunOptions, get_run_options
 from untether.telegram import arrival_order
 from untether.telegram.bridge import TelegramBridgeConfig
+from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
 from untether.telegram.chat_sessions import ChatSessionStore, resolve_sessions_path
 from untether.telegram.commands.antigravity_plan import AntigravityPlanCommand
+from untether.telegram.engine_overrides import EngineOverrides
 from untether.telegram.types import (
     TelegramCallbackQuery,
+    TelegramIncomingMessage,
     TelegramVoice,
 )
 from untether.transport import MessageRef
@@ -91,6 +95,7 @@ class PlanRunner(MockRunner):
         self.asked: list[str] = []  # in the pre-launch checks
         self.ran: list[str] = []  # reached the engine
         self.where: list[tuple[str | None, Path | None]] = []
+        self.modes: list[str | None] = []
         self.checks, self.turn = anyio.Event(), anyio.Event()
         self.checks.set()
         self.turn.set()
@@ -102,6 +107,8 @@ class PlanRunner(MockRunner):
         text = prompt.rsplit("\n", 1)[-1]
         self.asked.append(text)
         self.where.append((resume.value if resume else None, get_run_base_dir()))
+        options = get_run_options()
+        self.modes.append(options.permission_mode if options else None)
         await self.checks.wait()
         token = resume or ResumeToken(self.engine, "fresh")
         approved = text == PROMPTS[self.engine]
@@ -165,6 +172,7 @@ async def _drive(
     transport: FakeTransport | None = None,
     coalesce_s: float = 0.0,
     projects: ProjectsConfig | None = None,
+    **cfg_extra: Any,
 ) -> tuple[PlanRunner, FakeTransport]:
     state_path = tmp_path / "untether.toml"
     store = ChatSessionStore(resolve_sessions_path(state_path))
@@ -186,6 +194,7 @@ async def _drive(
         forward_coalesce_s=coalesce_s,
         media_group_debounce_s=0.0,
         session_mode="chat",
+        **cfg_extra,
     )
 
     async def poller(_cfg: TelegramBridgeConfig):
@@ -491,15 +500,126 @@ async def test_1829_other_messages_keep_their_own_route(tmp_path: Path) -> None:
     assert [conv for conv, _ in runner.where] == [CONV, CONV, CONV]
 
 
-async def test_1829_lets_discuss_belongs_to_the_sender_and_topic() -> None:
+async def test_1829_lets_discuss_belongs_to_the_tapper_and_topic() -> None:
     plan = _side_card("codex")
-    plan_mod.resolve(plan.request_id, "discuss")
+    plan_mod.resolve(plan.request_id, "discuss")  # nobody known: normal route
+    assert plan_mod.reply_plan(CHAT, None, CHAT, None) is None
+    assert plan_mod.reply_plan(CHAT, None, None, None) is None
+    plan_mod.resolve(plan.request_id, "discuss", tapped_by=CHAT)
     assert plan_mod.reply_plan(CHAT, None, 999, None) is None
     assert plan_mod.reply_plan(CHAT + 1, None, CHAT, None) is None
     assert plan_mod.reply_plan(CHAT, None, CHAT, lambda t: t == 7) is None
     assert plan_mod.reply_plan(CHAT, 11, CHAT, None) is None  # a reply elsewhere
     assert plan_mod.reply_plan(CHAT, None, CHAT, None) is plan
     assert plan_mod.reply_plan(CHAT, None, CHAT, None) is None  # once
+
+
+ANN, BOB = 501, 502
+LISTS: list[dict[str, Any]] = [
+    {},
+    {"approver_user_ids": (ANN,)},
+    {"approval_originator_only": True},
+]
+
+
+def _by(user: int, update: Any) -> Any:
+    extra = (
+        {"chat_type": "group"} if isinstance(update, TelegramIncomingMessage) else {}
+    )
+    return replace(update, sender_id=user, **extra)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("lists", LISTS, ids=["unset", "approvers", "originator"])
+async def test_1829_in_a_group_only_the_tapper_discusses(
+    tmp_path: Path, engine: str, lists: dict[str, Any]
+) -> None:
+    """Ann taps Let's discuss; Bob's next message is his own business."""
+    plan = _side_card(engine)
+    plan.originator = ANN
+
+    async def script(runner: PlanRunner, _t: FakeTransport):
+        yield _by(ANN, _tap(plan, "discuss"))
+        await _wait_for(lambda: plan.status == "discuss")
+        yield _by(BOB, _msg("something else", 11))
+        await _wait_for(lambda: len(runner.ran) == 1)
+        yield _by(ANN, _msg("use beta", 12))
+        await _wait_for(lambda: len(runner.ran) == 2)
+
+    runner, _ = await _drive(
+        tmp_path,
+        engine,
+        script,
+        projects=_two_projects(tmp_path),
+        allowed_user_ids=(ANN, BOB),
+        **lists,
+    )
+    assert runner.ran == ["something else", "use beta"]
+    bobs, anns = runner.where
+    assert bobs == (None, tmp_path / "main")  # his own (new) session
+    assert anns == ("side-conv", tmp_path / "side")
+
+
+async def test_1829_the_tapper_need_not_have_started_the_plan(tmp_path: Path) -> None:
+    """Without the lists anyone allowed may tap: the tap decides, not who
+    started the run."""
+    plan = _side_card("codex")
+    plan.originator = ANN
+
+    async def script(runner: PlanRunner, _t: FakeTransport):
+        yield _by(BOB, _tap(plan, "discuss"))
+        await _wait_for(lambda: plan.status == "discuss")
+        yield _by(ANN, _msg("mine", 11))
+        await _wait_for(lambda: len(runner.ran) == 1)
+        yield _by(BOB, _msg("use beta", 12))
+        await _wait_for(lambda: len(runner.ran) == 2)
+
+    runner, _ = await _drive(
+        tmp_path,
+        "codex",
+        script,
+        projects=_two_projects(tmp_path),
+        allowed_user_ids=(ANN, BOB),
+    )
+    assert [conv for conv, _ in runner.where] == [None, "side-conv"]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("lists", LISTS, ids=["unset", "approvers", "originator"])
+async def test_1829_a_reply_to_the_card_is_a_prompt_never_an_approval(
+    tmp_path: Path, engine: str, lists: dict[str, Any]
+) -> None:
+    """Bob, who may not answer the card, can prompt that conversation, as he
+    can by replying to the plan's final. Even the approve prompt, typed, runs
+    in the chat's own mode, and his taps stay refused."""
+    plan = _side_card(engine)
+    plan.originator = ANN
+    prefs = ChatPrefsStore(resolve_prefs_path(tmp_path / "untether.toml"))
+    await prefs.set_engine_override(
+        CHAT, engine, EngineOverrides(permission_mode="plan")
+    )
+
+    async def script(runner: PlanRunner, _t: FakeTransport):
+        if lists:
+            for n, action in enumerate(("approve", "deny", "discuss")):
+                yield _by(BOB, _tap(plan, action, n=n))
+            await anyio.sleep(0.1)
+            assert plan.status == "pending" and runner.asked == []
+        text = f"{PROMPTS[engine]} please"
+        yield _by(BOB, _msg(text, 11, reply_to_message_id=900))
+        await _wait_for(lambda: runner.ran)
+
+    runner, _ = await _drive(
+        tmp_path,
+        engine,
+        script,
+        projects=_two_projects(tmp_path),
+        allowed_user_ids=(ANN, BOB),
+        **lists,
+    )
+    assert runner.where == [("side-conv", tmp_path / "side")]
+    assert runner.modes == ["plan"]  # not the approved run's mode
+    assert plan.status != "approve" and plan_mod.take_approved("side-conv") is None
 
 
 async def test_1829_the_bridge_records_where_the_card_landed() -> None:
