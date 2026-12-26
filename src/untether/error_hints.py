@@ -323,7 +323,7 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "not supported when using codex with a chatgpt account",
         "That model isn't available when Codex signs in with a ChatGPT"
         " account. Pick another with /model, or `/model clear` for Codex's"
-        " default.",
+        " default (then `/new` if this session stays on the old model).",
     ),
     (
         "model_not_found",

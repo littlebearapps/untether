@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1068,6 +1070,107 @@ def test_1747_a_fresh_run_passes_no_model() -> None:
     finally:
         reset_run_base_dir(token)
     assert not any("model" in a for a in args)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cached", [True, False])
+async def test_1747_model_clear_gets_a_thread_off_an_unusable_model(
+    tmp_path: Path, cached: bool
+) -> None:
+    """A stand-in ``codex`` that keeps a thread's model like the real one: a
+    run without ``--model`` uses the saved one. A bogus model fails; after
+    ``/model clear`` the thread runs on the configured model. Before the
+    config is read it can't, so the hint also names `/new`."""
+    from tests.test_codex_reads import seed_catalogue
+    from untether.error_hints import get_error_hint
+    from untether.model import ResumeToken
+    from untether.runners import codex_reads
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    sid = "019b66fc-64c2-7a71-81cd-081c504cfeb2"
+    fake = tmp_path / "codex"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "sys.stdin.read()\n"
+        "saved = pathlib.Path(__file__).with_name('saved-model')\n"
+        "for arg in sys.argv:\n"
+        "    if arg.startswith('--model='):\n"
+        "        saved.write_text(arg[len('--model='):])\n"
+        "model = saved.read_text()\n"
+        f"print(json.dumps({{'type': 'thread.started', 'thread_id': '{sid}'}}))\n"
+        "print(json.dumps({'type': 'turn.started'}))\n"
+        "if 'bogus' in model:\n"
+        "    message = f\"The '{model}' model is not supported when using Codex\"\n"
+        "    message += ' with a ChatGPT account.'\n"
+        "    print(json.dumps({'type': 'turn.failed', 'error': {'message': message}}))\n"
+        "    sys.exit(1)\n"
+        "item = {'id': 'm', 'type': 'agent_message', 'text': model}\n"
+        "print(json.dumps({'type': 'item.completed', 'item': item}))\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1,"
+        " 'cached_input_tokens': 0, 'output_tokens': 1}}))\n"
+    )
+    fake.chmod(0o755)
+    runner = CodexRunner(codex_cmd=str(fake), extra_args=[])
+    if cached:
+        catalogue = seed_catalogue(str(tmp_path))
+        codex_reads._CATALOGUE.values[(str(fake), "0.179.0", str(tmp_path))] = (
+            time.monotonic(),
+            catalogue,
+        )
+
+    async def send(
+        model: str | None, resume: ResumeToken | None
+    ) -> tuple[CompletedEvent, str | None]:
+        with apply_run_options(EngineRunOptions(model=model)):
+            events = [e async for e in runner.run("hi", resume)]
+        shown = [(e.meta or {}).get("model") for e in events if hasattr(e, "meta")]
+        done = events[-1]
+        assert isinstance(done, CompletedEvent)
+        return done, shown[-1]
+
+    token = set_run_base_dir(tmp_path)
+    try:
+        failed, _ = await send("gpt-bogus", None)
+        after_clear, shown = await send(None, failed.resume)
+    finally:
+        reset_run_base_dir(token)
+    hint = get_error_hint(failed.error or "")
+    assert hint is not None and "/model clear" in hint and "/new" in hint
+    if cached:
+        assert (after_clear.ok, after_clear.answer) == (True, "gpt-6.1-sol")
+        assert shown == "gpt-6.1-sol"
+    else:
+        assert after_clear.ok is False and shown is None
+
+
+def test_1747_an_edited_codex_config_is_not_outvoted_by_the_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A thread started on the new configured model must not be moved back to
+    the one read before the edit: no model is passed or named until the read
+    is repeated."""
+    from tests.test_codex_reads import seed_catalogue
+    from untether.runners import codex_reads
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    config = tmp_path / "config.toml"
+    config.write_text('model = "gpt-6.1-sol"\n')
+    os.utime(config, (time.time() - 60, time.time() - 60))
+    runner = CodexRunner(codex_cmd="codex", extra_args=[])
+    seed_catalogue("/proj")
+    args, _ = _resumed(runner, cwd="/proj")
+    assert "--model=gpt-6.1-sol" in args
+
+    key = ("codex", "0.171.0", "/proj")
+    at, catalogue = codex_reads._CATALOGUE.values[key]
+    codex_reads._CATALOGUE.values[key] = (at - 120, catalogue)
+    args, shown = _resumed(runner, cwd="/proj")
+    assert not any("model" in a for a in args)
+    assert shown == [None]
+    # The next run's warm-up therefore reads the config again.
+    assert codex_reads.peek_catalogue("codex", "/proj") is None
 
 
 def test_codex_mini_latest_is_gone() -> None:

@@ -18,12 +18,14 @@ the cache records the auth kind and plan only.
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -736,11 +738,25 @@ async def get_catalogue(
     return catalogue
 
 
+def _since_config_edit() -> float:
+    """#1747: seconds since the user's Codex config was last edited, capped at
+    the cache's lifetime. An older read must not choose a run's model.
+    shortcut: a project's own .codex/config.toml isn't checked; include it if
+    a model set there is reported as slow to apply."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        age = time.time() - (home / "config.toml").stat().st_mtime
+    except OSError:
+        return CATALOGUE_TTL_S
+    return min(age, CATALOGUE_TTL_S) if age > 0 else CATALOGUE_TTL_S
+
+
 def peek_catalogue(cmd: str, cwd: str | None = None) -> CodexCatalogue | None:
-    """The cached catalogue for *cwd* (None: the freshest for any cwd)."""
+    """The cached catalogue for *cwd*, if read since the user's config was
+    last edited (None: the freshest for any cwd)."""
     hit = _CATALOGUE.peek(
         lambda key: key[0] == cmd and (cwd is None or key[2] == cwd),
-        CATALOGUE_TTL_S,
+        CATALOGUE_TTL_S if cwd is None else _since_config_edit(),
     )
     return hit[0] if hit else None
 
@@ -795,7 +811,7 @@ def maybe_warm_up(runner: CodexRunner, cwd: str | None) -> None:
         _LAST_WARM[key] = now
 
     async def warm() -> None:
-        reads = [get_catalogue(runner, cwd)]
+        reads = [get_catalogue(runner, cwd, max_age_s=_since_config_edit())]
         if not within_hour:
             reads.append(get_usage(runner))
         for read in reads:

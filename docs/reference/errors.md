@@ -103,7 +103,7 @@ Every Antigravity model or effort rejection starts with `invalid model selection
 | `" effort (available:` / `invalid --effort` / `conflicts with --effort` | That effort level isn't available for this Antigravity model — pick another in /config → Effort, or use a model id without an effort suffix. | Antigravity |
 | `invalid model selection` | Antigravity doesn't recognise that model. Run `agy models` on the host for the list, or `/model clear`. | Antigravity |
 | `not found. use --list-models` | Pi doesn't recognise that model. Run `pi --list-models` on the host for the list, or `/model clear`. | Pi |
-| `not supported when using codex with a chatgpt account` | That model isn't available on a ChatGPT sign-in. Pick another with /model, or `/model clear`. | Codex |
+| `not supported when using codex with a chatgpt account` | That model isn't available on a ChatGPT sign-in. Pick another with /model, or `/model clear` (then `/new` if the session stays on the old model). | Codex |
 | `model_not_found` | Model not available. Check the model name in `/config`. | All |
 | `invalid_model` | Model not available. Check the model name in `/config`. | All |
 | `model not available` | Model not available. Check the model name in `/config`. | All |
