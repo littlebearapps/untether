@@ -138,6 +138,8 @@ Each request can be answered once. A second tap (yours or someone else's in a gr
 
 Once you answer, the message can shrink to just its **cancel** button, right where Approve was. So for 2 seconds after you tap an approval, question or plan button, and again for 2 seconds once those buttons have gone, a tap on cancel on that same message doesn't stop the run; a popup says so. In a busy group the buttons can take a few seconds to go. The same goes for the run's progress message when you tap a button under its plan outline. Tap cancel again if you meant it. A typed `/cancel` always works at once ([#1738](https://github.com/littlebearapps/untether/issues/1738)).
 
+The same 2 seconds protect the next request. When several are waiting, or a question card has more than one question, the buttons move on as soon as you answer, so a quick second tap could answer something you haven't read. That tap does nothing except show *That's a new request: check it, then tap again* ([#1833](https://github.com/littlebearapps/untether/issues/1833)).
+
 Buttons only work in the chat they were posted in: a forged approval sent from another chat reads as expired and changes nothing ([#388](https://github.com/littlebearapps/untether/issues/388)).
 
 An unanswered request waits for you: Claude Code has no deadline on it, and Untether no longer denies it after 5 minutes ([#844](https://github.com/littlebearapps/untether/issues/844)). You get reminders while it waits, and the session closes at its 4-hour cap.

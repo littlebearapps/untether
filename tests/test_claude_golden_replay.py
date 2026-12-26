@@ -981,6 +981,8 @@ class _Replay:
         kind = line["_do"]
         token = ResumeToken(engine="claude", value=line.get("session", self.session))
         if kind == "tap":
+            # Taps in a script are deliberate, not a double tap (#1833).
+            tap_guard_mod._RECENT_TAPS.clear()
             data = line["data"]
             message_id = line.get("message_id")
             if message_id is None:

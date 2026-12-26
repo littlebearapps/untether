@@ -18,7 +18,7 @@ from ...transport import MessageRef, RenderedMessage, SendOptions
 from ...utils.error_display import user_safe_error
 from ..chat_prefs import ChatPrefsNotSaved
 from ..files import split_command_args
-from ..tap_guard import note_card_tapped
+from ..tap_guard import NEW_REQUEST_TOAST, new_request_tapped, note_card_tapped
 from ..types import TelegramCallbackQuery, TelegramIncomingMessage
 from .executor import _TelegramCommandExecutor
 
@@ -554,6 +554,19 @@ async def _dispatch_callback(
             return
 
     if command_id in APPROVER_COMMAND_IDS:
+        if new_request_tapped(msg.chat_id, msg.message_id, msg.data):
+            # #1833 / #1817: nobody can have read what this would answer.
+            logger.info(
+                "callback.new_request_held",
+                chat_id=msg.chat_id,
+                message_id=msg.message_id,
+                command=command_id,
+            )
+            if callback_query_id is not None:
+                await cfg.bot.answer_callback_query(
+                    callback_query_id, text=NEW_REQUEST_TOAST
+                )
+            return
         # #1738: every approval, question and plan button, on every engine,
         # whatever the tap turns out to do. Before the first await, so the
         # next tap can't get in ahead of it.

@@ -361,7 +361,7 @@ class TelegramClient:
                 message_id=message_id,
             )
             if deleted:
-                note_buttons_sent(chat_id, message_id, None)  # #1738
+                note_buttons_sent(chat_id, message_id, None, deleted=True)  # #1738
             return deleted
 
         return bool(
