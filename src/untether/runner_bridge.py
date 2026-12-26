@@ -6713,6 +6713,17 @@ async def run_runner_with_cancel(
                         with anyio.move_on_after(1):
                             await live.close(task.resume.value, "cancel")
                         signal_pid_group(stream_handle.pid, _signal.SIGTERM)
+                    elif (
+                        edits.stream is not None
+                        and edits.stream.starts_own_turns
+                        and not edits.stream.stdout_eof
+                        and stream_handle.pid is not None
+                    ):
+                        # #1746: Codex exec may be on a goal's next turn, or
+                        # about to start it, before its lines get here.
+                        from .utils.subprocess import signal_pid_group
+
+                        signal_pid_group(stream_handle.pid, _signal.SIGTERM)
                     with anyio.move_on_after(_EARLY_DELIVERY_TIMEOUT_S):
                         await delivered.wait()
 

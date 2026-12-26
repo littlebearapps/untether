@@ -652,7 +652,8 @@ def seed_catalogue(cwd: str | None = "/proj") -> reads.CodexCatalogue:
     import time
 
     catalogue = fixture_catalogue()
-    reads._CATALOGUE.values[("codex", "0.171.0", cwd)] = (time.monotonic(), catalogue)
+    key = ("codex", "0.171.0", cwd, reads._config_stamp())
+    reads._CATALOGUE.values[key] = (time.monotonic(), catalogue)
     return catalogue
 
 

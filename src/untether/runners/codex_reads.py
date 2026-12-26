@@ -733,7 +733,7 @@ async def get_catalogue(
 
     try:
         catalogue, _ = await _CATALOGUE.get(
-            (cmd, version, cwd), fetch, max_age_s=max_age_s
+            (cmd, version, cwd, _config_stamp()), fetch, max_age_s=max_age_s
         )
     except CodexReadError as exc:
         logger.warning("codex.reads.catalogue_failed", kind=exc.kind, code=exc.code)
@@ -741,25 +741,26 @@ async def get_catalogue(
     return catalogue
 
 
-def _since_config_edit() -> float:
-    """#1747: seconds since the user's Codex config was last edited, capped at
-    the cache's lifetime. An older read must not choose a run's model.
+def _config_stamp() -> int | None:
+    """#1747: which version of the user's Codex config is on disk (None: no
+    file). Part of the cache key, so a read made before an edit, or before the
+    file was removed or put back, never chooses a run's model.
     shortcut: a project's own .codex/config.toml isn't checked; include it if
     a model set there is reported as slow to apply."""
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     try:
-        age = time.time() - (home / "config.toml").stat().st_mtime
+        return (home / "config.toml").stat().st_mtime_ns
     except OSError:
-        return CATALOGUE_TTL_S
-    return min(age, CATALOGUE_TTL_S) if age > 0 else CATALOGUE_TTL_S
+        return None
 
 
 def peek_catalogue(cmd: str, cwd: str | None = None) -> CodexCatalogue | None:
-    """The cached catalogue for *cwd*, if read since the user's config was
-    last edited (None: the freshest for any cwd)."""
+    """The cached catalogue for *cwd* and the user's config as it is now
+    (None: the freshest for any cwd and config)."""
+    stamp = _config_stamp()
     hit = _CATALOGUE.peek(
-        lambda key: key[0] == cmd and (cwd is None or key[2] == cwd),
-        CATALOGUE_TTL_S if cwd is None else _since_config_edit(),
+        lambda key: key[0] == cmd and (cwd is None or key[2:] == (cwd, stamp)),
+        CATALOGUE_TTL_S,
     )
     return hit[0] if hit else None
 
@@ -814,7 +815,7 @@ def maybe_warm_up(runner: CodexRunner, cwd: str | None) -> None:
         _LAST_WARM[key] = now
 
     async def warm() -> None:
-        reads = [get_catalogue(runner, cwd, max_age_s=_since_config_edit())]
+        reads = [get_catalogue(runner, cwd)]
         if not within_hour:
             reads.append(get_usage(runner))
         for read in reads:
@@ -842,7 +843,7 @@ async def ensure_effective_model(runner: CodexRunner, cwd: str) -> None:
 
     async def read() -> None:
         try:
-            await get_catalogue(runner, cwd, max_age_s=_since_config_edit())
+            await get_catalogue(runner, cwd)
         except CodexReadError:
             pass  # logged by the cache, which then waits before the next try
         except Exception as exc:  # noqa: BLE001 — the run goes ahead without it
