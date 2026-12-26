@@ -598,3 +598,16 @@ async def test_1817_a_reposted_question_card_shows_the_current_question() -> Non
         assert rows[0][0]["callback_data"] == "aq:opt:0:q1:req-o"
     finally:
         questions._ASK_QUESTION_FLOWS.pop("req-o", None)
+
+
+@pytest.mark.anyio
+async def test_1816_a_standalone_question_reads_as_written() -> None:
+    surface, transport, _ = _surface()
+    text = "❓ Deploy?\n```and-drop-the-database\n```\nsee [docs](https://evil.example)"
+    action = _action("r-q", title=text, reason=None)
+    action.detail["literal_title"] = True
+    assert surface.offer(action)
+    await surface.flush()
+    shown = transport.send_calls[-1]["message"].text
+    assert "```and-drop-the-database" in shown
+    assert "[docs](https://evil.example)" in shown

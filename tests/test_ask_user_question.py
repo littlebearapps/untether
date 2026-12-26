@@ -546,15 +546,14 @@ def test_format_question_message_html_escapes_ampersand() -> None:
 
 
 def test_format_question_message_default_reads_as_written() -> None:
-    """The default feeds ``render_markdown`` as the progress action title: it
-    is escaped as Markdown, never as HTML (a literal ``&lt;svg&gt;``)."""
+    """The default is the progress action title: the agent's own text, so every
+    redactor reads it as it is; the card escapes it when it's drawn (#1816)."""
     flow = AskQuestionState(
         request_id="req-713",
         channel_id=CHAT_A,
         questions=[{"question": "Guard an inline `<svg>`?"}],
     )
-    shown = markdown_to_plain(format_question_message(flow))
-    assert shown == "❓ Guard an inline `<svg>`?"
+    assert format_question_message(flow) == "❓ Guard an inline `<svg>`?"
 
 
 def test_format_question_message_html_keeps_multi_question_prefix() -> None:
@@ -1561,7 +1560,7 @@ async def test_713_in_place_edit_escapes_but_model_title_stays_raw() -> None:
 
     # The progress model: raw, because it renders through markdown.
     title = tracker.snapshot().actions[0].action.title
-    assert "`<svg>`" in markdown_to_plain(title)
+    assert "`<svg>`" in title
 
 
 @pytest.mark.anyio
@@ -2001,7 +2000,11 @@ def test_1816_no_part_of_a_question_disappears_from_the_card(hidden: str) -> Non
                 id="q",
                 kind="warning",
                 title=format_question_message(flow),
-                detail={"line_breaks": True, "inline_keyboard": {"buttons": [[]]}},
+                detail={
+                    "line_breaks": True,
+                    "literal_title": True,
+                    "inline_keyboard": {"buttons": [[]]},
+                },
             ),
             phase="started",
         )

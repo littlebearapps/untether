@@ -20,8 +20,12 @@ from untether.interactive.questions import (
     get_question_option_buttons,
 )
 from untether.markdown import ANSWERING_MARK, MarkdownFormatter
-from untether.model import Action, ActionEvent
-from untether.progress import ProgressTracker, keyboard_action
+from untether.model import Action, ActionEvent, ResumeToken
+from untether.progress import (
+    ProgressTracker,
+    close_open_actions,
+    keyboard_action,
+)
 from untether.runners.claude import translate_claude_event
 from untether.runners.codex_approvals import COMMAND_APPROVAL, build_card
 from untether.schemas import codex_app_server as cas
@@ -113,6 +117,9 @@ def _question(rid: str, text: str = LONG_QUESTION) -> ActionEvent:
         format_question_message(flow),
         get_question_option_buttons(flow),
         ask_flow=True,
+        ask_question=text,
+        literal_title=True,
+        line_breaks=True,
     )
 
 
@@ -377,3 +384,51 @@ def test_1816_a_split_key_is_never_half_masked(text: str) -> None:
     for shown in (_push(question), plain_reason(f"blocked: {text} end")):
         assert "[secret]" in shown
         assert "a1B" not in shown and _VALUE not in shown
+
+
+_GHP = "ghp_" + "a1B2c3D4e5" * 4
+_IN_A_QUESTION = [
+    (f"Rotate {_GHP} now?", _GHP[4:20]),
+    ("Is GROQ_API_KEY=gskfake12345 the old one?", "gskfake12345"),
+    ("Open https://host.example/cb?code=abc123xyz now?", "abc123xyz"),
+]
+
+
+@pytest.mark.parametrize(("text", "secret"), _IN_A_QUESTION)
+def test_1816_a_question_is_masked_wherever_its_title_goes(
+    text: str, secret: str
+) -> None:
+    """The title keeps the agent's own text: escaped for the card, the patterns
+    would no longer know ``GROQ\\_API\\_KEY=``."""
+    from untether import runner_bridge as rb
+    from untether.telegram.commands import export
+    from untether.telegram.render import markdown_to_plain
+
+    event = _question("r1", text)
+    resume = ResumeToken(engine="codex", value="s-1816")
+    export._SESSION_HISTORY.clear()
+    rb._record_export_event(event, resume, channel_id=1)
+    ((_, events, _),) = export._SESSION_HISTORY.values()
+    usage = None
+    sinks = {
+        "export md": export._format_export_markdown("s-1816", events, usage),
+        "export json": export._format_export_json("s-1816", events, usage),
+    }
+    export._SESSION_HISTORY.clear()
+
+    tracker = ProgressTracker(engine="codex")
+    tracker.note_event(event)
+    edits = object.__new__(rb.ProgressEdits)
+    edits.tracker = tracker
+    sinks["last action"] = edits._last_action_display() or ""
+    sinks["reminder"] = edits._ask_question_text("r1") or ""
+    sinks["push"] = _push(event, "codex")
+    formatter = MarkdownFormatter()
+    done = close_open_actions(tracker.snapshot())
+    parts = formatter.render_progress_parts(done, elapsed_s=0)
+    sinks["finished row"] = markdown_to_plain(parts.body or "")
+    for name, shown in sinks.items():
+        assert secret not in shown, name
+        assert "[secret]" in shown or "[REDACTED]" in shown, name
+    # The waiting card itself shows the question as it is (#1774).
+    assert text in _render([event]).text

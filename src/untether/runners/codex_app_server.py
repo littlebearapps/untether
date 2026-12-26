@@ -1785,6 +1785,7 @@ class CodexAppServerRunner(CodexRunner):
                     "tool_name": "ask_question",
                     "ask_question": questions[0]["question"],
                     "ask_flow": True,
+                    "literal_title": True,
                     "line_breaks": True,
                     "inline_keyboard": {"buttons": get_question_option_buttons(flow)},
                 },
