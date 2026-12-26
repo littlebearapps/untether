@@ -1484,3 +1484,34 @@ def test_1692_non_alerts_left_alone(body: str) -> None:
     text, _ = render_markdown(body)
 
     assert "[!" in text
+
+
+@pytest.mark.parametrize(
+    ("md", "text", "bold"),
+    [
+        (
+            "Made pkg/__init__.py and tests/__main__.py.",
+            "Made pkg/__init__.py and tests/__main__.py.",
+            [],
+        ),
+        ("**pkg/__init__.py** done", "pkg/__init__.py done", ["pkg/__init__.py"]),
+        ("[__init__.py](https://x.org/a)", "__init__.py", []),
+        ("__my_file__.txt", "__my_file__.txt", []),
+        ("`__init__.py`", "__init__.py", []),
+        ("src/__tests__/app.test.js", "src/__tests__/app.test.js", []),
+        ("The __pycache__/ folder", "The __pycache__/ folder", []),
+        # still bold
+        ("__Done__. Next", "Done. Next", ["Done"]),
+        ("__Yes__/__No__", "Yes/No", ["Yes", "No"]),
+    ],
+)
+def test_dunder_file_names_keep_their_underscores_1831(
+    md: str, text: str, bold: list[str]
+) -> None:
+    rendered, entities = render_markdown(md)
+    assert rendered == text
+    assert [
+        rendered[e["offset"] : e["offset"] + e["length"]]
+        for e in entities
+        if e["type"] == "bold"
+    ] == bold

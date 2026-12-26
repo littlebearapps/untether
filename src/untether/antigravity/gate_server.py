@@ -536,6 +536,7 @@ class GateRun:
         # agy ended its turn and is waiting for background work (``Stop`` with
         # ``fullyIdle: false``), until its next model call (#1723).
         self.stop_not_idle: bool | None = None
+        self.last_hook_at = 0.0  # monotonic; agy's last accepted hook
         self._tool_requests: set[tuple[str, int]] = set()
         self._tool_steps: dict[int, tuple[float, str]] = {}
         self._card_times: deque[float] = deque()
@@ -866,6 +867,7 @@ class GateRun:
                     "antigravity.gate.peer_refused", run=self.key, why=problem
                 )
                 return
+            self.last_hook_at = time.monotonic()
             if event == "PreInvocation":
                 out: dict[str, Any] | None = self._on_pre_invocation(payload)
             elif event == "Stop":
@@ -1214,6 +1216,7 @@ class GateRun:
                     "tool_name": tool,
                     "inline_keyboard": {"buttons": buttons},
                     "line_breaks": True,  # #1080: one card line per line
+                    "wait_s": self.wait_s,  # #1831: for the reminder
                 },
             )
         )
@@ -1403,6 +1406,7 @@ class GateRun:
                     "literal_title": True,
                     "line_breaks": True,
                     "inline_keyboard": {"buttons": get_question_option_buttons(flow)},
+                    "wait_s": self.wait_s,  # #1831
                 },
             )
         )

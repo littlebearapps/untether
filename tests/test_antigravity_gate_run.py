@@ -575,6 +575,7 @@ async def test_ask_me_run_end_to_end_allow_and_deny(
                         and evt.action.detail.get("request_type") == "PreToolUse"
                     ):
                         cards.append(evt)
+                        assert evt.action.detail["wait_s"] > 0  # #1831
                         approved = "echo allowme" in evt.action.title
                         tg.start_soon(
                             respond,

@@ -985,17 +985,17 @@ async def test_version_guard_fails_open_on_garbage(
 async def test_version_guard_quiet_on_probed_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#1091, #1156, #1160, #1209, #1254, #1272, #977, #1742: the drift suite was
-    re-run on agy 1.6.2, so neither a 1.6.2 run nor an older one logs
+    """#1091, #1156, #1160, #1209, #1254, #1272, #977, #1742, #1769: the drift suite was
+    re-run on agy 1.6.4, so neither a 1.6.4 run nor an older one logs
     ``newer_than_probed`` on every message."""
-    for version in ("1.3.5", "1.4.10", "1.5.12", "1.5.18", "1.6.2"):
+    for version in ("1.3.5", "1.4.10", "1.5.12", "1.5.18", "1.6.3", "1.6.4"):
         monkeypatch.setattr(agy, "agy_cli_version", lambda cmd, v=version: v)
         with structlog.testing.capture_logs() as logs:
             assert await _runner()._unsupported_version_event(None) is None
         assert not any(
             e["event"] == "antigravity.version.newer_than_probed" for e in logs
         ), version
-    for version in ("1.6.3", "1.7.0"):
+    for version in ("1.6.5", "1.7.0"):
         monkeypatch.setattr(agy, "agy_cli_version", lambda cmd, v=version: v)
         with structlog.testing.capture_logs() as logs:
             assert await _runner()._unsupported_version_event(None) is None

@@ -353,6 +353,23 @@ async def test_run_refused_without_project(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["cron", "webhook"])
+async def test_trigger_without_project_is_told_to_set_one_1786(
+    kind: str, record: Path
+) -> None:
+    """The chat may well have a project: a trigger never uses it."""
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    with apply_run_options(EngineRunOptions(unattended_trigger=f"{kind}:nightly")):
+        (done,) = await _run()
+    assert isinstance(done, CompletedEvent) and done.ok is False
+    assert f'Add project = "…" to this {kind}' in (done.error or "")
+    assert "/ctx" not in (done.error or "")
+    assert done.usage == {PRESPAWN_BLOCKED_KEY: "no_project"}
+    assert not record.exists()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("where", ["home", "root", "service_cwd"])
 async def test_run_refused_in_home_root_or_service_cwd(
     where: str, record: Path, monkeypatch: pytest.MonkeyPatch

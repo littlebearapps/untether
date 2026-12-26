@@ -123,7 +123,7 @@ and no run is started ([#758](https://github.com/littlebearapps/untether/issues/
 |-----|------|---------|-------|
 | `id` | string | (required) | Unique identifier for this webhook. |
 | `path` | string | (required) | URL path the server listens on (e.g. `/hooks/slack-alerts`). Must start with `/`, contain only letters, digits, `/`, `_`, `.` and `-`, and not be `/health` (reserved). |
-| `project` | string\|null | `null` | Project alias. Sets the working directory for the run. |
+| `project` | string\|null | `null` | Project alias. Sets the working directory for the run; the chat's own project isn't used. Antigravity needs it: without one, every run is refused ([#1786](https://github.com/littlebearapps/untether/issues/1786)). |
 | `engine` | string\|null | `null` | Engine override (e.g. `"claude"`, `"codex"`). If unset: the `project`'s `default_engine` when a project is set, otherwise the global `default_engine` (before 0.36.0 a project trigger with no `engine` ran on the global default — [#862](https://github.com/littlebearapps/untether/issues/862)). |
 | `chat_id` | int\|null | `null` | Telegram chat to post in. Falls back to the transport's default `chat_id` — even when `project` is set; a project's bound chat is not used ([Chat routing](#chat-routing)). |
 | `auth` | string | `"bearer"` | Auth mode: `"bearer"`, `"hmac-sha256"`, `"hmac-sha1"`, or `"none"`. |
@@ -185,7 +185,7 @@ options (`permission_mode`, `model`, `reasoning`, `allowed_tools`, `env`,
 |-----|------|---------|-------|
 | `id` | string | (required) | Unique identifier for this cron. |
 | `schedule` | string | (required) | 5-field cron expression (see [Cron expressions](#cron-expressions)). |
-| `project` | string\|null | `null` | Project alias. Sets the working directory for the run. |
+| `project` | string\|null | `null` | Project alias. Sets the working directory for the run; the chat's own project isn't used. Antigravity needs it: without one, every run is refused ([#1786](https://github.com/littlebearapps/untether/issues/1786)). |
 | `engine` | string\|null | `null` | Engine override. If unset: the `project`'s `default_engine` when a project is set, otherwise the global `default_engine` ([#862](https://github.com/littlebearapps/untether/issues/862)). |
 | `chat_id` | int\|null | `null` | Telegram chat to post in. Falls back to the transport's default `chat_id` — even when `project` is set; a project's bound chat is not used ([Chat routing](#chat-routing)). |
 | `prompt` | string\|null | (required if no `prompt_template`) | Static prompt sent to the engine. |
@@ -501,7 +501,8 @@ and that chat's permission mode the way a run does, and logs each finding once:
 | Event | When |
 |---|---|
 | `trigger.cron.inherits_bypass` | a cron with no `permission_mode` inherits Claude's `bypassPermissions` (`outcome=runs_with_bypass`) or Antigravity's `full` (`outcome=runs_as_workspace`) from the chat (`origin=chat`) or `untether.toml` (`origin=engine_config`); also any Claude cron while `dangerously_skip_permissions = true` (`origin=dangerously_skip_permissions`). Spent `run_once` crons are skipped |
-| `trigger.webhook.no_project` | an `agent_run` webhook with no `project` (it runs in Untether's own working directory) |
+| `trigger.cron.no_project` | an Antigravity cron with no `project`: every run is refused ([#1786](https://github.com/littlebearapps/untether/issues/1786)) |
+| `trigger.webhook.no_project` | an `agent_run` webhook with no `project` (it runs in Untether's own working directory; on Antigravity every run is refused) |
 | `trigger.webhook.preapproved_tools` | an `agent_run` Claude webhook whose mode never asks (`plan`, `plan-auto`, `auto`, `dontAsk`, or unset) while `[engines.claude] allowed_tools` pre-approves bare `Bash`, `Edit` or `Write` (`tools=`); the default allowlist does, except in `auto`, where only its `Read` is sent ([#1577](https://github.com/littlebearapps/untether/issues/1577)). Also any `agent_run` Claude webhook, whatever its mode, when `allowed_tools` is set **explicitly** and pre-approves one of them: an explicit list is sent even in prompting modes ([#749](https://github.com/littlebearapps/untether/issues/749)), including the `default` a bypass webhook is downgraded to (`mode=bypassPermissions outcome=runs_as_default`) ([#1145](https://github.com/littlebearapps/untether/issues/1145)) |
 | `trigger.webhook.no_approval_engine` | an `agent_run` webhook whose engine (its own `engine`, else the project's or global default) is not Claude, Codex or Antigravity, without `allow_unsafe_permission_mode = true`; logged in both `webhook_defaults` modes ([#1597](https://github.com/littlebearapps/untether/issues/1597)) |
 | `trigger.webhook.inherits_full_auto` | (`compat` only) an `agent_run` Codex webhook with no `permission_mode` of its own whose chat is set to Full auto ([#1597](https://github.com/littlebearapps/untether/issues/1597)) |
@@ -519,7 +520,7 @@ actions are affected only by the secret row.
 
 | A webhook… | `"compat"` (default in 0.36.x) | `"strict"` |
 |---|---|---|
-| without `project` | runs in Untether's own working directory; WARNING `trigger.webhook.no_project` | skipped |
+| without `project` | runs in Untether's own working directory (Antigravity refuses); WARNING `trigger.webhook.no_project` | skipped |
 | with a `bearer` / HMAC secret under 32 characters | runs; WARNING `triggers.webhook.short_secret` | skipped |
 | without its own `permission_mode` (Claude, Codex, Antigravity) | takes the chat's mode, then `untether.toml`'s, except that Claude never inherits `bypassPermissions` and Antigravity never Full access or Ask me (see [Cron permission modes](#cron-permission-modes)); a Codex webhook in a Full auto chat keeps Full auto and warns `trigger.webhook.inherits_full_auto` | runs Claude in `default` (prompt on stdin with the control channel, never the `-p` path), Codex in `safe`, Antigravity in Workspace; nobody is there to approve, so prompts are denied ([#835](https://github.com/littlebearapps/untether/issues/835)) |
 | without its own `allowed_tools` (Claude) | sends `[engines.claude] allowed_tools` as for any run in its mode | pre-approves no Claude tools (neither `[engines.claude] allowed_tools` nor the default list is sent) |
