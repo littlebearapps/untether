@@ -12,7 +12,7 @@
 
 ### fixes
 
-- **fix(bridge):** when a run stops responding after a tool finishes and recovery fails, auto-cancel now stops a process that stays alive and keeps the chat busy [#1321](https://github.com/littlebearapps/untether/issues/1321)
+- **fix(bridge):** when a run stops responding after a tool finishes and recovery fails, auto-cancel now stops the original process if it stays alive and keeps the chat busy. Disabling recovery now logs only [#1321](https://github.com/littlebearapps/untether/issues/1321)
 - **fix(antigravity):** with live sessions on, the "blocked" notice now appears only under the turn that was blocked, not under every later answer [#1766](https://github.com/littlebearapps/untether/issues/1766)
 - **fix(antigravity):** a cron or webhook with no `project` now says to add one to the trigger, instead of suggesting `/ctx set`, and Untether warns about it when the config loads [#1786](https://github.com/littlebearapps/untether/issues/1786)
 - **fix(antigravity):** with live sessions on, a model agy refuses is logged as a failed start instead of a crashed session [#1770](https://github.com/littlebearapps/untether/issues/1770)
