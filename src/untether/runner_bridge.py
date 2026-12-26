@@ -5993,7 +5993,9 @@ class ProgressEdits:
                 )
                 if ref is not None:
                     if self._finalizing:
-                        await self.transport.delete(ref=ref)
+                        # The landing deadline can expire while the delete waits for the outbox.
+                        with anyio.move_on_after(60, shield=True):
+                            await self.transport.delete(ref=ref)
                     else:
                         self._async_question_refs.append(ref)
         except Exception:  # noqa: BLE001

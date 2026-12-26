@@ -146,6 +146,34 @@ async def test_question_arriving_during_a_repaint_retires_if_it_lands_late(
 
 
 @pytest.mark.anyio
+async def test_late_question_delete_outlives_the_send_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_exec_bridge import FakeTransport, _KeyboardPresenter, _make_edits
+    from untether import runner_bridge as bridge
+    from untether.transport import MessageRef
+
+    class LateTransport(FakeTransport):
+        async def send(self, **kwargs: Any) -> MessageRef:
+            ref = await super().send(**kwargs)
+            with anyio.CancelScope(shield=True):
+                await edits.stop_repaints()
+            return ref
+
+        async def delete(self, *, ref: MessageRef) -> bool:
+            # Telegram drops pending edits before it can enqueue the delete.
+            await anyio.lowlevel.checkpoint()
+            return await super().delete(ref=ref)
+
+    transport = LateTransport()
+    edits = _make_edits(transport, _KeyboardPresenter())
+    monkeypatch.setattr(bridge, "_NOTIFY_LANDING_TIMEOUT_S", 0)
+    await edits._push_async_question("Which language?")
+    (push,) = transport.send_calls
+    assert transport.delete_calls == [push["ref"]]
+
+
+@pytest.mark.anyio
 async def test_long_first_turn_retires_questions_after_the_registry_sweep(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
