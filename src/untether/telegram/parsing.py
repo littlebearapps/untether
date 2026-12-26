@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from dataclasses import replace
 
 import anyio
 import msgspec
@@ -29,11 +31,38 @@ from .types import (
 logger = get_logger(__name__)
 
 
+# How far back a message's own date may move its arrival. Short, as a wrong
+# clock here would otherwise make every message look old.
+_MAX_WAITED_S = 60.0
+
+
+def arrival_time(date: int | None, polled_at: float) -> float:
+    """When a message arrived (monotonic): when its batch was received, or
+    earlier when it had been waiting at Telegram, by its whole-second *date*."""
+    if date is None:
+        return polled_at
+    waited = (time.time() - (time.monotonic() - polled_at)) - (date + 1)
+    return polled_at - min(max(waited, 0.0), _MAX_WAITED_S)
+
+
 def parse_incoming_update(
     update: Update,
     *,
     chat_id: int | None = None,
     chat_ids: set[int] | None = None,
+    polled_at: float | None = None,
+) -> TelegramIncomingUpdate | None:
+    """*polled_at*: when Telegram handed over the batch this update came in; a
+    later one of the batch is parsed only once the ones before are handled."""
+    parsed = _parse_update(update, chat_id=chat_id, chat_ids=chat_ids)
+    if parsed is None or polled_at is None:
+        return parsed
+    date = update.message.date if update.message is not None else None
+    return replace(parsed, received_at=arrival_time(date, polled_at))
+
+
+def _parse_update(
+    update: Update, *, chat_id: int | None, chat_ids: set[int] | None
 ) -> TelegramIncomingUpdate | None:
     if update.message is not None:
         return _parse_incoming_message(
@@ -291,6 +320,7 @@ async def poll_incoming(
         if on_poll_ok is not None:
             # #1207: Telegram answers again — lost finals can go out now.
             on_poll_ok()
+        polled_at = time.monotonic()
         logger.debug("loop.updates", updates=updates)
         resolved_chat_ids = chat_ids() if callable(chat_ids) else chat_ids
         allowed = set(resolved_chat_ids) if resolved_chat_ids is not None else None
@@ -301,7 +331,7 @@ async def poll_incoming(
             emit_approval_ingress(
                 upd, allowed, user_ids() if user_ids is not None else None
             )
-            msg = parse_incoming_update(upd, chat_ids=allowed)
+            msg = parse_incoming_update(upd, chat_ids=allowed, polled_at=polled_at)
             if msg is not None:
                 yield msg
             # Record offset *after* the consumer has handled (or skipped)

@@ -53,7 +53,7 @@ When Claude Code needs your go-ahead, Untether intercepts the request and shows 
 <div markdown>
 
 !!! untether "Untether"
-    ▸ Permission Request [CanUseTool] - tool: Edit (file_path=README.md)
+    ▸ Claude needs your OK - tool: Edit (file_path=README.md)
 
     ```diff
     📝 README.md

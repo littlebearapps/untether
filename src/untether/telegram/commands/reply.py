@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import TYPE_CHECKING
 
+from ...transport import MessageRef
 from ..bridge import send_plain
 from ..types import TelegramIncomingMessage
 
@@ -13,7 +14,7 @@ if TYPE_CHECKING:
 
 def make_reply(
     cfg: TelegramBridgeConfig, msg: TelegramIncomingMessage
-) -> Callable[..., Awaitable[None]]:
+) -> Callable[..., Awaitable[MessageRef | None]]:
     return partial(
         send_plain,
         cfg.exec_cfg.transport,

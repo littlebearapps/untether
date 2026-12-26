@@ -1037,3 +1037,85 @@ def test_1807_real_authorization_values_stay_masked(
     out = redact(before + secret + after)
     assert secret not in out
     assert "[REDACTED]" in out or "[secret]" in out
+
+
+@pytest.mark.parametrize("name", ["PGPASSWORD", "MYSQL_PWD"])
+def test_1816_database_password_variables_are_masked(name: str) -> None:
+    from untether.logging import redact_secrets
+
+    for marker in (None, "[secret]"):
+        shown = redact_secrets(f"{name}=hunter2x psql -h db", marker=marker)
+        assert "hunter2x" not in shown and shown.endswith("psql -h db")
+        assert redact_secrets(f"{name} is unset", marker=marker) == f"{name} is unset"
+
+
+_SCHEMED = "abc123def456ghi789"
+
+
+@pytest.mark.parametrize("marker", [None, "[secret]"])
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Authorization: Negotiate ",
+        "Authorization: ApiKey ",
+        "Authorization: Api-Key: ",
+        "Proxy-Authorization: NTLM ",
+        "authorization=Splunk ",
+        "Authorization: Basic: ",
+        "Authorization: Custom = ",
+    ],
+)
+def test_1816_the_word_after_any_scheme_is_masked(
+    header: str, marker: str | None
+) -> None:
+    from untether.logging import redact_secrets
+
+    out = redact_secrets(f"sent {header}{_SCHEMED} to it", marker=marker)
+    assert out == f"sent {header}{marker or '[REDACTED]'} to it"
+
+
+@pytest.mark.parametrize("marker", [None, "[secret]"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "authorization is required for abc123def456ghi789",
+        "authorization: required for the next step",
+        "authorization: approved 2026-12-26 by nathan",
+        "authorization: see docs/how-to/config-2.md first",
+        "authorization: ticket ABC-12345 is open",
+        "authorization: failed (401)",
+        "authorization: refused internationalization",
+    ],
+)
+def test_1816_a_sentence_about_authorization_stays_readable(
+    text: str, marker: str | None
+) -> None:
+    from untether.logging import redact_secrets
+
+    assert redact_secrets(text, marker=marker) == text
+
+
+def test_1816_a_bare_credential_is_never_taken_for_a_scheme() -> None:
+    from untether.logging import redact_secrets
+
+    out = redact_secrets(f"Authorization: hunter2x {_SCHEMED}")
+    assert "hunter2x" not in out
+
+
+@pytest.mark.parametrize(
+    "unit", ["authorization: x ", "authorization: xx" + " " * 9, "authorization: xx a1"]
+)
+def test_1816_the_scheme_match_is_linear(unit: str) -> None:
+    from untether.logging import AUTHORIZATION_RE
+
+    def took(text: str) -> float:
+        started = time.perf_counter()
+        AUTHORIZATION_RE.sub("", text)
+        return time.perf_counter() - started
+
+    for grown in (
+        lambda n: unit * n,
+        lambda n: unit + " " * n,
+        lambda n: unit + "-a" * n,
+    ):
+        assert took(grown(20000)) < 3 * took(grown(10000)) + 0.05

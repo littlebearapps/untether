@@ -192,7 +192,7 @@ async def test_p7_question_renders_buttons(tmp_path: Path, project: Path) -> Non
         "Other (type reply)",
     ]
     data = card.action.detail["inline_keyboard"]["buttons"][0][0]["callback_data"]
-    assert data == f"aq:opt:0:{seen[0]}"
+    assert data == f"aq:opt:0:q0:{seen[0]}"
     shown = [e for e in logs if e["event"] == "codex.app_server.question"]
     assert shown[0]["questions"] == 1 and shown[0]["secret"] is False
     assert _completed(events).ok
@@ -211,6 +211,7 @@ async def test_1712_options_past_the_fourth_are_named(
         events = await _drive(fake, lambda rid: _tap(rid, 0))
     (card,) = _cards(events)
     assert card.action.title == "❓ Which?\n+2 more: E, F (type your answer)"
+    assert card.action.detail["literal_title"] is True
     assert _labels(card) == ["A", "B", "C", "D", "Other (type reply)"]
     (log,) = [e for e in logs if e["event"] == "codex.app_server.question"]
     assert log["options"] == [6]
@@ -395,7 +396,11 @@ async def test_secret_typed_reply_is_not_echoed_in_chat(
     )
     question = {"question": "Token?", "options": [], "id": "t", "secret": True}
     _ASK_QUESTION_FLOWS[rid] = AskQuestionState(
-        request_id=rid, channel_id=123, questions=[question], awaiting_text=other
+        request_id=rid,
+        channel_id=123,
+        questions=[question],
+        awaiting_text=other,
+        asked_at=-3600.0,  # read long ago (#1818)
     )
     _PENDING_ASK_REQUESTS[rid] = (123, "Token?")
     registry._REQUEST_TO_SESSION[rid] = "codex:x"
@@ -450,7 +455,7 @@ async def test_secret_typed_answer_hidden_in_the_tap_summary(
     )
     try:
         result = await cmd_mod.AskQuestionCommand().handle(
-            _make_command_ctx(f"opt:0:{rid}")
+            _make_command_ctx(f"opt:0:q1:{rid}")
         )
     finally:
         _ASK_QUESTION_FLOWS.pop(rid, None)

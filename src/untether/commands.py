@@ -97,6 +97,8 @@ class CommandContext:
     # ``runtime.default_context_for_chat``).
     default_engine_override: EngineId | None = None
     ambient_context: RunContext | None = None
+    # #1818: when a button tap arrived (monotonic); ``None`` for text commands.
+    received_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
