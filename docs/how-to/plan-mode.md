@@ -87,6 +87,8 @@ Tapping "Pause & Outline Plan" tells Claude Code to stop and write a comprehensi
 
 This is useful when you want to review the approach before Claude Code starts making changes.
 
+The outline card always shows the plan that is waiting for your answer, so Approve carries out what you read ([#1835](https://github.com/littlebearapps/untether/issues/1835)). If Claude comes back with a different plan after you approved one, you get a new card for it.
+
 ## Outline rendering
 
 Outlines render as **formatted Telegram text** — headings, bold, code blocks, and lists display properly instead of raw markdown. This makes long outlines much easier to read on a phone.

@@ -273,9 +273,10 @@ def test_short_plan_input_still_denied():
     assert len(state.auto_deny_queue) == 1
 
 
-def test_chat_text_outline_preferred_over_plan_input():
-    """#659: when Claude DID write a chat-text outline, that text remains the
-    outline shown (legacy behaviour unchanged); plan input is the fallback."""
+def test_1835_the_requests_own_plan_is_shown_over_chat_text():
+    """Approve carries out the request's plan, so that is what the card shows,
+    also when Claude wrote an outline in the chat; the text is the fallback
+    for a request without a plan (#659)."""
     state = _make_state("sess-textwins")
     mark_outline_pending("sess-textwins")
     chat_outline = "Written in chat: " + "y" * 300
@@ -290,7 +291,20 @@ def test_chat_text_outline_preferred_over_plan_input():
     )
 
     action_events = [e for e in events if isinstance(e, ActionEvent)]
-    assert action_events[0].action.detail.get("outline_full_text") == chat_outline
+    assert action_events[0].action.detail.get("outline_full_text") == plan
+
+
+def test_1835_short_plan_is_added_to_the_chat_outline():
+    state = _make_state("sess-short")
+    mark_outline_pending("sess-short")
+    state.outline_text = "Written in chat: " + "y" * 300
+    state.max_text_len_since_cooldown = 317
+    event = _make_exit_plan_mode_request_with_plan("req_short", "delete old.txt")
+    (action,) = translate_claude_event(
+        event, title="claude", state=state, factory=state.factory
+    )
+    shown = action.action.detail["outline_full_text"]
+    assert "Written in chat" in shown and shown.endswith("delete old.txt")
 
 
 # --- No-bypass path: no outline written ---

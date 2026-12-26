@@ -34,7 +34,7 @@ from ...runner_bridge import (
 # Claude's plan flow (Pause & Outline, post-outline approval) stays Claude's.
 from ...runners.claude import (
     _DISCUSS_APPROVED,
-    _OUTLINE_PENDING,
+    clear_outline,
     mark_outline_pending,
     plan_approved_feedback,
 )
@@ -464,14 +464,14 @@ class ClaudeControlCommand:
 
             if approved:
                 _DISCUSS_APPROVED.add(session_id)
-                _OUTLINE_PENDING.discard(session_id)
+                clear_outline(session_id)
                 logger.info(
                     "claude_control.discuss_plan_approved",
                     session_id=session_id,
                 )
                 action_text = plan_approved_feedback(session_id)
             else:
-                _OUTLINE_PENDING.discard(session_id)
+                clear_outline(session_id)
                 logger.info(
                     "claude_control.discuss_plan_denied",
                     session_id=session_id,
@@ -528,7 +528,7 @@ class ClaudeControlCommand:
         # Clear outline-pending state on explicit approve/deny
         had_outline = False
         if session_id:
-            _OUTLINE_PENDING.discard(session_id)
+            clear_outline(session_id)
             # Delete outline messages when ExitPlanMode is approved/denied.
             # Track whether outlines existed — if the callback originated from
             # an outline message (now deleted), we must skip replying to it.
@@ -611,7 +611,7 @@ class ClaudeControlCommand:
                 )
 
             await delete_outline_messages(session_id)
-            _OUTLINE_PENDING.discard(session_id)
+            clear_outline(session_id)
             logger.info(
                 "claude_control.discuss_plan_chat",
                 session_id=session_id,
@@ -652,7 +652,7 @@ class ClaudeControlCommand:
         session_id = sent.session_id
 
         if session_id:
-            _OUTLINE_PENDING.discard(session_id)
+            clear_outline(session_id)
             await delete_outline_messages(session_id)
 
         logger.info(

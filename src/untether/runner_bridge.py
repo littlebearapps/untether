@@ -3182,6 +3182,7 @@ class ProgressEdits:
         # the ``no_pid_no_events`` auto-cancel's "never started" signal.
         self.engine_event_count = 0
         self._outline_sent: bool = False
+        self._outline_action: str | None = None  # whose outline that was
         self._outline_refs: list[MessageRef] = []
         self._outline_just_resolved: bool = False
         self.signal_send, self.signal_recv = anyio.create_memory_object_stream(1)
@@ -5398,6 +5399,7 @@ class ProgressEdits:
             _current_is_outline = False
             _kb_tool: str | None = None  # #822
             _kb_request_id: str | None = None
+            _outline_text: str | None = None
             _a = keyboard_action(state.actions)
             if _a is not None:
                 _current_is_outline = (
@@ -5405,6 +5407,11 @@ class ProgressEdits:
                 )
                 _kb_tool = _a.action.detail.get("tool_name")
                 _kb_request_id = _a.action.detail.get("request_id")
+                if _current_is_outline and self._outline_action != _a.action.id:
+                    # #1835: only the text of the request these buttons answer.
+                    _outline_text = _a.action.detail.get("outline_full_text")
+                    if _outline_text and self._outline_action is not None:
+                        self._outline_sent = False  # that was an earlier plan
             if self._outline_sent and has_approval and _current_is_outline:
                 cancel_row = new_kb[-1:]  # keep only the cancel row
                 rendered = RenderedMessage(
@@ -5425,36 +5432,30 @@ class ProgressEdits:
             notify_seq = self._approval_notify_seq
             try:
                 # Send full outline as separate message(s) when approval buttons appear
-                if has_approval and not had_approval and not self._outline_sent:
-                    for a in state.actions:
-                        outline_text = a.action.detail.get("outline_full_text")
-                        if outline_text and isinstance(outline_text, str):
-                            self._outline_sent = True
-                            # Full keyboard (including cancel) for outline msg (#163)
-                            approval_kb = (
-                                {"inline_keyboard": new_kb} if len(new_kb) > 1 else None
-                            )
-                            await self._send_outline(
-                                outline_text,
-                                bg_tg,
-                                approval_keyboard=approval_kb,
-                                session_id=(
-                                    state.resume.value if state.resume else None
-                                ),
-                            )
-                            # Strip approval from progress this cycle too —
-                            # outline message has the canonical buttons (#163)
-                            cancel_row = new_kb[-1:]
-                            rendered = RenderedMessage(
-                                text=rendered.text,
-                                extra={
-                                    **rendered.extra,
-                                    "reply_markup": {"inline_keyboard": cancel_row},
-                                },
-                            )
-                            new_kb = cancel_row
-                            has_approval = False
-                            break
+                if has_approval and _outline_text and not self._outline_sent:
+                    assert _a is not None
+                    self._outline_sent = True
+                    self._outline_action = _a.action.id
+                    # Full keyboard (including cancel) for outline msg (#163)
+                    approval_kb = {"inline_keyboard": new_kb}
+                    await self._send_outline(
+                        _outline_text,
+                        bg_tg,
+                        approval_keyboard=approval_kb,
+                        session_id=state.resume.value if state.resume else None,
+                    )
+                    # Strip approval from progress this cycle too — outline
+                    # message has the canonical buttons (#163)
+                    cancel_row = new_kb[-1:]
+                    rendered = RenderedMessage(
+                        text=rendered.text,
+                        extra={
+                            **rendered.extra,
+                            "reply_markup": {"inline_keyboard": cancel_row},
+                        },
+                    )
+                    new_kb = cancel_row
+                    has_approval = False
 
                 if has_approval and not had_approval and not self._approval_notified:
                     self._approval_notified = True
@@ -5499,10 +5500,16 @@ class ProgressEdits:
                 # Delete outline messages when approval is resolved.
                 # Triggers on: buttons disappear (had→!has), OR keyboard
                 # content changes (old approval replaced by new one, e.g.
-                # ExitPlanMode → Write).
-                if self._outline_refs and (
-                    (had_approval and not has_approval)
-                    or (had_approval and has_approval and new_kb != old_kb)
+                # ExitPlanMode → Write). Not while its own request still
+                # waits: another request's buttons came and went (#1835).
+                if (
+                    self._outline_refs
+                    and had_approval
+                    and (not has_approval or new_kb != old_kb)
+                    and not any(
+                        a.action.id == self._outline_action and not a.completed
+                        for a in state.actions
+                    )
                 ):
                     outline_refs = list(self._outline_refs)
                     self._outline_refs.clear()

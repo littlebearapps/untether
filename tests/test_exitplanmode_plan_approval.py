@@ -277,6 +277,7 @@ async def test_plan_auto_rubber_stamp_labels_the_plan_approved() -> None:
 
 async def test_discuss_approved_auto_approve_labels_the_plan_approved() -> None:
     state, _ = _live_session()
+    state.discuss_plan = PLAN_C1B  # what the ``da:`` card showed (#1835)
     _DISCUSS_APPROVED.add(SID)
     assert _exit_plan_mode(state, "req-da", PLAN_C1B) == []
     assert "req-da" in state.auto_approve_queue

@@ -611,13 +611,14 @@
          ]
         ]
        },
+       "outline_full_text": "# Plan\n1. Rename the argument\n2. Update the callers",
        "request_id": "da:golden-session-1",
        "request_type": "DiscussApproval",
        "tool_name": "ExitPlanMode"
       },
       "id": "claude.discuss_approve.2",
       "kind": "warning",
-      "title": "Plan outlined — approve to proceed\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished."
+      "title": "📋 Plan outline (see above)\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished."
      },
      "phase": "started",
      "type": "action"
@@ -631,7 +632,6 @@
     "info control_request.outline_guard_deny request_id=\"req-epm-2\" session_id=\"golden-session-1\" +[logger_name]",
     "info control_request.received agent_id=null decision_reason_type=null permission_mode=\"plan\" request_id=\"req-epm-2\" session_id=\"golden-session-1\" tool_name=\"ExitPlanMode\" unattended=null +[logger_name]",
     "info control_response.auto_denied channel=\"pipe\" request_id=\"req-epm-2\" +[logger_name]",
-    "info progress_edits.keyboard_attach request_id=\"da:golden-session-1\" tool_name=\"ExitPlanMode\" +[channel_id,keyboard_rows,logger_name,message_id]",
     "info render_progress.inline_keyboard_found request_id=\"da:golden-session-1\" tool_name=\"ExitPlanMode\" +[action_id,buttons,logger_name]"
    ],
    "registry": {
@@ -686,9 +686,24 @@
    "telegram": [
     {
      "entities": [
-      "code@373+32"
+      "code@366+32"
      ],
      "id": 1,
+     "keyboard": [
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 4\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n▸ tool: ExitPlanMode\n▸ 📋 Plan outline (see above)\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+    },
+    {
+     "chat": 123,
+     "entities": [
+      "underline@0+4",
+      "bold@0+4"
+     ],
+     "id": 4,
      "keyboard": [
       [
        "✅ Approve Plan => claude_control:approve:da:golden-session-1",
@@ -701,16 +716,10 @@
        "cancel => untether:cancel"
       ]
      ],
-     "op": "edit",
-     "text": "working · claude · <t> · step 4\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n▸ tool: ExitPlanMode\n▸ Plan outlined — approve to proceed\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
-    },
-    {
-     "chat": 123,
-     "id": 4,
-     "notify": true,
+     "notify": false,
      "op": "send",
      "reply_to": 1,
-     "text": "Action required — approval needed"
+     "text": "PLAN\n1. Rename the argument\n2. Update the callers"
     }
    ]
   },
@@ -747,23 +756,16 @@
    "telegram": [
     {
      "entities": [
-      "code@373+32"
+      "code@366+32"
      ],
      "id": 1,
      "keyboard": [
-      [
-       "✅ Approve Plan => claude_control:approve:da:golden-session-1",
-       "❌ Deny => claude_control:deny:da:golden-session-1"
-      ],
-      [
-       "💬 Let's discuss => claude_control:chat:da:golden-session-1"
-      ],
       [
        "cancel => untether:cancel"
       ]
      ],
      "op": "edit",
-     "text": "working · claude · <t> · step 4\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n✗ tool: ExitPlanMode\n▸ Plan outlined — approve to proceed\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+     "text": "working · claude · <t> · step 4\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n✗ tool: ExitPlanMode\n▸ 📋 Plan outline (see above)\nApproving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
     }
    ]
   },
@@ -817,6 +819,10 @@
      "id": 3,
      "op": "edit",
      "text": "✅ Plan approved — Claude will carry it out now · plan mode resumes when it's done"
+    },
+    {
+     "id": 4,
+     "op": "delete"
     },
     {
      "callback_query_id": "cb-2",
@@ -886,10 +892,6 @@
      ],
      "op": "edit",
      "text": "working · claude · <t> · step 5\n\n✗ tool: ExitPlanMode\n✓ Permission resolved\n✗ tool: ExitPlanMode\n✓ Permission resolved\n▸ tool: ExitPlanMode\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
-    },
-    {
-     "id": 4,
-     "op": "delete"
     }
    ]
   },
