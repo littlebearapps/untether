@@ -144,7 +144,7 @@ After Claude Code writes the outline, **Approve Plan**, **Deny**, and **Let's di
 - Tap **Let's discuss** to talk about the plan before deciding — Claude Code will ask what you'd like to change and wait for your reply
 
 !!! tip "Outline gate"
-    After tapping "Pause & Outline Plan", Untether holds ExitPlanMode open until Claude Code provides a readable outline — the plan is posted to the chat and the agent stays alive while you read it. If Claude Code retries *without* an outline, that attempt is auto-denied with an instruction to write the outline first. *(Earlier versions also enforced a 30–120s escalating cooldown here — a workaround for a Claude Code v2.1.72–2.1.74 retry loop that was fixed upstream and retired in v0.35.4.)*
+    After tapping "Pause & Outline Plan", Untether holds ExitPlanMode open until Claude Code provides a readable outline — the plan is posted to the chat and the agent stays alive while you read it. If Claude Code retries *without* an outline, that attempt is auto-denied once with an instruction to write the plan. *(Earlier versions also enforced a 30–120s escalating cooldown here — a workaround for a Claude Code v2.1.72–2.1.74 retry loop that was fixed upstream and retired in v0.35.4.)*
 
 ## 8. Answer a question
 
@@ -294,7 +294,7 @@ Check your internet connection. If the tap doesn't register, try again — Untet
 
 **Claude Code keeps retrying after I tap "Pause & Outline Plan"**
 
-Until Claude Code writes an outline, each ExitPlanMode retry is auto-denied with an instruction to provide the plan first — this is the outline gate. Wait for Claude Code to write the outline, then use the Approve Plan / Let's discuss / Deny buttons that appear. *(The 30–120s escalating cooldown earlier versions used here was retired in v0.35.4 — the upstream retry loop it worked around is fixed.)*
+If Claude Code tries again without any plan text, that attempt is auto-denied once with an instruction to write the plan — this is the outline gate. Wait for the plan, then use the Approve Plan / Let's discuss / Deny buttons that appear. *(The 30–120s escalating cooldown earlier versions used here was retired in v0.35.4 — the upstream retry loop it worked around is fixed.)*
 
 **I don't get push notifications for approval requests**
 

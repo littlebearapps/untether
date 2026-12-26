@@ -124,10 +124,10 @@ For long outlines that span multiple messages, **Approve Plan / Let's discuss / 
 
 After you tap "Pause & Outline Plan", Untether gates ExitPlanMode until it has a readable outline to show you:
 
-- On current Claude Code CLIs the plan body arrives with the ExitPlanMode call itself, so the very next attempt is **held open** — the plan is posted to the chat and Claude Code stays alive while you read it.
-- If Claude Code retries **without** providing an outline (no plan body and no substantial chat text), the attempt is automatically denied with an instruction to write the outline first.
+- On current Claude Code CLIs the plan body arrives with the ExitPlanMode call itself, so the very next attempt is **held open** — the plan, long or short, is posted to the chat and Claude Code stays alive while you read it.
+- If Claude Code retries **without** providing an outline (no plan body and no substantial chat text), the attempt is automatically denied once, with an instruction to write the plan. If the next attempt has no plan text either, you get a card that says so, with **Deny** and **Let's discuss** but no Approve.
 
-Either way, **Approve Plan / Let's discuss / Deny buttons** appear in Telegram so you can act as soon as you've read the outline. This keeps the agent from bulldozing through when you've asked it to slow down and explain its approach, while still giving you a one-tap way to approve once you're satisfied.
+Once there's a plan, **Approve Plan / Let's discuss / Deny buttons** appear in Telegram so you can act as soon as you've read it. This keeps the agent from bulldozing through when you've asked it to slow down and explain its approach, while still giving you a one-tap way to approve once you're satisfied.
 
 *(Earlier versions also enforced a 30–120s escalating cooldown here — a workaround for a Claude Code v2.1.72-2.1.74 retry loop that was fixed upstream and retired in v0.35.4.)*
 

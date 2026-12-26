@@ -339,14 +339,17 @@ async def delete_outline_messages(session_id: str) -> None:
     _OUTLINE_REGISTRY_TS.pop(session_id, None)
     if entry is None:
         return
-    transport, refs = entry
+    transport, shared = entry
+    # Emptied before the first await: a newer outline's messages join the same
+    # list while these are being deleted, and must stay.
+    refs = list(shared)
+    shared.clear()
     for ref in refs:
         try:
             with message_kind("outline"):
                 await transport.delete(ref=ref)
         except Exception:  # noqa: BLE001
             logger.warning("outline_cleanup.delete_failed", exc_info=True)
-    refs.clear()
 
 
 def sweep_stale_registries(now: float | None = None) -> int:
@@ -9417,8 +9420,9 @@ async def handle_message(
             ):
                 final_answer += (
                     "\n\n---\n"
-                    "Plan outline complete. Resume and say "
-                    '"approved" to proceed, or send feedback to revise.'
+                    "Claude stopped without asking you to approve a plan. Reply "
+                    '"go ahead" to get the plan with its buttons, or say what '
+                    "to change."
                 )
 
         if (

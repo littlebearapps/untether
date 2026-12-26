@@ -259,19 +259,24 @@ def test_plan_input_satisfies_outline_gate():
     assert "sess-planinput" not in _OUTLINE_PENDING
 
 
-def test_short_plan_input_still_denied():
-    """#659: a trivially short plan input (< 200 chars) with no text does not
-    satisfy the gate — auto-deny with the outline instruction as before."""
+def test_1835_a_short_plan_is_held_open_too():
+    """It was refused as "no outline yet" until Claude gave up."""
     state = _make_state("sess-shortplan")
     mark_outline_pending("sess-shortplan")
+    state.max_text_len_since_cooldown = 50  # "Here it is again."
 
-    request_id = "req_exit_plan"
-    _REQUEST_TO_SESSION[request_id] = "sess-shortplan"
-    _REQUEST_TO_INPUT[request_id] = {}
-    event = _make_exit_plan_mode_request_with_plan(request_id, "do the thing")
-    translate_claude_event(event, title="claude", state=state, factory=state.factory)
+    event = _make_exit_plan_mode_request_with_plan("req_exit_plan", "do the thing")
+    (held,) = translate_claude_event(
+        event, title="claude", state=state, factory=state.factory
+    )
 
-    assert len(state.auto_deny_queue) == 1
+    assert state.auto_deny_queue == []
+    detail = held.action.detail
+    assert detail["outline_full_text"] == "do the thing"
+    buttons = [b for row in detail["inline_keyboard"]["buttons"] for b in row]
+    assert [b["callback_data"] for b in buttons] == [
+        f"claude_control:{verb}:req_exit_plan" for verb in ("approve", "deny", "chat")
+    ]
 
 
 def test_1835_the_requests_own_plan_is_shown_over_chat_text():
@@ -341,36 +346,6 @@ def test_auto_deny_no_text():
     event = _make_exit_plan_mode_request(request_id)
     translate_claude_event(event, title="claude", state=state, factory=state.factory)
 
-    assert len(state.auto_deny_queue) == 1
-
-
-def test_escalation_path_uses_da_prefix():
-    """No-outline escalation path should use da: prefix in button callbacks."""
-    state = _make_state("sess-esc")
-    mark_outline_pending("sess-esc")
-    state.max_text_len_since_cooldown = 50  # below threshold
-
-    request_id = "req_exit_plan"
-    _REQUEST_TO_SESSION[request_id] = "sess-esc"
-    _REQUEST_TO_INPUT[request_id] = {}
-
-    event = _make_exit_plan_mode_request_with_plan(request_id, "do the thing")
-    events = translate_claude_event(
-        event, title="claude", state=state, factory=state.factory
-    )
-
-    action_events = [e for e in events if isinstance(e, ActionEvent)]
-    assert len(action_events) == 1
-    detail = action_events[0].action.detail
-    buttons = detail["inline_keyboard"]["buttons"]
-    # Escalation path uses da: prefix
-    assert buttons[0][0]["callback_data"].startswith("claude_control:approve:da:")
-    assert buttons[0][1]["callback_data"].startswith("claude_control:deny:da:")
-    # Second row: Let's discuss button with da: prefix
-    assert len(buttons) == 2
-    assert buttons[1][0]["text"] == "💬 Let's discuss"
-    assert buttons[1][0]["callback_data"].startswith("claude_control:chat:da:")
-    # Should have auto-denied
     assert len(state.auto_deny_queue) == 1
 
 
@@ -772,22 +747,6 @@ def test_hold_open_maps_button_request_to_synthetic_action():
     assert state.request_to_action[request_id] == synth_action_id
 
 
-def test_escalation_path_maps_da_request_to_synthetic_action():
-    """The da: escalation variant also needs the action mapping (#683)."""
-    state = _make_state("sess-esc-map")
-    mark_outline_pending("sess-esc-map")
-    state.max_text_len_since_cooldown = 50  # below threshold
-
-    event = _make_exit_plan_mode_request("req_exit_plan")
-    events = translate_claude_event(
-        event, title="claude", state=state, factory=state.factory
-    )
-
-    action_events = [e for e in events if isinstance(e, ActionEvent)]
-    synth_action_id = action_events[0].action.id
-    assert state.request_to_action["da:sess-esc-map"] == synth_action_id
-
-
 def test_reconcile_completes_synthetic_discuss_approve_action():
     """Once the button is answered, the next control_request retires the action (#683).
 
@@ -925,54 +884,3 @@ async def test_685_da_chat_double_tap(monkeypatch):
     assert len(chats) == 1
     # The chat tap marks the button handled, so the reconcile loop can retire it.
     assert f"da:{session_id}" in _HANDLED_REQUESTS
-
-
-def test_685_da_reregistration_clears_stale_handled():
-    """Round 2's card has an id of its own (#1835), so round 1's handled record
-    can't let the reconcile loop complete round 2's synthetic action."""
-    session_id = "sess-round2"
-    state = _make_state(session_id)
-
-    # Round 1: escalation path, then the user answers it.
-    mark_outline_pending(session_id)
-    state.max_text_len_since_cooldown = 50
-    translate_claude_event(
-        _make_exit_plan_mode_request("req_r1"),
-        title="claude",
-        state=state,
-        factory=state.factory,
-    )
-    _REQUEST_TO_SESSION.pop(f"da:{session_id}", None)
-    mark_request_handled(f"da:{session_id}", action="deny")
-
-    # Round 2: another escalation.
-    mark_outline_pending(session_id)
-    state.max_text_len_since_cooldown = 50
-    r2 = translate_claude_event(
-        _make_exit_plan_mode_request("req_r2"),
-        title="claude",
-        state=state,
-        factory=state.factory,
-    )
-    r2_action = next(
-        e.action.id for e in r2 if isinstance(e, ActionEvent) and e.phase == "started"
-    )
-    assert state.request_to_action[f"da2:{session_id}"] == r2_action
-
-    # An ordinary control_request arrives: round 2's action must survive.
-    ordinary = claude_schema.StreamControlRequest(
-        request_id="req_bash",
-        request=claude_schema.ControlCanUseToolRequest(
-            tool_name="AskUserQuestion", input={"question": "Proceed?"}
-        ),
-    )
-    events = translate_claude_event(
-        ordinary, title="claude", state=state, factory=state.factory
-    )
-    completed_ids = [
-        e.action.id
-        for e in events
-        if isinstance(e, ActionEvent) and e.phase == "completed"
-    ]
-    assert r2_action not in completed_ids
-    assert f"da2:{session_id}" in _REQUEST_TO_SESSION

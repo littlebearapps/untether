@@ -463,7 +463,7 @@ class ClaudeControlCommand:
             await delete_outline_messages(session_id)
 
             if approved:
-                approve_outline(session_id, request_id)
+                approve_outline(session_id)
                 logger.info(
                     "claude_control.discuss_plan_approved",
                     session_id=session_id,

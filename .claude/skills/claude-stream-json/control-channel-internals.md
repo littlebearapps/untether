@@ -128,9 +128,10 @@ When Claude calls `AskUserQuestion`:
 
 After a "Pause & Outline Plan" click, `mark_outline_pending(session_id)` arms a
 purely TEXT-based gate on subsequent `ExitPlanMode` requests:
-- Outline not yet written (`max_text_len_since_cooldown < _OUTLINE_MIN_CHARS`,
-  200 chars) → auto-deny with the write-the-outline-first instruction
-- Outline written → hold the request open + synthetic Approve/Deny buttons
+- Any plan text in the request, however short, or chat text of 200+ characters
+  (`_OUTLINE_MIN_CHARS`) → hold the request open + Approve/Deny/Let's discuss
+- No plan text at all → auto-deny once (`outline_asked`), a note without buttons;
+  the next one is held open on a card without Approve (#1835)
 - Outline and approval state cleaned up on session end
 
 **#570 (retired workaround):** a time-based progressive cooldown
@@ -143,7 +144,7 @@ control_request via the Telegram buttons and watch for an immediate re-issue.
 
 ## Post-outline approval
 
-After the outline-gate auto-deny, synthetic Approve/Deny/Let's discuss buttons (✅/❌/📋 emoji prefixes) appear in Telegram:
+No new `da:` card is sent any more (#1835: an approval always answers the waiting request). The handling of old ones is still there:
 - User clicks "Approve Plan" → session added to `_DISCUSS_APPROVED`, outline-pending cleared
 - User clicks "Deny" → outline-pending cleared, no auto-approve flag set
 - User clicks "Let's discuss" → control request held open (never responded to) so Claude stays alive; nothing expires it (the 5-minute sweep was retired in #844 — the CLI has no permission deadline); a request nothing can answer is logged `control_request.unanswerable` by the bridge (#684, detect-only, `[watchdog] detect_unanswerable_control_requests`)

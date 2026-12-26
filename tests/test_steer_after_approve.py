@@ -233,18 +233,27 @@ async def test_a_message_sent_after_the_approval_still_steers(
 @pytest.mark.parametrize("way", ["plain", "steer"])
 @pytest.mark.parametrize("verdict", ["deny", "discuss"])
 async def test_a_message_sent_before_another_verdict_runs_nothing_unapproved(
-    chat: _Chat, way: str, verdict: str
+    chat: _Chat, monkeypatch: pytest.MonkeyPatch, way: str, verdict: str
 ) -> None:
     """After Deny the message is the next turn. After Pause & Outline it waits
     for the outline card, and that one's Approve."""
+
+    refused: list[str] = []  # by the guard this is about
+    pending = claude_mod.plan_approval_pending
+
+    def spy(session_id: str) -> bool:
+        if waiting := pending(session_id):
+            refused.append(session_id)
+        return waiting
+
+    monkeypatch.setattr(claude_mod, "plan_approval_pending", spy)
 
     async def script():
         for update in _updates(way):
             yield update
         yield _tap(verdict, 1)
         if verdict == "discuss":
-            await _wait(lambda: _pending(2))
-            await anyio.sleep(0.5)  # dispatched by now
+            await _wait(lambda: _pending(2) and refused)
             assert not (chat.dir / "approved.txt").exists()
             yield _tap("approve", 2)
         await _wait(lambda: chat.read("own_turn.txt"))
