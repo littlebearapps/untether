@@ -13,7 +13,7 @@ from .model import Action, ActionEvent, StartedEvent, UntetherEvent
 from .progress import ProgressState, keyboard_actions
 from .transport import RenderedMessage
 from .utils.error_display import redact_error_secrets, redact_url_secrets
-from .utils.paths import relativize_path
+from .utils.paths import relativize_command, relativize_path
 
 STATUS = {"running": "▸", "update": "↻", "done": "✓", "fail": "✗"}
 STOPPED_STATUS = "\N{BLACK SQUARE FOR STOP}\N{VARIATION SELECTOR-16}"
@@ -459,10 +459,12 @@ def _title_shows_detail(action: Action, title: str, detail: str) -> bool:
     Otherwise the detail is dropped when the title already contains it, e.g.
     a command, ``read:`` path or ``grep:`` pattern shown in full.
     """
-    if action.kind == "file_change":
-        return True
-    plain_detail = _plain(detail).rstrip("…").strip('"')
-    return bool(plain_detail) and plain_detail in _plain(title)
+    return action.kind == "file_change" or _repeats(title, detail)
+
+
+def _repeats(shown: str, detail: str) -> bool:
+    plain_detail = _plain(detail.lstrip("→ ")).rstrip("…").strip('"')
+    return bool(plain_detail) and plain_detail in _plain(shown)
 
 
 def _fit_detail(action: Action, detail: str, width: int) -> str:
@@ -495,7 +497,7 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
     if action.kind == "command":
         cmd = inp.get("command", "") if isinstance(inp, dict) else str(inp)
         if cmd:
-            return shorten(_mask(str(cmd)), 200)
+            return shorten(_mask(relativize_command(str(cmd))), 200)
         return None
 
     # Read: show file path + result size
@@ -612,7 +614,7 @@ def format_verbose_detail(action: Action, *, width: int | None = None) -> str | 
     # Fallback: show first short string arg
     for v in inp.values():
         if isinstance(v, str) and v and len(v) < 200:
-            return f"→ {shorten(_mask(v), 80)}"
+            return f"→ {shorten(_mask(relativize_path(v)), 80)}"
     return None
 
 
@@ -855,7 +857,7 @@ class MarkdownFormatter:
             if self.verbosity == "verbose":
                 action = action_state.action
                 detail_line = format_verbose_detail(action, width=_VERBOSE_DETAIL_WIDTH)
-                if detail_line:
+                if detail_line and not _repeats(line, detail_line):  # #1814
                     fitted = _fit_detail(action, detail_line, _VERBOSE_DETAIL_WIDTH - 2)
                     lines.append(f"  {fitted}")
         return lines
