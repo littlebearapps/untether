@@ -417,7 +417,7 @@ class TestMarkdownFormatterVerbose:
         )
         token = set_run_base_dir(tmp_path)
         try:
-            lines = formatter._format_actions(state)
+            lines = _rows(formatter, state)
         finally:
             reset_run_base_dir(token)
         assert len(lines) == (1 if extra is None else 2), lines
