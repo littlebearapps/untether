@@ -653,7 +653,10 @@ for this, as a tripwire and not a sandbox:
   nobody can release (a cron or webhook) tries the message again right before agy starts, then starts either way. One
   rule covers every Antigravity message, whether it was queued, resumes another conversation or starts a new one (also
   right after `/new`): while a run in that project is being stopped or checked, the message waits (30 seconds at most;
-  **cancel** and `/new` still drop it); if the check found a change, it's held as above. Each change is told once: a message sent within that second gets the held
+  **cancel** and `/new` still drop it); if the check found a change, it's held as above. A change is only found when the run that made it ends. So a new or
+  another conversation started in the project while that run is still working isn't held: agy loads the changed config,
+  and its card names agy's hooks, plugins and MCP servers only when that config hasn't been shown before, without saying
+  that a run changed them. Ask me still refuses such config itself (see [Ask me](#untethers-agy-gate)). Each change is told once: a message sent within that second gets the held
   card instead of the notice, and one that arrived before the notice was delivered is
   held with a short card that points to it; a message sent after the notice runs. Only a message known to be in the chat counts (not an edit that a newer
   one replaced); a held card that can't be edited is sent as a new message, and every new message tries again. It works the same with live sessions on or off, and when nothing changed a queued
