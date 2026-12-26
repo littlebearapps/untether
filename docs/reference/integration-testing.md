@@ -2394,7 +2394,9 @@ Temporary crons and webhooks on `untether-dev`, `[triggers] default_timezone` se
 
 ### Antigravity
 
-Live-session rows need `live_sessions = true` under `[engines.antigravity]` and a Workspace or Full access chat.
+Live-session rows need a Workspace or Full access chat and `live_sessions = true` in the Antigravity table the config already
+has: `[engines.antigravity]` or `[antigravity]`. Never add the other one: with both, `[antigravity]` is ignored, its model and
+`cmd` included.
 
 | ID | Steps | Pass |
 |---|---|---|

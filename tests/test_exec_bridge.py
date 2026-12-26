@@ -16460,13 +16460,14 @@ async def test_stall_monitor_background_waiting_is_expected_wait() -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("held", ["held", "silent", "no_signal"])
 async def test_answer_agy_still_holds_is_not_auto_cancelled_1831(
-    held: bool, monkeypatch: pytest.MonkeyPatch
+    held: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A quiet 100-minute background command. While the gate's ``Stop`` hook
+    """A quiet 130-minute background command. While the gate's ``Stop`` hook
     says agy is waiting, the run is left alone; with no such signal a hung
-    command looks the same, so the cap and the auto-cancel still apply."""
+    command looks the same, so the cap and the auto-cancel still apply. So they
+    do once agy has shown no sign of life for 4 hours (*silent*)."""
     from untether.antigravity.gate_server import GateRun
     from untether.runners import antigravity as agy
 
@@ -16476,8 +16477,11 @@ async def test_answer_agy_still_holds_is_not_auto_cancelled_1831(
     monkeypatch.setattr(agy, "time", SimpleNamespace(monotonic=clock))
     state = agy.AntigravityRunner(antigravity_cmd="agy").new_state("x", None)
     state.gate = GateRun(config_path=None, factory=state.factory)
-    state.gate.stop_not_idle = held
-    state.bg_steps[1] = clock()
+    state.gate.stop_not_idle = held != "no_signal"
+    state.bg_steps[1] = state.last_line_at = clock()
+    if held == "silent":
+        state.last_line_at -= agy._AGY_HOLD_SILENCE_S - 40 * 60
+        state.gate.last_hook_at = state.last_line_at
 
     async def no_teardown(*_a: Any, **_k: Any) -> None:
         return None
@@ -16492,11 +16496,23 @@ async def test_answer_agy_still_holds_is_not_auto_cancelled_1831(
         edits._last_event_at = clock()
         edits._stall_check_interval = 0.005
         cancelled_at = None
+        passes = 0
+        tick = edits._heartbeat_tick  # opens every pass, as in ``_run_920``
+
+        def counted() -> None:
+            nonlocal passes
+            passes += 1
+            tick()
+
+        edits._heartbeat_tick = counted
         async with anyio.create_task_group() as tg:
             tg.start_soon(edits._stall_monitor)
-            for minute in range(100):
+            for minute in range(130):
                 clock.set(1000.0 + minute * 60)
-                await anyio.sleep(0.03)
+                until = passes + 2  # a whole pass at this minute
+                with anyio.fail_after(30):
+                    while passes < until and not edits.cancel_event.is_set():
+                        await anyio.sleep(0.001)
                 if edits.cancel_event.is_set():
                     cancelled_at = minute
                     break
@@ -16506,11 +16522,12 @@ async def test_answer_agy_still_holds_is_not_auto_cancelled_1831(
         await child.wait()
     texts = _sent_texts(edits)
     assert any("Antigravity is waiting for 1 background task" in t for t in texts)
-    if held:
+    if held == "held":
         assert cancelled_at is None
         assert not any("warned" in t or "No progress" in t for t in texts)
     else:
-        assert cancelled_at is not None and cancelled_at > 31
+        assert cancelled_at is not None
+        assert cancelled_at > (40 if held == "silent" else 31)
 
 
 @pytest.mark.anyio

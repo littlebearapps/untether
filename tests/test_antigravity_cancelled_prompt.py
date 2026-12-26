@@ -14,6 +14,7 @@ from typing import Any
 
 import anyio
 import pytest
+import structlog
 
 from tests.test_antigravity_live import CID, FAKE_AGY, FIXTURES
 from tests.test_antigravity_subprocess import _real_version_probe  # noqa: F401
@@ -246,3 +247,40 @@ def test_store_is_bounded_and_forgiving(tmp_path: Path) -> None:
     assert "c0" not in store and "c2" in CancelledStore(path)
     store.set("c2", False)
     assert "c2" not in CancelledStore(path)
+
+
+async def test_a_mark_that_cannot_be_saved_still_counts(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full disk: kept in memory, seen by the runner a config reload puts in
+    place, written with the next change, and merged with the file."""
+    from untether.utils import antigravity_state
+
+    path = config.with_name(CANCELLED_FILENAME)
+    CancelledStore(path).set("other", True)
+    write = antigravity_state.atomic_write_json
+
+    def full(*_a: Any, **_k: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(antigravity_state, "atomic_write_json", full)
+    runner = AntigravityRunner(antigravity_cmd="agy", config_path=config)
+    state = runner.new_state("ONE", ResumeToken(engine="antigravity", value=CID))
+    state.unanswered = True
+    with structlog.testing.capture_logs() as logs:
+        runner._note_cancelled_prompt(state)
+    (marked,) = [e for e in logs if e["event"].endswith("cancelled_prompt.marked")]
+    assert marked["saved"] is False
+    assert any(e["event"] == "antigravity.state.save_failed" for e in logs)
+    assert CancelledStore(path).set("other", False) is False  # a failed removal too
+    store = CancelledStore(path)
+    assert CID in store and "other" not in store
+    assert "other" in path.read_text() and CID not in path.read_text()
+
+    # Someone else's change on disk is kept when ours goes in at last.
+    write(path, {"version": 1, "conversations": ["other", "theirs"]})
+    monkeypatch.setattr(antigravity_state, "atomic_write_json", write)
+    assert store.set("new", True) is True
+    saved = json.loads(path.read_text())["conversations"]
+    assert sorted(saved) == sorted(["theirs", CID, "new"])
+    assert not antigravity_state._UNSAVED_CANCELLED[path]

@@ -314,7 +314,7 @@ Run `agy update` on the host. The next message works without a restart.
 
 **Symptoms:** `⏳ Antigravity is waiting for 1 background task (N min) — agy holds its answer until they finish.`
 
-agy sends one answer per run and holds it until background commands it started have finished, which can take longer than 30 minutes. This isn't a stall. With [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) installed, agy tells Untether it is waiting and the run is left alone until the work ends. Without it, Untether stops waiting after about 31 minutes, and cancels a run that uses no CPU at about 57 minutes, so install the plugin if you start long background commands. `/cancel` stops the run and the background commands. A command that hangs in the foreground looks the same for up to about 31 minutes; after that the ordinary [stall warnings](#stall-warnings) apply.
+agy sends one answer per run and holds it until background commands it started have finished, which can take longer than 30 minutes. This isn't a stall. With [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) installed, agy tells Untether it is waiting and the run is left alone until the work ends, for up to 4 hours of silence. Without it, Untether stops waiting after about 31 minutes, and cancels a run that uses no CPU at about 57 minutes, so install the plugin if you start long background commands. `/cancel` stops the run and the background commands. A command that hangs in the foreground looks the same for up to about 31 minutes; after that the ordinary [stall warnings](#stall-warnings) apply.
 
 ### A scheduled Antigravity run was refused because its workspace config changed
 

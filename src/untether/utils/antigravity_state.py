@@ -13,7 +13,8 @@ These files live beside ``chat_prefs.json`` (the config file's directory):
 
 Without a config path (tests, ad-hoc runners) both stay in memory. A read or
 write failure is logged: losing the first two only means a notice or warning is
-shown once more; losing the third, that agy may carry out a cancelled prompt.
+shown once more; losing the third, that agy may carry out a cancelled prompt
+(so an unsaved change is kept and written later, ``CancelledStore``).
 
 ``antigravity_trust.json`` (#1032, :class:`TrustStore`) is different: it can
 let Ask me run beside config that runs outside the gate, so it fails closed.
@@ -59,9 +60,9 @@ def _load(path: Path | None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _save(path: Path | None, payload: dict[str, Any]) -> None:
+def _save(path: Path | None, payload: dict[str, Any]) -> bool:
     if path is None:
-        return
+        return True
     try:
         atomic_write_json(path, payload)
     except (OSError, TypeError, ValueError) as exc:
@@ -70,6 +71,8 @@ def _save(path: Path | None, payload: dict[str, Any]) -> None:
             path=str(path),
             error_type=exc.__class__.__name__,
         )
+        return False
+    return True
 
 
 class SeenConfigStore:
@@ -135,34 +138,44 @@ class NoticeStore:
         _save(self.path, {"version": 1, "oauth_notice_chats": self._chats})
 
 
+# Changes that couldn't be written yet, per file: id → cancelled. Shared, so a
+# runner that replaces another one on a config reload still sees them.
+_UNSAVED_CANCELLED: dict[Path, dict[str, bool]] = {}
+
+
 class CancelledStore:
     """Conversations whose last prompt was stopped before any answer (#1841).
     Read from the file each time: a warm run outlives the runner that a
-    config reload replaces, and both must see the same list."""
+    config reload replaces, and both must see the same list. A change that
+    can't be written is kept in memory and written with the next one."""
 
     def __init__(self, path: Path | None) -> None:
         self.path = path
-        self._ids: list[str] = []  # without a path only
+        self._unsaved: dict[str, bool] = (
+            {} if path is None else _UNSAVED_CANCELLED.setdefault(path, {})
+        )
 
     def _read(self) -> list[str]:
-        if self.path is None:
-            return self._ids
         raw = _load(self.path).get("conversations")
-        return [c for c in raw if isinstance(c, str)] if isinstance(raw, list) else []
+        ids = [c for c in raw if isinstance(c, str)] if isinstance(raw, list) else []
+        ids = [c for c in ids if c not in self._unsaved]
+        return ids + [c for c, cancelled in self._unsaved.items() if cancelled]
 
     def __contains__(self, conversation_id: object) -> bool:
         return conversation_id in self._read()
 
-    def set(self, conversation_id: str, cancelled: bool) -> None:
-        ids = self._read()
-        if (conversation_id in ids) == cancelled:
-            return
-        if cancelled:
-            ids.append(conversation_id)
-        else:
-            ids.remove(conversation_id)
-        self._ids = ids[-_MAX_CANCELLED:]
-        _save(self.path, {"version": 1, "conversations": self._ids})
+    def set(self, conversation_id: str, cancelled: bool) -> bool:
+        """False: the change holds, but only until Untether restarts."""
+        if (conversation_id in self) != cancelled:
+            self._unsaved.pop(conversation_id, None)  # newest last
+            self._unsaved[conversation_id] = cancelled
+        if not self._unsaved or self.path is None:
+            return True
+        ids = self._read()[-_MAX_CANCELLED:]
+        if not _save(self.path, {"version": 1, "conversations": ids}):
+            return False
+        self._unsaved.clear()
+        return True
 
 
 _FP_HEX = re.compile(r"[0-9a-f]{64}")
