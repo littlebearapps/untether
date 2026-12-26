@@ -8075,6 +8075,143 @@ async def test_1801_empty_resume_does_not_resend_a_live_turns_files(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("sent_before_the_limit", [True, False])
+async def test_1802_a_retry_skips_files_sent_before_the_time_limit(
+    tmp_path, quarantine_store, monkeypatch, sent_before_the_limit: bool
+) -> None:
+    """The limit on work after an answer cancelled the delivery between two
+    files, and the automatic retry sent the first one again: files were only
+    recorded once the whole batch was done. One cancelled while it waited
+    counts as sent too: Telegram's outbox still delivers it."""
+    import time
+    from types import SimpleNamespace
+
+    import untether.runner_bridge as rb
+    from untether.runner import JsonlStreamState, publish_run_stream
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    class _LiveEmptyThenAnswerRunner(_EmptyThenAnswerRunner):
+        async def run(self, prompt, resume):
+            if not self.calls:
+                stream = JsonlStreamState(expected_session=None)
+                stream.engine_state = SimpleNamespace(live_mode=True)
+                publish_run_stream(stream, None)
+            async for evt in super().run(prompt, resume):
+                yield evt
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    names = ["a.md", "b.md"] if sent_before_the_limit else ["b.md", "c.md"]
+    for name in names:
+        (outbox / name).write_text(name, encoding="utf-8")
+    calls: list[str] = []
+
+    async def send_file(_chat, _thread, name, *_rest) -> None:
+        calls.append(name)
+        if name == "b.md":
+            await anyio.sleep(5)
+
+    monkeypatch.setattr(rb, "_EARLY_DELIVERY_TIMEOUT_S", 0.2)
+    runner = _LiveEmptyThenAnswerRunner()
+    cfg = _outbox_cfg(FakeTransport(), send_file, outbox_cleanup=False)
+    token = set_run_base_dir(tmp_path)
+    try:
+        with anyio.fail_after(10):
+            await handle_message(
+                cfg,
+                runner=runner,
+                incoming=IncomingMessage(channel_id=1, message_id=1, text="go"),
+                resume_token=ResumeToken(engine=CODEX_ENGINE, value="sess-596"),
+                outbox_since=time.time() - 60,
+            )
+    finally:
+        reset_run_base_dir(token)
+
+    assert len(runner.calls) == 2
+    assert calls == names
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup", [True, False])
+async def test_1806_run_folder_stays_while_its_session_is_open(
+    tmp_path, cleanup: bool
+) -> None:
+    """Untether removed the empty folder after sending a live turn's file, so
+    a later background command that writes there failed. It goes once the
+    session has closed."""
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from untether.model import TURN_COMPLETE_MARKER, TurnEvent
+    from untether.runner import JsonlStreamState, publish_run_stream
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    (outbox / "one.md").write_text("one", encoding="utf-8")
+    token_ = ResumeToken(engine="claude", value="sess-1806")
+
+    class _BgRunner(ScriptRunner):
+        async def run(self, prompt, resume):
+            stream = JsonlStreamState(expected_session=None)
+            stream.engine_state = SimpleNamespace(live_mode=True)
+            publish_run_stream(stream, None)
+            async for evt in super().run(prompt, resume):
+                if isinstance(evt, TurnEvent) and evt.phase == "started":
+                    # ``echo bg > <folder>/bg.md``, with no ``mkdir -p``.
+                    (outbox / "bg.md").write_text("bg", encoding="utf-8")
+                yield evt
+
+    runner = _BgRunner(
+        [
+            Emit(StartedEvent(engine="claude", resume=token_)),
+            Emit(
+                StartedEvent(
+                    engine="claude",
+                    resume=token_,
+                    meta={"complete": TURN_COMPLETE_MARKER},
+                )
+            ),
+            Emit(CompletedEvent(engine="claude", ok=True, answer="ONE", resume=token_)),
+            Emit(
+                TurnEvent(
+                    engine="claude", phase="started", turn=2, reason="task_finished"
+                )
+            ),
+            Emit(
+                TurnEvent(
+                    engine="claude",
+                    phase="completed",
+                    turn=2,
+                    reason="task_finished",
+                    ok=True,
+                    answer="BG DONE",
+                )
+            ),
+        ],
+        engine="claude",
+        resume_value=token_.value,
+    )
+    send_file = AsyncMock()
+    token = set_run_base_dir(tmp_path)
+    try:
+        with anyio.fail_after(10):
+            await handle_message(
+                _outbox_cfg(FakeTransport(), send_file, outbox_cleanup=cleanup),
+                runner=runner,
+                incoming=IncomingMessage(channel_id=1, message_id=10, text="go"),
+                resume_token=None,
+                outbox_since=time.time() - 60,
+            )
+    finally:
+        reset_run_base_dir(token)
+
+    assert [c[0][2] for c in send_file.call_args_list] == ["one.md", "bg.md"]
+    assert (tmp_path / ".untether-outbox").exists() is not cleanup
+
+
+@pytest.mark.anyio
 async def test_924_live_turn_uses_run_since_not_turn_start(
     tmp_path, monkeypatch
 ) -> None:

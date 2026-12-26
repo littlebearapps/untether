@@ -170,7 +170,7 @@ Outbox delivery reuses the same security rules as `/file get`:
 - **Older files** — files left in the outbox by earlier sessions (or by agents running outside Untether) are never attached to an unrelated answer (#924). They stay where they are; only a run without its own folder moves or sends them (`outbox_stale_policy`, above)
 - **File count** — capped at `outbox_max_files` per delivery (default 10); extra files are listed in a notice and moved to the run folder's `.skipped/`; with `outbox_stale_policy = "send"` or `outbox_cleanup = false` they stay in the folder
 - **One folder per run** — concurrent runs on one project (another chat, a topic, a cron or webhook) each deliver only their own folder ([#1594](https://github.com/littlebearapps/untether/issues/1594)). A failed run's folder is left in place (`/file get` it if you need the files) until it's a week old: when a run ends, run folders not modified for 7 days are removed, `.skipped/` archives included (only with `outbox_cleanup = true`)
-- **Auto-cleanup** — sent files are deleted after delivery by default, preventing sensitive data accumulation
+- **Auto-cleanup** — sent files are deleted after delivery by default, preventing sensitive data accumulation. The run's folder stays while its session is open, so a background command can still write there ([#1806](https://github.com/littlebearapps/untether/issues/1806))
 - **Failed/auto-continued runs** — actual file delivery is still gated on a successful run, but skipped items (directories, deny-globbed files, oversized files) are surfaced even when the run fails or auto-continues, so you always learn what the agent intended to send. Opt out via `outbox_notify_skipped = false`.
 
 ### Engine compatibility
