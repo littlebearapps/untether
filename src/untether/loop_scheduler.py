@@ -17,7 +17,8 @@ it could fire uncapped or resurrect. Each due iteration spawns
 fresh user turn — closing a clean-idle live session first — and the
 ``[loop]`` caps apply to every iteration. ``ScheduleWakeup`` entries (waits
 longer than ``inline_threshold_seconds``) fire here only once the session
-has gone; a live session fires its own wake-up (``cli_fired_live``).
+has gone; a live session fires its own wake-up (``cli_fired_live``). So
+does a cron job the CLI accepted (``own_schedule = false``, #1773).
 
 Residual CLI jobs (``-p`` chats, ``[loop] own_schedule = false``, pre-rc20
 state) are tracked as *cron suppression* records (#926): a later
@@ -933,6 +934,9 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
       CLI's own wake-up (it holds for it, #872): expire ``cli_fired_live``.
       A process that isn't accepting (limbo, ``-p``, closing) can't fire it
       (§13 amendment 3), so keep retrying and fire once it has exited.
+    - ``cron`` the CLI accepted (``own_schedule = false``) in a session that
+      accepts input → the CLI's own timer runs it (#1773): leave this one to
+      it. Not once its scheduling is switched off in the session (#926).
     - ``cron`` and the live session is clean-idle → close it (``loop_fire``)
       and spawn the iteration; a refused close (a follow-up got in first,
       §13 amendment 2) counts as busy.
@@ -963,6 +967,17 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
             if _is_session_accepting_safe(session_id):
                 _expire(entry, reason="cli_fired_live")
                 return
+        elif (
+            entry.upstream_cron_id is not None
+            and cron_suppressed_until(session_id) is None
+            and _is_session_accepting_safe(session_id)
+        ):
+            logger.info("loop.fire_left_to_cli", loop=token, session=session_id)
+            if entry.recurring:
+                _rearm_or_expire(entry)
+            else:
+                _expire(entry, reason="cli_fired_live")
+            return
         elif (
             not chat_busy
             and _live_session_loop_closeable_safe(session_id)
