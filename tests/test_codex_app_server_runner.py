@@ -2468,10 +2468,15 @@ def _usage_note(total: int, last: int = 1000) -> dict[str, Any]:
 
 
 async def _bridge_run(
-    fake: Fake, *, cancel_at: int | None = None, followup: bool = False
+    fake: Fake,
+    *,
+    cancel_at: int | None = None,
+    followup: bool = False,
+    waiting: bool = False,
 ) -> list[str]:
     """One message through the bridge; /cancel once the thread's total is
-    *cancel_at* (in a follow-up turn with *followup*). Returns the texts."""
+    *cancel_at* (in a follow-up turn with *followup*; on a live session whose
+    first turn waits for the user with *waiting*). Returns the texts."""
     from tests.test_exec_bridge import FakeTransport
     from untether.markdown import MarkdownPresenter
     from untether.runner_bridge import (
@@ -2500,6 +2505,8 @@ async def _bridge_run(
             await gate.start_followup(state, "next", command_uuid="f1")
         while total() != cancel_at:
             await anyio.sleep(0.01)
+        while waiting and not gate._RUNS_BY_THREAD[THREAD].waiting:
+            await anyio.sleep(0.01)
         for task in list(running.values()):
             task.cancel_requested.set()
 
@@ -2509,7 +2516,7 @@ async def _bridge_run(
                 tg.start_soon(cancel)
             await handle_message(
                 cfg,
-                runner=_runner(fake, keep_live=followup),
+                runner=_runner(fake, keep_live=followup or waiting),
                 incoming=IncomingMessage(channel_id=123, message_id=10, text="hi"),
                 resume_token=ResumeToken(engine="codex", value=THREAD),
                 running_tasks=running,
@@ -2563,6 +2570,31 @@ async def test_1792_next_answer_leaves_out_the_cancelled_turns_tokens(
     assert session is not None
     assert session.totals["input_tokens"] == 275_000
     assert session.last_run["input_tokens"] == 15_000
+
+
+@pytest.mark.anyio
+async def test_1792_a_first_turn_cancelled_at_its_approval_card_counts(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live turn waiting for the user ends through Codex's own interrupt:
+    it has a completed event, but no final that would record its tokens."""
+    monkeypatch.setattr(gate, "_live_settings", lambda: (True, 60.0, 14400.0))
+    waiting = {
+        "method": "thread/status/changed",
+        "params": {
+            "threadId": THREAD,
+            "status": {"type": "active", "activeFlags": ["waitingOnApproval"]},
+        },
+    }
+    fake = Fake(tmp_path, hold_turn=True, notifications=[_usage_note(7000), waiting])
+    with capture_logs() as logs:
+        await _bridge_run(fake, cancel_at=7000, waiting=True)
+    assert "codex.live_session.interrupted" in [e["event"] for e in logs]
+    totals = [e["cumulative_input"] for e in logs if e["event"] == "usage.token_delta"]
+    assert totals == [7000]
 
 
 @pytest.mark.anyio

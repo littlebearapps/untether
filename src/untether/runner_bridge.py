@@ -10816,6 +10816,16 @@ async def handle_message(
                 resume=resume.value if resume else None,
                 elapsed_s=elapsed,
             )
+            if outcome.completed is not None and resume is not None:
+                # #1792: ended by the engine's own interrupt (an approval was
+                # waiting, a time limit), so the total came with a result that
+                # no final accounts for.
+                _apply_token_delta(
+                    runner.engine,
+                    resume.value,
+                    outcome.completed.usage,
+                    resumed=resume_token is not None,
+                )
             # #1125: a trigger's time limit stopped it, not a user.
             time_limit = running_task is not None and (
                 running_task.stop_reason == "max_elapsed"
