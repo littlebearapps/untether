@@ -238,10 +238,11 @@ def register_ask_action_model(
 def advance_ask_action_model(
     request_id: str,
     *,
-    title: str,
+    title: str | None,
     buttons: list[list[dict[str, str]]] | None,
 ) -> bool:
-    """Point the tracked action at the flow's CURRENT question.
+    """Point the tracked action at the flow's CURRENT question (``title=None``
+    keeps the one it has).
 
     ``buttons=None`` clears the keyboard from the model — used when the flow
     is answered, so the renderer's newest-first keyboard scan (#683) stops
@@ -274,7 +275,9 @@ def clear_ask_action_model(request_id: str) -> None:
 # and their HTML text), so their buttons go once that question is over.
 _QUESTION_MESSAGES: dict[str, list[tuple[Transport, MessageRef, str]]] = {}
 
+QUESTION_NOTED = "✅ Answer noted"
 QUESTION_DONE = "✅ Answered"
+QUESTION_NOT_SENT = "❌ Not delivered: the session may have ended. Send your answer as a normal message."
 QUESTION_CLOSED = "⏹️ No longer needed"
 
 
@@ -285,13 +288,17 @@ def note_question_message(
 
 
 async def close_question_messages(
-    request_id: str, outcome: str, *, keep: MessageRef | None = None
+    request_id: str,
+    outcome: str,
+    *,
+    keep: MessageRef | None = None,
+    keep_text: str = "",
 ) -> None:
     """Take the buttons off *request_id*'s own question messages (#1820).
-    ``keep``: the tapped message, which its handler edits itself."""
+    ``keep``: the tapped message, which its handler edits to ``keep_text``."""
     for transport, ref, text in _QUESTION_MESSAGES.pop(request_id, []):
         if ref == keep:
-            note_question_message(request_id, transport, ref, text)
+            note_question_message(request_id, transport, ref, keep_text)
             continue
         try:
             with message_kind("keyboard"):
@@ -428,12 +435,17 @@ def sweep_stale_registries(now: float | None = None) -> int:
             _OUTLINE_REGISTRY_TS.pop(sid, None)
             pruned += 1
     for rid, ts in list(_ASK_ACTION_MODEL_TS.items()):
-        if now - ts > _REGISTRY_TTL_SECONDS:
+        if rid in _REQUEST_TO_SESSION:
+            _ASK_ACTION_MODEL_TS[rid] = now  # still waiting: its card is in use
+        elif now - ts > _REGISTRY_TTL_SECONDS:
             _ASK_ACTION_MODEL.pop(rid, None)
             _ASK_ACTION_MODEL_TS.pop(rid, None)
+            _QUESTION_MESSAGES.pop(rid, None)
             pruned += 1
     for rid, ts in list(_KEYBOARD_ACTIONS_TS.items()):
-        if now - ts > _REGISTRY_TTL_SECONDS:
+        if rid in _REQUEST_TO_SESSION:
+            _KEYBOARD_ACTIONS_TS[rid] = now  # still waiting: its card is in use
+        elif now - ts > _REGISTRY_TTL_SECONDS:
             _KEYBOARD_ACTIONS.pop(rid, None)
             _KEYBOARD_ACTIONS_TS.pop(rid, None)
             pruned += 1
@@ -5583,6 +5595,9 @@ class ProgressEdits:
                         # arrive seconds before the buttons it points at.
                         pending_notify = self._approval_notify_text(_a)
                 elif card_moved and _kb_request_id is not None:
+                    # A push still in flight names the answered request.
+                    self._approval_notify_seq += 1
+                    notify_seq = self._approval_notify_seq
                     bg_tg.start_soon(
                         self._notify_moved_approval,
                         _kb_request_id,

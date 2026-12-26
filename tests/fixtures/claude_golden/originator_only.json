@@ -790,6 +790,7 @@
    "logs": [
     "debug callback.executed command=\"aq\" +[chat_id,logger_name]",
     "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
     "info callback.answered command=\"aq\" early=true has_toast=true +[chat_id,latency_ms,logger_name,queue_wait_ms,total_ms]",
     "info callback.dispatch command=\"aq\" +[chat_id,logger_name]",
     "info control_response.sent approved=true channel=\"pipe\" permission_mode=\"default\" request_id=\"req-ask-1\" session_id=\"golden-session-1\" tool_name=\"AskUserQuestion\" +[logger_name]"
@@ -881,6 +882,29 @@
     {
      "entities": [
       "code@34+15",
+      "code@140+32"
+     ],
+     "id": 1,
+     "keyboard": [
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 4\n\n✓ touch notes.txt\n✓ Permission resolved\n▸ ask user\n▸ ❓ Which test runner?\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
+    },
+    {
+     "extra": {
+      "parse_mode": "HTML"
+     },
+     "id": 1,
+     "keyboard": [],
+     "op": "edit",
+     "text": "✅ All questions answered"
+    },
+    {
+     "entities": [
+      "code@34+15",
       "code@144+32"
      ],
      "id": 1,
@@ -891,15 +915,6 @@
      ],
      "op": "edit",
      "text": "working · claude · <t> · step 4\n\n✓ touch notes.txt\n✓ Permission resolved\n▸ ask user\n▸ ✅ All questions answered\n\n🏷 claude-golden-1 · default\n\n↩️ claude --resume golden-session-1"
-    },
-    {
-     "extra": {
-      "parse_mode": "HTML"
-     },
-     "id": 1,
-     "keyboard": [],
-     "op": "edit",
-     "text": "✅ All questions answered"
     },
     {
      "id": 4,

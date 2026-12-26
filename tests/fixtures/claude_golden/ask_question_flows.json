@@ -566,6 +566,7 @@
   {
    "logs": [
     "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
+    "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
     "info control_response.sent approved=true channel=\"pipe\" permission_mode=\"plan\" request_id=\"req-ask-1\" session_id=\"golden-session-1\" tool_name=\"AskUserQuestion\" +[logger_name]"
    ],
    "registry": {
@@ -661,6 +662,19 @@
    ],
    "step": "do:typed_answer text=3.13, please",
    "telegram": [
+    {
+     "entities": [
+      "code@117+32"
+     ],
+     "id": 1,
+     "keyboard": [
+      [
+       "cancel => untether:cancel"
+      ]
+     ],
+     "op": "edit",
+     "text": "working · claude · <t> · step 2\n\n▸ ask user\n▸ ❓ Question 2 of 2: Which Python version?\n\n🏷 claude-golden-1 · plan\n\n↩️ claude --resume golden-session-1"
+    },
     {
      "entities": [
       "code@101+32"

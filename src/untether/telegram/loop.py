@@ -96,7 +96,7 @@ from .reply_context import (
     strip_reply_routing_lines,
 )
 from .steer import FOLLOWUP_COMMAND_IDS, maybe_steer, split_followup_command
-from .tap_guard import TAP_GUARD_S, request_on_card, text_was_for_another
+from .tap_guard import TAP_GUARD_S, question_on_card, text_was_for_another
 from .topic_state import TopicStateStore, resolve_state_path
 from .topics import (
     _maybe_update_topic_context,
@@ -141,6 +141,10 @@ _SECRET_ANSWER_ECHO = "Answer sent to Codex."
 
 
 # #1818: a typed answer that arrives before the next question could be read.
+_OTHER_QUESTION_TEXT = (
+    "That message asks a different question, so your answer wasn't sent. "
+    "The open one is: {}\nSend your answer to that."
+)
 _NEW_QUESTION_TEXT = "That's a new question: check it, then send your answer again."
 
 
@@ -4734,6 +4738,8 @@ async def run_main_loop(
                         open_ask_requests,
                         open_question_text,
                         question_just_shown,
+                        questions_in_text,
+                        reply_is_to_another_question,
                         typed_answer_target,
                     )
                     from ..runner_bridge import (
@@ -4792,6 +4798,7 @@ async def run_main_loop(
                     # starts with a directive.
                     ask_request_filter: Callable[[str], bool] | None = None
                     starts_new_run = False
+                    named_session: ResumeToken | None = None
                     try:
                         aimed = cfg.runtime.resolve_message(
                             text=text,
@@ -4813,7 +4820,7 @@ async def run_main_loop(
                             if reply_id is not None
                             else None
                         )
-                        aimed_at = aimed.resume_token
+                        aimed_at = named_session = aimed.resume_token
                         if aimed_at is None and replied_run is not None:
                             # A live card with its resume line hidden.
                             aimed_at = replied_run.resume or ResumeToken(
@@ -4824,14 +4831,32 @@ async def run_main_loop(
                                 asking_session_is, session_id=aimed_at.value
                             )
                     ask_open = open_ask_requests(msg.chat_id, ask_thread_filter)
+                    replied_text = msg.reply_to_text if msg.reply_to_is_self else None
                     replied_ask = (
-                        request_on_card(chat_id, reply_id)
+                        question_on_card(chat_id, reply_id)
                         if reply_id is not None
                         else None
                     )
-                    if replied_ask in ask_open:
+                    if replied_ask is None and replied_text:
+                        # Buttons unknown (a restart): the card's own words.
+                        replied_ask = next(
+                            (
+                                (rid, max(asked))
+                                for rid in ask_open
+                                if (asked := questions_in_text(rid, replied_text))
+                            ),
+                            None,
+                        )
+                    if (
+                        replied_ask is not None
+                        and named_session is not None
+                        and not asking_session_is(replied_ask[0], named_session.value)
+                    ):
+                        # A resume line names another conversation: that wins.
+                        replied_ask = None
+                    if replied_ask is not None and replied_ask[0] in ask_open:
                         # The card replied to is that question's own.
-                        ask_request_filter = partial(eq, replied_ask)
+                        ask_request_filter = partial(eq, replied_ask[0])
                     ask_req_id = typed_answer_target(
                         msg.chat_id,
                         ask_thread_filter,
@@ -4847,6 +4872,19 @@ async def run_main_loop(
                     typing = flow is not None and awaits_text_from(flow, msg.sender_id)
                     if ask_req_id is not None and (typing or not starts_new_run):
                         if await _ask_answer_refused(ask_req_id):
+                            return
+                        if reply_id is not None and reply_is_to_another_question(
+                            ask_req_id, replied_text, replied_ask
+                        ):
+                            logger.info(
+                                "ask_user_question.reply_to_another_question",
+                                request_id=ask_req_id,
+                            )
+                            await reply(
+                                text=_OTHER_QUESTION_TEXT.format(
+                                    _question_name(open_question_text(ask_req_id))
+                                )
+                            )
                             return
                         if not typing and (
                             (

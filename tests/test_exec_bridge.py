@@ -1383,6 +1383,36 @@ class _Overlap1793:
 
 
 @pytest.mark.anyio
+async def test_1793_a_late_push_for_an_answered_request_goes_away() -> None:
+    """Group pacing: A's push lands once the card has moved on to B."""
+    chat = _Overlap1793()
+    release = anyio.Event()
+    send = chat.transport.send
+
+    async def paced(**kwargs: Any) -> Any:
+        if not release.is_set():
+            await release.wait()
+        return await send(**kwargs)
+
+    chat.transport.send = paced  # type: ignore[method-assign]
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(chat.edits.run)
+        await chat.ask("A")
+        await chat.ask("B")
+        await chat.answer("A")
+        release.set()
+        await _settle_1319()
+        (late,) = chat.transport.send_calls
+        assert chat.transport.delete_calls == [late["ref"]]
+        assert chat.edits._approval_notify_ref is None
+        # B still gets its own.
+        await anyio.sleep(0.1)
+        assert len(chat.pushes()) == 2
+        assert chat.edits._approval_notify_ref == chat.transport.send_calls[1]["ref"]
+        chat.edits.signal_send.close()
+
+
+@pytest.mark.anyio
 async def test_1793_push_again_when_the_card_moves_to_the_next_request() -> None:
     chat = _Overlap1793()
     async with anyio.create_task_group() as tg:

@@ -25,7 +25,7 @@ await. Writes go through the transport (outbox) only.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import anyio
@@ -132,6 +132,8 @@ class _Entry:
     source: str
     queued_at: float
     ref: MessageRef | None = None
+    # The buttons on that message (fewer than ``buttons`` on a cut card).
+    shown: list[list[dict[str, Any]]] = field(default_factory=list)
     first_sent_at: float | None = None
     sent_at: float = 0.0
     reposts: int = 0
@@ -219,7 +221,7 @@ class OrphanApprovalSurface:
         found: set[str] = set()
         for entry in self._entries.values():
             if entry.ref is not None and entry.retire_reason is None:
-                found |= _callbacks_of(entry.buttons)
+                found |= _callbacks_of(entry.shown)
         return frozenset(found)
 
     def gone_card_ids(self) -> list[MessageId]:
@@ -429,7 +431,7 @@ class OrphanApprovalSurface:
                 )
             # Keep the previous copy (and the queued state) for the next tick.
             return
-        entry.ref = ref
+        entry.ref, entry.shown = ref, buttons
         self._card_ids.append(ref.message_id)
         entry.needs_send = False
         entry.sent_at = now
