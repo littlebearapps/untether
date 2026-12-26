@@ -448,6 +448,21 @@ def test_per_turn_answer_and_usage_reset() -> None:
     assert state.warm_turns == 2 and state.warm_turn_open is False
 
 
+def test_every_turn_shows_its_context_pct_1830() -> None:
+    """Each turn has a new header, so an unchanged % is sent again."""
+    events, _state = _replay_warm()
+    split = next(i for i, e in enumerate(events) if isinstance(e, TurnEvent))
+    shown = [
+        [
+            e.action.detail["context_pct"]
+            for e in part
+            if isinstance(e, ActionEvent) and "context_pct" in e.action.detail
+        ]
+        for part in (events[:split], events[split:])
+    ]
+    assert shown == [[1], [1]]
+
+
 def test_blocked_notice_only_on_the_turn_that_was_blocked_1766() -> None:
     """agy 1.6.3's ``denied_actions`` covers the process, each action once:
     turns 1, 3 and 5 are blocked (3 on an action turn 1 already listed)."""

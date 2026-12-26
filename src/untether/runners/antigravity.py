@@ -3595,6 +3595,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state.approval_steps.clear()
         state.approval_held.clear()
         state.refused_tools.clear()
+        state.ctx_emitted = None  # #1830: the turn's header starts empty
         state.result_seen = False
         state.checkpoint_seen = False
         state.t_spawn = time.monotonic()  # the footer's duration is the turn's
@@ -4118,7 +4119,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         sums every call of the turn and, on a resume, the earlier turns.
 
         Emits the ``telemetry`` action the shared header path reads (#819),
-        only when the shown value changed."""
+        when the shown value changed, or first in a live turn (#1830)."""
         if usage is None or not _is_count(usage.input_tokens):
             return []
         used = usage.input_tokens
