@@ -52,6 +52,9 @@ The chat or topic falls back to the chat's project (if the chat is a project cha
 !!! note "Claude sessions that are still open"
     If Claude Code is still holding a session open after its answer (for background tasks), `/ctx set`, `/ctx clear` or rebinding the topic closes that session, and your next message resumes it in the new project or branch, as after `/model` or `/planmode`. Background tasks still running in it are stopped with a "Settings changed" notice. Before v0.36.0 the next message could run in the old working directory ([#996](https://github.com/littlebearapps/untether/issues/996)).
 
+!!! note "Saved sessions when you change project"
+    With Claude Code, Codex and Antigravity, the chat's saved session comes along: your next message resumes it in the new project or branch. An OpenCode or Pi session can't leave its folder, so the chat keeps one per project and branch. Your next message starts a new session, or picks up the one you had there, and Untether says so when it starts one: `🆕 Started a new session here. Switch back to carry on your session in myproject.` `/new` clears them all ([#1843](https://github.com/littlebearapps/untether/issues/1843)).
+
 ## Create a bound topic
 
 In a forum-enabled group, use `/topic` to create a new forum topic pre-bound to a project and branch:

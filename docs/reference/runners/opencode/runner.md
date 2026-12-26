@@ -174,7 +174,8 @@ runs no model or tools; see [#375](https://github.com/littlebearapps/untether/is
 `opencode run --session=<id>` in another folder than the session's does the work in the session's own folder, but the
 CLI gets none of its events, prints nothing and never exits (1.19.6). When this Untether process last ran the session
 in another project, Untether refuses instead: `That session belongs to another project, /<project>…`
-(`opencode.session.other_project`), and nothing starts. It can't tell for a session from a terminal, or after Untether
+(`opencode.session.other_project`), and nothing starts.
+Plain messages never get that far: after `/ctx set` the chat has a saved session per project and branch ([#1843](https://github.com/littlebearapps/untether/issues/1843)). It can't tell for a session from a terminal, or after Untether
 restarts. The card then stays on "working"; `/cancel` it, and send `/<project>` and the resume line in one message.
 
 ### Compaction isn't shown

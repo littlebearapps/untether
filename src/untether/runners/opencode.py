@@ -764,7 +764,7 @@ class OpenCodeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 f"That session belongs to another project, /{ran_in.project}. To"
                 f" carry it on, send /{ran_in.project} and the resume line in one"
                 " message. To stay in this chat's project, send your message"
-                " without the resume line (/new if it keeps happening)."
+                " without the resume line."
             ),
             resume=resume,
             usage={PRESPAWN_BLOCKED_KEY: OTHER_PROJECT_BLOCK},

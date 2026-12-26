@@ -3,14 +3,70 @@ from __future__ import annotations
 import contextlib
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
 import anyio
 import msgspec
 
+from ..context import RunContext
 from ..utils.json_state import atomic_write_json
+
+# Engines whose session belongs to the folder it started in: Pi refuses it
+# anywhere else, and OpenCode hangs. A chat keeps one per project and branch;
+# every other engine can take its session along to another project.
+_FOLDER_BOUND_ENGINES = frozenset({"opencode", "pi"})
+
+
+def session_slot(engine: str, context: RunContext | None) -> str:
+    """The key of a chat's (or topic's) saved session: the engine, plus
+    ``@project[@branch]`` for one that can't leave its folder."""
+    if engine not in _FOLDER_BOUND_ENGINES:
+        return engine
+    project = (context.project if context is not None else None) or ""
+    branch = f"@{context.branch}" if context is not None and context.branch else ""
+    return f"{engine}@{project}{branch}"
+
+
+def saved_session(
+    sessions: Mapping[str, Any], engine: str, context: RunContext | None
+) -> str | None:
+    # A bare engine key of a folder-bound engine is from before the slots: its
+    # folder isn't known, and the next save replaces it.
+    for key in (session_slot(engine, context), engine):
+        if key in sessions and sessions[key].resume:
+            return sessions[key].resume
+    return None
+
+
+def save_session(
+    sessions: dict[str, Any], engine: str, context: RunContext | None, state: Any
+) -> None:
+    sessions.pop(engine, None)
+    slot = session_slot(engine, context)
+    sessions.pop(slot, None)  # newest last
+    sessions[slot] = state
+
+
+def engine_slots(sessions: Mapping[str, Any], engine: str) -> list[str]:
+    return [key for key in sessions if key.split("@", 1)[0] == engine]
+
+
+def session_kept_elsewhere(
+    sessions: Mapping[str, Any], engine: str, context: RunContext | None
+) -> RunContext | None:
+    """Where the engine's newest saved session of another project (or branch)
+    is; None without one."""
+    here = session_slot(engine, context)
+    others = [
+        key for key in engine_slots(sessions, engine) if key not in (here, engine)
+    ]
+    if not others:
+        return None
+    _, _, place = others[-1].partition("@")
+    project, _, branch = place.partition("@")
+    return RunContext(project=project or None, branch=branch or None)
 
 
 class _Logger(Protocol):
