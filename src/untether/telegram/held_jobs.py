@@ -38,12 +38,15 @@ RUN_HELD_TOAST = "Starting the held messages"
 HELD_CARD_GRACE_S = 1.0
 
 
-# How long a cancelled run may take to stop and be checked for a change.
+# How long a run that is ending may take to stop and be checked for a change.
 ENDING_RUN_WAIT_S = 30.0
 
 
-def _ending_runs(running_tasks: RunningTasks | None) -> list[RunningTask]:
-    """Cancelled agy runs whose config check is still to come."""
+def _ending_runs(
+    running_tasks: RunningTasks | None, root: str | None = None
+) -> list[RunningTask]:
+    """Cancelled agy runs (in the project at ``root``) whose config check is
+    still to come."""
     from ..runner_bridge import running_task_is_live_idle
 
     ending = []
@@ -57,37 +60,60 @@ def _ending_runs(running_tasks: RunningTasks | None) -> list[RunningTask]:
             continue
         stream = getattr(task.edits, "stream", None)
         state = getattr(stream, "engine_state", None)
-        if getattr(state, "effective_mode", None) not in ("full", "ask"):
+        scan = getattr(getattr(state, "precheck", None), "scan", None)
+        run_root = str(scan.root) if scan is not None else None
+        if getattr(state, "effective_mode", None) not in (
+            "full",
+            "ask",
+        ) and config_hold.same_project(root, run_root):
             ending.append(task)
     return ending
 
 
-def may_hold(running_tasks: RunningTasks | None, received_at: float) -> bool:
-    """Whether a config change that a message received then hasn't been told
-    about is on record, or could still be found."""
-    return config_hold.pending(received_at) or bool(_ending_runs(running_tasks))
+def may_hold(
+    running_tasks: RunningTasks | None, received_at: float | None = None
+) -> bool:
+    """Whether a config change (that a message received then hasn't been told
+    about) is on record, or could still be found by a run that is ending."""
+    return (
+        config_hold.pending(received_at)
+        or bool(config_hold.checks())
+        or bool(_ending_runs(running_tasks))
+    )
 
 
-async def ending_runs_checked(running_tasks: RunningTasks | None) -> None:
+async def ending_runs_checked(
+    running_tasks: RunningTasks | None, root: str | None = None
+) -> None:
+    """Nothing starts in a project while a run there that may have changed its
+    config is still being checked."""
     with anyio.move_on_after(ENDING_RUN_WAIT_S):
-        for task in _ending_runs(running_tasks):
+        for task in _ending_runs(running_tasks, root):
             await task.done.wait()
+        for check in config_hold.checks(root):
+            await check.wait()
 
 
-async def hold_for_job(job: ThreadJob, *, cwd_for: CwdFor) -> JobHold | None:
-    if job.resume_token.engine != "antigravity" or not config_hold.pending():
+async def hold_for_job(
+    job: ThreadJob, *, cwd_for: CwdFor, running_tasks: RunningTasks | None = None
+) -> JobHold | None:
+    if job.resume_token.engine != "antigravity" or not may_hold(running_tasks):
         return None
     try:
         cwd = await cwd_for(job)
         if cwd is None:
             return None
         root = await anyio.to_thread.run_sync(config_hold.root_of, cwd)
+        await ending_runs_checked(running_tasks, root)
+        # Again: the run may have moved it.
+        root = await anyio.to_thread.run_sync(config_hold.root_of, cwd)
     except ConfigError:
         return None  # no usable folder: the run refuses with the reason
     except Exception:  # noqa: BLE001 — can't rule a change out
         logger.warning("held_jobs.check_failed", chat_id=job.chat_id, exc_info=True)
+        await ending_runs_checked(running_tasks)
         await config_hold.notice_settled(None)
-        return config_hold.hold_unknown()
+        return config_hold.hold_unknown() if config_hold.pending() else None
     await config_hold.notice_settled(root)
     return config_hold.hold_for(root, (job.chat_id, job.thread_id))
 
@@ -129,9 +155,11 @@ async def announce_before_run(
 ) -> None:
     """The same just before agy loads the change, for a run nobody is there to
     release: a trigger's, say."""
-    if cwd is not None:
-        await ending_runs_checked(running_tasks)
-    if cwd is None or not config_hold.owed():
+    if cwd is None or not may_hold(running_tasks):
+        return
+    root = await anyio.to_thread.run_sync(config_hold.root_of, cwd)
+    await ending_runs_checked(running_tasks, root)
+    if not config_hold.owed():
         return
     root = await anyio.to_thread.run_sync(config_hold.root_of, cwd)
     await config_hold.notice_settled(root)

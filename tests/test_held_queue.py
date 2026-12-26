@@ -43,6 +43,7 @@ CHAT = 123
 @pytest.fixture(autouse=True)
 def _clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config_hold, "_CHANGES", {})
+    monkeypatch.setattr(config_hold, "_CHECKS", {})
     monkeypatch.setattr(config_hold, "_UNKNOWN_SHOWN", [])
     home = tmp_path / "gemini-config"
     home.mkdir()
@@ -77,6 +78,7 @@ class Chat:
         self.transport = FakeTransport()
         self.bot = FakeBot()
         self.starts: list[str] = []
+        self.others: dict[str, ProjectConfig] = {}
         monkeypatch.setattr(SpyRunner, "starts", self.starts)
         lines = (FIXTURES / "warm_two_turns.script").read_text().splitlines()
         if not monkeypatch.warm:  # type: ignore[attr-defined]
@@ -159,7 +161,9 @@ class Chat:
             bot=self.bot,
             runtime=TransportRuntime(
                 router=_make_router(runner),
-                projects=ProjectsConfig({"p": project}, "p", {CHAT: "p"}),
+                projects=ProjectsConfig(
+                    {"p": project, **self.others}, "p", {CHAT: "p"}
+                ),
                 config_path=self.tmp_path / "untether.toml",
             ),
             chat_id=CHAT,
@@ -623,6 +627,115 @@ async def test_after_the_notice_a_new_conversation_starts_at_once(chat: Any) -> 
     )
     assert chat.held_cards() == []
     assert not any("queued" in t for t in _all_texts(chat.transport))
+
+
+async def test_run_anyway_for_one_project_leaves_the_others_message_held(
+    chat: Any, tmp_path: Path
+) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    chat.others["q"] = ProjectConfig(alias="q", path=other, worktrees_dir=Path(".w"))
+
+    def card_of(name: str) -> dict[str, Any]:
+        (card,) = [c for c in chat.held_cards() if name in c["message"].text]
+        return card
+
+    async def script():
+        config_hold.note_change(str(other), ["other.json"], final=False)
+        await anyio.sleep(0.01)
+        chat.plant()
+        yield chat.msg("/new", 11)
+        yield chat.msg("TWO", 12)
+        await chat.held()
+        yield chat.msg("/ctx set q", 13)
+        await anyio.sleep(0.1)
+        yield chat.msg("THREE", 14)
+        await chat.until(lambda: len(chat.held_cards()) == 2)
+        yield chat.tap_run(card_of("hooks.json"))
+        await chat.until(lambda: "TWO" in chat.starts)
+        await anyio.sleep(0.3)
+        chat.go()  # TWO's run ends: the conversation is free
+        await anyio.sleep(0.3)
+        assert "THREE" not in chat.starts
+        yield chat.tap_run(card_of("other.json"))
+        await chat.until(lambda: "THREE" in chat.starts)
+
+    await chat.drive(script, mode="workspace", warm=chat.warm, queue_two=False)
+    assert chat.starts == ["ONE", "TWO", "THREE"]
+
+
+@pytest.mark.parametrize("changed", [True, False])
+async def test_another_conversation_waits_for_the_check_too(
+    chat: Any, slow_check: None, changed: bool
+) -> None:
+    """A resumed conversation in the same project, cancelled run or not."""
+
+    async def script():
+        if changed:
+            chat.plant()
+        yield chat.msg("/cancel", 11)
+        yield chat.msg("`agy --conversation another-one`\nTWO", 12)
+        await chat.until(lambda: chat.held_cards() or len(chat.starts) > 1)
+        assert bool(chat.held_cards()) is changed
+        if changed:
+            assert chat.starts == ["ONE"]
+            yield chat.tap_run(chat.held_cards()[0])
+            await chat.until(lambda: len(chat.starts) > 1)
+
+    await chat.drive(script, mode="workspace", warm=chat.warm, queue_two=False)
+    assert len(chat.starts) == 2 and _notices(chat.transport) == []
+
+
+@pytest.mark.parametrize("where", ["same", "inside", "elsewhere"])
+@pytest.mark.parametrize("ending", ["cancelled", "checking"])
+async def test_a_job_waits_for_the_check_in_its_own_project_only(
+    tmp_path: Path, ending: str, where: str
+) -> None:
+    from types import SimpleNamespace
+
+    from untether.runner_bridge import RunningTask
+
+    root = {
+        "same": tmp_path,
+        "inside": tmp_path / "sub",
+        "elsewhere": tmp_path.parent / "elsewhere",
+    }[where]
+    task = RunningTask(engine="antigravity")
+    precheck = SimpleNamespace(scan=SimpleNamespace(root=root))
+    state = SimpleNamespace(effective_mode="workspace", precheck=precheck)
+    task.edits = SimpleNamespace(stream=SimpleNamespace(engine_state=state))  # type: ignore[assignment]
+    holds: list[JobHold | None] = []
+
+    async def cwd_for(_job: ThreadJob) -> Path:
+        return tmp_path
+
+    async def decide() -> None:
+        holds.append(
+            await held_jobs.hold_for_job(
+                ThreadJob(CHAT, 1, "x", ResumeToken("antigravity", "s")),
+                cwd_for=cwd_for,
+                running_tasks={MessageRef(1, 1): task},
+            )
+        )
+
+    config_hold.note_change("/other-project", ["z"])
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            if ending == "cancelled":
+                task.cancel_requested.set()
+                tg.start_soon(decide)
+                await anyio.sleep(0.1)
+                assert bool(holds) is (where == "elsewhere")
+                config_hold.note_change(str(tmp_path), ["a"], final=False)
+                task.done.set()
+            else:
+                with config_hold.checking(str(root)):
+                    tg.start_soon(decide)
+                    await anyio.sleep(0.1)
+                    assert bool(holds) is (where == "elsewhere")
+                    config_hold.note_change(str(tmp_path), ["a"], final=False)
+    (hold,) = holds
+    assert (hold is None) is (where == "elsewhere")
 
 
 async def test_a_trigger_waits_for_a_cancelled_runs_check() -> None:
@@ -1555,3 +1668,53 @@ async def test_run_anyway_works_on_the_replacement_card() -> None:
     assert await _scheduler(body, lambda _job: _hold("/p")) == ["m1"]
     # The person tapped that very card: nothing is owed any more.
     assert _hold("/p").until < INF
+
+
+async def test_run_anyway_covers_only_the_change_on_its_card() -> None:
+    """Two projects in one queue; the other one's change is the older."""
+    holds = {
+        "a": JobHold(since=5.0, until=float("inf"), note="A changed"),
+        "b": JobHold(since=3.0, until=float("inf"), note="B changed"),
+    }
+
+    async def body(s: ThreadScheduler, ran: list[str], shown: list[tuple]) -> None:
+        for n, text in ((1, "a"), (2, "b")):
+            await s.enqueue_resume(
+                1, n, text, TOKEN, progress_ref=MessageRef(1, 100 + n)
+            )
+        await anyio.sleep(0.02)
+        assert await s.release_held(1, 101, 5.0)
+        await anyio.sleep(0.02)
+        assert ran == ["a"] and shown[-1] == ("b", "B changed")
+        assert await s.release_held(1, 102, 3.0)
+
+    assert await _scheduler(body, lambda job: holds[job.text]) == ["a", "b"]
+
+
+@pytest.mark.parametrize("drop", ["cancel", "new"])
+async def test_a_message_can_be_dropped_while_its_hold_is_decided(drop: str) -> None:
+    ran: list[str] = []
+    checking, go = anyio.Event(), anyio.Event()
+
+    async def run_job(job: ThreadJob) -> None:
+        ran.append(job.text)
+
+    async def hold_job(job: ThreadJob) -> None:
+        if job.text == "a":
+            checking.set()
+            await go.wait()
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            s = ThreadScheduler(task_group=tg, run_job=run_job, hold_job=hold_job)
+            await s.enqueue_resume(1, 1, "a", TOKEN, progress_ref=MessageRef(1, 101))
+            await checking.wait()
+            if drop == "cancel":
+                assert await s.cancel_queued(1, 101) is not None
+            else:
+                assert [j.text for j in s.drop_for_new(1)] == ["a"]
+            await s.enqueue_resume(1, 2, "b", TOKEN, progress_ref=MessageRef(1, 102))
+            go.set()
+            await anyio.sleep(0.05)
+    assert ran == ["b"]
+    assert s.is_idle() and not s.has_unstarted(TOKEN)

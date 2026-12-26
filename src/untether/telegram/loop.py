@@ -3507,7 +3507,11 @@ async def run_main_loop(
                     options_for=_job_run_options,
                     cwd_for=_job_run_cwd,
                 ),
-                hold_job=partial(held_jobs.hold_for_job, cwd_for=_job_run_cwd),
+                hold_job=partial(
+                    held_jobs.hold_for_job,
+                    cwd_for=_job_run_cwd,
+                    running_tasks=state.running_tasks,
+                ),
                 show_held=partial(held_jobs.show_held, cfg),
             )
             # #965 plan-auto: the bridge queues an auto-approved plan's run.
@@ -3882,12 +3886,6 @@ async def run_main_loop(
                 chat_session_store=state.chat_session_store,
             )
 
-            async def _set_when_checked(ready: anyio.Event) -> None:
-                try:
-                    await held_jobs.ending_runs_checked(state.running_tasks)
-                finally:
-                    ready.set()
-
             async def dispatch_prompt_run(
                 *,
                 route: first_start.Route | None = None,
@@ -4119,16 +4117,14 @@ async def run_main_loop(
                     and released is None
                 ):
                     # #1839: a new conversation is held for a changed config
-                    # too, and so are the messages after it.
+                    # too, and so are the messages after it in its project.
                     scope = _arrival_scope(msg, chat_session_key, topic_key)
-                    fresh_key = f"fresh:antigravity:{scope}"
+                    where = (context.project, context.branch) if context else None
+                    fresh_key = f"fresh:antigravity:{scope}:{where}"
                     if scheduler.is_waiting(fresh_key) or held_jobs.may_hold(
                         state.running_tasks, msg.received_at
                     ):
-                        fresh = FreshStart(
-                            fresh_key, start_released, ready=anyio.Event()
-                        )
-                        tg.start_soon(_set_when_checked, fresh.ready)
+                        fresh = FreshStart(fresh_key, start_released)
                 if resume_token is None and fresh is None:
                     if start_key is None:
                         arrival_order.done(ticket)

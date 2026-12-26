@@ -16,7 +16,8 @@ from __future__ import annotations
 import math
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +53,8 @@ class _Change:
 
 # Real project root -> what changed there. One small entry per project.
 _CHANGES: dict[str, _Change] = {}
+# The checks after a run going on now, each with its project's root.
+_CHECKS: dict[anyio.Event, str] = {}
 # The newest ``since`` a :func:`hold_unknown` card showed, and when.
 _UNKNOWN_SHOWN: list[tuple[float, float]] = []
 
@@ -95,6 +98,30 @@ def _card_shown(change: _Change) -> None:
 def root_of(cwd: Path) -> str:
     """Blocking."""
     return os.path.realpath(antigravity_scan.find_project_root(cwd))
+
+
+def same_project(root: str | None, other: str | None) -> bool:
+    """Also one inside the other (a run can move the root: a new ``.git``), or
+    either unknown."""
+    if root is None or other is None:
+        return True
+    a, b = Path(root), Path(other)
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+@contextmanager
+def checking(root: str) -> Iterator[None]:
+    event = anyio.Event()
+    _CHECKS[event] = root
+    try:
+        yield
+    finally:
+        del _CHECKS[event]
+        event.set()
+
+
+def checks(root: str | None = None) -> list[anyio.Event]:
+    return [event for event, at in _CHECKS.items() if same_project(root, at)]
 
 
 def note_change(root: str, paths: list[str], *, final: bool = True) -> None:

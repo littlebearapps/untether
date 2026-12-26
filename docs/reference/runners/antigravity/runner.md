@@ -640,16 +640,17 @@ for this, as a tripwire and not a sandbox:
   check after the run couldn't finish although the one before it did), messages Untether received before that run's
   final wait instead of starting: `⏸ Held: agy's config changed during a run (…). Check it first. Then tap Run
   anyway to start the held messages, or send a new message: it runs after them.` **Run anyway** on any held card
-  starts that session's queue, in order. It covers only what its card shows: if a later Workspace or
+  starts that session's queue, in order. It covers only what its card shows, never another project's change: if a later Workspace or
   Plan first run in the project has found another change since, the queue is held again and the card lists every change
   so far. Tapping it doesn't check the files again, so an edit made outside a run isn't listed. The files named first are hooks, MCP servers and
   plugins. If Untether can't look up the project while a change is waiting, it holds the message and says so. **cancel** drops one message and `/new` drops them all. A run stopped with
   `/cancel` is checked too. When no answer said so (the run was cancelled, or its final never reached the chat) and no
   queued message's card does, one message names the files: `⚠️ agy's config changed during a run (…), and no answer
   said so.` If that can't be sent, it's still owed: the next message in the session is held once with a card, and a run
-  nobody can release (a cron or webhook) tries the message again right before agy starts, then starts either way. A
-  prompt that starts a new conversation, also right after `/new`, is held in the same way, and it first waits up to
-  30 seconds for the check of a run that has just been cancelled in that project. Each change is told once: a message sent within that second gets the held
+  nobody can release (a cron or webhook) tries the message again right before agy starts, then starts either way. One
+  rule covers every Antigravity message, whether it was queued, resumes another conversation or starts a new one (also
+  right after `/new`): while a run in that project is being stopped or checked, the message waits (30 seconds at most;
+  **cancel** and `/new` still drop it); if the check found a change, it's held as above. Each change is told once: a message sent within that second gets the held
   card instead of the notice, and one that arrived before the notice was delivered is
   held with a short card that points to it; a message sent after the notice runs. Only a message known to be in the chat counts (not an edit that a newer
   one replaced); a held card that can't be edited is sent as a new message, and every new message tries again. It works the same with live sessions on or off, and when nothing changed a queued

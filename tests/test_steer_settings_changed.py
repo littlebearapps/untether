@@ -110,6 +110,7 @@ def _install(
 def _cleanup():
     gate_server._reset_for_tests()
     steer_mod._NOTICED.clear()
+    rb._FOLLOWUP_ANCHORS.clear()  # another file's test may leave some
     yield
     gate_server._reset_for_tests()
     rb._FOLLOWUP_ANCHORS.clear()

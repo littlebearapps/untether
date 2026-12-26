@@ -1930,6 +1930,16 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     async def _rescan(
         self, pre: _RunPrecheck, decision: ModeDecision, *, final: bool = True
     ) -> list[UntetherEvent]:
+        if pre.scan is None or decision.mode not in _NO_BYPASS_MODES:
+            return await self._rescan_now(pre, decision, final=final)
+        from ..antigravity import config_hold
+
+        with config_hold.checking(str(pre.scan.root)):
+            return await self._rescan_now(pre, decision, final=final)
+
+    async def _rescan_now(
+        self, pre: _RunPrecheck, decision: ModeDecision, *, final: bool
+    ) -> list[UntetherEvent]:
         """The planted-config re-scan after a turn: its ⚠️ rows. A change to
         agy's own set in Workspace or Plan first also holds the queued
         messages (``antigravity/config_hold.py``)."""
