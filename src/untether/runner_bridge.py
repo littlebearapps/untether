@@ -2977,10 +2977,21 @@ def _trim_line(text: str, limit: int) -> str:
     return line
 
 
-def _approval_reminder_headline(info: _PendingRequestInfo | None, mins: int) -> str:
-    """#919: user-facing headline for the pending-approval stall reminder."""
+def _approval_reminder_headline(
+    info: _PendingRequestInfo | None, mins: int, wait_s: int | None = None
+) -> str:
+    """#919: user-facing headline for the pending-approval stall reminder.
+
+    *wait_s*: when the engine gives up on the request (#1831)."""
     tail = "The session is paused, not stuck."
     kind = info.kind if info is not None else "unknown"
+    if wait_s is not None:
+        outcome = (
+            "the agent carries on without an answer"
+            if kind == "question"
+            else "the request is denied"
+        )
+        tail += f" Once it has waited {_format_hold_span(wait_s)}, {outcome}."
     if kind == "question":
         how = (
             "tap an option above or reply with your answer"
@@ -4254,7 +4265,11 @@ class ProgressEdits:
                     # request, in its internal log form).
                     _approval_info = self._pending_request_info()
                     _is_approval_reminder = True
-                    parts = [_approval_reminder_headline(_approval_info, mins)]
+                    parts = [
+                        _approval_reminder_headline(
+                            _approval_info, mins, self._request_wait_s(_approval_info)
+                        )
+                    ]
                     if (
                         _approval_info is not None
                         and _approval_info.kind == "question"
@@ -4266,7 +4281,7 @@ class ProgressEdits:
                     parts = [
                         f"⏳ Antigravity is waiting for {n_bg} background"
                         f" task{'' if n_bg == 1 else 's'} ({mins} min) — agy"
-                        " holds its answer until they finish (up to 30 min)."
+                        " holds its answer until they finish."
                     ]
                 elif (
                     diag is not None
@@ -4969,6 +4984,17 @@ class ProgressEdits:
                     kind="tool", request_id=rid, tool_name=tool_name
                 )
             return _PendingRequestInfo(kind="unknown", request_id=rid)
+        return None
+
+    def _request_wait_s(self, info: _PendingRequestInfo | None) -> int | None:
+        """#1831: how long the engine waits for an answer before it goes on
+        without one (Antigravity's gate), or None when it waits for good."""
+        if info is None or info.request_id is None:
+            return None
+        for action_state in self.tracker._actions.values():
+            detail = action_state.action.detail
+            if detail.get("request_id") == info.request_id:
+                return detail.get("wait_s")
         return None
 
     def _count_stall_warning(self) -> None:

@@ -122,7 +122,7 @@ When agy finishes, the final message carries the answer, a footer and the resume
   and starts nothing. See [Cross-environment resume](cross-environment-resume.md).
 
 agy sends one answer per run. If it started a background command or a timer, it holds the answer until that
-finishes (up to 30 minutes) and the progress message shows `⏳ Antigravity is waiting for 1 background task …`.
+finishes and the progress message shows `⏳ Antigravity is waiting for 1 background task …`.
 That isn't a stall.
 
 **Background work.** Commands still running in the background, timers and subagents are listed in a
@@ -136,7 +136,7 @@ check for it and stop it yourself when you're done. Details:
 <!-- <img src="../assets/screenshots/antigravity-background-block.jpg" alt="Antigravity progress message with a background block listing a running command and a subagent" width="360" loading="lazy" /> -->
 
 **An answer held for background work.** Nothing of the held answer shows until the background work has finished, so
-the block ends with `agy sends its answer when this work finishes (up to 30 min)`. If you `/cancel` during that
+the block ends with `agy sends its answer when this work finishes`. If you `/cancel` during that
 wait, agy doesn't hand over the answer it was holding; the cancelled message says so. The conversation keeps it,
 though: send a message such as "repeat your last answer" to see it.
 

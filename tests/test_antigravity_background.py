@@ -856,7 +856,7 @@ def test_hold_notes_follow_the_listed_tasks() -> None:
     )
     assert block is not None
     assert block.split(HARD_BREAK)[-1] == (
-        "agy sends its answer when this work finishes \\(up to 30 min\\)"
+        "agy sends its answer when this work finishes"
     )
     # #1372: without the gate's Stop signal nothing says an answer existed.
     assert state.cancelled_hold_note() == (

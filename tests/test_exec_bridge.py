@@ -14770,6 +14770,38 @@ def test_919_headline_tool_named() -> None:
     assert ("approval to use " + long_name[:39] + "…") in text
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("event", "kind", "tail"),
+    [
+        (
+            _tool_action_919(tool_name="run_command"),
+            "tool",
+            " Once it has waited 15 min, the request is denied.",
+        ),
+        (
+            _ask_action_919(),
+            "question",
+            " Once it has waited 15 min, the agent carries on without an answer.",
+        ),
+    ],
+)
+async def test_reminder_names_the_engines_deadline_1831(event, kind, tail) -> None:
+    """Antigravity's gate gives up on a request; Claude and Codex never do."""
+    from untether.runner_bridge import _approval_reminder_headline
+
+    edits = _make_edits(FakeTransport(), _KeyboardPresenter())
+    await edits.on_event(event)
+    info = edits._pending_request_info()
+    assert info.kind == kind
+    text = _approval_reminder_headline(info, 10, edits._request_wait_s(info))
+    assert text.endswith("The session is paused, not stuck.")
+
+    event.action.detail["wait_s"] = 900
+    text = _approval_reminder_headline(info, 10, edits._request_wait_s(info))
+    assert text.endswith("The session is paused, not stuck." + tail)
+
+
 @pytest.mark.parametrize("which", ["tool_unnamed", "unknown", "none"])
 def test_919_headline_tool_unnamed_and_unknown(which) -> None:
     from untether.runner_bridge import _approval_reminder_headline
@@ -16397,7 +16429,7 @@ async def test_stall_monitor_background_waiting_is_expected_wait() -> None:
     assert texts, "the ⏳ status line is sent"
     assert texts[0].startswith(
         "⏳ Antigravity is waiting for 2 background tasks (0 min) — agy holds its"
-        " answer until they finish (up to 30 min)."
+        " answer until they finish."
     )
     assert all("session may be stuck" not in t for t in texts)
     assert all("warned" not in t for t in texts)

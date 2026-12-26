@@ -164,7 +164,7 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
 
 ## Gotchas
 
-- agy holds its answer until background commands and timers end (up to 30 min); stall warnings become a
+- agy holds its answer until background commands and timers end (34 min seen on 1.6.4); stall warnings become a
   `background_waiting` notice, and a `/cancel` during the hold loses the answer (`result.response` empty).
 - Every running `run_command` counts as possible background work after 5 s (the stream carries no
   `WaitMsBeforeAsync`); subagent completions are attributed FIFO unless a timer's output names the sender.

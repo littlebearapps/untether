@@ -1214,6 +1214,7 @@ class GateRun:
                     "tool_name": tool,
                     "inline_keyboard": {"buttons": buttons},
                     "line_breaks": True,  # #1080: one card line per line
+                    "wait_s": self.wait_s,  # #1831: for the reminder
                 },
             )
         )
@@ -1401,6 +1402,7 @@ class GateRun:
                     "ask_question": questions[0]["question"],
                     "ask_flow": True,
                     "inline_keyboard": {"buttons": get_question_option_buttons(flow)},
+                    "wait_s": self.wait_s,  # #1831
                 },
             )
         )

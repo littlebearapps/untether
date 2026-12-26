@@ -480,9 +480,10 @@ def _log_scalar(value: Any) -> Any:
 
 # 08 §6 (#975): tools that can hold agy's single result while they run.
 _BACKGROUND_TOOLS = frozenset({"run_command", "schedule", "manage_task"})
-# 08 §6 (#975, D26/D27): agy holds its answer for a background task for at
-# most 30 min (1.2.9); past that + 60 s grace the wait is no longer expected
-# and ordinary liveness / stall handling resumes.
+# 08 §6 (#975, D26/D27): agy holds its answer for a background task. 1.2.9
+# gave up after 30 min; 1.6.4 held one for 34 min and then answered (#1831).
+# Past this the wait is no longer expected and ordinary liveness / stall
+# handling resumes.
 _AGY_BACKGROUND_CAP_S = 1860.0
 # D33 / P-B6 (#978): agy picks ``WaitMsBeforeAsync`` per ``run_command`` call
 # (5000, 10000 and 0 seen on 1.3.3) but the 1.3.3 stream carries only
@@ -1717,13 +1718,12 @@ class AntigravityStreamState:
 
 # #1061. The held answer stays in agy's conversation (probe rc4-h2: a
 # resumed "repeat your previous answer" returned it word for word).
-BACKGROUND_HOLD_NOTE = "agy sends its answer when this work finishes (up to 30 min)"
+BACKGROUND_HOLD_NOTE = "agy sends its answer when this work finishes"
 # The gate's ``Stop`` hook reported ``fullyIdle: false`` (probe pb2: the
 # model's turn is over and agy waits for a timer or a background task, which
 # may still start another model call).
 BACKGROUND_TURN_DONE_NOTE = (
     "agy has finished its turn and sends the answer when this work finishes"
-    " (up to 30 min)"
 )
 CANCELLED_HOLD_NOTE = (
     "⏳ Cancelled while agy was holding its answer for background work, so"

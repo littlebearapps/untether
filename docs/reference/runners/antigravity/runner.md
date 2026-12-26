@@ -798,7 +798,7 @@ the bridge's `⚠️ The session ended before this message ran — please send i
 and closes at that turn's `result`, so a steer only ever reaches the turn that is running.
 
 While agy has ended its turn but holds its result for [background work](#background-commands), there is no model call
-to inject into: the steer is read at the first one after that work ends (a hold can last 30 minutes). `Stop` with
+to inject into: the steer is read at the first one after that work ends (a hold can last more than 30 minutes). `Stop` with
 `fullyIdle: false` tells Untether about the hold, so the reply is then `↪️ Sent to the current run. Antigravity is
 waiting for its background work and reads this when that finishes.`
 ([#1723](https://github.com/littlebearapps/untether/issues/1723)).
@@ -1138,17 +1138,17 @@ Run `agy models` on the host for the model list. Untether never reads agy's sett
 
 ## Background commands
 
-agy sends one answer per run and holds it until background commands and timers finish (up to 30 minutes). While
-it waits:
+agy sends one answer per run and holds it until background commands and timers finish. agy 1.2.9 gave up after 30
+minutes; 1.6.4 held an answer for 34 minutes and then sent it ([#1831](https://github.com/littlebearapps/untether/issues/1831)). While it waits:
 
 - the progress message lists what is still running in a `⏳ background (N)` block (see below);
 - a shell command that counts as background is also retitled `⏳ background: <command>` on the next line agy
   prints;
 - where a stall warning would otherwise appear, the progress message shows `⏳ Antigravity is waiting for 1 background task
-  (N min) — agy holds its answer until they finish (up to 30 min).` The run is not auto-cancelled for it
+  (N min) — agy holds its answer until they finish.` The run is not auto-cancelled for it
   (`subprocess.background_wait` in the logs, stall reason `background_waiting`);
 - when the run ends or is cancelled, Untether also stops the child processes it saw agy start;
-- the `⏳ background` block ends with `agy sends its answer when this work finishes (up to 30 min)`
+- the `⏳ background` block ends with `agy sends its answer when this work finishes`
   ([#1061](https://github.com/littlebearapps/untether/issues/1061)). agy prints nothing while it holds its answer, and when it is stopped during the hold its
   `result.response` is empty even though the answer's model call ran (agy 1.3.3), so the answer can't be shown from
   the stream. A `/cancel` while a listed task is still running adds a note to the cancelled message: the answer

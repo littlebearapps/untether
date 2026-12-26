@@ -312,9 +312,9 @@ Run `agy update` on the host. The next message works without a restart.
 
 ### Antigravity seems stuck after answering
 
-**Symptoms:** `⏳ Antigravity is waiting for 1 background task (N min) — agy holds its answer until they finish (up to 30 min).`
+**Symptoms:** `⏳ Antigravity is waiting for 1 background task (N min) — agy holds its answer until they finish.`
 
-agy sends one answer per run and holds it until background commands it started have finished, for up to 30 minutes. This isn't a stall, and the run isn't auto-cancelled for it. `/cancel` stops the run and the background commands. A command that hangs in the foreground looks the same for up to about 31 minutes; after that the ordinary [stall warnings](#stall-warnings) apply.
+agy sends one answer per run and holds it until background commands it started have finished, which can take longer than 30 minutes. This isn't a stall, and the run isn't auto-cancelled for it. `/cancel` stops the run and the background commands. A command that hangs in the foreground looks the same for up to about 31 minutes; after that the ordinary [stall warnings](#stall-warnings) apply.
 
 ### A scheduled Antigravity run was refused because its workspace config changed
 
@@ -431,7 +431,7 @@ The stall watchdog monitors engine subprocesses for periods of inactivity (no JS
 | Engine process stopped (`kill -STOP`, state `T`) or blocked on I/O (state `D`) | 5 min (10 min while a tool runs) | `⏳ Engine process is stopped (N min) — something on the host paused it` or `⏳ Engine process is waiting on disk or network (N min)` (the state letter is in the logs, [#1439](https://github.com/littlebearapps/untether/issues/1439)) |
 | Pending user approval / question | 10 min, then every 30 min | `⏳ Waiting for your approval to use Write (N min) — tap Approve or Deny above. The session is paused, not stuck.` |
 
-The pending-approval reminder names what it's waiting for: a question reads "⏳ Waiting for your answer" (with the question underneath) and a plan reads "⏳ Waiting for you to approve the plan". The reminder is removed once you answer, and a later reminder replaces the earlier one.
+The pending-approval reminder names what it's waiting for: a question reads "⏳ Waiting for your answer" (with the question underneath) and a plan reads "⏳ Waiting for you to approve the plan". On Antigravity it also says what happens at the deadline: a request is denied, and a question goes unanswered, once it has waited 15 minutes (`untether agy-gate install --wait-s` changes that). The reminder is removed once you answer, and a later reminder replaces the earlier one.
 
 While Antigravity holds its answer for a background command, the stall warning is replaced by a `⏳ Antigravity is waiting for 1 background task …` line and the run isn't auto-cancelled; see [Antigravity seems stuck after answering](#antigravity-seems-stuck-after-answering).
 
