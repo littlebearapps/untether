@@ -72,7 +72,8 @@ class ExportSession:
 
 def _session_engine(events: list[dict]) -> str | None:
     for evt in events:
-        if evt.get("type") == "started":
+        # #1815: a resumed run can be cancelled before its ``started``.
+        if evt.get("type") in ("started", "cancelled"):
             engine = evt.get("engine")
             return engine if isinstance(engine, str) else None
     return None
@@ -82,7 +83,7 @@ def latest_session_for_chat(
     channel_id: ChannelId, *, engine: str | None = None
 ) -> ExportSession | None:
     """The chat's most recently active recorded session (#417), optionally
-    only among sessions whose first ``started`` event names ``engine``."""
+    only among sessions whose events name ``engine``."""
     best: ExportSession | None = None
     for (chat, session_id), (ts, events, usage) in _SESSION_HISTORY.items():
         if chat != channel_id:
@@ -168,21 +169,26 @@ def _format_export_markdown(
         thread_total = token_part is not None and (
             scope.get("tokens") == "thread_cumulative"
         )
+        # #1815: a cancelled run reports no usage, so the figure is an earlier one's.
+        cancelled = bool(events) and events[-1].get("type") == "cancelled"
+        last_run = "last finished run" if cancelled else "last run"
         header = ""
         if session_cost:
             cost_part = f"${cost:.4f}"
             header = (
-                f"{cost_part} (session total) · {' · '.join(run_parts)} (last run)"
+                f"{cost_part} (session total) · {' · '.join(run_parts)} ({last_run})"
                 if run_parts
                 else f"{cost_part} · session total"
             )
         elif thread_total and run_parts:
             # #1158: agy's last-run duration sits beside thread-total
             # tokens, so each figure names its own scope.
-            header = f"{' · '.join(run_parts)} (last run) · {token_part} (thread total)"
+            header = (
+                f"{' · '.join(run_parts)} ({last_run}) · {token_part} (thread total)"
+            )
         elif run_parts or token_part:
             parts = [*run_parts, *([token_part] if token_part else [])]
-            parts.append("thread total" if thread_total else "last run")
+            parts.append("thread total" if thread_total else last_run)
             header = " · ".join(parts)
         if header:
             lines.append(f"**Usage:** {header}\n")
@@ -261,9 +267,18 @@ def _format_export_markdown(
             lines.append(f"\n## {status}")
             if error:
                 lines.append(f"Error: {error}\n")
+            # #1815: with no text from the model, OpenCode's answer is the
+            # error, sometimes with our hint on the lines after it.
+            if answer and error and f"{answer}\n".startswith(f"{error}\n"):
+                answer = answer[len(error) :].lstrip("\n")
             if answer:
                 # #418: never truncated — the export file is the durable copy.
                 lines.append(f"\n{answer}")
+        elif evt_type == "cancelled":
+            # #1815: a stopped run has no ``completed`` event of its own.
+            time_limit = evt.get("reason") == "max_elapsed"
+            status = "Stopped: time limit" if time_limit else "Cancelled"
+            lines.append(f"\n## ✗ {status}")
 
     return "\n".join(lines)
 

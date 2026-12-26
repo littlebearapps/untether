@@ -293,6 +293,40 @@ class TestFormatExportMarkdown:
         assert "Failed" in md
         assert "timeout" in md
 
+    @pytest.mark.parametrize(
+        ("answer", "times"),
+        [
+            ("too long", 1),
+            ("too long\n\nCheck the model id.", 1),
+            ("Read 3 files. too long", 2),
+        ],
+    )
+    def test_1815_error_repeated_as_answer_is_listed_once(
+        self, answer: str, times: int
+    ):
+        """OpenCode sends the error as the answer when the model wrote nothing;
+        text the model did write stays."""
+        events = [
+            {"type": "completed", "ok": False, "answer": answer, "error": "too long"}
+        ]
+        md = _format_export_markdown("s1", events, None)
+        assert "Error: too long\n" in md
+        assert md.count("too long") == times
+        assert ("Read 3 files." in md) is (times == 2)
+        assert ("Check the model id." in md) is ("Check" in answer)
+
+    def test_1815_usage_is_not_the_cancelled_runs(self):
+        """A cancelled run reports no usage: the figure is an earlier run's."""
+        events = [
+            {"type": "started", "engine": "opencode", "title": "opencode"},
+            {"type": "completed", "ok": True, "answer": "hi", "error": None},
+        ]
+        usage = {"total_cost_usd": 0.5}
+        assert "· last run\n" in _format_export_markdown("s1", events, usage)
+        events.append({"type": "cancelled", "reason": "cancelled"})
+        md = _format_export_markdown("s1", events, usage)
+        assert "**Usage:** $0.5000 · last finished run\n" in md
+
 
 class TestFormatExportJson:
     def test_produces_valid_json(self):

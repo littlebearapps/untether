@@ -636,7 +636,72 @@ async def test_962_cancelled_card_closes_rows_left_running() -> None:
     session = latest_session_for_chat(123)
     assert session is not None
     export = _format_export_markdown(session.session_id, session.events, None)
-    assert export.rstrip().endswith("- ✗ `sleep 60`")
+    # #1815: and says that the run was cancelled.
+    assert export.endswith("- ✗ `sleep 60`\n\n## ✗ Cancelled")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("stop_reason", "completes", "expected"),
+    [
+        (None, False, "## ✗ Cancelled"),
+        ("max_elapsed", False, "## ✗ Stopped: time limit"),
+        (None, True, "## ✗ Failed\nError: boom\n"),
+    ],
+)
+async def test_1815_cancelled_run_is_in_the_export(
+    stop_reason: str | None, completes: bool, expected: str
+) -> None:
+    """#1815: a resumed run stopped before its first event is in /export too;
+    a run whose own ending is already recorded isn't given a second one."""
+    from untether.telegram.commands.export import (
+        _format_export_markdown,
+        latest_session_for_chat,
+    )
+
+    token = ResumeToken(engine="opencode", value=f"ses_1815_{stop_reason}_{completes}")
+    chat_id = 1815
+    cfg = ExecBridgeConfig(
+        transport=FakeTransport(), presenter=MarkdownPresenter(), final_notify=True
+    )
+    running_tasks: dict = {}
+    failed = CompletedEvent(
+        engine="opencode", ok=False, answer="", resume=token, error="boom"
+    )
+    runner = ScriptRunner(
+        [*([Emit(failed)] if completes else []), Wait(anyio.Event())],
+        engine="opencode",
+        emit_session_start=False,
+    )
+
+    async def run_handle_message() -> None:
+        await handle_message(
+            cfg,
+            runner=runner,
+            incoming=IncomingMessage(channel_id=chat_id, message_id=10, text="go"),
+            resume_token=token,
+            running_tasks=running_tasks,
+        )
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run_handle_message)
+        with anyio.fail_after(5):
+            while not runner.calls:
+                await anyio.lowlevel.checkpoint()
+        for _ in range(50):
+            await anyio.lowlevel.checkpoint()
+        running_task = running_tasks[next(iter(running_tasks))]
+        running_task.stop_reason = stop_reason
+        running_task.cancel_requested.set()
+
+    session = latest_session_for_chat(chat_id)
+    assert session is not None
+    assert session.session_id == token.value
+    assert len(session.events) == 1
+    if not completes:
+        assert session.engine == "opencode"  # not "unknown engine"
+    export = _format_export_markdown(session.session_id, session.events, None)
+    assert export.endswith(f"\n{expected}")
 
 
 @contextlib.contextmanager
