@@ -5,7 +5,8 @@ A run in Workspace or Plan first whose re-scan finds agy's own config changed
 final waits in the queue: ``ThreadScheduler`` asks :func:`hold_for` before it
 starts one, and a message sent after the final, or a tap on Run anyway, lets
 the queue go on. When no final said so (the run was cancelled, or its final
-never arrived), the next message is held once and its card says it. Full access and Ask me never note a change here.
+never arrived), a notice of its own does (``held_jobs.announce_changes``), or
+the held card of the next message. Full access and Ask me never note a change here.
 
 Everything but :func:`root_of` runs on the event loop.
 """
@@ -15,12 +16,14 @@ from __future__ import annotations
 import math
 import os
 import time
+from collections.abc import Callable
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..scheduler import JobHold
 from ..utils import antigravity_scan
+from ..utils.paths import get_run_channel_id
 
 
 @dataclass(slots=True)
@@ -32,6 +35,7 @@ class _Change:
     untold: set[object] = field(default_factory=set)
     # A run that found it ended without telling anyone: a held card has to.
     unseen: bool = False
+    chats: set[int | None] = field(default_factory=set)  # of the runs above
     # When the last of those finals, or that card, was out.
     told_at: float = math.inf
     # Someone let a queue go on after it, so a later change stands alone.
@@ -98,6 +102,7 @@ def note_change(root: str, paths: list[str]) -> None:
     change.unchecked |= not paths
     change.found_at = time.monotonic()
     change.untold.add(_RUN.get())
+    change.chats.add(get_run_channel_id())
     change.told_at = math.inf
 
 
@@ -105,17 +110,48 @@ def pending() -> bool:
     return bool(_CHANGES)
 
 
-def hold_for(root: str) -> JobHold | None:
-    change = _CHANGES.get(root)
-    if change is None:
-        return None
+def unannounced(*, chat_id: int | None = None) -> list[str]:
+    """The projects with a change nobody was told about (``chat_id``: found by
+    a run of that chat)."""
+    return [
+        root
+        for root, change in _CHANGES.items()
+        if change.unseen and (chat_id is None or chat_id in change.chats)
+    ]
+
+
+def _what(change: _Change) -> str:
     parts = []
     if change.paths:
         shown = antigravity_scan.paths_text(list(change.paths))
         parts.append(f"agy's config changed during a run ({shown})")
     if change.unchecked:
         parts.append("Untether couldn't check all of agy's config after a run")
-    hold = _hold(change.found_at, change.told_at, ", and ".join(parts))
+    return ", and ".join(parts)
+
+
+def notice_for(root: str) -> tuple[str, Callable[[], None]]:
+    """Markdown naming the unannounced change, and what to call once it is in
+    the chat."""
+    change = _CHANGES[root]
+    found_at = change.found_at
+
+    def shown() -> None:
+        if change.found_at == found_at:
+            _card_shown(change)
+
+    text = (
+        f"⚠️ {_what(change)}, and no answer said so. Check it: the next "
+        "Antigravity run in this project starts with it."
+    )
+    return text, shown
+
+
+def hold_for(root: str) -> JobHold | None:
+    change = _CHANGES.get(root)
+    if change is None:
+        return None
+    hold = _hold(change.found_at, change.told_at, _what(change))
 
     def acknowledge() -> None:
         if change.found_at == hold.since:

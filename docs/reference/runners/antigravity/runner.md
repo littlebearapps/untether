@@ -482,8 +482,9 @@ by resuming the conversation; there is no hook gate and nothing is held open.
 5. **Deny** runs nothing. The conversation is kept: a message carries on planning, `/new` starts over.
 6. **Let's discuss** runs nothing either. Your next message is a plan turn on the same conversation, in the plan's
    project and branch, even when that isn't the chat's own conversation; so is any reply to the card
-   (`prompt.plan_conversation`, [#1829](https://github.com/littlebearapps/untether/issues/1829). A resume line or a `/<project>`, `@branch` or `/<engine>` in the message
-   still decides. The message after that goes to the chat's conversation again. agy rewrites the plan (probed 2026-10-13: the same file, project untouched) and a new card appears.
+   (`prompt.plan_conversation`, [#1829](https://github.com/littlebearapps/untether/issues/1829)). A resume line or a `/<project>`, `@branch` or `/<engine>` in the message
+   still decides, and any other message of yours, `/new`, `/ctx set`, `/ctx clear` or a new default engine in between
+   ends it (a reply to the card still works). The message after that goes to the chat's conversation again. agy rewrites the plan (probed 2026-10-13: the same file, project untouched) and a new card appears.
 7. **An older card once a newer message has arrived** ([#1299](https://github.com/littlebearapps/untether/issues/1299),
    [#1822](https://github.com/littlebearapps/untether/issues/1822)) is on hold: from its arrival in the chat (read off
    the arrival line and the queue: `loop.message_waiting`), through the pre-launch checks (`run_starting`), to the end
@@ -643,10 +644,12 @@ for this, as a tripwire and not a sandbox:
   Plan first run in the project has found another change since, the queue is held again and the card lists every change
   so far. Tapping it doesn't check the files again, so an edit made outside a run isn't listed. The files named first are hooks, MCP servers and
   plugins. If Untether can't look up the project while a change is waiting, it holds the message and says so. **cancel** drops one message and `/new` drops them all. A run stopped with
-  `/cancel` is checked too. When nobody was told about a change (the run was cancelled, or its final never reached the
-  chat), the next message is held once, even with nothing queued at the time, so agy never loads the new config
-  unannounced; a message sent after that card runs as usual. Only a card known to be in the chat counts (not an edit
-  that a newer one replaced); one that can't be edited is sent as a new message, and every new message tries again. It works the same with live sessions on or off, and when nothing changed a queued
+  `/cancel` is checked too. When no answer said so (the run was cancelled, or its final never reached the chat) and no
+  queued message's card does, one message names the files: `⚠️ agy's config changed during a run (…), and no answer
+  said so.` If that can't be sent, it's still owed: the next message in the session is held once with a card, and a run
+  the queue can't hold (a cron or webhook, another chat's, or the first after `/new`) tries the message again right
+  before agy starts, then starts either way. Only a message known to be in the chat counts (not an edit that a newer
+  one replaced); a held card that can't be edited is sent as a new message, and every new message tries again. It works the same with live sessions on or off, and when nothing changed a queued
   message starts at once. Full access and Ask me runs never cause a hold (Full access already has a shell, and Ask me
   refuses changed config itself), but a message queued in either mode waits too when a Workspace or Plan first run in
   the same project caused one. The hold is kept in memory, like the queue (`antigravity/config_hold.py`).

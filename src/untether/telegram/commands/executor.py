@@ -352,6 +352,12 @@ async def _run_engine(
             resume=resume_token.value if resume_token else None,
             cwd=str(cwd) if cwd is not None else None,
         )
+        if runner.engine == "antigravity":
+            from ..held_jobs import announce_before_run
+
+            await announce_before_run(
+                exec_cfg.transport, cwd, chat_id=chat_id, thread_id=thread_id
+            )
         run_base_token = set_run_base_dir(cwd)
         run_channel_token = set_run_channel_id(chat_id)
         # #826: loop registrations record the run's topic.

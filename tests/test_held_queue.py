@@ -278,10 +278,18 @@ async def test_cancelled_run_that_changed_config_holds_the_queue(chat: Any) -> N
 
     await chat.drive(script, mode="workspace", warm=chat.warm)
     assert chat.starts == ["ONE"]
+    assert _notices(chat.transport) == []  # the held card says it
 
 
-async def test_a_cancelled_run_that_changed_config_holds_the_next_message_once(
-    chat: Any,
+def _notices(transport: Any) -> list[str]:
+    texts = [c["message"].text for c in transport.send_calls]
+    return [t for t in texts if "no answer said so" in t]
+
+
+@pytest.mark.parametrize("then", ["plain", "/new"])
+@pytest.mark.parametrize("mode", ["workspace", "plan"])
+async def test_a_cancelled_run_that_changed_config_says_so(
+    chat: Any, then: str, mode: str
 ) -> None:
     """Nothing was queued, so no held card said what changed, and a cancelled
     card has no ⚠️ row: agy would load the new config unannounced."""
@@ -289,20 +297,99 @@ async def test_a_cancelled_run_that_changed_config_holds_the_next_message_once(
     async def script():
         chat.plant()
         yield chat.msg("/cancel", 11)
-        await chat.until(lambda: config_hold.pending())
-        await anyio.sleep(0.1)
+        await chat.until(lambda: _notices(chat.transport))
+        assert chat.starts == ["ONE"]
+        if then == "/new":
+            yield chat.msg("/new", 12)
+            await anyio.sleep(0.05)
+        yield chat.msg("TWO", 13)
+        await chat.until(lambda: "TWO" in chat.starts)
+
+    await chat.drive(script, mode=mode, warm=chat.warm, queue_two=False, settle_s=0.1)
+    (notice,) = _notices(chat.transport)  # once
+    assert ".agents/hooks.json" in notice
+    assert chat.held_cards() == []
+
+
+async def test_a_notice_that_never_arrived_is_owed_before_agy_starts(
+    chat: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The next message is held for it; after /new, where nothing can hold
+    it, the notice goes out before agy is started."""
+    send = chat.transport.send
+    failed: list[str] = []
+
+    async def lossy(**kw: Any) -> Any:
+        if "no answer said so" in kw["message"].text:
+            if not failed:
+                failed.append(kw["message"].text)
+                return None
+            assert chat.starts == ["ONE"]
+        return await send(**kw)
+
+    monkeypatch.setattr(chat.transport, "send", lossy)
+
+    async def script():
+        chat.plant()
+        yield chat.msg("/cancel", 11)
+        await chat.until(lambda: failed)
         yield chat.msg("TWO", 12)
         await chat.held()
-        (card,) = chat.held_cards()
-        assert ".agents/hooks.json" in card["message"].text
-        yield chat.msg("THREE", 13)  # sent having seen the card
-        await chat.until(lambda: "TWO" in chat.starts)
+        yield chat.msg("/new", 13)
+        await anyio.sleep(0.05)
+        yield chat.msg("THREE", 14)
+        await chat.until(lambda: "THREE" in chat.starts)
 
     await chat.drive(
         script, mode="workspace", warm=chat.warm, queue_two=False, settle_s=0.1
     )
-    assert chat.starts[:2] == ["ONE", "TWO"]
-    assert len(chat.held_cards()) == 1  # once
+    assert chat.starts == ["ONE", "THREE"]
+    # The held card had named it by then.
+    assert _notices(chat.transport) == []
+
+
+@pytest.mark.parametrize("told", [False, True])
+async def test_a_triggers_run_announces_a_change_nobody_was_told_about(
+    tmp_path: Path, told: bool
+) -> None:
+    """A cron has no session, so the queue's hold never sees it."""
+    from tests.telegram_fakes import make_cfg
+    from untether.context import RunContext
+    from untether.runners.mock import Return, ScriptRunner
+    from untether.telegram.commands.executor import _run_engine
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    root = config_hold.root_of(project)
+    run = config_hold.run_started()
+    config_hold.note_change(root, [".agents/hooks.json"])
+    if told:
+        config_hold.final_out()
+    config_hold.run_ended(run)
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine="antigravity")
+    cfg = make_cfg(transport, runner)
+    runtime = TransportRuntime(
+        router=_make_router(runner),
+        projects=ProjectsConfig(
+            {"p": ProjectConfig(alias="p", path=project, worktrees_dir=Path(".w"))}, "p"
+        ),
+    )
+    await _run_engine(
+        exec_cfg=cfg.exec_cfg,
+        runtime=runtime,
+        running_tasks={},
+        chat_id=CHAT,
+        user_msg_id=1,
+        text="hi",
+        resume_token=None,
+        context=RunContext(project="p", trigger_source="cron:nightly"),
+    )
+    assert len(runner.calls) == 1
+    texts = [c["message"].text for c in transport.send_calls]
+    said = [i for i, t in enumerate(texts) if "hooks.json" in t]
+    assert said == ([] if told else [0])  # before anything of the run
+    assert config_hold.unannounced() == []
 
 
 async def test_a_cancelled_run_that_changed_nothing_holds_nothing(chat: Any) -> None:
@@ -321,8 +408,7 @@ async def test_a_cancelled_run_that_changed_nothing_holds_nothing(chat: Any) -> 
 async def test_1803_a_final_that_never_arrived_told_nobody(
     chat: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The final's send fails: the next message is held, and its card says
-    what the final would have."""
+    """The final's send fails: a notice says what it would have."""
     lost: list[str] = []
     send, edit = chat.transport.send, chat.transport.edit
 
@@ -347,13 +433,15 @@ async def test_1803_a_final_that_never_arrived_told_nobody(
     async def script():
         chat.plant()
         chat.go()
-        await chat.until(lambda: lost)
-        await anyio.sleep(1.0 if chat.warm else 0.4)
+        await chat.until(lambda: lost and _notices(chat.transport))
+        assert ".agents/hooks.json" in _notices(chat.transport)[0]
         yield chat.msg("TWO", 11)
-        await chat.held()
+        await chat.until(lambda: "TWO" in chat.starts)
 
-    await chat.drive(script, mode="workspace", warm=chat.warm, queue_two=False)
-    assert chat.starts == ["ONE"]
+    await chat.drive(
+        script, mode="workspace", warm=chat.warm, queue_two=False, settle_s=0.1
+    )
+    assert chat.held_cards() == []
 
 
 async def test_a_card_that_failed_to_send_told_nobody_either() -> None:

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import anyio
 from anyio.abc import TaskGroup
 
+from ..antigravity import config_hold
 from ..commands import list_command_ids
 from ..config import ConfigError
 from ..config_watch import ConfigReload
@@ -3364,6 +3365,22 @@ async def run_main_loop(
                     may_start=may_start,
                     on_spawn=on_spawn,
                 )
+                if engine_for_overrides == "antigravity" and config_hold.unannounced(
+                    chat_id=chat_id
+                ):
+                    # A queued message's held card names the change instead.
+                    if any(
+                        job.resume_token.engine == "antigravity"
+                        for job in scheduler.queued_for_chat(chat_id)
+                    ):
+                        return
+                    await anyio.sleep(held_jobs.HELD_CARD_GRACE_S)
+                    await held_jobs.announce_changes(
+                        cfg.exec_cfg.transport,
+                        config_hold.unannounced(chat_id=chat_id),
+                        chat_id=chat_id,
+                        thread_id=thread_id,
+                    )
 
             async def trigger_budget_refused(
                 chat_id: int,

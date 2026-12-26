@@ -14,7 +14,7 @@ from ..config import ConfigError
 from ..logging import get_logger
 from ..progress import ProgressTracker
 from ..scheduler import JobHold, ThreadJob, ThreadScheduler
-from ..transport import MessageRef, RenderedMessage, SendOptions
+from ..transport import MessageRef, RenderedMessage, SendOptions, Transport
 from .budget_notice import EXPIRED_TOAST
 from .context import queued_context_line
 from .outbox import SUPERSEDED
@@ -22,6 +22,7 @@ from .render import render_markdown
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from ..live_followup import CwdFor
     from .bridge import TelegramBridgeConfig
@@ -32,6 +33,8 @@ logger = get_logger(__name__)
 # Then the ``JobHold.since`` the card shows.
 RUN_HELD_CALLBACK_PREFIX = "untether:run_held:"
 RUN_HELD_TOAST = "Starting the held messages"
+# How long a message just taken off the queue may need to show its held card.
+HELD_CARD_GRACE_S = 1.0
 
 
 async def hold_for_job(job: ThreadJob, *, cwd_for: CwdFor) -> JobHold | None:
@@ -48,6 +51,43 @@ async def hold_for_job(job: ThreadJob, *, cwd_for: CwdFor) -> JobHold | None:
         logger.warning("held_jobs.check_failed", chat_id=job.chat_id, exc_info=True)
         return config_hold.hold_unknown()
     return config_hold.hold_for(root)
+
+
+async def announce_changes(
+    transport: Transport, roots: list[str], *, chat_id: int, thread_id: int | None
+) -> None:
+    """#1803: one message per project whose config a run changed without an
+    answer to say so (a cancelled run)."""
+    for root in roots:
+        note, shown = config_hold.notice_for(root)
+        text, entities = render_markdown(note)
+        try:
+            sent = await transport.send(
+                channel_id=chat_id,
+                message=RenderedMessage(text=text, extra={"entities": entities}),
+                options=SendOptions(notify=True, thread_id=thread_id),
+            )
+        except Exception:  # noqa: BLE001 — the next message is held instead
+            logger.debug("held_jobs.announce_failed", exc_info=True)
+            sent = None
+        logger.warning(
+            "antigravity.config_change.announced", chat_id=chat_id, sent=bool(sent)
+        )
+        if sent is not None:
+            shown()
+
+
+async def announce_before_run(
+    transport: Transport, cwd: Path | None, *, chat_id: int, thread_id: int | None
+) -> None:
+    """The same just before agy loads the change, for a run the queue doesn't
+    hold: a trigger's, another chat's, or the first after ``/new``."""
+    unannounced = config_hold.unannounced()
+    if cwd is None or not unannounced:
+        return
+    root = await anyio.to_thread.run_sync(config_hold.root_of, cwd)
+    if root in unannounced:
+        await announce_changes(transport, [root], chat_id=chat_id, thread_id=thread_id)
 
 
 async def show_held(
