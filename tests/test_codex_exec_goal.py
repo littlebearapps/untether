@@ -386,6 +386,10 @@ async def test_cancel_while_the_first_answer_is_sent_stops_the_goal(
 ) -> None:
     """The bridge hasn't seen turn 2 yet, because it is still sending ONE.
     Codex must stop at once, not when that send ends."""
+    from tests.telegram_fakes import make_cfg
+    from tests.test_telegram_bridge import _plain_cancel_msg
+    from untether.telegram.commands.cancel import handle_cancel
+
     started = tmp_path / "turn-2-started"
     runner = _codex(
         tmp_path,
@@ -408,7 +412,7 @@ async def test_cancel_while_the_first_answer_is_sent_stops_the_goal(
                 channel_id=channel_id, message=message, options=options
             )
 
-    transport = SlowTransport()
+    transport, replies = SlowTransport(), FakeTransport()
     _, cfg, running = _bridge(runner)
     cfg = replace(cfg, transport=transport)
 
@@ -417,8 +421,8 @@ async def test_cancel_while_the_first_answer_is_sent_stops_the_goal(
         while turn_two == "running" and not started.exists():
             await anyio.sleep(0.02)
         assert runner.current_stream.engine_state is None  # not seen yet
-        for task in list(running.values()):
-            task.cancel_requested.set()
+        await handle_cancel(make_cfg(replies), _plain_cancel_msg(), running)
+        assert all(task.cancel_requested.is_set() for task in running.values())
         with anyio.fail_after(5):
             while _alive(runner.last_pid):
                 await anyio.sleep(0.02)
@@ -437,3 +441,6 @@ async def test_cancel_while_the_first_answer_is_sent_stops_the_goal(
     assert started.exists() is (turn_two == "running")
     assert sum("ONE" in t for t in _texts(transport)) == 1  # still delivered
     assert not running
+    # Turn 2 never had a card, so /cancel's own reply has to say it.
+    (said,) = _texts(replies)
+    assert said.startswith("stopped Codex")

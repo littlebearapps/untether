@@ -8838,6 +8838,27 @@ async def test_1176_cancel_after_final_alone_says_nothing_running() -> None:
 
 
 @pytest.mark.anyio
+async def test_1746_cancel_after_codex_exec_has_ended_says_nothing_running() -> None:
+    """Its output has ended, so /cancel stopped nothing."""
+    from types import SimpleNamespace
+
+    from untether.runner import JsonlStreamState
+
+    transport = FakeTransport()
+    stream = JsonlStreamState(expected_session=None)
+    stream.starts_own_turns = stream.stdout_eof = True
+    edits = cast(Any, SimpleNamespace(stream=stream))
+    task = RunningTask(final_sent=True, edits=edits)
+    ref = MessageRef(channel_id=123, message_id=42)
+
+    await handle_cancel(make_cfg(transport), _plain_cancel_msg(), {ref: task})
+
+    assert [c["message"].text for c in transport.send_calls] == [
+        "nothing running in this chat."
+    ]
+
+
+@pytest.mark.anyio
 async def test_1176_delivered_run_beside_a_real_run_cancels_the_real_one() -> None:
     transport = FakeTransport()
     cfg = make_cfg(transport)
