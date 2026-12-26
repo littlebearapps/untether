@@ -363,6 +363,92 @@ async def test_a_message_dropped_before_its_run_gives_the_card_back(
     assert runner.ran == [PROMPTS[engine]]
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("window", ["setting", "queued_card", "notice", "steer"])
+async def test_a_dropped_message_stops_holding_the_card_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: str, window: str
+) -> None:
+    """Live: /cancel dropped the revision, but Approve was refused until the
+    setting in front of it, its queued card or its own notice was through.
+    ``steer``: it may already be on its way into a run, so it still counts."""
+    old = _card(engine)
+    transport = CardGatedTransport()
+    if window != "queued_card":
+        transport.release.set()
+    reached, release = anyio.Event(), anyio.Event()
+
+    async def block(*_: Any, **__: Any) -> None:
+        reached.set()
+        await release.wait()
+
+    if window == "steer":
+
+        async def steer(*_: Any, **__: Any) -> bool:
+            await block()
+            return False
+
+        monkeypatch.setattr(telegram_loop, "maybe_steer", steer)
+    elif window != "queued_card":
+        set_context = ChatPrefsStore.set_context
+
+        async def slow(self: Any, *args: Any) -> None:
+            if window == "setting":
+                await block()
+            else:
+                await anyio.sleep(0.1)
+            await set_context(self, *args)
+
+        monkeypatch.setattr(ChatPrefsStore, "set_context", slow)
+    if window == "notice":
+        send = transport.send
+
+        async def slow_notice(**kw: Any) -> Any:
+            if "Dropped 1 message" in kw["message"].text:
+                await block()
+            return await send(**kw)
+
+        monkeypatch.setattr(transport, "send", slow_notice)
+
+    async def script(runner: PlanRunner, _t: FakeTransport):
+        if window in ("setting", "notice"):
+            yield _msg("/ctx set main", 10)
+        if window == "setting":
+            await reached.wait()
+        yield _msg("make it beta", 11)
+        if window == "queued_card":
+            await transport.card_in_flight.wait()
+        elif window == "steer":
+            await reached.wait()
+        else:
+            await anyio.sleep(0.05)
+        assert plan_mod.on_hold(old)
+        yield _msg("/cancel", 12)
+        if window == "notice":
+            await reached.wait()
+        await anyio.sleep(0.05)
+        assert plan_mod.on_hold(old) is (window == "steer")
+        if window == "setting":  # another one still waits in the same line
+            yield _msg("make it gamma", 13)
+            await anyio.sleep(0.05)
+            assert plan_mod.on_hold(old)
+            yield _msg("/cancel", 14)
+            await anyio.sleep(0.05)
+        if window != "steer":
+            yield _tap(old)
+            await _wait_for(lambda: runner.ran or runner.asked)
+        release.set()
+        transport.release.set()
+
+    runner, _ = await _drive(
+        tmp_path,
+        engine,
+        script,
+        transport=transport,
+        projects=_two_projects(tmp_path),
+    )
+    assert runner.ran == ([] if window == "steer" else [PROMPTS[engine]])
+
+
 async def test_another_chats_message_does_not_hold_the_card() -> None:
     old = _card("codex")
     plan_mod.install_message_waiting(

@@ -4066,6 +4066,7 @@ async def run_main_loop(
                     # (e.g. /planmode) lands first. Not for /continue (no
                     # ticket), which runs inline in the update loop.
                     await settings_barrier.wait_before(chat_id, user_msg_id)
+                    dropped_in_line = ticket.dropped_by
                 if resolved.leaves_chat_context and chat_session_key is not None:
                     # #1269: `/<other-project> …` in chat session mode runs
                     # fresh and leaves the chat's own session alone; a reply
@@ -4081,6 +4082,8 @@ async def run_main_loop(
                     # prompt: no queued card or first-start wait had it yet.
                     await say_dropped(dropped_in_line)
                     return
+                if ticket is not None:
+                    ticket.stoppable = False  # it may be steered from here
 
                 def start_released(card: MessageRef | None) -> None:
                     """Its hold is over (in the order the messages came): on
@@ -4220,10 +4223,12 @@ async def run_main_loop(
                             engine_for_session=engine_resolution.engine,
                             context=context,
                         )
-                if ticket is not None and ticket.dropped_by is not None:
-                    # #1727: /cancel while it was on its way here.
-                    await say_dropped(ticket.dropped_by)
-                    return
+                if ticket is not None:
+                    ticket.stoppable = True  # a dropped one never runs now
+                    if ticket.dropped_by is not None:
+                        # #1727: /cancel while it was on its way here.
+                        await say_dropped(ticket.dropped_by)
+                        return
                 # Past the wait: the scheduler / a registered first start
                 # covers this message from here.
                 first_start.close_route(route)
