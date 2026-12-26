@@ -830,10 +830,10 @@ async def send_plain(
     text: str,
     notify: bool = True,
     thread_id: int | None = None,
-) -> None:
+) -> MessageRef | None:
     reply_to = MessageRef(channel_id=chat_id, message_id=user_msg_id)
     rendered_text, entities = prepare_telegram(MarkdownParts(header=text))
-    await transport.send(
+    return await transport.send(
         channel_id=chat_id,
         message=RenderedMessage(text=rendered_text, extra={"entities": entities}),
         options=SendOptions(reply_to=reply_to, notify=notify, thread_id=thread_id),

@@ -46,7 +46,9 @@ class AskQuestionState:
     awaiting_text: bool = False  # True when "Other" was clicked
     # Who clicked it (user ids); empty when Telegram didn't say.
     awaiting_from: set[int] = field(default_factory=set)
-    # When the current question reached the chat; None until it has.
+    # When the current question was asked, and when it reached the chat (None
+    # until it has).
+    asked_at: float = field(default_factory=time.monotonic)
     shown_at: float | None = None
 
 
@@ -142,7 +144,7 @@ async def answer_ask_question(request_id: str, answer: str) -> bool:
     continues with that information. ``Decision.answer`` carries the raw
     answer for an engine that words its own reply.
     """
-    _note_answer_sent(request_id)
+    note_answer_sent(request_id)
     _PENDING_ASK_REQUESTS.pop(request_id, None)
     deny_message = (
         f"The user answered your question via Telegram:\n\n"
@@ -166,7 +168,7 @@ async def answer_ask_question_with_options(request_id: str) -> bool:
 
     Approves the request with updatedInput containing the answers dict.
     """
-    _note_answer_sent(request_id)
+    note_answer_sent(request_id)
     flow = _ASK_QUESTION_FLOWS.pop(request_id, None)
     _PENDING_ASK_REQUESTS.pop(request_id, None)
     if flow is None:
@@ -331,21 +333,26 @@ def questions_in_text(request_id: str, text: str) -> set[int]:
 
 
 def reply_is_to_another_question(
-    request_id: str, text: str | None, on_card: tuple[str, int] | None
+    request_id: str,
+    text: str | None,
+    about: tuple[str, int | None] | None,
+    *,
+    notice: bool = False,
 ) -> bool:
     """#1817: the message replied to asks something other than *request_id*'s
-    current question. ``on_card``, the question its buttons answer or last
-    answered, settles which request it is: two can ask the same thing. *text*,
-    what the reply carries of the message, settles which question of it."""
-    if text and "❓" not in text:
-        return False  # an answer, a notice: no question on it
-    if on_card is not None and on_card[0] != request_id:
+    current question. ``about``, recorded when the message was sent, settles
+    which request it is: two can ask the same thing. *text*, what the reply
+    carries of it, settles which question of it: a card moves on. A ``notice``
+    (a push) stays as it was sent, and needn't show the question."""
+    if about is not None and about[0] != request_id:
         return True
+    if text and "❓" not in text and not notice:
+        return False  # an answer, a notice: no question on it
     flow = _ASK_QUESTION_FLOWS.get(request_id)
     current = flow.current_index if flow is not None else 0
-    if text and (asked := questions_in_text(request_id, text)):
+    if text and not notice and (asked := questions_in_text(request_id, text)):
         return current not in asked
-    return on_card is not None and on_card[1] != current
+    return about is not None and about[1] not in (None, current)
 
 
 def awaits_text_from(flow: AskQuestionState, sender_id: int | None) -> bool:
@@ -395,28 +402,41 @@ def await_typed_answer(flow: AskQuestionState, sender_id: int | None) -> None:
 
 
 # #1818: (when, channel, thread, request id) of the latest answers, so text
-# typed right after one isn't taken for another request's question.
+# typed right after one isn't taken for another request's question. "When" is
+# when a typed answer arrived, not when it was handled.
 _ANSWERS_SENT: deque[tuple[float, int, int | None, str]] = deque(maxlen=32)
 
 
-def _note_answer_sent(request_id: str) -> None:
+def note_answer_sent(request_id: str, at: float | None = None) -> None:
+    """``at``: when the answer arrived, noted before it is sent; without it,
+    now, unless that is known already."""
+    if at is None and any(noted == request_id for *_, noted in _ANSWERS_SENT):
+        return
     flow = _ASK_QUESTION_FLOWS.get(request_id)
     pending = _PENDING_ASK_REQUESTS.get(request_id)
     channel = flow.channel_id if flow is not None else pending and pending[0]
     if channel is not None:
         thread = _REQUEST_TO_THREAD.get(request_id)
-        _ANSWERS_SENT.append((time.monotonic(), channel, thread, request_id))
+        at = time.monotonic() if at is None else at
+        _ANSWERS_SENT.append((at, channel, thread, request_id))
 
 
-def answers_sent_here(
-    channel_id: int, thread_filter: Callable[[int | None], bool] | None = None
-) -> list[tuple[str, float]]:
-    """``(request id, when)`` of the latest answers in this chat or topic."""
-    return [
-        (request_id, at)
-        for at, channel, thread, request_id in _ANSWERS_SENT
-        if channel == channel_id and (thread_filter is None or thread_filter(thread))
-    ]
+def another_just_answered(
+    request_id: str,
+    arrived: float,
+    within_s: float,
+    channel_id: int,
+    thread_filter: Callable[[int | None], bool] | None = None,
+) -> bool:
+    """A message that *arrived* so soon after the answer to another request in
+    this chat or topic is most likely the rest of that answer."""
+    return any(
+        other != request_id
+        and channel == channel_id
+        and (thread_filter is None or thread_filter(thread))
+        and arrived - at < within_s
+        for at, channel, thread, other in _ANSWERS_SENT
+    )
 
 
 class AskTap(NamedTuple):
@@ -462,6 +482,7 @@ def record_ask_answer(flow: AskQuestionState, answer: str) -> bool:
     flow.current_index += 1
     flow.awaiting_text = False
     flow.awaiting_from.clear()
+    flow.asked_at = time.monotonic()
     flow.shown_at = None
     return flow.current_index < len(flow.questions)
 
@@ -470,12 +491,32 @@ def note_question_shown(flow: AskQuestionState) -> None:
     flow.shown_at = time.monotonic()
 
 
-def question_just_shown(flow: AskQuestionState, within_s: float) -> bool:
-    """The question only just took the previous one's place, so a message
-    arriving now was written before it could be read (#1818)."""
-    if flow.current_index == 0:
-        return False
-    return flow.shown_at is None or time.monotonic() - flow.shown_at < within_s
+# How long a question that was never confirmed on the screen (a lost edit) can
+# hold typed text.
+_NEVER_SHOWN_S = 60.0
+# When a question without a flow (Claude's, without options) was asked.
+_ASKED_AT: dict[str, float] = {}
+
+
+def note_question_asked(request_id: str) -> None:
+    _ASKED_AT[request_id] = time.monotonic()
+    while len(_ASKED_AT) > _ANSWERED_ASK_FLOWS_MAX:
+        del _ASKED_AT[next(iter(_ASKED_AT))]
+
+
+def arrived_unread(
+    request_id: str, arrived: float, within_s: float, first_shown: float | None
+) -> bool:
+    """#1818: a message that *arrived* before anybody can have read the current
+    question of *request_id*: before it was on the screen, or within *within_s*
+    of that. ``first_shown``: when Telegram took it."""
+    flow = _ASK_QUESTION_FLOWS.get(request_id)
+    if first_shown is None and flow is not None:
+        first_shown = flow.shown_at
+    if first_shown is not None:
+        return arrived - first_shown < within_s
+    asked_at = flow.asked_at if flow is not None else _ASKED_AT.get(request_id)
+    return asked_at is not None and arrived - asked_at < _NEVER_SHOWN_S
 
 
 def ask_flow_for_callback(

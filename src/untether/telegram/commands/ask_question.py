@@ -79,6 +79,8 @@ async def send_next_ask_question_message(
     )
     from ...runners.claude import format_question_message, get_question_option_buttons
 
+    if flow.current_index >= len(flow.questions):
+        return  # answered before this task got to run
     # #713: this message is sent with parse_mode="HTML", so the agent-authored
     # question text must be escaped or a stray `<svg>` fails the whole send.
     msg_text = format_question_message(flow, escape_html=True)
@@ -112,21 +114,18 @@ async def send_next_ask_question_message(
 
 
 async def take_typed_answer(
-    transport: Transport,
-    *,
-    chat_id: int,
-    user_msg_id: int,
-    thread_id: int | None,
-    flow: AskQuestionState,
-    text: str,
+    flow: AskQuestionState, text: str, *, at: float | None = None
 ) -> bool | None:
     """#1818: a typed message answers the question *flow* is on. None: more
-    questions are left and the next one is in the chat; else whether the
-    answers reached the agent."""
+    questions are left and the caller sends the next one
+    (:func:`send_next_ask_question_message`); else whether the answers reached
+    the agent. The answer is recorded before the first await. ``at``: when
+    the message arrived."""
     from ...interactive.questions import (
         answer_ask_question_with_options,
         format_question_message,
         get_question_option_buttons,
+        note_answer_sent,
         record_ask_answer,
     )
     from ...runner_bridge import (
@@ -146,14 +145,8 @@ async def take_typed_answer(
             buttons=get_question_option_buttons(flow),
         )
         await close_question_messages(request_id, QUESTION_NOTED)
-        await send_next_ask_question_message(
-            transport,
-            chat_id=chat_id,
-            user_msg_id=user_msg_id,
-            thread_id=thread_id,
-            flow=flow,
-        )
         return None
+    note_answer_sent(request_id, at)
     return await _submit_answers(request_id, answer_ask_question_with_options)
 
 
@@ -226,6 +219,7 @@ class AskQuestionCommand:
             ask_flow_for_callback,
             ask_tap_is_current,
             await_typed_answer,
+            note_answer_sent,
             note_question_shown,
             parse_ask_callback,
             record_ask_answer,
@@ -374,6 +368,7 @@ class AskQuestionCommand:
                 return None
             else:
                 # All questions answered — send structured response.
+                note_answer_sent(flow.request_id, ctx.received_at)
                 success = await _submit_answers(
                     flow.request_id, answer_ask_question_with_options
                 )

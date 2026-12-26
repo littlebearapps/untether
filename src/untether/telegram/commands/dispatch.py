@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import time
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import anyio
 
 from ...commands import CommandContext, CommandResult, get_command, is_callback_only
 from ...config import ConfigError
 from ...context import RunContext
+from ...interactive.questions import parse_ask_callback
 from ...logging import get_logger
 from ...model import EngineId, ResumeToken
 from ...runner_bridge import RunningTasks, _utf16_len, register_ephemeral_message
@@ -18,7 +19,12 @@ from ...transport import MessageRef, RenderedMessage, SendOptions
 from ...utils.error_display import user_safe_error
 from ..chat_prefs import ChatPrefsNotSaved
 from ..files import split_command_args
-from ..tap_guard import NEW_REQUEST_TOAST, new_request_tapped, note_card_tapped
+from ..tap_guard import (
+    NEW_REQUEST_TOAST,
+    new_request_tapped,
+    note_card_tapped,
+    note_notice,
+)
 from ..types import TelegramCallbackQuery, TelegramIncomingMessage
 from .executor import _TelegramCommandExecutor
 
@@ -554,7 +560,9 @@ async def _dispatch_callback(
             return
 
     if command_id in APPROVER_COMMAND_IDS:
-        if new_request_tapped(msg.chat_id, msg.message_id, msg.data):
+        if new_request_tapped(
+            msg.chat_id, msg.message_id, msg.data, arrived=msg.received_at
+        ):
             # #1833 / #1817: nobody can have read what this would answer.
             logger.info(
                 "callback.new_request_held",
@@ -576,6 +584,7 @@ async def _dispatch_callback(
             msg.message_id,
             msg.data,
             card_id=outlined["message_id"] if outlined else None,
+            arrived=msg.received_at,
         )
 
     allowlist = cfg.runtime.allowlist
@@ -728,6 +737,7 @@ async def _dispatch_callback(
             file_deny_globs=tuple(cfg.files.deny_globs),
             callback_query_id=callback_query_id,
             ambient_context=ambient_context,  # #997
+            received_at=msg.received_at,
         )
         try:
             result = await backend.handle(ctx)
@@ -779,6 +789,17 @@ async def _dispatch_callback(
             # Register feedback message for cleanup when the run finishes.
             if sent_ref is not None and callback_query_id is not None:
                 register_ephemeral_message(chat_id, user_msg_id, sent_ref)
+                if (
+                    command_id == "aq"
+                    and (asked := parse_ask_callback(args_text)).action == "other"
+                ):
+                    # #1817: a reply to "Type your answer" is for this question.
+                    note_notice(
+                        chat_id,
+                        cast(int, sent_ref.message_id),
+                        asked.request_id or "",
+                        asked.question or 0,
+                    )
     finally:
         # #685: a claim the early toast reserved must never outlive this
         # callback — even when handle raised or was cancelled.

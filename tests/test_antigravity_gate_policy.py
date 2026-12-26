@@ -1645,6 +1645,8 @@ def test_1834_allow_multiple_is_said(root: Path) -> None:
     # Chunks past the first two aren't shown: the count line says it.
     hidden = card(*(chunk(n, n == "d") for n in "abcd"))
     assert "…2 more chunks (1 replacing every match)" in hidden
+    # These tools fail on two matches unless told otherwise: nothing to add.
+    assert "May change every match" not in hidden
     # One edit whose own argument already shows it isn't told twice.
     single = gate_policy.preview(
         "edit_file",
@@ -1657,3 +1659,34 @@ def test_1834_allow_multiple_is_said(root: Path) -> None:
         root=root,
     )
     assert "AllowMultiple" in single and "Replaces every match" not in single
+    assert "May change every match" not in single
+
+
+@pytest.mark.parametrize("listed", [False, True], ids=["one-pair", "Edits"])
+@pytest.mark.parametrize("allow", [None, False, True])
+def test_1834_edit_file_without_the_argument_may_change_every_match(
+    root: Path, listed: bool, allow: bool | None
+) -> None:
+    """agy 1.6.4 (live, 2026-12-26): ``{"Path", "Target", "Replacement"}``
+    changed all three matches, and the card said nothing."""
+    pair: dict = {"Target": "foo", "Replacement": "bar"}
+    if allow is not None:
+        pair["AllowMultiple"] = allow
+    args = {"Path": str(root / "a.txt")}
+    args |= {"Edits": [pair, pair, pair]} if listed else pair
+    card = gate_policy.preview("edit_file", args, root=root)
+    assert "- foo" in card and "+ bar" in card
+    # Said once, also for the pairs past the first two; never as a certainty.
+    assert card.count("May change every match in this file") == (allow is None)
+    assert ("Replaces every match" in card) == (allow is True and listed)
+
+
+@pytest.mark.parametrize("tool", ["replace_file_content", "multi_replace_file_content"])
+def test_1834_only_edit_file_may_change_every_match(root: Path, tool: str) -> None:
+    """The older tools need the argument, and fail on a second match."""
+    chunk = {"TargetContent": "foo", "ReplacementContent": "bar"}
+    args: dict = {"TargetFile": str(root / "a.txt")}
+    args |= {"ReplacementChunks": [chunk]} if tool.startswith("multi") else chunk
+    card = gate_policy.preview(tool, args, root=root)
+    assert "- foo" in card and "+ bar" in card
+    assert "every match" not in card
