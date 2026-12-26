@@ -895,14 +895,25 @@ def _settle_start(state: AppServerRunState, wait: _StartWait) -> None:
 _PLAN_THREADS: set[str] = set()
 
 
+# Paired bold, or a code span (kept as is). ``**`` next to a ``/``, or opening
+# inside a word (``2**8``), is a glob or an operator, not a marker (#1808).
+_PLAN_BOLD_RE = re.compile(
+    r"(`[^`]*`)|(?<![\w/])\*\*(?=[^\s/])((?:`[^`]*`|[^`])+?)(?<=[^\s/])\*\*(?!/)",
+    re.ASCII,
+)
+
+
 def _plan_name(text: str) -> str:
     """The card's title: the plan's first non-empty line, ≤60 chars."""
     line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-    # Unwrap paired bold before stripping a leading bullet. Preserve glob patterns.
-    line = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"\1", line)
+    # Before the bullet, which would take the opening ``**``. Cut first: the
+    # scan is quadratic, and only 60 characters are shown.
+    line = _PLAN_BOLD_RE.sub(r"\1\2", line[:500])
     # Markdown off: a heading/bullet marker and backticks (a cut code span
     # garbles the card, live CX-34).
-    line = re.sub(r"^(?:[#>*+-]+|\d+[.)])\s*", "", line).replace("`", "").strip()
+    line = (
+        re.sub(r"^(?:(?!\*\*/)[#>*+-]+|\d+[.)])\s*", "", line).replace("`", "").strip()
+    )
     line = line or "plan"
     return line if len(line) <= 60 else line[:59].rstrip() + "…"
 
