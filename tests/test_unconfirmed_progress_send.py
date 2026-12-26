@@ -39,7 +39,13 @@ from untether.telegram.bridge import (
 from untether.telegram.client_api import HttpBotClient
 from untether.telegram.parsing import parse_incoming_update
 from untether.telegram.types import TelegramCallbackQuery
-from untether.transport import MessageRef, RenderedMessage, SendOptions, message_kind
+from untether.transport import (
+    MessageRef,
+    RenderedMessage,
+    SendOptions,
+    current_message_kind,
+    message_kind,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -532,10 +538,22 @@ async def test_lost_final_finalises_the_progress_message_in_place() -> None:
     assert "the answer" not in last["text"]
 
 
-async def test_failed_final_finalises_the_progress_message_in_place() -> None:
+async def test_failed_final_finalises_the_progress_message_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A final Telegram refused: the card says the reply wasn't sent instead
     of showing a run that is still working."""
+    kinds: list[str | None] = []
+    edit = TelegramTransport.edit
+
+    async def spy(self: Any, **kwargs: Any) -> Any:
+        if "couldn't be sent" in kwargs["message"].text:
+            kinds.append(current_message_kind())
+        return await edit(self, **kwargs)
+
+    monkeypatch.setattr(TelegramTransport, "edit", spy)
     bot = await _run_with_final("failed")
+    assert kinds == ["final"]  # #1832: the card's last edit, never replaced
     progress_id = 100
 
     assert [p["message_id"] for p in bot.posted] == [progress_id]

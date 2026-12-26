@@ -1183,6 +1183,39 @@ async def test_1111_send_message_read_timeout_stays_error() -> None:
     assert _levels(logs, "telegram.network_error") == ["error"]
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("kind", "method", "failure", "level"),
+    [
+        ("progress", "edit_message_text", 502, "warning"),
+        ("progress", "edit_message_text", httpx.ReadTimeout("slow"), "warning"),
+        # Not transient, or nothing replaces it.
+        ("progress", "edit_message_text", 403, "error"),
+        ("progress", "send_message", 502, "error"),
+        ("keyboard", "edit_message_text", 502, "error"),
+        ("final", "edit_message_text", httpx.ReadTimeout("slow"), "error"),
+        ("final", "edit_message_text", 502, "error"),
+    ],
+)
+async def test_1832_only_a_transient_progress_edit_failure_is_a_warning(
+    kind: str, method: str, failure: int | Exception, level: str
+) -> None:
+    from structlog.testing import capture_logs
+
+    from untether.transport import message_kind
+
+    api, http = _scripted_poll_client([failure, failure], _FakeClock())
+    target = {"message_id": 1} if method == "edit_message_text" else {}
+    try:
+        with capture_logs() as logs, message_kind(kind):
+            assert await getattr(api, method)(chat_id=7, text="x", **target) is None
+    finally:
+        await http.aclose()
+    names = ("telegram.http_error", "telegram.network_error")
+    (rec,) = [e for e in logs if e["event"] in names]
+    assert (rec["log_level"], rec["kind"]) == (level, kind)
+
+
 # --- #1365: getFile and file downloads retry transient failures -------------
 
 

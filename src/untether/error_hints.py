@@ -23,6 +23,13 @@ SESSION_NOT_FOUND_HINT = (
     "The saved session wasn't found \N{EM DASH} it may have been deleted or"
     " expired. Send /new to start a fresh session."
 )
+# #1813: Pi 1.10's own words for a session of another folder. Named so the
+# bridge can prefer it to its "archived or expired" stale resume line hint.
+SESSION_OTHER_PROJECT_HINT = (
+    "That session belongs to another project. To carry it on, send"
+    " /<that project> and the resume line in one message. To stay in this"
+    " chat's project, send your message without the resume line."
+)
 # #1196: the next step on an error card when no hint matches the error text,
 # so every error card says what to do.
 FALLBACK_HINT = (
@@ -225,14 +232,45 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "Google API quota exhausted. Check your quota at"
         " console.cloud.google.com, then resume.",
     ),
+    (
+        "insufficient balance",
+        "Your account with the model's provider is out of credit. Add credit"
+        " there, or pick another model with /model, then send your message"
+        " again.",
+    ),
+    (
+        "credit balance is too low",
+        "Your account with the model's provider is out of credit. Add credit"
+        " there, or pick another model with /model, then send your message"
+        " again.",
+    ),
     # Antigravity's own quota / credits errors (#558).
     (
         "quota is used up",
         "/usage shows each quota group and when it resets.",
     ),
     (
+        # #1752: agy's own wording, when it comes as a result error.
+        "individual quota reached",
+        "/usage shows each quota group and when it resets.",
+    ),
+    (
+        "third-party quota reached",
+        "/usage shows each quota group and when it resets.",
+    ),
+    (
         "ai credits balance is too low",
         "/usage shows each quota group and when it resets.",
+    ),
+    # #1783: Pi's and OpenCode's plan limits ("The usage limit has been
+    # reached", "You have hit your ChatGPT usage limit (pro plan)", "5 hour
+    # usage limit reached"). After the engine-specific limits above, before
+    # the "wait a minute" rate limits below: both arrive as a 429.
+    (
+        "usage limit",
+        "The usage limit on this account is reached. Wait for it to reset, or"
+        " switch model with /model or engine with /config, then send your"
+        " message again.",
     ),
     # --- API overload / server errors ---
     (
@@ -253,12 +291,23 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         " again to carry on.",
     ),
     (
-        "server is overloaded",
+        "is overloaded",
+        "The API server is overloaded. This is temporary"
+        " \N{EM DASH} your session is saved. Try again in a few minutes.",
+    ),
+    # #1783: Pi shows a provider's error body (``529: {"message":"Overloaded"``).
+    (
+        '"overloaded"',
         "The API server is overloaded. This is temporary"
         " \N{EM DASH} your session is saved. Try again in a few minutes.",
     ),
     (
         "internal_server_error",
+        "The API returned an internal server error. This is usually temporary"
+        " \N{EM DASH} your session is saved. Try again shortly.",
+    ),
+    (
+        "internal server error",
         "The API returned an internal server error. This is usually temporary"
         " \N{EM DASH} your session is saved. Try again shortly.",
     ),
@@ -276,6 +325,19 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "gateway timeout",
         "The API gateway timed out (504). This is usually temporary"
         " \N{EM DASH} your session is saved. Try again shortly.",
+    ),
+    (
+        "403 forbidden",
+        "The model's provider refused the request (403 Forbidden). Check that"
+        " your account or API key there can use this model, or pick another"
+        " with /model.",
+    ),
+    # OpenCode's words for a plain 403.
+    (
+        "forbidden: forbidden",
+        "The model's provider refused the request (403 Forbidden). Check that"
+        " your account or API key there can use this model, or pick another"
+        " with /model.",
     ),
     # --- Rate limits ---
     (
@@ -323,7 +385,7 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "not supported when using codex with a chatgpt account",
         "That model isn't available when Codex signs in with a ChatGPT"
         " account. Pick another with /model, or `/model clear` for Codex's"
-        " default.",
+        " default (then `/new` if this session stays on the old model).",
     ),
     (
         "model_not_found",
@@ -376,6 +438,10 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
     # --- Content safety ---
     (
         "content_filter",
+        "Request blocked by content safety filter. Try rephrasing your prompt.",
+    ),
+    (
+        "content filter",
         "Request blocked by content safety filter. Try rephrasing your prompt.",
     ),
     (
@@ -432,6 +498,35 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "The engine couldn't reach a service it needs (connection refused)."
         " Check that the service (a local model server or proxy, for example)"
         " is running on the host, then send your message again.",
+    ),
+    # #1783: the wording Node (Pi) and OpenCode give the same thing.
+    (
+        "connect econnrefused",
+        "The engine couldn't reach a service it needs (connection refused)."
+        " Check that the service (a local model server or proxy, for example)"
+        " is running on the host, then send your message again.",
+    ),
+    (
+        "econnrefused: unable to connect",
+        "The engine couldn't reach a service it needs (connection refused)."
+        " Check that the service (a local model server or proxy, for example)"
+        " is running on the host, then send your message again.",
+    ),
+    (
+        "connection error.: ",
+        "The engine couldn't reach its model provider. Check the host's network"
+        " and the provider's address, then send your message again.",
+    ),
+    (
+        "cannot connect to api: ",
+        "The engine couldn't reach its model provider. Check the host's network"
+        " and the provider's address, then send your message again.",
+    ),
+    (
+        "fetch failed",
+        "The engine couldn't reach its model provider (fetch failed). Check"
+        " the host's network and the provider's address, then send your"
+        " message again.",
     ),
     (
         "connecttimeout",
@@ -588,6 +683,7 @@ _HINT_PATTERNS: list[tuple[str, str]] = [
         "Pi aborted the run. Your session is saved \N{EM DASH} send your"
         " message again to carry on.",
     ),
+    ("session found in different project", SESSION_OTHER_PROJECT_HINT),
     (
         "but produced no events",
         "Pi exited before doing anything \N{EM DASH} often its MCP servers were"
@@ -680,6 +776,10 @@ def _needs_effort_hint(error_message: str) -> str:
 CODEX_ERROR_INFO_HINTS: dict[str, str] = {
     "usageLimitExceeded": "Codex usage limit reached. Your session is saved"
     " \N{EM DASH} wait for the limit to reset, then resume.",
+    # #1752 (0.179.0): an admin's limit, so there may be no reset to wait for.
+    "gatewaySpendLimitExceeded": "Your organisation's spend limit for Codex has"
+    " been reached. Your session is saved \N{EM DASH} ask your admin to raise the"
+    " limit, then resume.",
     "rateLimitExceeded": "Codex is rate limiting requests. Your session is saved"
     " \N{EM DASH} try again in a minute.",
     "serverOverloaded": "The Codex service is overloaded. This is temporary"

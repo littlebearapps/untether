@@ -33,6 +33,7 @@ Listed alphabetically by first name:
 - [Richard](https://github.com/richardliang2015)
 - [Sebastian N. Fernandez](https://github.com/snf)
 - [tirasgo](https://github.com/tirasgo)
+- [XorDu](https://github.com/XorDu)
 - [ysfce](https://github.com/ysfce)
 - [z80](https://github.com/z80dev)
 - [Zorro909](https://github.com/Zorro909)

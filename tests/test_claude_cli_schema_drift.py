@@ -1655,7 +1655,8 @@ def test_925_cron_tools_and_bind_text_present(js_blob: mmap.mmap) -> None:
     ``_LOOP_CRON_ID_RE`` binds (CLI 2.1.289)."""
     _require_bytes(
         js_blob,
-        (b'"CronCreate"', b'"CronDelete"', b"Scheduled recurring job"),
+        (b'"CronCreate"', b'"CronDelete"', b"Scheduled recurring job")
+        + (b"Scheduled one-shot task ",),
         "the hook matchers / upstream id binding no longer match the CLI",
     )
 

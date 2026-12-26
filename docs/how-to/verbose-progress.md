@@ -39,7 +39,7 @@ Here's the same action shown in both modes:
        + from untether.events import EventFactory, StartedEvent
     ```
 
-Verbose mode adds context lines underneath each action, so you can see exactly what the agent is doing without waiting for the final answer.
+Verbose mode adds context lines underneath each action, so you can see exactly what the agent is doing without waiting for the final answer. An action whose line already says it all, such as a short command, gets no second line ([#1814](https://github.com/littlebearapps/untether/issues/1814)).
 
 <img src="../assets/screenshots/verbose-progress.jpg" alt="Compact vs verbose progress for the same tool action" width="360" loading="lazy" />
 

@@ -1343,12 +1343,16 @@ async def test_1267_codex_plugin_job_hold_is_not_idle(
 
 
 @pytest.mark.anyio
-async def test_902_idle_plus_busy_still_ambiguous() -> None:
-    """Mixed idle + busy keeps the existing ambiguity prompt."""
+@pytest.mark.parametrize("held", [False, True], ids=["working", "background-task"])
+async def test_1767_one_working_run_beside_an_idle_session_is_cancelled(
+    held: bool,
+) -> None:
+    """An idle session of another project isn't a run the user can see: a typed
+    /cancel stops the only one working and leaves the idle session open."""
     transport = FakeTransport()
     cfg = make_cfg(transport)
     idle = _idle_live_task(sid="a")
-    busy = RunningTask()
+    busy = _idle_live_task(sid="b", background=True) if held else RunningTask()
     running = {
         MessageRef(channel_id=123, message_id=42): idle,
         MessageRef(channel_id=123, message_id=43): busy,
@@ -1357,7 +1361,23 @@ async def test_902_idle_plus_busy_still_ambiguous() -> None:
     await handle_cancel(cfg, _plain_cancel_msg(), running)
 
     assert not idle.cancel_requested.is_set()
-    assert not busy.cancel_requested.is_set()
+    assert busy.cancel_requested.is_set()
+    assert transport.send_calls == []
+
+
+@pytest.mark.anyio
+async def test_1767_two_working_runs_beside_an_idle_session_stay_ambiguous() -> None:
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    tasks = [_idle_live_task(sid="a"), RunningTask(), RunningTask()]
+    running = {
+        MessageRef(channel_id=123, message_id=42 + n): task
+        for n, task in enumerate(tasks)
+    }
+
+    await handle_cancel(cfg, _plain_cancel_msg(), running)
+
+    assert not any(task.cancel_requested.is_set() for task in tasks)
     assert "multiple runs active" in transport.send_calls[-1]["message"].text
 
 
@@ -3013,7 +3033,9 @@ async def test_model_clear_names_the_configured_default(tmp_path: Path) -> None:
     [
         # #1445: Claude Code documents that a resumed session keeps its model.
         ("claude", "resumed session stays on the model it was using"),
-        (CODEX_ENGINE, "resumed session may stay on the model it was using"),
+        ("pi", "resumed session stays on the model it was using"),
+        ("opencode", "resumed session may stay on the model it was using"),
+        ("antigravity", "resumed session may stay on the model it was using"),
     ],
 )
 async def test_model_clear_without_a_default_suggests_new(
@@ -3035,6 +3057,43 @@ async def test_model_clear_without_a_default_suggests_new(
     assert wording in text
     assert "/new" in text
     assert "configured default" not in text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("config", "own_config"),
+    [
+        ({}, True),
+        ({"transport": "app-server"}, True),
+        # Untether passes no model then, so the thread may keep its own.
+        ({"extra_args": ["--profile", "work"]}, False),
+    ],
+)
+async def test_model_clear_on_codex_names_codexs_own_config(
+    tmp_path: Path, config: dict[str, Any], own_config: bool
+) -> None:
+    """#1747 / #1369: a resumed Codex thread goes back to the configured
+    model on both transports, so `/new` isn't needed for that."""
+    from untether.runners.codex import build_runner
+
+    transport = FakeTransport()
+    cfg = make_cfg(transport, build_runner(config, tmp_path))
+    chat_prefs = ChatPrefsStore(tmp_path / "telegram_chat_prefs_state.json")
+    await chat_prefs.set_engine_override(
+        123, CODEX_ENGINE, EngineOverrides(model="gpt-4.1-mini", reasoning=None)
+    )
+
+    await _clear_model(cfg, chat_prefs=chat_prefs)
+
+    text = transport.send_calls[-1]["message"].text
+    assert "chat model override cleared for codex." in text
+    assert ("the model in Codex's own config, in this session too" in text) is (
+        own_config
+    )
+    # Not a promise: an unreadable config leaves the thread as it was.
+    assert ("can't be read. The session may then keep" in text) is own_config
+    assert ("may stay on the model it was using" in text) is not own_config
+    assert "/new" in text
 
 
 @pytest.mark.anyio
@@ -4116,14 +4175,16 @@ async def test_run_main_loop_persists_topic_sessions_in_project_scope(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("text", ["/other hello", "/other"])
 @pytest.mark.parametrize(
     ("status", "binds"), [("member", False), ("administrator", True)]
 )
 async def test_1588_project_directive_binds_topic_only_for_admin(
-    tmp_path: Path, status: str, binds: bool
+    tmp_path: Path, status: str, binds: bool, text: str
 ) -> None:
     """#1588: a non-admin's `/project` directive in a topic runs that one
-    message in the project but doesn't rebind the topic for everyone."""
+    message in the project but doesn't rebind the topic for everyone. #1810: on
+    its own it runs nothing, and says when it has bound the topic."""
     project_chat_id = -100
     transport = FakeTransport()
     bot = FakeBot()
@@ -4175,7 +4236,7 @@ async def test_1588_project_directive_binds_topic_only_for_admin(
             transport="telegram",
             chat_id=project_chat_id,
             message_id=1,
-            text="/other hello",
+            text=text,
             reply_to_message_id=None,
             reply_to_text=None,
             sender_id=123,
@@ -4186,11 +4247,55 @@ async def test_1588_project_directive_binds_topic_only_for_admin(
     with anyio.fail_after(30):
         await run_main_loop(cfg, poller)
 
-    assert len(runner.calls) == 1  # the message itself still runs
+    if text == "/other hello":
+        assert len(runner.calls) == 1  # the message itself still runs
+    else:
+        assert runner.calls == []
+        texts = [c["message"].text for c in transport.send_calls]
+        assert texts[-1].startswith("This topic now uses other. ") is binds
+        assert "Nothing was started: there's no message after /other." in texts[-1]
+        assert texts[:-1] == (
+            [] if binds else ["this topic's project is unchanged (admins only)."]
+        )
     store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
     snapshot = await store.get_thread(project_chat_id, 77)
     bound = snapshot.context if snapshot is not None else None
     assert (bound == RunContext(project="other", branch=None)) is binds
+
+
+@pytest.mark.anyio
+async def test_1810_a_voice_note_without_speech_says_so(monkeypatch) -> None:
+    import untether.telegram.loop as loop_mod
+    from untether.telegram.types import TelegramVoice
+
+    async def silence(**_kwargs: Any) -> str:
+        return ""
+
+    monkeypatch.setattr(loop_mod, "transcribe_voice", silence)
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text="",
+            reply_to_message_id=None,
+            reply_to_text=None,
+            sender_id=123,
+            chat_type="private",
+            voice=TelegramVoice(
+                file_id="f", mime_type="audio/ogg", file_size=3, duration=1, raw={}
+            ),
+        )
+
+    await run_main_loop(make_cfg(transport, runner), poller)
+
+    assert runner.calls == []
+    assert transport.send_calls[-1]["message"].text == (
+        "Nothing was started: the message had no text."
+    )
 
 
 def _1753_raw_update(update_id: int, chat: dict[str, Any], **payload: Any) -> Any:
@@ -6307,8 +6412,8 @@ async def test_run_main_loop_hides_resume_line_without_context(
     ("command", "reply_to_text", "error"),
     [
         ("/continue /codex /codex", None, "multiple engine directives"),
-        ("/continue", "done\n\ndir: gone", "unknown project 'gone' in ctx line"),
-        ("/ctx", "done\n\ndir: gone", "unknown project 'gone' in ctx line"),
+        ("/continue", "done\n\n🏷 dir: gone", "unknown project 'gone' in ctx line"),
+        ("/ctx", "done\n\n🏷 dir: gone", "unknown project 'gone' in ctx line"),
     ],
 )
 async def test_run_main_loop_command_directive_error_keeps_polling(
@@ -6357,6 +6462,70 @@ async def test_run_main_loop_command_directive_error_keeps_polling(
     assert any(error in call["message"].text for call in transport.send_calls)
     assert len(runner.calls) == 1  # the command itself started nothing
     assert runner.calls[0][0].endswith("hello")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("text", "reply_to_text", "prompt_end"),
+    [
+        ("/codex", None, None),
+        ("/alpha", None, None),
+        ("/alpha@untether_bot /codex @feat/x", None, None),
+        ("@untether_bot", None, None),
+        # Still runs: a resume line alone, /continue, or a reply to a message.
+        ("`codex resume abc123`", None, "continue"),
+        ("/codex\n`codex resume abc123`", None, "continue"),
+        ("/continue", None, "continue"),
+        ("/codex", "please check this", "</telegram_reply_context>"),
+    ],
+)
+async def test_1810_a_bare_directive_starts_nothing(
+    text: str, reply_to_text: str | None, prompt_end: str | None, tmp_path: Path
+) -> None:
+    """One tap on a project or engine in the command menu sent `/<project>`,
+    which started a run with the prompt "continue"."""
+    transport = FakeTransport()
+    runner = ScriptRunner([Return(answer="ok")], engine=CODEX_ENGINE)
+    cfg = replace(
+        make_cfg(transport, runner),
+        runtime=TransportRuntime(
+            router=_make_router(runner),
+            projects=ProjectsConfig(
+                projects={
+                    "alpha": ProjectConfig(
+                        alias="Alpha", path=tmp_path, worktrees_dir=Path(".worktrees")
+                    )
+                },
+                default_project=None,
+            ),
+        ),
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield TelegramIncomingMessage(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            text=text,
+            reply_to_message_id=20 if reply_to_text else None,
+            reply_to_text=reply_to_text,
+            reply_to_sender_id=7 if reply_to_text else None,
+            sender_id=123,
+            chat_type="private",
+        )
+
+    await run_main_loop(cfg, poller)
+
+    if prompt_end is None:
+        assert runner.calls == []
+        (reply,) = transport.send_calls
+        assert reply["message"].text == (
+            f"Nothing was started: there's no message after {text}. Add what you"
+            f" want done, for example: {text} fix the failing tests"
+        )
+    else:
+        ((prompt, _resume),) = runner.calls
+        assert prompt.endswith(prompt_end)
 
 
 @pytest.mark.anyio
@@ -8663,6 +8832,27 @@ async def test_1176_cancel_after_final_alone_says_nothing_running() -> None:
     )
 
     assert task.cancel_requested.is_set()
+    assert [c["message"].text for c in transport.send_calls] == [
+        "nothing running in this chat."
+    ]
+
+
+@pytest.mark.anyio
+async def test_1746_cancel_after_codex_exec_has_ended_says_nothing_running() -> None:
+    """Its output has ended, so /cancel stopped nothing."""
+    from types import SimpleNamespace
+
+    from untether.runner import JsonlStreamState
+
+    transport = FakeTransport()
+    stream = JsonlStreamState(expected_session=None)
+    stream.starts_own_turns = stream.stdout_eof = True
+    edits = cast(Any, SimpleNamespace(stream=stream))
+    task = RunningTask(final_sent=True, edits=edits)
+    ref = MessageRef(channel_id=123, message_id=42)
+
+    await handle_cancel(make_cfg(transport), _plain_cancel_msg(), {ref: task})
+
     assert [c["message"].text for c in transport.send_calls] == [
         "nothing running in this chat."
     ]

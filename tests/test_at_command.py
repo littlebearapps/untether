@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import anyio
 import pytest
 
 from untether.commands import CommandContext
+from untether.config import ProjectConfig, ProjectsConfig
 from untether.context import RunContext
+from untether.router import AutoRouter, RunnerEntry
+from untether.runners.mock import ScriptRunner
 from untether.telegram import at_scheduler
 from untether.telegram.commands.at import AtCommand, _format_delay, _parse_args
 from untether.transport import MessageRef
+from untether.transport_runtime import ResolvedMessage, TransportRuntime
 
 pytestmark = pytest.mark.anyio
 
@@ -113,7 +118,8 @@ class RunJobRecorder:
 
 class _FakeRuntime:
     """Minimal stand-in for TransportRuntime exposing the two methods
-    AtCommand.handle calls: default_context_for_chat + resolve_engine.
+    AtCommand.handle calls: resolve_message (no directives; see
+    ``test_1811_directives`` for those) + resolve_engine.
     """
 
     def __init__(
@@ -127,8 +133,13 @@ class _FakeRuntime:
         self._engine_for_context = engine_for_context or {}
         self._global_default = global_default
 
-    def default_context_for_chat(self, chat_id):
-        return self._chat_to_context.get(chat_id)
+    def resolve_message(self, *, text, reply_text, ambient_context, chat_id):
+        return ResolvedMessage(
+            prompt=text,
+            resume_token=None,
+            engine_override=None,
+            context=ambient_context or self._chat_to_context.get(chat_id),
+        )
 
     def resolve_engine(self, *, engine_override, context):
         if engine_override is not None:
@@ -163,6 +174,30 @@ def _make_ctx(
         runtime=runtime if runtime is not None else _FakeRuntime(),
         executor=None,  # type: ignore[arg-type]
         **extra,
+    )
+
+
+def _runtime_1811(tmp_path: Path) -> TransportRuntime:
+    """Chat 12345 is bound to ``mine`` (Claude); ``other`` defaults to Codex."""
+    router = AutoRouter(
+        entries=[
+            RunnerEntry(engine=engine, runner=ScriptRunner([], engine=engine))
+            for engine in ("claude", "codex", "pi")
+        ],
+        default_engine="pi",
+    )
+    projects = {
+        key: ProjectConfig(
+            alias=key,
+            path=tmp_path,
+            worktrees_dir=Path(".worktrees"),
+            default_engine=engine,
+        )
+        for key, engine in (("mine", "claude"), ("other", "codex"))
+    }
+    return TransportRuntime(
+        router=router,
+        projects=ProjectsConfig(projects=projects, chat_map={12345: "mine"}),
     )
 
 
@@ -343,6 +378,57 @@ class TestAtCommand:
                 assert pending[0].context is not None
                 assert pending[0].context.project == "beta"
                 assert pending[0].context.branch == "feat"
+            finally:
+                tg.cancel_scope.cancel()
+
+    @pytest.mark.parametrize(
+        ("args", "project", "branch", "engine", "prompt"),
+        [
+            ("60s /other run pwd", "other", None, "codex", "run pwd"),
+            ("60s /pi /other @dev/x go", "other", "dev/x", "pi", "go"),
+            ("60s @dev/x go", "mine", "dev/x", "claude", "go"),
+            ("60s /nosuch go", "mine", None, "claude", "/nosuch go"),
+            ("60s go /other", "mine", None, "claude", "go /other"),
+        ],
+    )
+    async def test_1811_directives(
+        self, tmp_path, args, project, branch, engine, prompt
+    ):
+        """`/at 60s /<project> …` ran in the chat's own project, with the
+        directive left in the prompt."""
+        async with anyio.create_task_group() as tg:
+            at_scheduler.install(tg, RunJobRecorder(), FakeTransport(), 12345)
+            try:
+                result = await AtCommand().handle(
+                    _make_ctx(args, runtime=_runtime_1811(tmp_path))
+                )
+                assert "Scheduled" in result.text
+                (pending,) = at_scheduler.pending_for_chat(12345)
+                assert pending.prompt == prompt
+                assert pending.engine_override == engine
+                assert (pending.context.project, pending.context.branch) == (
+                    project,
+                    branch,
+                )
+            finally:
+                tg.cancel_scope.cancel()
+
+    @pytest.mark.parametrize(
+        ("args", "text"),
+        [
+            ("60s /pi /codex go", "multiple engine directives"),
+            ("60s /other", "add a prompt after the directive"),
+        ],
+    )
+    async def test_1811_bad_directive_schedules_nothing(self, tmp_path, args, text):
+        async with anyio.create_task_group() as tg:
+            at_scheduler.install(tg, RunJobRecorder(), FakeTransport(), 12345)
+            try:
+                result = await AtCommand().handle(
+                    _make_ctx(args, runtime=_runtime_1811(tmp_path))
+                )
+                assert text in result.text
+                assert at_scheduler.pending_for_chat(12345) == []
             finally:
                 tg.cancel_scope.cancel()
 

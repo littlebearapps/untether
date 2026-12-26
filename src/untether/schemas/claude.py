@@ -142,6 +142,9 @@ class StreamUserMessage(
     # 2.1.285, so Any + optional.
     isReplay: Any = None
     isCompactSummary: Any = None
+    # The tool's structured output beside a tool_result's text (#1773: a
+    # CronCreate's job ``id``).
+    tool_use_result: Any = None
 
 
 class StreamAssistantMessage(

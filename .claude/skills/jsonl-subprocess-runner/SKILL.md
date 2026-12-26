@@ -178,7 +178,7 @@ class JsonlStreamState:
 ```
 
 Key invariants:
-- **Exactly one CompletedEvent per run** — after emitting, all subsequent lines are dropped, unless the runner sets `followup_turns = True` (Claude live sessions #776, Codex app-server #964, Antigravity `[antigravity] live_sessions` #977), where later turns become `TurnEvent` segments
+- **Exactly one CompletedEvent per run** — after emitting, all subsequent lines are dropped, unless the runner sets `followup_turns = True` (Claude live sessions #776, Codex app-server #964, Codex exec for a goal's later turns #1746, Antigravity `[antigravity] live_sessions` #977), where later turns become `TurnEvent` segments
 - **Per-run stream binding (#510)** — runner instances are shared across chats, so `runner.current_stream` / `runner.last_pid` are diagnostics only ("latest spawn in any chat"). The bridge binds a `RunStreamHandle` via ContextVar in `run_runner_with_cancel`; runners publish into it with `publish_run_stream()`. Bridge code reads the handle, never the runner attributes
 - **Session verification** — if expected_session is set and stream yields a different session_id, raise RuntimeError
 - **Duplicate StartedEvent suppression** — a repeat StartedEvent without `meta` is dropped; one carrying `meta` passes through as a supplementary event (#225, e.g. Pi's late model) and `ProgressTracker.note_event` merges it

@@ -58,7 +58,9 @@ once (`options_changed`) by the next message to it, which then resumes the threa
 **Context and compaction (#832, app-server only).** Each `thread/tokenUsage/updated` gives the header
 `N% ctx` = `last.totalTokens / modelContextWindow` of that update (half up, clamped to 100; native, so no `~`), sent
 only when it changes and never without a window. `total` is thread-cumulative and becomes the footer's five token
-keys (exec's meaning; the backend declares `usage_scope = {"tokens": "thread_cumulative"}`, #850). A
+keys (exec's meaning; the backend declares `usage_scope = {"tokens": "thread_cumulative"}`, #850). A cancelled turn has
+no final, so the bridge records its last `total` itself (`unreported_usage()`, logged as `usage.token_delta`); otherwise
+the next answer would count those tokens too ([#1792](https://github.com/littlebearapps/untether/issues/1792)). A
 `contextCompaction` item opens `🗜️ Compacting context…` and closes as `🗜️ Context compacted`; the count goes to
 `runner.completed compactions=N`. P8 (0.170.0) found that a compaction turn reports `last` as the compaction
 request's size with the breakdown zeroed, so the value after a compaction is that size until the next request
@@ -175,7 +177,9 @@ App-server only. Checked against codex-cli 0.171.0 (schema, source, and the toke
   before it, because the item it was for is unknown. Recorded changes last until their item completes (newest 32), not
   until the main turn ends, since a sub-agent can outlive it. An item recorded with no changes keeps its card only when
   the request has a `grantRoot` to show.
-- **Buttons.** ✅ Approve = `accept`, 🔁 Allow for session = `acceptForSession`, 📌 Always allow `<prefix>` / `<host>`
+- **Buttons.** ✅ Approve = `accept`, 🔁 Allow for session = `acceptForSession` (Codex keeps it in memory for each
+  file path, command or host until its process ends; a file card's button names the file or the number of files,
+  [#1763](https://github.com/littlebearapps/untether/issues/1763)), 📌 Always allow `<prefix>` / `<host>`
   (saved on this host) = `acceptWithExecpolicyAmendment` / `applyNetworkPolicyAmendment` (Codex writes
   `$CODEX_HOME/rules/default.rules`), ❌ Deny = `decline` (always offered, D2), 🛑 Stop = `cancel` (the turn ends and
   the final says to tell Codex what to do differently). Which buttons show comes from `availableDecisions` when Codex
@@ -225,7 +229,9 @@ App-server only; exec is unchanged. Kill switches: `[watchdog] live_sessions = f
   registry entry is the run's own state in `_RUNS_BY_THREAD`. A follow-up (queue mode, or a steer while idle) goes in as
   a new `turn/start` carrying only `threadId`, `input` and `clientUserMessageId` (never a sandbox), and is delivered as
   a follow-up turn with its own progress message and final (`codex.live_session.injected`,
-  `turn_started reason=followup`). A turn Codex starts by itself is `reason=unknown`. Writable tiers re-read
+  `turn_started reason=followup`). A turn Codex starts by itself (a goal) is `reason=unknown`: headed
+  "🔔 Codex continued" and sent as a reply to the turn before it (`detail.origin_turn`,
+  [#1791](https://github.com/littlebearapps/untether/issues/1791)). Writable tiers re-read
   `config/read` before each follow-up and close on a trust, sandbox or model change (`trust_changed`).
 - **Closing.** See the idle-close row below. Every close logs `codex.live_session.stdin_closed reason=…` then
   `codex.live_session.closed quarantined=False`; the next message resumes the thread (`thread/resume`). A process that
@@ -280,7 +286,9 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
 - **Leaving plan mode (D1).** Codex saves the mode on the thread (P7), so a plain `turn/start` after a plan turn plans
   again. `_PLAN_THREADS` (in memory) marks a thread once it has planned. The next non-plan run on it (the Approve run,
   or any message after `/planmode off`) opens an experimental connection once, sends `collaborationMode {mode:
-  "default"}` (`codex.app_server.plan_mode_reset`, then `thread_settings mode=default`) and unmarks it. A
+  "default"}` (`codex.app_server.plan_mode_reset`, then `thread_settings mode=default`) and unmarks it. Its
+  `reasoning_effort` outranks Codex's config, so with no level set in the chat it carries `config/read`'s
+  `model_reasoning_effort` ([#1790](https://github.com/littlebearapps/untether/issues/1790)); a plan turn sends null. A
   `thread/resume` with no `sandbox` keeps the thread's saved one (the plan turn's `read-only`). So where Full auto would
   omit it, the reset run names Codex's own default: `config/read`'s `sandbox_mode`, else `workspace-write` for a
   trusted project, else `read-only`. A live session on a stable connection can't switch the mode, so a marked thread
@@ -363,6 +371,7 @@ What the Codex runner builds itself, and why (native-first rule, step 4). Checke
 | Subagent tools ([#1695](https://github.com/littlebearapps/untether/issues/1695)) | native: `agents.enabled` config key; nothing for Untether to build | 0.179.0, 2026-12-21 | 0.179.0 adds exec-only `--subagents` / `--no-subagents`, which set `agents.enabled` for a new local thread (default on; an enabled `features.multi_agent_v2` wins). Children never get more than the parent turn: upstream `agent/child_config.rs` copies the turn's approval policy, approvals reviewer, permission profile (sandbox) and cwd onto the child after any role layer. Not a #209 bypass, but codex rejects both before `exec` (where `extra_args` sit) and on `exec resume` ("require a fresh local exec prompt"), so `extra_args` refuses them with a hint to set `agents.enabled` in `~/.codex/config.toml`. App-server: no new subagent methods or items on 0.179.0 (only a `ThreadTurnAgentActivity` record inside `thread/turns/list` metadata); sub-agent rows still come from `collabAgentToolCall` and `subAgentActivity` |
 | Web search ([#423](https://github.com/littlebearapps/untether/issues/423)) | native: `web_search` config key | 0.171.0, 2026-11-23 (DEC-25) | Per-chat Codex default / Live / Off: exec `-c web_search="live"\|"disabled"` before `exec`; app-server `config.web_search` on `thread/start` and `thread/resume` (validated by Codex). `modelProvider/capabilities/read.webSearch` hides the setting; `configRequirements/read.allowedWebSearchModes` limits it. A resumed thread may keep its search provider (upstream #62144). `--ephemeral`, `--ignore-user-config`, `--ignore-rules` stay won't-do (DEC-12, re-verified on 0.171.0) |
 | Model after `/model clear` on a resumed thread ([#1369](https://github.com/littlebearapps/untether/issues/1369)) | native: `config/read` + `thread/resume.model` (stable) | 0.170.0, 2026-11-22 | Probed: a thread started on `gpt-nonexistent` (its one turn failed `modelNotFound`, no tokens) resumed on `gpt-nonexistent` with no `model` and on the configured `gpt-6.1-sol` when `thread/resume` carried `config/read`'s `config.model`. With no model in Codex's config the thread keeps its saved model (`shortcut:`; `model/list`'s `isDefault` would cover it), so the `modelNotFound` hint also names `/new` |
+| Model after `/model clear` on a resumed exec run ([#1747](https://github.com/littlebearapps/untether/issues/1747)) | native: root `--model` before `exec resume` | 0.179.0, 2026-12-24 | `exec resume` restores the thread's saved model and reasoning level unless the request overrides the model, provider or level (upstream `merge_persisted_resume_metadata`; openai/codex#66960, 0.178.0). With no chat override, a resumed run (also `--last`) passes the configured model from the cached `config/read` (else `isDefault`), which also brings back the configured reasoning level, and the footer names it. When nothing is cached, or it is over an hour old, or `~/.codex/config.toml` or a `.codex/config.toml` in the folder or above it has been edited, added or removed since, the run first waits for that read (`ensure_effective_model`, at most 4 s; about 1 to 1.6 s in practice). If the read fails or takes longer (`codex.reads.resume_timeout`), or with `--profile` or `--model` in `extra_args`, nothing is passed, the thread keeps its model and the footer names none |
 | `% ctx`, compaction row | native | 0.170.0, 2026-11-19 (P8) | `thread/tokenUsage/updated` and the `contextCompaction` item (#832); no rollout-file reading (DEC-13) |
 | Session compaction count | native (app-server); exec: none | 0.171.0, 2026-11-26 | the `contextCompaction` completion, counted by the bridge ([#1182](https://github.com/littlebearapps/untether/issues/1182)); exec has no compaction event, so no count |
 | Steer into a running turn ([#964](https://github.com/littlebearapps/untether/issues/964)) | native `turn/steer` (stable), custom fallback | 0.171.0, 2026-11-26 (964-0 P-S1, P6) | Codex takes the text into the running turn (no new `turn/started`) and echoes it as a `userMessage` whose `clientId` is the `clientUserMessageId` Untether sent; that echo is the `↪️ steer received` row. Codex's refusals (no active turn, id mismatch, compact or review turn, output schema) fall back to Untether's queue. Custom: a steer sent but never answered (timeout, the turn ended first, the process exited) is reported steered and never queued again; if Codex never ran it, the run-end sweep says so. App-server only. With live sessions a steer to an idle session becomes a follow-up `turn/start` (no ack), like Claude |

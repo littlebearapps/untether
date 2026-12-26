@@ -374,6 +374,7 @@ def test_live_approve_is_an_options_change() -> None:
         ("**Copy** `src/**/a` and `lib/**/b`", "Copy src/**/a and lib/**/b"),
         ("**/*.py files first", "**/*.py files first"),
         ("Compute 2**8 and 3**4", "Compute 2**8 and 3**4"),
+        ("Plan ``**Build**`` support", "Plan **Build** support"),
         ("`", "plan"),
     ],
 )

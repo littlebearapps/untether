@@ -74,6 +74,7 @@ codex [extra_args…] [--profile P] [--model=MODEL] [-c model_reasoning_effort=L
 | `item.completed` | `ActionEvent(phase="completed")` |
 | `turn.completed` | `CompletedEvent(ok=True, answer=final_answer)` |
 | `turn.failed` | `CompletedEvent(ok=False, error=message)` |
+| `turn.*` after the first turn (active goal, #1746) | `TurnEvent(started / completed)` segments, read until Codex exits |
 | `error` (transient) | Progress note (reconnect handling) |
 
 ### Item types
