@@ -7,6 +7,7 @@ from ...context import RunContext
 from ...directives import DirectiveError
 from ...transport_runtime import ResolvedMessage
 from ...utils.error_display import DIRECTIVE_NEXT_STEP, error_reply
+from .. import settings_barrier
 from ..context import _merge_topic_context
 from ..files import parse_file_command
 from ..topic_state import TopicStateStore
@@ -51,6 +52,8 @@ async def _handle_media_group(
     )
     reply = make_reply(cfg, command_msg)
     topic_key = _topic_key(command_msg, cfg) if topic_store is not None else None
+    # #1804: a /ctx set sent just before the album lands first.
+    await settings_barrier.wait_before(command_msg.chat_id, ordered[0].message_id)
     # keep in sync with loop.py:build_message_context — same ambient-context
     # fallback ladder: topic-bound → chat_prefs chat-bound → topic-merged default.
     chat_project = _topics_chat_project(cfg, command_msg.chat_id)

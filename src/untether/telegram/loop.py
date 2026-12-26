@@ -1433,6 +1433,9 @@ class _PendingPrompt:
     merged_message_ids: list[int] = field(default_factory=list)
     # #775: "steer"/"queue" from `/steer <text>` / `/queue <text>`.
     followup_override: str | None = None
+    # #1804: a settings command sent before it (``/ctx set``) hadn't landed
+    # when ``ambient_context`` was read: read it again once it has.
+    settings_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -4279,6 +4282,11 @@ async def run_main_loop(
             ) -> None:
                 msg = pending.msg
                 reply = make_reply(cfg, msg)
+                if pending.settings_pending:
+                    (
+                        pending.chat_project,
+                        pending.ambient_context,
+                    ) = await settled_ambient_context(msg)
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=pending.text,
@@ -4349,16 +4357,25 @@ async def run_main_loop(
             # does for voice notes, not on a checkpoint count.
             uploads_in_flight: set[anyio.Event] = set()
 
-            def start_upload(handler: Any, *args: Any) -> None:
+            def start_upload(
+                msg: TelegramIncomingMessage,
+                ambient_context: RunContext | None,
+                settings_pending: bool,
+                handler: Any,
+                *args: Any,
+            ) -> None:
+                """Runs ``handler(*args, ambient_context, topic_store)``."""
                 # Registered before the task starts, so the wait can't miss it.
                 done = anyio.Event()
                 uploads_in_flight.add(done)
-                msg = next(a for a in args if isinstance(a, TelegramIncomingMessage))
                 placed = arrival_order.arrive(msg.chat_id, msg.thread_id)  # #1822
 
                 async def _run() -> None:
                     try:
-                        await handler(*args)
+                        context = ambient_context
+                        if settings_pending:
+                            _, context = await settled_ambient_context(msg)
+                        await handler(*args, context, state.topic_store)
                     except Exception as exc:  # noqa: BLE001
                         # #1578: one upload must never cancel the main task
                         # group (and with it every run in every chat).
@@ -4446,6 +4463,16 @@ async def run_main_loop(
                         chat_project=chat_project, bound=None
                     )
                 return chat_project, ambient_context
+
+            async def settled_ambient_context(
+                msg: TelegramIncomingMessage,
+            ) -> tuple[str | None, RunContext | None]:
+                """#1804: as above, once the settings commands sent before
+                *msg* have landed."""
+                await settings_barrier.wait_before(msg.chat_id, msg.message_id)
+                return await resolve_ambient_context(
+                    msg.chat_id, resolve_topic_key(msg)
+                )
 
             def callback_topic_key(
                 chat_id: int, thread_id: int | None
@@ -4563,6 +4590,9 @@ async def run_main_loop(
                 if classification.is_media_group_document:
                     media_group_buffer.add(msg)
                     return
+                settings_pending = settings_barrier.pending_before(
+                    msg.chat_id, msg.message_id
+                )
                 ctx = await build_message_context(msg)
                 chat_id = ctx.chat_id
                 reply_id = ctx.reply_id
@@ -4727,27 +4757,30 @@ async def run_main_loop(
                         caption_text = text.strip()
                         if cfg.files.auto_put_mode == "prompt" and caption_text:
                             start_upload(
+                                msg,
+                                ambient_context,
+                                settings_pending,
                                 handle_prompt_upload,
                                 msg,
                                 caption_text,
-                                ambient_context,
-                                state.topic_store,
                             )
                         elif not caption_text:
                             start_upload(
+                                msg,
+                                ambient_context,
+                                settings_pending,
                                 handle_file_put_default,
                                 cfg,
                                 msg,
-                                ambient_context,
-                                state.topic_store,
                             )
                         else:
                             start_upload(
+                                msg,
+                                ambient_context,
+                                settings_pending,
                                 handle_file_put_default,
                                 cfg,
                                 msg,
-                                ambient_context,
-                                state.topic_store,
                             )
                     elif cfg.files.enabled:
                         tg.start_soon(
@@ -4969,6 +5002,7 @@ async def run_main_loop(
                     is_voice_transcribed=is_voice_transcribed,
                     forwards=[],
                     followup_override=followup_override,
+                    settings_pending=settings_pending,
                 )
                 if reply_id is not None and state.running_tasks.get(
                     MessageRef(channel_id=chat_id, message_id=reply_id)

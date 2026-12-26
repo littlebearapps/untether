@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import anyio
 import pytest
@@ -11,16 +13,24 @@ from structlog.testing import capture_logs
 
 import untether.telegram.loop as telegram_loop
 from tests.telegram_fakes import FakeBot, FakeTransport, _empty_projects, _make_router
+from untether.config import ProjectConfig, ProjectsConfig
 from untether.markdown import MarkdownPresenter
 from untether.model import CompletedEvent, ResumeToken, StartedEvent, UntetherEvent
 from untether.runner_bridge import ExecBridgeConfig
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import get_run_options
+from untether.settings import TelegramFilesSettings
 from untether.telegram import settings_barrier
+from untether.telegram.api_models import File
 from untether.telegram.bridge import TelegramBridgeConfig
 from untether.telegram.chat_prefs import ChatPrefsStore
-from untether.telegram.types import TelegramIncomingMessage
+from untether.telegram.types import (
+    TelegramDocument,
+    TelegramIncomingMessage,
+    TelegramVoice,
+)
 from untether.transport_runtime import TransportRuntime
+from untether.utils.paths import get_run_base_dir
 
 pytestmark = pytest.mark.anyio
 
@@ -242,3 +252,138 @@ async def test_typed_config_waits_once(
 def test_continue_is_not_a_settings_command() -> None:
     # #1265: /continue runs inline in the update loop and never waits.
     assert "continue" not in settings_barrier.SETTINGS_COMMANDS
+
+
+# ── #1804: the project too, not only the settings ──────────────────────────
+
+
+class ProjectRecordingRunner(MockRunner):
+    """Records the folder each prompt runs in."""
+
+    def __init__(self) -> None:
+        super().__init__(engine="codex")
+        self.ran: list[tuple[str, str]] = []
+
+    async def run(
+        self, prompt: str, resume: ResumeToken | None
+    ) -> AsyncIterator[UntetherEvent]:
+        cwd = get_run_base_dir()
+        assert cwd is not None
+        self.ran.append((prompt.rsplit("\n", 1)[-1], cwd.name))
+        token = ResumeToken(engine=self.engine, value="conv-1")
+        yield StartedEvent(engine=self.engine, resume=token, title="t")
+        yield CompletedEvent(engine=self.engine, resume=token, ok=True, answer="ok")
+
+
+class _UploadBot(FakeBot):
+    async def get_file(self, file_id: str) -> File | None:
+        return File(file_path="files/hello.txt")
+
+    async def download_file(self, file_path: str) -> bytes | None:
+        return b"hello"
+
+
+async def _ctx_then(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    updates: list[TelegramIncomingMessage],
+    *,
+    coalesce_s: float = 0.0,
+) -> ProjectRecordingRunner:
+    """``/ctx set`` takes 0.4 s to land, as behind other commands."""
+    original = ChatPrefsStore.set_context
+
+    async def slow_set(self: ChatPrefsStore, *args: Any, **kwargs: Any) -> None:
+        await anyio.sleep(0.4)
+        await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatPrefsStore, "set_context", slow_set)
+    projects = {}
+    for alias in ("alpha", "beta"):
+        (tmp_path / alias).mkdir()
+        projects[alias] = ProjectConfig(
+            alias=alias, path=tmp_path / alias, worktrees_dir=Path(".w")
+        )
+    runner = ProjectRecordingRunner()
+    cfg = TelegramBridgeConfig(
+        bot=_UploadBot(),
+        runtime=TransportRuntime(
+            router=_make_router(runner),
+            projects=ProjectsConfig(projects=projects, default_project="alpha"),
+            config_path=tmp_path / "untether.toml",
+        ),
+        chat_id=CHAT,
+        startup_msg="",
+        exec_cfg=ExecBridgeConfig(
+            transport=FakeTransport(), presenter=MarkdownPresenter(), final_notify=True
+        ),
+        forward_coalesce_s=coalesce_s,
+        media_group_debounce_s=0.0,
+        files=TelegramFilesSettings(enabled=True, auto_put_mode="prompt"),
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        for update in updates:
+            yield update
+        with anyio.fail_after(5):
+            while not runner.ran:
+                await anyio.sleep(0.01)
+
+    await telegram_loop.run_main_loop(cfg, poller)
+    return runner
+
+
+DOC = TelegramDocument(
+    file_id="d",
+    file_name="hello.txt",
+    mime_type="text/plain",
+    file_size=5,
+    raw={"file_id": "d"},
+)
+
+
+@pytest.mark.parametrize("coalesce_s", [0.0, 0.1, 0.7])
+async def test_1804_a_prompt_after_ctx_set_runs_in_the_new_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coalesce_s: float
+) -> None:
+    """With 0.7 s the command lands during the forward window, so nothing is
+    left to wait for when the prompt is dispatched."""
+    runner = await _ctx_then(
+        tmp_path,
+        monkeypatch,
+        [_msg("/ctx set beta", 10), _msg("hello", 11)],
+        coalesce_s=coalesce_s,
+    )
+    assert runner.ran == [("hello", "beta")]
+
+
+@pytest.mark.parametrize("group", [None, "album"])
+async def test_1804_an_upload_after_ctx_set_goes_to_the_new_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, group: str | None
+) -> None:
+    upload = replace(_msg("read this", 11), document=DOC, media_group_id=group)
+    runner = await _ctx_then(tmp_path, monkeypatch, [_msg("/ctx set beta", 10), upload])
+    assert [folder for _, folder in runner.ran] == ["beta"]
+    assert list((tmp_path / "beta").rglob("hello*.txt"))
+    assert not list((tmp_path / "alpha").rglob("hello*.txt"))
+
+
+async def test_1804_a_voice_note_after_ctx_set_runs_in_the_new_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def transcribe(**_: Any) -> str:
+        return "hello"
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    voice = replace(_msg("", 11), voice=TelegramVoice("v", None, None, None, {}))
+    runner = await _ctx_then(tmp_path, monkeypatch, [_msg("/ctx set beta", 10), voice])
+    assert [folder for _, folder in runner.ran] == ["beta"]
+
+
+async def test_1804_a_ctx_set_sent_after_the_prompt_does_not_move_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = await _ctx_then(
+        tmp_path, monkeypatch, [_msg("hello", 10), _msg("/ctx set beta", 11)]
+    )
+    assert runner.ran == [("hello", "alpha")]
