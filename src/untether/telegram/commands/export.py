@@ -232,7 +232,10 @@ def _format_export_markdown(
                 lines.append(f"- {symbol} 🔧 {title}")
             elif kind == "note":
                 # Skip thinking blocks for brevity; keep compactions (#1739)
-                if action.get("compaction") is True:
+                # and Pi's provider retries (#1785, ids ``retry_N``).
+                if action.get("compaction") is True or str(action.get("id")).startswith(
+                    "retry_"
+                ):
                     lines.append(f"- {symbol} {title}")
             elif kind == "warning":
                 # #987: a title that already leads with ⚠️ (Codex warnings)

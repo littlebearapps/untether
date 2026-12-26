@@ -744,6 +744,56 @@ def test_1715_export_leaves_a_successful_answer_as_written() -> None:
     assert events[-1]["answer"] == answer
 
 
+def test_1785_export_lists_pi_retries() -> None:
+    """The retry rows the card showed, from Pi's own events."""
+    import json
+
+    from untether.model import ResumeToken
+    from untether.runner_bridge import _record_export_event
+    from untether.runners.pi import PiStreamState, translate_pi_event
+    from untether.schemas.pi import decode_event
+
+    _reset()
+    token = ResumeToken(engine="pi", value="sess-1785")
+    state = PiStreamState(resume=token)
+    raw_events: list[dict] = [
+        {
+            "type": "auto_retry_start",
+            "attempt": 1,
+            "maxAttempts": 2,
+            "delayMs": 2000,
+            "errorMessage": "429",
+        },
+        {
+            "type": "auto_retry_start",
+            "attempt": 2,
+            "maxAttempts": 2,
+            "delayMs": 4000,
+            "errorMessage": "429",
+        },
+        {
+            "type": "auto_retry_end",
+            "success": False,
+            "attempt": 2,
+            "finalError": "429 limit",
+        },
+    ]
+    for raw in raw_events:
+        event = decode_event(json.dumps(raw).encode())
+        for evt in translate_pi_event(event, title="pi", meta=None, state=state):
+            _record_export_event(evt, token)
+
+    _, events, usage = _SESSION_HISTORY[(0, "sess-1785")]
+    md = _format_export_markdown("sess-1785", events, usage)
+    rows = [line for line in md.splitlines() if "retry" in line]
+    assert rows == [
+        "- ▸ retrying provider (attempt 1/2, ~2s delay)",
+        "- ✗ retry attempt 1/2 failed",
+        "- ▸ retrying provider (attempt 2/2, ~4s delay)",
+        "- ✗ retry exhausted: 429 limit",
+    ]
+
+
 def test_1739_export_lists_compactions_but_not_thinking() -> None:
     """#1739: a finished compaction (``detail["compaction"]``) is in both
     formats, once; thinking and every other ``note`` stays out of Markdown."""

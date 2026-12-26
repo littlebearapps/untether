@@ -46,6 +46,8 @@ Model: claude-opus-5-5
 Fixed the import order in main.py and all tests pass.
 ```
 
+The Markdown file leaves out thinking and most status notes, but keeps finished context compactions and Pi's provider retries. The JSON file keeps those notes too.
+
 The usage line is the most recent run's figure (for a Claude live session, its latest turn's running total for that process); the transcript covers every run and every turn of the session. Codex and Antigravity report token use as a running total for the whole thread, so their token figure is the thread total. Codex's header has only tokens, so it ends `· thread total`; Antigravity's also shows the last run's duration, so each figure is labelled `(last run)` or `(thread total)`.
 
 ## Export as JSON
