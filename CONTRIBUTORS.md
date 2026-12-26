@@ -20,6 +20,7 @@ Listed alphabetically by first name:
 - [cxi09l](https://github.com/cxi09l)
 - [dantebo3010](https://github.com/dantebo3010)
 - [Dvredin](https://github.com/Dvredin)
+- [Jwalith](https://github.com/jwalith4418-Mj)
 - [kolinabir](https://github.com/kolinabir)
 - [Langning Zhang](https://github.com/Boulea7)
 - [Leo Liu](https://github.com/lsj5031)
