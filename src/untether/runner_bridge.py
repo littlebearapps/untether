@@ -2238,6 +2238,15 @@ def _record_export_event(
         )
 
 
+def _note_export_running(
+    resume: ResumeToken, running: bool, channel_id: ChannelId
+) -> None:
+    """#1789: /export's store never drops a session with a live run."""
+    from .telegram.commands.export import set_session_running
+
+    set_session_running(resume.value, running, channel_id=channel_id)
+
+
 def _close_cancelled_actions(
     state: ProgressState, *, channel_id: ChannelId
 ) -> ProgressState:
@@ -6312,6 +6321,8 @@ async def run_runner_with_cancel(
     # (which iterates the generator, i.e. executes ``run_impl``) inherits it.
     stream_handle = RunStreamHandle()
     stream_token = set_run_stream_handle(stream_handle)
+    # #1789: not only ``outcome.resume``, which a later event can change.
+    export_running: set[ResumeToken] = set()
 
     def bind_run_stream() -> None:
         """Bind edits to this run's published stream/pid. Idempotent, so a
@@ -6378,6 +6389,8 @@ async def run_runner_with_cancel(
                                     get_run_thread_id(),
                                 )
                             outcome.resume = evt.resume
+                            export_running.add(evt.resume)
+                            _note_export_running(evt.resume, True, channel_id)
                             bind_run_context(
                                 resume=evt.resume.value,
                                 session_id=evt.resume.value,
@@ -6696,6 +6709,8 @@ async def run_runner_with_cancel(
             raise non_cancelled[0] from eg
     finally:
         reset_run_stream_handle(stream_token)
+        for started in export_running:
+            _note_export_running(started, False, channel_id)
 
     # Session completion summary
     duration = time.monotonic() - start_time

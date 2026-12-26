@@ -987,7 +987,7 @@ The preview is appended to the `warning_text` in the progress message. Only appl
 
 ### Session export
 
-`commands/export.py` records session events during runs via `record_session_event()` and `record_session_usage()`. The 20 most recently active sessions are retained, plus each chat's latest one per engine, up to 100 in all ([#1789](https://github.com/littlebearapps/untether/issues/1789)). `/export` outputs markdown; `/export json` outputs structured JSON.
+`commands/export.py` records session events during runs via `record_session_event()` and `record_session_usage()`. The 20 most recently active sessions are retained, plus each chat's latest one per engine, up to 100 in all, and any session still running ([#1789](https://github.com/littlebearapps/untether/issues/1789)). `/export` outputs markdown; `/export json` outputs structured JSON.
 
 [1]: https://code.claude.com/docs/en/headless "Run Claude Code programmatically - Claude Code Docs"
 [2]: https://code.claude.com/docs/en/settings "Claude Code settings - Claude Code Docs"

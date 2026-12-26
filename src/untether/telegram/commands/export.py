@@ -33,21 +33,35 @@ _MAX_SESSIONS = 20
 _MAX_KEPT_SESSIONS = 100
 
 
+# #1789: sessions with a live run, which are never dropped: the run's next
+# event would start a new entry without its beginning.
+_RUNNING: set[_SessionKey] = set()
+
+
+def set_session_running(
+    session_id: str, running: bool, *, channel_id: ChannelId = 0
+) -> None:
+    key: _SessionKey = (channel_id, session_id)
+    (_RUNNING.add if running else _RUNNING.discard)(key)
+
+
 def _trim_sessions() -> None:
-    if len(_SESSION_HISTORY) <= _MAX_SESSIONS:
+    excess = len(_SESSION_HISTORY) - _MAX_SESSIONS
+    if excess <= 0:
         return
     by_age = sorted(_SESSION_HISTORY, key=lambda k: _SESSION_HISTORY[k][0])
     latest = {
         (key[0], _session_engine(_SESSION_HISTORY[key][1])): key for key in by_age
     }
-    kept = set(latest.values())
-    oldest = next((key for key in by_age if key not in kept), None)
-    if oldest is None:
-        if len(by_age) <= _MAX_KEPT_SESSIONS:
-            return
-        oldest = by_age[0]
-    del _SESSION_HISTORY[oldest]
-    logger.info("export.session.trimmed", total_sessions=len(_SESSION_HISTORY))
+    kept = _RUNNING.union(latest.values())
+    for key in [k for k in by_age if k not in kept][:excess]:
+        del _SESSION_HISTORY[key]
+    excess = len(_SESSION_HISTORY) - _MAX_KEPT_SESSIONS
+    idle = [k for k in by_age if k in _SESSION_HISTORY and k not in _RUNNING]
+    for key in idle[: max(0, excess)]:
+        del _SESSION_HISTORY[key]
+    if len(_SESSION_HISTORY) < len(by_age):
+        logger.info("export.session.trimmed", total_sessions=len(_SESSION_HISTORY))
 
 
 def record_session_event(

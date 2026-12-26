@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import cast
 
+import anyio
 import pytest
 
 from untether.commands import CommandContext
+from untether.telegram.commands import export as export_mod
 from untether.telegram.commands.export import (
     _SESSION_HISTORY,
     ExportCommand,
@@ -16,6 +18,7 @@ from untether.telegram.commands.export import (
     latest_session_for_chat,
     record_session_event,
     record_session_usage,
+    set_session_running,
 )
 
 
@@ -440,6 +443,82 @@ def test_1789_kept_sessions_are_capped(clock: _Clock) -> None:
     assert len(_SESSION_HISTORY) == 100
     assert latest_session_for_chat(30) is None
     assert latest_session_for_chat(31) is not None
+
+
+def test_1789_a_running_session_is_never_dropped(clock: _Clock) -> None:
+    """A long quiet run in a busy forum isn't its chat's latest session."""
+    set_session_running("long", True, channel_id=CHAT_A)
+    _start("long", CHAT_A)
+    for i in range(60):
+        _start(f"busy{i}", CHAT_A)
+    assert (CHAT_A, "long") in _SESSION_HISTORY
+    assert len(_SESSION_HISTORY) == 20
+    # Nor by the second cap, which counts each chat's latest.
+    for chat in range(1, 131):
+        _start("s", chat)
+    assert (CHAT_A, "long") in _SESSION_HISTORY
+    assert len(_SESSION_HISTORY) == 100
+    set_session_running("long", False, channel_id=CHAT_A)
+    _start("one more", 500)
+    assert (CHAT_A, "long") not in _SESSION_HISTORY
+
+
+@pytest.mark.anyio
+async def test_1789_busy_chat_during_a_quiet_command_keeps_the_whole_run() -> None:
+    """The Pi webhook run: 12 minutes in one command, and /export then showed
+    "unknown engine" with only the events after it."""
+    from tests.factories import action_completed, action_started
+    from tests.telegram_fakes import FakeTransport
+    from untether.markdown import MarkdownPresenter
+    from untether.model import CompletedEvent, ResumeToken
+    from untether.runner_bridge import ExecBridgeConfig, IncomingMessage, handle_message
+    from untether.runners.mock import Emit, ScriptRunner, Wait
+
+    _reset()
+    go_on = anyio.Event()
+
+    async def busy() -> None:
+        while (CHAT_A, "long") not in _SESSION_HISTORY:
+            await anyio.sleep(0.01)
+        await anyio.sleep(0.05)
+        for i in range(60):
+            _start(f"busy{i}", CHAT_A, "pi")
+        go_on.set()
+
+    runner = ScriptRunner(
+        [
+            Emit(action_started("a1", "command", "sleep 700")),
+            Wait(go_on),
+            Emit(action_completed("a1", "command", "sleep 700", ok=True)),
+            # The end may name another session; "long" still stops counting.
+            Emit(
+                CompletedEvent(
+                    engine="pi",
+                    ok=True,
+                    answer="DONE",
+                    resume=ResumeToken(engine="pi", value="renamed"),
+                )
+            ),
+        ],
+        engine="pi",
+        resume_value="long",
+    )
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(busy)
+            await handle_message(
+                ExecBridgeConfig(
+                    transport=FakeTransport(),
+                    presenter=MarkdownPresenter(),
+                    final_notify=False,
+                ),
+                runner=runner,
+                incoming=IncomingMessage(channel_id=CHAT_A, message_id=1, text="go"),
+                resume_token=None,
+            )
+    types = [e["type"] for e in _SESSION_HISTORY[(CHAT_A, "long")][1]]
+    assert types == ["started", "action", "action", "completed"]
+    assert not export_mod._RUNNING
 
 
 def test_export_usage_header_names_its_scope() -> None:
