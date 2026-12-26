@@ -6977,7 +6977,9 @@ async def close_idle_live_sessions(
         if not running_task_is_live_idle(task) or task.resume is None:
             continue
         live = live_backend(task.resume.engine)
-        if live is None:
+        # #1765: a follow-up written but not started counts as an active turn
+        # here too: it would start anyway and be cut off by the close grace.
+        if live is None or live.followup_unstarted(task.resume.value):
             continue
         if await live.close(task.resume.value, reason, notice=True):
             closed += 1

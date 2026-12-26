@@ -1479,6 +1479,50 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
     assert names.count("subprocess.exit") == names.count("subprocess.spawn") == 1
 
 
+async def test_1765_restart_drain_lets_a_written_followup_finish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The restart drain closed a session whose follow-up was written but not
+    started: it started anyway, the close grace cut it off, and the session was
+    quarantined. The drain waits for it, as for any other turn."""
+    from untether.live_followup import inject_live_followup
+    from untether.model import ResumeToken
+    from untether.runner_bridge import close_idle_live_sessions
+    from untether.scheduler import ThreadJob
+
+    _watchdog(monkeypatch, post_result_limbo_grace=30.0)
+    os.environ["FAKE_CLAUDE_START_LAG_S"] = "0.8"
+    sid = "fake-live-session"
+    running: dict[MessageRef, RunningTask] = {}
+    job = ThreadJob(
+        chat_id=123,
+        user_msg_id=11,
+        text="AFTER",
+        resume_token=ResumeToken("claude", sid),
+        progress_ref=None,
+    )
+
+    async def drain() -> None:
+        while (live := claude_mod._LIVE_SESSIONS.get(sid)) is None or not live.idle:
+            await anyio.sleep(0.02)
+        assert await inject_live_followup(job) is True
+        await close_idle_live_sessions(running, "drain")
+        while sid in claude_mod._LIVE_SESSIONS:
+            await anyio.sleep(0.1)
+            await close_idle_live_sessions(running, "drain")
+
+    with capture_logs() as logs:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drain)
+            transport = await _drive(
+                "followup", running_tasks=running, timings=_FAST_CLOSE
+            )
+
+    assert any("ECHO: AFTER" in text for _, text, _ in transport.log)
+    assert not get_quarantine_store().is_quarantined("claude", sid)
+    assert not [e for e in logs if e["event"].endswith("close_grace_expired")]
+
+
 async def test_1732_new_stops_a_turn_that_opens_while_cancel_is_closing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
