@@ -11,6 +11,7 @@
 
 ### fixes
 
+- **fix(telegram):** the cancel button on a queued follow-up works from the moment the follow-up starts. In a busy chat it could say that nothing was running while the follow-up carried on [#1845](https://github.com/littlebearapps/untether/issues/1845)
 - **fix(opencode):** a resume line for a session of another project now gets a reply that names the project and how to carry the session on. OpenCode did the work there without reporting it, and the card stayed on "working" [#1843](https://github.com/littlebearapps/untether/issues/1843)
 - **fix(errors):** a usage limit, an empty provider account, an overloaded provider, a content filter, a 403 or a refused or lost connection on Pi and OpenCode now gets a hint that says what to do, such as waiting for the reset or switching model. It used to say only to send the message again [#1783](https://github.com/littlebearapps/untether/issues/1783)
 - **fix(telegram):** replying to an answer that contains a `dir:` line of its own, such as YAML, no longer fails with "unknown project". Untether reads the project and the session only from the lines at the bottom of the message, so a card quoted in the answer no longer sends the reply elsewhere either [#1828](https://github.com/littlebearapps/untether/issues/1828)
