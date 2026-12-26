@@ -166,6 +166,8 @@ class _StubBackend:
 
 
 def _make_callback_query(data: str = "test_cmd:args") -> TelegramCallbackQuery:
+    import time
+
     return TelegramCallbackQuery(
         transport="telegram",
         chat_id=123,
@@ -173,6 +175,7 @@ def _make_callback_query(data: str = "test_cmd:args") -> TelegramCallbackQuery:
         callback_query_id="cb-123",
         data=data,
         sender_id=1,
+        received_at=time.monotonic(),  # the test's clock
     )
 
 
@@ -1436,7 +1439,9 @@ def clock(monkeypatch):
     return clock
 
 
-async def _tap_cancel(cfg, *, message_id: int = 42) -> bool:
+async def _tap_cancel(
+    cfg, *, message_id: int = 42, arrived: float | None = None
+) -> bool:
     """Tap the cancel button on a running card; True if the run was cancelled."""
     from dataclasses import replace
 
@@ -1446,6 +1451,8 @@ async def _tap_cancel(cfg, *, message_id: int = 42) -> bool:
 
     task = RunningTask()
     query = replace(_make_callback_query("untether:cancel"), message_id=message_id)
+    if arrived is not None:
+        query = replace(query, received_at=arrived)
     await handle_callback_cancel(
         cfg, query, {MessageRef(channel_id=123, message_id=message_id): task}
     )
@@ -1544,6 +1551,7 @@ async def test_1738_tap_under_a_plan_outline_guards_its_progress_card(
             )
         ),
         chat_id=123,
+        polled_at=clock(),
     )
     assert isinstance(tap, TelegramCallbackQuery)
     command_id, args_text = _parse_callback_data(tap.data or "")
@@ -2007,3 +2015,150 @@ async def test_1833_an_outline_deleted_later_still_holds_its_progress_card(
     assert await _tap_cancel(cfg, message_id=43)
     clock.now += tap_guard.TAP_GUARD_S
     assert await _tap_cancel(cfg, message_id=42)
+
+
+# ---------------------------------------------------------------------------
+# #1818 — a tap counts from when it arrived, not from when it was handled
+# ---------------------------------------------------------------------------
+
+
+async def _tap_at(cfg, data: str, arrived: float, *, message_id: int = 42) -> None:
+    from dataclasses import replace
+
+    query = replace(
+        _make_callback_query(data), message_id=message_id, received_at=arrived
+    )
+    command_id, args_text = _parse_callback_data(data)
+    await _dispatch_callback(
+        cfg,
+        query,
+        command_id,
+        args_text,
+        None,
+        {},
+        AsyncMock(),
+        None,
+        False,
+        None,
+        f"cb-{arrived}",
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("prefix", ["claude_control", "ia"])
+@pytest.mark.parametrize("late_by", [0.0, 4.0, 30.0], ids=["now", "4s", "30s"])
+@pytest.mark.parametrize("how", ["tapped", "withdrawn"])
+async def test_1818_a_tap_handled_late_is_still_held(
+    monkeypatch, control_registries, clock, prefix, late_by, how
+) -> None:
+    """The loop was busy: the tap came 0.6 s after r2 took r1's place."""
+    from untether.telegram.tap_guard import NEW_REQUEST_TOAST
+
+    cfg, answered = _next_request(monkeypatch, prefix)
+    bot: FakeBot = cfg.bot  # type: ignore[assignment]
+    telegram = _SlowTelegram(clock, delay=0.0)
+    await telegram.edit(_keyboard(f"{prefix}:approve:r1"))
+    if how == "tapped":
+        await _tap_at(cfg, f"{prefix}:approve:r1", clock.now)
+        answered.clear()
+    await telegram.edit(_keyboard(f"{prefix}:approve:r2"))
+    changed = clock.now
+    clock.now += 0.6 + late_by
+    # The answer to our edit can also come later than the tap itself.
+    for arrived in (changed - 5, changed + 0.6, changed + 1.9):
+        await _tap_at(cfg, f"{prefix}:approve:r2", arrived)
+        assert bot.callback_calls[-1]["text"] == NEW_REQUEST_TOAST
+        assert not await _tap_cancel(cfg, arrived=changed + 0.6)
+    assert answered == []
+    clock.now += 2.0
+    await _tap_at(cfg, f"{prefix}:approve:r2", changed + 2.1)
+    assert answered == [("r2", "approve")]
+
+
+@pytest.mark.anyio
+async def test_1818_a_tap_from_before_another_message_went_is_meant(
+    monkeypatch, control_registries, clock
+) -> None:
+    """Handled after a card above it was deleted, but tapped 4 s before that."""
+    cfg, answered = _next_request(monkeypatch, "ia")
+    telegram = _SlowTelegram(clock, delay=0.0)
+    await telegram.edit(_keyboard("ia:approve:r1"), 44)
+    await telegram.edit(_keyboard("ia:approve:r2"), 45)
+    clock.now += 60
+    await telegram.client.delete_message(123, 44)
+    gone = clock.now
+    clock.now += 5
+    await _tap_at(cfg, "ia:approve:r2", gone + 0.5, message_id=45)
+    assert answered == []
+    await _tap_at(cfg, "ia:approve:r2", gone - 4, message_id=45)
+    assert answered == [("r2", "approve")]
+
+
+@pytest.mark.anyio
+async def test_1818_the_hold_starts_when_the_first_tap_arrived(
+    monkeypatch, control_registries, clock
+) -> None:
+    """Both taps waited 5 s in the queue, but came 3 s apart."""
+    cfg, answered = _next_request(monkeypatch, "ia")
+    clock.now += 5
+    await _tap_at(cfg, "ia:approve:r1", clock.now - 5)
+    assert answered == [("r1", "approve")]
+    assert await _tap_cancel(cfg, arrived=clock.now - 2)
+
+
+@pytest.mark.anyio
+async def test_1818_a_cancel_from_before_the_card_changed_is_meant(
+    monkeypatch, control_registries, clock
+) -> None:
+    cfg = await _approve(monkeypatch, control_registries)
+    clock.now += 10
+    await _SlowTelegram(clock, delay=0.0).edit(_CANCEL_ONLY)
+    changed = clock.now
+    clock.now += 6
+    assert not await _tap_cancel(cfg, arrived=changed + 1)
+    assert await _tap_cancel(cfg, arrived=changed - 4)
+
+
+@pytest.mark.anyio
+async def test_1817_type_your_answer_is_about_its_question(
+    monkeypatch, control_registries
+) -> None:
+    """A reply to that message is for the question whose Other was tapped."""
+    from untether.interactive.questions import _ASK_QUESTION_FLOWS, AskQuestionState
+    from untether.telegram.commands.ask_question import AskQuestionCommand
+    from untether.telegram.tap_guard import message_about
+
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    monkeypatch.setattr(
+        dispatch_mod, "get_command", lambda *a, **kw: AskQuestionCommand()
+    )
+    questions = [{"question": q, "options": [{"label": "a"}]} for q in ("A?", "B?")]
+    for card, rid in enumerate(("req-1", "req-2"), start=50):
+        flow = AskQuestionState(rid, 123, questions, current_index=1)
+        monkeypatch.setitem(_ASK_QUESTION_FLOWS, rid, flow)
+        await _tap_at(cfg, f"aq:other:q1:{rid}", card, message_id=card)
+        sent = transport.send_calls[-1]
+        assert "Type your answer" in sent["message"].text
+        about = message_about(123, sent["ref"].message_id)
+        assert about is not None and about.notice
+        assert (about.request_id, about.question) == (rid, 1)
+
+
+@pytest.mark.anyio
+async def test_1818_a_button_answer_is_noted_from_its_arrival(
+    monkeypatch, control_registries, clock
+) -> None:
+    from untether.interactive import questions
+    from untether.telegram.commands.ask_question import AskQuestionCommand
+
+    monkeypatch.setattr(
+        dispatch_mod, "get_command", lambda *a, **kw: AskQuestionCommand()
+    )
+    asked = [{"question": "A?", "options": [{"label": "a"}]}]
+    flow = questions.AskQuestionState("req-1", 123, asked)
+    monkeypatch.setitem(questions._ASK_QUESTION_FLOWS, "req-1", flow)
+    await _tap_at(make_cfg(FakeTransport()), "aq:opt:0:q0:req-1", clock.now - 4)
+    assert [(at, rid) for at, *_, rid in questions._ANSWERS_SENT] == [
+        (clock.now - 4, "req-1")
+    ]

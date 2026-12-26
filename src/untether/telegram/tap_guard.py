@@ -12,17 +12,21 @@ question, which nobody has read yet. :func:`new_request_tapped` refuses an
 answer to anything but what was just answered, for the same time. Buttons
 that change without a tap (the engine withdrew the request, or it was answered
 by typing) hold the card in the same way.
+
+Every hold compares when a tap or message *arrived* with what was on the screen
+then, never when Untether got round to it: a busy chat can put seconds between
+the two (#1818).
 """
 
 from __future__ import annotations
 
 import re
 import time
-from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
 from ..interactive.buttons import CONTROL_CALLBACK_PREFIXES
+from ..interactive.questions import get_ask_question_flow_by_id, open_question_text
 
 __all__ = [
     "NEW_REQUEST_TOAST",
@@ -31,7 +35,6 @@ __all__ = [
     "new_request_tapped",
     "note_buttons_sent",
     "note_card_tapped",
-    "text_was_for_another",
 ]
 
 TAP_GUARD_S = 2.0
@@ -59,7 +62,8 @@ class _Card:
     """What a message's buttons answer now, and what they last answered."""
 
     answers: str
-    since: float
+    # The request of its buttons, else the last question it showed.
+    about: tuple[str, int | None] | None = None
     left: str = ""
     left_at: float = float("-inf")
     deleted: bool = False
@@ -67,11 +71,30 @@ class _Card:
 
 _CARDS: dict[tuple[int, int], _Card] = {}
 _CARDS_MAX = 512
+# When each question was first on the screen (a send or an edit with its buttons
+# that Telegram has taken), by request id and question index.
+_FIRST_SHOWN: dict[tuple[str, int | None], float] = {}
+# Messages about a request that have no button of it: a push, a reminder, a
+# reply that asks for the answer. (chat, message) -> (request id, question
+# index, None for an approval).
+_NOTICES: dict[tuple[int, int], tuple[str, int | None]] = {}
 _ANSWER_PREFIXES = (*CONTROL_CALLBACK_PREFIXES, "agy_plan:")
 
 
+def _arrived_within(arrived: float, since: float, *, same: bool = False) -> bool:
+    """In the hold after *since*. A tap from well before it saw the old screen
+    (Telegram's answer to an edit trails the edit a little), unless it is on a
+    new button of that ``same`` message: then the edit's answer was late."""
+    return (same or arrived - since >= -TAP_GUARD_S) and arrived - since < TAP_GUARD_S
+
+
 def note_card_tapped(
-    chat_id: int, message_id: int, data: str | None, *, card_id: int | None = None
+    chat_id: int,
+    message_id: int,
+    data: str | None,
+    *,
+    card_id: int | None = None,
+    arrived: float | None = None,
 ) -> None:
     """Any tap on an answer button counts, also one that answers nothing.
     ``card_id``: the progress card a plan outline replies to. The outline is
@@ -81,7 +104,7 @@ def note_card_tapped(
         del _RECENT_TAPS[key]
     before = _RECENT_TAPS.get((chat_id, message_id))
     _RECENT_TAPS[(chat_id, message_id)] = _Tap(
-        held_from=now,
+        held_from=now if arrived is None else arrived,
         data=data,
         holds=(message_id,) if card_id is None else (message_id, card_id),
         # A late tap on buttons already gone must not wait for the next edit.
@@ -114,17 +137,32 @@ def _note_card(
 ) -> None:
     now = time.monotonic()
     shown = next((_answers(d) for d in data if d.startswith(_ANSWER_PREFIXES)), "")
+    about = _about(shown) if shown else None
+    question = about is not None and about[1] is not None
+    if about is not None and question and about not in _FIRST_SHOWN:
+        _FIRST_SHOWN[about] = now
+        _trim(_FIRST_SHOWN)
     card = _CARDS.get((chat_id, message_id))
     if card is None:
         if shown:
-            _CARDS[(chat_id, message_id)] = _Card(shown, since=now)
-    elif card.answers != shown or (deleted and not card.deleted):
-        card.left, card.left_at = card.answers or card.left, now
-        card.answers, card.since, card.deleted = shown, now, deleted
+            _CARDS[(chat_id, message_id)] = _Card(shown, about)
+    else:
+        if card.answers != shown or (deleted and not card.deleted):
+            if shown or (card.about is not None and card.about[1] is None):
+                card.about = about  # an approval that is over is nothing
+            card.left, card.left_at = card.answers or card.left, now
+            card.answers, card.deleted = shown, deleted
+        elif question:
+            card.about = about  # the same buttons, on the next question
     while len(_CARDS) > _CARDS_MAX:
         # The oldest one without buttons, else the oldest.
         spent = (key for key, c in _CARDS.items() if not c.answers)
         del _CARDS[next(spent, next(iter(_CARDS)))]
+
+
+def _trim(store: dict[Any, Any]) -> None:
+    while len(store) > _CARDS_MAX:
+        del store[next(iter(store))]
 
 
 def _answers(data: str | None) -> str:
@@ -134,81 +172,99 @@ def _answers(data: str | None) -> str:
     return ":".join(parts[3 if parts[:2] == ["aq", "opt"] else 2 :])
 
 
-def new_request_tapped(chat_id: int, message_id: int, data: str | None) -> bool:
+def new_request_tapped(
+    chat_id: int, message_id: int, data: str | None, *, arrived: float | None = None
+) -> bool:
     """This tap would answer a request that only just took the place of the
     one answered a moment ago. Refuse it, and don't note it: noting it would
     hold the card again on every tap."""
     now = time.monotonic()
+    arrived = now if arrived is None else arrived
     held = False
     for (chat, tapped), tap in _RECENT_TAPS.items():
         if chat != chat_id or _answers(tap.data) == _answers(data):
             continue
         if tapped == message_id and not tap.gone and now - tap.held_from < _FORGET_S:
             # The new buttons beat Telegram's reply to our edit: count from now.
-            tap.gone, tap.held_from = True, now
-        if (message_id in tap.holds or tap.deleted) and (
-            now - tap.held_from < TAP_GUARD_S
+            tap.gone, tap.held_from = True, arrived
+        if (message_id in tap.holds or tap.deleted) and _arrived_within(
+            arrived, tap.held_from, same=tapped == message_id
         ):
             held = True
     return held or any(
         chat == chat_id
         and (shown_on == message_id or card.deleted)
         and card.left != _answers(data)
-        and now - card.left_at < TAP_GUARD_S
+        and _arrived_within(arrived, card.left_at, same=shown_on == message_id)
         for (chat, shown_on), card in _CARDS.items()
     )
 
 
-def _request_id(answers: str) -> str:
-    return re.sub(r"^q\d+:", "", answers)
+def _about(answers: str) -> tuple[str, int | None]:
+    """(request id, question index) of a button; the index is None on an
+    approval. A question without options has an approval's buttons."""
+    match = re.fullmatch(r"q(\d+):(.+)", answers)
+    return (match[2], int(match[1])) if match is not None else asked_by(answers)
 
 
-def question_on_card(chat_id: int, message_id: int) -> tuple[str, int] | None:
-    """The question a message's buttons answer now, else the last one they did:
-    its request id and index."""
+def asked_by(request_id: str) -> tuple[str, int | None]:
+    """*request_id* and the index of the question it is on now, None when it
+    asks no question."""
+    flow = get_ask_question_flow_by_id(request_id)
+    if flow is not None:
+        return request_id, flow.current_index
+    return request_id, 0 if open_question_text(request_id) else None
+
+
+@dataclass(frozen=True, slots=True)
+class About:
+    """What a message in the chat is about (#1817)."""
+
+    request_id: str
+    question: int | None
+    # A push or the like: no buttons, and its text needn't show the question.
+    notice: bool = False
+    # When it began to show this, if it showed something else before.
+    changed_at: float = float("-inf")
+
+
+def note_notice(
+    chat_id: int, message_id: int, request_id: str, question: int | None
+) -> None:
+    """Record what a message without buttons of its own is about."""
+    _NOTICES[(chat_id, message_id)] = (request_id, question)
+    _trim(_NOTICES)
+
+
+def forget_notice(chat_id: int, message_id: int) -> None:
+    _NOTICES.pop((chat_id, message_id), None)
+
+
+def message_about(chat_id: int, message_id: int) -> About | None:
+    """What a message is about: the request its buttons answer now, else the
+    question they last answered (an approval that is over is nothing)."""
+    if (noted := _NOTICES.get((chat_id, message_id))) is not None:
+        return About(*noted, notice=True)
     card = _CARDS.get((chat_id, message_id))
-    if card is None:
+    if card is None or card.about is None:
         return None
-    question = re.fullmatch(r"q(\d+):(.+)", card.answers or card.left)
-    return (question[2], int(question[1])) if question is not None else None
+    return About(*card.about, changed_at=card.left_at)
 
 
-def text_was_for_another(
-    chat_id: int, request_id: str, answered: Iterable[tuple[str, float]]
-) -> bool:
-    """#1818: text typed now can't be meant for *request_id*'s question: it
-    only just took another's place, or another was answered a moment ago
-    (``answered``) and its buttons haven't gone from the chat yet. Those can
-    stay for ever (a lost edit), so they don't count once the question has had
-    a card of its own for long enough to be read."""
-    now = time.monotonic()
-    cards = [card for (chat, _), card in _CARDS.items() if chat == chat_id]
-    if any(
-        _request_id(card.answers) == request_id and now - card.left_at < TAP_GUARD_S
-        for card in cards
-    ):
-        return True
-    on_screen = {_request_id(card.answers) for card in cards}
-    if any(
-        _request_id(card.answers) == request_id and now - card.since >= TAP_GUARD_S
-        for card in cards
-    ):
-        on_screen = set()
-    return any(
-        now - at < (_FORGET_S if other in on_screen else TAP_GUARD_S)
-        for other, at in answered
-        if other != request_id
-    )
+def first_shown(request_id: str, question: int) -> float | None:
+    """When the question was first on the screen, None if it hasn't been (or
+    that isn't known)."""
+    return _FIRST_SHOWN.get((request_id, question))
 
 
-def just_tapped(chat_id: int, message_id: int) -> bool:
-    now = time.monotonic()
+def just_tapped(chat_id: int, message_id: int, *, arrived: float | None = None) -> bool:
+    arrived = time.monotonic() if arrived is None else arrived
     return any(
         chat == chat_id
         and message_id in tap.holds
-        and now - tap.held_from < TAP_GUARD_S
+        and _arrived_within(arrived, tap.held_from)
         for (chat, _), tap in _RECENT_TAPS.items()
     ) or (
         (card := _CARDS.get((chat_id, message_id))) is not None
-        and now - card.left_at < TAP_GUARD_S
+        and _arrived_within(arrived, card.left_at)
     )

@@ -56,7 +56,8 @@ class TelegramIncomingMessage:
     # line in the replied-to text isn't Untether's (the model wrote it). Holds
     # Untether's own line for the session replied to, "" when it knows none.
     hidden_context_line: str | None = None
-    # When Untether received it, before any debounce or transcription.
+    # When it arrived, before any debounce or transcription; earlier than its
+    # receipt when it had waited at Telegram (``parsing.arrival_time``).
     received_at: float = field(default_factory=time.monotonic, compare=False)
 
     @property
@@ -89,6 +90,8 @@ class TelegramCallbackQuery:
     sender_id: int | None
     raw: dict[str, Any] | None = None
     update_id: int | None = None
+    # When Untether received it (Telegram gives a tap no time of its own).
+    received_at: float = field(default_factory=time.monotonic, compare=False)
 
 
 TelegramIncomingUpdate = TelegramIncomingMessage | TelegramCallbackQuery

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -156,6 +157,12 @@ def test_ask_user_question_registered_pending() -> None:
     translate_claude_event(event, title="claude", state=state, factory=factory)
     assert "req-ask-3" in _PENDING_ASK_REQUESTS
     assert _PENDING_ASK_REQUESTS["req-ask-3"] == (CHAT_A, "Which database?")
+    # #1818: typed text waits until the question has been on the screen.
+    from untether.interactive.questions import arrived_unread
+
+    now = time.monotonic()
+    assert arrived_unread("req-ask-3", now, 2.0, None)
+    assert not arrived_unread("req-ask-3", now, 2.0, now - 2.1)
 
 
 def test_ask_user_question_has_inline_keyboard() -> None:
@@ -973,6 +980,7 @@ def _make_command_ctx(
     ctx.message = MagicMock()
     ctx.message.channel_id = channel_id
     ctx.message.sender_id = sender_id
+    ctx.received_at = None
     return ctx
 
 

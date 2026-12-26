@@ -96,7 +96,13 @@ from .reply_context import (
     strip_reply_routing_lines,
 )
 from .steer import FOLLOWUP_COMMAND_IDS, maybe_steer, split_followup_command
-from .tap_guard import TAP_GUARD_S, question_on_card, text_was_for_another
+from .tap_guard import (
+    TAP_GUARD_S,
+    asked_by,
+    first_shown,
+    message_about,
+    note_notice,
+)
 from .topic_state import TopicStateStore, resolve_state_path
 from .topics import (
     _maybe_update_topic_context,
@@ -160,6 +166,19 @@ def _format_answered_echo(
         text = f"{text[: _ANSWERED_ECHO_MAX - 1]}…"
     echo = _SECRET_ANSWER_ECHO if secret else f"↩️ Answered: {text}"
     return f"{echo}\nQuestion: {question}" if question else echo
+
+
+async def _reply_about(
+    reply: Callable[..., Awaitable[MessageRef | None]],
+    chat_id: int,
+    text: str,
+    asks: tuple[str, int | None] | None,
+) -> None:
+    """Send *text*; ``asks``: the request and question it names, for a reply to
+    it (#1817)."""
+    ref = await reply(text=text)
+    if asks is not None and ref is not None:
+        note_notice(chat_id, cast(int, ref.message_id), *asks)
 
 
 def _question_name(question: str) -> str:
@@ -4734,14 +4753,15 @@ async def run_main_loop(
                 # (#1827: `/steer` and `/queue` text is a prompt, never one)
                 if text and not is_voice_transcribed and followup_override is None:
                     from ..interactive.questions import (
+                        another_just_answered,
                         answer_ask_question,
-                        answers_sent_here,
+                        arrived_unread,
                         ask_flow_is_secret,
                         awaits_text_from,
                         get_ask_question_flow_by_id,
+                        note_answer_sent,
                         open_ask_requests,
                         open_question_text,
-                        question_just_shown,
                         questions_in_text,
                         reply_is_to_another_question,
                         typed_answer_target,
@@ -4752,8 +4772,18 @@ async def run_main_loop(
                     )
                     from .commands.ask_question import (
                         ANSWERS_NOT_SENT,
+                        send_next_ask_question_message,
                         take_typed_answer,
                     )
+
+                    def say(
+                        text: str, *, asks: tuple[str, int | None] | None = None
+                    ) -> None:
+                        # Off the update loop: a busy outbox holds a send for
+                        # seconds, and no chat's taps or messages would be
+                        # handled meanwhile. What the answer changes is done
+                        # before, so nothing later can overtake it.
+                        tg.start_soon(_reply_about, reply, chat_id, text, asks)
 
                     async def _ask_answer_refused(ask_request_id: str) -> bool:
                         # #1133: with approver_user_ids set, only approvers.
@@ -4769,7 +4799,7 @@ async def run_main_loop(
                                 request_id=ask_request_id,
                                 sender_id=msg.sender_id,
                             )
-                            await reply(text=NOT_APPROVER_TEXT)
+                            say(NOT_APPROVER_TEXT)
                             return True
                         # #388: with approval_originator_only on, only the
                         # user who started the run may answer its question.
@@ -4792,7 +4822,7 @@ async def run_main_loop(
                             sender_id=msg.sender_id,
                             originator_id=originator,
                         )
-                        await reply(text=NOT_ORIGINATOR_TEXT)
+                        say(NOT_ORIGINATOR_TEXT)
                         return True
 
                     # #1274: only a question raised in this message's topic.
@@ -4836,14 +4866,36 @@ async def run_main_loop(
                             )
                     ask_open = open_ask_requests(msg.chat_id, ask_thread_filter)
                     replied_text = msg.reply_to_text if msg.reply_to_is_self else None
-                    replied_ask = (
-                        question_on_card(chat_id, reply_id)
+                    # What the message replied to is about, as recorded when it
+                    # was sent.
+                    about = (
+                        message_about(chat_id, reply_id)
                         if reply_id is not None
                         else None
                     )
+                    replied_ask = (
+                        (about.request_id, about.question)
+                        if about is not None
+                        else None
+                    )
                     same_question = False
+                    if (
+                        about is not None
+                        and about.question is None
+                        and about.request_id not in ask_open
+                    ):
+                        # An approval: typed text can't answer it, and it's no
+                        # answer to a question elsewhere either.
+                        if not (
+                            replied_text
+                            and any(
+                                questions_in_text(r, replied_text) for r in ask_open
+                            )
+                        ):
+                            ask_open = []
+                        about = replied_ask = None
                     if replied_ask is None and replied_text:
-                        # Buttons unknown (a restart): the card's own words.
+                        # Nothing recorded (a restart): the message's own words.
                         asking = [
                             (rid, max(asked))
                             for rid in ask_open
@@ -4857,15 +4909,19 @@ async def run_main_loop(
                         and not asking_session_is(replied_ask[0], named_session.value)
                     ):
                         # A resume line names another conversation: that wins.
-                        replied_ask = None
+                        about = replied_ask = None
                     if replied_ask is not None and replied_ask[0] in ask_open:
                         # The card replied to is that question's own.
                         ask_request_filter = partial(eq, replied_ask[0])
-                    ask_req_id = typed_answer_target(
-                        msg.chat_id,
-                        ask_thread_filter,
-                        ask_request_filter,
-                        sender_id=msg.sender_id,
+                    ask_req_id = (
+                        typed_answer_target(
+                            msg.chat_id,
+                            ask_thread_filter,
+                            ask_request_filter,
+                            sender_id=msg.sender_id,
+                        )
+                        if ask_open
+                        else None
                     )
                     flow = (
                         get_ask_question_flow_by_id(ask_req_id)
@@ -4878,33 +4934,51 @@ async def run_main_loop(
                         if await _ask_answer_refused(ask_req_id):
                             return
                         if same_question and not typing:
-                            await reply(text=_SAME_QUESTION_TEXT)
+                            say(_SAME_QUESTION_TEXT)
                             return
                         if reply_id is not None and reply_is_to_another_question(
-                            ask_req_id, replied_text, replied_ask
+                            ask_req_id,
+                            replied_text,
+                            replied_ask,
+                            notice=about is not None and about.notice,
                         ):
                             logger.info(
                                 "ask_user_question.reply_to_another_question",
                                 request_id=ask_req_id,
                             )
-                            await reply(
-                                text=_OTHER_QUESTION_TEXT.format(
+                            say(
+                                _OTHER_QUESTION_TEXT.format(
                                     _question_name(open_question_text(ask_req_id))
-                                )
+                                ),
+                                asks=asked_by(ask_req_id),
                             )
                             return
-                        if not typing and (
-                            (
-                                flow is not None
-                                and question_just_shown(flow, TAP_GUARD_S)
+                        # A reply to the question's own message has read it,
+                        # unless that message only just moved on to it.
+                        read = (
+                            about is not None
+                            and about.request_id == ask_req_id
+                            and msg.received_at - about.changed_at >= TAP_GUARD_S
+                        )
+                        if not (typing or read) and (
+                            arrived_unread(
+                                ask_req_id,
+                                msg.received_at,
+                                TAP_GUARD_S,
+                                first_shown(
+                                    ask_req_id,
+                                    flow.current_index if flow is not None else 0,
+                                ),
                             )
                             # A reply says itself what it's for.
                             or (
                                 ask_request_filter is None
-                                and text_was_for_another(
-                                    chat_id,
+                                and another_just_answered(
                                     ask_req_id,
-                                    answers_sent_here(chat_id, ask_thread_filter),
+                                    msg.received_at,
+                                    TAP_GUARD_S,
+                                    msg.chat_id,
+                                    ask_thread_filter,
                                 )
                             )
                         ):
@@ -4913,28 +4987,37 @@ async def run_main_loop(
                                 "ask_user_question.new_question_held",
                                 request_id=ask_req_id,
                             )
-                            await reply(text=_NEW_QUESTION_TEXT)
+                            say(_NEW_QUESTION_TEXT, asks=asked_by(ask_req_id))
                             return
+                        # The echo stays about this question once it's over.
+                        asked_here = asked_by(ask_req_id)
                         secret = ask_flow_is_secret(ask_req_id)
                         answered = None
                         if len(ask_open) > 1:
                             answered = _question_name(open_question_text(ask_req_id))
                         if flow is not None and (typing or len(flow.questions) > 1):
                             success = await take_typed_answer(
-                                cfg.exec_cfg.transport,
-                                chat_id=chat_id,
-                                user_msg_id=msg.message_id,
-                                thread_id=msg.thread_id,
-                                flow=flow,
-                                text=text,
+                                flow, text, at=msg.received_at
                             )
-                            if success is not None:
-                                await reply(
-                                    text=_format_answered_echo(
+                            if success is None:
+                                tg.start_soon(
+                                    partial(
+                                        send_next_ask_question_message,
+                                        cfg.exec_cfg.transport,
+                                        chat_id=chat_id,
+                                        user_msg_id=msg.message_id,
+                                        thread_id=msg.thread_id,
+                                        flow=flow,
+                                    )
+                                )
+                            else:
+                                say(
+                                    _format_answered_echo(
                                         text, secret=secret, question=answered
                                     )
                                     if success
-                                    else ANSWERS_NOT_SENT
+                                    else ANSWERS_NOT_SENT,
+                                    asks=asked_here,
                                 )
                             return
                         logger.info(
@@ -4942,12 +5025,14 @@ async def run_main_loop(
                             request_id=ask_req_id,
                             answer_len=len(text),
                         )
+                        note_answer_sent(ask_req_id, msg.received_at)
                         if await answer_ask_question(ask_req_id, text):
                             retire_answered_keyboard(ask_req_id)
-                            await reply(
-                                text=_format_answered_echo(
+                            say(
+                                _format_answered_echo(
                                     text, secret=secret, question=answered
-                                )
+                                ),
+                                asks=asked_here,
                             )
                             return
 

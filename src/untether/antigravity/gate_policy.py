@@ -1266,6 +1266,12 @@ def preview(tool: str, args: Any, *, root: Path | None, diff: bool = True) -> st
     return _generic_preview(tool, raw)
 
 
+# #1834: agy 1.6.4 has more than one ``edit_file``. The one models got here has
+# no ``AllowMultiple`` and replaces every match; in the other it defaults to false
+# and two matches fail the edit. The call doesn't say which one it was.
+_MAY_CHANGE_EVERY = "May change every match in this file, not only one."
+
+
 def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
     if tool == "replace_file_content":
         return format_diff_preview(
@@ -1313,6 +1319,8 @@ def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
                 f"…{more} more chunk{'s' if more > 1 else ''}"
                 + (f" ({every} replacing every match)" if every else "")
             )
+        if tool == "edit_file" and any(c.get("AllowMultiple") is None for c in chunks):
+            blocks.append(_MAY_CHANGE_EVERY)
         return "\n".join(b for b in blocks if b)
     if tool in ("write_to_file", "write_file"):
         content = args.get("CodeContent" if tool == "write_to_file" else "Content")

@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import anyio
 import pytest
 
 from tests.test_telegram_bridge import _388_loop_cfg, _388_msg
@@ -85,6 +86,7 @@ def _ask(
     )
     registry._REQUEST_TO_THREAD[rid] = thread
     flow = questions.AskQuestionState(request_id=rid, channel_id=123, questions=asked)
+    flow.asked_at -= 3600  # on the screen for long
     questions._ASK_QUESTION_FLOWS[rid] = flow
     questions._PENDING_ASK_REQUESTS[rid] = (123, asked[0]["question"])
     return flow
@@ -126,6 +128,7 @@ async def _drive(
     async def poller(_cfg: Any) -> AsyncIterator[Any]:
         for step in steps:
             if callable(step):
+                await anyio.sleep(0.02)  # the replies are sent in the background
                 step()
             else:
                 yield step
@@ -459,41 +462,39 @@ async def test_1818_the_oldest_question_is_answered_whatever_its_kind(
     assert newer.answers == {} and _open(RID2)
 
 
-def test_1818_text_waits_until_the_card_has_changed(
+def test_1818_a_question_counts_from_when_telegram_took_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """In a busy group the card can show the answered question for seconds."""
+    """In a busy group the card can show the old question for seconds, and an
+    edit can get lost."""
     from types import SimpleNamespace
 
     from untether.telegram import tap_guard
 
     clock = SimpleNamespace(now=1000.0)
     monkeypatch.setattr(tap_guard.time, "monotonic", lambda: clock.now)
+    flow = questions.AskQuestionState(RID, 123, [{"question": "Tree?"}], asked_at=1000)
+    monkeypatch.setitem(questions._ASK_QUESTION_FLOWS, RID, flow)
 
-    def show(rid: str) -> None:
-        markup = {"inline_keyboard": [[{"callback_data": f"aq:opt:0:q0:{rid}"}]]}
-        tap_guard.note_buttons_sent(123, 5, markup)
+    def unread(arrived: float) -> bool:
+        shown = tap_guard.first_shown(RID, 0)
+        return questions.arrived_unread(RID, arrived, 2.0, shown)
 
-    show(RID)
-    clock.now += 60
-    assert not tap_guard.text_was_for_another(123, RID, [])
-    answered = [(RID, clock.now)]
-    clock.now += 5  # still question 1 on the phone
-    assert tap_guard.text_was_for_another(123, RID2, answered)
-    show(RID2)
-    clock.now += 1
-    assert tap_guard.text_was_for_another(123, RID2, answered)
-    clock.now += 1.5
-    assert not tap_guard.text_was_for_another(123, RID2, answered)
-    assert not tap_guard.text_was_for_another(123, RID, [(RID, clock.now)])
+    assert unread(1004)  # still not there
+    assert not unread(1061)  # lost: never refused for ever
+    clock.now = 1005.0
+    markup = {"inline_keyboard": [[{"callback_data": f"aq:opt:0:q0:{RID}"}]]}
+    tap_guard.note_buttons_sent(123, 5, markup)
+    clock.now = 1020.0
+    tap_guard.note_buttons_sent(123, 5, markup)  # a repaint doesn't count again
+    tap_guard.note_buttons_sent(123, 6, markup)
+    assert [unread(at) for at in (1004, 1006.9, 1007.1)] == [True, True, False]
 
 
 async def test_1827_a_reply_to_a_live_card_without_a_resume_line(
     responder: _Responder,
 ) -> None:
     """``show_resume_line = false``: the card is known by its message."""
-    import anyio
-
     from untether.runners.mock import Wait
 
     _ask(responder, "Tree")
@@ -605,8 +606,9 @@ def _on_card(message_id: int, rid: str, *, for_s: float, question: int = 0) -> N
     from untether.telegram import tap_guard
 
     tap_guard._CARDS[(123, message_id)] = tap_guard._Card(
-        f"q{question}:{rid}", since=time.monotonic() - for_s
+        f"q{question}:{rid}", (rid, question)
     )
+    tap_guard._FIRST_SHOWN[(rid, question)] = time.monotonic() - for_s
 
 
 @pytest.mark.parametrize(
@@ -616,7 +618,8 @@ def _on_card(message_id: int, rid: str, *, for_s: float, question: int = 0) -> N
         (0.5, None, False),  # only just there
         (None, None, False),  # not on a card yet: the old one is still up
         (0.5, "card", True),
-        (0.5, "session", True),
+        (0.5, "session", False),  # names the run, but was typed unread
+        (30.0, "session", True),
         (0.5, "wrong session", False),
     ],
 )
@@ -629,7 +632,8 @@ async def test_1818_a_card_that_never_repaints_does_not_block_the_next_answer(
     """The first card's edit was lost, so it shows its old buttons for ever."""
     import time
 
-    _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+    flow = _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+    flow.asked_at = time.monotonic() - 10
     _on_card(5, RID, for_s=60)
     questions._ANSWERS_SENT.append((time.monotonic() - 10, 123, None, RID))
     if own_card_for_s is not None:
@@ -648,7 +652,7 @@ async def test_1818_a_card_that_never_repaints_does_not_block_the_next_answer(
     transport = await _drive(_runner(), _typed("yes", 1, **message))
     assert responder.asked == ([RID2] if answered else [])
     held = any("That's a new question" in t for t in _texts(transport))
-    assert held == (not answered and reply is None)
+    assert held == (not answered and reply != "wrong session")
     if not answered:
         assert _open(RID2)
 
@@ -921,3 +925,352 @@ def test_1817_a_question_with_lines_is_compared_line_by_line() -> None:
     assert questions._shows_question(question, shown)
     assert not questions._shows_question(question, shown.replace("three", "four"))
     assert not questions._shows_question(question, "❓ Question 1 of 2: Pick\n\n- one")
+
+
+@pytest.mark.parametrize("count", [1, 2], ids=["one-question", "two-questions"])
+async def test_1818_slow_replies_never_hold_up_another_chat(
+    responder: _Responder, count: int
+) -> None:
+    """A busy outbox held the reply to an answer for 9 to 11 s, and no chat's
+    updates were handled meanwhile."""
+    flow = _ask(responder, *("Tree", "Metal")[:count])
+    runner = _runner()
+    cfg, transport = _388_loop_cfg(runner, originator_only=False)
+    cfg.bot_id = 999
+    release = anyio.Event()
+    send = transport.send
+
+    async def slow_send(**kwargs: Any) -> Any:
+        if kwargs["channel_id"] == 123:
+            await release.wait()
+        return await send(**kwargs)
+
+    transport.send = slow_send  # type: ignore[method-assign]
+    seen: list[Any] = []
+
+    async def poller(_cfg: Any) -> AsyncIterator[Any]:
+        yield _typed("Elm", 1)
+        # The answer is in before anything else is read.
+        seen.append((dict(flow.answers), list(responder.asked)))
+        if count == 2:
+            yield _typed("or oak", 2)  # the next question isn't even sent yet
+            seen.append(dict(flow.answers))
+        yield replace(_typed("another chat", 3), chat_id=456)
+        with anyio.fail_after(10):
+            while not runner.calls:
+                await anyio.sleep(0.01)
+        assert not release.is_set()
+        release.set()
+
+    await run_main_loop(cfg, poller)
+    if count == 2:
+        assert seen == [({"Tree?": "Elm"}, []), {"Tree?": "Elm"}]
+        assert any("That's a new question" in t for t in _texts(transport))
+        assert any("Question 2 of 2: Metal?" in t for t in _texts(transport))
+    else:
+        assert seen == [({}, [RID])]
+        assert "↩️ Answered: Elm" in _texts(transport)
+    assert "another chat" in runner.calls[0][0]
+
+
+async def test_1818_an_answer_can_beat_the_message_that_asks(
+    responder: _Responder,
+) -> None:
+    """The last question is answered before its own message is even started."""
+    flow = _ask(responder, "Tree", "Metal")
+    cfg, transport = _388_loop_cfg(_runner(), originator_only=False)
+
+    async def poller(_cfg: Any) -> AsyncIterator[Any]:
+        yield _typed("Elm", 1)
+        flow.awaiting_text = True
+        yield _typed("Tin", 2)
+
+    await run_main_loop(cfg, poller)
+    assert [d.answers for d in responder.calls] == [{"Tree?": "Elm", "Metal?": "Tin"}]
+    assert not any(_buttons(c["message"]) for c in transport.send_calls)
+
+
+def _shown(message_id: int, rid: str, *, ago: float, question: int = 0) -> None:
+    """The question first came on the screen *ago* seconds ago."""
+    _on_card(message_id, rid, for_s=ago, question=question)
+
+
+@pytest.mark.parametrize("late_by", [0.0, 4.0], ids=["now", "4s"])
+@pytest.mark.parametrize(
+    ("after_shown", "answers"),
+    [(-9.0, False), (-0.5, False), (0.5, False), (1.9, False), (2.1, True)],
+)
+@pytest.mark.parametrize("order", [(RID, RID2), (RID2, RID)], ids=["first", "second"])
+async def test_1818_arrival_decides_however_late_it_is_handled(
+    responder: _Responder,
+    order: tuple[str, str],
+    after_shown: float,
+    answers: bool,
+    late_by: float,
+) -> None:
+    """Live: "Quince" answered one run, and "or mango", sent before the other
+    run's question was up, was handled 4 s later and answered that one."""
+    import time
+
+    names = {RID: ("Fruit", SESSION), RID2: ("Deploy", OTHER_SESSION)}
+    for rid in (RID, RID2):
+        name, session = names[rid]
+        _ask(responder, name, rid=rid, session=session)
+    done, open_now = order
+    now = time.monotonic()
+    arrived = now - late_by
+    questions._ANSWERS_SENT.append((arrived - 60, 123, None, done))
+    questions._ASK_QUESTION_FLOWS.pop(done)
+    questions._PENDING_ASK_REQUESTS.pop(done)
+    questions._ASK_QUESTION_FLOWS[open_now].asked_at = arrived - after_shown - 1
+    _shown(6, open_now, ago=now - (arrived - after_shown))
+    runner = _runner()
+    transport = await _drive(runner, _typed("or mango", 2, received_at=arrived))
+    assert responder.asked == ([open_now] if answers else [])
+    held = [t for t in _texts(transport) if "That's a new question" in t]
+    assert len(held) == (0 if answers else 1)
+    assert runner.calls == []
+    if not answers:
+        # Never refused for ever: once it can have been read, it is taken.
+        tap_at = arrived - after_shown + 2.1
+        await _drive(_runner(), _typed("yes", 3, received_at=tap_at))
+        assert responder.asked == [open_now]
+
+
+@pytest.mark.parametrize("count", [1, 2], ids=["one-question", "two-questions"])
+@pytest.mark.parametrize("order", [(RID, RID2), (RID2, RID)], ids=["first", "second"])
+async def test_1818_the_rest_of_an_answer_never_answers_a_question_long_open(
+    responder: _Responder, order: tuple[str, str], count: int
+) -> None:
+    """The other run's question has been up for long, but the second message
+    came half a second after the first. Both are handled 5 s late."""
+    import time
+
+    first, other = order
+    for rid, session in ((RID, SESSION), (RID2, OTHER_SESSION)):
+        # The last of its questions, for the one that is answered.
+        names = ("Tree", "Deploy")[-count:] if rid == first else ("Deploy",)
+        flow = _ask(responder, *names, rid=rid, session=session)
+        flow.current_index = len(names) - 1
+        _shown(5 if rid == RID else 6, rid, ago=60, question=flow.current_index)
+    now = time.monotonic()
+    aimed = _reply(5 if first == RID else 6, "❓ Deploy?")
+    await _drive(
+        _runner(),
+        _typed("Quince", 1, received_at=now - 5, **aimed),
+        _typed("or mango", 2, received_at=now - 4.5),
+    )
+    assert responder.asked == [first] and _open(other)
+    await _drive(_runner(), _typed("yes", 3, received_at=now - 2.9))
+    assert responder.asked == [first, other]
+
+
+@pytest.mark.parametrize(("after_shown", "taken"), [(-3.0, False), (2.1, True)])
+async def test_1818_the_next_question_counts_from_its_own_card(
+    responder: _Responder, after_shown: float, taken: bool
+) -> None:
+    import time
+
+    flow = _ask(responder, "Tree", "Metal", "Cloth")
+    flow.current_index = 1
+    _shown(6, RID, ago=10, question=1)
+    _shown(5, RID, ago=90, question=0)
+    arrived = time.monotonic() - 10 + after_shown
+    await _drive(_runner(), _typed("Tin", 1, received_at=arrived))
+    assert flow.answers == ({"Metal?": "Tin"} if taken else {})
+
+
+async def test_1818_an_answer_by_button_counts_from_the_tap(
+    responder: _Responder,
+) -> None:
+    """The tap was handled 4 s late; the message came 3 s after the tap."""
+    import time
+
+    from tests.test_ask_user_question import _make_command_ctx
+
+    for rid, session in ((RID, SESSION), (RID2, OTHER_SESSION)):
+        _ask(responder, "Deploy", rid=rid, session=session)
+        _shown(5 if rid == RID else 6, rid, ago=60)
+    now = time.monotonic()
+    ctx = _make_command_ctx(f"opt:0:q0:{RID}", channel_id=123)
+    ctx.received_at = now - 4
+    await AskQuestionCommand().handle(ctx)
+    await _drive(_runner(), _typed("yes", 1, received_at=now - 2.5))
+    assert responder.asked == [RID]
+    await _drive(_runner(), _typed("yes", 2, received_at=now - 1))
+    assert responder.asked == [RID, RID2]
+
+
+@pytest.mark.parametrize(("ago", "taken"), [(0.5, False), (30.0, True)])
+async def test_1818_a_reply_to_a_card_that_only_just_moved_on(
+    responder: _Responder, ago: float, taken: bool
+) -> None:
+    """It pointed at the question before, on the same message."""
+    import time
+
+    from untether.telegram import tap_guard
+
+    flow = _ask(responder, "Tree", "Metal", "Cloth")
+    flow.current_index = 1
+    _shown(6, RID, ago=ago, question=1)
+    card = tap_guard._CARDS[(123, 6)]
+    card.left, card.left_at = f"q0:{RID}", time.monotonic() - ago
+    message = {"reply_to_message_id": 6}
+    await _drive(_runner(), _typed("Tin", 1, **message))
+    assert flow.answers == ({"Metal?": "Tin"} if taken else {})
+
+
+async def test_1818_a_question_not_on_the_screen_yet_takes_no_text(
+    responder: _Responder,
+) -> None:
+    """Claude's question without options has no flow, only its request."""
+    _ask(responder, "Deploy")
+    questions._ASK_QUESTION_FLOWS.clear()
+    questions.note_question_asked(RID)
+    transport = await _drive(_runner(), _typed("or mango", 1))
+    assert responder.asked == []
+    assert any("That's a new question" in t for t in _texts(transport))
+    questions._ASKED_AT[RID] -= 61  # its edit was lost: not refused for ever
+    await _drive(_runner(), _typed("yes", 2))
+    assert responder.asked == [RID]
+
+
+_ENGINES = {"claude": "claude_control", "codex": "ia", "antigravity": "ia"}
+
+
+async def _message_about(kind: str, engine: str, rid: str) -> tuple[int, str, Any]:
+    """Send one of our messages about *rid*'s open question (an approval when
+    it has none) the real way. Its id, its text and the run's card."""
+    from types import SimpleNamespace
+
+    from tests.test_exec_bridge import _Overlap1793
+    from untether.telegram import tap_guard
+
+    chat = _Overlap1793()
+    chat.edits.tracker.engine = engine
+    chat.transport._next_id = 700 + 50 * (rid == RID2)
+    question = questions.open_question_text(rid)
+    text = f"❓ {question}"
+    if kind in ("card", "question without options"):
+        data = f"{_ENGINES[engine]}:approve:{rid}"
+        if kind == "card":
+            flow = questions._ASK_QUESTION_FLOWS[rid]
+            data = questions.get_question_option_buttons(flow)[0][0]["callback_data"]
+        message_id = 700 + (rid == RID2)
+        markup = {"inline_keyboard": [[{"text": "x", "callback_data": data}]]}
+        tap_guard.note_buttons_sent(123, message_id, markup)
+        return message_id, text, chat.edits
+    if kind == "push":
+        detail = {"ask_question": question} if question else {}
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(chat.edits.run)
+            await chat.ask(rid, **detail)
+            chat.edits.signal_send.close()
+    else:
+        info: Any = SimpleNamespace(request_id=rid, kind="ask")
+        await chat.edits._send_approval_reminder("Still waiting", info, 5)
+    (sent,) = chat.transport.send_calls
+    return sent["ref"].message_id, sent["message"].text, chat.edits
+
+
+_KINDS = ["card", "question without options", "push", "reminder"]
+
+
+@pytest.mark.parametrize("engine", _ENGINES)
+@pytest.mark.parametrize("kind", _KINDS)
+@pytest.mark.parametrize("replied", [RID, RID2], ids=["older", "newer"])
+async def test_1817_a_reply_to_any_message_is_for_its_own_question(
+    responder: _Responder, engine: str, kind: str, replied: str
+) -> None:
+    """Live: the reply to one run's push "Question from Codex: Which animal?"
+    was recorded for the other run."""
+    refs = {}
+    for rid, session in ((RID, SESSION), (RID2, OTHER_SESSION)):
+        _ask(responder, "Deploy", rid=rid, session=session)
+        refs[rid] = await _message_about(kind, engine, rid)
+    message_id, text, _edits = refs[replied]
+    assert refs[RID][0] != refs[RID2][0]
+    await _drive(_runner(), _typed("yes", 1, **_reply(message_id, text)))
+    assert responder.asked == [replied]
+    assert _open(RID2 if replied == RID else RID)
+
+
+@pytest.mark.parametrize("engine", _ENGINES)
+@pytest.mark.parametrize("kind", _KINDS)
+@pytest.mark.parametrize("now", ["closed", "on the next question"])
+async def test_1817_a_reply_to_a_question_that_is_over_is_not_recorded(
+    responder: _Responder, engine: str, kind: str, now: str
+) -> None:
+    if kind == "question without options" and now != "closed":
+        pytest.skip("one question only")
+    other = _ask(responder, "Region", rid=RID2, session=OTHER_SESSION)
+    flow = _ask(responder, "Deploy", "Metal", "Cloth")
+    message_id, text, _edits = await _message_about(kind, engine, RID)
+    if now == "closed":
+        questions._ASK_QUESTION_FLOWS.pop(RID)
+        questions._PENDING_ASK_REQUESTS.pop(RID)
+        _close_card(message_id)
+    else:
+        flow.current_index, flow.shown_at = 1, 0.0
+    runner = _runner()
+    transport = await _drive(runner, _typed("yes", 1, **_reply(message_id, text)))
+    assert responder.asked == [] and runner.calls == []
+    assert flow.answers == {} and other.answers == {}
+    (told,) = [t for t in _texts(transport) if "a different question" in t]
+    assert ("Region?" if now == "closed" else "Metal?") in told
+    # That notice names the open question, so a reply to it answers it.
+    (sent,) = [c for c in transport.send_calls if c["message"].text == told]
+    notice = _reply(sent["ref"].message_id, told)
+    await _drive(_runner(), _typed("late", 2, **notice))
+    assert responder.asked == ([RID2] if now == "closed" else [])
+    assert flow.answers == ({} if now == "closed" else {"Metal?": "late"})
+
+
+@pytest.mark.parametrize("engine", _ENGINES)
+@pytest.mark.parametrize("kind", ["question without options", "push", "reminder"])
+async def test_1817_a_reply_to_an_approval_answers_no_other_question(
+    responder: _Responder, engine: str, kind: str
+) -> None:
+    """An approval's push, reminder and card: the text is an ordinary message."""
+    _ask(responder, "Region", rid=RID2, session=OTHER_SESSION)
+    message_id, text, _edits = await _message_about(kind, engine, "cx_approval")
+    reply = _reply(message_id, text.replace("❓", "🔐"))
+    runner = _runner()
+    await _drive(runner, _typed("not on prod", 1, **reply))
+    assert responder.asked == [] and _open(RID2)
+    assert "not on prod" in runner.calls[0][0]
+
+
+async def test_1817_a_reply_to_the_echo_of_an_answer(responder: _Responder) -> None:
+    """The echo "Answered: Elm" stays that question's: the text isn't the other run's."""
+    _ask(responder, "Tree")
+    other = _ask(responder, "Region", rid=RID2, session=OTHER_SESSION)
+    transport = await _drive(_runner(), _typed("Elm", 1))
+    (echo,) = [c for c in transport.send_calls if "Answered" in c["message"].text]
+    reply = _reply(echo["ref"].message_id, echo["message"].text)
+    transport = await _drive(_runner(), _typed("I meant oak", 2, **reply))
+    assert responder.asked == [RID] and other.answers == {} and _open(RID2)
+    assert any("The open one is: Region?" in t for t in _texts(transport))
+
+
+async def test_1817_records_go_with_the_run_and_stay_bounded(
+    responder: _Responder,
+) -> None:
+    from untether.telegram import tap_guard
+
+    _ask(responder, "Deploy")
+    for kind in ("push", "reminder"):
+        message_id, _text, edits = await _message_about(kind, "codex", RID)
+        about = tap_guard.message_about(123, message_id)
+        assert about is not None
+        assert (about.request_id, about.question) == (RID, 0)
+        await edits.delete_ephemeral()
+        assert tap_guard.message_about(123, message_id) is None
+    for n in range(tap_guard._CARDS_MAX + 40):
+        tap_guard.note_notice(123, n, "r", 0)
+        markup = {"inline_keyboard": [[{"callback_data": f"aq:opt:0:q0:r{n}"}]]}
+        tap_guard.note_buttons_sent(124, n, markup)
+        questions.note_question_asked(f"r{n}")
+    assert len(tap_guard._NOTICES) == tap_guard._CARDS_MAX
+    assert len(tap_guard._FIRST_SHOWN) == tap_guard._CARDS_MAX
+    assert len(questions._ASKED_AT) == questions._ANSWERED_ASK_FLOWS_MAX

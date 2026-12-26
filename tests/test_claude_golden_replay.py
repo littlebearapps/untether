@@ -650,7 +650,7 @@ _PROCESS_STATE: tuple[tuple[Any, tuple[str, ...]], ...] = (
     ),
     (steer_mod, ("_NOTICED",)),
     (cancel_mod, ("_RECENT_CANCELS",)),
-    (tap_guard_mod, ("_RECENT_TAPS", "_CARDS")),
+    (tap_guard_mod, ("_RECENT_TAPS", "_CARDS", "_FIRST_SHOWN", "_NOTICES")),
     (export_mod, ("_SESSION_HISTORY",)),
     (background_status_mod, ("_COUNT_SOURCES",)),
 )
@@ -1019,17 +1019,22 @@ class _Replay:
             text = line["text"]
             flow = claude_mod.get_ask_question_flow(channel_id=CHAT_ID)
             if flow is not None and (flow.awaiting_text or len(flow.questions) > 1):
-                from untether.telegram.commands.ask_question import take_typed_answer
+                from untether.telegram.commands.ask_question import (
+                    send_next_ask_question_message,
+                    take_typed_answer,
+                )
 
-                sent = await take_typed_answer(
+                sent = await take_typed_answer(flow, text)
+                if sent is not None:
+                    return sent
+                await send_next_ask_question_message(
                     self.transport,
                     chat_id=CHAT_ID,
                     user_msg_id=line.get("msg_id", 40),
                     thread_id=None,
                     flow=flow,
-                    text=text,
                 )
-                return "next_question" if sent is None else sent
+                return "next_question"
             pending = claude_mod.get_pending_ask_request(channel_id=CHAT_ID)
             if pending is None:
                 return "no_pending_question"

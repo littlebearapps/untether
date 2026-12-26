@@ -58,6 +58,7 @@ from ..interactive.questions import (
     get_ask_question_flow_by_id,  # noqa: F401 — re-exported
     get_pending_ask_request,  # noqa: F401 — re-exported
     get_question_option_buttons,
+    note_question_asked,
     pending_control_requests_for_session,
     recently_answered_ask_flow,  # noqa: F401 — re-exported
     recently_resolved_ask_flow,  # noqa: F401 — re-exported
@@ -10450,6 +10451,7 @@ def _translate_claude_event_base(
                         _ask_channel,
                         ask_question or "",
                     )
+                    note_question_asked(request_id)
 
             detail: dict[str, Any] = {
                 "request_id": request_id,

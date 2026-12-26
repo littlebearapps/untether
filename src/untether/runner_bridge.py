@@ -11,7 +11,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import anyio
 
@@ -3180,6 +3180,8 @@ class ProgressEdits:
         # ``_approval_notify_ref``: one visible copy (a refire replaces it),
         # deleted once its request resolves or the run/turn ends.
         self._approval_reminder_ref: MessageRef | None = None
+        # #1817: this run's or turn's pushes and reminders, to forget at its end.
+        self._notices: list[int] = []
         self._approval_reminder_request_id: str | None = None
         # #1711: the latest stall notice, owned the same way. Not in
         # ``_EPHEMERAL_MSGS``: its hourly sweep would forget a long run's.
@@ -5518,6 +5520,7 @@ class ProgressEdits:
                 self._outline_just_resolved = True
 
             pending_notify: str | None = None
+            notify_about = self._asked_by(_kb_request_id)
             notify_seq = self._approval_notify_seq
             card_moved = (
                 has_approval
@@ -5581,6 +5584,7 @@ class ProgressEdits:
                         _kb_request_id,
                         self._approval_notify_text(_a),
                         notify_seq,
+                        notify_about,
                     )
                 elif had_approval and not has_approval:
                     ref_to_delete = self._approval_notify_ref
@@ -5682,7 +5686,9 @@ class ProgressEdits:
                 # never crash a run because a progress edit failed to send.
                 logger.warning("progress_edits.transport_error", exc_info=True)
             if pending_notify is not None:
-                bg_tg.start_soon(self._send_approval_notify, pending_notify, notify_seq)
+                bg_tg.start_soon(
+                    self._send_approval_notify, pending_notify, notify_seq, notify_about
+                )
 
             self.rendered_seq = seq_at_render
 
@@ -5708,8 +5714,28 @@ class ProgressEdits:
         name = redact_marked_up_secrets(name)
         return f"{base}: {_trim_line(name, 100)}" if name.strip() else base
 
+    def _asked_by(self, request_id: str | None) -> tuple[str, int | None] | None:
+        """#1817: what a push or reminder for *request_id* is about."""
+        from .telegram.tap_guard import asked_by
+
+        return asked_by(request_id) if request_id else None
+
+    def _note_notice(
+        self, ref: MessageRef, about: tuple[str, int | None] | None
+    ) -> None:
+        from .telegram.tap_guard import note_notice
+
+        if about is not None:
+            chat, message = cast(int, self.channel_id), cast(int, ref.message_id)
+            note_notice(chat, message, *about)
+            self._notices.append(message)
+
     async def _notify_moved_approval(
-        self, request_id: str, text: str, seq: int
+        self,
+        request_id: str,
+        text: str,
+        seq: int,
+        about: tuple[str, int | None] | None,
     ) -> None:
         """#1793: the card moved on to a request that was already waiting. Push
         again, in place of the last push, unless it is answered first: no ping
@@ -5733,11 +5759,16 @@ class ProgressEdits:
         )
         self._approval_notify_seq += 1  # #1319: a push still in flight is stale
         await self._send_approval_notify(
-            text, self._approval_notify_seq, replace=self._approval_notify_ref
+            text, self._approval_notify_seq, about, replace=self._approval_notify_ref
         )
 
     async def _send_approval_notify(
-        self, text: str, seq: int, *, replace: MessageRef | None = None
+        self,
+        text: str,
+        seq: int,
+        about: tuple[str, int | None] | None = None,
+        *,
+        replace: MessageRef | None = None,
     ) -> None:
         """The "Action required" push, a reply to the progress message.
 
@@ -5770,6 +5801,7 @@ class ProgressEdits:
                     await self.transport.delete(ref=ref)
                     return
                 self._approval_notify_ref = ref
+                self._note_notice(ref, about)
                 self._persist_approval_notify(int(ref.message_id))
         except Exception:  # noqa: BLE001
             logger.debug("progress_edits.notify_send_failed", exc_info=True)
@@ -5998,6 +6030,7 @@ class ProgressEdits:
         """
         self._approval_first_reminder_sent = True
         previous = self._approval_reminder_ref
+        about = self._asked_by(info.request_id if info else None)
         try:
             with message_kind("approval_reminder"):
                 ref = await self.transport.send(
@@ -6010,6 +6043,7 @@ class ProgressEdits:
             return
         if ref is None:
             return
+        self._note_notice(ref, about)
         self._approval_reminder_ref = ref
         self._approval_reminder_request_id = info.request_id if info else None
         logger.info(
@@ -6125,7 +6159,12 @@ class ProgressEdits:
 
     async def delete_ephemeral(self) -> None:
         """Delete any tracked ephemeral notification messages."""
+        from .telegram.tap_guard import forget_notice
+
         await self._close_question_messages()
+        for message_id in self._notices:
+            forget_notice(cast(int, self.channel_id), message_id)
+        self._notices.clear()
         self._approval_notify_seq += 1  # #1319: a push still in flight is stale
         if self._approval_notify_ref is not None:
             try:

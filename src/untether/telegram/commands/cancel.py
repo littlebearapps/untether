@@ -393,7 +393,7 @@ async def handle_callback_cancel(
             text="nothing is currently running for that message.",
         )
         return
-    if just_tapped(query.chat_id, query.message_id):
+    if just_tapped(query.chat_id, query.message_id, arrived=query.received_at):
         logger.info(
             "cancel.ignored_after_tap",
             chat_id=query.chat_id,
