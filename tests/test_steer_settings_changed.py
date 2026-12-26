@@ -109,6 +109,7 @@ def _install(
 @pytest.fixture(autouse=True)
 def _cleanup():
     gate_server._reset_for_tests()
+    steer_mod._NOTICED.clear()
     yield
     gate_server._reset_for_tests()
     rb._FOLLOWUP_ANCHORS.clear()
@@ -324,3 +325,37 @@ async def test_1805_cancel_drops_the_message_at_any_point_of_the_wait(
         assert offers <= seen + 1  # no longer offered
         exited.set()
     assert ran == [] and not sched.queued_for_chat(CHAT)
+
+
+async def test_a_queued_message_counts_as_unstarted_until_its_run_begins() -> None:
+    """#1822: no step in between where it is neither, which would let a plan
+    card be approved ahead of it."""
+    started = False
+    gaps: list[str] = []
+    token = _job().resume_token
+    exited = anyio.Event()
+
+    async def run_job(_job: ThreadJob) -> None:
+        nonlocal started
+        started = True
+        assert not sched.has_unstarted(token)
+
+    async def inject(_job: ThreadJob, **_: Any) -> bool:
+        await anyio.lowlevel.checkpoint()
+        return False
+
+    async def watch() -> None:
+        while not started:
+            if not sched.has_unstarted(token):
+                gaps.append("gap")
+            await anyio.lowlevel.checkpoint()
+
+    async with anyio.create_task_group() as tg:
+        sched = ThreadScheduler(task_group=tg, run_job=run_job, inject_job=inject)
+        sched._live_pump_interval_s = 0.001
+        await sched.note_thread_known(token, exited)
+        await sched.enqueue(_job())
+        tg.start_soon(watch)
+        await anyio.sleep(0.01)
+        exited.set()
+    assert started and gaps == []

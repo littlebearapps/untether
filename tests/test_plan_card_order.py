@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -509,9 +510,12 @@ async def test_1829_lets_discuss_belongs_to_the_tapper_and_topic() -> None:
     assert plan_mod.reply_plan(CHAT, None, 999, None) is None
     assert plan_mod.reply_plan(CHAT + 1, None, CHAT, None) is None
     assert plan_mod.reply_plan(CHAT, None, CHAT, lambda t: t == 7) is None
-    assert plan_mod.reply_plan(CHAT, 11, CHAT, None) is None  # a reply elsewhere
     assert plan_mod.reply_plan(CHAT, None, CHAT, None) is plan
     assert plan_mod.reply_plan(CHAT, None, CHAT, None) is None  # once
+    # A reply elsewhere is a change of conversation: it uses the tap up.
+    plan_mod.resolve(plan.request_id, "discuss", tapped_by=CHAT)
+    assert plan_mod.reply_plan(CHAT, 11, CHAT, None) is None
+    assert plan_mod.reply_plan(CHAT, None, CHAT, None) is None
 
 
 ANN, BOB = 501, 502
@@ -628,6 +632,91 @@ async def test_1829_the_bridge_records_where_the_card_landed() -> None:
     plan = _card("codex")
     await _note_review_card_sent(FakeTransport(), plan.request_id, MessageRef(CHAT, 77))
     assert plan_mod.reply_plan(CHAT, 77, None, None) is plan
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize(
+    "change", ["/ctx set main", "/ctx clear", "/new", "/agent set {engine}", "reply"]
+)
+async def test_1829_a_change_of_project_or_conversation_ends_lets_discuss(
+    tmp_path: Path, engine: str, change: str
+) -> None:
+    plan = _side_card(engine)
+
+    async def script(runner: PlanRunner, transport: FakeTransport):
+        yield _tap(plan, "discuss")
+        await _wait_for(lambda: plan.status == "discuss")
+        if change == "reply":  # to another conversation's final
+            other = f"`codex resume {CONV}`" if engine == "codex" else None
+            yield replace(
+                _msg("carry on there", 11, reply_to_message_id=77),
+                reply_to_text=other or "an older message",
+            )
+            await _wait_for(lambda: runner.ran)
+        else:
+            yield _msg(change.format(engine=engine), 11)
+            # Sent straight after, while the command is still landing.
+        yield _msg("delete the old files", 12)
+        await _wait_for(lambda: len(runner.ran) == (2 if change == "reply" else 1))
+        # The card itself can still be replied to.
+        if change != "/new":
+            yield _msg("use beta", 13, reply_to_message_id=900)
+            await _wait_for(lambda: runner.ran[-1] == "use beta")
+
+    runner, _ = await _drive(tmp_path, engine, script, projects=_two_projects(tmp_path))
+    at = runner.ran.index("delete the old files")
+    conversation, folder = runner.where[at]
+    assert conversation != "side-conv" and folder == tmp_path / "main"
+    if change != "/new":
+        assert runner.where[-1] == ("side-conv", tmp_path / "side")
+
+
+async def test_1829_another_topics_project_leaves_the_discussion_alone() -> None:
+    plan = _side_card("codex")
+    plan.thread_id = 7
+    plan_mod.resolve(plan.request_id, "discuss", tapped_by=CHAT)
+    plan_mod.end_discussion(CHAT, 8)
+    plan_mod.end_discussion(CHAT + 1)
+    assert plan.extra["discussed_by"] == CHAT
+    plan_mod.end_discussion(CHAT, 7)
+    assert "discussed_by" not in plan.extra
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("new", [True, False])
+async def test_new_stops_an_approve_that_is_still_looking_up_the_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: str, new: bool
+) -> None:
+    from untether.telegram.commands import antigravity_plan as command
+
+    plan = _card(engine)
+    plan.context = RunContext(project="main")
+    plan.cwd = str(tmp_path / "main")
+    looking, go = anyio.Event(), anyio.Event()
+    real = anyio.to_thread.run_sync
+
+    async def slow(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(fn, "__name__", "") == "resolve_run_cwd" and not go.is_set():
+            looking.set()
+            await go.wait()
+        return await real(fn, *args, **kwargs)
+
+    monkeypatch.setattr(command.anyio.to_thread, "run_sync", slow)
+
+    async def script(runner: PlanRunner, transport: FakeTransport):
+        yield _tap(plan)
+        await looking.wait()
+        if new:
+            yield _msg("/new", 11)
+            await _wait_for(lambda: any("clear" in t for t in _texts(transport)))
+        go.set()
+        await anyio.sleep(0.2)
+
+    runner, transport = await _drive(
+        tmp_path, engine, script, projects=_two_projects(tmp_path)
+    )
+    assert runner.ran == ([] if new else [PROMPTS[engine]])
+    assert any("wasn't carried out" in t for t in _texts(transport)) is new
 
 
 # ── the store ───────────────────────────────────────────────────────────────
@@ -791,6 +880,27 @@ async def test_codex_warm_followup_retires_the_card_before_it_is_written(
 
     await _live(fake, body)
     assert seen == ["superseded"]
+
+
+async def test_antigravity_warm_followup_retires_the_card_before_it_is_written() -> (
+    None
+):
+    from untether.runners.antigravity import AntigravityRunner
+
+    runner = AntigravityRunner(antigravity_cmd="agy")
+    state = runner.new_state("x", None)
+    old = _card("antigravity")
+    seen: list[str] = []
+
+    class Stdin:
+        async def send(self, _data: bytes) -> None:
+            seen.append(plan_mod.claim(old.request_id, CHAT, "t")[0])
+
+    state.warm, state.session_id = True, CONV
+    state.warm_proc = SimpleNamespace(stdin=Stdin(), returncode=None)
+    assert await runner.send_followup(state, "beta", command_uuid="u") == "written"
+    assert seen == ["superseded"]
+    assert state.superseded_cards == [old.request_id]
 
 
 async def test_antigravity_workspace_turn_retires_the_plan_card(home: Path) -> None:

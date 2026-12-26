@@ -726,6 +726,9 @@ def supersede_chat(
     with _LOCK:
         for cid in [c for c, p in _APPROVED.items() if here(p)]:
             _APPROVED.pop(cid)
+        for plan in _PENDING.values():
+            if plan.status == "claimed" and here(plan):
+                plan.extra["outdated"] = "superseded"  # its Approve is on its way
         return _supersede_locked(here)
 
 
@@ -900,26 +903,40 @@ def reply_plan(
     message that replies to nothing) the plan its own sender just tapped Let's
     discuss on, once. Its conversation need not be the chat's own.
 
+    Any message of that person here uses the tap up, wherever it goes; so does
+    a change of the chat's project or engine (:func:`end_discussion`).
+
     Only where the prompt goes, like a reply to the plan's final: it runs in
     the chat's own mode and never answers the card."""
-    if reply_id is None and sender_id is None:
-        return None
+    found: PendingPlan | None = None
     with _LOCK:
         _sweep(_now())
         plans = [p for p in _PENDING.values() if p.channel_id == channel_id]
-        if reply_id is not None:
-            return next(
-                (p for p in plans if p.extra.get("message_id") == reply_id), None
-            )
-        for plan in reversed(plans):
+        for plan in plans:
             if (
-                plan.status == "discuss"
+                sender_id is not None
                 and plan.extra.get("discussed_by") == sender_id
                 and (thread_filter is None or thread_filter(plan.thread_id))
             ):
                 plan.extra.pop("discussed_by")
-                return plan
-    return None
+                if plan.status == "discuss":
+                    found = plan  # the newest wins
+        if reply_id is not None:
+            return next(
+                (p for p in plans if p.extra.get("message_id") == reply_id), None
+            )
+    return found
+
+
+def end_discussion(channel_id: int | str, thread_id: int | None = None) -> None:
+    """#1829: the chat (``thread_id``: that topic) now has another project or
+    engine, so the next message after Let's discuss is an ordinary one."""
+    with _LOCK:
+        for plan in _PENDING.values():
+            if plan.channel_id == channel_id and (
+                thread_id is None or (plan.thread_id or 1) == thread_id
+            ):
+                plan.extra.pop("discussed_by", None)
 
 
 def take_approved(conversation_id: str) -> PendingPlan | None:

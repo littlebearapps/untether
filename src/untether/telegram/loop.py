@@ -4260,19 +4260,18 @@ async def run_main_loop(
                 discuss, goes to the plan's own conversation and project,
                 which needn't be the chat's. A resume line, ``/<engine>``,
                 ``/<project>`` or ``@branch`` in the message still decides."""
-                if (
-                    resolved.resume_token is not None
-                    or resolved.engine_override is not None
-                    or resolved.context_source in ("directives", "reply_ctx")
-                ):
-                    return resolved
                 plan = antigravity_plan.reply_plan(
                     msg.chat_id,
                     msg.reply_to_message_id,
                     msg.sender_id,
                     thread_filter_for(msg),
                 )
-                if plan is None:
+                if (
+                    plan is None
+                    or resolved.resume_token is not None
+                    or resolved.engine_override is not None
+                    or resolved.context_source in ("directives", "reply_ctx")
+                ):
                     return resolved
                 context = attended_context(plan.context) or resolved.context
                 logger.info(
@@ -4669,6 +4668,10 @@ async def run_main_loop(
                     return
 
                 if command_id == "continue":
+                    # #1829: it names its own conversation.
+                    antigravity_plan.reply_plan(
+                        chat_id, None, msg.sender_id, thread_filter_for(msg)
+                    )
                     prompt_text = args_text.strip() if args_text else ""
                     try:
                         resolved = cfg.runtime.resolve_message(
