@@ -279,6 +279,8 @@ class TelegramClient:
             if result is None and on_unsent is not None:
                 on_unsent()
 
+        self.pop_document_error(chat_id)  # an earlier upload's
+
         async def execute() -> Message | None:
             return await self._client.send_document(
                 chat_id=chat_id,

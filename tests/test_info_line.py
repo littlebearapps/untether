@@ -18,7 +18,7 @@ from untether import live_sessions
 from untether import runner_bridge as rb
 from untether.config import ProjectConfig, ProjectsConfig
 from untether.context import RunContext
-from untether.directives import parse_context_line
+from untether.directives import DirectiveError, parse_context_line
 from untether.model import (
     Action,
     ActionEvent,
@@ -520,6 +520,25 @@ async def test_1828_reply_to_a_part_that_quotes_a_whole_footer(
     )
     assert runner.folders == [tmp_path / "mine"]
     assert runner.calls[0][1] == ResumeToken(engine="codex", value="mine-session")
+
+
+@pytest.mark.parametrize(
+    ("text", "refused"),
+    [
+        (f"done\n\n`ctx: removed`\n\n{RESUME_LINE}", True),  # our old footer
+        (f"ctx: removed\n\nthe answer\n\n{RESUME_LINE}", False),
+        (f"dir: removed\n\n{RESUME_LINE}", False),
+    ],
+)
+def test_1828_an_old_footer_of_a_removed_project_is_refused(
+    text: str, refused: bool
+) -> None:
+    projects = ProjectsConfig(projects={})
+    if refused:
+        with pytest.raises(DirectiveError, match="unknown project 'removed'"):
+            parse_context_line(text, projects=projects)
+    else:
+        assert parse_context_line(text, projects=projects) is None
 
 
 @pytest.mark.parametrize("engine", ENGINES)

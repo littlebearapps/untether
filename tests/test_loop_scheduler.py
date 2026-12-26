@@ -1084,7 +1084,15 @@ class TestLiveFirePath:
                         "s-native", "legacy", until=time.time() + 60, source="test"
                     )
                 with capture_logs() as logs:
-                    await loop_scheduler._fire(token)
+                    if case == "cli_timer" and not recurring:
+                        entry.fire_at_wallclock = time.time()
+                        tg.start_soon(loop_scheduler._fire, token)
+                        await anyio.sleep(0.05)
+                        assert token in loop_scheduler._PENDING_BY_TOKEN
+                        loop_scheduler.note_cli_cron_fire("s-native")
+                        await anyio.sleep(0.05)
+                    else:
+                        await loop_scheduler._fire(token)
                 ours = case != "cli_timer"
                 assert len(recorder.calls) == ours
                 assert closes == (["s-native"] if case == "suppressed" else [])
@@ -1097,6 +1105,50 @@ class TestLiveFirePath:
                 elif not ours:
                     (expired,) = [e for e in logs if e["event"] == "loop.expired"]
                     assert expired["reason"] == "cli_fired_live"
+            finally:
+                tg.cancel_scope.cancel()
+
+    @pytest.mark.parametrize("other_job", [False, True])
+    async def test_1773_one_off_is_not_lost_when_the_session_closes_first(
+        self, monkeypatch, other_job: bool
+    ):
+        """Left to Claude's timer, the one-off was dropped at once: a session
+        that closed before the timer ran it lost the job. With a recurring job
+        in the session too, the turn that opened may have been that one's."""
+        open_session = True
+        _patch_live(monkeypatch, alive=lambda sid: open_session, accepting=lambda _: 1)
+        recorder = RunJobRecorder()
+        async with anyio.create_task_group() as tg:
+            loop_scheduler.install(tg, recorder, FakeTransport(), 1)
+            try:
+                for n in range(1 + other_job):
+                    loop_scheduler.register_pending_cron(
+                        session_id="s-native",
+                        tool_use_id=f"tu-{n}",
+                        cron_expression="*/5 * * * *",
+                        recurring=bool(n),
+                        prompt="job",
+                        chat_id=316,
+                    )
+                    loop_scheduler.bind_upstream_id(f"tu-{n}", f"abcd123{n}")
+                token = loop_scheduler.token_for_tool_use("tu-0")
+                assert token is not None
+                entry = loop_scheduler._PENDING_BY_TOKEN[token]
+                if other_job:
+                    entry.fire_at_wallclock = time.time()
+                    loop_scheduler.note_cli_cron_fire("s-native")
+                else:  # another session's fire, and one long before it is due
+                    loop_scheduler.note_cli_cron_fire("s-other")
+                    entry.fire_at_wallclock = time.time() + 600
+                    loop_scheduler.note_cli_cron_fire("s-native")
+                tg.start_soon(loop_scheduler._fire, token)
+                await anyio.sleep(0.05)
+                assert recorder.calls == []
+                open_session = False
+                with anyio.fail_after(5):
+                    while token in loop_scheduler._PENDING_BY_TOKEN:
+                        await anyio.sleep(0.01)
+                assert len(recorder.calls) == 1
             finally:
                 tg.cancel_scope.cancel()
 

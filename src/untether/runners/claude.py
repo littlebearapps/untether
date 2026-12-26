@@ -8544,6 +8544,8 @@ def _note_wake_turn(
         turn=state.turn + 1,
         suppress=suppress,
     )
+    if session_id is not None:
+        loop_scheduler.note_cli_cron_fire(session_id)
     if suppress and session_id is not None:
         loop_scheduler.mark_cron_suppressed(
             session_id,

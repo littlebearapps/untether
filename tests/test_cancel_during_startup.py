@@ -746,6 +746,7 @@ async def test_1812_a_starting_edit_still_queued_is_dropped_at_the_end(
                 await anyio.sleep(0.05)
                 release.set()
     finally:
+        release.set()  # a failure above must not leave the outbox waiting
         await client.close()
 
     end = "cancelled" if cancel else "all done"

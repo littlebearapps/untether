@@ -174,7 +174,10 @@ def parse_context_line(
     project_key = project.lower()
     if project_key not in projects.projects:
         if not info:
-            return None
+            # Ours only with nothing but our own ↩️ resume line below it.
+            below = "\n".join(lines[lines.index(footer[0]) + 1 :]).strip()
+            if not below.startswith("\u21a9") or "\n" in below:
+                return None
         raise DirectiveError(
             f"unknown project {project!r} in ctx line; start a new thread or "
             "add it back to your config"

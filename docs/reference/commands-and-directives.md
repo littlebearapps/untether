@@ -17,7 +17,7 @@ Notes:
 
 - Directives are only parsed at the start of the first non-empty line.
 - Parsing stops at the first non-directive token.
-- A message that is only a directive, such as `/happy-gadgets` tapped in the command menu, starts nothing: Untether asks you to add a message after it ([#1810](https://github.com/littlebearapps/untether/issues/1810)). Sent as a reply to a message, it still runs on that message. In a forum topic, a bare `/<project>` (with or without `@<branch>`) also binds the topic to it, as `/ctx set` does, and the reply says so.
+- A message that is only a directive, such as `/happy-gadgets` tapped in the command menu, starts nothing: Untether asks you to add a message after it ([#1810](https://github.com/littlebearapps/untether/issues/1810)). Sent as a reply to a message, it still runs on that message, unless that is the progress message of a run still working. In a forum topic, a bare `/<project>` (with or without `@<branch>`) also binds the topic to it, as `/ctx set` does, and the reply says so.
 - If you reply to a message whose `🏷` line has a `dir:` part, Untether ignores new directives and uses that project.
 
 See [Context resolution](context-resolution.md) for the full rules.

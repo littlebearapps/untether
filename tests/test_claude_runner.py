@@ -9794,8 +9794,11 @@ class TestNativeFireAndWakeCap:
 
         monkeypatch.setattr(claude_runner, "_NATIVE_FIRE_SUPPRESSION_ENABLED", enabled)
         state = _seed_loop_state("sess-native")
+        noted: list[str] = []
+        monkeypatch.setattr(loop_scheduler, "note_cli_cron_fire", noted.append)
         with capture_logs() as logs:
             _wake_turn(state)
+        assert noted == ["sess-native"]  # #1773
         assert state.turn_detail.get("source") == "cron"
         assert state.wake_chain_turns == 0  # a cron fire isn't a wake chain
         fires = [e for e in logs if e["event"] == "claude.turn.native_cron_fire"]
