@@ -1078,7 +1078,8 @@ class _ThreadModelCodex:
     """A stand-in ``codex`` that keeps a thread's model like the real one: an
     ``exec`` run without ``--model`` uses the saved one, and a bogus model
     fails. The answer is the model it ran on. ``app-server`` answers the
-    config read (configured model: gpt-6.1-sol) after *read_delay*."""
+    config read (configured model: gpt-6.1-sol). ``hold("read")`` /
+    ``hold("run")`` keep one or the other from finishing until ``let_go``."""
 
     SID = "019b66fc-64c2-7a71-81cd-081c504cfeb2"
 
@@ -1087,19 +1088,19 @@ class _ThreadModelCodex:
         from untether.runners import codex_app_server, codex_reads
 
         self.reads = Fake(tmp_path)
-        self.read_delay = tmp_path / "read-delay"
-        self.run_delay = tmp_path / "run-delay"
         self.saved = tmp_path / "saved-model"
         self.cmd = tmp_path / "codex"
         self.cmd.write_text(
             f"#!{sys.executable}\n"
             "import json, os, pathlib, sys, time\n"
             f"HERE, SID = pathlib.Path({str(tmp_path)!r}), {self.SID!r}\n"
-            "def delay(name):\n"
-            "    path = HERE / name\n"
-            "    time.sleep(float(path.read_text()) if path.exists() else 0)\n"
+            "def step(name):\n"
+            "    (HERE / f'{name}-started').touch()\n"
+            "    end = time.monotonic() + 20\n"
+            "    while (HERE / f'{name}-held').exists() and time.monotonic() < end:\n"
+            "        time.sleep(0.02)\n"
             "if 'app-server' in sys.argv:\n"
-            "    delay('read-delay')\n"
+            "    step('read')\n"
             f"    os.execv({str(self.reads.cmd)!r}, sys.argv)\n"
             "sys.stdin.read()\n"
             "saved = HERE / 'saved-model'\n"
@@ -1110,7 +1111,7 @@ class _ThreadModelCodex:
             "def out(line): print(json.dumps(line), flush=True)\n"
             "out({'type': 'thread.started', 'thread_id': SID})\n"
             "out({'type': 'turn.started'})\n"
-            "delay('run-delay')\n"
+            "step('run')\n"
             "if 'bogus' in model:\n"
             "    message = f\"The '{model}' model is not supported when using Codex\"\n"
             "    message += ' with a ChatGPT account.'\n"
@@ -1130,6 +1131,17 @@ class _ThreadModelCodex:
             "codex_app_server_support",
             lambda cmd: codex_app_server.AppServerSupport("0.179.0", ()),
         )
+
+    def hold(self, step: str) -> None:
+        (self.cwd / f"{step}-held").touch()
+
+    def let_go(self, step: str) -> None:
+        (self.cwd / f"{step}-held").unlink()
+
+    async def started(self, step: str) -> None:
+        with anyio.fail_after(10):
+            while not (self.cwd / f"{step}-started").exists():
+                await anyio.sleep(0.02)
 
     async def send(
         self, model: str | None = None, *, resume: bool = True
@@ -1158,6 +1170,11 @@ class _ThreadModelCodex:
         ]
         assert isinstance(events[-1], CompletedEvent)
         return events[-1], shown[-1] if shown else None
+
+    def config_model(self) -> str | None:
+        from untether.runners import codex_reads
+
+        return codex_reads.peek_effective_model(str(self.cmd), str(self.cwd))
 
     @staticmethod
     async def reads_done() -> None:
@@ -1214,26 +1231,37 @@ async def test_1747_a_slow_config_read_never_holds_the_run_or_misnames_it(
     meanwhile, and the next message has the value."""
     from untether.runners import codex_reads
 
-    monkeypatch.setattr(codex_reads, "RESUME_READ_WAIT_S", 0.3)
+    monkeypatch.setattr(codex_reads, "RESUME_READ_WAIT_S", 0.5)
     codex = _ThreadModelCodex(tmp_path, monkeypatch)
     codex.saved.write_text("gpt-6-luna")
-    codex.read_delay.write_text("1.0")
-    codex.run_delay.write_text("2.0")
+    codex.hold("read")
+    codex.hold("run")
     ticks: list[float] = []
+    result: list[tuple[CompletedEvent, str | None]] = []
 
     async def other_chat() -> None:
         while True:
             ticks.append(time.monotonic())
             await anyio.sleep(0.02)
 
+    async def send() -> None:
+        result.append(await codex.send())
+
     async with anyio.create_task_group() as tg:
         tg.start_soon(other_chat)
-        done, shown = await codex.send()
+        async with anyio.create_task_group() as turn:
+            turn.start_soon(send)
+            await codex.started("read")
+            await codex.started("run")  # it didn't wait for the read
+            codex.let_go("read")
+            await codex.reads_done()
+            # The read has landed, and the turn is still running.
+            assert codex.config_model() == "gpt-6.1-sol" and not result
+            codex.let_go("run")
         tg.cancel_scope.cancel()
+    ((done, shown),) = result
     assert (done.answer, shown) == ("gpt-6-luna", None)
-    assert max(b - a for a, b in itertools.pairwise(ticks)) < 0.5
-    await codex.reads_done()
-    codex.run_delay.unlink()
+    assert max(b - a for a, b in itertools.pairwise(ticks)) < 0.4
     done, shown = await codex.send()
     assert (done.answer, shown) == ("gpt-6.1-sol", "gpt-6.1-sol")
     await codex.reads_done()
@@ -1244,40 +1272,51 @@ async def test_1747_cancel_while_the_config_is_read_starts_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     codex = _ThreadModelCodex(tmp_path, monkeypatch)
-    codex.read_delay.write_text("1.0")
-    start = time.monotonic()
-    with anyio.move_on_after(0.3) as scope:
-        await codex.send()
-    assert scope.cancelled_caught and time.monotonic() - start < 0.8
-    assert codex.runner.last_pid is None  # no `codex exec` was started
+    codex.hold("read")
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(codex.send)
+            await codex.started("read")
+            tg.cancel_scope.cancel()
+    # The read is still held, so the cancel didn't wait for it.
+    assert codex.config_model() is None
+    codex.let_go("read")
     await codex.reads_done()
+    assert codex.config_model() == "gpt-6.1-sol"
+    assert codex.runner.last_pid is None  # no `codex exec` was started
+    assert not (tmp_path / "run-started").exists()
 
 
-def test_1747_an_edited_codex_config_is_not_outvoted_by_the_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("change", ["edited", "restored", "removed", "added"])
+def test_1747_a_changed_codex_config_is_not_outvoted_by_the_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     """A thread started on the new configured model must not be moved back to
-    the one read before the edit: no model is passed or named until the read
-    is repeated."""
+    the one read before the change: no model is passed or named until the read
+    is repeated. ``restored``: an older file is put back."""
     from tests.test_codex_reads import seed_catalogue
     from untether.runners import codex_reads
 
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     config = tmp_path / "config.toml"
-    config.write_text('model = "gpt-6.1-sol"\n')
-    os.utime(config, (time.time() - 60, time.time() - 60))
+    if change != "added":
+        config.write_text('model = "gpt-6.1-sol"\n')
     runner = CodexRunner(codex_cmd="codex", extra_args=[])
     seed_catalogue("/proj")
+    # Unchanged, or still without a file: the read is reused.
     args, _ = _resumed(runner, cwd="/proj")
     assert "--model=gpt-6.1-sol" in args
 
-    key = ("codex", "0.171.0", "/proj")
-    at, catalogue = codex_reads._CATALOGUE.values[key]
-    codex_reads._CATALOGUE.values[key] = (at - 120, catalogue)
+    if change == "removed":
+        config.unlink()
+    else:
+        config.write_text('model = "gpt-6-luna"\n')
+        when = time.time() + (-3600 if change == "restored" else 5)
+        os.utime(config, (when, when))
     args, shown = _resumed(runner, cwd="/proj")
     assert not any("model" in a for a in args)
     assert shown == [None]
-    # The next run's warm-up therefore reads the config again.
+    # The next run therefore reads the config again.
     assert codex_reads.peek_catalogue("codex", "/proj") is None
 
 

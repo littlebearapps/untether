@@ -323,8 +323,8 @@ def followup(rid, tid, n):
     for item in FU.get("items", []):
         out({"method": "item/started", "params": {"threadId": tid, "turnId": turn_id,
              "item": item}})
-    for n in FU.get("notifications", []):
-        out(n)
+    for note in FU.get("notifications", []):
+        out(note)
     if FU.get("approval"):
         req = dict(FU["approval"])
         req["params"] = dict(req["params"], turnId=turn_id)
@@ -376,8 +376,8 @@ for line in sys.stdin:
             continue
         if SC.get("partial"):
             sys.stdout.write(SC["partial"][20:] + "\n")
-        for n in SC.get("on_interrupt", []):  # #1792
-            out(n)
+        for note in SC.get("on_interrupt", []):  # #1792
+            out(note)
         if SC.get("interrupt_error"):
             out({"id": rid, "error": {"code": -32600, "message": "no active turn"}})
         else:
