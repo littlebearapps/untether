@@ -88,9 +88,11 @@ from ..utils import antigravity_context, antigravity_quota, antigravity_scan
 from ..utils.antigravity_argv import MODEL_ID_PUNCTUATION_TEXT, native_compact_prompt
 from ..utils.antigravity_redact import redact_agy_text
 from ..utils.antigravity_state import (
+    CANCELLED_FILENAME,
     NOTICES_FILENAME,
     SEEN_CONFIG_FILENAME,
     TRUST_FILENAME,
+    CancelledStore,
     NoticeStore,
     SeenConfigStore,
     TrustStore,
@@ -183,6 +185,14 @@ TRIGGER_NO_PROJECT_TEXT = (
     "bot's own directory, because it can edit files there."
 )
 NO_PROJECT_BLOCK = "no_project"
+# #1841: agy saves a prompt before the model sees it and carries it out on the
+# next turn, even when the run was stopped first. True whether or not agy got
+# as far as saving it, so it names no message.
+CANCELLED_PROMPT_NOTE = (
+    "[From Untether: the user cancelled every earlier message in this"
+    " conversation that you haven't answered. Don't carry those out unless the"
+    " user asks for them again after this note.]"
+)
 # /continue (#1039): agy's own ``--continue`` also resumes a parent or child
 # directory's conversation, so Untether looks this directory up itself
 # (``utils/antigravity_continue.py``) and refuses when there is nothing it
@@ -1574,6 +1584,11 @@ class AntigravityStreamState:
     # wait each held command had before it counts as background.
     approval_steps: set[int] = field(default_factory=set)
     approval_held: dict[str, float | None] = field(default_factory=dict)
+    # #1841: a prompt was written and the model hasn't started on it. Still
+    # set when the run ends: agy would carry it out on the next turn.
+    # ``cancel_noted``: this run's prompt told it not to.
+    unanswered: bool = False
+    cancel_noted: bool = False
     # #977: a warm process (``[antigravity] live_sessions``): stdin stays
     # open and each later stdin line is a turn of its own (probe P1). The
     # bridge sees it through the ``live_mode`` / ``completed_turns`` /
@@ -1804,6 +1819,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     _seen_store: SeenConfigStore | None = field(default=None, init=False, repr=False)
     _notice_store: NoticeStore | None = field(default=None, init=False, repr=False)
     _trust_store: TrustStore | None = field(default=None, init=False, repr=False)
+    _cancelled_store: CancelledStore | None = field(
+        default=None, init=False, repr=False
+    )
     _config_rows_shown: set[tuple[str, str]] = field(
         default_factory=set, init=False, repr=False
     )
@@ -1879,11 +1897,12 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             from ..antigravity import gate_policy
 
             gate_policy.forget_grants(resume.value)
-        warm: dict[str, Any] | None = None
+        # ``new_state`` puts the run's state here (one-shot runs too).
+        warm: dict[str, Any] = {"warm": False, "state": None}
         if self.live_sessions:
             eligible, why = self._warm_eligibility(prompt, decision, precheck)
             logger.info("antigravity.live_session.eligible", warm=eligible, reason=why)
-            warm = {"warm": eligible, "state": None}
+            warm["warm"] = eligible
         # Consumed by ``new_state`` inside the base run_impl (same task).
         _PRECHECK.set(precheck)
         _FROM_CONTINUE.set(from_continue)
@@ -1913,12 +1932,15 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         for row in rows:
                             _note_warning(warnings, row)
                             yield row
-                        state = warm["state"] if warm is not None else None
+                        state = warm["state"]
                         if rows and state is not None and state.warm:
                             # R3: agy loaded its config at spawn; the next
                             # message respawns and runs every check again.
                             await self.close_warm(state, "config_changed")
-                    state = warm["state"] if warm is not None else None
+                    state = warm["state"]
+                    if turn_end and state is not None and not agy_live.stopping(state):
+                        # An error end was reported; nothing was cancelled.
+                        state.unanswered = False
                     if turn_end and state is not None and state.warm:
                         # Only now is the session between turns (#977-3).
                         await agy_live.turn_ended(state)
@@ -1928,6 +1950,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         _note_warning(warnings, evt)
                     yield evt
         finally:
+            state = warm["state"]
+            if state is not None:
+                self._note_cancelled_prompt(state)
             if decision.mode == "plan" and resume is not None:
                 from ..utils import antigravity_plan
 
@@ -1938,7 +1963,6 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             if gate is not None:
                 with anyio.CancelScope(shield=True):
                     await gate.aclose()
-            state = warm["state"] if warm is not None else None
             if state is not None and state.warm:
                 # The process has exited: the conversation is free (#977-3).
                 with anyio.CancelScope(shield=True), anyio.move_on_after(5):
@@ -1953,6 +1977,15 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # queued message still runs next.
                 with anyio.CancelScope(shield=True):
                     await self._rescan(precheck, decision)
+
+    def _note_cancelled_prompt(self, state: AntigravityStreamState) -> None:
+        """#1841, as a run ends: its last prompt was stopped (a cancel, a time
+        limit) before the model started on it."""
+        conversation = state.session_id or state.expected_resume
+        if not state.unanswered or conversation is None:
+            return
+        self._cancelled().set(conversation, True)
+        logger.info("antigravity.cancelled_prompt.marked", session_id=conversation)
 
     async def _rescan(
         self, pre: _RunPrecheck, decision: ModeDecision
@@ -2261,6 +2294,16 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
             self._notice_store = NoticeStore(path)
         return self._notice_store
+
+    def _cancelled(self) -> CancelledStore:
+        if self._cancelled_store is None:
+            path = (
+                self.config_path.with_name(CANCELLED_FILENAME)
+                if self.config_path is not None
+                else None
+            )
+            self._cancelled_store = CancelledStore(path)
+        return self._cancelled_store
 
     def _trust(self) -> TrustStore:
         """#1032 trust records (``antigravity_trust.json``, fails closed)."""
@@ -2948,6 +2991,16 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     trigger=state.unattended,
                     permission_mode=state.effective_mode,
                 )
+        # #1841: only a new process resumes (``resume``); a warm one never
+        # outlives a cancelled prompt.
+        if (
+            resume is not None
+            and isinstance(state, AntigravityStreamState)
+            and resume.value in self._cancelled()
+        ):
+            prompt = f"{CANCELLED_PROMPT_NOTE}\n\n{prompt}"
+            state.cancel_noted = True
+            logger.info("antigravity.cancelled_prompt.noted", session_id=resume.value)
         line = {"event": "user", "message": {"content": prompt}}
         return (json.dumps(line, ensure_ascii=False) + "\n").encode()
 
@@ -2960,6 +3013,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         resume: ResumeToken | None,
         state: Any = None,
     ) -> None:
+        if isinstance(state, AntigravityStreamState):
+            state.unanswered = True
         if not (isinstance(state, AntigravityStreamState) and state.warm):
             await JsonlSubprocessRunner._send_payload(
                 self, proc, payload, logger=logger, resume=resume, state=state
@@ -3011,10 +3066,12 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             # Before the write: agy's ``user_input`` step may come back first.
             state.warm_uuids.append(command_uuid)
             state.warm_written_at = time.monotonic()
+            state.unanswered = True
             try:
                 await proc.stdin.send(payload)
             except (anyio.BrokenResourceError, anyio.ClosedResourceError, OSError):
                 state.warm_uuids.pop()
+                state.unanswered = False
                 state.warm_closing = "stdin_closed"
                 return "closed"
         logger.info(
@@ -3915,6 +3972,13 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         step_type = su.step_type
         st = su.state
         terminal = st in {"DONE", "ERROR"}
+        if step_type == "user_input":
+            state.unanswered = True  # a steer too
+        elif step_type in _MODEL_STEP_TYPES:
+            state.unanswered = False
+            if state.cancel_noted and state.session_id is not None:
+                state.cancel_noted = False
+                self._cancelled().set(state.session_id, False)
         if idx is not None and step_type in {"tool", "subagent", "agent_response"}:
             self._note_overtaken(state, idx)
         if state.gate is not None:

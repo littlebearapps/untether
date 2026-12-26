@@ -1,6 +1,6 @@
 """Small persisted state for the Antigravity runner (#558, REVIEW-2 B2/M14).
 
-Both files live beside ``chat_prefs.json`` (the config file's directory):
+These files live beside ``chat_prefs.json`` (the config file's directory):
 
 - ``antigravity_seen_config.json`` — per project root, the digest of agy's
   executable workspace config an *attended* run last showed (first-sight ⚠️
@@ -8,9 +8,12 @@ Both files live beside ``chat_prefs.json`` (the config file's directory):
 - ``antigravity_notices.json`` — chats that have seen the one-time Google
   sign-in (OAuth) ToS notice.
 
+- ``antigravity_cancelled.json`` — conversations whose last prompt was stopped
+  before the model answered it (#1841).
+
 Without a config path (tests, ad-hoc runners) both stay in memory. A read or
-write failure is logged and the store carries on in memory: losing it only
-means a notice or warning is shown once more.
+write failure is logged: losing the first two only means a notice or warning is
+shown once more; losing the third, that agy may carry out a cancelled prompt.
 
 ``antigravity_trust.json`` (#1032, :class:`TrustStore`) is different: it can
 let Ask me run beside config that runs outside the gate, so it fails closed.
@@ -33,9 +36,11 @@ logger = get_logger(__name__)
 
 SEEN_CONFIG_FILENAME = "antigravity_seen_config.json"
 NOTICES_FILENAME = "antigravity_notices.json"
+CANCELLED_FILENAME = "antigravity_cancelled.json"
 TRUST_FILENAME = "antigravity_trust.json"
 _MAX_PROJECTS = 500
 _MAX_CHATS = 5000
+_MAX_CANCELLED = 500
 _MAX_TRUST = 500
 
 
@@ -128,6 +133,36 @@ class NoticeStore:
         self._chats.append(chat_id)
         del self._chats[:-_MAX_CHATS]
         _save(self.path, {"version": 1, "oauth_notice_chats": self._chats})
+
+
+class CancelledStore:
+    """Conversations whose last prompt was stopped before any answer (#1841).
+    Read from the file each time: a warm run outlives the runner that a
+    config reload replaces, and both must see the same list."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self._ids: list[str] = []  # without a path only
+
+    def _read(self) -> list[str]:
+        if self.path is None:
+            return self._ids
+        raw = _load(self.path).get("conversations")
+        return [c for c in raw if isinstance(c, str)] if isinstance(raw, list) else []
+
+    def __contains__(self, conversation_id: object) -> bool:
+        return conversation_id in self._read()
+
+    def set(self, conversation_id: str, cancelled: bool) -> None:
+        ids = self._read()
+        if (conversation_id in ids) == cancelled:
+            return
+        if cancelled:
+            ids.append(conversation_id)
+        else:
+            ids.remove(conversation_id)
+        self._ids = ids[-_MAX_CANCELLED:]
+        _save(self.path, {"version": 1, "conversations": self._ids})
 
 
 _FP_HEX = re.compile(r"[0-9a-f]{64}")
