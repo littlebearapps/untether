@@ -141,6 +141,10 @@ _SECRET_ANSWER_ECHO = "Answer sent to Codex."
 
 
 # #1818: a typed answer that arrives before the next question could be read.
+_SAME_QUESTION_TEXT = (
+    "More than one run asks that, so your answer wasn't sent. "
+    "Tap Other on the one you mean, then type it."
+)
 _OTHER_QUESTION_TEXT = (
     "That message asks a different question, so your answer wasn't sent. "
     "The open one is: {}\nSend your answer to that."
@@ -4837,16 +4841,16 @@ async def run_main_loop(
                         if reply_id is not None
                         else None
                     )
+                    same_question = False
                     if replied_ask is None and replied_text:
                         # Buttons unknown (a restart): the card's own words.
-                        replied_ask = next(
-                            (
-                                (rid, max(asked))
-                                for rid in ask_open
-                                if (asked := questions_in_text(rid, replied_text))
-                            ),
-                            None,
-                        )
+                        asking = [
+                            (rid, max(asked))
+                            for rid in ask_open
+                            if (asked := questions_in_text(rid, replied_text))
+                        ]
+                        replied_ask = asking[0] if len(asking) == 1 else None
+                        same_question = len(asking) > 1 and named_session is None
                     if (
                         replied_ask is not None
                         and named_session is not None
@@ -4872,6 +4876,9 @@ async def run_main_loop(
                     typing = flow is not None and awaits_text_from(flow, msg.sender_id)
                     if ask_req_id is not None and (typing or not starts_new_run):
                         if await _ask_answer_refused(ask_req_id):
+                            return
+                        if same_question and not typing:
+                            await reply(text=_SAME_QUESTION_TEXT)
                             return
                         if reply_id is not None and reply_is_to_another_question(
                             ask_req_id, replied_text, replied_ask

@@ -848,3 +848,76 @@ async def test_1820_the_hourly_sweep_keeps_an_open_questions_message(
         _KEYBOARD_ACTIONS.pop(RID, None)
         runner_bridge._KEYBOARD_ACTIONS_TS.pop(RID, None)
     assert len(transport.edit_calls) == (1 if open_still else 0)
+
+
+@pytest.mark.parametrize("replied", [RID, RID2])
+async def test_1817_two_runs_ask_the_same_question(
+    responder: _Responder, replied: str
+) -> None:
+    """The card says whose it is; its words can't."""
+    _ask(responder, "Deploy")
+    _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+    _on_card(5, RID, for_s=30)
+    _on_card(6, RID2, for_s=30)
+    message = _reply(5 if replied == RID else 6, "❓ Deploy?")
+    await _drive(_runner(), _typed("yes", 1, **message))
+    assert responder.asked == [replied]
+    assert _open(RID2 if replied == RID else RID)
+
+
+async def test_1817_a_closed_card_with_the_same_question_answers_nothing(
+    responder: _Responder,
+) -> None:
+    _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+    _on_card(5, "cx_gone", for_s=0)
+    _close_card(5)
+    message = _reply(5, "❓ Deploy?\n\n✅ Answered")
+    transport = await _drive(_runner(), _typed("yes", 1, **message))
+    assert responder.asked == [] and _open(RID2)
+    assert any("a different question" in t for t in _texts(transport))
+
+
+@pytest.mark.parametrize("other", [False, True], ids=["plain", "after-other"])
+async def test_1817_an_unknown_card_that_two_runs_match_is_not_guessed(
+    responder: _Responder, other: bool
+) -> None:
+    _ask(responder, "Deploy")
+    flow = _ask(responder, "Deploy", rid=RID2, session=OTHER_SESSION)
+    flow.awaiting_text = other
+    transport = await _drive(_runner(), _typed("yes", 1, **_reply(7, "❓ Deploy?")))
+    if other:
+        assert responder.asked == [RID2]
+    else:
+        assert responder.asked == [] and _open(RID) and _open(RID2)
+        assert any("More than one run asks that" in t for t in _texts(transport))
+
+
+_LONG = "Which way? " + "It matters because of this. " * 8
+
+
+@pytest.mark.parametrize(
+    ("shown", "found"),
+    [
+        ("❓ {q}", True),
+        ("▸ ❓ Which way? {rest} · 3m 47s", True),
+        ("🔐 needs you\n\n❓ {q}\n\nThe agent is paused", True),
+        ("⚠️ Too long to show in full: 90 are missing\n\n❓ Which way? It mat…", True),
+        # The same first 60 characters, another ending.
+        ("❓ {q} Really", False),
+        ("❓ Which way? It matters because of this. It matters because", False),
+        ("❓ Which way? It matters, though…", False),
+        ("❓ …", False),
+    ],
+)
+def test_1817_the_whole_question_is_compared(shown: str, found: bool) -> None:
+    question = _LONG.strip()
+    text = shown.format(q=question, rest=question.removeprefix("Which way? "))
+    assert questions._shows_question(f"❓ {question}", text) is found
+
+
+def test_1817_a_question_with_lines_is_compared_line_by_line() -> None:
+    question = "❓ Question 1 of 2: Pick\n\n- one\n- two<br>three"
+    shown = "▸ ❓ Question 1 of 2: Pick · 2m 05s\n\n• one\n• two\nthree\n\n🏷 x"
+    assert questions._shows_question(question, shown)
+    assert not questions._shows_question(question, shown.replace("three", "four"))
+    assert not questions._shows_question(question, "❓ Question 1 of 2: Pick\n\n- one")

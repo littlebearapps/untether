@@ -165,9 +165,7 @@ _LONG_BOT_TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}")
 _SCHEME_RE = re.compile(
     r"(?i)("
     + "\x00?".join("authorization")
-    + r"[_\x00]*+\s*+[:=]\s*+)[_\x00]*+("
-    + "|".join("\x00?".join(s) for s in ("bearer", "basic", "token", "digest"))
-    + r")[_\x00]*+(?=\s)"
+    + r"[_\x00]*+\s*+[:=]\s*+)[_\x00]*+([a-z][\w\x00-]{1,40}?)[_\x00]*+(?=[\s:=])"
 )
 
 
@@ -199,6 +197,10 @@ def _readings(text: str, mask: Callable[[str], str]) -> str:
     text = _SECRET_START_RE.sub(_join_secret_start, text)
     text = mask(_UNDERSCORE_BEFORE_MARK_RE.sub("", text))
     text = mask(re.sub("\x00(?!_)", "", text))
+    # An edge inside a key (its second half read like a start of its own).
+    whole = mask(text.replace("\x01", ""))
+    if whole.count(_SECRET_MARKER) > text.count(_SECRET_MARKER):
+        text = whole
     text = mask(text.replace("\x00", ""))
     text = mask(_EDGE_UNDERSCORE_RE.sub("", text))
     text = mask(_LATER_EDGES_RE.sub(_drop_later_edges, text))

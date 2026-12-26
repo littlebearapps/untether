@@ -52,10 +52,16 @@ GITHUB_TOKEN_RE = re.compile(
 # (``eyJ`` = ``{"``); 10+ chars after the prefix never occurs in prose, and
 # the dotted segments are optional so a truncated token still matches.
 JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*){0,2}")
-# ``Authorization: <scheme> <credential>`` / ``Authorization:Bearer <x>``.
+# ``Authorization: <scheme> <credential>`` / ``Authorization:Bearer <x>``. A
+# scheme not listed (``Negotiate``) is a plain word before something that can
+# only be a key: 12 letters and digits in a row. A sentence, a date, a path or
+# a ticket number after ``authorization:`` stays readable.
 AUTHORIZATION_RE = re.compile(
     r"(?i)\b(authorization\s*[:=]\s*)"
-    r"(?:((?:bearer|basic|token|digest)\s*[:=]?\s*))?"
+    r"(?:((?:bearer|basic|token|digest)\s*[:=]?\s*"
+    r"|(?:api[-_]?key|ntlm)(?:\s*+[:=]\s*+|\s++)"
+    r"|[a-z]{2,15}(?:\s*+[:=])?\s++(?=[^\s\"',;}\]]*?(?<![a-z0-9])"
+    r"(?=[a-z]*+[0-9])(?=[0-9]*+[a-z])[a-z0-9]{12})))?"
     r"([^\s\"',;}\]]+)"
 )
 # A bare ``Bearer <credential>`` (no Authorization prefix).

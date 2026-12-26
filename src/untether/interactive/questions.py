@@ -280,8 +280,40 @@ def open_question_text(request_id: str) -> str:
     return _PENDING_ASK_REQUESTS.get(request_id, (0, ""))[1]
 
 
-def _question_key(text: str) -> str:
-    return "".join(ch for ch in text.lower() if ch.isalnum() or ch == "❓")
+_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+# The "· 3m 47s" a waiting row gets after its first line, as a key.
+_ELAPSED_KEY_RE = re.compile(r"(?:\d+m)?\d+s")
+
+
+def _line_keys(text: str) -> list[tuple[str, bool]]:
+    """Each line's letters and digits (and ❓), and whether a card cut it."""
+    keys = []
+    for line in _BR_TAG_RE.sub("\n", text).splitlines():
+        key = "".join(ch for ch in line.lower() if ch.isalnum() or ch == "❓")
+        if key:
+            keys.append((key, line.rstrip().endswith("…")))
+    return keys
+
+
+def _shows_question(question: str, text: str) -> bool:
+    """*text* has the whole of *question*, or its start up to a stated cut."""
+    wanted = [key for key, _ in _line_keys(question)]
+    lines = _line_keys(text)
+    for start, (first, _) in enumerate(lines):
+        if first.startswith(wanted[0]) and _ELAPSED_KEY_RE.match(
+            first[len(wanted[0]) :]
+        ):
+            first = wanted[0]
+        shown = [(first, lines[start][1]), *lines[start + 1 :]]
+        for want, (have, cut) in zip(wanted, shown, strict=False):
+            if cut and len(have) > 1 and want.startswith(have):
+                return True
+            if have != want:
+                break
+        else:
+            if len(shown) >= len(wanted):
+                return True
+    return False
 
 
 def questions_in_text(request_id: str, text: str) -> set[int]:
@@ -291,33 +323,29 @@ def questions_in_text(request_id: str, text: str) -> set[int]:
         flow = AskQuestionState(
             request_id, 0, [{"question": open_question_text(request_id)}]
         )
-    shown = _question_key(text)
-    total = len(flow.questions)
-    return {
-        index
-        for index in range(total)
-        if _question_key(
-            "".join(_question_parts(replace(flow, current_index=index))[:2])
-        )[:60]
-        in shown
-    }
+    asked = [
+        "".join(_question_parts(replace(flow, current_index=index))[:2])
+        for index in range(len(flow.questions))
+    ]
+    return {n for n, question in enumerate(asked) if _shows_question(question, text)}
 
 
 def reply_is_to_another_question(
     request_id: str, text: str | None, on_card: tuple[str, int] | None
 ) -> bool:
     """#1817: the message replied to asks something other than *request_id*'s
-    current question. *text* is what the reply carries of it, so it settles it;
-    else ``on_card``, the question its buttons answer or last answered."""
+    current question. ``on_card``, the question its buttons answer or last
+    answered, settles which request it is: two can ask the same thing. *text*,
+    what the reply carries of the message, settles which question of it."""
+    if text and "❓" not in text:
+        return False  # an answer, a notice: no question on it
+    if on_card is not None and on_card[0] != request_id:
+        return True
     flow = _ASK_QUESTION_FLOWS.get(request_id)
     current = flow.current_index if flow is not None else 0
-    if text:
-        asked = questions_in_text(request_id, text)
-        if asked:
-            return current not in asked
-        if "❓" not in text:
-            return False  # an answer, a notice: no question on it
-    return on_card is not None and on_card != (request_id, current)
+    if text and (asked := questions_in_text(request_id, text)):
+        return current not in asked
+    return on_card is not None and on_card[1] != current
 
 
 def awaits_text_from(flow: AskQuestionState, sender_id: int | None) -> bool:
