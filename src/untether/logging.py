@@ -75,7 +75,7 @@ _KEY_NAME_SEP = (
     r"(?i)(?<![A-Za-z0-9])"
     r"(api[-_]?key|access[-_]?key|private[-_]?key"
     r"|(?:access|refresh|id|auth|session)?[-_]?token"
-    r"|secret(?:[-_]?(?:access[-_]?)?key)?|password|passwd)"
+    r"|secret(?:[-_]?(?:access[-_]?)?key)?|password|passwd|pgpassword|mysql_pwd)"
     r"([\"']?\s*([=:])\s*[\"']?)"
 )
 KEY_VALUE_RE = re.compile(_KEY_NAME_SEP + r"([^\s\"',;&}\])]+)")

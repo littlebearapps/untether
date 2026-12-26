@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import random
 import string
+import time
+from collections.abc import Callable
 
 import pytest
 
@@ -173,16 +175,66 @@ def test_1816_ordinary_markup_is_left_alone(text: str) -> None:
     assert redact_marked_up_secrets(text) == text
 
 
-@pytest.mark.parametrize("unit", ["_", "*", "* ", "`a`", ":_", "\\_", "[secret]*"])
-def test_1816_masking_long_markup_is_linear(unit: str) -> None:
-    """20,000 underscores took 37 seconds: every start tried every length."""
-    import time
+_UNITS = [
+    "_",
+    "\\_",
+    "*",
+    "`",
+    "\u200b",
+    "a_",
+    "password_",
+    "* ",
+    ":_",
+    "[secret]*",
+    "-`",
+]
 
+
+def _best_of(times: int, call: Callable[[], object]) -> float:
+    took = []
+    for _ in range(times):
+        started = time.perf_counter()
+        call()
+        took.append(time.perf_counter() - started)
+    return min(took)
+
+
+@pytest.mark.parametrize("last", ["", "x"], ids=["run", "run-then-word"])
+@pytest.mark.parametrize("unit", _UNITS)
+def test_1816_masking_long_markup_is_linear(unit: str, last: str) -> None:
+    """A match tried from every character of a run took seconds, on the event
+    loop. Twice the text may take about twice as long, not four times."""
+    from untether.utils.error_display import _mask_with_rest, _readings
+
+    def read(count: int) -> float:
+        text = unit * count + last
+        return _best_of(3, lambda: _readings(text, _mask_with_rest))
+
+    # 3 ms of slack: the shortest units take less than a timer can compare.
+    assert read(10000) < 3 * read(5000) + 0.003
+
+
+@pytest.mark.parametrize("unit", _UNITS)
+def test_1816_a_long_text_is_bounded_before_it_is_read(unit: str) -> None:
     from untether.utils.error_display import redact_marked_up_secrets
 
-    started = time.monotonic()
-    redact_marked_up_secrets(unit * 20000)
-    assert time.monotonic() - started < 5
+    text = unit * 10000 + "x"
+    # About 5 to 25 ms; the slack is for a busy host.
+    assert _best_of(3, lambda: redact_marked_up_secrets(text)) < 0.25
+
+
+def test_1816_the_bound_never_leaves_half_a_key() -> None:
+    from untether.interactive.preview import plain_reason
+    from untether.utils.error_display import MARKED_UP_MAX, redact_marked_up_secrets
+
+    key = "ghp_" + "a1B2c3D4e5" * 4
+    for start in range(MARKED_UP_MAX - 60, MARKED_UP_MAX + 5):
+        shown = redact_marked_up_secrets("w " * (start // 2) + f"{key} tail")
+        assert "ghp_" not in shown and "a1B" not in shown
+    # One word longer than the bound isn't shown at all.
+    assert redact_marked_up_secrets("x" * 5000 + key) == "…"
+    # A reason still says how much is missing.
+    assert plain_reason("word " * 2000).endswith("…(9399 more characters not shown)")
 
 
 @pytest.mark.parametrize(

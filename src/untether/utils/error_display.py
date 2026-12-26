@@ -133,8 +133,10 @@ _TRAILING_MARKUP_RE = re.compile(rf"(?<!{_MARKUP})(?<!_)(?:{_MARKUP}|_)++(?=\s|$
 _UNDERSCORE_BEFORE_MARK_RE = re.compile(r"(?<=[^\W_])_++(?=\x00)")
 _EDGE_UNDERSCORE_RE = re.compile(r"(?<!\w)_++|(?<=[^\W_])_++(?!\w)")
 # How a secret starts, itself cut by markup (``\x00``) or straight after some.
+# A run of marks and underscores is tried from its start only: from each of its
+# characters, a long one took seconds.
 _SECRET_START_RE = re.compile(
-    r"(?i)(?:\x00|(?<![^\W_]))[_\x00]*+(?:"
+    r"(?i)(?<![_\x00])(?:(?<![^\W_])|(?=[_\x00]))([_\x00]*+)((?:"
     + "|".join(
         "\x00?".join(re.escape(ch) for ch in start)
         for start in (
@@ -145,7 +147,7 @@ _SECRET_START_RE = re.compile(
         )
     )
     # A bot id, and a command-line flag.
-    + r"|(?:\d\x00?){6,14}(?=:|%3a)|-\x00?-(?=[a-z0-9\x00-]{1,24}\s))\x00?"
+    + r"|(?:\d\x00?){6,14}(?=:|%3a)|-\x00?-(?=[a-z0-9\x00-]{1,24}\s))\x00?)"
 )
 # A word with several edges: only the first can be where a key starts, the
 # others are inside it (``sk-c`` + ``bot…``).
@@ -169,12 +171,10 @@ def _drop_later_edges(match: re.Match[str]) -> str:
 
 
 def _join_secret_start(match: re.Match[str]) -> str:
-    start = match[0].replace("\x00", "").lstrip("_")
-    after_word = (
-        match[0][0] == "\x00"
-        and match.string[match.start() - 1 : match.start()].isalnum()
-    )
-    return f"\x01{start}" if after_word else start
+    marks, start = match[1], match[2].replace("\x00", "")
+    if not match.string[match.start() - 1 : match.start()].isalnum():
+        return start
+    return f"\x01{start}" if "\x00" in marks else f"{marks}{start}"
 
 
 def _mask_with_rest(text: str) -> str:
@@ -200,11 +200,26 @@ def _readings(text: str, mask: Callable[[str], str]) -> str:
     return mask(text.replace("\x01", ""))
 
 
+# Far more than any notice, push or card reason shows.
+MARKED_UP_MAX = 4000
+
+
+def _bounded(text: str) -> str:
+    """At most :data:`MARKED_UP_MAX` characters, cut before a whole word: part
+    of a key no longer looks like one."""
+    if len(text) <= MARKED_UP_MAX:
+        return text
+    head = text[: MARKED_UP_MAX + 1]
+    kept = head[: max(head.rfind(" "), head.rfind("\n"), 0)]
+    return f"{kept}…"
+
+
 def redact_marked_up_secrets(text: str) -> str:
     """``redact_error_secrets`` for free text that may hold Markdown: a value
     masked in any reading stays masked, as each reading starts from the masked
     text of the one before. The markup is dropped only when a secret was
     behind it."""
+    text = _bounded(text)
     masked = redact_error_secrets(text)
     if "_" not in text and not _MARKUP_RUN_RE.search(text):
         return masked
