@@ -698,9 +698,10 @@ def session_holds_plugin_jobs(session_id: str) -> bool:
 
 def is_session_accepting(session_id: str) -> bool:
     """True when ``session_id`` has a live Claude process whose stdin is open
-    and not closing — i.e. a follow-up can be written into it (#776)."""
+    and neither closing nor being cancelled (#1765) — i.e. a follow-up can be
+    written into it (#776)."""
     live = _LIVE_SESSIONS.get(session_id)
-    return live is not None and live.accepting_input
+    return live is not None and live.accepting_steer
 
 
 def live_session_loop_closeable(session_id: str) -> bool:

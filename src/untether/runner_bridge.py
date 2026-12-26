@@ -6960,7 +6960,8 @@ async def finalise_progress_after_lost_final(
     extra.setdefault("reply_markup", {"inline_keyboard": []})
     edited: MessageRef | None = None
     try:
-        with message_kind("progress"):
+        # Kind "final": no later edit replaces this one (#1832).
+        with message_kind("final"):
             edited = await cfg.transport.edit(
                 ref=progress_ref,
                 message=RenderedMessage(text=rendered.text, extra=extra),
@@ -7064,11 +7065,12 @@ async def close_idle_live_sessions(
         if not running_task_is_live_idle(task) or task.resume is None:
             continue
         live = live_backend(task.resume.engine)
-        # #1765: a follow-up written but not started counts as an active turn
-        # here too: it would start anyway and be cut off by the close grace.
-        if live is None or live.followup_unstarted(task.resume.value):
+        if live is None:
             continue
-        if await live.close(task.resume.value, reason, notice=True):
+        # #1765: ``only_if_idle`` also refuses, under the lock a follow-up is
+        # written under, a session with one that hasn't started: it would start
+        # anyway and be cut off by the close grace.
+        if await live.close(task.resume.value, reason, notice=True, only_if_idle=True):
             closed += 1
     return closed
 

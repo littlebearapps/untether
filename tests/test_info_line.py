@@ -542,6 +542,10 @@ async def test_1828_reply_to_an_answer_with_its_own_dir_line(
         ("🏷 dir: other | gpt\n\ndone\n\n🏷 gpt · workspace", None, None),
         (YAML, None, None),
         ("dir: other", None, None),
+        # The first part of a split answer: a whole footer quoted, then text.
+        ("🏷 dir: other | gpt\n↩️ codex resume x\n\nand so on", None, None),
+        ("🏷 dir: gone | gpt\nmore text", None, None),
+        ("done\n\n🏷 dir: other | gpt\n💰 $0.10\n\n↩️ codex resume x", "other", None),
         # The footer from before the 🏷, still read (documented).
         ("done\n`ctx: other @main`", "other", "main"),
         ("ctx: dist\n", None, None),
@@ -559,6 +563,24 @@ def test_1828_only_the_footer_names_the_project(
     )
     found = parse_context_line(text, projects=projects)
     assert (found and found.project, found and found.branch) == (project, branch)
+
+
+def test_1828_every_footer_line_leads_with_an_emoji() -> None:
+    """What ``parse_context_line`` allows below the 🏷 line."""
+    from untether.markdown import starts_with_pictograph
+
+    rb._UNATTENDED_HINTED.clear()
+    rb._SAFEGUARD_HINTED.clear()
+    footers = [
+        rb._TIME_LIMIT_FOOTER,
+        rb._UNTRUSTED_PROJECT_FOOTER,
+        rb._unattended_footer({"trigger": "cron:x", "denied": {"Write": 2}}),
+        rb._unattended_footer({"trigger": "webhook:y", "read_only": "plan"}),
+        rb._safeguard_footer({"stops": 1, "category": "cyber"}, "s1"),
+        rb._safeguard_footer({"stops": 2}, "s2"),
+    ]
+    for line in "\n".join(footers).splitlines():
+        assert not line.strip() or starts_with_pictograph(line), line
 
 
 @pytest.mark.parametrize(

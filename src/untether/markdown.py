@@ -463,8 +463,14 @@ def _title_shows_detail(action: Action, title: str, detail: str) -> bool:
 
 
 def _repeats(shown: str, detail: str) -> bool:
-    plain_detail = _plain(detail.lstrip("→ ")).rstrip("…").strip('"')
-    return bool(plain_detail) and plain_detail in _plain(shown)
+    """Whether *shown* already contains *detail* as whole words: ``card``
+    isn't in ``get_cards``. One cut short with ``…`` may end inside a word."""
+    plain = _plain(detail.lstrip("→ "))
+    words = plain.rstrip("…").strip('"')
+    end = "" if plain.endswith("…") else r"(?!\w)"
+    return bool(words) and bool(
+        re.search(rf"(?<!\w){re.escape(words)}{end}", _plain(shown))
+    )
 
 
 def _fit_detail(action: Action, detail: str, width: int) -> str:

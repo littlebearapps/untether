@@ -356,6 +356,12 @@ class TestMarkdownFormatterVerbose:
             # What the title doesn't say still gets its line.
             (
                 "tool",
+                "mcp__trello__get_cards",
+                {"tool_name": "mcp__trello__get_cards", "args": {"listId": "card"}},
+                "→ card",
+            ),
+            (
+                "tool",
                 "read: `src/x.py`",
                 {
                     "name": "Read",

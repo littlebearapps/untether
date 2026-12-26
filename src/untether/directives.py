@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from .config import ProjectsConfig
 from .context import RunContext
+from .markdown import starts_with_pictograph
 from .model import EngineId
 
 
@@ -146,11 +147,20 @@ def parse_context_line(
     text: str | None, *, projects: ProjectsConfig
 ) -> RunContext | None:
     """The project and branch in the footer of one of Untether's messages: its
-    last 🏷 line (an earlier one is a card the answer quotes, #1828), or
-    without any, its last old-style ``ctx:`` line if that project exists."""
+    last 🏷 line, or without any, its last old-style ``ctx:`` line if that
+    project exists. #1828: a 🏷 line with more of the answer below it is a card
+    the answer quotes. Every footer line Untether adds starts with an emoji."""
     lines = (text or "").splitlines()
-    info_lines = [line for line in lines if _is_info_line(line)]
-    footer = info_lines[-1:] or [ln for ln in lines if _context_line_tokens(ln)][-1:]
+    info = [i for i, line in enumerate(lines) if _is_info_line(line)]
+    if info:
+        footer = [lines[info[-1]]]
+        if any(
+            below.strip() and not starts_with_pictograph(below)
+            for below in lines[info[-1] + 1 :]
+        ):
+            return None
+    else:
+        footer = [line for line in lines if _context_line_tokens(line)][-1:]
     tokens = _context_line_tokens(footer[0]) if footer else []
     if not tokens:
         return None
@@ -163,7 +173,7 @@ def parse_context_line(
             branch = tokens[1][1:]
     project_key = project.lower()
     if project_key not in projects.projects:
-        if not info_lines:
+        if not info:
             return None
         raise DirectiveError(
             f"unknown project {project!r} in ctx line; start a new thread or "

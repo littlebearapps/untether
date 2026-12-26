@@ -52,7 +52,7 @@ A schedule that can never fire (such as `0 9 31 2 *`, 31 February) is refused st
 
 Only runs you start from the chat can schedule. A Claude run started by a cron or webhook can't, even with Loop mode on: its `CronCreate` is declined, Claude is told that unattended runs can't schedule, and no wake-up is registered as an Untether loop ([#1576](https://github.com/littlebearapps/untether/issues/1576)). Put a recurring job in a [cron trigger](#cron-triggers) instead.
 
-To switch this off, set `[loop] own_schedule = false`: Untether then only observes Claude's schedule (the behaviour before v0.36.0), and a Claude-side job can fire uncapped while the session is open. Untether runs the job itself only once that session has closed. **Known limit:** after that, a job can still run twice. Untether's run resumes the session, and Claude Code then restores its own copy of the job and runs it too. To avoid that, leave `own_schedule` at `true` ([#1773](https://github.com/littlebearapps/untether/issues/1773)).
+To switch this off, set `[loop] own_schedule = false`: Untether then only observes Claude's schedule (the behaviour before v0.36.0), and a Claude-side job can fire uncapped while the session is open. Untether runs the job itself only once that session has closed. **Known limits:** after that, a job can still run twice. Untether's run resumes the session, and Claude Code then restores its own copy of the job and runs it too. A run can also be missed: Claude Code fires a recurring job a little late, and if the session closes in between, that run is skipped and the next one goes ahead as usual. To avoid both, leave `own_schedule` at `true` ([#1773](https://github.com/littlebearapps/untether/issues/1773)).
 
 ### Runaway-safety caps
 

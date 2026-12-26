@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1479,8 +1480,9 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
     assert names.count("subprocess.exit") == names.count("subprocess.spawn") == 1
 
 
+@pytest.mark.parametrize("written", ["before the drain", "while it is closing"])
 async def test_1765_restart_drain_lets_a_written_followup_finish(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, written: str
 ) -> None:
     """The restart drain closed a session whose follow-up was written but not
     started: it started anyway, the close grace cut it off, and the session was
@@ -1502,11 +1504,28 @@ async def test_1765_restart_drain_lets_a_written_followup_finish(
         progress_ref=None,
     )
 
+    def labels(session_id: str, *_: Any) -> list[str]:
+        # The close looks for Codex plugin jobs in a thread before its lock.
+        if written == "while it is closing":
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not (
+                claude_mod._LIVE_SESSIONS[session_id].state.awaiting_injected
+            ):
+                time.sleep(0.01)
+        return []
+
+    monkeypatch.setattr(claude_mod, "session_plugin_job_labels", labels)
+
     async def drain() -> None:
         while (live := claude_mod._LIVE_SESSIONS.get(sid)) is None or not live.idle:
             await anyio.sleep(0.02)
-        assert await inject_live_followup(job) is True
-        await close_idle_live_sessions(running, "drain")
+        if written == "before the drain":
+            assert await inject_live_followup(job) is True
+            await close_idle_live_sessions(running, "drain")
+        else:
+            async with anyio.create_task_group() as closing:
+                closing.start_soon(close_idle_live_sessions, running, "drain")
+                assert await inject_live_followup(job) is True
         while sid in claude_mod._LIVE_SESSIONS:
             await anyio.sleep(0.1)
             await close_idle_live_sessions(running, "drain")

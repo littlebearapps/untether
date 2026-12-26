@@ -125,7 +125,7 @@ When a run has project context, Untether appends a footer as part of the `🏷` 
 
 When you reply to a message, Untether reads its last `🏷` line, and the project there takes
 precedence over new directives. A `dir:` line anywhere else, such as in YAML the agent wrote, is
-ignored ([#1828](https://github.com/littlebearapps/untether/issues/1828)).
+ignored, and so is a `🏷` line the agent quoted in the middle of its answer ([#1828](https://github.com/littlebearapps/untether/issues/1828)).
 With `[footer] show_info_line = false`, or **🏷 Info line** off in `/config`
 for the engine that wrote the message (it is saved per engine)
 ([#243](https://github.com/littlebearapps/untether/issues/243)), messages carry no

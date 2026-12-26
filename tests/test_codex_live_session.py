@@ -647,7 +647,9 @@ async def test_1733_a_run_being_cancelled_counts_as_closing(
 
     async def body(run: LiveRun) -> None:
         assert not BACKEND.closing_cwds()
+        assert BACKEND.is_accepting(THREAD)
         await BACKEND.close_steer_window(THREAD, "cancel")
+        assert not BACKEND.is_accepting(THREAD)
         assert BACKEND.closing_cwds() == {project}
         # #1765: nor is a queued message written into it: it resumes later.
         assert not await BACKEND.inject_when_idle(THREAD, "x", command_uuid="u")
