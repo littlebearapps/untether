@@ -9671,7 +9671,8 @@ async def handle_message(
             delivery["sent"] = False
             raise
         if final_ref is not None:
-            config_hold.final_out()
+            if not getattr(cfg.transport, "private", False):  # a captured run
+                config_hold.final_out()
         elif t_progress_ref is not None:
             # #1166: the final may or may not be in the chat, and the
             # replace-delete only runs on a confirmed send — so without this

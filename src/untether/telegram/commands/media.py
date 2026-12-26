@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ...context import RunContext
 from ...directives import DirectiveError
@@ -42,6 +42,8 @@ async def _handle_media_group(
     ]
     | None = None,
     chat_prefs: ChatPrefsStore | None = None,
+    settled_in_line: Callable[[TelegramIncomingMessage], Awaitable[tuple[bool, Any]]]
+    | None = None,
 ) -> None:
     if not messages:
         return
@@ -61,8 +63,14 @@ async def _handle_media_group(
         or not command_msg.text.strip()
     ):
         # #1804: a /ctx set sent just before the album lands first. A caption
-        # that is a prompt waits in ``resolve_prompt``, where it can be dropped.
-        await settings_barrier.wait_before(command_msg.chat_id, ordered[0].message_id)
+        # that is a prompt waits in ``resolve_prompt``. /new and /cancel can
+        # drop it from either.
+        if settled_in_line is None:
+            await settings_barrier.wait_before(
+                command_msg.chat_id, ordered[0].message_id
+            )
+        elif (await settled_in_line(command_msg))[0]:
+            return
     # keep in sync with loop.py:build_message_context — same ambient-context
     # fallback ladder: topic-bound → chat_prefs chat-bound → topic-merged default.
     chat_project = _topics_chat_project(cfg, command_msg.chat_id)

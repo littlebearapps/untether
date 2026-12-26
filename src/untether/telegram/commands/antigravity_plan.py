@@ -73,6 +73,7 @@ _OUTDATED_TEXT = (
 )
 _OUTDATED_NEWER = " The newer plan is on the card above: check it, then approve that."
 _OUTDATED_NONE = " Send a message to get a new plan."
+_TOO_LONG_TEXT = "⚠️ This plan was too long to show in full, so it can't be approved."
 _ALREADY_TEXT = f"ℹ️ {_ALREADY_ANSWERED_TOAST}"
 _UNAVAILABLE_TEXT = "⚠️ Untether couldn't start the approved run here — try again."
 _MOVED_TEXT = (
@@ -224,6 +225,9 @@ class AntigravityPlanCommand:
             antigravity_plan.release(owner)
             logger.warning("antigravity.plan.invalid_callback", args_text=ctx.args_text)
             return CommandResult(text="Invalid plan callback", notify=False)
+        if action == "approve" and plan.extra.get("cut"):
+            antigravity_plan.release(owner)
+            return CommandResult(text=_TOO_LONG_TEXT, notify=False)
         if action == "approve" or index is not None:
             enqueue = getattr(ctx.executor, "enqueue_resume", None)
             if enqueue is None:
@@ -328,9 +332,21 @@ class AntigravityPlanCommand:
         plan: antigravity_plan.PendingPlan,
         decision: str,
     ) -> None:
-        """The card shows the decision and loses its buttons."""
-        text = antigravity_plan.plan_card_text(plan, decision)
-        await cls._edit_text(ctx, ref, text)
+        """The card shows the decision and loses its buttons, or what became
+        of it: /new can drop the approved run before or during this edit."""
+        for _ in range(2):
+            gone = plan.status in ("outdated", "superseded")
+            if gone:
+                decision = (
+                    "outdated"
+                    if plan.status == "outdated"
+                    else antigravity_plan.superseded_reason(plan)
+                )
+            await cls._edit_text(
+                ctx, ref, antigravity_plan.plan_card_text(plan, decision)
+            )
+            if gone or plan.status not in ("outdated", "superseded"):
+                return
 
     @staticmethod
     async def _edit_text(ctx: CommandContext, ref: MessageRef, text: str) -> bool:

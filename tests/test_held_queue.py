@@ -1718,3 +1718,59 @@ async def test_a_message_can_be_dropped_while_its_hold_is_decided(drop: str) -> 
             await anyio.sleep(0.05)
     assert ran == ["b"]
     assert s.is_idle() and not s.has_unstarted(TOKEN)
+
+
+@pytest.mark.parametrize("mode", ["capture", "emit"])
+async def test_a_captured_run_sends_the_notice_to_the_real_chat(
+    tmp_path: Path, mode: str
+) -> None:
+    """Its own transport reaches nobody, so nothing sent there tells anyone."""
+    from tests.telegram_fakes import make_cfg
+    from untether.commands import RunRequest
+    from untether.context import RunContext
+    from untether.runners.mock import Return, ScriptRunner
+    from untether.telegram.commands.executor import _TelegramCommandExecutor
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    config_hold.note_change(config_hold.root_of(project), ["hooks.json"], final=False)
+
+    class Runner(ScriptRunner):
+        async def run(self, prompt: str, resume: Any) -> Any:
+            assert config_hold.unannounced() == []  # said before agy starts
+            config_hold.note_change("/later", ["later.json"])
+            async for evt in super().run(prompt, resume):
+                yield evt
+
+    transport = FakeTransport()
+    runner = Runner([Return(answer="ok")], engine="antigravity")
+    runtime = TransportRuntime(
+        router=_make_router(runner),
+        projects=ProjectsConfig(
+            {"p": ProjectConfig(alias="p", path=project, worktrees_dir=Path(".w"))}, "p"
+        ),
+    )
+
+    async def known(*_: Any) -> None:
+        return None
+
+    executor = _TelegramCommandExecutor(
+        exec_cfg=make_cfg(transport, runner).exec_cfg,
+        runtime=runtime,
+        running_tasks={},
+        scheduler=object(),  # type: ignore[arg-type]
+        on_thread_known=known,
+        engine_overrides_resolver=None,
+        chat_id=CHAT,
+        user_msg_id=7,
+        thread_id=None,
+        show_resume_line=True,
+        stateful_mode=False,
+        default_engine_override=None,
+    )
+    request = RunRequest(prompt="hi", context=RunContext(project="p"))
+    await executor.run_one(request, mode=mode)  # type: ignore[arg-type]
+    texts = [c["message"].text for c in transport.send_calls]
+    assert sum("hooks.json" in t for t in texts) == 1
+    # The run's own change: told by a final the chat got, else still owed.
+    assert config_hold.unannounced() == (["/later"] if mode == "capture" else [])

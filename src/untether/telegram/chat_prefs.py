@@ -324,6 +324,11 @@ class ChatPrefsStore(JsonStateStore[_ChatPrefsState]):
         async with self._lock:
             self._reload_for_write_locked()
             chat = self._get_chat_locked(chat_id)
+            old = chat.engine_overrides.get(engine_key) if chat is not None else None
+            if getattr(old, "permission_mode", None) != getattr(
+                normalized, "permission_mode", None
+            ):
+                end_discussion(chat_id, engine=engine_key)
             if normalized is None:
                 if chat is None:
                     return

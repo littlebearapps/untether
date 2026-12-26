@@ -297,6 +297,11 @@ class TopicStateStore(JsonStateStore[_TopicState]):
         async with self._lock:
             self._reload_locked_if_needed()
             thread = self._ensure_thread_locked(chat_id, thread_id)
+            old = thread.engine_overrides.get(engine_key)
+            if getattr(old, "permission_mode", None) != getattr(
+                normalized, "permission_mode", None
+            ):
+                end_discussion(chat_id, thread_id, engine=engine_key)
             if normalized is None:
                 thread.engine_overrides.pop(engine_key, None)
             else:

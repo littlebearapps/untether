@@ -35,7 +35,6 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -69,10 +68,15 @@ _ARRIVING: list[tuple[int, int | None]] = []
 def arrive(chat_id: int, thread_id: int | None) -> Callable[[], None]:
     """A message was accepted whose prompt comes later (a voice note being
     transcribed, an upload being saved). Call the result once it is in line,
-    or won't be."""
-    entry = (chat_id, thread_id)
-    _ARRIVING.append(entry)
-    return partial(_ARRIVING.remove, entry)
+    or won't be (again does nothing)."""
+    entry = [(chat_id, thread_id)]
+    _ARRIVING.extend(entry)
+
+    def placed() -> None:
+        if entry:
+            _ARRIVING.remove(entry.pop())
+
+    return placed
 
 
 def message_waiting(chat_id: int, thread_filter: ThreadFilter | None) -> bool:

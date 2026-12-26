@@ -44,6 +44,8 @@ class ThreadJob:
     received_at: float = field(default_factory=time.monotonic, compare=False)
     # ``resume_token`` then only names the engine.
     fresh: FreshStart | None = field(default=None, compare=False)
+    # False: one message to another conversation than the topic's own (#1829).
+    save_topic: bool = field(default=True, compare=False)
 
 
 @dataclass(slots=True)
@@ -210,6 +212,7 @@ class ThreadScheduler:
         superseded: Callable[[], bool] | None = None,
         received_at: float | None = None,
         fresh: FreshStart | None = None,
+        save_topic: bool = True,
     ) -> None:
         """``superseded`` (#1717): the :meth:`reset_guard` taken when the
         message arrived; ``received_at``: when that was. Default: now."""
@@ -226,6 +229,7 @@ class ThreadScheduler:
                 superseded=superseded or self.reset_guard(chat_id, thread_id),
                 received_at=time.monotonic() if received_at is None else received_at,
                 fresh=fresh,
+                save_topic=save_topic,
             )
         )
 

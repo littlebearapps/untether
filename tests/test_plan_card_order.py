@@ -671,6 +671,101 @@ async def test_1829_a_change_of_project_or_conversation_ends_lets_discuss(
         assert runner.where[-1] == ("side-conv", tmp_path / "side")
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("change", ["mode", "model"])
+async def test_1829_another_permission_mode_ends_lets_discuss(
+    tmp_path: Path, engine: str, change: str
+) -> None:
+    """Else a chat now in Workspace would edit the plan's project."""
+    plan = _side_card(engine)
+    prefs = ChatPrefsStore(resolve_prefs_path(tmp_path / "untether.toml"))
+    await prefs.set_engine_override(
+        CHAT, engine, EngineOverrides(permission_mode="plan")
+    )
+
+    async def script(runner: PlanRunner, transport: FakeTransport):
+        yield _tap(plan, "discuss")
+        await _wait_for(lambda: plan.status == "discuss")
+        other = "claude" if engine == "codex" else "codex"
+        await prefs.set_engine_override(
+            CHAT, other, EngineOverrides(permission_mode="plan")
+        )  # another engine's mode is no reason
+        if change == "mode":
+            yield _msg("/planmode off", 11)
+        else:
+            await prefs.set_engine_override(
+                CHAT, engine, EngineOverrides(permission_mode="plan", model="m")
+            )
+        yield _msg("delete the old files", 12)
+        await _wait_for(lambda: runner.ran)
+
+    runner, _ = await _drive(tmp_path, engine, script, projects=_two_projects(tmp_path))
+    if change == "mode":
+        assert runner.where == [(CONV, tmp_path / "main")]
+        assert runner.modes != ["plan"]
+    else:
+        assert runner.where == [("side-conv", tmp_path / "side")]
+        assert runner.modes == ["plan"]
+
+
+async def test_1829_the_latest_lets_discuss_tap_wins() -> None:
+    first, second = (_register(cid=c, channel=CHAT) for c in ("one", "two"))
+    for plan in (second, first):  # not the order they were posted in
+        assert plan_mod.claim(plan.request_id, CHAT, "t")[0] == "ok"
+        plan_mod.resolve(plan.request_id, "discuss", tapped_by=CHAT)
+    assert plan_mod.reply_plan(CHAT, None, CHAT, None) is first
+    assert plan_mod.reply_plan(CHAT, None, CHAT, None) is None
+
+
+async def test_1829_new_beats_a_lets_discuss_tap_on_its_way() -> None:
+    plan = _side_card("codex")
+    assert plan_mod.claim(plan.request_id, CHAT, "q-1")[0] == "ok"
+    plan_mod.supersede_chat(CHAT, None)
+    executor = _Executor()
+    ctx = _plan_ctx("discuss", plan.request_id, executor=executor, channel=CHAT)
+    ctx.message = MessageRef(CHAT, 900, sender_id=CHAT)
+    await AntigravityPlanCommand().handle(ctx)
+    assert plan_mod.reply_plan(CHAT, None, CHAT, None) is None
+    ((_, card),) = executor.edits
+    assert "No longer current" in card.text
+
+
+@pytest.mark.parametrize("topic", ["side", "main"])
+async def test_1829_a_side_plan_leaves_the_topics_own_session(
+    tmp_path: Path, topic: str
+) -> None:
+    from untether.settings import TelegramTopicsSettings
+    from untether.telegram.topic_state import TopicStateStore, resolve_state_path
+
+    plan = _side_card("codex")
+    plan.thread_id = 7
+    store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    await store.set_context(CHAT, 7, RunContext(project=topic))
+    await store.set_session_resume(CHAT, 7, ResumeToken("codex", "own-conv"))
+
+    async def script(runner: PlanRunner, _t: FakeTransport):
+        for n, reply_to in ((11, 900), (12, None)):
+            yield replace(
+                _msg(f"text {n}", n, reply_to_message_id=reply_to),
+                thread_id=7,
+                chat_type="supergroup",
+                is_forum=True,
+            )
+            await _wait_for(lambda n=n: len(runner.ran) == n - 10)
+
+    runner, _ = await _drive(
+        tmp_path,
+        "codex",
+        script,
+        projects=_two_projects(tmp_path),
+        topics=TelegramTopicsSettings(enabled=True, scope="main"),
+    )
+    assert runner.where[0] == ("side-conv", tmp_path / "side")
+    # In the plan's own project the topic carries on there.
+    own = "own-conv" if topic == "main" else "side-conv"
+    assert runner.where[1] == (own, tmp_path / topic)
+
+
 async def test_1829_another_topics_project_leaves_the_discussion_alone() -> None:
     plan = _side_card("codex")
     plan.thread_id = 7
@@ -717,6 +812,81 @@ async def test_new_stops_an_approve_that_is_still_looking_up_the_folder(
     )
     assert runner.ran == ([] if new else [PROMPTS[engine]])
     assert any("wasn't carried out" in t for t in _texts(transport)) is new
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("when", ["at_once", "recorded", "checks", "never"])
+@pytest.mark.parametrize("slow_edit", [False, True])
+async def test_the_card_says_when_an_approved_run_was_dropped(
+    tmp_path: Path, engine: str, when: str, slow_edit: bool
+) -> None:
+    """Live: Approve, /new in the same second, nothing ran, and the card said
+    "is carrying it out"."""
+    plan = _card(engine)
+    note_review_card_ref(plan.request_id, MessageRef(CHAT, 900))
+
+    class Slow(FakeTransport):
+        async def edit(self, **kw: Any) -> Any:
+            if slow_edit and kw["ref"].message_id == 900:
+                await anyio.sleep(0.05)
+            return await super().edit(**kw)
+
+    async def script(runner: PlanRunner, transport: FakeTransport):
+        if when == "checks":
+            runner.checks = anyio.Event()
+        yield _tap(plan)
+        if when == "recorded":
+            await _wait_for(lambda: plan.status == "approve")
+        elif when == "checks":
+            await _wait_for(lambda: runner.asked)
+        if when != "never":
+            yield _msg("/new", 11)
+            await _wait_for(lambda: any("clear" in t for t in _texts(transport)))
+        await anyio.sleep(0.2)
+
+    runner, transport = await _drive(tmp_path, engine, script, transport=Slow())
+    last = [
+        c["message"].text for c in transport.edit_calls if c["ref"].message_id == 900
+    ][-1]
+    carried_out = "is carrying it out" in last
+    assert carried_out is bool(runner.ran)
+    assert carried_out or "not carried out" in last
+    if when == "never":
+        assert carried_out
+
+
+async def test_a_plan_that_was_cut_cannot_be_approved(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_antigravity_plan import _lines
+
+    _write_plan(home)
+    cards = []
+    for limit in (20, plan_mod.PLAN_BODY_CHARS):
+        monkeypatch.setattr(plan_mod, "PLAN_BODY_CHARS", limit)
+        events, _ = _replay(
+            _lines("context_turn"), options=EngineRunOptions(permission_mode="plan")
+        )
+        done = next(e for e in events if isinstance(e, CompletedEvent))
+        cards.append(done.usage[REVIEW_CARD_KEY])
+    cut, whole = (
+        [b["callback_data"].split(":")[1] for row in card["buttons"] for b in row]
+        for card in cards
+    )
+    assert cut == ["deny", "discuss"] and whole == ["approve", "deny", "discuss"]
+    assert "too long" in cards[0]["text"] and "too long" not in cards[1]["text"]
+
+
+async def test_an_approve_on_a_cut_plan_runs_nothing() -> None:
+    plan = _register()
+    plan.extra["cut"] = True
+    executor = _Executor()
+    result = await AntigravityPlanCommand().handle(
+        _plan_ctx("approve", plan.request_id, executor=executor)
+    )
+    assert result is not None and "too long" in result.text
+    assert executor.enqueued == [] and executor.edits == []
+    assert plan_mod.claim(plan.request_id, 4242, "t")[0] == "ok"  # Deny still works
 
 
 # ── the store ───────────────────────────────────────────────────────────────
@@ -883,12 +1053,40 @@ async def test_codex_warm_followup_retires_the_card_before_it_is_written(
         assert await gate.start_followup(run.state, "beta", command_uuid="f1") == (
             "started"
         )
+        assert plan_mod.claim(plan.request_id, CHAT, "t")[0] == "closed"
         await run.until(_turn_done(2))
         (done,) = [e for e in run.events if _turn_done(2)(e)]
         assert [i["id"] for i in done.usage[RETIRED_CARDS_KEY]] == [plan.request_id]
 
     await _live(fake, body)
-    assert seen == ["closed"]  # no newer plan yet
+    assert seen == ["planning"]  # on hold until its turn starts
+
+
+async def test_a_codex_followup_that_never_starts_gives_the_card_back(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    fake = Fake(tmp_path, followup={"error": "thread is busy"})
+
+    async def body(run: LiveRun) -> None:
+        plan = plan_mod.register(
+            engine="codex",
+            conversation_id=THREAD,
+            name="alpha",
+            channel_id=CHAT,
+            thread_id=None,
+            context=None,
+            cwd=None,
+            originator=None,
+        )
+        assert await gate.start_followup(run.state, "x", command_uuid="f1") == "refused"
+        assert plan_mod.claim(plan.request_id, CHAT, "t")[0] == "ok"
+        plan_mod.release("t")
+        # Not one that /new closed.
+        plan_mod.supersede_chat(CHAT, None)
+        await gate.start_followup(run.state, "y", command_uuid="f2")
+        assert plan_mod.claim(plan.request_id, CHAT, "t")[0] == "superseded"
+
+    await _live(fake, body)
 
 
 async def test_antigravity_warm_followup_retires_the_card_before_it_is_written() -> (

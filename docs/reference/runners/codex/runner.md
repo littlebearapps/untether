@@ -274,7 +274,7 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   Antigravity's card store and `agy_plan:` callback (`utils/antigravity_plan.py`, `engine="codex"`; taps log
   `antigravity.plan.decision decision=approve|deny|discuss engine=codex`). Approve checks the project hasn't moved,
   then queues "Implement the plan." on the same thread in **Ask me** (D2); that run's final starts "📋 Plan (approved)
-  — <title>". Deny runs nothing; Keep planning leaves the card, and the next message (or any reply to the card) plans again on the plan's own thread and project (#1829). A newer plan on the thread
+  — <title>". Deny runs nothing; Keep planning leaves the card, and the next message (or any reply to the card) goes to the plan's own thread and project, in the chat's current mode: it plans again while plan mode is on (#1829). A newer plan on the thread
   retires the older card (`review_card.retired`, #1074); so does any other run on the thread, such as one after
   `/planmode off`, and `/new` in the chat or topic (text `No longer current`, #1474). Any later turn of a live session retires it too, before it's written, and from a
   message's arrival until then the card is on hold; the approved run checks that no turn or newer plan came since the

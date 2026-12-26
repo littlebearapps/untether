@@ -87,8 +87,9 @@ _SIDECAR_SUFFIX = ".metadata.json"
 _MAX_WRITES = 32
 _MAX_PLAN_BYTES = 256 * 1024
 _MAX_SIDECAR_BYTES = 16 * 1024
-# The plan as shown in the final; a long final is split across messages.
-PLAN_BODY_CHARS = 8000
+# The plan as shown in the final; a long final is split across messages. A
+# plan that is cut here can't be approved.
+PLAN_BODY_CHARS = 20_000
 _TRUNCATED_NOTE = "\n\n…\n\n_(plan truncated — ask Antigravity for the rest)_"
 
 PENDING_TTL_S = 24 * 3600.0
@@ -333,14 +334,15 @@ def callback_data(action: str, request_id: str) -> str:
 
 
 def keyboard(
-    request_id: str, *, engine: str = "antigravity"
+    request_id: str, *, engine: str = "antigravity", approve: bool = True
 ) -> list[list[dict[str, str]]]:
+    approve_button = {
+        "text": APPROVE_LABEL,
+        "callback_data": callback_data("approve", request_id),
+    }
     return [
         [
-            {
-                "text": APPROVE_LABEL,
-                "callback_data": callback_data("approve", request_id),
-            },
+            *([approve_button] if approve else []),
             {"text": DENY_LABEL, "callback_data": callback_data("deny", request_id)},
         ],
         [
@@ -351,6 +353,11 @@ def keyboard(
         ],
     ]
 
+
+TOO_LONG_CAPTION = (
+    "This plan is too long to show in full, so it can't be approved here. Deny "
+    "changes nothing. Let's discuss: ask for a shorter plan."
+)
 
 _STATUS_TEXT = {
     "approve": "✅ Plan approved — Antigravity is carrying it out (Workspace).",
@@ -445,12 +452,16 @@ def discuss_toast(engine: str) -> str:
 
 
 def card_text(
-    name: str, decision: str | None = None, *, engine: str = "antigravity"
+    name: str,
+    decision: str | None = None,
+    *,
+    engine: str = "antigravity",
+    cut: bool = False,
 ) -> str:
     text = _text(engine)
     head = f"{text.head} — {name}"
     if decision is None:
-        return f"{head}\n\n{text.caption}"
+        return f"{head}\n\n{TOO_LONG_CAPTION if cut else text.caption}"
     return f"{head}\n\n{text.status.get(decision, decision)}"
 
 
@@ -727,12 +738,14 @@ def supersede_chat(
         )
 
     with _LOCK:
-        for cid in [c for c, p in _APPROVED.items() if here(p)]:
-            _APPROVED.pop(cid)
+        dropped = [p for p in _APPROVED.values() if here(p)]
+        for plan in dropped:  # approved, and its run hasn't started
+            _APPROVED.pop(plan.conversation_id)
+            plan.status = "outdated"
         for plan in _PENDING.values():
             if plan.status == "claimed" and here(plan):
                 plan.extra["outdated"] = "superseded"  # its Approve is on its way
-        return _supersede_locked(here)
+        return [p.request_id for p in dropped] + _supersede_locked(here)
 
 
 def retire(
@@ -741,22 +754,19 @@ def retire(
     """#1074: ``{"id", "text"}`` for each superseded card still showing its
     buttons, for the bridge to edit (``runner.RETIRED_CARDS_KEY``). Each card
     is handed out once; a tap on it retires it too (``mark_retired``).
-    #1474: ``closed`` when no newer plan replaced it."""
+    #1474: ``closed`` when no newer plan replaced it. An approved plan whose
+    run was dropped says so."""
     out: list[dict[str, str]] = []
     with _LOCK:
         for rid in request_ids:
             plan = _PENDING.get(rid)
-            if plan is None or plan.status != "superseded":
+            if plan is None or plan.status not in ("superseded", "outdated"):
                 continue
             if plan.extra.get("retired"):
                 continue
             plan.extra["retired"] = decision  # #1506: a tap's toast matches
-            out.append(
-                {
-                    "id": rid,
-                    "text": plan_card_text(plan, decision),
-                }
-            )
+            shown = "outdated" if plan.status == "outdated" else decision
+            out.append({"id": rid, "text": plan_card_text(plan, shown)})
     return out
 
 
@@ -848,7 +858,13 @@ def resolve(
         plan.status = decision
         plan.claim_owner = None
         plan.extra.pop("prior_status", None)
-        plan.extra["discussed_by"] = tapped_by if decision == "discuss" else None
+        discussed = decision == "discuss"
+        if discussed and plan.extra.get("outdated") == "superseded":
+            # /new (or a turn) came after the tap: nothing left to discuss.
+            plan.status, discussed = "superseded", False
+            plan.extra["moved_on"] = True
+        plan.extra["discussed_by"] = tapped_by if discussed else None
+        plan.extra["discussed_at"] = _now()
         if decision == "approve" and not plan.extra.get("outdated"):
             _APPROVED[plan.conversation_id] = plan
         return plan
@@ -908,7 +924,8 @@ def reply_plan(
     discuss on, once. Its conversation need not be the chat's own.
 
     Any message of that person here uses the tap up, wherever it goes; so does
-    a change of the chat's project or engine (:func:`end_discussion`).
+    a change of the chat's project, engine or permission mode
+    (:func:`end_discussion`).
 
     Only where the prompt goes, like a reply to the plan's final: it runs in
     the chat's own mode and never answers the card."""
@@ -923,8 +940,11 @@ def reply_plan(
                 and (thread_filter is None or thread_filter(plan.thread_id))
             ):
                 plan.extra.pop("discussed_by")
-                if plan.status == "discuss":
-                    found = plan  # the newest wins
+                if plan.status == "discuss" and (
+                    found is None
+                    or plan.extra["discussed_at"] >= found.extra["discussed_at"]
+                ):
+                    found = plan  # the latest tap wins
         if reply_id is not None:
             return next(
                 (p for p in plans if p.extra.get("message_id") == reply_id), None
@@ -932,13 +952,18 @@ def reply_plan(
     return found
 
 
-def end_discussion(channel_id: int | str, thread_id: int | None = None) -> None:
-    """#1829: the chat (``thread_id``: that topic) now has another project or
-    engine, so the next message after Let's discuss is an ordinary one."""
+def end_discussion(
+    channel_id: int | str, thread_id: int | None = None, *, engine: str | None = None
+) -> None:
+    """#1829: the chat (``thread_id``: that topic) now has another project,
+    engine or permission mode (*engine*'s), so the next message after Let's
+    discuss is an ordinary one."""
     with _LOCK:
         for plan in _PENDING.values():
-            if plan.channel_id == channel_id and (
-                thread_id is None or (plan.thread_id or 1) == thread_id
+            if (
+                plan.channel_id == channel_id
+                and (thread_id is None or (plan.thread_id or 1) == thread_id)
+                and engine in (None, plan.engine)
             ):
                 plan.extra.pop("discussed_by", None)
 

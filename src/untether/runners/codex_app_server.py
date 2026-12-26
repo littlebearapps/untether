@@ -3314,7 +3314,27 @@ async def start_followup(
         return "closed"
     if state.turn_open or _expire_stale_start(state):
         return "busy"
-    CodexAppServerRunner._retire_plan_cards(state)  # #1822
+    from ..utils.antigravity_plan import run_starting
+
+    # #1822: no plan card can be approved while this is on its way. They close
+    # when its turn starts; if it never does, they work again.
+    with run_starting(ResumeToken(engine=ENGINE, value=state.thread_id or ""), None):
+        outcome, wait = await _submit_followup(
+            state, peer, text, command_uuid=command_uuid, compact=compact
+        )
+        if outcome in ("started", "unconfirmed") and not wait.started:
+            CodexAppServerRunner._retire_plan_cards(state)
+    return outcome
+
+
+async def _submit_followup(
+    state: AppServerRunState,
+    peer: CodexRpcPeer,
+    text: str,
+    *,
+    command_uuid: str,
+    compact: bool,
+) -> tuple[str, _StartWait]:
     wait = _StartWait(command_uuid=command_uuid, text=text, compact=compact)
 
     def register(rid: int) -> None:
@@ -3345,20 +3365,20 @@ async def start_followup(
         if state.pending_start is wait:
             state.pending_start = None
         logger.info("codex.app_server.followup_unsent", command_uuid=command_uuid)
-        return "unsent"
+        return "unsent", wait
     except CodexRpcWriteTimeout:
         pass  # part of it may have gone out: unconfirmed, below
     with anyio.move_on_after(FOLLOWUP_RESPONSE_S):
         await wait.done.wait()
     if wait.absorbed:
-        return "absorbed"
+        return "absorbed", wait
     if wait.error is not None:
         logger.info(
             "codex.app_server.followup_refused",
             command_uuid=command_uuid,
             reason=wait.error,
         )
-        return "refused"
+        return "refused", wait
     if wait.accepted or wait.turn_id is not None:
         if not wait.accepted:  # its turn started; the answer was lost
             wait.timed_out = True
@@ -3368,7 +3388,7 @@ async def start_followup(
             command_uuid=command_uuid,
             turn_id=wait.turn_id,
         )
-        return "started"
+        return "started", wait
     wait.timed_out = True
     _settle_start(state, wait)
     logger.warning(
@@ -3376,7 +3396,7 @@ async def start_followup(
         command_uuid=command_uuid,
         sent=wait.sent,
     )
-    return "unconfirmed"
+    return "unconfirmed", wait
 
 
 # --- live sessions (#964-3b; ``live_sessions._CodexLive``) --------------------

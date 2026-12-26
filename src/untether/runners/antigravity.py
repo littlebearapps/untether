@@ -4745,13 +4745,17 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             session_id=state.session_id,
             request_id=pending.request_id,
         )
+        # A plan nobody could read in full can't be approved.
+        pending.extra["cut"] = plan.truncated
         state.superseded_cards.extend(pending.extra.get("superseded", ()))
         usage = {
             **usage,
             REVIEW_CARD_KEY: {
                 "id": pending.request_id,
-                "text": antigravity_plan.card_text(plan.name),
-                "buttons": antigravity_plan.keyboard(pending.request_id),
+                "text": antigravity_plan.card_text(plan.name, cut=plan.truncated),
+                "buttons": antigravity_plan.keyboard(
+                    pending.request_id, approve=not plan.truncated
+                ),
             },
         }
         return answer, usage

@@ -2115,8 +2115,12 @@ class MediaGroupBuffer:
             [TelegramIncomingMessage, str, RunContext | None],
             Awaitable[ResolvedMessage | None],
         ],
+        settled_in_line: Callable[
+            [TelegramIncomingMessage], Awaitable[tuple[bool, Any]]
+        ],
     ) -> None:
         self._task_group = task_group
+        self._settled_in_line = settled_in_line
         self._debounce_s = debounce_s
         self._sleep = sleep
         self._cfg = cfg
@@ -2149,11 +2153,17 @@ class MediaGroupBuffer:
         self, key: tuple[int, str], placed: Callable[[], None]
     ) -> None:
         try:
-            await self._flush_when_complete(key)
+            await self._flush_when_complete(key, placed)
         finally:
             placed()
 
-    async def _flush_when_complete(self, key: tuple[int, str]) -> None:
+    async def _flush_when_complete(
+        self, key: tuple[int, str], placed: Callable[[], None]
+    ) -> None:
+        async def run_prompt(*args: Any) -> None:
+            placed()  # it joins the line now: the run may last for hours
+            await self._run_prompt_from_upload(*args)
+
         while True:
             state = self._groups.get(key)
             if state is None:
@@ -2192,9 +2202,10 @@ class MediaGroupBuffer:
                     self._cfg,
                     messages,
                     self._topic_store,
-                    self._run_prompt_from_upload,
+                    run_prompt,
                     self._resolve_prompt_message,
                     chat_prefs=self._chat_prefs,
+                    settled_in_line=self._settled_in_line,
                 )
                 logger.debug(
                     "media_group.flush.ok",
@@ -3239,6 +3250,7 @@ async def run_main_loop(
                 on_session_saved: Callable[[], None] | None = None,
                 superseded: Callable[[], bool] | None = None,
                 on_spawn: Callable[[bool], None] | None = None,
+                save_topic: bool = True,
             ) -> None:
                 """``on_spawn`` (#1568): see ``handle_message``."""
                 # #1717: ``superseded`` — a /new has reached this chat/thread
@@ -3350,7 +3362,7 @@ async def run_main_loop(
                     reply_ref=reply_ref,
                     on_thread_known=wrap_on_thread_known(
                         on_thread_known,
-                        topic_key,
+                        topic_key if save_topic else None,
                         chat_session_key,
                         on_saved=on_session_saved,
                         superseded=superseded,
@@ -3462,6 +3474,7 @@ async def run_main_loop(
                         None,
                         job.progress_ref,
                         superseded=job.superseded,
+                        save_topic=job.save_topic,
                     )
 
             from ..live_followup import inject_live_followup
@@ -4213,6 +4226,7 @@ async def run_main_loop(
                     superseded,
                     msg.received_at,
                     fresh,
+                    save_topic=resolved.context_source != "plan_card",
                 )
                 arrival_order.done(ticket)
 
@@ -4370,6 +4384,9 @@ async def run_main_loop(
                         engine=plan.engine, value=plan.conversation_id
                     ),
                     context=context,
+                    context_source="plan_card"
+                    if context != resolved.context
+                    else resolved.context_source,
                     leaves_chat_context=context != resolved.context,
                 )
 
@@ -4467,12 +4484,16 @@ async def run_main_loop(
                 done = anyio.Event()
                 uploads_in_flight.add(done)
                 placed = arrival_order.arrive(msg.chat_id, msg.thread_id)  # #1822
+                if handler is handle_prompt_upload:
+                    args = (*args, placed)
 
                 async def _run() -> None:
                     try:
                         context = ambient_context
                         if settings_pending:
-                            _, context = await settled_ambient_context(msg)
+                            dropped, context = await settled_in_line(msg)
+                            if dropped:
+                                return
                         await handler(*args, context, state.topic_store)
                     except Exception as exc:  # noqa: BLE001
                         # #1578: one upload must never cancel the main task
@@ -4493,6 +4514,7 @@ async def run_main_loop(
                 msg: TelegramIncomingMessage,
                 caption_text: str,
                 settings_pending: bool,
+                placed: Callable[[], None],
                 ambient_context: RunContext | None,
                 topic_store: TopicStateStore | None,
             ) -> None:
@@ -4518,6 +4540,7 @@ async def run_main_loop(
                     return
                 annotation = f"[uploaded file: {saved.rel_path.as_posix()}]"
                 prompt = _build_upload_prompt(resolved.prompt, annotation)
+                placed()  # it joins the line now: the run may last for hours
                 await run_prompt_from_upload(msg, prompt, resolved)
 
             media_group_buffer = MediaGroupBuffer(
@@ -4533,6 +4556,7 @@ async def run_main_loop(
                 groups=state.media_groups,
                 run_prompt_from_upload=run_prompt_from_upload,
                 resolve_prompt_message=resolve_prompt_message,
+                settled_in_line=lambda msg: settled_in_line(msg),
             )
 
             async def resolve_ambient_context(

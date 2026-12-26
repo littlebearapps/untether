@@ -20,7 +20,7 @@ from untether.runner_bridge import ExecBridgeConfig
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import get_run_options
 from untether.settings import TelegramFilesSettings
-from untether.telegram import settings_barrier
+from untether.telegram import arrival_order, settings_barrier
 from untether.telegram.api_models import File
 from untether.telegram.bridge import TelegramBridgeConfig
 from untether.telegram.chat_prefs import ChatPrefsStore
@@ -229,11 +229,24 @@ async def test_prompt_after_ctx_set_runs_in_the_right_directory(
 
 
 @pytest.mark.parametrize("command", ["/new", "/cancel"])
-@pytest.mark.parametrize("media_group_id", [None, "album"])
+@pytest.mark.parametrize(
+    ("caption", "media_group_id"),
+    [
+        ("read this", None),
+        ("read this", "album"),
+        ("", None),
+        ("", "album"),
+        ("/file put kept", "album"),
+    ],
+)
 async def test_drop_upload_waiting_for_settings(
-    tmp_path: Path, release_ctx: anyio.Event, command: str, media_group_id: str | None
+    tmp_path: Path,
+    release_ctx: anyio.Event,
+    command: str,
+    caption: str,
+    media_group_id: str | None,
 ) -> None:
-    """#1804: cancellation still reaches a caption waiting before the file save."""
+    """#1804: cancellation still reaches an upload waiting before the file save."""
 
     class UploadBot(FakeBot):
         async def get_file(self, file_id: str) -> File:
@@ -255,9 +268,7 @@ async def test_drop_upload_waiting_for_settings(
 
     async def poller(_cfg: TelegramBridgeConfig):
         yield _msg("/ctx set here", 10)
-        yield replace(
-            _msg("read this", 11), document=doc, media_group_id=media_group_id
-        )
+        yield replace(_msg(caption, 11), document=doc, media_group_id=media_group_id)
         await anyio.wait_all_tasks_blocked()
         yield _msg(command, 12)
         await anyio.wait_all_tasks_blocked()
@@ -265,7 +276,7 @@ async def test_drop_upload_waiting_for_settings(
 
     with anyio.fail_after(5):
         await telegram_loop.run_main_loop(cfg, poller)
-    assert not (tmp_path / "incoming" / "hello.txt").exists()
+    assert not list(tmp_path.rglob("hello*.txt"))
     assert not runner.directories
     assert any(
         f"Dropped 1 message sent just before {command}" in call["message"].text
@@ -367,6 +378,7 @@ class ProjectRecordingRunner(MockRunner):
     def __init__(self) -> None:
         super().__init__(engine="codex")
         self.ran: list[tuple[str, str]] = []
+        self.waiting: list[bool] = []  # a plan card in the chat is on hold
 
     async def run(
         self, prompt: str, resume: ResumeToken | None
@@ -374,6 +386,7 @@ class ProjectRecordingRunner(MockRunner):
         cwd = get_run_base_dir()
         assert cwd is not None
         self.ran.append((prompt.rsplit("\n", 1)[-1], cwd.name))
+        self.waiting.append(arrival_order.message_waiting(CHAT, None))
         token = ResumeToken(engine=self.engine, value="conv-1")
         yield StartedEvent(engine=self.engine, resume=token, title="t")
         yield CompletedEvent(engine=self.engine, resume=token, ok=True, answer="ok")
@@ -453,6 +466,8 @@ async def test_1804_an_upload_after_ctx_set_goes_to_the_new_project(
     upload = replace(_msg("read this", 11), document=DOC, media_group_id=group)
     runner = await _ctx_then(tmp_path, monkeypatch, [_msg("/ctx set beta", 10), upload])
     assert [folder for _, folder in runner.ran] == ["beta"]
+    # Its run can go on for hours: it has its place, so it holds no plan card.
+    assert runner.waiting == [False]
     assert list((tmp_path / "beta").rglob("hello*.txt"))
     assert not list((tmp_path / "alpha").rglob("hello*.txt"))
 
