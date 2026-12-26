@@ -97,8 +97,9 @@ def root_of(cwd: Path) -> str:
     return os.path.realpath(antigravity_scan.find_project_root(cwd))
 
 
-def note_change(root: str, paths: list[str]) -> None:
-    """``paths``: what changed; empty when the re-scan couldn't tell."""
+def note_change(root: str, paths: list[str], *, final: bool = True) -> None:
+    """``paths``: what changed; empty when the re-scan couldn't tell.
+    ``final``: whether the run can still say so (a cancelled one can't)."""
     change = _CHANGES.get(root)
     if change is None or (
         # What nobody has been told yet stays on the record (#1803).
@@ -109,13 +110,19 @@ def note_change(root: str, paths: list[str]) -> None:
     change.paths.update(paths)
     change.unchecked |= not paths
     change.found_at = time.monotonic()
-    change.untold.add(_RUN.get())
+    if final:
+        change.untold.add(_RUN.get())
+    else:
+        change.unseen = True
     change.chats.add(get_run_channel_id())
     change.told_at = math.inf
 
 
-def pending() -> bool:
-    return bool(_CHANGES)
+def pending(received_at: float | None = None) -> bool:
+    """A change is on record (that a message received then is held for)."""
+    if received_at is None:
+        return bool(_CHANGES)
+    return any(change.told_at >= received_at for change in _CHANGES.values())
 
 
 def owed() -> bool:

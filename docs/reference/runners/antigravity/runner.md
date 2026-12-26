@@ -647,8 +647,9 @@ for this, as a tripwire and not a sandbox:
   `/cancel` is checked too. When no answer said so (the run was cancelled, or its final never reached the chat) and no
   queued message's card does, one message names the files: `⚠️ agy's config changed during a run (…), and no answer
   said so.` If that can't be sent, it's still owed: the next message in the session is held once with a card, and a run
-  the queue can't hold (a cron or webhook, another chat's, or the first after `/new`) tries the message again right
-  before agy starts, then starts either way. Each change is told once: a message sent within that second gets the held
+  nobody can release (a cron or webhook) tries the message again right before agy starts, then starts either way. A
+  prompt that starts a new conversation, also right after `/new`, is held in the same way, and it first waits up to
+  30 seconds for the check of a run that has just been cancelled in that project. Each change is told once: a message sent within that second gets the held
   card instead of the notice, and one that arrived before the notice was delivered is
   held with a short card that points to it; a message sent after the notice runs. Only a message known to be in the chat counts (not an edit that a newer
   one replaced); a held card that can't be edited is sent as a new message, and every new message tries again. It works the same with live sessions on or off, and when nothing changed a queued

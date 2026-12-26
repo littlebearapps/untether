@@ -843,6 +843,15 @@ async def test_the_hold_toast_names_the_engine() -> None:
     assert toast == "Codex is still working on your last message"
 
 
+async def test_a_card_names_a_newer_plan_only_once_there_is_one() -> None:
+    old = _card("codex")
+    plan_mod.turn_started(CONV)
+    assert plan_mod.claim(old.request_id, CHAT, "t")[0] == "closed"
+    old = _card("codex")
+    _card("codex", "beta")
+    assert plan_mod.claim(old.request_id, CHAT, "t")[0] == "superseded"
+
+
 # ── the runners ─────────────────────────────────────────────────────────────
 
 
@@ -879,7 +888,7 @@ async def test_codex_warm_followup_retires_the_card_before_it_is_written(
         assert [i["id"] for i in done.usage[RETIRED_CARDS_KEY]] == [plan.request_id]
 
     await _live(fake, body)
-    assert seen == ["superseded"]
+    assert seen == ["closed"]  # no newer plan yet
 
 
 async def test_antigravity_warm_followup_retires_the_card_before_it_is_written() -> (
@@ -899,7 +908,7 @@ async def test_antigravity_warm_followup_retires_the_card_before_it_is_written()
     state.warm, state.session_id = True, CONV
     state.warm_proc = SimpleNamespace(stdin=Stdin(), returncode=None)
     assert await runner.send_followup(state, "beta", command_uuid="u") == "written"
-    assert seen == ["superseded"]
+    assert seen == ["closed"]  # no newer plan yet
     assert state.superseded_cards == [old.request_id]
 
 

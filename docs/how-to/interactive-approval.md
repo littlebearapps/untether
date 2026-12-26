@@ -234,7 +234,7 @@ Good to know:
   footer) and Codex starts carrying it out with no tap.
 - A newer plan replaces the older card, which loses its buttons. If Codex answers without a plan, there's no card.
 - A card you leave unanswered also loses its buttons when you send a message after `/planmode off`, or send `/new`.
-  It then says `No longer current — nothing was changed.`
+  It then says `No longer current — it can't be approved any more.`
 - Cron and webhook runs in Plan first post the plan and change nothing, with a 🔒 footer. Set
   `permission_mode = "auto"` on a cron that should make the change.
 - If the thread is still in plan mode when it shouldn't be (after a restart, say), you get one

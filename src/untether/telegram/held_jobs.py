@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from ..live_followup import CwdFor
+    from ..runner_bridge import RunningTask, RunningTasks
     from .bridge import TelegramBridgeConfig
     from .types import TelegramCallbackQuery
 
@@ -35,6 +36,42 @@ RUN_HELD_CALLBACK_PREFIX = "untether:run_held:"
 RUN_HELD_TOAST = "Starting the held messages"
 # How long a message just taken off the queue may need to show its held card.
 HELD_CARD_GRACE_S = 1.0
+
+
+# How long a cancelled run may take to stop and be checked for a change.
+ENDING_RUN_WAIT_S = 30.0
+
+
+def _ending_runs(running_tasks: RunningTasks | None) -> list[RunningTask]:
+    """Cancelled agy runs whose config check is still to come."""
+    from ..runner_bridge import running_task_is_live_idle
+
+    ending = []
+    for task in list((running_tasks or {}).values()):
+        if (
+            task.engine != "antigravity"
+            or not task.cancel_requested.is_set()
+            or task.done.is_set()
+            or running_task_is_live_idle(task)  # checked at its turn's end
+        ):
+            continue
+        stream = getattr(task.edits, "stream", None)
+        state = getattr(stream, "engine_state", None)
+        if getattr(state, "effective_mode", None) not in ("full", "ask"):
+            ending.append(task)
+    return ending
+
+
+def may_hold(running_tasks: RunningTasks | None, received_at: float) -> bool:
+    """Whether a config change that a message received then hasn't been told
+    about is on record, or could still be found."""
+    return config_hold.pending(received_at) or bool(_ending_runs(running_tasks))
+
+
+async def ending_runs_checked(running_tasks: RunningTasks | None) -> None:
+    with anyio.move_on_after(ENDING_RUN_WAIT_S):
+        for task in _ending_runs(running_tasks):
+            await task.done.wait()
 
 
 async def hold_for_job(job: ThreadJob, *, cwd_for: CwdFor) -> JobHold | None:
@@ -83,10 +120,17 @@ async def announce_changes(
 
 
 async def announce_before_run(
-    transport: Transport, cwd: Path | None, *, chat_id: int, thread_id: int | None
+    transport: Transport,
+    cwd: Path | None,
+    *,
+    chat_id: int,
+    thread_id: int | None,
+    running_tasks: RunningTasks | None = None,
 ) -> None:
-    """The same just before agy loads the change, for a run the queue doesn't
-    hold: a trigger's, another chat's, or the first after ``/new``."""
+    """The same just before agy loads the change, for a run nobody is there to
+    release: a trigger's, say."""
+    if cwd is not None:
+        await ending_runs_checked(running_tasks)
     if cwd is None or not config_hold.owed():
         return
     root = await anyio.to_thread.run_sync(config_hold.root_of, cwd)

@@ -55,7 +55,7 @@ _EXPIRED_TEXT = (
     "to keep planning, then approve the new plan."
 )
 _SUPERSEDED_TEXT = "ℹ️ A newer plan replaced this one — use the latest card."
-_CLOSED_TEXT = "ℹ️ This plan is no longer current — nothing was changed."
+_CLOSED_TEXT = "ℹ️ This plan is no longer current, so nothing was approved."
 _PLANNING_TEXT = {
     "antigravity": (
         "ℹ️ Antigravity is still working on your last message, so this plan is on "

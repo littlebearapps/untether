@@ -356,7 +356,11 @@ async def _run_engine(
             from ..held_jobs import announce_before_run
 
             await announce_before_run(
-                exec_cfg.transport, cwd, chat_id=chat_id, thread_id=thread_id
+                exec_cfg.transport,
+                cwd,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                running_tasks=running_tasks,
             )
         run_base_token = set_run_base_dir(cwd)
         run_channel_token = set_run_channel_id(chat_id)

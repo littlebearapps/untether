@@ -602,7 +602,7 @@ def test_1299_a_failed_turn_that_touched_the_plan_closes_the_old_card(
         )
     ((rid, text),) = retired_cards(_completed(events).usage)
     assert rid == old.request_id
-    assert text.endswith("ℹ️ No longer current — nothing was changed.")
+    assert text.endswith("ℹ️ No longer current — it can't be approved any more.")
 
 
 def test_1299_a_cancelled_turn_that_touched_the_plan_closes_the_old_card(

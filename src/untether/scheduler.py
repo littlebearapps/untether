@@ -18,6 +18,18 @@ logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
+class FreshStart:
+    """#1839: a message that starts a new conversation, queued only so that it
+    can be held. ``key``: its queue (it has no session yet); ``start`` takes
+    over from there, with the job's card."""
+
+    key: str
+    start: Callable[[MessageRef | None], None]
+    # Set once the hold can be decided.
+    ready: anyio.Event | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ThreadJob:
     chat_id: ChannelId
     user_msg_id: MessageId
@@ -32,6 +44,8 @@ class ThreadJob:
     superseded: Callable[[], bool] | None = field(default=None, compare=False)
     # When Untether received the message (``time.monotonic()``).
     received_at: float = field(default_factory=time.monotonic, compare=False)
+    # ``resume_token`` then only names the engine.
+    fresh: FreshStart | None = field(default=None, compare=False)
 
 
 @dataclass(slots=True)
@@ -134,13 +148,20 @@ class ThreadScheduler:
     def thread_key(token: ResumeToken) -> str:
         return f"{token.engine}:{token.value}"
 
+    @classmethod
+    def _key(cls, job: ThreadJob) -> str:
+        return job.fresh.key if job.fresh else cls.thread_key(job.resume_token)
+
+    def is_waiting(self, key: str) -> bool:
+        """A job of this queue hasn't started."""
+        return bool(self._pending_by_thread.get(key)) or bool(self._unstarted.get(key))
+
     def has_unstarted(self, token: ResumeToken) -> bool:
         """#1164: a job for ``token``'s session is queued or taken but not
         yet running. A later follow-up must queue behind it, not steer into
         the current run ahead of it. Derived from the queue itself, so it
         can't stick."""
-        key = self.thread_key(token)
-        return bool(self._pending_by_thread.get(key)) or bool(self._unstarted.get(key))
+        return self.is_waiting(self.thread_key(token))
 
     def is_idle(self) -> bool:
         """No session's worker is running or about to run a job. A finite
@@ -163,7 +184,7 @@ class ThreadScheduler:
         self._task_group.start_soon(self._clear_busy, key, done)
 
     async def enqueue(self, job: ThreadJob) -> None:
-        key = self.thread_key(job.resume_token)
+        key = self._key(job)
         async with self._lock:
             queue = self._pending_by_thread.get(key)
             if queue is None:
@@ -190,6 +211,7 @@ class ThreadScheduler:
         progress_ref: MessageRef | None = None,
         superseded: Callable[[], bool] | None = None,
         received_at: float | None = None,
+        fresh: FreshStart | None = None,
     ) -> None:
         """``superseded`` (#1717): the :meth:`reset_guard` taken when the
         message arrived; ``received_at``: when that was. Default: now."""
@@ -205,6 +227,7 @@ class ThreadScheduler:
                 progress_ref=progress_ref,
                 superseded=superseded or self.reset_guard(chat_id, thread_id),
                 received_at=time.monotonic() if received_at is None else received_at,
+                fresh=fresh,
             )
         )
 
@@ -299,7 +322,7 @@ class ThreadScheduler:
             # #1082: the worker sees it gone and never runs it.
             self._held.discard(progress_key)
             return job
-        thread_key = self.thread_key(job.resume_token)
+        thread_key = self._key(job)
         queue = self._pending_by_thread.get(thread_key)
         if queue is None:
             return None
@@ -320,7 +343,10 @@ class ThreadScheduler:
     async def _start(self, key: str, job: ThreadJob) -> None:
         """#1822: "not started yet" ends in the same step as the run begins."""
         self._mark_unstarted(key, -1)
-        await self._run_job(job)
+        if job.fresh is not None:
+            job.fresh.start(job.progress_ref)
+        else:
+            await self._run_job(job)
 
     async def _run_job_with_live_pump(self, key: str, job: ThreadJob) -> None:
         """Run ``job``; meanwhile offer the thread's next queued jobs to the
@@ -394,8 +420,10 @@ class ThreadScheduler:
         injected = False
         try:
             # #1717: a job /new superseded goes to ``run_job``, which drops it.
-            injected = not (job.superseded and job.superseded()) and await inject(
-                job, cancel=token
+            injected = (
+                job.fresh is None
+                and not (job.superseded and job.superseded())
+                and await inject(job, cancel=token)
             )
         except Exception:  # noqa: BLE001 — fall back to resume
             logger.warning("scheduler.inject_failed", key=key, exc_info=True)
@@ -538,7 +566,7 @@ class ThreadScheduler:
             job = self._queued_by_progress.get((chat_id, progress_msg_id))
             if job is None:
                 return False
-            key = self.thread_key(job.resume_token)
+            key = self._key(job)
             self._go_ahead[key] = max(since, self._go_ahead.get(key, since))
             if key in self._active_threads:
                 return True  # a newer message already restarted it
@@ -561,6 +589,8 @@ class ThreadScheduler:
                     if job.progress_ref is not None:
                         self._held.add((job.chat_id, job.progress_ref.message_id))
                     self._mark_unstarted(key, 1)
+                if job.fresh is not None:
+                    done = job.fresh.ready
 
                 run = False
                 try:

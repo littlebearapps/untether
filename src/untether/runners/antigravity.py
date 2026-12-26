@@ -1925,10 +1925,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # Cancelled mid-turn: no final to carry a ⚠️ row, but a
                 # queued message still runs next.
                 with anyio.CancelScope(shield=True):
-                    await self._rescan(precheck, decision)
+                    await self._rescan(precheck, decision, final=False)
 
     async def _rescan(
-        self, pre: _RunPrecheck, decision: ModeDecision
+        self, pre: _RunPrecheck, decision: ModeDecision, *, final: bool = True
     ) -> list[UntetherEvent]:
         """The planted-config re-scan after a turn: its ⚠️ rows. A change to
         agy's own set in Workspace or Plan first also holds the queued
@@ -1959,7 +1959,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 root = await anyio.to_thread.run_sync(
                     config_hold.root_of, pre.cwd, abandon_on_cancel=True
                 )
-            config_hold.note_change(root, pre.agy_changed)
+            config_hold.note_change(root, pre.agy_changed, final=final)
         return rows
 
     def _warm_eligibility(

@@ -365,7 +365,7 @@ _STATUS_TEXT = {
     # #1074: a newer plan turn on the conversation replaced this card.
     "superseded": "ℹ️ Replaced by a newer plan — use the latest card.",
     # #1474: a run without plan mode, or /new, moved on from this plan.
-    "closed": "ℹ️ No longer current — nothing was changed.",
+    "closed": "ℹ️ No longer current — it can't be approved any more.",
     # #1822: the conversation moved on before the approved run could start.
     "outdated": "⚠️ Approved, but not carried out — nothing was changed.",
 }
@@ -651,7 +651,10 @@ def turn_started(conversation_id: str, *, hold: bool = False) -> list[str]:
         if hold:
             _PLANNING.add(conversation_id)
             return []
-        return _supersede_locked(lambda p: p.conversation_id == conversation_id)
+        retired = _supersede_locked(lambda p: p.conversation_id == conversation_id)
+        for rid in retired:
+            _PENDING[rid].extra["moved_on"] = True  # no newer plan yet
+        return retired
 
 
 @contextlib.contextmanager
@@ -758,9 +761,10 @@ def retire(
 
 
 def superseded_reason(plan: PendingPlan) -> str:
-    """#1506: ``closed`` for a card ``/new`` (or a non-plan run) closed,
-    else ``superseded`` (a newer plan replaced it)."""
-    return "closed" if plan.extra.get("retired") == "closed" else "superseded"
+    """#1506: ``closed`` for a card ``/new`` (or a non-plan run, also while it
+    still runs) closed, else ``superseded`` (a newer plan replaced it)."""
+    retired = plan.extra.get("retired", "closed" if "moved_on" in plan.extra else None)
+    return "closed" if retired == "closed" else "superseded"
 
 
 def mark_retired(request_id: str) -> None:

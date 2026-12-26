@@ -53,6 +53,11 @@ class SpyRunner(AntigravityRunner):
     """Records which prompts started an agy process."""
 
     starts: ClassVar[list[str]] = []
+    check_s: ClassVar[float] = 0.0  # the check after a run takes this long
+
+    async def _rescan(self, *args: Any, **kwargs: Any) -> Any:
+        await anyio.sleep(self.check_s)
+        return await AntigravityRunner._rescan(self, *args, **kwargs)
 
     async def run_impl(
         self, prompt: str, resume: ResumeToken | None
@@ -405,7 +410,7 @@ async def test_a_message_sent_while_the_notice_goes_out(
     chat: Any, monkeypatch: pytest.MonkeyPatch, new: bool, arrives: bool
 ) -> None:
     """agy starts only once the change has been named, and the files are listed
-    once. The message waits for someone; a run after /new can't be held."""
+    once. The message waits for someone, after /new too."""
     send = chat.transport.send
     sending, go = anyio.Event(), anyio.Event()
     tries: list[bool] = []
@@ -431,14 +436,11 @@ async def test_a_message_sent_while_the_notice_goes_out(
             await anyio.sleep(0.05)
         yield chat.msg("TWO", 13)
         await anyio.sleep(0.3)
-        assert chat.starts == ["ONE"] or new
+        assert chat.starts == ["ONE"]
         assert "TWO" not in json.dumps(
             json.loads(chat.record.read_text()).get("stdin", "")
         )
         go.set()
-        if new:
-            await chat.until(lambda: "TWO" in chat.starts)
-            return
         await chat.held()  # sent before anyone could read the notice
         (card,) = chat.held_cards()
         assert (".agents/hooks.json" in card["message"].text) is not arrives
@@ -452,11 +454,10 @@ async def test_a_message_sent_while_the_notice_goes_out(
     await chat.drive(
         script, mode="workspace", warm=chat.warm, queue_two=False, settle_s=0.1
     )
-    assert len(chat.held_cards()) == (0 if new else 1)
-    # The files are named once: by the notice, or a second try after /new, or
-    # by the held card.
-    assert len(_notices(chat.transport)) == (1 if arrives or new else 0)
-    assert len(tries) == (2 if new and not arrives else 1)
+    assert len(chat.held_cards()) == 1
+    # The files are listed once: by the notice, or by the held card.
+    assert len(_notices(chat.transport)) == (1 if arrives else 0)
+    assert len(tries) == 1
 
 
 async def test_the_notices_delivery_decides_which_messages_are_held() -> None:
@@ -541,6 +542,129 @@ async def test_a_change_found_while_the_notice_goes_out_is_still_owed() -> None:
     config_hold.run_ended(run)
     settle(True)
     assert config_hold.unannounced() == ["/p"]
+
+
+@pytest.fixture
+def slow_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As live: the cancelled run is still stopping when the prompt comes."""
+    monkeypatch.setattr(SpyRunner, "check_s", 0.5)
+
+
+@pytest.mark.parametrize("after_s", [0.0, 0.3, 0.7])
+@pytest.mark.parametrize("release", ["run_anyway", "message", "cancel", "/new"])
+async def test_a_prompt_right_after_new_waits_for_the_config_check(
+    chat: Any, slow_check: None, after_s: float, release: str
+) -> None:
+    """Live, 2 of 2: the new conversation's agy started 4 s before the change
+    was named. It has no session, so the queue never saw it."""
+
+    async def script():
+        chat.plant()
+        yield chat.msg("/new", 11)
+        await anyio.sleep(after_s)
+        yield chat.msg("TWO", 12)
+        await chat.held()
+        (card,) = chat.held_cards()
+        assert ".agents/hooks.json" in card["message"].text
+        if release == "run_anyway":
+            yield chat.tap_run(card)
+        elif release == "message":
+            yield chat.msg("THREE", 13)
+        elif release == "cancel":
+            yield chat.tap(card["ref"], "untether:cancel")
+        else:
+            yield chat.msg("/new", 13)
+        if release in ("run_anyway", "message"):
+            await chat.until(lambda: "TWO" in chat.starts)
+        else:
+            await anyio.sleep(0.3)
+            assert chat.starts == ["ONE"]
+            yield chat.msg("THREE", 14)  # it has seen the card
+            await chat.until(lambda: "THREE" in chat.starts)
+
+    await chat.drive(script, mode="workspace", warm=chat.warm, queue_two=False)
+    assert len(chat.held_cards()) == 1  # once
+    assert _notices(chat.transport) == []  # the card said it
+    dropped = release in ("cancel", "/new")
+    assert chat.starts[:2] == ["ONE", "THREE" if dropped else "TWO"]
+    if release == "message":  # in order, and never beside the first
+        seen = chat.record.read_text()
+        assert chat.starts == ["ONE", "TWO", "THREE"] or "THREE" in seen
+
+
+@pytest.mark.parametrize("mode", ["workspace", "plan", "full"])
+async def test_a_prompt_right_after_new_starts_by_itself_with_no_change(
+    chat: Any, slow_check: None, mode: str
+) -> None:
+    async def script():
+        if mode == "full":  # never holds, whatever changed
+            chat.plant()
+        yield chat.msg("/new", 11)
+        yield chat.msg("TWO", 12)
+        await chat.until(lambda: "TWO" in chat.starts)
+
+    await chat.drive(script, mode=mode, warm=chat.warm, queue_two=False, settle_s=0.1)
+    assert chat.held_cards() == [] and _notices(chat.transport) == []
+
+
+async def test_after_the_notice_a_new_conversation_starts_at_once(chat: Any) -> None:
+    """No detour through the queue for a change that has been told."""
+
+    async def script():
+        chat.plant()
+        yield chat.msg("/new", 11)
+        await chat.until(lambda: _notices(chat.transport))
+        await anyio.sleep(0.05)
+        yield chat.msg("TWO", 12)
+        await chat.until(lambda: "TWO" in chat.starts)
+
+    await chat.drive(
+        script, mode="workspace", warm=chat.warm, queue_two=False, settle_s=0.1
+    )
+    assert chat.held_cards() == []
+    assert not any("queued" in t for t in _all_texts(chat.transport))
+
+
+async def test_a_trigger_waits_for_a_cancelled_runs_check() -> None:
+    from types import SimpleNamespace
+
+    from untether.runner_bridge import RunningTask
+
+    task = RunningTask(engine="antigravity")
+    other = RunningTask(engine="antigravity")  # working, not cancelled
+    full = RunningTask(engine="antigravity")
+    full.cancel_requested.set()
+    state = SimpleNamespace(effective_mode="full")
+    full.edits = SimpleNamespace(stream=SimpleNamespace(engine_state=state))  # type: ignore[assignment]
+    tasks = {MessageRef(1, n): t for n, t in enumerate((task, other, full))}
+    with anyio.fail_after(1):
+        await held_jobs.ending_runs_checked(tasks)
+    task.cancel_requested.set()
+    waited = False
+
+    async def wait() -> None:
+        nonlocal waited
+        await held_jobs.ending_runs_checked(tasks)
+        waited = True
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(wait)
+        await anyio.sleep(0.05)
+        assert not waited
+        task.done.set()
+    assert waited
+
+
+async def test_a_run_that_never_stops_does_not_hold_for_ever(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from untether.runner_bridge import RunningTask
+
+    monkeypatch.setattr(held_jobs, "ENDING_RUN_WAIT_S", 0.05)
+    stuck = RunningTask(engine="antigravity")
+    stuck.cancel_requested.set()
+    with anyio.fail_after(1):
+        await held_jobs.ending_runs_checked({MessageRef(1, 1): stuck})
 
 
 @pytest.mark.parametrize("told", [False, True])

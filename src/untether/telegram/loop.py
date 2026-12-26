@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shlex
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -35,7 +36,7 @@ from ..logging import get_logger
 from ..model import EngineId, ResumeToken
 from ..progress import ProgressTracker
 from ..runners.run_options import EngineRunOptions, claude_tap_waits_for
-from ..scheduler import ThreadJob, ThreadScheduler
+from ..scheduler import FreshStart, ThreadJob, ThreadScheduler
 from ..settings import TelegramTransportSettings
 from ..transport import MessageRef, RenderedMessage, SendOptions, message_kind
 from ..transport_runtime import ResolvedMessage
@@ -3881,6 +3882,12 @@ async def run_main_loop(
                 chat_session_store=state.chat_session_store,
             )
 
+            async def _set_when_checked(ready: anyio.Event) -> None:
+                try:
+                    await held_jobs.ending_runs_checked(state.running_tasks)
+                finally:
+                    ready.set()
+
             async def dispatch_prompt_run(
                 *,
                 route: first_start.Route | None = None,
@@ -3913,7 +3920,11 @@ async def run_main_loop(
                 reply_id: int | None,
                 steerable: bool = False,
                 followup_override: str | None = None,
+                released_card: MessageRef | None = None,
+                released: Callable[[], bool] | None = None,
             ) -> None:
+                """``released`` (#1839): the message comes back from its hold
+                (``FreshStart``) with its card; this is its ``superseded``."""
                 # #1164: everything from here until the prompt has its place
                 # (queued, waiting on the first start, steered or started)
                 # awaits — the steer notice and the queued card are Telegram
@@ -3922,7 +3933,22 @@ async def run_main_loop(
                 user_msg_id = msg.message_id
                 # #1717: before the first await, so a /new that lands while
                 # this is on its way to the queue still drops it.
-                superseded = scheduler.reset_guard(chat_id, msg.thread_id)
+                superseded = released or scheduler.reset_guard(chat_id, msg.thread_id)
+
+                async def say_dropped(command: str) -> None:
+                    if released_card is None:
+                        text = dropped_notice(1, command=command)
+                        await make_reply(cfg, msg)(text=text)
+                        return
+                    await _close_dropped_card(
+                        cfg,
+                        chat_id=chat_id,
+                        user_msg_id=user_msg_id,
+                        thread_id=msg.thread_id,
+                        progress_ref=released_card,
+                        command=command,
+                    )
+
                 dropped_in_line = await arrival_order.wait_turn(ticket)
                 if ticket is not None:
                     # #1265: a settings command sent just before this prompt
@@ -3942,10 +3968,32 @@ async def run_main_loop(
                 if dropped_in_line is not None:
                     # /cancel or /new while it waited behind an earlier
                     # prompt: no queued card or first-start wait had it yet.
-                    await make_reply(cfg, msg)(
-                        text=dropped_notice(1, command=dropped_in_line)
-                    )
+                    await say_dropped(dropped_in_line)
                     return
+
+                def start_released(card: MessageRef | None) -> None:
+                    """Its hold is over (in the order the messages came): on
+                    from here, with whatever conversation there is by now."""
+                    tg.start_soon(
+                        partial(
+                            dispatch_prompt_run,
+                            ticket=arrival_order.take(
+                                _arrival_scope(msg, chat_session_key, topic_key)
+                            ),
+                            # Whoever released it has been told.
+                            msg=replace(msg, received_at=time.monotonic()),
+                            prompt_text=original_prompt,
+                            resolved=resolved,
+                            topic_key=topic_key,
+                            chat_session_key=chat_session_key,
+                            reply_ref=reply_ref,
+                            reply_id=reply_id,
+                            released_card=card,
+                            released=superseded,
+                        )
+                    )
+
+                original_prompt = prompt_text
                 context = resolved.context
                 reply_quote_text = msg.reply_quote_text
                 reply_reference_text = (
@@ -4030,9 +4078,7 @@ async def run_main_loop(
                                 dropped=1,
                                 in_flight=True,
                             )
-                            await make_reply(cfg, msg)(
-                                text=dropped_notice(1, command=dropped_by)
-                            )
+                            await say_dropped(dropped_by)
                             return
                         break
                     logger.info(
@@ -4048,9 +4094,7 @@ async def run_main_loop(
                         first.waiting -= 1
                     if first.dropped_by is not None:
                         # /cancel or /new stopped the run it waited for.
-                        await make_reply(cfg, msg)(
-                            text=dropped_notice(1, command=first.dropped_by)
-                        )
+                        await say_dropped(first.dropped_by)
                         return
                     resume_token = first.resume
                     if resume_token is None:
@@ -4063,14 +4107,29 @@ async def run_main_loop(
                         )
                 if ticket is not None and ticket.dropped_by is not None:
                     # #1727: /cancel while it was on its way here.
-                    await make_reply(cfg, msg)(
-                        text=dropped_notice(1, command=ticket.dropped_by)
-                    )
+                    await say_dropped(ticket.dropped_by)
                     return
                 # Past the wait: the scheduler / a registered first start
                 # covers this message from here.
                 first_start.close_route(route)
-                if resume_token is None:
+                fresh: FreshStart | None = None
+                if (
+                    resume_token is None
+                    and engine_resolution.engine == "antigravity"
+                    and released is None
+                ):
+                    # #1839: a new conversation is held for a changed config
+                    # too, and so are the messages after it.
+                    scope = _arrival_scope(msg, chat_session_key, topic_key)
+                    fresh_key = f"fresh:antigravity:{scope}"
+                    if scheduler.is_waiting(fresh_key) or held_jobs.may_hold(
+                        state.running_tasks, msg.received_at
+                    ):
+                        fresh = FreshStart(
+                            fresh_key, start_released, ready=anyio.Event()
+                        )
+                        tg.start_soon(_set_when_checked, fresh.ready)
+                if resume_token is None and fresh is None:
                     if start_key is None:
                         arrival_order.done(ticket)
                         await run_job(
@@ -4084,6 +4143,7 @@ async def run_main_loop(
                             reply_ref,
                             scheduler.note_thread_known,
                             engine_override,
+                            released_card,
                             superseded=superseded,
                         )
                         return
@@ -4116,13 +4176,16 @@ async def run_main_loop(
                             reply_ref,
                             note_first_known,
                             engine_override,
+                            released_card,
                             on_session_saved=settle,
                             superseded=superseded,
                         )
                     finally:
                         settle()
                     return
-                progress_ref = await _send_queued_progress(
+                if resume_token is None:
+                    resume_token = ResumeToken(engine="antigravity", value="")
+                progress_ref = released_card or await _send_queued_progress(
                     cfg,
                     chat_id=chat_id,
                     user_msg_id=user_msg_id,
@@ -4153,6 +4216,7 @@ async def run_main_loop(
                     progress_ref,
                     superseded,
                     msg.received_at,
+                    fresh,
                 )
                 arrival_order.done(ticket)
 
