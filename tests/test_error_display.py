@@ -6,6 +6,9 @@ voice.py (#200), dispatch.py (#201), and auth.py (#199).
 
 from __future__ import annotations
 
+import random
+import string
+
 import pytest
 
 from untether.utils.error_display import user_safe_error
@@ -180,3 +183,124 @@ def test_1816_masking_long_markup_is_linear(unit: str) -> None:
     started = time.monotonic()
     redact_marked_up_secrets(unit * 20000)
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "gsk_" + "a1B2c3D4" * 4,
+        "AKIA" + "ABCD1234" * 2,
+        "123456789:" + "a1B2c3D" * 5,
+        "npm_" + "a1B2c3D4" * 5,
+    ],
+)
+@pytest.mark.parametrize("after", ["\\_old", "\u200b_x", "`_x", ""])
+def test_1816_a_first_mask_is_never_undone(secret: str, after: str) -> None:
+    """Without its markup the word after a key joined it, and nothing matched."""
+    from untether.utils.error_display import redact_marked_up_secrets
+
+    shown = redact_marked_up_secrets(f"rotate {secret}{after} today")
+    assert secret[4:14] not in shown and "[secret]" in shown
+    assert shown.startswith("rotate ") and shown.endswith(" today")
+
+
+class _SecretsInMarkup:
+    """Fake secrets of each kind, with random markup, escapes and invisible
+    characters around and inside them."""
+
+    alnum = string.ascii_letters + string.digits
+    marks = ("*", "**", "***", "`", "``", "~~")
+    invisible = ("\u200b", "\u200d", "\u2060", "\u202e", "\ufeff", "\\u200b")
+
+    def __init__(self, seed: int) -> None:
+        self.rnd = random.Random(seed)
+
+    def _body(self, length: int, chars: str = alnum) -> str:
+        # Ends in a digit: a short all-letter value is taken for prose.
+        return "".join(self.rnd.choice(chars) for _ in range(length - 1)) + "7"
+
+    def _secret(self) -> tuple[str, str]:
+        """(what names it, the value)."""
+        body, any_of = self._body, self.rnd.choice
+        wide = self.alnum + "-_"
+        return any_of(
+            [
+                lambda: ("", "gsk_" + body(32)),
+                lambda: ("", "ghp_" + body(36)),
+                lambda: ("", "npm_" + body(36)),
+                lambda: ("", "glpat-" + body(24)),
+                lambda: ("", "xoxb-" + body(24)),
+                lambda: ("", "sk-" + body(32)),
+                lambda: ("", "sk-ant-api03-" + body(40, wide)),
+                lambda: ("", "AKIA" + body(16, string.ascii_uppercase)),
+                lambda: ("", f"eyJ{body(24)}.{body(24)}.{body(24)}"),
+                lambda: ("", f"{self.rnd.randint(10**8, 10**10)}:A{body(33, wide)}x"),
+                lambda: (any_of(["GROQ_API_KEY=", "password=", "token: "]), body(12)),
+                lambda: (any_of(["Bearer ", "Authorization: Basic "]), body(30)),
+                lambda: ("--password ", body(14)),
+                lambda: ("https://h.example/cb?code=", body(20)),
+            ]
+        )()
+
+    def _wrap(self, text: str) -> str:
+        mark = self.rnd.choice((*self.marks, "_", "__"))
+        return mark + text + mark
+
+    def _escape(self, text: str) -> str:
+        return "".join(
+            f"\\{ch}" if ch in "_-*.:=/~`" and self.rnd.random() < 0.6 else ch
+            for ch in text
+        )
+
+    def _split(self, text: str) -> str:
+        # Right to left, so no cut lands inside an earlier insert.
+        cuts = [self.rnd.randint(0, len(text)) for _ in range(self.rnd.randint(1, 3))]
+        for at in sorted(cuts, reverse=True):
+            mark = self.rnd.choice(self.marks + self.invisible)
+            text = text[:at] + mark + text[at:]
+        return text
+
+    def case(self) -> tuple[str, str]:
+        """(the secret value, a text holding it)."""
+        name, value = self._secret()
+        label = name.rstrip()
+        hidden = self.rnd.choice(
+            [
+                lambda: name + value,
+                lambda: self._wrap(name + value),
+                lambda: self._escape(name + value),
+                lambda: self._split(name + value),
+                lambda: name + self._wrap(value),
+                lambda: (
+                    (self._wrap(label) + name[len(label) :] if name else "") + value
+                ),
+                lambda: self._split(self._wrap(self._escape(name + value))),
+            ]
+        )()
+        glued = "x" + self.rnd.choice(self.marks + self.invisible)
+        before = self.rnd.choice(["Use ", "see (", glued, "'", "\n", "", "key is "])
+        after = self.rnd.choice([" ok?", "", " ", "\\_old", "`", "\n", ") now", ", so"])
+        return value, before + hidden + after
+
+    @staticmethod
+    def longest_shown(value: str, shown: str) -> int:
+        plain = "".join(
+            ch for ch in shown.replace("\\u200b", "") if ch.isalnum() or ch in "-_.:"
+        )
+        best = 0
+        for start in range(len(value)):
+            while (
+                start + best < len(value) and value[start : start + best + 1] in plain
+            ):
+                best += 1
+        return best
+
+
+def test_1816_random_markup_never_uncovers_a_secret() -> None:
+    from untether.utils.error_display import redact_marked_up_secrets
+
+    cases = _SecretsInMarkup(1816)
+    for _ in range(10000):
+        value, text = cases.case()
+        shown = redact_marked_up_secrets(text)
+        assert cases.longest_shown(value, shown) <= 5, (text, shown)

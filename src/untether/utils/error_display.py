@@ -15,7 +15,9 @@ Mirrors the path/URL regex approach already used by
 from __future__ import annotations
 
 import re
+import sys
 import unicodedata
+from collections.abc import Callable
 
 from ..logging import URL_USERINFO_RE, redact_secrets
 
@@ -114,37 +116,101 @@ def redact_error_secrets(text: str) -> str:
     return redact_secrets(redact_url_secrets(text), marker=_SECRET_MARKER)
 
 
-# #1816: Markdown that hides a secret from the patterns, between its name and
-# its value: ``**token:** x``, ``API\_KEY=x``. Each run is tried once, from its
-# start, so a long one stays linear.
-_SEPARATOR_MARKUP_RE = re.compile(
-    r"(?<![*`~_])[*`~_]++(?=\s*+[:=])|(?<=[:=])[*`~_]++(?=\s)"
-    r"|\\(?=[!-/:-@\[-`{-~])"
+# #1816: Markdown and invisible characters (``Cf``) that can hide a secret from
+# the patterns. Each run is matched once, from its start, so long ones stay
+# linear.
+_CF = "".join(
+    chr(c)
+    for c in range(0x80, sys.maxunicode + 1)
+    if unicodedata.category(chr(c)) == "Cf"
 )
+_MARKUP = rf"[*`~\\{_CF}]"
+_MARKUP_RUN_RE = re.compile(rf"{_MARKUP}++")
 # ``markdown.visible_controls`` writes a zero-width space as ``\u200b``.
 _SHOWN_CONTROL_RE = re.compile(r"\\u[0-9a-f]{4}")
-# The rest of a key that markup cut in two, once its first half is masked.
-_REST_OF_KEY_RE = re.compile(r"(\[secret\]|\[REDACTED\])[*`~\\\u200b]++(?=\w)\S++")
-
-
-def _without_markup(text: str) -> str:
-    return "".join(
-        ch for ch in text if ch not in "*`~\\" and unicodedata.category(ch) != "Cf"
+# Before a space it isn't part of a value: ``token: ** x``, ``*Bearer* x``.
+_TRAILING_MARKUP_RE = re.compile(rf"(?<!{_MARKUP})(?<!_)(?:{_MARKUP}|_)++(?=\s|$)")
+_UNDERSCORE_BEFORE_MARK_RE = re.compile(r"(?<=[^\W_])_++(?=\x00)")
+_EDGE_UNDERSCORE_RE = re.compile(r"(?<!\w)_++|(?<=[^\W_])_++(?!\w)")
+# How a secret starts, itself cut by markup (``\x00``) or straight after some.
+_SECRET_START_RE = re.compile(
+    r"(?i)(?:\x00|(?<![^\W_]))[_\x00]*+(?:"
+    + "|".join(
+        "\x00?".join(re.escape(ch) for ch in start)
+        for start in (
+            *("sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "gsk_"),
+            *("glpat-", "xox", "npm_", "AKIA", "ASIA", "eyJ", "Bearer", "http", "bot"),
+            *("Authorization", "password", "passwd", "secret", "token", "apikey"),
+            *("api_key", "api-key", "access", "private", "refresh", "auth", "session"),
+        )
     )
+    # A bot id, and a command-line flag.
+    + r"|(?:\d\x00?){6,14}(?=:|%3a)|-\x00?-(?=[a-z0-9\x00-]{1,24}\s))\x00?"
+)
+# A word with several edges: only the first can be where a key starts, the
+# others are inside it (``sk-c`` + ``bot…``).
+_LATER_EDGES_RE = re.compile(r"\x01[^\s\x01]*+(?:\x01[^\s\x01]*+)++")
+# The rest of a key that markup cut in two, once its first half is masked.
+_REST_OF_KEY_RE = re.compile(
+    r"(\[secret\]|\[REDACTED\])[\x00\x01_]++(?=[.+/=\x00\x01-]*+\w)\S++"
+)
+# Its start, when what follows the cut looks like a key of its own.
+_HEAD_OF_KEY_RE = re.compile(r"(?<![\w-])[\w-]{4,}+[\x00\x01](?=\[secret\])")
+# A bot token run on by the word after it, longer than the shared pattern takes.
+_LONG_BOT_TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}")
+# The scheme was cut, so it was masked as the credential.
+_SPLIT_SCHEME_RE = re.compile(
+    r"(?i)(authorization\s*+[:=]\s*+\[secret\])\s++(?=\S*\d)\S{8,}"
+)
+
+
+def _drop_later_edges(match: re.Match[str]) -> str:
+    return "\x01" + match[0].replace("\x01", "")
+
+
+def _join_secret_start(match: re.Match[str]) -> str:
+    start = match[0].replace("\x00", "").lstrip("_")
+    after_word = (
+        match[0][0] == "\x00"
+        and match.string[match.start() - 1 : match.start()].isalnum()
+    )
+    return f"\x01{start}" if after_word else start
+
+
+def _mask_with_rest(text: str) -> str:
+    masked = _REST_OF_KEY_RE.sub(r"\1", redact_error_secrets(text))
+    masked = _HEAD_OF_KEY_RE.sub("", masked)
+    masked = _LONG_BOT_TOKEN_RE.sub(_SECRET_MARKER, masked)
+    return _SPLIT_SCHEME_RE.sub(r"\1", masked)
+
+
+def _readings(text: str, mask: Callable[[str], str]) -> str:
+    """*text* without its markup, masked in every reading on the way. A mark
+    (``\\x00``) first ends a word, then only before ``_`` (``key\\_old``), then
+    nowhere; then the underscores around a word go. A secret that starts right
+    after a word keeps an edge (``\\x01``) until the last reading."""
+    text = _TRAILING_MARKUP_RE.sub("", _SHOWN_CONTROL_RE.sub("\u200b", text))
+    text = mask(_MARKUP_RUN_RE.sub("\x00", text))
+    text = _SECRET_START_RE.sub(_join_secret_start, text)
+    text = mask(_UNDERSCORE_BEFORE_MARK_RE.sub("", text))
+    text = mask(re.sub("\x00(?!_)", "", text))
+    text = mask(text.replace("\x00", ""))
+    text = mask(_EDGE_UNDERSCORE_RE.sub("", text))
+    text = mask(_LATER_EDGES_RE.sub(_drop_later_edges, text))
+    return mask(text.replace("\x01", ""))
 
 
 def redact_marked_up_secrets(text: str) -> str:
     """``redact_error_secrets`` for free text that may hold Markdown: a value
-    masked in any reading stays masked. First with the markup in place, where
-    it still ends a word (``x`password: y```), then with it gone, where it may
-    have split a name or a key (``pass**word**: y``). The markup is dropped only
-    when a secret was behind it."""
+    masked in any reading stays masked, as each reading starts from the masked
+    text of the one before. The markup is dropped only when a secret was
+    behind it."""
     masked = redact_error_secrets(text)
-    bare = _SEPARATOR_MARKUP_RE.sub("", _SHOWN_CONTROL_RE.sub("\u200b", text))
-    bare = _REST_OF_KEY_RE.sub(r"\1", redact_error_secrets(bare))
-    found = redact_error_secrets(_without_markup(bare))
-    plain = _SEPARATOR_MARKUP_RE.sub("", _SHOWN_CONTROL_RE.sub("\u200b", masked))
-    return masked if found == _without_markup(plain) else found
+    if "_" not in text and not _MARKUP_RUN_RE.search(text):
+        return masked
+    found = _readings(text, _mask_with_rest)
+    plain = _readings(masked, str)
+    return masked if found.split() == plain.split() else found
 
 
 # #1151: an engine's own error text (OpenCode ``error`` event, Codex
