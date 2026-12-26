@@ -178,7 +178,10 @@ class Chat:
             session_mode="chat",
         )
 
+        finished = False
+
         async def poller(_cfg: TelegramBridgeConfig):
+            nonlocal finished
             yield self.msg("ONE", 10)
             await self.until(self.record.exists)
             await anyio.sleep(0.2)  # its session is known
@@ -193,9 +196,13 @@ class Chat:
             async for update in script():
                 yield update
             await anyio.sleep(settle_s)
+            finished = True
+            # What still runs may end: else the loop waits 10 s for each agy.
+            self.go()
 
         with anyio.fail_after(30):
             await telegram_loop.run_main_loop(cfg, poller)
+        assert finished, "the loop was told to stop (a SIGTERM?) before the script end"
 
 
 @pytest.fixture(params=[False, True], ids=["one_shot", "warm"])
