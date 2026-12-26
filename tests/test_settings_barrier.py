@@ -387,3 +387,28 @@ async def test_1804_a_ctx_set_sent_after_the_prompt_does_not_move_it(
         tmp_path, monkeypatch, [_msg("hello", 10), _msg("/ctx set beta", 11)]
     )
     assert runner.ran == [("hello", "alpha")]
+
+
+@pytest.mark.parametrize("first", ["/ctx set beta", "/ctx"])
+async def test_1804_at_after_ctx_set_freezes_the_new_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    from untether.telegram.commands import at
+
+    frozen: list[str | None] = []
+    real = at.schedule_delayed_run
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        context = kwargs.get("context")
+        frozen.append(context.project if context is not None else None)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(at, "schedule_delayed_run", spy)
+
+    # The run itself would start in a minute; "hello" ends the loop.
+    await _ctx_then(
+        tmp_path,
+        monkeypatch,
+        [_msg(first, 10), _msg("/at 60s go", 11), _msg("hello", 12)],
+    )
+    assert frozen == ["beta" if "set" in first else None]  # the chat's default

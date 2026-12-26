@@ -4833,6 +4833,29 @@ async def run_main_loop(
                             chat_prefs=state.chat_prefs,
                             topic_store=state.topic_store,
                         )
+
+                        async def at_settled(*args: Any) -> None:
+                            """#1804: as a prompt, after the settings commands
+                            sent before it. The engine is the last but one."""
+                            _, context = await settled_ambient_context(msg)
+                            resolution = await resolve_engine_defaults(
+                                explicit_engine=None,
+                                context=context,
+                                chat_id=chat_id,
+                                topic_key=topic_key,
+                            )
+                            chosen = resolution.source in {
+                                "directive",
+                                "topic_default",
+                                "chat_default",
+                            }
+                            await dispatch_command(
+                                *args[:-2],
+                                resolution.engine if chosen else None,
+                                args[-1],
+                                ambient_context=context,
+                            )
+
                         # #1265: settings commands hold the prompts after them
                         # (#1539: and wait for the ones before them).
                         (
@@ -4844,7 +4867,11 @@ async def run_main_loop(
                         ).start_soon(
                             # #950: /at freezes the engine + context a plain
                             # prompt here would use (topic/chat defaults).
-                            partial(dispatch_command, ambient_context=ambient_context),
+                            at_settled
+                            if command_id == "at" and settings_pending
+                            else partial(
+                                dispatch_command, ambient_context=ambient_context
+                            ),
                             cfg,
                             msg,
                             text,
