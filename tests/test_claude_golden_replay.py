@@ -160,13 +160,13 @@ GOLDEN_SHA256: dict[str, str] = {
     "ask_question_flows.jsonl": "0a1100f5fa35f8b7c22b7f6b9da6690d52576d53771d6bf18632a948accf5bcb",
     "auto_handled_requests.json": "3d9e36747b96c36e77ac3e1c4b07253a1ec4662220cd345fdae1ff3858d125b9",
     "auto_handled_requests.jsonl": "33d316117774e476785d8b039c68b912cdb0467ab49ad5bdde7f600904ac6894",
-    "background_task_cancel.json": "627d5efb1872a2d919c07a03d853a0ef181ec6e064a0d94fddac7c7050e86dfc",
+    "background_task_cancel.json": "dddac0006ce302956cdb90567f1bb3b0ffbe3c19ecfd0accde04c5c133fb4053",
     "background_task_cancel.jsonl": "1a980eb0bdd5aea0d735a7ea312c5da445f5794fc3d791a252938b0b15df3b29",
-    "background_task_context_changed.json": "acfc98d92caaa28dc8636efaf10c49a57e99f326ba54be8bbc00264ccdd75ffc",
+    "background_task_context_changed.json": "9c554e6b634e9beefbc083fe1da9dae26fd92155e80e5dd5458fd45d3d31812b",
     "background_task_context_changed.jsonl": "b93392756320ead42596b18404c7e042b2397c85e426da86d9d5407feff4d160",
     "background_task_drain_notice.json": "bdf3c74f950f6ef3797eda782e215d1cd5a7f4ad2455b45fd582ed93eb2fce20",
     "background_task_drain_notice.jsonl": "cb835f86ca19dc7d4a004c5fae1ed74ceda5ff4b3f305356e35ca686d79a6530",
-    "background_task_options_changed.json": "294d9d371101a99c523ffc741fa5f18e621114c5ab25758597a0c92bedf5cb70",
+    "background_task_options_changed.json": "d44e1992b433d62e310191a2a7c90669a249c5f34d43abacd8e24bc51a94ec2b",
     "background_task_options_changed.jsonl": "8c572adad4eca7a68cbb6efad966b1416de32b15d28f7a7e2033b25032ec8eb5",
     "cancel_with_pending_approval.json": "5f951e8fd7b88b09169949091be220b0f9a05826c983d8904034008f3766646e",
     "cancel_with_pending_approval.jsonl": "f72dfa5b9cc8af2e0d4ff9ef6a41d22d856a2946c2c7a9092f5811438eb6a674",
@@ -188,7 +188,7 @@ GOLDEN_SHA256: dict[str, str] = {
     "plan_outline_hold.jsonl": "4920222856240ed72e4bff0a7696f99d145edb6138be3d78bd1dddc2e8cc8cee",
     "plan_rearm_refused.json": "51a4cac4397d44e84e8be1a3238cc87fd881641efac606567cba3264a93058ad",
     "plan_rearm_refused.jsonl": "070ed57af149ff77c66a13b3c4925af6a142c99b966ddce1dc1f8d2ba52f8a92",
-    "resume_waits_for_background_owner.json": "24475b9d4cadf9b0a51763c5eb2a696b823aee9151d36ca485af8ad490d06728",
+    "resume_waits_for_background_owner.json": "7e2ec69175d9a76efeb7f2dd69efb0ab3764cd1d6534ede6daddb1215e88c174",
     "resume_waits_for_background_owner.jsonl": "551e1e1ec3622fb8b8656f7a063725941ba580a5ea17f7527f5760a27534b08c",
     "tool_approve_deny.json": "450cfab70c877ad9028b979b24dcefcfcbbf3b74cbfff2bac34524cc3208f3bc",
     "tool_approve_deny.jsonl": "88e09163371958159ebae06eee84d937790786147989be76ec9a4756c12646ed",
@@ -873,6 +873,7 @@ class _Replay:
         # Python 3.14 under coverage) a 2 s grace expired between them, so
         # the runner SIGINTed the puppet and the next emit hit a broken pipe.
         runner._live_close_grace_s = CLOSE_GRACE_S
+        runner._live_close_sigint_grace_s = CLOSE_GRACE_S  # #1877
         runner._watchdog_min_poll_s = NEVER_S
         # #1186: never read the host's Codex plugin job state.
         runner._codex_plugin_state_roots = ()

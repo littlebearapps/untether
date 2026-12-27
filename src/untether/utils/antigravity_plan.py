@@ -393,6 +393,11 @@ _CODEX_STATUS_TEXT = {
     "approve": "✅ Plan approved — Codex is carrying it out (Ask me).",
     # plan-auto: posted already approved, the implement run queued.
     "approve_auto": "✅ Plan approved (auto) — Codex is carrying it out (Ask me).",
+    # #1874: plan-auto, but the chat is read-only by now.
+    "safe": (
+        "⏸️ Not carried out — this chat is now in Safe (read-only). To go ahead, "
+        "pick another mode in /config, then send a message."
+    ),
     "deny": _STATUS_TEXT["deny"],
     "discuss": (
         "💬 Keep planning — reply with what to change and Codex will revise the plan."
@@ -401,6 +406,15 @@ _CODEX_STATUS_TEXT = {
     "closed": _STATUS_TEXT["closed"],
     "outdated": _STATUS_TEXT["outdated"],
 }
+
+# #1874: the line on the card of a plan-auto plan that wasn't approved by itself.
+NOT_AUTO_ANY_MORE = (
+    "This chat is no longer in Plan first (auto), so this plan waits for you."
+)
+NEWER_MESSAGE_FIRST = "You sent a newer message, so this plan waits for you."
+LAST_MESSAGE_UNREAD = (
+    "Codex finished this plan without reading your last message, so it waits for you."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -730,6 +744,39 @@ def has_open_card(conversation_id: str | None) -> bool:
         )
 
 
+def _withdraw_locked(match: Callable[[PendingPlan], bool]) -> list[PendingPlan]:
+    """Approved plans whose run hasn't started: it won't."""
+    dropped = [p for p in _APPROVED.values() if match(p)]
+    for plan in dropped:
+        _APPROVED.pop(plan.conversation_id)
+        plan.status = "outdated"
+    return dropped
+
+
+def cancel_approved(
+    match: Callable[[PendingPlan], bool], starting: str | None = None
+) -> list[str]:
+    """#1881: ``/cancel`` after a plan was approved (by a tap or by itself) and
+    before its run has started. Returns the ids of the cards to close; the run
+    drops itself without a message. ``starting`` (#1889): the plan of a run that
+    is being stopped before its engine has reported a session."""
+    with _LOCK:
+        _sweep(_now())
+        plan = _PENDING.get(starting) if starting is not None else None
+        dropped = _withdraw_locked(lambda p: p is plan or match(p))
+        if plan is not None and plan.status == "approve":  # taken at the spawn
+            plan.status = "outdated"
+            dropped.append(plan)
+        dropped += [
+            plan  # its Approve is on its way
+            for plan in _PENDING.values()
+            if plan.status == "claimed" and "options" not in plan.extra and match(plan)
+        ]
+        for plan in dropped:
+            plan.extra["cancelled"] = True
+        return [plan.request_id for plan in dropped]
+
+
 def supersede_chat(
     channel_id: int, thread_filter: Callable[[int | None], bool] | None
 ) -> list[str]:
@@ -742,10 +789,7 @@ def supersede_chat(
         )
 
     with _LOCK:
-        dropped = [p for p in _APPROVED.values() if here(p)]
-        for plan in dropped:  # approved, and its run hasn't started
-            _APPROVED.pop(plan.conversation_id)
-            plan.status = "outdated"
+        dropped = _withdraw_locked(here)
         for plan in _PENDING.values():
             if plan.status == "claimed" and here(plan):
                 plan.extra["outdated"] = "superseded"  # its Approve is on its way
@@ -832,6 +876,7 @@ def claim(
                 return "planning", plan
             plan.extra["prior_status"] = plan.status
             plan.extra.pop("outdated", None)
+            plan.extra.pop("cancelled", None)
             plan.status = "claimed"
             plan.claim_owner = owner
             return "ok", plan
@@ -869,7 +914,9 @@ def resolve(
             plan.extra["moved_on"] = True
         plan.extra["discussed_by"] = tapped_by if discussed else None
         plan.extra["discussed_at"] = _now()
-        if decision == "approve" and not plan.extra.get("outdated"):
+        if decision == "approve" and plan.extra.get("cancelled"):
+            plan.status = "outdated"
+        elif decision == "approve" and not plan.extra.get("outdated"):
             _APPROVED[plan.conversation_id] = plan
         return plan
 
@@ -886,6 +933,61 @@ def approval_stands(request_id: str) -> bool:
     root = _conversation_dir(plan.conversation_id)
     raw = _read_bounded(root / plan.name, _MAX_PLAN_BYTES) if root else None
     return raw is not None and _digest(raw) == plan.digest
+
+
+# #1881: the approved run reached its start, but the approval was gone.
+WITHDRAWN_BLOCK = "plan_withdrawn"
+WITHDRAWN_TEXT = (
+    "⚠️ The plan wasn't carried out, and nothing was changed: its approval was "
+    "withdrawn, or this chat is in a stricter mode now. Send a message to go on."
+)
+
+
+def carry_out(request_id: str) -> bool:
+    """#1881: whether the approved run may reach the engine now. Asked right
+    before it does; a retry of the same run may too."""
+    from ..arrival_mode import plan_auto_overruled
+
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+    if plan is None or plan.status != "approve":
+        return False
+    if "started" in plan.extra:
+        return True
+    if not approval_stands(request_id) or (
+        "auto" in plan.extra
+        and plan_auto_overruled(plan.engine, approved=True) is not None
+    ):
+        return False
+    plan.extra["started"] = True
+    return True
+
+
+def keep_for_retry(request_id: str) -> None:
+    """The daily budget refused the approved run, and **Run anyway** can still
+    start it: the next :func:`run_over` is that refusal's. The approval is older
+    than the button, so it doesn't outlive it (``PENDING_TTL_S``)."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is not None:
+            plan.extra["retry"] = True
+
+
+def run_over(request_id: str) -> list[str]:
+    """The approved run has ended, or won't come: its approval goes with it, or
+    a later ``/cancel`` would find it. Returns the card to close when the engine
+    was never reached."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is not None and plan.extra.pop("retry", False):
+            return []
+        if plan is None or _APPROVED.get(plan.conversation_id) is not plan:
+            return []
+        _APPROVED.pop(plan.conversation_id)
+        if "started" in plan.extra:
+            return []
+        plan.status = "outdated"
+        return [request_id]
 
 
 def drop_approval(request_id: str) -> tuple[PendingPlan | None, PendingPlan | None]:

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import sys
 import threading
@@ -33,6 +34,8 @@ def main() -> None:
     if "--help" in sys.argv or "--version" in sys.argv:
         print("fake claude puppet")
         return
+    # The script says when it ends, also after a stop's SIGINT (#1877).
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     path = os.environ.get(SOCK_ENV)
     if not path:
         print(f"{SOCK_ENV} is not set", file=sys.stderr)

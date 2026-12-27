@@ -55,7 +55,7 @@ from typing import Any
 
 from ..background_status import escape_markdown
 from ..interactive import format_diff_preview
-from ..interactive.preview import reason_line
+from ..interactive.preview import format_empty_change, reason_line
 from ..settings import DEFAULT_DENY_GLOBS
 from ..utils.paths import relativize_path
 
@@ -693,14 +693,20 @@ def classify_edit(
     return _classify_paths(paths, scope, write=True)
 
 
+def _other_workspace(scope: _Scope) -> bool:
+    """agy works in another folder than this run's project."""
+    paths = scope.workspace_paths
+    if not isinstance(paths, list) or not paths:
+        return False
+    first = paths[0]
+    return not isinstance(first, str) or _fold(_real(first)) != _fold(_real(scope.root))
+
+
 def _classify_paths(paths: list[Any], scope: _Scope, *, write: bool) -> Verdict:
     root = scope.root
     base = _real(root)
-    workspace_paths = scope.workspace_paths
-    if isinstance(workspace_paths, list) and workspace_paths:
-        first = workspace_paths[0]
-        if not isinstance(first, str) or _fold(_real(first)) != _fold(base):
-            return Verdict(False, "mismatch")
+    if _other_workspace(scope):
+        return Verdict(False, "mismatch")
     for target in paths:
         if not plain_absolute(target):
             # Relative, ``~``, ``..`` …: agy may resolve it differently.
@@ -836,6 +842,8 @@ def _classify(
         if verdict.allow and diff_preview is True:
             return Verdict(False, "preview")
         return verdict
+    if tool == "run_command" and scope is not None and _other_workspace(scope):
+        return Verdict(False, "mismatch")  # the card says so (#1864)
     # Shell, web, MCP, browser, subagents, timers, ``sed_file`` /
     # ``notebook_edit`` (path argument unprobed, P-H13) and every tool this
     # version doesn't know.
@@ -1259,12 +1267,11 @@ def preview(tool: str, args: Any, *, root: Path | None, diff: bool = True) -> st
     if tool in EDIT_TOOLS:
         tail = [_resolves_to(target)] if target else ["⚠️ no target file in this call"]
         tail.extend(_other_args(tool, raw, _EDIT_SHOWN))
-        if diff:
-            body = _edit_preview(tool, args, target)
-        elif target:
+        # The file as agy gets it: a tab in its name isn't shown as one.
+        real = edit_target(raw) or ""
+        body = _edit_preview(tool, args, target, real, diff=diff)
+        if target and not body:
             body = f"📝 {escape_markdown(_short(relativize_path(target), 200))}"
-        else:
-            body = ""
         return "\n".join(line for line in (body, *tail) if line)
     if tool == "invoke_subagent":
         return _subagents_preview(raw)
@@ -1277,9 +1284,19 @@ def preview(tool: str, args: Any, *, root: Path | None, diff: bool = True) -> st
 _MAY_CHANGE_EVERY = "May change every match in this file, not only one."
 
 
-def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
+def _edit_preview(
+    tool: str, args: dict[str, Any], target: str, real: str, *, diff: bool
+) -> str:
+    """``real``: *target* as agy gets it. ``diff`` False: only a change without
+    any text says what it does (#1886)."""
+
+    def change(name: str, tool_input: dict[str, Any]) -> str:
+        return format_empty_change(name, tool_input, real_path=real) or (
+            format_diff_preview(name, tool_input) if diff else ""
+        )
+
     if tool == "replace_file_content":
-        return format_diff_preview(
+        return change(
             "Edit",
             {
                 "file_path": target,
@@ -1302,7 +1319,7 @@ def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
         if tool == "edit_file" and (old in args or new in args):
             chunks = [args, *chunks]
         blocks = [
-            format_diff_preview(
+            change(
                 "Edit",
                 {
                     "file_path": target if n == 0 else "",
@@ -1315,6 +1332,9 @@ def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
             )
             for n, chunk in enumerate(chunks[:_MULTI_CHUNKS_SHOWN])
         ]
+        if not diff:  # one chunk without text says nothing about the others
+            text = any(chunk.get(old) or chunk.get(new) for chunk in chunks)
+            return "" if text or not blocks else blocks[0]
         more = len(chunks) - _MULTI_CHUNKS_SHOWN
         if more > 0:
             every = sum(
@@ -1329,10 +1349,16 @@ def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
         return "\n".join(b for b in blocks if b)
     if tool in ("write_to_file", "write_file"):
         content = args.get("CodeContent" if tool == "write_to_file" else "Content")
-        text = format_diff_preview(
-            "Write", {"file_path": target, "content": str(content or "")}
-        )
-        if args.get("Overwrite") is True and target and os.path.exists(target):
+        # Nothing appended empties nothing.
+        name = "Edit" if not content and _truthy(args.get("Append")) else "Write"
+        text = change(name, {"file_path": target, "content": str(content or "")})
+        if (
+            diff
+            and content
+            and args.get("Overwrite") is True
+            and real
+            and os.path.exists(real)
+        ):
             text += "\n(overwrites an existing file)"
         return text
     return ""
@@ -1416,7 +1442,9 @@ def card_title(
     note = _WHY_NOTE.get(verdict.why)
     # #1816: every card says why.
     reason: str | None = _WHY_PREVIEW if verdict.why == "preview" else _WHY_ASK
-    if note is not None and (tool in EDIT_TOOLS or tool in READ_TOOLS):
+    if note is not None and (
+        tool in EDIT_TOOLS or tool in READ_TOOLS or verdict.why == "mismatch"
+    ):
         # #1083: a read that asks says why too (outside the project, agy's
         # workspace isn't the project, or paths Untether can't check).
         head += f" ({note})"

@@ -23,13 +23,14 @@ import tty
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import anyio
 import msgspec
 
+from ..arrival_mode import plan_auto_overruled
 from ..backends import EngineBackend, EngineConfig
 from ..background_status import CONTINUED_SUFFIX, escape_markdown, format_tokens
 from ..config import ConfigError
@@ -99,6 +100,7 @@ from ..interactive.registry import (
     new_control_claim_owner,  # noqa: F401 — re-exported
     register,
     release_control_claims,  # noqa: F401 — re-exported
+    request_stopping,
     respond_to_control_request,  # noqa: F401 — re-exported
     set_default_responder,
     withdraw,
@@ -503,13 +505,16 @@ def _stdin_lock(stdin: Any) -> anyio.Lock | None:
         return None
 
 
-async def _locked_send(stdin: Any, data: bytes) -> None:
-    lock = _stdin_lock(stdin)
-    if lock is None:
+async def _locked_send(
+    stdin: Any, data: bytes, guard: Callable[[], bool] | None = None
+) -> bool:
+    """False: ``guard()``, asked under the lock right before the write, said no
+    and nothing was written."""
+    async with _stdin_lock(stdin) or contextlib.nullcontext():
+        if guard is not None and not guard():
+            return False
         await stdin.send(data)
-        return
-    async with lock:
-        await stdin.send(data)
+        return True
 
 
 async def write_user_message(session_id: str, text: str, *, command_uuid: str) -> bool:
@@ -581,6 +586,8 @@ class LiveSession:
     had_live_work: bool = False
     closing: bool = False
     close_reason: str | None = None
+    # #1877: set by a close that stops at once, so the lifecycle needn't poll.
+    stop_requested: anyio.Event = field(default_factory=anyio.Event)
     # #791: set when Untether closed stdin on an idle session (turn closed,
     # no injected line pending) with no live background work — the
     # transcript is complete, so a close that overruns its grace must not
@@ -667,6 +674,11 @@ class LiveSession:
         return not self.closing and not self.steer_closed and not self.budget_stopped
 
     @property
+    def stops_now(self) -> bool:
+        """#1877: closed between turns, and nothing may run on."""
+        return self.close_reason in _STOP_NOW_REASONS and self.closed_turn_idle
+
+    @property
     def result_unaccounted(self) -> bool:
         """#896: the latest result hasn't been through the bridge's budget
         check yet (only tracked when "Stop at limit" is active)."""
@@ -731,13 +743,44 @@ def live_session_loop_closeable(session_id: str) -> bool:
     )
 
 
+def _continue_target(cwd: Path | None) -> str | None:
+    """#1884: the conversation ``claude --continue`` picks in *cwd*: the newest
+    transcript in that folder's directory (2.1.358). A conversation stays in the
+    folder it was started in, also when it's resumed from another one, so the
+    live process that holds it can have been spawned anywhere. None when it
+    can't be told; ``translate`` then catches a clash."""
+    home = os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+    folder = re.sub(r"[^a-zA-Z0-9]", "-", os.path.realpath(cwd or "."))
+    try:
+        files = [
+            (entry.stat().st_mtime, entry.name)
+            for entry in os.scandir(Path(home, "projects", folder))
+            if entry.name.endswith(".jsonl") and not entry.name.startswith("agent-")
+        ]
+    except OSError:
+        return None
+    return max(files)[1].removesuffix(".jsonl") if files else None
+
+
+async def _continue_owners(cwd: Path | None) -> list[tuple[str, LiveSession]]:
+    """The live sessions a ``/continue`` in *cwd* can meet: spawned there, or
+    holding the conversation it picks."""
+    if not _LIVE_SESSIONS:
+        return []
+    target = await anyio.to_thread.run_sync(_continue_target, cwd)
+    return [
+        (sid, live)
+        for sid, live in _LIVE_SESSIONS.items()
+        if live.state.spawn_cwd == cwd or sid == target
+    ]
+
+
 async def close_idle_live_sessions_for_continue(cwd: Path | None) -> int:
-    """#1275: close the clean-idle live sessions spawned in *cwd* (reason
-    ``continue``), since a ``/continue`` there resumes one of them. Returns
-    how many were closed."""
+    """#1275: close the clean-idle live sessions a ``/continue`` in *cwd* can
+    meet (reason ``continue``). Returns how many were closed."""
     closed = 0
-    for sid, live in list(_LIVE_SESSIONS.items()):
-        if live.state.spawn_cwd == cwd and live_session_loop_closeable(sid):
+    for sid, _live in await _continue_owners(cwd):
+        if live_session_loop_closeable(sid):
             closed += await close_live_session(sid, "continue", only_if_idle=True)
     return closed
 
@@ -762,11 +805,7 @@ async def _release_live_sessions_for_continue(
     approval) isn't waited out: its ids are returned and nothing spawns.
     """
     logged = False
-    while owners := [
-        (sid, live)
-        for sid, live in _LIVE_SESSIONS.items()
-        if live.state.spawn_cwd == cwd
-    ]:
+    while owners := await _continue_owners(cwd):
         busy = [
             sid
             for sid, live in owners
@@ -883,10 +922,10 @@ async def close_live_session(
 ) -> bool:
     """Gracefully close a live session's stdin (#776).
 
-    The CLI then stops any live background Bash (recording the stop in the
-    transcript, F3) and exits rc=0 — no SIGTERM, no quarantine. Background
-    *agents* ignore EOF and run to completion (#829 P0 G6), so a close over
-    one runs into the grace and the SIGINT path (``_await_live_exit_or_force``).
+    With nothing live the CLI then exits rc=0. Background agents *and* shell
+    commands ignore EOF: they run to completion and Claude runs their wake
+    turns (2.1.358, #1877), until the grace ends and SIGINT stops them
+    (``_await_live_exit_or_force``). ``_STOP_NOW_REASONS`` don't wait for that.
     Idempotent; returns False when there is nothing (left) to close. With
     ``notice`` listeners get a ``"closing"`` event naming the tasks being
     stopped; the lifecycle later sends one ``"closed"`` event with the
@@ -926,6 +965,9 @@ async def close_live_session(
         live.state.live_close_reason = reason
         live.closed_idle_clean = _is_clean_idle(live)
         live.closed_turn_idle = live.idle and not live.state.awaiting_injected
+        if live.stops_now:
+            live.state.turns_over_at = time.time()
+            live.stop_requested.set()
         candidates = _hooks_at_close(live)
         # Never claim more hooks than live hook processes (and never more than
         # the candidates); the candidate count only when unreadable.
@@ -1004,6 +1046,11 @@ async def close_live_session(
 # cut short is expected, so it logs at INFO and gets no extra notice.
 _USER_CLOSE_REASONS = frozenset(
     {"cancel", "new", "drain", "options_changed", "continue"}
+)
+# #1877: closes after which no tool call and no turn may start: the user said
+# stop, or the process still has the old settings, or its budget or time is up.
+_STOP_NOW_REASONS = frozenset(
+    {"cancel", "new", "options_changed", "budget_stop", "max_elapsed"}
 )
 # #829 B2: Untether-initiated closes that may stop cleanly on SIGINT (rc 0,
 # transcript complete, resumable — P0 G7-G9). ``error`` follows a failed run
@@ -1189,10 +1236,46 @@ def _is_clean_idle(live: LiveSession) -> bool:
     )
 
 
+def _written_before(written_at: Any, at: float) -> bool:
+    """*written_at* has whole milliseconds: in that of *at* it may be later."""
+    try:
+        written_ms = round(datetime.fromisoformat(written_at).timestamp() * 1000)
+        return written_ms < int(at * 1000)
+    except (TypeError, ValueError):
+        return False
+
+
+def _without_late_turn(
+    state: ClaudeStreamState,
+    events: list[UntetherEvent],
+    *,
+    closed_at: float,
+    written_at: Any = None,
+) -> list[UntetherEvent]:
+    """#1877: *events* without a turn that was still open, or opened, after the
+    session was closed for good at *closed_at*. One whose result Claude wrote
+    (*written_at*) before that was only waiting to be read: its answer isn't
+    lost."""
+    if state.turn_open or state.pending_turn_since is not None:
+        state.late_turn_opened.set()
+    out: list[UntetherEvent] = []
+    for evt in events:
+        late = state.turn_open or state.late_turn or isinstance(evt, TurnEvent)
+        if not late:
+            out.append(evt)
+            continue
+        state.late_turn.append(evt)
+        if isinstance(evt, TurnEvent) and evt.phase == "completed":
+            if _written_before(written_at, closed_at):
+                out.extend(state.late_turn)
+            state.late_turn.clear()
+    return out
+
+
 def _may_stop_clean(live: LiveSession) -> bool:
     """#829 B2: an Untether-initiated close (``_STOPPED_CLEAN_REASONS``) of a
     session whose turn was closed when stdin was closed. If the CLI then
-    exits rc 0 on SIGINT it stopped cleanly — no quarantine."""
+    exits rc 0 on SIGINT, or dies of it, it stopped cleanly — no quarantine."""
     return live.close_reason in _STOPPED_CLEAN_REASONS and live.closed_turn_idle
 
 
@@ -2192,6 +2275,8 @@ class ClaudeStreamState:
     # Auto-approve ExitPlanMode when permission_mode is `plan-auto` (#741;
     # spelled `auto` before 0.35.5rc8)
     auto_approve_exit_plan_mode: bool = False
+    # #1874: the chat's stricter mode, once a plan isn't approved by itself.
+    plan_overruled_by: str | None = None
     # #749 the run's permission mode promises the user a prompt, so every
     # stage-6 `can_use_tool` request routes to Telegram instead of being
     # blanket-approved.  Armed in `new_state()` from
@@ -2469,6 +2554,8 @@ class ClaudeStreamState:
     # resolves to it — after /ctx set or /ctx clear it must resume in the new
     # directory instead.
     spawn_cwd: Path | None = None
+    # #1884: a ``/continue`` run whose conversation another run of ours holds.
+    continue_clash: str | None = None
     # #1467: the runner's ``_spawn_settings`` at spawn (None: not live).
     spawn_settings: tuple[Any, ...] | None = None
     # #776: a ScheduleWakeup the CLI will fire itself while stdin stays open
@@ -2500,6 +2587,12 @@ class ClaudeStreamState:
     # #776: why the live session's stdin was closed (idle_no_tasks /
     # max_hold / abs_cap / cancel / new / drain); None while still open.
     live_close_reason: str | None = None
+    # #1877: when the session was closed for good between turns (wall clock,
+    # ``LiveSession.stops_now``); then the events of a turn read after that, and
+    # the signal that one is opening.
+    turns_over_at: float | None = None
+    late_turn: list[UntetherEvent] = field(default_factory=list)
+    late_turn_opened: anyio.Event = field(default_factory=anyio.Event)
     # #1001: the idle live session's process died without a close by
     # Untether (``external_signal`` / ``crash`` / ``exited``); None otherwise.
     live_exit_cause: str | None = None
@@ -4351,6 +4444,8 @@ def _autonomous_ask_reason(
         mode = "plan-auto"
     else:
         mode = state.requested_permission_mode
+    if mode == "plan-auto" and plan_auto_overruled("claude") is not None:
+        mode = "plan"  # #1874: no edit before the plan either
     if mode not in ("plan", "plan-auto"):
         # bypassPermissions / auto / dontAsk, and any unknown mode.
         return "ask_class"
@@ -4937,6 +5032,9 @@ _PLAN_CAPTION_RESUMES = (
 _PLAN_CAPTION_PROMPTING = (
     "Approving ends planning; Claude still asks before each action."
 )
+_PLAN_CAPTION_OVERRULED = (  # #1874
+    " This chat is no longer in plan-auto, so the plan isn't approved by itself."
+)
 _PLAN_APPROVED_FEEDBACK = "✅ Plan approved — Claude will carry it out now"
 _PLAN_APPROVED_FEEDBACK_RESUMES = " · plan mode resumes when it's done"
 
@@ -4946,7 +5044,7 @@ def _plan_mode_resumes(state: ClaudeStreamState) -> bool:
     the approved reply ends: live sessions off (every message respawns with
     ``--permission-mode plan``), or the live-session re-arm is on. The
     approval UI only claims it when true."""
-    if not state.configured_plan_mode:
+    if not state.configured_plan_mode or state.plan_overruled_by not in (None, "plan"):
         return False
     return not state.live_mode or state.rearm_plan_mode
 
@@ -4954,16 +5052,23 @@ def _plan_mode_resumes(state: ClaudeStreamState) -> bool:
 def _plan_approve_caption(state: ClaudeStreamState) -> str | None:
     """#383: the line under an ExitPlanMode approval saying what approving
     does. Plan / plan-auto chats get the carry-out sentence (plus the
-    "resumes" clause only when :func:`_plan_mode_resumes`); a prompting-mode
-    chat (Claude entered plan mode itself) gets its own wording; other
-    autonomous modes get none."""
+    "resumes" clause only when :func:`_plan_mode_resumes`), and so does an
+    acceptEdits chat, where edits in the project run unasked (#1878); another
+    prompting-mode chat (Claude entered plan mode itself) gets its own wording;
+    other autonomous modes get none."""
     if state.configured_plan_mode:
         caption = _PLAN_CAPTION_CARRY_OUT
         if _plan_mode_resumes(state):
             caption += _PLAN_CAPTION_RESUMES
+        if state.plan_overruled_by is not None:
+            caption += _PLAN_CAPTION_OVERRULED
         return caption
     if state.prompting_mode:
-        return _PLAN_CAPTION_PROMPTING
+        return (
+            _PLAN_CAPTION_CARRY_OUT
+            if state.requested_permission_mode == "acceptEdits"
+            else _PLAN_CAPTION_PROMPTING
+        )
     return None
 
 
@@ -6607,8 +6712,8 @@ def _loop_deny_reason(token: str) -> str:
         f"loop {token}, {_loop_schedule_text(summary.get('cron_expression'))}, "
         f'prompt "{prompt}", {limits}. Each iteration arrives later as a new '
         "user message. Nothing was scheduled in this session, so CronList will "
-        "not show it. Do not retry with CronCreate, ScheduleWakeup or a sleep "
-        "loop. Tell the user it is scheduled and that /cancel stops it; to stop "
+        "not show it. Do not schedule this one again with CronCreate, "
+        "ScheduleWakeup or a sleep loop; a different schedule is fine. Tell the user it is scheduled and that /cancel stops it; to stop "
         f'it yourself, call CronDelete with id "{token}" (Untether stops the '
         "loop even though the tool then reports no scheduled job with that id; "
         "do not retry)."
@@ -10221,10 +10326,32 @@ def _translate_claude_event_base(
                         )
                         return []
 
+            # #1822: a message steered in before this plan was finished is read
+            # only at this request's answer, so an Approve would carry it out
+            # with no card. Answer now: Claude reads it and plans again.
+            if (
+                isinstance(request, claude_schema.ControlCanUseToolRequest)
+                and getattr(request, "tool_name", "") == "ExitPlanMode"
+                and state.unattended_trigger is None
+                # At most once per message, so this can't loop.
+                and (unread := _unread_steers(state) - state.plan_sent_back)
+            ):
+                return _send_plan_back(state, factory, request_id, unread)
+
             # Auto-approve ExitPlanMode in "auto" permission mode
             if isinstance(request, claude_schema.ControlCanUseToolRequest):
                 tool_name = getattr(request, "tool_name", "")
-                if tool_name == "ExitPlanMode" and state.auto_approve_exit_plan_mode:
+                auto = tool_name == "ExitPlanMode" and state.auto_approve_exit_plan_mode
+                if auto:
+                    # #1874: in a chat that is stricter by now it waits, below.
+                    state.plan_overruled_by = plan_auto_overruled("claude")
+                    if state.plan_overruled_by is not None:
+                        logger.info(
+                            "control_request.plan_auto_overruled",
+                            request_id=request_id,
+                            mode=state.plan_overruled_by,
+                        )
+                if auto and state.plan_overruled_by is None:
                     logger.debug(
                         "control_request.auto_approve_exit_plan_mode",
                         request_id=request_id,
@@ -10243,18 +10370,6 @@ def _translate_claude_event_base(
                     _REQUEST_TO_INPUT[request_id] = getattr(request, "input", {})
                     state.auto_approve_queue.append(request_id)
                     return []
-
-            # #1822: a message steered in before this plan was finished is read
-            # only at this request's answer, so an Approve would carry it out
-            # with no card. Answer now: Claude reads it and plans again.
-            if (
-                isinstance(request, claude_schema.ControlCanUseToolRequest)
-                and getattr(request, "tool_name", "") == "ExitPlanMode"
-                and state.unattended_trigger is None
-                # At most once per message, so this can't loop.
-                and (unread := _unread_steers(state) - state.plan_sent_back)
-            ):
-                return _send_plan_back(state, factory, request_id, unread)
 
             # Auto-approve ExitPlanMode after user approved via post-outline buttons
             if isinstance(request, claude_schema.ControlCanUseToolRequest):
@@ -10994,7 +11109,19 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         stdin_to_use = session_stdin
         if stdin_to_use is not None:
             try:
-                await _locked_send(stdin_to_use, jsonl_line.encode())
+                if not await _locked_send(
+                    stdin_to_use,
+                    jsonl_line.encode(),
+                    lambda: not request_stopping(request_id),
+                ):
+                    logger.info(
+                        "control_response.run_stopping",
+                        request_id=request_id,
+                        approved=approved,
+                        session_id=session_id,
+                        **write_log,
+                    )
+                    return False
                 logger.info(
                     "control_response.sent",
                     request_id=request_id,
@@ -11563,6 +11690,19 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     # already-queued notification needs no stdin line.
                     await self._drain_plan_rearm_pre_yield(state, stdin=session_stdin)
                 yield evt
+            if state.continue_clash is not None:
+                # #1884: two processes on one conversation, and this one would
+                # wait on the session lock for good. Killed: at EOF the CLI
+                # would first finish the turn.
+                logger.warning(
+                    "claude.live_session.continue_clash",
+                    session_id=state.continue_clash,
+                    pid=pid,
+                )
+                signal_pid_group(pid, signal.SIGKILL)
+                stream.did_emit_completed = True
+                yield self._continue_busy_event()
+                return
             # Drain auto-approve and auto-deny queues after EVERY line, even if no events
             # were yielded.  This prevents deadlock when auto-handled requests produce no events.
             await self._drain_hook_callbacks(state, stdin=session_stdin)  # #925
@@ -11583,6 +11723,12 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             # carries the #505 protection instead (post-exit drain + close).
             if stream.did_emit_completed and not stream.followup_turns:
                 break
+
+    def _continue_busy_event(self) -> CompletedEvent:
+        return EventFactory(self.engine).completed_error(
+            error=CONTINUE_BUSY_TEXT,
+            usage={PRESPAWN_BLOCKED_KEY: "continue_busy"},
+        )
 
     async def _drain_hook_callbacks(
         self, state: ClaudeStreamState, *, stdin: Any = None
@@ -11937,8 +12083,8 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
           its result (the turn boundary), for at most
           ``_abs_cap_turn_grace_s``; only a turn still running after that is
           closed mid-turn, always with a notice.
-        Closing stdin makes the CLI stop its tasks and exit rc=0 (F3/F4). Only
-        if it doesn't exit within ``_live_close_grace_s`` does
+        Closing stdin makes the CLI exit rc=0 once its tasks have ended (#1877).
+        Only if it doesn't exit within ``_live_close_grace_s`` does
         ``_await_live_exit_or_force`` log ``close_grace_expired`` and escalate
         (SIGINT, then SIGTERM/SIGKILL); a clean idle close is not quarantined
         (#791). ``claude.live_session.lifecycle_exited`` reports how the
@@ -11953,7 +12099,11 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         tracked: LiveSession | None = None
         try:
             while not reader_done.is_set():
-                await anyio.sleep(self._live_poll_s)
+                if tracked is None:  # soon: a close may come at any moment
+                    await anyio.sleep(min(self._live_poll_s, 0.1))
+                else:
+                    with anyio.move_on_after(self._live_poll_s):
+                        await tracked.stop_requested.wait()
                 if reader_done.is_set():
                     return
                 sid = (
@@ -11963,6 +12113,8 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 )
                 live = _LIVE_SESSIONS.get(sid) if sid else None
                 if live is None:
+                    if tracked is not None:
+                        await anyio.sleep(self._live_poll_s)
                     continue
                 tracked = live
                 if live.closing:
@@ -12230,6 +12382,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             cancelled = True
             raise
         finally:
+            if tracked is None and state.factory.resume is not None:
+                # Closed and gone before the first look at it.
+                tracked = _LIVE_SESSIONS.get(state.factory.resume.value)
             reason = _lifecycle_exit_reason(
                 exit_reason=exit_reason,
                 cancelled=cancelled,
@@ -12459,7 +12614,11 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # asyncRewake exit wait (+5 s) before signalling it. This only lets
         # plain hooks finish their teardown — a rewake that fires after
         # stdin closed is dropped by the CLI regardless (§A1 P5-B).
-        hooks_evident = bool(live.close_hooks)
+        # #1877: no grace for work that must not run on.
+        no_grace = live.stops_now and (
+            not live.closed_idle_clean or live.state.pending_turn_since is not None
+        )
+        hooks_evident = bool(live.close_hooks) or no_grace
         if not hooks_evident and grace_start_diag is not None:
             proc_hooks = _scan_hook_children(grace_start_diag.child_pids)
             if proc_hooks:
@@ -12496,12 +12655,24 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     live_hook_processes=len(shells),
                 )
         grace_s = (
-            self._live_close_grace_hooks_s
+            0.0
+            if no_grace
+            else self._live_close_grace_hooks_s
             if hooks_evident
             else self._live_close_grace_s
         )
         with anyio.move_on_after(grace_s):
-            await reader_done.wait()
+            # #1877: a turn that opens after such a close ends the grace.
+            late_turn = live.state.late_turn_opened
+            async with anyio.create_task_group() as waits:
+
+                async def until(event: anyio.Event) -> None:
+                    await event.wait()
+                    waits.cancel_scope.cancel()
+
+                waits.start_soon(until, reader_done)
+                waits.start_soon(until, late_turn)
+        stopped_early = no_grace or late_turn.is_set()
         if reader_done.is_set() or proc is None or proc.returncode is not None:
             return "exited_after_close"
         sid = live.session_id
@@ -12520,17 +12691,26 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # ``error`` never qualifies; ``abs_cap`` only between turns (#887).
         may_stop_clean = not idle_clean and _may_stop_clean(live)
         # #791 (a): record what the CLI was doing before any signal changes it.
-        run_logger.warning(
-            "claude.live_session.close_grace_expired",
-            session_id=sid,
-            pid=proc.pid,
-            close_reason=live.close_reason,
-            grace_s=grace_s,
-            live_tasks=live_tasks,
-            idle_clean=idle_clean,
-            last_progress_age_s=_last_progress_age_s(live.state),
-            **_close_grace_diag(proc.pid, grace_start_diag),
-        )
+        if stopped_early:
+            run_logger.info(
+                "claude.live_session.stopping_now",
+                session_id=sid,
+                close_reason=live.close_reason,
+                live_tasks=live_tasks,
+                turn_open=live.state.late_turn_opened.is_set(),
+            )
+        else:
+            run_logger.warning(
+                "claude.live_session.close_grace_expired",
+                session_id=sid,
+                pid=proc.pid,
+                close_reason=live.close_reason,
+                grace_s=grace_s,
+                live_tasks=live_tasks,
+                idle_clean=idle_clean,
+                last_progress_age_s=_last_progress_age_s(live.state),
+                **_close_grace_diag(proc.pid, grace_start_diag),
+            )
 
         def quarantine() -> bool:
             if (
@@ -12558,6 +12738,8 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # quarantine decision must not be lost to that cancellation.
         stopped_clean = False
         live.exit_stage = "sigint"  # #820: before the signal, not after
+        # #590: what the CLI leaves behind is swept after its exit, by this list.
+        _capture_orphan_descendants(live.state, source="close", pid=proc.pid)
         with anyio.CancelScope(shield=True):
             signal_pid_group(proc.pid, signal.SIGINT)
             with anyio.move_on_after(self._live_close_sigint_grace_s):
@@ -12565,9 +12747,12 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             exited = reader_done.is_set() or proc.returncode is not None
             if may_stop_clean:
                 if exited:
-                    stopped_clean = await self._await_returncode(proc) == 0
+                    # -2 or 130: it died of our SIGINT, e.g. on its way out after
+                    # the EOF. No turn was open, so the transcript is complete.
+                    rc = await self._await_returncode(proc)
+                    stopped_clean = rc == 0 or _exit_signal(rc) == signal.SIGINT
                 if not stopped_clean:
-                    # rc != 0, or deaf to SIGINT too (the SIGTERM path below
+                    # Another rc, or deaf to SIGINT too (the SIGTERM path below
                     # keeps today's quarantine).
                     quarantined = quarantine()
         if exited:
@@ -13447,6 +13632,12 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         resume: ResumeToken | None,
         found_session: ResumeToken | None,
     ) -> list[UntetherEvent]:
+        if resume is not None and resume.is_continue and found_session is None:
+            sid = getattr(data, "session_id", None)
+            if sid and self._session_held(sid, state):
+                # #1884: before anything is registered for it.
+                state.continue_clash = sid
+                return []
         events = translate_claude_event(
             data,
             title=self.session_title,
@@ -13471,7 +13662,21 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # Auto-approve queue is drained asynchronously in run_impl
         # after events are yielded (see _drain_auto_approve)
 
-        return events
+        if state.turns_over_at is None:
+            return events
+        return _without_late_turn(
+            state,
+            events,
+            closed_at=state.turns_over_at,
+            written_at=getattr(data, "written_at", None),
+        )
+
+    def _session_held(self, session_id: str, state: ClaudeStreamState) -> bool:
+        """Another run of ours has this session (its registries or its lock)."""
+        owner = _SESSION_BG_STATE.get(session_id)
+        if owner is not None and owner is not state:
+            return True
+        return self.lock_for(ResumeToken(engine=ENGINE, value=session_id)).value == 0
 
     def process_error_events(
         self,
@@ -13576,10 +13781,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             and resume.is_continue
             and await _release_live_sessions_for_continue(get_run_base_dir())
         ):
-            yield EventFactory(self.engine).completed_error(
-                error=CONTINUE_BUSY_TEXT,
-                usage={PRESPAWN_BLOCKED_KEY: "continue_busy"},
-            )
+            yield self._continue_busy_event()
             return
         block_result = self._check_prespawn_ram_guard(resume)
         if block_result is not None:

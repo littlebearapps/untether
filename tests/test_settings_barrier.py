@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -14,16 +15,18 @@ from structlog.testing import capture_logs
 import untether.telegram.loop as telegram_loop
 from tests.telegram_fakes import FakeBot, FakeTransport, _empty_projects, _make_router
 from untether.config import ProjectConfig, ProjectsConfig
+from untether.context import RunContext
 from untether.markdown import MarkdownPresenter
 from untether.model import CompletedEvent, ResumeToken, StartedEvent, UntetherEvent
 from untether.runner_bridge import ExecBridgeConfig
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import get_run_options
-from untether.settings import TelegramFilesSettings
+from untether.settings import TelegramFilesSettings, TelegramTopicsSettings
 from untether.telegram import arrival_order, settings_barrier
 from untether.telegram.api_models import File
 from untether.telegram.bridge import TelegramBridgeConfig
-from untether.telegram.chat_prefs import ChatPrefsStore
+from untether.telegram.chat_prefs import ChatPrefsStore, shared_prefs_store
+from untether.telegram.topic_state import TopicStateStore, resolve_state_path
 from untether.telegram.types import (
     TelegramDocument,
     TelegramIncomingMessage,
@@ -284,6 +287,195 @@ async def test_drop_upload_waiting_for_settings(
     )
 
 
+class _AlbumBot(FakeBot):
+    async def get_file(self, file_id: str) -> File:
+        return File(file_path=f"files/{file_id}")
+
+    async def download_file(self, file_path: str) -> bytes:
+        return b"hello"
+
+
+def _part(album: str, message_id: int, caption: str = "") -> TelegramIncomingMessage:
+    name = f"{album}{message_id}.txt"
+    doc = TelegramDocument(name, name, "text/plain", 5, {})
+    return replace(_msg(caption, message_id), document=doc, media_group_id=album)
+
+
+async def _albums(
+    tmp_path: Path, updates: list[Any], *, topics: bool = False, listen: str = "all"
+) -> tuple[list[str], list[str], list[str]]:
+    """Feed *updates* (a number: wait so long) with a 0.2 s album window; the
+    files saved, the prompts run and what the bot sent."""
+    transport = FakeTransport()
+    prompts: list[str] = []
+
+    class Runner(ModeRecordingRunner):
+        async def run(self, prompt, resume):
+            prompts.append(prompt)
+            async for event in super().run(prompt, resume):
+                yield event
+
+    project = ProjectConfig("here", tmp_path, Path(".worktrees"))
+    cfg = _cfg(tmp_path, Runner(), transport, ProjectsConfig({"here": project}, "here"))
+    cfg.bot = _AlbumBot()
+    cfg.session_mode = "chat"
+    cfg.media_group_debounce_s = 0.2
+    cfg.files = TelegramFilesSettings(enabled=True, auto_put_mode="prompt")
+    if topics:
+        cfg.topics = TelegramTopicsSettings(enabled=True, scope="main")
+        store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+        for thread in (7, 8):
+            await store.set_context(CHAT, thread, RunContext(project="here"))
+    if listen == "mentions":
+        prefs = ChatPrefsStore(tmp_path / "telegram_chat_prefs_state.json")
+        await prefs.set_listen_mode(CHAT, "mentions")
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        for update in updates:
+            if isinstance(update, float):
+                await anyio.sleep(update)
+            else:
+                yield update
+        await anyio.sleep(0.5)
+
+    with anyio.fail_after(10):
+        await telegram_loop.run_main_loop(cfg, poller)
+    saved = sorted(path.name for path in tmp_path.rglob("*.txt"))
+    return saved, prompts, [c["message"].text for c in transport.send_calls]
+
+
+@pytest.mark.parametrize("command", ["/new", "/cancel"])
+@pytest.mark.parametrize("caption", ["read this", ""])
+@pytest.mark.parametrize("topic", [False, True])
+async def test_1872_drop_an_album_still_being_collected(
+    tmp_path: Path, command: str, caption: str, topic: bool
+) -> None:
+    """Parts that come after the command go with it, in the window or later;
+    an album sent after the command runs."""
+    updates: list[Any] = [
+        _part("old", 11, caption),
+        _msg(command, 12),
+        _part("old", 13),
+        0.4,
+        _part("old", 14),
+        _part("next", 15, "read these"),
+        _part("next", 16),
+    ]
+    if topic:
+        updates = [
+            u
+            if isinstance(u, float)
+            else replace(
+                u,
+                chat_type="supergroup",
+                thread_id=7,
+                is_topic_message=True,
+                is_forum=True,
+            )
+            for u in updates
+        ]
+    saved, prompts, sent = await _albums(tmp_path, updates, topics=topic)
+    assert [name.rsplit("_")[-1] for name in saved] == ["next15.txt", "next16.txt"]
+    assert len(prompts) == 1 and "read these" in prompts[0]
+    notices = [text for text in sent if "Dropped" in text]
+    assert len(notices) == 1
+    assert f"Dropped 1 message sent just before {command}" in notices[0]
+    assert not any("nothing running" in text for text in sent)
+
+
+@pytest.mark.parametrize("command", ["/new", "/cancel"])
+async def test_1872_a_voice_note_in_between_does_not_save_the_album(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """The album's window runs on during the transcription."""
+
+    async def transcribe(**_: Any) -> None:
+        await anyio.sleep(0.5)
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    voice = replace(_msg("", 12), voice=TelegramVoice("v", None, None, None, {}))
+    saved, prompts, sent = await _albums(
+        tmp_path, [_part("old", 11, "read this"), voice, _msg(command, 13)]
+    )
+    assert saved == [] and prompts == []
+    # One for the album, one for the voice note (#1894).
+    assert len([text for text in sent if "Dropped 1 message" in text]) == 2
+    assert not any("nothing running" in text for text in sent)
+
+
+async def test_1872_a_caption_is_not_a_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Behind a voice note, an album captioned ``/new`` dropped the one before."""
+
+    async def transcribe(**_: Any) -> None:
+        await anyio.sleep(0.1)
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    voice = replace(_msg("", 12), voice=TelegramVoice("v", None, None, None, {}))
+    saved, _, sent = await _albums(
+        tmp_path, [_part("old", 11, "read this"), voice, _part("next", 13, "/new")]
+    )
+    assert any("old11" in name for name in saved)
+    assert not any("Dropped" in text for text in sent)
+
+
+async def test_1872_only_the_senders_own_album_in_that_topic_is_dropped(
+    tmp_path: Path,
+) -> None:
+    here = {
+        "chat_type": "supergroup",
+        "is_topic_message": True,
+        "is_forum": True,
+        "thread_id": 7,
+    }
+    saved, prompts, _ = await _albums(
+        tmp_path,
+        [
+            replace(_part("side", 11, "side"), **{**here, "thread_id": 8}),
+            replace(_part("bob", 12, "bob"), **here, sender_id=999),
+            replace(_part("own", 13, "own"), **here),
+            replace(_msg("/cancel", 14), **here),
+        ],
+        topics=True,
+    )
+    assert len(saved) == 2 and not any("own" in name for name in saved)
+    assert len(prompts) == 2
+
+
+@pytest.mark.parametrize(("command", "kept"), [("/cancel", True), ("/new", False)])
+async def test_1872_a_cancel_of_one_card_leaves_the_album(
+    tmp_path: Path, command: str, kept: bool
+) -> None:
+    saved, prompts, sent = await _albums(
+        tmp_path,
+        [
+            _part("own", 11, "read this"),
+            replace(_msg(command, 12), reply_to_message_id=5),
+        ],
+    )
+    assert bool(saved) is bool(prompts) is kept
+    assert any("Dropped" in text for text in sent) is not kept
+
+
+async def test_1872_an_album_not_meant_for_the_bot_is_not_mentioned(
+    tmp_path: Path,
+) -> None:
+    group = {"chat_type": "supergroup"}
+    saved, prompts, sent = await _albums(
+        tmp_path,
+        [
+            replace(_part("own", 11, "hi"), **group),
+            replace(_msg("/cancel", 12), **group),
+        ],
+        listen="mentions",
+    )
+    assert saved == [] and prompts == []
+    assert [text for text in sent if "Dropped" in text or "nothing" in text] == [
+        "nothing running in this chat."
+    ]
+
+
 async def test_bare_model_after_model_set_shows_the_new_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -365,8 +557,130 @@ async def test_typed_config_waits_once(
 
 
 def test_continue_is_not_a_settings_command() -> None:
-    # #1265: /continue runs inline in the update loop and never waits.
+    # It waits for them (#1887); nothing waits for it.
     assert "continue" not in settings_barrier.SETTINGS_COMMANDS
+
+
+# ── #1887: /continue waits for them too ────────────────────────────────────
+
+
+class ContinueRunner(ModeRecordingRunner):
+    """Records each run's prompt and resume token as well."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.prompts: list[str] = []
+        self.resumes: list[ResumeToken | None] = []
+
+    async def run(
+        self, prompt: str, resume: ResumeToken | None
+    ) -> AsyncIterator[UntetherEvent]:
+        self.prompts.append(prompt.rsplit("\n", 1)[-1])
+        self.resumes.append(resume)
+        async for event in super().run(prompt, resume):
+            yield event
+
+
+async def test_1887_continue_runs_in_the_mode_set_just_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two settings commands still on their way, then two /continue: the
+    update loop goes on, and both run in the new mode, in the order sent."""
+    original = ChatPrefsStore.set_engine_override
+    release = anyio.Event()
+
+    async def slow_set(self, *args, **kwargs):
+        await release.wait()
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatPrefsStore, "set_engine_override", slow_set)
+    runner = ContinueRunner()
+    cfg = _cfg(tmp_path, runner, FakeTransport())
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        with anyio.fail_after(5):
+            yield _msg("/model set opus", 10)
+            yield _msg("/planmode on", 11)
+            yield _msg("/continue first", 12)
+            yield _msg("/continue second", 13)
+            yield replace(_msg("other", 15), chat_id=CHAT + 1, sender_id=CHAT + 1)
+            while CHAT + 1 not in runner.directories:
+                await anyio.sleep(0.01)
+            assert runner.prompts == ["other"]
+            release.set()
+            while len(runner.prompts) < 3:
+                await anyio.sleep(0.01)
+
+    await telegram_loop.run_main_loop(cfg, poller)
+    assert runner.prompts == ["other", "first", "second"]
+    assert runner.modes == [None, "plan", "plan"]
+    continued = [r is not None and r.is_continue for r in runner.resumes]
+    assert continued == [False, True, True]
+
+
+async def test_1887_continue_after_ctx_set_runs_in_the_new_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = await _ctx_then(
+        tmp_path, monkeypatch, [_msg("/ctx set beta", 10), _msg("/continue go", 11)]
+    )
+    assert runner.ran == [("go", "beta")]
+
+
+async def test_1887_continue_does_not_run_when_the_settings_take_too_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_ctx: anyio.Event
+) -> None:
+    """It would run in the old project, or the old mode."""
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+    runner = ContinueRunner()
+    transport = FakeTransport()
+    project = ProjectConfig("here", tmp_path, Path(".worktrees"))
+    cfg = _cfg(tmp_path, runner, transport, ProjectsConfig({"here": project}, "here"))
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/ctx set here", 10)
+        yield _msg("/continue too soon", 11)
+        await anyio.sleep(0.3)
+        release_ctx.set()
+        yield _msg("/continue again", 12)
+        while not runner.prompts:
+            await anyio.sleep(0.01)
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    assert runner.prompts == ["again"]
+    (said,) = [
+        call
+        for call in transport.send_calls
+        if "so this message wasn't handled. Send it again" in call["message"].text
+    ]
+    assert said["options"].reply_to.message_id == 11
+
+
+@pytest.mark.parametrize("command", ["/new", "/cancel"])
+async def test_1887_drop_a_continue_waiting_for_settings(
+    tmp_path: Path, release_ctx: anyio.Event, command: str
+) -> None:
+    runner = ContinueRunner()
+    transport = FakeTransport()
+    project = ProjectConfig("here", tmp_path, Path(".worktrees"))
+    cfg = _cfg(tmp_path, runner, transport, ProjectsConfig({"here": project}, "here"))
+    cfg.session_mode = "chat"
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/ctx set here", 10)
+        yield _msg("/continue go", 11)
+        yield _msg(command, 12)
+        await anyio.wait_all_tasks_blocked()
+        release_ctx.set()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    assert runner.prompts == []
+    assert any(
+        f"Dropped 1 message sent just before {command}" in call["message"].text
+        for call in transport.send_calls
+    )
 
 
 # ── #1804: the project too, not only the settings ──────────────────────────
@@ -561,3 +875,554 @@ async def test_1804_drop_an_at_waiting_for_settings(
     dropped = any(f"Dropped 1 message sent just before {command}" in t for t in texts)
     assert dropped is (command is not None)
     assert scheduled == ([] if command else ["go"])
+
+
+# --- /listen decides about the messages sent after it (#1875) ---------------------
+
+
+class ListenChat:
+    """`/listen <mode>` is held until ``release``; prompts that ran, in order."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.release, self.held = anyio.Event(), anyio.Event()
+        self.prompts: list[str] = []
+        chat = self
+
+        class Runner(ModeRecordingRunner):
+            async def run(
+                self, prompt: str, resume: ResumeToken | None
+            ) -> AsyncIterator[UntetherEvent]:
+                chat.prompts.append(prompt.rsplit("\n", 1)[-1])
+                async for event in super().run(prompt, resume):
+                    yield event
+
+        self.cfg = _cfg(tmp_path, Runner(), FakeTransport())
+        self.prefs = shared_prefs_store(tmp_path / "untether.toml")
+        original = ChatPrefsStore.set_listen_mode
+
+        async def held_set(store: ChatPrefsStore, *args: Any) -> None:
+            self.held.set()
+            await self.release.wait()
+            await original(store, *args)
+
+        self.set_now = partial(original, self.prefs, CHAT)
+        monkeypatch.setattr(ChatPrefsStore, "set_listen_mode", held_set)
+
+    async def drive(self, *steps: Any) -> None:
+        async def poller(_cfg: TelegramBridgeConfig):
+            for step in steps:
+                if callable(step):
+                    await step()
+                else:
+                    yield step
+            self.release.set()
+            await anyio.sleep(0.2)
+
+        with anyio.fail_after(10):
+            await telegram_loop.run_main_loop(self.cfg, poller)
+
+
+@pytest.fixture
+def listen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ListenChat:
+    return ListenChat(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("before", "command", "ran"),
+    [
+        ("mentions", "/listen all", ["after", "and one more"]),
+        ("mentions", "/trigger all", ["after", "and one more"]),
+        ("mentions", "/listen clear", ["after", "and one more"]),
+        ("all", "/listen mentions", ["sent before"]),
+        ("mentions", "/listen show", []),
+    ],
+)
+async def test_listen_counts_for_the_messages_after_it(
+    listen: ListenChat, before: str, command: str, ran: list[str]
+) -> None:
+    await listen.set_now(before)
+    await listen.drive(
+        _msg("sent before", 9),
+        partial(anyio.sleep, 0.1),
+        _msg(command, 10),
+        _msg("after", 11),
+        partial(anyio.sleep, 0.1),
+        _msg("and one more", 12),
+    )
+    assert listen.prompts == ran
+    assert settings_barrier._IN_FLIGHT == {} and not settings_barrier._COMMANDS
+
+
+async def test_a_waiting_listen_holds_nothing_else(listen: ListenChat) -> None:
+    """Not the update loop, and no other chat."""
+    await listen.set_now("mentions")
+
+    async def others_ran() -> None:
+        with anyio.fail_after(5):
+            while len(listen.prompts) < 1 or not any(
+                "nothing" in call["message"].text
+                for call in listen.cfg.exec_cfg.transport.send_calls  # type: ignore[attr-defined]
+            ):
+                await anyio.sleep(0.01)
+        assert not listen.release.is_set()
+        assert listen.prompts == ["elsewhere"]
+
+    await listen.drive(
+        _msg("/listen all", 10),
+        listen.held.wait,
+        _msg("here", 11),
+        replace(_msg("elsewhere", 12), chat_id=CHAT + 1, sender_id=CHAT + 1),
+        replace(_msg("/cancel", 13), chat_id=CHAT + 2, sender_id=CHAT + 2),
+        others_ran,
+    )
+    assert listen.prompts == ["elsewhere", "here"]
+
+
+async def test_ignored_messages_wait_for_no_other_setting(
+    listen: ListenChat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def held(*_: Any, **__: Any) -> None:
+        listen.held.set()
+        await listen.release.wait()
+
+    monkeypatch.setattr(ChatPrefsStore, "set_engine_override", held)
+    await listen.set_now("mentions")
+    with capture_logs() as logs:
+        await listen.drive(
+            _msg("/planmode on", 10),
+            listen.held.wait,
+            _msg("chatter", 11),
+            partial(anyio.sleep, 0.1),
+        )
+    assert listen.prompts == []
+    assert not [e for e in logs if e["event"] == "prompt.settings_wait"]
+
+
+@pytest.mark.parametrize("command", ["/listen all", "/listen mentions"])
+async def test_listen_and_an_album_or_a_voice_note(
+    listen: ListenChat, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    counts = command.endswith("all")
+    await listen.set_now("mentions" if counts else "all")
+    heard: list[int] = []
+
+    async def transcribe(*, msg: TelegramIncomingMessage, **_: Any) -> None:
+        heard.append(msg.message_id)
+
+    async def album(_cfg: Any, messages: list[Any], *_: Any, **__: Any) -> None:
+        heard.append(messages[0].message_id)
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    monkeypatch.setattr(telegram_loop, "handle_media_group", album)
+    listen.cfg.files = TelegramFilesSettings(enabled=True)
+    doc = TelegramDocument("doc", "hello.txt", "text/plain", 5, {})
+    voice = TelegramVoice("v", "audio/ogg", 1, 1, {})
+    await listen.drive(
+        _msg(command, 10),
+        listen.held.wait,
+        replace(_msg("read this", 11), document=doc, media_group_id="album"),
+        replace(_msg("", 12), voice=voice),
+        partial(anyio.sleep, 0.2),
+    )
+    assert sorted(heard) == ([11, 12] if counts else [])
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/new"])
+async def test_1894_drop_a_prompt_waiting_for_listen(
+    listen: ListenChat, command: str
+) -> None:
+    """It ran when the setting landed, after the ``/cancel``."""
+    await listen.set_now("mentions")
+    await listen.drive(
+        _msg("/listen all", 10),
+        listen.held.wait,
+        _msg("dropped", 11),
+        partial(anyio.sleep, 0.1),  # it waits for the setting by now
+        _msg(command, 12),
+        _msg("sent after", 13),
+        partial(anyio.sleep, 0.1),
+    )
+    assert listen.prompts == ["sent after"]
+    sent = [c["message"].text for c in listen.cfg.exec_cfg.transport.send_calls]  # type: ignore[attr-defined]
+    (notice,) = [text for text in sent if "Dropped" in text]
+    assert f"Dropped 1 message sent just before {command}" in notice
+    assert not any("nothing running" in text for text in sent)
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/new", None])
+async def test_1872_drop_an_album_waiting_for_listen(
+    listen: ListenChat, monkeypatch: pytest.MonkeyPatch, command: str | None
+) -> None:
+    """The album is complete, but `/listen all` hasn't landed. Another part that
+    comes in meanwhile belongs to it."""
+    await listen.set_now("mentions")
+    ran: list[list[int]] = []
+
+    async def album(_cfg: Any, messages: list[Any], *_: Any, **__: Any) -> None:
+        ran.append([message.message_id for message in messages])
+
+    monkeypatch.setattr(telegram_loop, "handle_media_group", album)
+    listen.cfg.files = TelegramFilesSettings(enabled=True)
+    doc = TelegramDocument("doc", "hello.txt", "text/plain", 5, {})
+    part = replace(_msg("", 11), document=doc, media_group_id="album")
+    await listen.drive(
+        _msg("/listen all", 10),
+        listen.held.wait,
+        part,
+        partial(anyio.sleep, 0.1),  # its window is over
+        *([_msg(command, 13)] if command else []),
+        replace(part, message_id=12),
+        partial(anyio.sleep, 0.1),
+    )
+    sent = [c["message"].text for c in listen.cfg.exec_cfg.transport.send_calls]  # type: ignore[attr-defined]
+    dropped = [t for t in sent if f"sent just before {command}" in t]
+    assert ran == ([] if command else [[11, 12]])
+    assert len(dropped) == (1 if command else 0)
+
+
+# ── the wait ends with the write; without it nothing runs ──────────────────
+
+
+class _HeldReply(FakeTransport):
+    """The reply to message 10, a settings command, waits for the send limit."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = anyio.Event()
+
+    async def send(self, *, channel_id, message, options=None):
+        reply_to = options.reply_to if options is not None else None
+        if reply_to is not None and reply_to.message_id == 10:
+            await self.release.wait()
+        return await super().send(
+            channel_id=channel_id, message=message, options=options
+        )
+
+
+@pytest.mark.parametrize("slow", ["reply", "write"])
+@pytest.mark.parametrize(
+    "update",
+    [
+        _msg("hello", 11),
+        _msg("/continue hello", 11),
+        _msg("/queue hello", 11),
+        replace(_msg("read this", 11), document=DOC),
+        replace(_msg("", 11), document=DOC),
+        replace(_msg("read this", 11), document=DOC, media_group_id="album"),
+        replace(_msg("", 11), voice=TelegramVoice("v", None, None, None, {})),
+    ],
+    ids=["prompt", "continue", "queue", "upload", "bare upload", "album", "voice"],
+)
+async def test_1887_what_a_slow_settings_command_holds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    release_ctx: anyio.Event,
+    update: TelegramIncomingMessage,
+    slow: str,
+) -> None:
+    """In a busy chat only the command's reply was slow; its setting had long
+    been saved. With the write itself outstanding, nothing is run or saved."""
+
+    async def transcribe(**_: Any) -> str:
+        return "hello"
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.3 if slow == "write" else 15.0)
+    projects = {}
+    for name in ("alpha", "beta"):
+        (tmp_path / name).mkdir()
+        projects[name] = ProjectConfig(name, tmp_path / name, Path(".worktrees"))
+    runner, transport = ModeRecordingRunner(), _HeldReply()
+    cfg = _cfg(tmp_path, runner, transport, ProjectsConfig(projects, "alpha"))
+    cfg.bot = _UploadBot()
+    cfg.session_mode = "chat"
+    cfg.files = TelegramFilesSettings(enabled=True, auto_put_mode="prompt")
+    if slow == "reply":
+        release_ctx.set()
+
+    def saved(name: str) -> list[Path]:
+        return list((tmp_path / name).rglob("hello*.txt"))
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/ctx set beta", 10)
+        yield update
+        if slow == "write":
+            await anyio.sleep(0.8)
+        elif update.document is not None:
+            while not saved("beta"):
+                await anyio.sleep(0.01)
+        if slow == "reply" and (update.document is None or update.text):
+            while not runner.directories:
+                await anyio.sleep(0.01)
+        release_ctx.set()
+        transport.release.set()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    refused = [
+        call["options"].reply_to.message_id
+        for call in transport.send_calls
+        if "this message wasn't handled" in call["message"].text
+    ]
+    assert not saved("alpha")
+    if slow == "write":
+        assert refused == [11]  # once, and on that message
+        assert not runner.directories and not saved("beta")
+    else:
+        assert refused == []
+        assert set(runner.directories.values()) <= {tmp_path / "beta"}
+
+
+async def test_1887_a_command_that_changes_no_run_setting_holds_nothing_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+    never = anyio.Event()
+
+    async def held(*_: Any, **__: Any) -> None:
+        await never.wait()
+
+    monkeypatch.setattr(ChatPrefsStore, "set_followup_mode", held)
+    runner = ModeRecordingRunner()
+    cfg = _cfg(tmp_path, runner, FakeTransport())
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/steer", 10)
+        yield _msg("hello", 11)
+        while not runner.modes:
+            await anyio.sleep(0.01)
+        never.set()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    assert runner.modes == [None]
+
+
+@pytest.mark.parametrize("last", ["alpha", "beta", "gamma", None])
+async def test_1887_the_last_binding_names_the_topic(
+    tmp_path: Path, last: str | None
+) -> None:
+    """From alpha to beta, and on to *last* while Telegram still renames it: a
+    late rename neither undoes that nor has the last word."""
+    from untether.telegram.topics import _maybe_rename_topic
+
+    store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    shown = ["alpha"]  # the names Telegram has shown
+
+    async def bind(project: str) -> None:
+        context = RunContext(project=project)
+        await store.set_context(CHAT, 7, context)
+        await _maybe_rename_topic(
+            cfg, store, chat_id=CHAT, thread_id=7, context=context
+        )
+
+    class Bot(FakeBot):
+        async def edit_forum_topic(self, *_: Any, name: str, **__: Any) -> bool:
+            if name == "beta" and len(shown) == 1:
+                if last is None:
+                    await store.clear_context(CHAT, 7)
+                else:
+                    await store.set_context(CHAT, 7, RunContext(project=last))
+                    if last == "alpha":  # its own rename finds the name unchanged
+                        await _maybe_rename_topic(
+                            cfg,
+                            store,
+                            chat_id=CHAT,
+                            thread_id=7,
+                            context=RunContext(project=last),
+                        )
+            shown.append(name)
+            return True
+
+    projects = {
+        name: ProjectConfig(name, tmp_path, Path(".worktrees"))
+        for name in ("alpha", "beta", "gamma")
+    }
+    cfg = _cfg(
+        tmp_path,
+        ModeRecordingRunner(),
+        FakeTransport(),
+        ProjectsConfig(projects, "alpha"),
+    )
+    cfg.bot = Bot()
+    await store.set_context(CHAT, 7, RunContext(project="alpha"), topic_title="alpha")
+    await bind("beta")
+    bound = await store.get_context(CHAT, 7)
+    assert (bound.project if bound is not None else None) == last
+    assert shown[-1] == (last or "beta")
+    snapshot = await store.get_thread(CHAT, 7)
+    assert snapshot is not None and snapshot.topic_title == shown[-1]
+
+
+async def _voice_chat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *steps: Any,
+    listen: str = "all",
+) -> tuple[list[tuple[str, bool]], list[str], list[str]]:
+    """A run is working on "long job"; then *steps*, one after the other. A
+    voice note takes until the end to transcribe; a callable step gets what was
+    stopped so far. (prompt, resumed) of each run, the prompts of the stopped
+    ones and what the bot sent."""
+    transport, release = FakeTransport(), anyio.Event()
+    runs: list[tuple[str, bool]] = []
+    stopped: list[str] = []
+    working = anyio.Event()
+
+    class Runner(MockRunner):
+        async def run(self, prompt, resume):
+            runs.append((prompt.splitlines()[-1], resume is not None))
+            token = resume or ResumeToken(engine="codex", value=f"s{len(runs)}")
+            yield StartedEvent(engine="codex", resume=token, title="t")
+            if "long job" in prompt:
+                working.set()
+                try:
+                    await anyio.sleep_forever()
+                finally:
+                    stopped.append("long job")
+            yield CompletedEvent(engine="codex", ok=True, answer="ok", resume=token)
+
+    async def transcribe(*, msg: Any, **_: Any) -> str:
+        await release.wait()
+        return f"spoken {msg.message_id}"
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    project = ProjectConfig("here", tmp_path, Path(".worktrees"))
+    runner = Runner(events=[], engine="codex", answer="")
+    cfg = _cfg(tmp_path, runner, transport, ProjectsConfig({"here": project}, "here"))
+    cfg.session_mode = "chat"
+    cfg.voice_show_transcription = False
+    if listen == "mentions":
+        prefs = ChatPrefsStore(tmp_path / "telegram_chat_prefs_state.json")
+        await prefs.set_listen_mode(CHAT, "mentions")
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/codex long job", 10)
+        await working.wait()
+        for step in steps:
+            if callable(step):
+                await anyio.sleep(0.1)
+                step(stopped)
+            else:
+                yield step
+        await anyio.sleep(0.1)
+        release.set()
+
+    with anyio.fail_after(10):
+        await telegram_loop.run_main_loop(cfg, poller)
+    return runs, stopped, [c["message"].text for c in transport.send_calls]
+
+
+def _voice(message_id: int, **changes: Any) -> TelegramIncomingMessage:
+    note = TelegramVoice(f"v{message_id}", None, None, None, {})
+    return replace(_msg("", message_id), voice=note, **changes)
+
+
+def _is_stopped(stopped: list[str]) -> None:
+    assert stopped == ["long job"]
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/new"])
+async def test_1894_the_work_stops_though_a_voice_note_is_being_transcribed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    runs, _, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11),
+        _msg("and typed", 12),
+        _msg(command, 13),
+        _msg("the next one", 14),
+        _is_stopped,  # with the transcription still running
+        _msg("and another", 15),
+    )
+    assert [prompt for prompt, _ in runs[1:]] == ["the next one", "and another"]
+    # /new has cleared the session before the next prompt.
+    assert runs[1][1] is (command == "/cancel")
+    notices = [text for text in sent if "Dropped" in text]
+    assert len(notices) == 1
+    assert f"Dropped 2 messages sent just before {command}" in notices[0]
+    assert not any("nothing running" in text for text in sent)
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/new"])
+@pytest.mark.parametrize(
+    "behind", ["/fix-issue 123", "/at 60s later", "/codex now", "/continue go on"]
+)
+async def test_1894_whatever_starts_a_run_goes_with_the_voice_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, behind: str
+) -> None:
+    from untether.telegram import at_scheduler
+
+    runs, _, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11),
+        _msg(behind, 12),
+        _msg(command, 13),
+        _is_stopped,
+    )
+    assert len(runs) == 1  # only the long job
+    assert at_scheduler.cancel_pending_for_chat(CHAT) == 0
+    assert not any("Scheduled" in text for text in sent)
+    (notice,) = [text for text in sent if "Dropped" in text]
+    assert f"Dropped 2 messages sent just before {command}" in notice
+
+
+async def test_1894_another_persons_voice_note_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, _, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11, sender_id=999, chat_type="supergroup"),
+        replace(_msg("/cancel", 12), chat_type="supergroup"),
+        _is_stopped,
+    )
+    assert any("spoken 11" in prompt for prompt, _ in runs)
+    assert not any("Dropped" in text for text in sent)
+
+
+async def test_1894_a_cancel_of_one_card_leaves_the_voice_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, stopped, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11),
+        replace(_msg("/cancel", 12), reply_to_message_id=1),  # the run's card
+        _is_stopped,
+    )
+    assert any("spoken 11" in prompt for prompt, _ in runs)
+    assert not any("Dropped" in text for text in sent)
+
+
+async def test_1894_a_setting_sent_before_the_cancel_still_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11),
+        _msg("/verbose on", 12),
+        _msg("/cancel", 13),
+        _is_stopped,
+    )
+    assert any("Dropped 1 message" in text for text in sent)
+    assert any("verbose" in text.lower() for text in sent)
+
+
+async def test_1894_a_voice_note_not_meant_for_the_bot_is_not_mentioned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    group = {"chat_type": "supergroup"}
+    _, _, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11, sender_id=999, **group),
+        _voice(12, **group),
+        replace(_msg("/cancel", 13), **group),
+        _is_stopped,
+        listen="mentions",
+    )
+    assert not any("Dropped" in text for text in sent)

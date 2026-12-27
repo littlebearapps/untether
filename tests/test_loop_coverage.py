@@ -9,6 +9,7 @@ Tests for:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -1284,6 +1285,21 @@ class TestQueuedWaitNote:
             "untether.runners.claude.session_turn_pending", lambda sid: True
         )
         assert _queued_wait_note(self._token()) == expected
+
+    def test_1891_queued_note_while_the_session_is_being_closed(
+        self, monkeypatch
+    ) -> None:
+        """/cancel stops the tasks, so nothing starts "when they finish"."""
+        from untether.telegram.loop import _queued_wait_note
+
+        claude = "untether.runners.claude."
+        monkeypatch.setattr(claude + "session_linger_info", lambda sid: (True, 1))
+        monkeypatch.setattr(claude + "is_session_accepting", lambda sid: False)
+        monkeypatch.setattr(
+            claude + "get_live_session", lambda sid: SimpleNamespace(closing=True)
+        )
+        note = _queued_wait_note(self._token())
+        assert note is not None and "still finishing up" in note
 
     def test_queued_note_engine_without_backend_never_asks_claude(
         self, monkeypatch

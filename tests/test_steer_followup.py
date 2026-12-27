@@ -13,6 +13,7 @@ import structlog
 
 from tests.telegram_fakes import FakeTransport
 from untether import runner_bridge as rb
+from untether.context import RunContext
 from untether.model import Action, ActionEvent, ResumeToken
 from untether.runners import claude as claude_mod
 from untether.runners.claude import ClaudeStreamState, LiveSession
@@ -640,6 +641,27 @@ async def test_1821_no_notice_for_a_message_that_starts_at_once(
     assert "queued" in said
 
 
+@pytest.mark.parametrize("project", ["beta", "alpha", None])
+async def test_1891_a_run_that_starts_in_another_project_holds_nothing_up(
+    project: str | None,
+) -> None:
+    """It has no session yet, so only its project tells."""
+    task = _Busy("codex")
+    task.resume = None  # type: ignore[attr-defined]
+    task.context = RunContext(project="alpha")  # type: ignore[attr-defined]
+    running = {MessageRef(channel_id=CHAT, message_id=9): task}
+    cfg = _cfg("queue")
+    assert not await _steer(
+        cfg,
+        engine="codex",
+        token=None,
+        override="steer",
+        running=running,
+        project=project,
+    )
+    assert bool(_texts(cfg)) is (project != "beta")
+
+
 @pytest.mark.parametrize(
     "token",
     [None, ResumeToken(engine="claude", value="", is_continue=True)],
@@ -680,12 +702,23 @@ async def test_write_failure_falls_back() -> None:
     assert live.state.awaiting_injected == {}
 
 
-async def test_ask_pending_wins_over_steer() -> None:
+async def test_ask_pending_wins_over_steer(monkeypatch: pytest.MonkeyPatch) -> None:
     _live, pipe = _install()
     claude_mod._PENDING_ASK_REQUESTS["req-1"] = (CHAT, "Which one?")
+    monkeypatch.setitem(claude_mod._REQUEST_TO_SESSION, "req-1", SID)
     cfg = _cfg("steer")
     assert await _steer(cfg) is False
     assert pipe.sent == [] and _texts(cfg) == []
+
+
+async def test_1850_another_runs_question_holds_no_steer_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _live, pipe = _install()
+    claude_mod._PENDING_ASK_REQUESTS["req-1"] = (CHAT, "Which one?")
+    monkeypatch.setitem(claude_mod._REQUEST_TO_SESSION, "req-1", "another-session")
+    assert await _steer(_cfg("queue"), override="steer") is True
+    assert len(pipe.sent) == 1
 
 
 async def test_options_changed_on_idle_session_defers_to_queue() -> None:
@@ -1579,3 +1612,27 @@ def test_1591_reply_threads_ignored_outside_forums(owners: Any) -> None:
     reply in the owning chat is still the owner."""
     owners.record_session_owner("claude", SID, CHAT, None)
     assert not owners.session_owned_elsewhere("claude", SID, CHAT, 4242)
+
+
+async def test_1850_a_question_that_opens_while_a_steer_is_prepared_is_checked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from untether.interactive.questions import _ASK_QUESTION_FLOWS, AskQuestionState
+    from untether.telegram.approval_originator import NOT_APPROVER_TEXT
+
+    _live, pipe = _install()
+
+    async def opts(_token: ResumeToken) -> object:
+        claude_mod._PENDING_ASK_REQUESTS["req-1"] = (CHAT, "Which one?")
+        monkeypatch.setitem(claude_mod._REQUEST_TO_SESSION, "req-1", SID)
+        monkeypatch.setitem(
+            _ASK_QUESTION_FLOWS,
+            "req-1",
+            AskQuestionState("req-1", CHAT, [{"question": "Q"}], steer_uuid="u"),
+        )
+        return "opts-A"
+
+    cfg = _cfg("queue")
+    cfg.approver_user_ids = (1,)
+    assert await _steer(cfg, override="steer", run_options=opts) is True
+    assert pipe.sent == [] and _texts(cfg) == [NOT_APPROVER_TEXT]

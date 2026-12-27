@@ -132,6 +132,13 @@ class LiveSessionBackend(Protocol):
         engine may still run it after its stdin closes."""
         ...
 
+    def followup_next(self, session_id: str, command_uuid: str) -> bool:
+        """#1867: the engine has been given this very follow-up, hasn't given
+        up on it, and no turn of the session is open but its own (the engine
+        can be ahead of the bridge): a cancel now stops it and nothing else.
+        False when that isn't certain."""
+        ...
+
     async def inject_when_idle(
         self, session_id: str, text: str, *, command_uuid: str, **kwargs: Any
     ) -> bool:
@@ -235,6 +242,17 @@ class _ClaudeLive:
     def followup_unstarted(self, session_id: str) -> bool:
         live = self.get(session_id)
         return live is not None and bool(live.state.awaiting_injected)
+
+    def followup_next(self, session_id: str, command_uuid: str) -> bool:
+        live = self.get(session_id)
+        if live is not None and live.state.turn_open:
+            return live.state.turn_command_uuid == command_uuid
+        return (
+            live is not None
+            and live.idle
+            and self._claude()._awaiting_injected(live.state)
+            and command_uuid in live.state.awaiting_injected
+        )
 
     async def inject_when_idle(
         self, session_id: str, text: str, *, command_uuid: str, **kwargs: Any
@@ -367,6 +385,18 @@ class _CodexLive:
         live = self._live(session_id)
         return live is not None and live.pending_start is not None
 
+    def followup_next(self, session_id: str, command_uuid: str) -> bool:
+        live = self._live(session_id)
+        if live is not None and live.turn_open:
+            return live.turn_command_uuid == command_uuid
+        return (
+            live is not None
+            and self._cas()._expire_stale_start(live)
+            and (wait := live.pending_start) is not None
+            and wait.sent
+            and wait.command_uuid == command_uuid
+        )
+
     async def inject_when_idle(
         self, session_id: str, text: str, *, command_uuid: str, **kwargs: Any
     ) -> bool:
@@ -490,6 +520,17 @@ class _AgyLive:
         live = self._live()
         entry = live.entry(session_id)
         return entry is not None and live.line_pending(entry.state)
+
+    def followup_next(self, session_id: str, command_uuid: str) -> bool:
+        live = self._live()
+        entry = live.entry(session_id)
+        if entry is not None and entry.state.warm_turn_open:
+            return entry.state.warm_turn_uuid == command_uuid
+        return (
+            entry is not None
+            and live.line_pending(entry.state)
+            and command_uuid in [*entry.state.warm_uuids][entry.state.warm_expired :]
+        )
 
     async def inject_when_idle(
         self, session_id: str, text: str, *, command_uuid: str, **kwargs: Any

@@ -1425,6 +1425,9 @@ def test_1521_full_auto_after_safe_warns_until_new(monkeypatch) -> None:
         ]
         if found:  # right after StartedEvent (3-event contract)
             assert isinstance(events[0], StartedEvent) and events[1] is found[0]
+        # #1551: the final says it too.
+        notes = (events[-1].usage or {}).get("session_notes")
+        assert notes == ([e.action.title for e in found] or None)
         return found
 
     assert rows(None, stream) == []  # Full auto on a fresh thread: no row
@@ -1435,6 +1438,33 @@ def test_1521_full_auto_after_safe_warns_until_new(monkeypatch) -> None:
     assert len(rows("auto", stream)) == 1  # still read-only, still warned
     # /new gives a different thread id: no row.
     assert rows(None, [{**stream[0], "thread_id": "t-new"}, *stream[1:]]) == []
+
+
+@pytest.mark.parametrize("mode", [None, "safe"])
+def test_1880_a_thread_left_in_plan_mode_says_so_on_exec(monkeypatch, mode) -> None:
+    from untether.runners import codex_app_server
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    monkeypatch.setattr(codex_app_server, "_PLAN_THREADS", {"t-1880"})
+    runner = CodexRunner(codex_cmd="codex", extra_args=[])
+    failed = {"type": "turn.failed", "error": {"message": "boom"}}
+    for thread, end in (
+        ("t-1880", _STREAM_1240[-1]),
+        ("t-1880", failed),
+        ("t-new", failed),
+    ):
+        stream = [{**_STREAM_1240[0], "thread_id": thread}, _STREAM_1240[1], end]
+        with apply_run_options(EngineRunOptions(permission_mode=mode)):
+            events = _run_lines_1240(runner, runner.new_state("hi", None), stream)
+        notes = (events[-1].usage or {}).get("session_notes")
+        if thread == "t-new":
+            assert notes is None
+            continue
+        assert isinstance(events[0], StartedEvent)
+        assert events[1].action.id == "codex.plan_thread"
+        assert notes == [events[1].action.title]
+        assert "Plan mode" in notes[0] and "/new" in notes[0] and len(notes[0]) <= 300
+    codex_app_server._PLAN_THREADS.clear()
 
 
 # --- #1525: unattended exec Safe run gets the read-only footer data ---------

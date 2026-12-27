@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import os
 import secrets
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .. import arrival_mode
 from ..background_status import escape_markdown
 from ..interactive.preview import (
     format_command_preview,
@@ -37,7 +39,13 @@ from ..interactive.preview import (
     reason_line,
 )
 from ..interactive.questions import _ASK_QUESTION_FLOWS
-from ..interactive.registry import _REQUEST_TO_INPUT, Decision
+from ..interactive.registry import (
+    _REQUEST_TO_CHANNEL,
+    _REQUEST_TO_INPUT,
+    _REQUEST_TO_THREAD,
+    Decision,
+    request_stopping,
+)
 from ..logging import get_logger
 from ..markdown import inline_code, utf16_len, visible_controls
 from ..schemas import codex_app_server as cas
@@ -59,12 +67,18 @@ PERMISSIONS_APPROVAL = "item/permissions/requestApproval"
 APPROVAL_METHODS = frozenset({COMMAND_APPROVAL, FILE_APPROVAL, PERMISSIONS_APPROVAL})
 # #965: Plan mode questions, answered from the shared ask keyboard.
 USER_INPUT = "item/tool/requestUserInput"
+# #1850: the ``agentMessage`` its async question tool sends; Codex takes the
+# answer only as a user message, so it goes back as a ``turn/steer``.
+ASYNC_QUESTION = "request_user_input_async"
+QUESTIONS = frozenset({USER_INPUT, ASYNC_QUESTION})
 MAX_QUESTIONS = 3
 MAX_OPTIONS = 4
 QUESTION_ANSWERED = "❓ answered"
 QUESTION_ANSWERED_SECRET = "❓ answered (hidden)"
 QUESTION_WITHDRAWN = "❓ question withdrawn — Codex stopped waiting"
 QUESTION_CANCELLED = "❓ question cancelled"  # #1689: the user's /cancel or /new
+# #1850: the turn didn't wait (its final then repeats the question) or stopped.
+QUESTION_LEFT_OPEN = "❓ no answer before the turn ended"
 _PREFIX_MAX = 40
 _WHY_UNKNOWN = (
     "Codex didn't say. It asks when something needs more than its sandbox allows."
@@ -110,6 +124,12 @@ class Pending:
     # any question is ``isSecret`` (D5). Never holds an answer.
     ids: dict[str, str] = field(default_factory=dict)
     secret: bool = False
+    # #1850, async questions: the id the card's answer is steered with, those of
+    # every steer that can be the answer (the card's, each ``/steer``), and the
+    # one Codex read.
+    answer_uuid: str = ""
+    steer_uuids: set[str] = field(default_factory=set)
+    read_uuid: str | None = None
 
 
 @dataclass(slots=True)
@@ -581,6 +601,51 @@ def question_flow(
     return questions, ids
 
 
+def async_questions(item: cas.AgentMessageItem) -> list[dict[str, Any]]:
+    """#1850: the ``{title, options}`` questions of an async question message
+    in the shared ask flow's shape. Untyped on the wire: what can't be read
+    is left out, and so is a repeated title (the flow keys answers by it)."""
+    questions: dict[str, dict[str, Any]] = {}
+    for raw in item.questions or []:
+        title = raw.get("title") if isinstance(raw, dict) else None
+        if not isinstance(title, str) or not title.strip():
+            continue
+        listed = raw.get("options")
+        options = [
+            o.strip()
+            for o in (listed if isinstance(listed, list) else [])
+            if isinstance(o, str) and o.strip()
+        ]
+        questions.setdefault(
+            title.strip(),
+            {
+                "question": title.strip(),
+                "options": [{"label": o} for o in options[:MAX_OPTIONS]],
+                "more": options[MAX_OPTIONS:],
+                "multiSelect": False,
+            },
+        )
+    return list(questions.values())
+
+
+def note_question_steer(
+    run: CodexApprovals | None, steer_uuid: str, known: Collection[str] | None = None
+) -> None:
+    """#1850: a message steered in while one async question is open (``/steer
+    <answer>``) is its answer. With several open nothing says which. ``known``:
+    the questions its sender was checked against; not one asked since."""
+    pending = [
+        p for p in (run.pending.values() if run else ()) if p.method == ASYNC_QUESTION
+    ]
+    if any(steer_uuid in p.steer_uuids for p in pending):
+        return  # the answer to a card
+    waiting = [p for p in pending if p.answer is None]
+    if len(waiting) == 1 and (
+        known is None or any(run.pending.get(rid) is waiting[0] for rid in known)
+    ):
+        waiting[0].steer_uuids.add(steer_uuid)
+
+
 def question_answers(
     request_id: str, pending: Pending, decision: Decision
 ) -> dict[str, Any]:
@@ -677,6 +742,8 @@ class CodexResponder:
             return False
         if pending.method == USER_INPUT:
             return await self._answer_question(run, request_id, pending, decision)
+        if pending.method == ASYNC_QUESTION:
+            return await self._steer_answer(run, request_id, pending, decision)
         if decision.action in pending.decisions:
             action = decision.action
         else:
@@ -685,7 +752,11 @@ class CodexResponder:
             if action not in pending.decisions:
                 return False
         try:
-            written = await run.peer.reply(pending.rpc_id, pending.decisions[action])
+            written = await run.peer.reply(
+                pending.rpc_id,
+                pending.decisions[action],
+                guard=lambda: not request_stopping(request_id),
+            )
         except (CodexRpcClosed, CodexRpcWriteTimeout):
             return False
         if written:
@@ -708,7 +779,9 @@ class CodexResponder:
         # the flow right after this returns).
         _REQUEST_TO_INPUT.pop(request_id, None)
         try:
-            written = await run.peer.reply(pending.rpc_id, result)
+            written = await run.peer.reply(
+                pending.rpc_id, result, guard=lambda: not request_stopping(request_id)
+            )
         except (CodexRpcClosed, CodexRpcWriteTimeout):
             return False
         if written:
@@ -725,6 +798,65 @@ class CodexResponder:
                 secret=pending.secret,
             )
         return written
+
+    @staticmethod
+    async def _steer_answer(
+        run: CodexApprovals, request_id: str, pending: Pending, decision: Decision
+    ) -> bool:
+        """#1850: False when the turn can't take it any more; the question is
+        then in its final."""
+        from .codex_app_server import STEER_BACKEND
+
+        answers = [
+            (question, a["answers"][0])
+            for question, a in question_answers(request_id, pending, decision)[
+                "answers"
+            ].items()
+        ]
+        _REQUEST_TO_INPUT.pop(request_id, None)  # it holds the answers too
+        if not answers:
+            return False  # a tap this card never offered
+        several = sum(p.method == ASYNC_QUESTION for p in run.pending.values()) > 1
+        text = (
+            "\n\n".join(f"Q: {question}\nA: {answer}" for question, answer in answers)
+            if several or len(pending.ids) > 1
+            else answers[0][1]
+        )
+        session = run.session_key.removeprefix(f"{ENGINE}:")
+        turn = STEER_BACKEND.get(session)
+        chat = _REQUEST_TO_CHANNEL.get(request_id)
+
+        def may_answer() -> bool:
+            # Asked under the writer lock: the tap's own checks came earlier.
+            return not request_stopping(request_id) and (
+                turn is None
+                or chat is None
+                or arrival_mode.stricter_than_turn(
+                    chat,
+                    _REQUEST_TO_THREAD.get(request_id),
+                    ENGINE,
+                    turn.spawn_options,
+                    None,
+                )
+                is None
+            )
+
+        # Before the write: Codex can read the answer before this task goes on.
+        pending.answer = "answered"
+        pending.steer_uuids.add(pending.answer_uuid)
+        outcome = await STEER_BACKEND.steer(
+            session, text, command_uuid=pending.answer_uuid, guard=may_answer
+        )
+        if outcome != "steered":
+            pending.answer = None
+        logger.info(
+            "codex.app_server.async_question.answered",
+            request_id=request_id,
+            outcome=outcome,
+            typed=decision.answer is not None,
+            answer_len=len(text),
+        )
+        return outcome == "steered"
 
 
 def wire_name(result: Any) -> str:

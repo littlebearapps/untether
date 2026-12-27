@@ -223,16 +223,18 @@ class CodexRpcPeer:
         self.deferred.clear()
         self.closed_reason = reason
 
-    async def reply(self, rid: RequestId, result: Any) -> bool:
+    async def reply(
+        self, rid: RequestId, result: Any, *, guard: Callable[[], bool] | None = None
+    ) -> bool:
         """Answer a deferred server request, once. False (logged) for an id
         that isn't open, e.g. a second tap. Raises ``CodexRpcClosed`` after
-        ``close``."""
+        ``close``; ``guard`` as for :meth:`submit`."""
         if self.closed_reason is not None:
             raise CodexRpcClosed(self.closed_reason)
         if self.deferred.pop(rid, None) is None:
             logger.info("codex.rpc.reply_not_open", id=rid)
             return False
-        await self._write({"id": rid, "result": result})
+        await self._write({"id": rid, "result": result}, guard)
         return True
 
     async def feed(self, line: bytes) -> Response | Notification | ServerRequest | None:

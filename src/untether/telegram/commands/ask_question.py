@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from ...commands import CommandBackend, CommandContext, CommandResult
+from ...interactive.registry import request_stopping
 from ...logging import get_logger
 from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 
@@ -108,13 +109,17 @@ async def send_next_ask_question_message(
 
 
 async def take_typed_answer(
-    flow: AskQuestionState, text: str, *, at: float | None = None
+    flow: AskQuestionState,
+    text: str,
+    *,
+    at: float | None = None,
+    reply_to: MessageRef | None = None,
 ) -> bool | None:
     """#1818: a typed message answers the question *flow* is on. None: more
     questions are left and the caller sends the next one
     (:func:`send_next_ask_question_message`); else whether the answers reached
     the agent. The answer is recorded before the first await. ``at``: when
-    the message arrived."""
+    the message arrived; ``reply_to``: that message."""
     from ...interactive.questions import (
         answer_ask_question_with_options,
         format_question_message,
@@ -139,14 +144,24 @@ async def take_typed_answer(
         )
         await close_question_messages(request_id, QUESTION_NOTED)
         return None
-    return await _submit_answers(request_id, answer_ask_question_with_options)
+    return await _submit_answers(
+        request_id, answer_ask_question_with_options, reply_to=reply_to
+    )
 
 
 async def _submit_answers(
-    request_id: str, submit: Callable[[str], Awaitable[bool]]
+    request_id: str,
+    submit: Callable[[str], Awaitable[bool]],
+    *,
+    reply_to: MessageRef | None,
 ) -> bool:
-    """Send a finished flow's answers, then say on its cards what came of it."""
-    from ...interactive.questions import ask_flow_is_secret
+    """Send a finished flow's answers, then say on its cards what came of it.
+    ``reply_to``: what a notice that the agent never read them replies to."""
+    from ...interactive.questions import (
+        ask_flow_is_secret,
+        get_ask_question_flow_by_id,
+    )
+    from ...interactive.registry import _REQUEST_TO_SESSION, responder_for
     from ...runner_bridge import (
         QUESTION_DONE,
         QUESTION_NOT_SENT,
@@ -154,6 +169,8 @@ async def _submit_answers(
         advance_ask_action_model,
         clear_ask_action_model,
         close_question_messages,
+        register_followup_anchor,
+        settle_followup_anchor,
     )
 
     # #709: drop the keyboard from the MODEL before the await, so a heartbeat
@@ -162,7 +179,24 @@ async def _submit_answers(
     # race window.
     advance_ask_action_model(request_id, title=None, buttons=None)
     secret = ask_flow_is_secret(request_id)
-    sent = await submit(request_id)
+    flow, asker = get_ask_question_flow_by_id(request_id), responder_for(request_id)
+    steer_uuid = flow.steer_uuid if flow is not None else None
+    if steer_uuid and asker is not None and reply_to is not None:
+        # #1876: as for ``/steer``, so a turn that ends first says so.
+        register_followup_anchor(
+            steer_uuid,
+            session_id=_REQUEST_TO_SESSION.get(request_id, "").rpartition(":")[2],
+            reply_to=reply_to,
+            placeholder=None,
+            in_flight=True,
+            engine=asker.engine,
+        )
+    sent = False
+    try:
+        sent = await submit(request_id)
+    finally:
+        if steer_uuid:
+            settle_followup_anchor(steer_uuid, written=sent)
     not_sent = SECRET_NOT_SENT if secret else QUESTION_NOT_SENT
     advance_ask_action_model(
         request_id, title=ALL_ANSWERED if sent else not_sent, buttons=None
@@ -193,6 +227,8 @@ class AskQuestionCommand:
         from ...runners.claude import recently_resolved_ask_flow
 
         tap = parse_ask_callback(args_text)
+        if tap.request_id and request_stopping(tap.request_id):
+            return _NO_LONGER_NEEDED_TOAST  # #1850: its run is being cancelled
         # #698: the early answer fires before `handle` runs, so this toast is
         # the only feedback a late tap on an already-answered keyboard gets.
         # Don't tell the user "Selected" for a tap that will do nothing.
@@ -232,6 +268,9 @@ class AskQuestionCommand:
 
         tap = parse_ask_callback(ctx.args_text)
         action, option_idx_str = tap.action, tap.option
+        if tap.request_id and request_stopping(tap.request_id):
+            logger.info("ask_question.run_stopping", request_id=tap.request_id)
+            return None  # the early toast said so
 
         # #715: scope the lookup to the chat the tap came from. The resolver
         # returns the FIRST flow in the registry when unscoped, so with two
@@ -361,7 +400,9 @@ class AskQuestionCommand:
                 # All questions answered — send structured response.
                 is_secret = ask_flow_is_secret(flow.request_id)
                 success = await _submit_answers(
-                    flow.request_id, answer_ask_question_with_options
+                    flow.request_id,
+                    answer_ask_question_with_options,
+                    reply_to=ctx.message,
                 )
                 if success:
                     # Strip the inline keyboard from the final question message

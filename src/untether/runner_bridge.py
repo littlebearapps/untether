@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import anyio
 
+from . import arrival_mode
 from .antigravity import config_hold
 from .background_status import (
     CONTINUED_SUFFIX,
@@ -41,7 +42,7 @@ from .error_hints import codex_error_info_hint as _codex_error_info_hint
 from .error_hints import get_error_hint as _get_error_hint
 from .events import EventFactory
 from .interactive.buttons import CONTROL_CALLBACK_PREFIXES
-from .interactive.registry import _REQUEST_TO_SESSION
+from .interactive.registry import _REQUEST_TO_SESSION, bind_request_stop
 from .live_sessions import live_backend, record_session_owner, wait_closing_exited
 from .logging import bind_run_context, get_logger
 from .markdown import (
@@ -895,11 +896,14 @@ def _format_outbox_failed_notice(
     if len(failed) > _OUTBOX_NOTICE_NAME_CAP:
         lines.append(f"- … and {len(failed) - _OUTBOX_NOTICE_NAME_CAP} more")
     again = next((where for _, where, retry in failed if retry), None)
-    last = ["Untether removes it after 7 days."] if cleanup else []
+    it = "it" if len(failed) == 1 else "them"
+    last = [f"Untether removes {it} after 7 days."] if cleanup else []
     last.append(
         f"To try again, send /file get {again}"
         if again is not None
         else "It's too large for Telegram, so /file get can't send it either."
+        if len(failed) == 1
+        else "They're too large for Telegram, so /file get can't send them either."
     )
     lines.append(" ".join(last))
     return "\n".join(lines)
@@ -1421,7 +1425,7 @@ def _refresh_progress_settings(
 ) -> Any:
     """Push the current ``[progress]`` settings into ``presenter`` (#269).
 
-    ``override`` is a per-chat ``/verbose`` presenter built at run start: it
+    ``override`` is the per-chat ``/verbose`` presenter of the turn before: it
     takes the refreshed values too, except the verbosity it overrides.
     Returns the settings snapshot.
     """
@@ -3092,6 +3096,11 @@ class RunningTask:
     # #1732: set by /new (after a /cancel too): nothing may run on in its live
     # session, not even a turn that opens while the close is finishing.
     reset: anyio.Event = field(default_factory=anyio.Event)
+    # #1867: follow-ups cancelled from their own card before their turn opened
+    # (card -> the message it answers): the run's end marks the card cancelled.
+    cancelled_followups: dict[MessageRef, MessageRef] = field(default_factory=dict)
+    # #1877: a typed /cancel left its reply to the session's closing notices.
+    cancel_reply_due: bool = False
 
 
 RunningTasks = dict[MessageRef, RunningTask]
@@ -3324,6 +3333,7 @@ class ProgressEdits:
         # (``_last_approval_pending_emit_at`` stays the #526 log-pacing clock,
         # shared with the rate-limit / api-retry / compacting waits.)
         self._approval_first_reminder_sent: bool = False
+        self._approval_reminded_at: float = 0.0
         # #591: set once the final answer has been (or is about to be)
         # delivered ahead of subprocess exit. Suppresses further progress
         # repaints and the #470 post-result closing message so neither can
@@ -3783,6 +3793,11 @@ class ProgressEdits:
                 else:
                     threshold = self._STALL_THRESHOLD_APPROVAL
                 threshold_reason = "pending_approval"
+                # #1879: what else happens in the run meanwhile (a background
+                # agent's steps, say) doesn't answer the request.
+                waited = self._oldest_request_wait()
+                if waited is not None:
+                    elapsed = waited
             elif self._is_rate_limit_waiting():
                 # #495/#499/#500: throttled upstream — the run resumes on its
                 # own when the retry window elapses. Reuse the approval
@@ -3917,12 +3932,19 @@ class ProgressEdits:
             # not every ``stall_repeat_seconds`` once past the 30-min mark —
             # elapsed never resets while the request waits. Paced here, not
             # in the send block, so paced ticks don't bump ``stall_warn_count``.
+            # #1879: from the last reminder, whatever happened since.
             repeat_s = (
                 self._STALL_THRESHOLD_APPROVAL
                 if threshold_reason == "pending_approval"
                 else self._stall_repeat_seconds
             )
             if self._stall_warned and (now - self._last_stall_warn_at) < repeat_s:
+                continue
+            if (
+                threshold_reason == "pending_approval"
+                and self._approval_first_reminder_sent
+                and now - self._approval_reminded_at < repeat_s
+            ):
                 continue
 
             self._stall_warned = True
@@ -4046,7 +4068,7 @@ class ProgressEdits:
                         channel_id=self.channel_id,
                         engine=getattr(self.tracker, "engine", None),
                         pid=self.pid,
-                        seconds_since_last_event=round(elapsed, 1),
+                        seconds_since_last_event=round(now - self._last_event_at, 1),
                         last_action=last_action,
                         recent_events=[(round(t, 1), lbl) for t, lbl in recent[-3:]],
                         approval_pending=True,
@@ -4490,6 +4512,10 @@ class ProgressEdits:
                     # request, in its internal log form).
                     _approval_info = self._pending_request_info()
                     _is_approval_reminder = True
+                    # #1879: due by the oldest request, but about this one.
+                    named = self._request_age(_approval_info)
+                    if named is not None:
+                        mins = int(named // 60)
                     parts = [
                         _approval_reminder_headline(
                             _approval_info, mins, self._request_wait_s(_approval_info)
@@ -5052,6 +5078,20 @@ class ProgressEdits:
         except Exception as exc:  # noqa: BLE001 - monitor loop must not die
             logger.debug("progress_edits.request_info_probe_failed", error=str(exc))
             return None
+
+    def _oldest_request_wait(self) -> float | None:
+        """#1879: how long the oldest request that still waits here has waited;
+        None when the engine has no registry of them."""
+        excluded = self._surfaced_request_ids()
+        snaps = self._control_snapshots() or []
+        return max(
+            (s.age_s for s in snaps if s.request_id not in excluded), default=None
+        )
+
+    def _request_age(self, info: _PendingRequestInfo | None) -> float | None:
+        rid = info.request_id if info is not None else None
+        snaps = self._control_snapshots() or []
+        return next((s.age_s for s in snaps if s.request_id == rid), None)
 
     def _surfaced_request_ids(self) -> frozenset[str]:
         """#929: requests a follow-up / wake turn's edits must ignore — they
@@ -6106,6 +6146,7 @@ class ProgressEdits:
             if isinstance(_kb_rid, str) and _kb_rid:
                 _KEYBOARD_ACTIONS[_kb_rid] = (self, str(evt.action.id))
                 _KEYBOARD_ACTIONS_TS[_kb_rid] = time.monotonic()
+                bind_request_stop(_kb_rid, self.cancel_event)
         if isinstance(evt, ActionEvent) and evt.phase == "completed":
             # Withdrawn, timed out or cancelled: an answer has closed them.
             await self._close_question_messages(str(evt.action.id))
@@ -6257,6 +6298,7 @@ class ProgressEdits:
         reminders; on a failed send the previous ref is kept.
         """
         self._approval_first_reminder_sent = True
+        self._approval_reminded_at = self.clock()
         previous = self._approval_reminder_ref
         about = self._asked_by(info.request_id if info else None)
         try:
@@ -6480,6 +6522,7 @@ async def send_initial_progress(
     thread_id: ThreadId | None = None,
     trigger: str | None = None,
     followup_progress: bool = False,
+    presenter: Presenter | None = None,
 ) -> ProgressMessageState:
     last_rendered: RenderedMessage | None = None
 
@@ -6489,7 +6532,7 @@ async def send_initial_progress(
         context_line=context_line,
         meta_formatter=None,
     )
-    initial_rendered = cfg.presenter.render_progress(
+    initial_rendered = (presenter or cfg.presenter).render_progress(
         state,
         elapsed_s=0.0,
         label=label,
@@ -7067,8 +7110,8 @@ async def run_runner_with_cancel(
                         await delivered.wait()
 
                 # #776: /cancel (or /new) on a live session that is only
-                # holding between turns closes its stdin — the CLI stops its
-                # background tasks and exits cleanly (no SIGTERM, nothing
+                # holding between turns closes it: background work is stopped
+                # and the CLI exits cleanly (no SIGTERM, nothing
                 # quarantined). An active turn is still killed as before.
                 if (
                     running_task_is_live_idle(task)
@@ -7079,6 +7122,8 @@ async def run_runner_with_cancel(
                         task.resume.value,
                         "max_elapsed" if time_limit else "cancel",
                         notice=True,
+                        # A turn that opened just now is killed below.
+                        only_if_idle=True,
                     )
                 ):
                     with anyio.move_on_after(20):
@@ -7440,7 +7485,7 @@ def running_task_is_idle_after_result(task: Any) -> bool:
     if resume is None:
         return True
     # #1267: a Codex plugin job holding the session is work /cancel stops —
-    # the close's "⏹ Stopped …" notice is then the only reply.
+    # the close's "⏹ Stopping …" notice is then the only reply.
     live = live_backend(resume.engine)
     if live is not None and live.holds_background_jobs(resume.value):
         return False
@@ -7569,6 +7614,61 @@ def pop_followup_anchor(
         return None
     entry = _FOLLOWUP_ANCHORS.pop(command_uuid, None)
     return None if entry is None else (entry[1], entry[2])
+
+
+def _note_held_mode(
+    tracker: ProgressTracker, channel_id: ChannelId, message_id: MessageId
+) -> None:
+    """#1869: a message's run or turn begins. If the mode it was sent in holds
+    it, its card says so."""
+    note = arrival_mode.started(cast(int, channel_id), cast(int, message_id))
+    if note is not None:
+        tracker.note_event(
+            EventFactory(tracker.engine).action_completed(
+                action_id="untether.arrival_mode",
+                kind="note",
+                title=f"\N{INFORMATION SOURCE}\N{VARIATION SELECTOR-16} {note}",
+                ok=True,
+            )
+        )
+
+
+def task_behind_card(
+    running_tasks: RunningTasks, card: MessageRef
+) -> RunningTask | None:
+    """The run that a cancel on *card* stops, and nothing else with it.
+
+    #1867: also for a follow-up written into a live session whose turn isn't
+    open here yet: its events wait until the answer before it has been sent.
+    Only while the engine's own state says that it is the session's next turn,
+    or the one it has open already;
+    a follow-up still waiting to be written, or one the engine gave up on, has
+    an anchor too, and a cancel would hit another turn."""
+    if (task := running_tasks.get(card)) is not None:
+        return task
+    newest_first = [*running_tasks.values()][::-1]  # an older one may be closing
+    for task in newest_first:
+        if card in task.cancelled_followups:
+            return task  # a second tap
+    for command_uuid, (session_id, _reply_to, shown) in _FOLLOWUP_ANCHORS.items():
+        if shown != card:
+            continue
+        for task in newest_first:
+            if task.resume is None or task.resume.value != session_id:
+                continue
+            live = live_backend(task.resume.engine)
+            if live is not None and live.followup_next(session_id, command_uuid):
+                return task
+            return None
+    return None
+
+
+def note_card_cancelled(task: RunningTask, card: MessageRef) -> None:
+    """*task* is cancelled from *card*: if that is a follow-up's whose turn
+    isn't open yet, the run's end closes it."""
+    for _session_id, reply_to, shown in _FOLLOWUP_ANCHORS.values():
+        if shown == card:
+            task.cancelled_followups[card] = reply_to
 
 
 def _consume_absorbed_anchor(evt: UntetherEvent) -> None:
@@ -7782,7 +7882,7 @@ def _live_closing_notice(
         names += f" (+{n - 3} more)"
     noun = f"{n} background task{'s' if n != 1 else ''}"
     if reason == "cancel":
-        return f"\N{BLACK SQUARE FOR STOP} Stopped {noun}: {names}."
+        return f"\N{BLACK SQUARE FOR STOP} Stopping {noun}: {names}."
     if reason == "options_changed":
         return (
             f"\N{GEAR}\N{VARIATION SELECTOR-16} Settings changed — stopping {noun}: "
@@ -7824,18 +7924,21 @@ def _wake_cap_notice(cap: Any) -> str:
     )
 
 
-def _live_closed_notice(quarantined: bool) -> str:
+def _live_closed_notice(quarantined: bool, reason: str | None = None) -> str:
     """#829: the silent follow-up once a close that stopped tasks has ended —
-    whether the next message continues the same session."""
+    whether the next message continues the same session. Never after /new."""
+    if reason == "new":
+        return "\N{BLACK SQUARE FOR STOP} Stopped."
     if quarantined:
         return (
             "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} The session didn't stop "
             "cleanly, so your next message starts a fresh session (Claude won't "
             "remember this run). Partial work may be left in the working tree."
         )
+    done = "\N{BLACK SQUARE FOR STOP} Stopped. " if reason == "cancel" else ""
     return (
-        "\N{LEFTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16} Reply to continue "
-        "in the same session."
+        f"{done}\N{LEFTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16} Reply to "
+        "continue in the same session."
     )
 
 
@@ -7997,6 +8100,7 @@ class FollowupTurnRouter:
         on_turn_started: Callable[[], None] | None = None,
         discard_progress: Callable[[_TurnCtx], Awaitable[None]] | None = None,
         on_turn_opened: Callable[[_TurnCtx], None] | None = None,
+        on_turn_ended: Callable[[_TurnCtx], None] | None = None,
     ) -> None:
         self._new_tracker = new_tracker
         # Re-reads ``[progress]`` so a hot-reloaded toggle reaches turns of
@@ -8005,6 +8109,9 @@ class FollowupTurnRouter:
         self._on_turn_started = on_turn_started
         # Sees the turn as soon as it is open, before any Telegram wait.
         self._on_turn_opened = on_turn_opened
+        # Likewise as soon as its result is in: the next turn may be running
+        # before this one's answer has been sent.
+        self._on_turn_ended = on_turn_ended
         self._create_progress = create_progress
         self._close_progress = close_progress
         self._deliver = deliver
@@ -8236,6 +8343,8 @@ class FollowupTurnRouter:
                 header=ctx.header,
             )
         ctx.delivery["ended"] = True  # #1815: /export has this turn's ending
+        if self._on_turn_ended is not None:
+            self._on_turn_ended(ctx)
         completed = CompletedEvent(
             engine=evt.engine,
             ok=bool(evt.ok),
@@ -8412,6 +8521,7 @@ _PLAIN_PRESPAWN_BLOCKS = frozenset(
         "compact_unavailable",  # #1472
         "codex_mode_needs_app_server",  # #1444
         "session_other_project",  # OpenCode
+        "plan_withdrawn",  # #1881
     }
 )
 
@@ -9002,6 +9112,8 @@ async def handle_message(
             "permissionMode": passed_mode,
         }
 
+    _note_held_mode(progress_tracker, incoming.channel_id, incoming.message_id)
+
     # #269: refresh progress settings on the default presenter so edits
     # to [progress].max_actions / [progress].verbosity in untether.toml
     # apply on the next run. Per-chat /verbose overrides downstream of
@@ -9245,15 +9357,26 @@ async def handle_message(
         "run_turns": 0,  # #1125
         "sid": None,
         "closed": False,
+        "told": False,  # #1877: the reply is out, so its notices may follow
+        "held": [],
     }
 
-    async def _budget_stop_close() -> None:
-        """#896: end the live session after the reply that passed the budget.
-        Only at idle — a turn already running is never cut; the next turn
-        boundary retries."""
-        sid = budget_stop["sid"]
-        if sid is None or budget_stop["closed"]:
+    async def _budget_stop_close(*, delivered: bool = True) -> None:
+        """#896: end the live session that passed the budget, before its reply
+        is sent (#1877: Telegram can take long, and Claude could start another
+        turn). Only at idle — a turn already running is never cut; the next
+        turn boundary retries. The notices wait for the reply."""
+        if budget_stop["sid"] is None:
             return
+        if not budget_stop["closed"]:
+            await _budget_stop_close_now(budget_stop["sid"])
+        if delivered:
+            budget_stop["told"] = True
+            held, budget_stop["held"] = budget_stop["held"], []
+            for notice in held:
+                await _queue_live_notice(*notice)
+
+    async def _budget_stop_close_now(sid: str) -> None:
         from .budget_gate import BUDGET_STOP_REASON
         from .runners.claude import close_live_session
 
@@ -9831,6 +9954,7 @@ async def handle_message(
             answer_len=len(final_answer or ""),
             defer_journal=quiet_line is not None,
         )
+        await _budget_stop_close(delivered=False)
         if quiet_line is not None:
             quiet = (
                 acct.cost_alert is None
@@ -9911,8 +10035,8 @@ async def handle_message(
             )
         final_presenter = effective_presenter
         decision_card = review_card(completed.usage)
-        if decision_card is not None and decision_card["buttons"]:
-            # What the card decides on is shown whole: never trimmed.
+        if decision_card is not None:
+            # What the card is about is shown whole: never trimmed.
             whole = getattr(effective_presenter, "splitting", None)
             final_presenter = whole() if whole is not None else effective_presenter
         final_rendered = final_presenter.render_final(
@@ -10000,6 +10124,12 @@ async def handle_message(
                 final_rendered,
                 _unattended_footer(unattended),
                 code=str(unattended.get("trigger") or "") or None,  # #1638
+            )
+
+        # #1551, #1880: why the Codex session can't write, and /new.
+        for note in (completed.usage or {}).get("session_notes") or ():
+            final_rendered = _insert_footer_line(
+                final_rendered, "\n" + note.replace("`", "")
             )
 
         if (completed.usage or {}).get("project_config_untrusted") is True:
@@ -10350,14 +10480,62 @@ async def handle_message(
             wait_s=_CLOSING_NOTICE_FINAL_WAIT_S,
         )
 
+    # #1877: sent one after the other by a task of their own. The process can be
+    # gone before "Stopping…" is out, and its teardown doesn't wait for long.
+    live_notice_queue: list[tuple[str, dict[str, Any]]] = []
+    live_notice_sender = {"busy": False}
+
     async def _on_live_notice(kind: str, payload: dict[str, Any]) -> None:
+        if payload.get("reason") == "budget_stop" and not budget_stop["told"]:
+            budget_stop["held"].append((kind, payload))
+            return
+        await _queue_live_notice(kind, payload)
+
+    async def _queue_live_notice(kind: str, payload: dict[str, Any]) -> None:
+        live_notice_queue.append((kind, payload))
+        if live_notice_sender["busy"]:
+            return
+        live_notice_sender["busy"] = True
+        if (tg := turn_task_group["tg"]) is not None:
+            tg.start_soon(_send_live_notices)  # the run ends after it
+        else:
+            await _send_live_notices()
+
+    async def _send_live_notices() -> None:
+        try:
+            # Shielded and bounded, as ``_delete_turn_ephemeral``.
+            with anyio.move_on_after(60, shield=True):
+                while live_notice_queue:
+                    await _send_live_notice(*live_notice_queue.pop(0))
+        finally:
+            live_notice_sender["busy"] = False
+
+    async def _send_live_notice(kind: str, payload: dict[str, Any]) -> None:
         if kind == "not_run":
             # Per turn, the first one included (no #887 gate: it isn't a
             # session notice).
-            await _on_steers_not_run(payload)
+            # Off the reader's task: a busy outbox holds a send for seconds.
+            if (tg := turn_task_group["tg"]) is not None:
+                tg.start_soon(_on_steers_not_run, payload)
+            else:
+                await _on_steers_not_run(payload)
             return
+        # /new says itself what it stopped.
+        answers_cancel = (
+            payload.get("reason") == "cancel"
+            and running_task is not None
+            and running_task.cancel_reply_due
+            and not running_task.reset.is_set()
+        )
         if not live_notices["all"] and payload.get("reason") != "abs_cap":
-            return  # #887: before the first result only the time limit speaks
+            if running_task is None or not answers_cancel:
+                return  # #887: before the first result only the time limit speaks
+            # #1877: after the answer that is on its way. If none goes out, the
+            # run's card says "cancelled" instead.
+            while not final_delivery["sent"]:
+                if running_task.done.is_set():
+                    return
+                await anyio.sleep(_CLOSING_NOTICE_POLL_S)
         if kind == "died":
             await _on_live_died(payload)
             return
@@ -10365,13 +10543,17 @@ async def handle_message(
             reason = closing_named_tasks.pop("reason", None)
             if reason is None:
                 return
+            if running_task is not None and running_task.reset.is_set():
+                reason = "new"
             quarantined = payload.get("quarantined") is True
             if reason == "options_changed" and not quarantined:
                 return  # the queued message already resumes the session
             try:
                 await cfg.transport.send(
                     channel_id=incoming.channel_id,
-                    message=RenderedMessage(text=_live_closed_notice(quarantined)),
+                    message=RenderedMessage(
+                        text=_live_closed_notice(quarantined, reason)
+                    ),
                     options=SendOptions(
                         reply_to=turn_router.last_reply_to,
                         notify=False,
@@ -10400,6 +10582,8 @@ async def handle_message(
             payload.get("reason") == "abs_cap" and payload.get("mid_turn") is True
         )
         if not tasks and not hooks and not codex_jobs and not cap_mid_turn:
+            if answers_cancel:  # its work ended just now: only "Stopped"
+                closing_named_tasks["reason"] = "cancel"
             if payload.get("reason") == "wake_cap":
                 # #925 §14.4: say why the self-paced loop stopped.
                 try:
@@ -10594,12 +10778,20 @@ async def handle_message(
         the live run. A follow-up's "⏳ queued" card counts from the turn's
         start: the scheduler has let go of it, and its first edit can wait on
         Telegram's pacing. ``_close_turn_progress`` takes it out again."""
+        _note_held_mode(ctx.tracker, incoming.channel_id, ctx.reply_to.message_id)
         if (
             ctx.progress_ref is not None
             and running_task is not None
             and running_tasks is not None
+            and not ctx.delivery.get("ended")
         ):
             running_tasks[ctx.progress_ref] = running_task
+            running_task.cancelled_followups.pop(ctx.progress_ref, None)
+
+    def _unregister_turn_card(ctx: _TurnCtx) -> None:
+        """#1867: a cancel on it would stop the turn after this one."""
+        if ctx.progress_ref is not None and running_tasks is not None:
+            running_tasks.pop(ctx.progress_ref, None)
 
     async def _create_turn_progress(ctx: _TurnCtx) -> None:
         st = await send_initial_progress(
@@ -10614,6 +10806,7 @@ async def handle_message(
             thread_id=incoming.thread_id,
             trigger=unattended_trigger(context),  # #1515
             followup_progress=True,
+            presenter=effective_presenter,  # it can show rows already (#1871)
         )
         if st.ref is None:
             ctx.progress_gave_up |= st.unconfirmed  # #1029
@@ -10642,9 +10835,7 @@ async def handle_message(
         if running_task is not None:
             turn_edits.cancel_event = running_task.cancel_requested
         ctx.edits = turn_edits
-        if ctx.progress_ref is not None and running_tasks is not None:
-            # The edit may have failed over to a new message.
-            running_tasks.pop(ctx.progress_ref, None)
+        _unregister_turn_card(ctx)  # the edit may have moved to a new message
         ctx.progress_ref = st.ref
         _register_turn_card(ctx)
         scope = anyio.CancelScope()
@@ -10672,8 +10863,7 @@ async def handle_message(
                 await ctx.edits.delete_ephemeral()
         if ctx.edits_scope is not None:
             ctx.edits_scope.cancel()
-        if ctx.progress_ref is not None and running_tasks is not None:
-            running_tasks.pop(ctx.progress_ref, None)
+        _unregister_turn_card(ctx)
 
     async def _delete_turn_ephemeral(turn_edits: ProgressEdits) -> None:
         # Shielded and bounded (as the run-end ``turn_router.aclose``), so a
@@ -10780,6 +10970,7 @@ async def handle_message(
                     elapsed_s=clock() - ctx.started_at,
                     answer_len=len(completed.answer or ""),
                 )
+                await _budget_stop_close(delivered=False)
             await _deliver_turn_cancelled(ctx)
             await _deliver_outbox_now(ctx.reply_to.message_id)
             await _bg_after_turn()
@@ -10794,6 +10985,27 @@ async def handle_message(
     async def _resolve_unrun_followups() -> None:
         """Follow-ups written into the live session whose turn never started
         (the session ended first) must not sit on "⏳ queued" forever."""
+        if running_task is not None:
+            # First, also one whose write has failed and has no anchor any more.
+            for card, reply_to in [*running_task.cancelled_followups.items()]:
+                for uuid, entry in [*_FOLLOWUP_ANCHORS.items()]:
+                    if entry[2] == card:
+                        del _FOLLOWUP_ANCHORS[uuid]
+                try:
+                    await _deliver_turn_cancelled(
+                        _TurnCtx(
+                            turn=0,
+                            reason="followup",
+                            tracker=_new_turn_tracker(),
+                            reply_to=reply_to,
+                            started_at=clock(),
+                            notify=False,
+                            header=None,
+                            progress_ref=card,
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug("live_followup.cancel_failed", exc_info=True)
         sid = progress_tracker.resume or getattr(
             getattr(edits, "stream", None), "found_session", None
         )
@@ -10853,9 +11065,11 @@ async def handle_message(
 
     async def _on_steers_not_run(payload: dict[str, Any]) -> None:
         """#977: a warm Antigravity turn ended with steers its gate never
-        delivered. They won't run in a later turn, so say so now rather
-        than when the whole process ends."""
+        delivered; #1876: a Codex turn stopped with steers it hadn't read.
+        They won't run in a later turn, so say so now rather than when the
+        whole process ends."""
         sid = progress_tracker.resume
+        answers = payload.get("answers", ())
         for command_uuid in payload.get("command_uuids", []):
             anchor = pop_followup_anchor(command_uuid)
             if anchor is None or sid is None:
@@ -10866,8 +11080,18 @@ async def handle_message(
                 reply_to,
                 placeholder,
                 "\N{WARNING SIGN} Antigravity finished its turn before this "
-                "message reached it — please send it again.",
+                "message reached it — please send it again."
+                if runner.engine == "antigravity"
+                else "\N{WARNING SIGN} Codex stopped before it read "
+                + ("your answer" if command_uuid in answers else "this message")
+                + " — please send it again.",
             )
+
+    def _refresh_presenter() -> None:
+        """#1871: each turn takes the chat's ``/verbose`` as it is by then."""
+        nonlocal effective_presenter
+        _refresh_progress_settings(cfg.presenter, effective_presenter)
+        effective_presenter = _resolve_presenter(cfg.presenter, incoming.channel_id)
 
     turn_task_group: dict[str, Any] = {"tg": None}
     turn_router = FollowupTurnRouter(
@@ -10875,6 +11099,7 @@ async def handle_message(
         create_progress=_create_turn_progress,
         close_progress=_close_turn_progress,
         on_turn_opened=_register_turn_card,
+        on_turn_ended=_unregister_turn_card,
         discard_progress=_discard_turn_progress,
         deliver=_deliver_turn,
         default_reply_to=user_ref,
@@ -10888,9 +11113,7 @@ async def handle_message(
             or (evt.action.kind != "note" and not is_collection_action(evt.action))
         ),
         deliver_cancelled=_deliver_turn_cancelled,
-        on_turn_started=lambda: _refresh_progress_settings(
-            cfg.presenter, effective_presenter
-        ),
+        on_turn_started=_refresh_presenter,
     )
 
     edits.control_surface_probe = build_control_surface_probe(edits, turn_router)
@@ -11228,6 +11451,7 @@ async def handle_message(
             await edits.delete_ephemeral()
             await edits.drop_starting_card()
             edits_scope.cancel()
+    turn_task_group["tg"] = None  # it takes no more tasks
 
     # #810 (D-9): one release for every way out of the run below — final,
     # error, cancel, and the auto-resend / auto-continue / stream-idle retry
@@ -11780,6 +12004,9 @@ async def handle_message(
         # #591: deliver the final answer unless the early path already did.
         if not final_delivery["sent"]:
             await _deliver_final(completed, outcome)
+            if budget_stop["held"]:  # #1877: they waited for this answer
+                live_notices["all"] = True
+                await _budget_stop_close()
 
         # Deliver outbox files (agent-initiated file delivery).
         # #524 rc20 follow-up: surface skipped items even when run_ok is False.

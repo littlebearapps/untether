@@ -109,6 +109,28 @@ _REQUEST_TO_ORIGINATOR: dict[str, int] = {}
 _REQUEST_TO_THREAD: dict[str, int | None] = {}
 
 
+# #1850: request_id -> the cancel event of the run that asked. Set the moment a
+# /cancel, /new or time limit is handled, while the engine's own withdrawal can
+# take seconds (an interrupt). The entries above stay until then: a cancel
+# reads them to see what the turn waits for.
+_REQUEST_TO_STOP: dict[str, Any] = {}
+
+
+def bind_request_stop(request_id: str, stop: Any) -> None:
+    """*stop*: the run's cancel event (``is_set()``), or None."""
+    if stop is not None:
+        _REQUEST_TO_STOP[request_id] = stop
+    if len(_REQUEST_TO_STOP) > _REQUEST_TO_CHANNEL_MAX:
+        for rid in [r for r in _REQUEST_TO_STOP if r not in _REQUEST_TO_SESSION]:
+            del _REQUEST_TO_STOP[rid]
+
+
+def request_stopping(request_id: str) -> bool:
+    """The run that asked is being cancelled: nothing can answer it now."""
+    stop = _REQUEST_TO_STOP.get(request_id)
+    return stop is not None and stop.is_set()
+
+
 @dataclass(slots=True)
 class InflightClaim:
     """A tap that is answering a request right now (#685)."""
@@ -370,6 +392,17 @@ def control_request_originator(request_id: str) -> int | None:
     return None
 
 
+def _stopped_record(request_id: str, channel_id: int | None) -> HandledControl:
+    asker = _REQUEST_TO_RESPONDER.get(request_id)
+    return HandledControl(
+        action="cancelled",
+        outcome="cancelled",
+        channel_id=channel_id,
+        at=time.monotonic(),
+        engine=asker.engine if asker is not None else None,
+    )
+
+
 def classify_control_request(
     request_id: str, *, channel_id: int | None = None
 ) -> ControlLookup:
@@ -401,6 +434,10 @@ def classify_control_request(
                 channel_id=claim.channel_id,
                 at=claim.at,
             ),
+        )
+    if request_id in _REQUEST_TO_SESSION and request_stopping(request_id):
+        return ControlLookup(
+            ControlRequestStatus.CANCELLED, _stopped_record(request_id, channel_id)
         )
     if request_id in _REQUEST_TO_SESSION:
         if channel_id is not None and request_id not in _REQUEST_TO_CHANNEL:
@@ -446,10 +483,11 @@ def claim_control_request(
     """
     existing = _INFLIGHT_CONTROL_RESPONSES.get(request_id)
     if existing is not None and owner is not None and existing.owner == owner:
-        if request_id in _REQUEST_TO_SESSION:
+        if request_id in _REQUEST_TO_SESSION and not request_stopping(request_id):
             return ControlLookup(ControlRequestStatus.PENDING)
-        # The request vanished under our claim (session cleanup) — drop it
-        # and report what the registries say now.
+        # The request vanished under our claim (session cleanup), or its run is
+        # being cancelled since (#1850) — drop it and report what the
+        # registries say now.
         del _INFLIGHT_CONTROL_RESPONSES[request_id]
     lookup = classify_control_request(request_id, channel_id=channel_id)
     if lookup.status is ControlRequestStatus.PENDING and owner is not None:
@@ -625,6 +663,20 @@ async def respond(
             )
 
         success = await responder.respond(request_id, session_id, decision)
+        if (
+            not success
+            and request_stopping(request_id)
+            and request_id not in _CANCELLED_DURING_WRITE  # withdrawn: below
+        ):
+            # #1850: cancelled while this waited for the engine's writer, which
+            # sent nothing. The entries stay for the cancel, as in classify.
+            return ControlSendResult(
+                status=ControlRequestStatus.CANCELLED,
+                sent=False,
+                session_id=session_id,
+                prior=_stopped_record(request_id, channel_id),
+                tool_name=tool_name,
+            )
         # #1273: an answer by any path (a typed reply to an option question,
         # a standalone tap) retires the question's flow with the request, so
         # the chat's next question isn't answered by a tap on this stale one.

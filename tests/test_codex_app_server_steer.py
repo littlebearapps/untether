@@ -60,12 +60,17 @@ def _app_server_on(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def _steer_mid_turn(
-    runner: Any, *texts: str, uuids: tuple[str, ...] = ("u1",), stop_early: bool = False
+    runner: Any,
+    *texts: str,
+    uuids: tuple[str, ...] = ("u1",),
+    stop_early: bool = False,
+    rows: int = 0,
 ) -> tuple[list[Any], list[Any]]:
     """Run until the command row starts, then steer each text from another
     task, as the bridge does (the run's reader must keep reading to see
     Codex's answer). Collects the run to its end, or cancels it (the /cancel
-    path) once every steer has its outcome when ``stop_early``. Returns
+    path) once every steer has its outcome when ``stop_early``, and ``rows``
+    steer rows are in (Codex echoes a steer after it accepts it). Returns
     (events, outcomes)."""
     events: list[Any] = []
     outcomes: list[Any] = []
@@ -74,6 +79,8 @@ async def _steer_mid_turn(
     async def steer_all() -> None:
         for text, uuid in zip(texts, uuids, strict=True):
             outcomes.append(await STEER.steer(THREAD, text, command_uuid=uuid))
+        while len(_steer_rows(events)) < rows:
+            await anyio.sleep(0.01)
         if stop_early:
             consume.cancel()
 
@@ -178,7 +185,7 @@ async def test_steer_sends_client_user_message_id(
 ) -> None:
     fake = Fake(tmp_path, hold_turn=True, notifications=[_cmd_started()])
     events, outcomes = await _steer_mid_turn(
-        _runner(fake), "a", "b", uuids=("u1", "u2"), stop_early=True
+        _runner(fake), "a", "b", uuids=("u1", "u2"), stop_early=True, rows=4
     )
     assert outcomes == ["steered", "steered"]
     assert [r.action.detail["absorbed_command_uuid"] for r in _steer_rows(events)][

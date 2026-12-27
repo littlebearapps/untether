@@ -454,7 +454,7 @@ async def _page_home(ctx: CommandContext) -> None:
             pm_hint = f"  · {codex_hint}" if codex_hint else _home_hint("pm", pm_label)
             lines.append(f"Approval policy: <b>{pm_label}</b>{pm_hint}")
             if show_ask_questions:
-                # #965: Codex asks only in Plan mode (app-server).
+                # #965: app-server only.
                 lines.append(
                     f"{_CODEX_ASK_LABEL}: <b>{aq_display}</b>"
                     f"{_home_hint('aq', aq_label)}"
@@ -772,8 +772,8 @@ _CODEX_PM_LABELS: dict[str, str] = {
 }
 
 
-# #965: Codex's Ask mode toggle (app-server): it only asks in Plan mode.
-_CODEX_ASK_LABEL = "Questions (plan mode only)"
+# #965: Codex's Ask mode toggle (app-server).
+_CODEX_ASK_LABEL = "Questions"
 
 # #421: Codex tier labels share "ask me" with Antigravity, whose hint is wrong here.
 _CODEX_HOME_HINTS: dict[str, str] = {
@@ -920,7 +920,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
         updated = with_override(
             current, permission_mode=mode_value if mode_value != "auto" else None
         )
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.approval_policy.set",
             chat_id=chat_id,
@@ -938,7 +938,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
         # install hint, never run as something else (#980).
         current = await prefs.get_engine_override(chat_id, engine)
         updated = with_override(current, permission_mode=mode_value)
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.antigravity_permission_mode.set",
             chat_id=chat_id,
@@ -952,7 +952,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
     if engine == "claude" and action in _PM_MODES:
         current = await prefs.get_engine_override(chat_id, engine)
         updated = with_override(current, permission_mode=_PM_MODES[action])
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.planmode.set",
             chat_id=chat_id,
@@ -966,7 +966,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
     if engine == "gemini" and action in _GEMINI_AM_MODES:
         current = await prefs.get_engine_override(chat_id, engine)
         updated = with_override(current, permission_mode=_GEMINI_AM_MODES[action])
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.approval_mode.set",
             chat_id=chat_id,
@@ -979,7 +979,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
     if engine == "gemini" and action == "ro":
         current = await prefs.get_engine_override(chat_id, engine)
         updated = with_override(current, permission_mode=None)
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.approval_mode.set",
             chat_id=chat_id,
@@ -998,7 +998,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
     ):
         current = await prefs.get_engine_override(chat_id, engine)
         updated = with_override(current, permission_mode=None)
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.permission_mode.cleared",
             chat_id=chat_id,
@@ -2498,7 +2498,11 @@ async def _page_ask_questions(ctx: CommandContext, action: str | None = None) ->
         "Let the agent ask you questions mid-task instead of guessing.",
         "Answers appear as tappable buttons.",
         *(
-            ["Codex asks only in Plan mode (<code>/planmode on</code>)."]
+            [
+                "Codex asks mostly in Plan mode (<code>/planmode on</code>). With"
+                " this off it can still ask, without a card, and wait for hours:"
+                " /cancel ends the run."
+            ]
             if codex
             else []
         ),

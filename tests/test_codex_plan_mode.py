@@ -597,7 +597,9 @@ async def _stored(tmp_path: Path) -> str | None:
 async def test_planmode_command_codex(tmp_path: Path) -> None:
     text = await _planmode(tmp_path, "on")
     assert "Plan first" in text and await _stored(tmp_path) == "plan"
-    assert "Plan first" in await _planmode(tmp_path, "show")
+    assert "A plan being written now waits for you too." in text  # #1874
+    shown = await _planmode(tmp_path, "show")
+    assert "Plan first" in shown and "being written" not in shown
     await _planmode(tmp_path, "plan-auto")
     assert await _stored(tmp_path) == "plan-auto"
     await _planmode(tmp_path, "off")

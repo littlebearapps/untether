@@ -15,6 +15,7 @@ from ...scheduler import ThreadJob, ThreadScheduler
 from ...transport import MessageRef, RenderedMessage, SendOptions
 from ...transport_runtime import TransportRuntime
 from ...utils.error_display import DIRECTIVE_NEXT_STEP, error_reply
+from .. import settings_barrier
 from ..chat_prefs import ChatPrefsStore
 from ..chat_sessions import ChatSessionStore
 from ..context import (
@@ -315,6 +316,7 @@ async def _handle_ctx_command(
             project=context.project,
             branch=context.branch,
         )
+        settings_barrier.written()  # the rename waits for Telegram
         await _maybe_rename_topic(
             cfg,
             store,
