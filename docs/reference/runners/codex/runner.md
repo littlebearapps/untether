@@ -352,11 +352,15 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   `/steer <answer>` closes the card too when one question is open; with several, it closes none.
   While such a question is open, a steer (a voice note too) is refused for anyone who may not answer it
   (`approver_user_ids`, `approval_originator_only`; `approval_originator.answer_refusal`, shared with typed answers).
+  From the moment a `/cancel`, `/new` or time limit is handled, the run's questions and approvals take no answer any more,
+  on every engine (`registry.request_stopping`), though Codex can take seconds to end the turn. The next message is a prompt.
 - **Secret questions.** For a question marked `isSecret`, the typed reply is never echoed ("Answer sent to Codex."),
   logged or shown on a row (`❓ answered (hidden)`), and leaves Untether's stores once sent. The user's own message
   stays in the chat.
 - **No one to ask.** Cron and webhook runs answer `{answers: {}}` with the #835 🔒 row; Ask mode off answers the same
-  with a quiet ❓ note. Codex then carries on with its best judgement.
+  with a quiet ❓ note. Codex then carries on with its best judgement. That holds for the blocking tool only: after an async
+  question the default model can sleep for 12 hours with nobody to answer it ([#1882](https://github.com/littlebearapps/untether/issues/1882)). `/cancel` ends the
+  run, or `max_elapsed_s` on a trigger.
 - **Unattended plan runs.** A cron or webhook run in `plan` posts the plan as its final with no card and a 🔒 footer
   (`permission.unattended_deny reason=plan_mode`) whose hint names `permission_mode = "auto"`.
 - **Not built.** A fresh-thread "clear context and implement" (`thread/prepareApprovedPlan`, DEC-17),
@@ -429,4 +433,4 @@ What the Codex runner builds itself, and why (native-first rule, step 4). Checke
 | Async question card ([#1688](https://github.com/littlebearapps/untether/issues/1688)) | native + rendering | 0.179.0, 2026-12-21 | `request_user_input_async` arrives as the stable `agentMessage.delivery`/`questions` fields; the answer is a plain next user message, as the tool's contract says (Codex has no answer request for it). The option buttons and their store (reusing the plan card's) are Untether's surface. Not built: buttons for several questions or free-text questions (typed reply). No native opt-out exists that keeps the blocking tool (openai/codex#43821) |
 | Answer to an async question while the turn runs ([#1850](https://github.com/littlebearapps/untether/issues/1850)) | native `turn/steer`, shared ask keyboard | 0.179.0, 2026-12-27 (schema, tool text) | No reply channel exists that beats a steer: `AsyncUserInputQuestion` is `{title, options}` with no id to answer to, no server request comes, and the only client methods for a running turn are `turn/steer` and `turn/interrupt`. `expectedTurnId` makes Codex refuse an answer for another turn. Codex doesn't say whether it waits, so every question is shown at once. Not covered: `send_message_to_user_async`, its sibling tool for a plain message, which still shows only with the final |
 | `isSecret` never echoed ([#965](https://github.com/littlebearapps/untether/issues/965), D5) | custom (policy) | 0.171.0, 2026-11-28 | Codex flags the question, but the answer passes through Telegram and Untether. Untether never repeats, logs or shows it and drops it once sent; the user's own message isn't deleted |
-| Empty answers for unattended runs and Ask mode off ([#965](https://github.com/littlebearapps/untether/issues/965)) | native fallback | 0.171.0, 2026-11-28 | `{answers: {}}` is a valid `ToolRequestUserInputResponse`, and Codex's Plan template has the model carry on with its best judgement when a question comes back unanswered. It replaces the old `-32601` refusal |
+| Empty answers for unattended runs and Ask mode off ([#965](https://github.com/littlebearapps/untether/issues/965)) | native fallback | 0.171.0, 2026-11-28 | `{answers: {}}` is a valid `ToolRequestUserInputResponse`, and Codex's Plan template has the model carry on with its best judgement when a question comes back unanswered. Not for the async tool, which takes no such answer ([#1882](https://github.com/littlebearapps/untether/issues/1882)). It replaces the old `-32601` refusal |

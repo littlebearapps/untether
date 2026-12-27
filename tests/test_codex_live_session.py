@@ -1225,6 +1225,24 @@ async def test_1867_the_cards_cancel_button_works_while_the_turn_is_starting(
 
 
 @pytest.mark.anyio
+async def test_1867_the_cards_cancel_button_works_once_codex_has_opened_the_turn(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    from tests.test_live_session_bridge import AheadOfTheBridge, tap_in_the_gap
+
+    fake = Fake(
+        tmp_path, messages=[["ANSWER A", "final_answer"]], followup={"hold": True}
+    )
+    await tap_in_the_gap(
+        AheadOfTheBridge(_live_runner(fake)),
+        RESUME,
+        "ANSWER A",
+        reported="codex.app_server.turn_started",
+    )
+    assert len(fake.requests("turn/start")) == 2
+
+
+@pytest.mark.anyio
 async def test_1867_a_second_tap_leaves_the_running_turn_alone(
     tmp_path: Path, project: Path, gate_calls: list[str]
 ) -> None:

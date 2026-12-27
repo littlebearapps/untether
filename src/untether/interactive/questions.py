@@ -26,6 +26,7 @@ from .registry import (
     _REQUEST_TO_THREAD,
     Decision,
     answer_control_request,
+    request_stopping,
 )
 
 # A1: Pending AskUserQuestion requests: request_id -> (channel_id, question text)
@@ -262,7 +263,7 @@ def open_ask_requests(
     request_filter: Callable[[str], bool] | None = None,
 ) -> list[str]:
     """Requests with a question open here, oldest first (scoped as in
-    :func:`get_pending_ask_request`)."""
+    :func:`get_pending_ask_request`); not those of a run being cancelled."""
     asked = {rid: channel for rid, (channel, _) in _PENDING_ASK_REQUESTS.items()}
     for flow in _ASK_QUESTION_FLOWS.values():
         asked.setdefault(flow.request_id, flow.channel_id)
@@ -270,6 +271,7 @@ def open_ask_requests(
         rid
         for rid, channel in asked.items()
         if channel == channel_id
+        and not request_stopping(rid)
         and _in_thread(rid, thread_filter)
         and (request_filter is None or request_filter(rid))
     ]
@@ -452,6 +454,8 @@ _ANSWERS: deque[tuple[float, int, int | None, str]] = deque(maxlen=32)
 def note_answer(request_id: str, at: float | None = None) -> None:
     """*request_id*'s current question is being answered. ``at``: when the
     answer arrived. Nothing for a request that asks no question."""
+    if request_stopping(request_id):
+        return
     flow = _ASK_QUESTION_FLOWS.get(request_id)
     pending = _PENDING_ASK_REQUESTS.get(request_id)
     channel = flow.channel_id if flow is not None else pending and pending[0]

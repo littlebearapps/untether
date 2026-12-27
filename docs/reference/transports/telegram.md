@@ -112,6 +112,8 @@ directive pipeline as typed text.
 Transcription runs off the update loop, so a slow speech-to-text endpoint holds up only
 the chat or topic the voice note came from: later messages there wait their turn, while
 other chats and button taps carry on ([#1285](https://github.com/littlebearapps/untether/issues/1285)).
+`/cancel` and `/new` don't wait either: they act at once and drop the sender's voice notes and
+prompts still in that line, with one 🗑️ notice. A `/cancel` in reply to a card drops none ([#1894](https://github.com/littlebearapps/untether/issues/1894)).
 
 Configuration (under `[transports.telegram]`):
 
@@ -264,6 +266,9 @@ Behaviour:
   with a directive (`/codex …`, `/project …`, `@branch …`), or the chat's
   context changed in between — sends the pending prompt straight away as its own
   run (`forward.prompt.flushed` with a `reason`). Nothing is dropped.
+- The engine's `/compact` (also behind `/<engine>`, `/<project>` or `@branch`) is sent at
+  once and on its own, flushing a pending prompt first (a skill still takes the text and
+  forwards behind it; `reason=compact`, [#1895](https://github.com/littlebearapps/untether/issues/1895)).
 - Slash commands are never merged into a prompt, and a command is a
   **barrier** for the window ([#807](https://github.com/littlebearapps/untether/issues/807)):
   - `/cancel`, `/new` and `/continue` **drop** the pending prompt and reply to
