@@ -14,16 +14,18 @@ from structlog.testing import capture_logs
 import untether.telegram.loop as telegram_loop
 from tests.telegram_fakes import FakeBot, FakeTransport, _empty_projects, _make_router
 from untether.config import ProjectConfig, ProjectsConfig
+from untether.context import RunContext
 from untether.markdown import MarkdownPresenter
 from untether.model import CompletedEvent, ResumeToken, StartedEvent, UntetherEvent
 from untether.runner_bridge import ExecBridgeConfig
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import get_run_options
-from untether.settings import TelegramFilesSettings
+from untether.settings import TelegramFilesSettings, TelegramTopicsSettings
 from untether.telegram import arrival_order, settings_barrier
 from untether.telegram.api_models import File
 from untether.telegram.bridge import TelegramBridgeConfig
 from untether.telegram.chat_prefs import ChatPrefsStore
+from untether.telegram.topic_state import TopicStateStore, resolve_state_path
 from untether.telegram.types import (
     TelegramDocument,
     TelegramIncomingMessage,
@@ -176,18 +178,33 @@ def _cfg(
     )
 
 
-@pytest.fixture
-def release_ctx(monkeypatch: pytest.MonkeyPatch) -> anyio.Event:
+def _hold_context_write(
+    monkeypatch: pytest.MonkeyPatch, store: type[ChatPrefsStore] | type[TopicStateStore]
+) -> anyio.Event:
     """Hold a real /ctx write until the next message has been handled."""
-    original = ChatPrefsStore.set_context
+    original = store.set_context
     release = anyio.Event()
 
     async def slow_set(self, *args, **kwargs):
         await release.wait()
         await original(self, *args, **kwargs)
 
-    monkeypatch.setattr(ChatPrefsStore, "set_context", slow_set)
+    monkeypatch.setattr(store, "set_context", slow_set)
     return release
+
+
+@pytest.fixture
+def release_ctx(monkeypatch: pytest.MonkeyPatch) -> anyio.Event:
+    return _hold_context_write(monkeypatch, ChatPrefsStore)
+
+
+@pytest.fixture
+def projects(tmp_path: Path) -> ProjectsConfig:
+    projects = {}
+    for name in ("alpha", "beta"):
+        (tmp_path / name).mkdir()
+        projects[name] = ProjectConfig(name, tmp_path / name, Path(".worktrees"))
+    return ProjectsConfig(projects, "alpha")
 
 
 @pytest.mark.parametrize(
@@ -196,18 +213,15 @@ def release_ctx(monkeypatch: pytest.MonkeyPatch) -> anyio.Event:
 )
 async def test_prompt_after_ctx_set_runs_in_the_right_directory(
     tmp_path: Path,
+    projects: ProjectsConfig,
     release_ctx: anyio.Event,
     prompt: str,
     delay: float,
     project: str,
 ) -> None:
     """#1804: /ctx can finish either before or after the prompt is dispatched."""
-    projects = {}
-    for name in ("alpha", "beta"):
-        (tmp_path / name).mkdir()
-        projects[name] = ProjectConfig(name, tmp_path / name, Path(".worktrees"))
     runner = ModeRecordingRunner()
-    cfg = _cfg(tmp_path, runner, FakeTransport(), ProjectsConfig(projects, "alpha"))
+    cfg = _cfg(tmp_path, runner, FakeTransport(), projects)
     cfg.forward_coalesce_s = delay
 
     async def poller(_cfg: TelegramBridgeConfig):
@@ -226,6 +240,125 @@ async def test_prompt_after_ctx_set_runs_in_the_right_directory(
 
     await telegram_loop.run_main_loop(cfg, poller)
     assert runner.directories[CHAT] == tmp_path / project
+
+
+def _topic_setup(
+    tmp_path: Path, projects: ProjectsConfig
+) -> tuple[TelegramBridgeConfig, ModeRecordingRunner, FakeTransport, Path]:
+    runner = ModeRecordingRunner()
+    transport = FakeTransport()
+    cfg = _cfg(tmp_path, runner, transport, projects)
+    cfg.topics = TelegramTopicsSettings(enabled=True, scope="main")
+    return cfg, runner, transport, resolve_state_path(tmp_path / "untether.toml")
+
+
+def _topic_msg(text: str, message_id: int) -> TelegramIncomingMessage:
+    return replace(
+        _msg(text, message_id),
+        thread_id=22,
+        is_forum=True,
+        is_topic_message=True,
+        chat_type="supergroup",
+    )
+
+
+@pytest.mark.parametrize("command", ["/new", "/cancel"])
+@pytest.mark.parametrize("directive", ["/alpha hello", "/alpha"])
+async def test_dropped_directive_does_not_change_topic(
+    tmp_path: Path,
+    projects: ProjectsConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    directive: str,
+) -> None:
+    """#1858: dropping a prompt also drops its request to rebind the topic."""
+    release = _hold_context_write(monkeypatch, TopicStateStore)
+    cfg, runner, transport, path = _topic_setup(tmp_path, projects)
+
+    notice = f"Dropped 1 message sent just before {command}"
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _topic_msg("/ctx set beta", 10)
+        # Hold an earlier place in the topic's line until the write has landed.
+        first = arrival_order.take((CHAT, 22, None))
+        try:
+            yield _topic_msg(directive, 11)
+            await anyio.wait_all_tasks_blocked()
+            yield _topic_msg(command, 12)
+            await anyio.wait_all_tasks_blocked()
+            release.set()
+            await anyio.wait_all_tasks_blocked()
+            assert not any(notice in c["message"].text for c in transport.send_calls)
+        finally:
+            arrival_order.done(first)
+        await anyio.wait_all_tasks_blocked()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    assert await TopicStateStore(path).get_context(CHAT, 22) == RunContext(
+        project="beta"
+    )
+    assert not runner.modes
+    assert sum(notice in call["message"].text for call in transport.send_calls) == 1
+
+
+async def test_unusable_branch_keeps_the_previous_topic_context(
+    tmp_path: Path, projects: ProjectsConfig
+) -> None:
+    """A failed worktree must not break the next plain message."""
+    cfg, runner, transport, path = _topic_setup(tmp_path, projects)
+    original = RunContext(project="beta")
+    await TopicStateStore(path).set_context(CHAT, 22, original)
+    # A directory is already in the way of the requested worktree.
+    (tmp_path / "beta" / ".worktrees" / "feat" / "one").mkdir(parents=True)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _topic_msg("@feat/one hello", 10)
+        while not transport.send_calls:
+            await anyio.sleep(0.01)
+        assert "not a git worktree" in transport.send_calls[0]["message"].text
+        assert await TopicStateStore(path).get_context(CHAT, 22) == original
+        yield _topic_msg("hello again", 11)
+        while CHAT not in runner.directories:
+            await anyio.sleep(0.01)
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    assert runner.directories == {CHAT: tmp_path / "beta"}
+
+
+async def test_cancel_while_preparing_a_worktree_keeps_the_previous_topic(
+    tmp_path: Path, projects: ProjectsConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preparing = anyio.Event()
+    release = anyio.Event()
+
+    def slow_worktree(project: ProjectConfig, branch: str) -> Path:
+        anyio.from_thread.run_sync(preparing.set)
+        anyio.from_thread.run(release.wait)
+        return project.worktrees_root / branch
+
+    monkeypatch.setattr("untether.worktrees.ensure_worktree", slow_worktree)
+    cfg, runner, transport, path = _topic_setup(tmp_path, projects)
+    original = RunContext(project="beta")
+    await TopicStateStore(path).set_context(CHAT, 22, original)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _topic_msg("@feat/one hello", 10)
+        try:
+            await preparing.wait()
+            yield _topic_msg("/cancel", 11)
+            await anyio.wait_all_tasks_blocked()
+        finally:
+            release.set()
+        while not transport.send_calls:
+            await anyio.sleep(0.01)
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    assert await TopicStateStore(path).get_context(CHAT, 22) == original
+    assert not runner.modes
+    assert "Dropped 1 message" in transport.send_calls[0]["message"].text
 
 
 @pytest.mark.parametrize("command", ["/new", "/cancel"])
