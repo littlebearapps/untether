@@ -9353,11 +9353,10 @@ async def handle_message(
         if not budget_stop["closed"]:
             await _budget_stop_close_now(budget_stop["sid"])
         if delivered:
-            async with live_notice_lock:
-                budget_stop["told"] = True
-                for held in budget_stop["held"]:
-                    await _send_live_notice(*held)
-                budget_stop["held"] = []
+            budget_stop["told"] = True
+            held, budget_stop["held"] = budget_stop["held"], []
+            for notice in held:
+                await _queue_live_notice(*notice)
 
     async def _budget_stop_close_now(sid: str) -> None:
         from .budget_gate import BUDGET_STOP_REASON
@@ -10463,15 +10462,35 @@ async def handle_message(
             wait_s=_CLOSING_NOTICE_FINAL_WAIT_S,
         )
 
-    # #1877: the process can be gone before "Stopping…" has been sent.
-    live_notice_lock = anyio.Lock()
+    # #1877: sent one after the other by a task of their own. The process can be
+    # gone before "Stopping…" is out, and its teardown doesn't wait for long.
+    live_notice_queue: list[tuple[str, dict[str, Any]]] = []
+    live_notice_sender = {"busy": False}
 
     async def _on_live_notice(kind: str, payload: dict[str, Any]) -> None:
-        async with live_notice_lock:
-            if payload.get("reason") == "budget_stop" and not budget_stop["told"]:
-                budget_stop["held"].append((kind, payload))
-                return
-            await _send_live_notice(kind, payload)
+        if payload.get("reason") == "budget_stop" and not budget_stop["told"]:
+            budget_stop["held"].append((kind, payload))
+            return
+        await _queue_live_notice(kind, payload)
+
+    async def _queue_live_notice(kind: str, payload: dict[str, Any]) -> None:
+        live_notice_queue.append((kind, payload))
+        if live_notice_sender["busy"]:
+            return
+        live_notice_sender["busy"] = True
+        if (tg := turn_task_group["tg"]) is not None:
+            tg.start_soon(_send_live_notices)  # the run ends after it
+        else:
+            await _send_live_notices()
+
+    async def _send_live_notices() -> None:
+        try:
+            # Shielded and bounded, as ``_delete_turn_ephemeral``.
+            with anyio.move_on_after(60, shield=True):
+                while live_notice_queue:
+                    await _send_live_notice(*live_notice_queue.pop(0))
+        finally:
+            live_notice_sender["busy"] = False
 
     async def _send_live_notice(kind: str, payload: dict[str, Any]) -> None:
         if kind == "not_run":
@@ -11396,6 +11415,7 @@ async def handle_message(
             await edits.delete_ephemeral()
             await edits.drop_starting_card()
             edits_scope.cancel()
+    turn_task_group["tg"] = None  # it takes no more tasks
 
     # #810 (D-9): one release for every way out of the run below — final,
     # error, cancel, and the auto-resend / auto-continue / stream-idle retry

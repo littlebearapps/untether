@@ -544,13 +544,17 @@ _deferred: list[dict] = []
 def wait_idle_or_eof(seconds: float) -> dict | None | str:
     """Sleep while idle but notice EOF (the CLI would kill bg work). A user
     line arriving meanwhile is queued, as the real CLI queues it (F7) — it
-    runs as its own turn once the scripted wake is done."""
+    runs as its own turn once the scripted wake is done.
+    ``FAKE_CLAUDE_WORK_ENDS_FILE``: the work ends when that file is there."""
+    ends = os.environ.get("FAKE_CLAUDE_WORK_ENDS_FILE")
     deadline = time.monotonic() + seconds
     while True:
-        got = next_user(max(0.0, deadline - time.monotonic()))
+        got = next_user(0.02 if ends else max(0.0, deadline - time.monotonic()))
         if got is None:
             return None
         if got == "timeout":
+            if ends and not os.path.exists(ends):
+                continue
             return "timeout"
         _deferred.append(got)
 

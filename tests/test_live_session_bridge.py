@@ -2790,9 +2790,76 @@ async def test_1072_mid_turn_cap_notice_is_not_held(
                 "closing",
                 {"reason": "abs_cap", "tasks": [], "mid_turn": True, "max_s": 600.0},
             )
+        await anyio.wait_all_tasks_blocked()
         sent = [c["message"].text for c in transport.send_calls]
         assert any("Closing session" in t for t in sent)
         finish.set()
+
+
+@pytest.mark.parametrize("quarantined", [False, True])
+async def test_1877_a_slow_stopping_notice_does_not_cost_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, quarantined: bool
+) -> None:
+    """Claude was gone at once, but "Stopping" took more than the 5 s its
+    teardown waits: how the stop ended was never said."""
+    from untether.markdown import MarkdownPresenter
+    from untether.runners.mock import Return, ScriptRunner, Wait
+
+    listeners: list = []
+
+    class _Live:
+        def add_listener(self, sid: str, cb) -> bool:
+            listeners.append(cb)
+            return True
+
+    class _Slow(FakeTransport):
+        async def send(self, *, channel_id, message, options=None):
+            if "Stopping" in message.text:
+                stopping.set()
+                await release.wait()
+            return await super().send(
+                channel_id=channel_id, message=message, options=options
+            )
+
+    monkeypatch.setattr(rb, "live_backend", lambda engine: _Live())
+    stopping, release, finish = anyio.Event(), anyio.Event(), anyio.Event()
+    transport = _Slow()
+    cfg = rb.ExecBridgeConfig(
+        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+    )
+
+    async def close() -> None:
+        while not listeners:
+            await anyio.sleep(0.01)
+        await listeners[0]("closing", {"reason": "abs_cap", "mid_turn": True})
+
+    # The time limit's notices need no answer first (#887).
+    monkeypatch.setattr(rb, "_live_closing_notice", lambda *_a, **_k: "Stopping 1 task")
+
+    async def teardown() -> None:
+        await stopping.wait()
+        with anyio.move_on_after(0.2):  # the 5 s of the real one
+            await listeners[0](
+                "closed", {"reason": "abs_cap", "quarantined": quarantined}
+            )
+        release.set()
+        finish.set()
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(close)
+            tg.start_soon(teardown)
+            await rb.handle_message(
+                cfg,
+                runner=ScriptRunner(
+                    [Wait(finish), Return(answer="OK")], engine="codex"
+                ),
+                incoming=rb.IncomingMessage(channel_id=1, message_id=10, text="go"),
+                resume_token=None,
+            )
+    sent = [c["message"].text for c in transport.send_calls]
+    said = [t for t in sent if "Stopping" in t or "session" in t]
+    assert said == ["Stopping 1 task", rb._live_closed_notice(quarantined, "abs_cap")]
 
 
 _CODEX_LINE = (

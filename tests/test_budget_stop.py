@@ -727,18 +727,20 @@ async def test_1877_no_turn_starts_while_the_stopping_reply_is_sent(
     from tests.test_live_session_harness import _drive, _OrderedTransport
 
     _write_config(cfg_path, _PER_RUN.replace("1.00", "0.001"))
-    wake_file = tmp_path / "wake.txt"
+    wake_file, work_ends = tmp_path / "wake.txt", tmp_path / "ends"
+    monkeypatch.setenv("FAKE_CLAUDE_WORK_ENDS_FILE", str(work_ends))
     monkeypatch.setenv("FAKE_CLAUDE_EOF_MODE", "finish")
     monkeypatch.setenv("FAKE_CLAUDE_WAKE_FILE", str(wake_file))
     edit = _OrderedTransport.edit  # the first answer edits the progress card
 
     async def slow(self, **kwargs):
         if "waiting" in kwargs["message"].text:
-            await anyio.sleep(2.0)
+            work_ends.touch()
+            await anyio.sleep(1.0)  # long enough for a turn to start
         return await edit(self, **kwargs)
 
     monkeypatch.setattr(_OrderedTransport, "edit", slow)
-    transport = await _drive("bg_bash_wake", wake_s=0.3)
+    transport = await _drive("bg_bash_wake", wake_s=20)
     assert not wake_file.exists()
     texts = [text for _, text, _ in transport.log]
     assert not any("BG-FINISHED" in t or "WOKE" in t for t in texts)
