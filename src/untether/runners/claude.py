@@ -1976,9 +1976,10 @@ _UNREAD_NOTE = (
 )
 # #1835: the plan file turned out not to hold what the user's card shows.
 _PLAN_CHANGED_DENY = (
-    "Not approved yet: the plan file doesn't hold the plan the user was shown (a "
-    "write to it failed or came late). Check the plan file, write the plan again "
-    "if it's missing, then call ExitPlanMode again."
+    "Not approved yet: the plan file doesn't hold the plan the user was shown. "
+    "Either your write to it failed or came late, or someone changed the file. "
+    "Read it now. Keep any change you didn't make: it's probably the user's. Write "
+    "your plan again only if your own write is missing, then call ExitPlanMode again."
 )
 # #1822: a steered message Claude hasn't read when it asks to leave plan mode.
 _UNREAD_MESSAGE_DENY = (
