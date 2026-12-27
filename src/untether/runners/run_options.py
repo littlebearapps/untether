@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,53 +180,72 @@ VALID_PERMISSION_MODES_BY_ENGINE: dict[str, frozenset[str]] = {
 }
 
 
-# #1869: how much a mode lets a run do without asking, strictest first. Modes on
-# one rung differ in kind, not in strictness; one left out (Claude's ``dontAsk``)
-# can't be ranked. ``plan-auto`` approves its own plan, so it ranks by what it
-# does after that.
-PERMISSION_MODE_STRICTNESS: dict[str, tuple[frozenset[str], ...]] = {
+# #1869: how much a run may do without asking, strictest first, by what a mode
+# comes down to (``real_permission_mode``). ``plan-auto`` approves its own plan, so
+# it ranks by what it does after that. "reads" and "bash" are Claude's modes that
+# never ask (``dontAsk``, or no mode at all): only the pre-approved tools run.
+PERMISSION_MODE_STRICTNESS: dict[str, tuple[str, ...]] = {
     "claude": (
-        frozenset({"plan"}),
-        frozenset({"default", "manual"}),
-        frozenset({"acceptEdits"}),
-        frozenset({CLAUDE_PLAN_AUTO_MODE}),
-        frozenset({"auto"}),
-        frozenset({"bypassPermissions"}),
+        "plan",
+        "reads",
+        "default",
+        "acceptEdits",
+        "plan-auto",
+        "auto",
+        "bash",
+        "bypassPermissions",
     ),
-    "codex": (
-        frozenset({"safe"}),
-        frozenset({"plan"}),
-        frozenset({"ask-writes"}),
-        frozenset({"plan-auto"}),
-        frozenset({"ask"}),
-        frozenset({"review"}),
-        frozenset({"auto"}),
-    ),
-    "antigravity": (
-        frozenset({"plan"}),
-        frozenset({"workspace", "ask"}),
-        frozenset({"full"}),
-    ),
+    "codex": ("safe", "plan", "ask-writes", "plan-auto", "ask", "review", "auto"),
+    # Ask me asks for every tool; Workspace edits files on its own.
+    "antigravity": ("plan", "ask", "workspace", "full"),
 }
+_CLAUDE_READ_TOOLS = frozenset({"Read", "Grep", "Glob", "LS", "NotebookRead"})
+
+
+def real_permission_mode(engine: str, mode: str | None, runner: Any) -> str:
+    """#1869: what a stored *mode* (None: none is set) comes down to with this
+    runner's config: a name in ``PERMISSION_MODE_STRICTNESS``, or one that isn't
+    ranked."""
+    if engine == "claude":
+        if getattr(runner, "dangerously_skip_permissions", False) is True:
+            return "bypassPermissions"
+        mode = mode or getattr(runner, "permission_mode", None)
+        if mode == "manual":
+            return "default"
+        if mode and mode != "dontAsk":
+            return mode
+        tools = getattr(runner, "allowed_tools", None) or ()
+        if "Bash" in tools:  # the default allowlist: edits and any command
+            return "bash"
+        return "reads" if _CLAUDE_READ_TOOLS.issuperset(tools) else "some tools"
+    if engine == "codex":
+        if mode is None or mode in CODEX_PERMISSION_MODES_APP_SERVER:
+            return mode or "auto"
+        # An unknown mode: open on exec, read-only on app-server.
+        return "safe" if getattr(runner, "transport", "") == "app-server" else "auto"
+    if engine == "antigravity":
+        mode = mode or getattr(runner, "default_permission_mode", None)
+        return mode if mode in ANTIGRAVITY_PERMISSION_MODES else "workspace"
+    return mode or ""
 
 
 def held_mode(
-    engine: str, arrival: str | None, current: str | None, default: str | None
+    engine: str, arrival: str | None, current: str | None, runner: Any
 ) -> str | None:
     """#1869: the mode for a message sent in *arrival* that starts while
-    *current* is set: *current* if that is stricter, else *arrival*, also when
-    the two can't be ranked. None is no override: *default*, the engine's own."""
-    was, now = arrival or default, current or default
-    if was == now:
+    *current* is set (None: none is): the stricter of the two. When they can't
+    be ranked, the engine's strictest."""
+    was = real_permission_mode(engine, arrival, runner)
+    now = real_permission_mode(engine, current, runner)
+    order = PERMISSION_MODE_STRICTNESS.get(engine)
+    if was == now or order is None:
         return current
-    rungs = PERMISSION_MODE_STRICTNESS.get(engine, ())
-    rank = {mode: n for n, rung in enumerate(rungs) for mode in rung}
-    # The strictest rung is stricter than an unranked mode too.
-    unranked = len(rungs) if 0 in (rank.get(was or ""), rank.get(now or "")) else None
-    before, after = rank.get(was or "", unranked), rank.get(now or "", unranked)
-    if before is None or after is None or after >= before:
-        return arrival
-    return current
+    if was in order and now in order:
+        return current if order.index(now) < order.index(was) else arrival
+    # Either end of the order compares with everything.
+    if order[0] in (was, now) or order[-1] in (was, now):
+        return current if now == order[0] or was == order[-1] else arrival
+    return order[0]
 
 
 def claude_cli_permission_mode(mode: str | None) -> str | None:

@@ -3,24 +3,36 @@
 A prompt can wait for a while: behind a running turn, a first start, a voice
 note's transcription or Telegram's pacing. Its settings are read when it starts,
 so a ``/planmode off`` sent after it let a Plan first prompt change files with
-no plan. The poll loop records the chat's (or topic's) mode per engine as each
-message arrives; whoever resolves its options then holds it to that mode unless
-the chat has become stricter (``run_options.held_mode``). In memory, like the
-queue itself: a message without a record runs in the mode of the moment, as
+no plan. The poll loop records the topic's and the chat's mode per engine as
+each message arrives; whoever resolves its options then holds it to that mode
+unless the chat has become stricter (``run_options.held_mode``). In memory, like
+the queue itself: a message without a record runs in the mode of the moment, as
 triggers, loops, ``/at`` and an approved plan's own run do.
+
+A settings command sent just before the message may still be on its way (#1265).
+The record names those commands, and what they write, and nothing else, still
+changes it.
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Collection, Iterable, Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+
+# (the topic's own mode, the chat's); None: not set there.
+Modes = tuple[str | None, str | None]
 
 
 @dataclass(slots=True)
 class _Record:
-    # One per message: a merged prompt has several, and is held to each.
-    modes: tuple[Mapping[str, str | None], ...]
+    modes: dict[str, Modes]
+    thread_id: int | None
+    # Settings commands sent before the message that hadn't landed.
+    awaiting: frozenset[object]
+    # The messages it runs as one prompt with, itself included.
+    parts: set[int] = field(default_factory=set)
     # What its card says, while the mode it was sent in decides.
     note: str | None = None
 
@@ -29,15 +41,46 @@ _RECORDS: OrderedDict[tuple[int, int], _Record] = OrderedDict()
 # Most messages never start a run and just age out.
 _RECORDS_MAX = 4096
 
+# The settings command that is running (``settings_barrier``).
+SOURCE: ContextVar[object | None] = ContextVar(
+    "untether_settings_command", default=None
+)
+
 
 def note_arrival(
-    chat_id: int, message_id: int, modes: Mapping[str, str | None]
+    chat_id: int,
+    message_id: int,
+    modes: Mapping[str, Modes],
+    *,
+    thread_id: int | None = None,
+    awaiting: Collection[object] = (),
 ) -> None:
-    """The mode set per engine (None: no override) as the message arrives."""
-    _RECORDS[(chat_id, message_id)] = _Record((modes,))
-    _RECORDS.move_to_end((chat_id, message_id))
+    """The modes per engine as the message arrives. ``thread_id``: its topic,
+    where topics have settings of their own."""
+    key = (chat_id, message_id)
+    _RECORDS[key] = _Record(
+        dict(modes), thread_id, frozenset(awaiting), parts={message_id}
+    )
+    _RECORDS.move_to_end(key)
     while len(_RECORDS) > _RECORDS_MAX:
         _RECORDS.popitem(last=False)
+
+
+def mode_written(
+    chat_id: int, thread_id: int | None, engine: str, mode: str | None
+) -> None:
+    """A settings store saved a mode (``thread_id`` None: the chat's)."""
+    source = SOURCE.get()
+    if source is None:
+        return
+    for (chat, _), record in _RECORDS.items():
+        if chat != chat_id or source not in record.awaiting:
+            continue
+        topic, whole = record.modes.get(engine, (None, None))
+        if thread_id is None:
+            record.modes[engine] = (topic, mode)
+        elif thread_id == record.thread_id:
+            record.modes[engine] = (mode, whole)
 
 
 def waiting(chat_id: int, message_id: int) -> bool:
@@ -45,18 +88,26 @@ def waiting(chat_id: int, message_id: int) -> bool:
 
 
 def join(chat_id: int, message_ids: Iterable[int]) -> None:
-    """These messages run as one prompt: it is held to every one's mode."""
-    keys = [k for i in message_ids if (k := (chat_id, i)) in _RECORDS]
-    modes = tuple(m for key in keys for m in _RECORDS[key].modes)
-    for key in keys:
-        _RECORDS[key].modes = modes
+    """These messages run as one prompt: it is held to each one's mode."""
+    records = [r for i in message_ids if (r := _RECORDS.get((chat_id, i))) is not None]
+    parts = set[int]().union(*(record.parts for record in records))
+    for part in parts:
+        if (record := _RECORDS.get((chat_id, part))) is not None:
+            record.parts = parts
 
 
 def arrival_modes(chat_id: int, message_id: int, engine: str) -> list[str | None]:
+    """The mode of each part (None: none set)."""
     record = _RECORDS.get((chat_id, message_id))
     if record is None:
         return []
-    return [modes[engine] for modes in record.modes if engine in modes]
+    found = [_RECORDS.get((chat_id, part)) for part in sorted(record.parts)]
+    return [
+        topic or whole
+        for part in found
+        if part is not None and engine in part.modes
+        for topic, whole in [part.modes[engine]]
+    ]
 
 
 def set_note(chat_id: int, message_id: int, note: str | None) -> None:
@@ -66,5 +117,9 @@ def set_note(chat_id: int, message_id: int, note: str | None) -> None:
 
 def started(chat_id: int, message_id: int) -> str | None:
     """Its run or turn has begun: forget it. Returns the line for its card."""
-    record = _RECORDS.pop((chat_id, message_id), None)
-    return record.note if record is not None else None
+    record = _RECORDS.get((chat_id, message_id))
+    if record is None:
+        return None
+    for part in record.parts:
+        _RECORDS.pop((chat_id, part), None)
+    return record.note

@@ -338,24 +338,20 @@ def _hold_to_arrival_mode(
         and (context.permission_mode is not None or context.trigger_source is not None)
     ):
         return options
-    default: str | None = None
+    runner: Any = None
     with contextlib.suppress(Exception):  # the run reports a missing engine
         runner = runtime.resolve_runner(
             resume_token=None, engine_override=engine
         ).runner
-        for name in ("permission_mode", "default_permission_mode"):
-            value = getattr(runner, name, None)
-            default = value if isinstance(value, str) and value else default
-    default = default or {"codex": "auto", "antigravity": "workspace"}.get(engine)
     current = options.permission_mode if options is not None else None
     mode = current
     for arrival in arrivals:
-        mode = held_mode(engine, arrival, mode, default)
+        mode = held_mode(engine, arrival, mode, runner)
     held = mode != current
     arrival_mode.set_note(
         chat_id,
         user_msg_id,
-        f"Runs in {_mode_name(engine, mode or default)}, the mode it was sent in"
+        f"Runs in {_mode_name(engine, mode)}, the mode it was sent in"
         if held
         else None,
     )
@@ -372,7 +368,7 @@ def _mode_name(engine: EngineId, mode: str | None) -> str:
     from .commands._antigravity_mode_text import antigravity_mode_label
 
     if engine == "codex":
-        return CODEX_MODE_LABELS.get(mode or "", mode or "")
+        return CODEX_MODE_LABELS.get(mode or "auto", mode or "")
     if engine == "antigravity":
         return antigravity_mode_label(mode).capitalize()
     names = {"plan": "plan mode", CLAUDE_PLAN_AUTO_MODE: "plan mode (auto-approved)"}
@@ -5676,6 +5672,11 @@ async def run_main_loop(
             # The only way to reach this hook with no allowlist is the explicit
             # `allow_any_user = true` opt-in — log it at INFO every boot so the
             # deviation stays visible in journalctl.
+            # #1869: in memory before the first message is judged by them.
+            if state.chat_prefs is not None:
+                await state.chat_prefs.get_engine_override(cfg.chat_id, "claude")
+            if state.topic_store is not None:
+                await state.topic_store.get_engine_override(cfg.chat_id, 0, "claude")
             tg.start_soon(_warn_role_ids_outside_allowlist, cfg)
             if getattr(cfg, "allow_any_user", False) or not cfg.allowed_user_ids:
                 logger.info(
@@ -5723,48 +5724,34 @@ async def run_main_loop(
 
             def note_arrival_mode(msg: TelegramIncomingMessage) -> None:
                 """#1869: the modes this message is sent in, in the order of the
-                updates. From memory, so a slow disk never holds the loop; read
-                again once a settings command sent before it has landed."""
+                updates. From memory, so a slow disk never holds the loop; when
+                a settings file couldn't be read, nothing is known."""
+                chat, topics = state.chat_prefs, state.topic_store
                 topic_key = resolve_topic_key(msg)
-                stores = (
-                    state.chat_prefs,
-                    state.topic_store if topic_key is not None else None,
+                if chat is None or not chat.loaded:
+                    return
+                if topics is not None and topic_key is not None and not topics.loaded:
+                    return
+
+                def modes(engine: EngineId) -> arrival_mode.Modes:
+                    own = None
+                    if topics is not None and topic_key is not None:
+                        own = topics.peek_engine_override(*topic_key, engine)
+                    whole = chat.peek_engine_override(msg.chat_id, engine)
+                    return (
+                        own.permission_mode if own is not None else None,
+                        whole.permission_mode if whole is not None else None,
+                    )
+
+                arrival_mode.note_arrival(
+                    msg.chat_id,
+                    msg.message_id,
+                    {engine: modes(engine) for engine in PERMISSION_MODE_STRICTNESS},
+                    thread_id=topic_key[1] if topic_key is not None else None,
+                    awaiting=settings_barrier.commands_before(
+                        msg.chat_id, msg.message_id
+                    ),
                 )
-
-                def note() -> None:
-                    modes: dict[str, str | None] = {}
-                    for engine in PERMISSION_MODE_STRICTNESS:
-                        merged = merge_overrides(
-                            state.topic_store.peek_engine_override(*topic_key, engine)
-                            if state.topic_store is not None and topic_key is not None
-                            else None,
-                            state.chat_prefs.peek_engine_override(msg.chat_id, engine)
-                            if state.chat_prefs is not None
-                            else None,
-                        )
-                        modes[engine] = merged.permission_mode if merged else None
-                    arrival_mode.note_arrival(msg.chat_id, msg.message_id, modes)
-
-                async def note_settled() -> None:
-                    if settling:
-                        await settings_barrier.wait_before(
-                            msg.chat_id, msg.message_id, waiter="arrival_mode"
-                        )
-                    if state.chat_prefs is not None and not state.chat_prefs.loaded:
-                        await state.chat_prefs.get_engine_override(msg.chat_id, "codex")
-                    if (
-                        state.topic_store is not None
-                        and topic_key is not None
-                        and not state.topic_store.loaded
-                    ):
-                        await state.topic_store.get_engine_override(*topic_key, "codex")
-                    if arrival_mode.waiting(msg.chat_id, msg.message_id):
-                        note()
-
-                note()
-                settling = settings_barrier.pending_before(msg.chat_id, msg.message_id)
-                if settling or any(s is not None and not s.loaded for s in stores):
-                    tg.start_soon(note_settled)
 
             async def route_update(update: TelegramIncomingUpdate) -> None:
                 current_allowed = frozenset(cfg.allowed_user_ids)

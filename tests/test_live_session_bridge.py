@@ -3411,7 +3411,7 @@ async def test_1867_a_card_created_late_is_not_registered_again() -> None:
 async def test_1869_a_live_turns_card_names_the_mode_it_is_held_to() -> None:
     from untether import arrival_mode
 
-    arrival_mode.note_arrival(123, 11, {"claude": "plan"})
+    arrival_mode.note_arrival(123, 11, {"claude": (None, "plan")})
     arrival_mode.set_note(123, 11, "Runs in plan mode, the mode it was sent in")
     runner, transport = _FollowupRunner("claude"), _PacedTransport()
     transport.paced.set()

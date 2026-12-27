@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -19,6 +20,7 @@ from untether.context import RunContext
 from untether.markdown import MarkdownPresenter
 from untether.model import CompletedEvent, ResumeToken, StartedEvent, UntetherEvent
 from untether.runner_bridge import ExecBridgeConfig
+from untether.runners.claude import DEFAULT_ALLOWED_TOOLS, ClaudeRunner
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import (
     PERMISSION_MODE_STRICTNESS,
@@ -26,6 +28,7 @@ from untether.runners.run_options import (
     EngineRunOptions,
     get_run_options,
     held_mode,
+    real_permission_mode,
 )
 from untether.settings import TelegramTopicsSettings
 from untether.telegram.bridge import TelegramBridgeConfig
@@ -43,49 +46,101 @@ CHAT = -100123
 # --- the order ----------------------------------------------------------------
 
 
+def _claude(**config: Any) -> ClaudeRunner:
+    config.setdefault("allowed_tools", DEFAULT_ALLOWED_TOOLS)
+    return ClaudeRunner(claude_cmd="claude", **config)
+
+
 @pytest.mark.parametrize(
     ("engine", "was", "now", "expected"),
     [
         ("claude", "plan", "acceptEdits", "plan"),
         ("claude", "plan", None, "plan"),  # /planmode clear
-        ("claude", None, "plan", "plan"),  # stricter than no mode at all
         ("claude", "acceptEdits", "plan", "plan"),
         ("claude", "default", "plan-auto", "default"),
         ("claude", "plan-auto", "auto", "plan-auto"),
         ("claude", "auto", "plan-auto", "plan-auto"),
-        ("claude", "manual", "default", "manual"),
-        ("claude", "dontAsk", "bypassPermissions", "dontAsk"),
+        ("claude", "manual", "default", "default"),
+        # No mode, and dontAsk: Bash and edits run, unasked (the default
+        # allowlist), so every mode but bypass is stricter.
+        ("claude", None, "plan", "plan"),
+        ("claude", None, "default", "default"),
+        ("claude", None, "acceptEdits", "acceptEdits"),
+        ("claude", "acceptEdits", None, "acceptEdits"),
         ("claude", None, "bypassPermissions", None),
+        ("claude", "bypassPermissions", None, None),
+        ("claude", "bypassPermissions", "dontAsk", "dontAsk"),
+        ("claude", "dontAsk", "bypassPermissions", "dontAsk"),
+        ("claude", "dontAsk", "default", "default"),
+        ("claude", "dontAsk", None, None),
         ("codex", "plan", None, "plan"),
         ("codex", "plan", "safe", "safe"),
         ("codex", None, "ask", "ask"),
+        ("codex", None, "review", "review"),
+        ("codex", "ask", None, "ask"),
         ("codex", "ask", "review", "ask"),
         ("codex", "ask-writes", "plan-auto", "ask-writes"),
+        ("codex", None, "auto", "auto"),
         ("antigravity", "plan", "workspace", "plan"),
-        ("antigravity", "ask", "workspace", "ask"),  # neither is stricter
-        ("antigravity", "workspace", "ask", "workspace"),
+        ("antigravity", "ask", "workspace", "ask"),
+        ("antigravity", "workspace", "ask", "ask"),
+        ("antigravity", None, "ask", "ask"),
         ("antigravity", None, "full", None),
         ("antigravity", "full", None, None),
         ("pi", None, None, None),
     ],
 )
-def test_the_stricter_mode_or_the_one_it_was_sent_in(
+def test_the_stricter_of_the_two(
     engine: str, was: str | None, now: str | None, expected: str | None
 ) -> None:
-    default = {"codex": "auto", "antigravity": "workspace"}.get(engine)
-    assert held_mode(engine, was, now, default) == expected
+    runner = _claude() if engine == "claude" else None
+    assert held_mode(engine, was, now, runner) == expected
 
 
-def test_the_engines_own_default_counts() -> None:
-    assert held_mode("claude", None, "acceptEdits", "plan") is None
-    assert held_mode("claude", "acceptEdits", None, "plan") is None
+@pytest.mark.parametrize(
+    ("config", "was", "now", "expected"),
+    [
+        # The engine's own mode is what "none set" means.
+        ({"permission_mode": "plan"}, None, "acceptEdits", None),
+        ({"permission_mode": "plan"}, "acceptEdits", None, None),
+        ({"permission_mode": "acceptEdits"}, None, "default", "default"),
+        # Reads only: nothing else runs, and nothing is asked.
+        ({"allowed_tools": ["Read", "Grep"]}, "dontAsk", "default", "dontAsk"),
+        ({"allowed_tools": ["Read", "Grep"]}, "acceptEdits", "dontAsk", "dontAsk"),
+        ({"allowed_tools": ["Read", "Grep"]}, "dontAsk", "plan", "plan"),
+        # A list of its own can't be ranked: the strictest, or the clear one.
+        ({"allowed_tools": ["Write"]}, "dontAsk", "auto", "plan"),
+        ({"allowed_tools": ["Write"]}, "default", "dontAsk", "plan"),
+        ({"allowed_tools": ["Write"]}, "dontAsk", "bypassPermissions", "dontAsk"),
+        ({"allowed_tools": ["Write"]}, "bypassPermissions", "dontAsk", "dontAsk"),
+        ({"allowed_tools": ["Write"]}, "dontAsk", "plan", "plan"),
+        ({"allowed_tools": ["Write"]}, None, "dontAsk", "dontAsk"),
+        # Every mode runs without checks then.
+        ({"dangerously_skip_permissions": True}, "acceptEdits", None, None),
+    ],
+)
+def test_claudes_config_decides_what_a_mode_comes_down_to(
+    config: dict[str, Any], was: str | None, now: str | None, expected: str | None
+) -> None:
+    assert held_mode("claude", was, now, _claude(**config)) == expected
+
+
+def test_an_unknown_codex_mode_ranks_by_what_it_runs_as() -> None:
+    exec_, app = (
+        SimpleNamespace(transport="exec"),
+        SimpleNamespace(transport="app-server"),
+    )
+    assert held_mode("codex", "odd", "ask", exec_) == "ask"
+    assert held_mode("codex", "odd", "ask", app) == "odd"  # it runs read-only
 
 
 def test_every_mode_is_ranked() -> None:
     for engine, valid in VALID_PERMISSION_MODES_BY_ENGINE.items():
-        ranked = [m for rung in PERMISSION_MODE_STRICTNESS[engine] for m in rung]
-        assert len(ranked) == len(set(ranked))
-        assert valid - set(ranked) == ({"dontAsk"} if engine == "claude" else set())
+        order = PERMISSION_MODE_STRICTNESS[engine]
+        assert len(order) == len(set(order))
+        runner = _claude() if engine == "claude" else None
+        for mode in (*valid, None):
+            assert real_permission_mode(engine, mode, runner) in order
 
 
 # --- the record ---------------------------------------------------------------
@@ -93,7 +148,7 @@ def test_every_mode_is_ranked() -> None:
 
 def test_the_record_is_bounded_and_goes_when_the_run_starts() -> None:
     for n in range(arrival_mode._RECORDS_MAX + 50):
-        arrival_mode.note_arrival(CHAT, n, {"claude": "plan"})
+        arrival_mode.note_arrival(CHAT, n, {"claude": (None, "plan")})
     assert len(arrival_mode._RECORDS) == arrival_mode._RECORDS_MAX
     assert not arrival_mode.waiting(CHAT, 0)
     last = arrival_mode._RECORDS_MAX + 49
@@ -106,11 +161,35 @@ def test_the_record_is_bounded_and_goes_when_the_run_starts() -> None:
 def test_messages_that_run_as_one_are_held_to_each_ones_mode() -> None:
     """Merged messages and albums, whichever of them the run is started for."""
     for message_id, mode in ((1, "plan"), (2, None), (3, "safe")):
-        arrival_mode.note_arrival(CHAT, message_id, {"codex": mode})
+        arrival_mode.note_arrival(CHAT, message_id, {"codex": (None, mode)})
     arrival_mode.join(CHAT, (1, 2, 99))
     assert arrival_mode.arrival_modes(CHAT, 1, "codex") == ["plan", None]
     assert arrival_mode.arrival_modes(CHAT, 2, "codex") == ["plan", None]
     assert arrival_mode.arrival_modes(CHAT, 3, "codex") == ["safe"]
+    assert arrival_mode.started(CHAT, 2) is None
+    assert not arrival_mode.waiting(CHAT, 1) and arrival_mode.waiting(CHAT, 3)
+
+
+def test_only_commands_sent_before_the_message_change_its_mode() -> None:
+    before, after = object(), object()
+    chat = {"claude": (None, "plan")}
+    arrival_mode.note_arrival(CHAT, 1, chat, awaiting=[before])
+    arrival_mode.note_arrival(CHAT, 2, chat, thread_id=7, awaiting=[before])
+    arrival_mode.note_arrival(CHAT, 3, chat)
+
+    def write(source: object | None, thread: int | None, mode: str | None) -> list:
+        arrival_mode.SOURCE.set(source)
+        arrival_mode.mode_written(CHAT, thread, "claude", mode)
+        return [arrival_mode.arrival_modes(CHAT, n, "claude")[0] for n in (1, 2, 3)]
+
+    assert write(after, None, "auto") == ["plan"] * 3
+    assert write(None, None, "auto") == ["plan"] * 3
+    assert write(before, None, "acceptEdits") == ["acceptEdits", "acceptEdits", "plan"]
+    assert write(after, None, "auto") == ["acceptEdits", "acceptEdits", "plan"]
+    # A topic's own setting wins over the chat's, and is only that topic's.
+    assert write(before, 8, "default") == ["acceptEdits", "acceptEdits", "plan"]
+    assert write(before, 7, "default") == ["acceptEdits", "default", "plan"]
+    assert write(before, None, "auto") == ["auto", "default", "plan"]
 
 
 async def test_the_mode_is_read_from_memory(tmp_path: Path) -> None:
@@ -151,7 +230,7 @@ async def test_the_mode_is_read_from_memory(tmp_path: Path) -> None:
 def test_approved_plans_and_triggers_are_not_held(
     context: RunContext | None, held: bool
 ) -> None:
-    arrival_mode.note_arrival(CHAT, 5, {"codex": "plan"})
+    arrival_mode.note_arrival(CHAT, 5, {"codex": (None, "plan")})
     runtime = TransportRuntime(
         router=_make_router(MockRunner(engine="codex")), projects=_empty_projects()
     )
@@ -178,6 +257,7 @@ class _Runner(MockRunner):
         super().__init__(engine=engine)
         self.runs: list[tuple[str, str | None]] = []
         self.release = anyio.Event()
+        self.allowed_tools = DEFAULT_ALLOWED_TOOLS  # as Claude's own runner
 
     async def run(
         self, prompt: str, resume: ResumeToken | None
@@ -305,8 +385,13 @@ async def test_planmode_off_does_not_reach_a_waiting_message(
         ("claude", "plan", ["acceptEdits", "plan"], "plan"),
         ("claude", "default", ["bypassPermissions", "plan"], "plan"),
         ("claude", "default", ["plan", "bypassPermissions"], "default"),
+        ("claude", None, ["default"], "default"),
+        ("claude", None, ["acceptEdits"], "acceptEdits"),
+        ("claude", "bypassPermissions", ["dontAsk"], "dontAsk"),
+        ("claude", "dontAsk", ["bypassPermissions"], "dontAsk"),
         ("antigravity", "plan", [None], "plan"),
         ("antigravity", "ask", ["full"], "ask"),
+        ("antigravity", None, ["ask"], "ask"),
     ],
 )
 async def test_the_last_setting_counts_only_if_it_is_stricter(
@@ -357,22 +442,53 @@ async def test_a_switch_sent_before_the_message_applies_to_it(
     """`/planmode off` was sent first but lands later (#1265)."""
     c = chat()
     await c.set_mode("plan")
+    _slow_settings(monkeypatch, 0.3)
+    await c.drive(_msg("/planmode off", 10), _msg("hello", 11), runs=1)
+    assert c.runner.mode_of("hello") == "acceptEdits"
+    assert not any("the mode it was sent in" in text for text in c.shown())
+
+
+def _slow_settings(monkeypatch: pytest.MonkeyPatch, delay_s: float) -> None:
     original = ChatPrefsStore.set_engine_override
 
     async def slow_set(self: ChatPrefsStore, *args: Any, **kwargs: Any) -> None:
-        await anyio.sleep(0.3)
+        await anyio.sleep(delay_s)
         await original(self, *args, **kwargs)
 
     monkeypatch.setattr(ChatPrefsStore, "set_engine_override", slow_set)
-    await c.drive(
-        _msg("/planmode off", 10),
-        _msg("hello", 11),
-        _msg("/planmode on", 12),
-        runs=1,
-    )
-    # The mode it was sent in is the one after the first switch, not before it.
-    assert c.runner.mode_of("hello") in {"acceptEdits", "plan"}
-    assert not any("the mode it was sent in" in text for text in c.shown())
+
+
+@pytest.mark.parametrize(
+    ("mode", "messages", "runs_in"),
+    [
+        # Both parts were sent after "off", which is still on its way.
+        ("plan", ["/planmode off", "part one", "part two"], "acceptEdits"),
+        # Only the second was: the first keeps the prompt in plan mode.
+        ("plan", ["part one", "/planmode off", "part two"], "plan"),
+        # "on" reaches the second part only, and is the strictest.
+        ("acceptEdits", ["part one", "/planmode on", "part two"], "plan"),
+        # Sent after both, so it can't loosen them.
+        ("plan", ["part one", "part two", "/planmode off"], "plan"),
+    ],
+)
+async def test_merged_parts_while_another_persons_switch_is_pending(
+    chat: Callable[..., _Chat],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    messages: list[str],
+    runs_in: str,
+) -> None:
+    c = chat(forward_coalesce_s=0.6)
+    await c.set_mode(mode)
+    _slow_settings(monkeypatch, 0.3)
+    steps = [
+        _msg(text, 10 + n, sender_id=2 if text.startswith("/") else 1)
+        for n, text in enumerate(messages)
+    ]
+    await c.drive(*steps, runs=1)
+    ((prompt, ran_in),) = c.runner.runs
+    assert "part one" in prompt and "part two" in prompt
+    assert ran_in == runs_in
 
 
 async def test_settings_not_read_yet_are_read_first(
@@ -383,7 +499,7 @@ async def test_settings_not_read_yet_are_read_first(
         shared_prefs_store(tmp_path / "untether.toml")._path
     ).set_engine_override(CHAT, "claude", EngineOverrides(permission_mode="plan"))
     c = chat()
-    assert not c.prefs.loaded
+    c.prefs._loaded = False
     await c.drive(
         _msg("long one", 10),
         _msg("next", 11),

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import msgspec
 
+from ..arrival_mode import mode_written
 from ..context import RunContext
 from ..logging import get_logger
 from ..runners.run_options import CLAUDE_PLAN_AUTO_MODE
@@ -331,6 +332,8 @@ class ChatPrefsStore(JsonStateStore[_ChatPrefsState]):
         normalized = normalize_overrides(override)
         async with self._lock:
             self._reload_for_write_locked()
+            mode = normalized.permission_mode if normalized is not None else None
+            mode_written(int(chat_id), None, engine_key, mode)
             chat = self._get_chat_locked(chat_id)
             old = chat.engine_overrides.get(engine_key) if chat is not None else None
             if getattr(old, "permission_mode", None) != getattr(

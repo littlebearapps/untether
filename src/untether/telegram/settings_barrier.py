@@ -21,6 +21,7 @@ from typing import Any, Protocol
 
 import anyio
 
+from .. import arrival_mode
 from ..logging import get_logger
 
 logger = get_logger(__name__)
@@ -69,6 +70,7 @@ def start_soon(
     _IN_FLIGHT.setdefault(chat_id, {})[message_id] = done
 
     async def _run() -> None:
+        arrival_mode.SOURCE.set(done)  # whose writes these are (#1869)
         try:
             if wait:
                 await wait_before(chat_id, message_id, waiter="command")
@@ -113,16 +115,19 @@ class Guarded:
         )
 
 
+def commands_before(chat_id: int, message_id: int) -> list[anyio.Event]:
+    """The settings commands sent before *message_id* that haven't landed."""
+    in_flight = _IN_FLIGHT.get(chat_id, {})
+    return [done for mid, done in in_flight.items() if mid < message_id]
+
+
 def pending_before(chat_id: int, message_id: int) -> bool:
-    """Whether a settings command sent before *message_id* hasn't landed."""
-    return any(mid < message_id for mid in _IN_FLIGHT.get(chat_id, {}))
+    return bool(commands_before(chat_id, message_id))
 
 
 async def wait_before(chat_id: int, message_id: int, *, waiter: str = "prompt") -> None:
     """Wait for the chat's settings commands sent before *message_id*."""
-    pending = [
-        done for mid, done in _IN_FLIGHT.get(chat_id, {}).items() if mid < message_id
-    ]
+    pending = commands_before(chat_id, message_id)
     if not pending:
         return
     started = anyio.current_time()

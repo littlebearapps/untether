@@ -5,6 +5,7 @@ from pathlib import Path
 
 import msgspec
 
+from ..arrival_mode import mode_written
 from ..context import RunContext
 from ..logging import get_logger
 from ..model import ResumeToken
@@ -324,6 +325,8 @@ class TopicStateStore(JsonStateStore[_TopicState]):
         normalized = normalize_overrides(override)
         async with self._lock:
             self._reload_locked_if_needed()
+            mode = normalized.permission_mode if normalized is not None else None
+            mode_written(chat_id, thread_id, engine_key, mode)
             thread = self._ensure_thread_locked(chat_id, thread_id)
             old = thread.engine_overrides.get(engine_key)
             if getattr(old, "permission_mode", None) != getattr(
