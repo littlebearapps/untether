@@ -136,9 +136,19 @@ def has_context_line(text: str) -> bool:
     return any(_context_line_tokens(line) for line in text.splitlines())
 
 
-# What Untether put under an old ``ctx:`` line: cost, usage limits, tokens and
-# the resume line. Any other emoji line is the answer's own.
-_OLD_FOOTER_LINE = re.compile(r"\s*(?:💰 [$\d]|⚡ .*\d%|🔢 \d|(?:🛑|⚠️) 5h\b|\u21a9)")
+# The lines Untether put under an old ``ctx:`` line (up to v0.30), each whole: the
+# run's cost, Claude's usage limits, the resume line. Any other emoji line is the
+# answer's own.
+_OLD_FOOTER_LINE = re.compile(
+    r"\s*(?:"
+    r"💰 \$\d+\.\d+(?: · \d+ turns)?(?: · (?:\d+m )?[\d.]+s API)?"
+    r"(?: · [\d.]+[kM]? in / [\d.]+[kM]? out)?"
+    r"|(?:⚡|⚠️) 5h: \d+%(?: \([\w ]+\))?"
+    r"(?: \| (?:7d|Weekly): \d+%(?: — approaching limit)?(?: \([\w ]+\))?)?"
+    r"|🛑 5h limit hit — resets in [\w ]+"
+    r"|\u21a9\ufe0f? `?(?:claude|codex|opencode|pi|gemini|amp) .+"
+    r")\s*"
+)
 
 
 def _footer_index(lines: list[str]) -> int | None:
@@ -150,7 +160,7 @@ def _footer_index(lines: list[str]) -> int | None:
     ours: Callable[[str], object] = starts_with_pictograph
     if not found:
         found = [i for i, line in enumerate(lines) if _context_line_tokens(line)]
-        ours = _OLD_FOOTER_LINE.match
+        ours = _OLD_FOOTER_LINE.fullmatch
     if not found or any(
         below.strip() and not ours(below) for below in lines[found[-1] + 1 :]
     ):

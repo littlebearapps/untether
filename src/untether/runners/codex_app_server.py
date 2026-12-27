@@ -249,13 +249,15 @@ def generate_schema_bundle(cmd: str, out_dir: Path, *, experimental: bool) -> Bu
     """Run ``codex app-server generate-json-schema`` and load the bundle.
 
     Raises ``RuntimeError`` (rc != 0, no bundle) or ``OSError`` /
-    ``subprocess.TimeoutExpired`` (could not run).
+    ``subprocess.SubprocessError`` (could not run, timed out, killed, crashed).
     """
     argv = [cmd, "app-server", "generate-json-schema", "--out", str(out_dir)]
     if experimental:
         argv.insert(3, "--experimental")
     proc = _run(argv, str(out_dir.parent))
     bundle_path = out_dir / SCHEMA_BUNDLE_FILE
+    if proc.returncode < 0 or proc.returncode > 128:  # a signal, or a shim's
+        raise subprocess.CalledProcessError(proc.returncode, argv[0])
     if proc.returncode != 0 or not bundle_path.is_file():
         raise RuntimeError(f"generate-json-schema exited rc={proc.returncode}")
     return json.loads(bundle_path.read_text(encoding="utf-8"))
