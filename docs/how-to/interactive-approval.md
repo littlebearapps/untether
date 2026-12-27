@@ -105,7 +105,7 @@ When Claude Code calls `AskUserQuestion`, Untether renders the question with int
 
 A plain message always counts as the answer while a question is open. These don't, and run as a new prompt instead ([#1827](https://github.com/littlebearapps/untether/issues/1827)):
 
-- `/steer <text>` and `/queue <text>`: queued until the question is answered. With Codex waiting for an answer, `/steer <answer>` goes straight in and answers it ([#1850](https://github.com/littlebearapps/untether/issues/1850))
+- `/steer <text>` and `/queue <text>`: queued until the question is answered. With Codex waiting for an answer, `/steer <answer>` goes straight in and answers it, if you're allowed to answer ([#1850](https://github.com/littlebearapps/untether/issues/1850))
 - a message that starts with a directive, such as `/codex fix the tests` or `@feature/x fix the tests`
 - a reply to a message from another conversation (with `show_resume_line = false`, only while that conversation is still running)
 

@@ -4426,6 +4426,7 @@ async def run_main_loop(
                     thread_filter=thread_filter_for(msg),
                     queued_ahead=scheduler.has_unstarted,
                     received_at=msg.received_at,
+                    sender_id=msg.sender_id,
                 )
 
             async def run_prompt_from_upload(
@@ -5225,6 +5226,7 @@ async def run_main_loop(
                         asking_session_is,
                         retire_answered_keyboard,
                     )
+                    from .approval_originator import answer_refusal
                     from .commands.ask_question import (
                         ANSWERS_NOT_SENT,
                         send_next_ask_question_message,
@@ -5239,46 +5241,6 @@ async def run_main_loop(
                         # handled meanwhile. What the answer changes is done
                         # before, so nothing later can overtake it.
                         tg.start_soon(_reply_about, reply, chat_id, text, asks)
-
-                    async def _ask_answer_refused(ask_request_id: str) -> bool:
-                        # #1133: with approver_user_ids set, only approvers.
-                        if (
-                            cfg.approver_user_ids
-                            and msg.sender_id not in cfg.approver_user_ids
-                        ):
-                            from .approval_originator import NOT_APPROVER_TEXT
-
-                            logger.warning(
-                                "ask_user_question.not_approver",
-                                chat_id=msg.chat_id,
-                                request_id=ask_request_id,
-                                sender_id=msg.sender_id,
-                            )
-                            say(NOT_APPROVER_TEXT)
-                            return True
-                        # #388: with approval_originator_only on, only the
-                        # user who started the run may answer its question.
-                        if not cfg.approval_originator_only:
-                            return False
-                        from .approval_originator import (
-                            NOT_ORIGINATOR_TEXT,
-                            request_originator_mismatch,
-                        )
-
-                        originator = request_originator_mismatch(
-                            ask_request_id, msg.sender_id
-                        )
-                        if originator is None:
-                            return False
-                        logger.warning(
-                            "ask_user_question.not_originator",
-                            chat_id=msg.chat_id,
-                            request_id=ask_request_id,
-                            sender_id=msg.sender_id,
-                            originator_id=originator,
-                        )
-                        say(NOT_ORIGINATOR_TEXT)
-                        return True
 
                     # #1274: only a question raised in this message's topic.
                     ask_thread_filter = thread_filter_for(msg)
@@ -5391,7 +5353,14 @@ async def run_main_loop(
                     # After a tap on Other, whatever is typed is the answer.
                     typing = flow is not None and awaits_text_from(flow, msg.sender_id)
                     if ask_req_id is not None and (typing or not starts_new_run):
-                        if await _ask_answer_refused(ask_req_id):
+                        refusal = answer_refusal(
+                            cfg,
+                            ask_req_id,
+                            chat_id=msg.chat_id,
+                            sender_id=msg.sender_id,
+                        )
+                        if refusal is not None:
+                            say(refusal)
                             return
                         if same_question and not typing:
                             say(_SAME_QUESTION_TEXT)

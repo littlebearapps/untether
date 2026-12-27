@@ -31,9 +31,13 @@ from untether.runner import review_card
 from untether.runners import codex_app_server as gate
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.telegram import loop as loop_mod
+from untether.telegram.approval_originator import (
+    NOT_APPROVER_TEXT,
+    NOT_ORIGINATOR_TEXT,
+)
 from untether.telegram.bridge import TelegramPresenter
 from untether.telegram.loop import run_main_loop
-from untether.telegram.types import TelegramCallbackQuery
+from untether.telegram.types import TelegramCallbackQuery, TelegramVoice
 from untether.utils import antigravity_plan as plan_mod
 
 pytestmark = pytest.mark.anyio
@@ -290,13 +294,18 @@ def _buttons(message: Any) -> list[str]:
 
 
 async def _chat(
-    fake: Fake, *steps: Callable[[str, int], Any], monkeypatch: pytest.MonkeyPatch
+    fake: Fake,
+    *steps: Callable[[str, int], Any],
+    monkeypatch: pytest.MonkeyPatch,
+    **settings: Any,
 ) -> Any:
     """``hello`` starts the run; once the question and its push are out, each
     step (request id, card's message id) makes an update."""
     monkeypatch.setattr(loop_mod, "TAP_GUARD_S", 0.0)
     cfg, transport = _388_loop_cfg(_runner(fake), originator_only=False)  # type: ignore[arg-type]
     cfg.bot_id = 999
+    for name, value in settings.items():
+        setattr(cfg, name, value)
     # The mock presenter draws no buttons.
     cfg.exec_cfg = replace(cfg.exec_cfg, presenter=TelegramPresenter())
 
@@ -408,3 +417,79 @@ async def test_steer_answers_beside_another_runs_question(
     # It was the answer: the final doesn't ask again.
     final = next(c for c in transport.send_calls if "done steered" in c["message"].text)
     assert _TITLE not in final["message"].text
+
+
+def _sent_by(sender_id: int, *, voice: bool) -> Callable[[str, int], Any]:
+    """``/steer Bash``, or a voice note that says "Bash", as a reply to the card."""
+
+    def step(_rid: str, card: int) -> Any:
+        return replace(
+            _388_msg("" if voice else "/steer Bash", sender_id, message_id=501),
+            reply_to_message_id=card,
+            reply_to_text=f"❓ {_TITLE}",
+            reply_to_is_self=True,
+            voice=TelegramVoice(
+                file_id="v",
+                mime_type="audio/ogg",
+                file_size=1,
+                duration=1,
+                raw={},
+            )
+            if voice
+            else None,
+        )
+
+    return step
+
+
+@pytest.mark.parametrize("voice", [False, True], ids=["steer", "voice"])
+@pytest.mark.parametrize(
+    ("sender_id", "settings", "refusal"),
+    [
+        (2, {"approver_user_ids": (1,)}, NOT_APPROVER_TEXT),
+        (2, {"approval_originator_only": True}, NOT_ORIGINATOR_TEXT),
+        (1, {"approver_user_ids": (1,), "approval_originator_only": True}, None),
+    ],
+    ids=["not-approver", "not-originator", "allowed"],
+)
+async def test_a_steer_answers_only_for_who_may_answer(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    voice: bool,
+    sender_id: int,
+    settings: dict[str, Any],
+    refusal: str | None,
+) -> None:
+    """Person 1 started the run."""
+
+    async def heard(**_: Any) -> str:
+        return "Bash"
+
+    monkeypatch.setattr(loop_mod, "transcribe_voice", heard)
+    fake = _waiting(tmp_path)
+    left_open: list[bool] = []
+
+    def steps_over(rid: str, card: int) -> Any:
+        left_open.append(questions.get_ask_question_flow_by_id(rid) is not None)
+        return _press("aq:opt:0")(rid, card)  # person 1 ends the turn
+
+    steps = [_sent_by(sender_id, voice=voice)]
+    if refusal is not None:
+        steps.append(steps_over)
+    transport = await _chat(
+        fake,
+        *steps,
+        monkeypatch=monkeypatch,
+        followup_mode="steer",
+        voice_transcription=True,
+        **settings,
+    )
+    sent = [c["message"].text for c in transport.send_calls]
+    if refusal is None:
+        assert _steers(fake) == ["(voice transcribed) Bash" if voice else "Bash"]
+        assert NOT_APPROVER_TEXT not in sent and NOT_ORIGINATOR_TEXT not in sent
+    else:
+        assert sent.count(refusal) == 1 and left_open == [True]
+        assert _steers(fake) == ["Python"]  # only the tap
+    assert len(fake.requests("turn/start")) == 1  # nor queued as a prompt

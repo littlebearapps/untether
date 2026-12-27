@@ -31,6 +31,7 @@ from ..live_sessions import session_owned_elsewhere, steer_backend
 from ..logging import get_logger
 from ..model import ResumeToken
 from ..transport import MessageRef, RenderedMessage, SendOptions
+from .approval_originator import answer_refusal
 from .followup_mode import FollowupMode, normalize_followup_mode, resolve_followup_mode
 
 if TYPE_CHECKING:
@@ -255,6 +256,7 @@ async def maybe_steer(
     thread_filter: ThreadFilter | None = None,
     queued_ahead: Callable[[ResumeToken], bool] | None = None,
     received_at: float | None = None,
+    sender_id: int | None = None,
 ) -> bool:
     """Steer ``prompt_text`` into the chat's live Claude session if the
     resolved follow-up mode says so. Returns True when it was written (the
@@ -268,7 +270,10 @@ async def maybe_steer(
     it, so (unless ``/steer`` asked for it explicitly) it queues behind.
 
     ``received_at`` (#1822): when the message arrived; one from before a plan
-    was approved never joins the approved turn."""
+    was approved never joins the approved turn.
+
+    ``sender_id`` (#1850): a steer that can answer the run's open question is
+    refused, and handled (True), when a tap or typed answer of theirs would be."""
     explicit = normalize_followup_mode(override)
     mode = explicit or await resolve_followup_mode(
         chat_id=chat_id,
@@ -341,6 +346,19 @@ async def maybe_steer(
             # what it needs. Plain text already answered it upstream.
             logger.info("steer.skipped", chat_id=chat_id, reason="ask_pending")
             return False
+        for flow in filter(None, asked):
+            refusal = answer_refusal(
+                cfg, flow.request_id, chat_id=chat_id, sender_id=sender_id
+            )
+            if refusal is not None:
+                await _send(
+                    cfg,
+                    chat_id=chat_id,
+                    user_msg_id=user_msg_id,
+                    thread_id=thread_id,
+                    text=refusal,
+                )
+                return True
         live = backend.get(session_id)
         if live is None:
             reason = "no_live"

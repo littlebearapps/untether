@@ -342,6 +342,8 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   asked in one place at a time. A steer that is refused, or not echoed by the turn's end, counts as not answered. A refused typed
   answer isn't passed on as a prompt (the chat may be on another run): the reply says to send it again.
   `/steer <answer>` closes the card too when one question is open; with several, it closes none.
+  While such a question is open, a steer (a voice note too) is refused for anyone who may not answer it
+  (`approver_user_ids`, `approval_originator_only`; `approval_originator.answer_refusal`, shared with typed answers).
 - **Secret questions.** For a question marked `isSecret`, the typed reply is never echoed ("Answer sent to Codex."),
   logged or shown on a row (`❓ answered (hidden)`), and leaves Untether's stores once sent. The user's own message
   stays in the chat.
