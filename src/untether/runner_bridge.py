@@ -46,6 +46,7 @@ from .live_sessions import live_backend, record_session_owner, wait_closing_exit
 from .logging import bind_run_context, get_logger
 from .markdown import (
     _short_model_name,
+    cut_utf16,
     first_line,
     format_meta_line,
     render_event_cli,
@@ -3299,6 +3300,9 @@ class ProgressEdits:
         self.label = label
         self.context_line = context_line
         self.thread_id = thread_id
+        self._async_questions: list[str] = []
+        # A turn can outlive the hourly sweep of _EPHEMERAL_MSGS.
+        self._async_question_refs: list[MessageRef] = []
         self._approval_notified: bool = False
         self._approval_notify_ref: MessageRef | None = None
         # #1319: which approval a push belongs to. Bumped once that approval
@@ -5629,6 +5633,11 @@ class ProgressEdits:
                 if elapsed_since < self._min_render_interval:
                     await self._sleep(self._min_render_interval - elapsed_since)
 
+            # Include questions received during the debounce, just like the render below.
+            for question in self._async_questions:
+                bg_tg.start_soon(self._push_async_question, question)
+            self._async_questions.clear()
+
             seq_at_render = self.event_seq
             now = self.clock()
             try:
@@ -5958,6 +5967,40 @@ class ProgressEdits:
             text, self._approval_notify_seq, about, replace=self._approval_notify_ref
         )
 
+    async def _push_async_question(self, question: str) -> None:
+        """#1850: the final carries the question and buttons. Retire this preview with the turn."""
+        if self.progress_ref is None or self._finalizing:
+            return
+        text = redact_marked_up_secrets(question)
+        prefix = "❓ Codex asked\n\n"
+        hint = "\n\nTo answer during this turn, send /steer followed by your answer."
+        room = _TELEGRAM_TEXT_LIMIT - _utf16_len(prefix + hint)
+        if _utf16_len(text) > room:
+            text = cut_utf16(text, room - 1) + "…"
+        try:
+            with (
+                anyio.move_on_after(_NOTIFY_LANDING_TIMEOUT_S, shield=True),
+                message_kind("async_question"),
+            ):
+                ref = await self.transport.send(
+                    channel_id=self.channel_id,
+                    message=RenderedMessage(text=prefix + text + hint),
+                    options=SendOptions(
+                        notify=True,
+                        reply_to=self.progress_ref,
+                        thread_id=self.thread_id,
+                    ),
+                )
+                if ref is not None:
+                    if self._finalizing:
+                        # The landing deadline can expire while the delete waits for the outbox.
+                        with anyio.move_on_after(60, shield=True):
+                            await self.transport.delete(ref=ref)
+                    else:
+                        self._async_question_refs.append(ref)
+        except Exception:  # noqa: BLE001
+            logger.warning("progress_edits.async_question_failed", exc_info=True)
+
     async def _send_approval_notify(
         self,
         text: str,
@@ -6107,6 +6150,8 @@ class ProgressEdits:
                 _KEYBOARD_ACTIONS[_kb_rid] = (self, str(evt.action.id))
                 _KEYBOARD_ACTIONS_TS[_kb_rid] = time.monotonic()
         if isinstance(evt, ActionEvent) and evt.phase == "completed":
+            if question := evt.action.detail.get("async_question"):
+                self._async_questions.append(question)
             # Withdrawn, timed out or cancelled: an answer has closed them.
             await self._close_question_messages(str(evt.action.id))
         # #929: a keyboard action reaching the run-level edits after the run's
@@ -6369,7 +6414,11 @@ class ProgressEdits:
 
         key = (self.channel_id, anchor)
         _EPHEMERAL_MSGS_TS.pop(key, None)  # #203: keep ts map in sync
-        for ref in _EPHEMERAL_MSGS.pop(key, []):
+        refs = _EPHEMERAL_MSGS.pop(key, [])
+        if self.progress_ref is not None and anchor == self.progress_ref.message_id:
+            refs.extend(self._async_question_refs)
+            self._async_question_refs.clear()
+        for ref in refs:
             if not run_end and ref in _DISCUSS_FEEDBACK_REFS.values():
                 register_ephemeral_message(self.channel_id, anchor, ref)
                 continue
@@ -6389,6 +6438,9 @@ class ProgressEdits:
         """Delete any tracked ephemeral notification messages."""
         from .telegram.tap_guard import forget_notice
 
+        # /cancel can reach cleanup without a final. Invalidate in-flight previews
+        # before the first await, so a late send retires itself.
+        self._finalizing = True
         await self._close_question_messages()
         for message_id in self._notices:
             forget_notice(cast(int, self.channel_id), message_id)
