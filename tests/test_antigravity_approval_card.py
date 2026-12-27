@@ -559,6 +559,27 @@ async def test_ia_always_button_answers_and_toasts(harness: Harness) -> None:
     assert await IA_BACKEND.handle(ctx) is None
 
 
+@pytest.mark.anyio
+async def test_1864_always_allow_does_not_cover_another_folder(
+    harness: Harness, project: Path, tmp_path: Path
+) -> None:
+    """The conversation is resumed in another project than the grant was given
+    in: agy still works in the old one, so the card always comes, without the
+    button."""
+    assert gate_policy.grant(CHAT, CID, SHELL)
+    here = {**_call("run_command", SHELL), "workspacePaths": [str(project)]}
+    assert await harness.call("PreToolUse", here) == {"decision": "allow"}
+    assert not _cards(harness)
+
+    elsewhere = {**_call("run_command", SHELL, 3), "workspacePaths": [str(tmp_path)]}
+    out = await _held_call(harness, elsewhere, Decision(False, "deny"))
+    assert out is not None and out["decision"] == "deny"
+    (card,) = _cards(harness)
+    assert "agy's workspace isn't this chat's project" in card.action.title
+    rows = card.action.detail["inline_keyboard"]["buttons"]
+    assert gate_server.ALWAYS_LABEL not in [b["text"] for row in rows for b in row]
+
+
 def test_gate_block_text_rows() -> None:
     prefix = "tool call denied by pre-tool hook: "
     assert (

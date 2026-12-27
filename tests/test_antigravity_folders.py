@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -141,20 +140,56 @@ async def test_conversation_from_before_the_update_is_resumed(
     assert FolderStore(tmp_path / FOLDERS_FILENAME).get(CONV) is None
 
 
-def test_store_is_capped_and_survives_a_bad_file(
+def _known(path: Path, *ids: str) -> list[bool]:
+    return [FolderStore(path).get(cid) is not None for cid in ids]
+
+
+def test_store_drops_the_oldest_across_restarts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """In the order they started in, not that of their ids."""
     monkeypatch.setattr(antigravity_state, "_MAX_FOLDERS", 2)
     path = tmp_path / FOLDERS_FILENAME
-    for raw in ("not json", '{"conversations": {"c0": {"folder": 5}, "c1": "x"}}'):
-        path.write_text(raw)
-        assert FolderStore(path).get("c0") is None
-        assert FolderStore(path).get("c1") is None
-    for n in range(3):
-        FolderStore(path).note(f"c{n}", f"/f{n}", "p", None)
-    store: Any = FolderStore(path)
-    assert [store.get(f"c{n}") for n in range(3)] == [
-        None,
-        ("/f1", "p", None),
-        ("/f2", "p", None),
-    ]
+    for cid in ("z", "a", "b"):
+        FolderStore(path).note(cid, f"/{cid}", "p", None)
+    assert _known(path, "z", "a", "b") == [False, True, True]
+    assert FolderStore(path).get("b") == ("/b", "p", None)
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_store_keeps_records_it_cannot_read_now(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / FOLDERS_FILENAME
+    store = FolderStore(path)
+    store.note("old", "/a", "p", None)
+    before, read = path.read_bytes(), Path.read_bytes
+
+    def fail(self: Path) -> bytes:
+        if self == path:
+            raise OSError(24, "Too many open files")
+        return read(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", fail)
+        store.note("new", "/b", "p", None)
+        assert store.get("new") == ("/b", "p", None)
+        assert store.get("old") is None
+    assert path.read_bytes() == before
+    store.note("newer", "/c", "p", None)
+    assert _known(path, "old", "new", "newer") == [True, True, True]
+
+
+@pytest.mark.parametrize("raw", ["not json", "[]", '{"conversations": []}'])
+def test_store_moves_a_broken_file_aside(tmp_path: Path, raw: str) -> None:
+    path = tmp_path / FOLDERS_FILENAME
+    path.write_text(raw)
+    FolderStore(path).note("new", "/b", "p", None)
+    assert _known(path, "new") == [True]
+    assert path.with_name(f"{path.name}.corrupt").read_text() == raw
+
+
+def test_store_ignores_a_broken_record(tmp_path: Path) -> None:
+    path = tmp_path / FOLDERS_FILENAME
+    path.write_text('{"conversations": {"c0": {"folder": 5}, "c1": "x"}}')
+    assert _known(path, "c0", "c1") == [False, False]

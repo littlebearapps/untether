@@ -43,7 +43,6 @@ from ..scheduler import FreshStart, ThreadJob, ThreadScheduler
 from ..settings import TelegramTransportSettings
 from ..transport import MessageRef, RenderedMessage, SendOptions, message_kind
 from ..transport_runtime import ResolvedMessage
-from ..utils.antigravity_argv import native_compact_prompt
 from ..utils.error_display import (
     DIRECTIVE_NEXT_STEP,
     error_reply,
@@ -102,7 +101,7 @@ from .reply_context import (
     reply_is_from_self,
     strip_reply_routing_lines,
 )
-from .state_store import session_slot
+from .state_store import BEFORE_SLOTS, session_slot
 from .steer import FOLLOWUP_COMMAND_IDS, maybe_steer, split_followup_command
 from .tap_guard import (
     TAP_GUARD_S,
@@ -2157,17 +2156,16 @@ class ResumeResolver:
             )
         return None
 
-    async def note_kept_elsewhere(
+    async def new_session_note(
         self,
         *,
-        reply: Callable[..., Awaitable[None]],
         chat_session_key: tuple[int, int | None] | None,
         topic_key: tuple[int, int] | None,
         engine_for_session: EngineId,
         context: RunContext | None,
-    ) -> None:
-        """Say in one line that a run starts a new session because the saved
-        one belongs to another project."""
+    ) -> str | None:
+        """One line when a run started a new session because the saved one
+        belongs to another project. Ask before the new one is saved."""
         there: RunContext | None = None
         if self._topic_store is not None and topic_key is not None:
             there = await self._topic_store.session_kept_elsewhere(
@@ -2178,17 +2176,24 @@ class ResumeResolver:
                 *chat_session_key, engine_for_session, context
             )
         if there is None:
-            return
+            return None
+        logger.info(
+            "session.kept_elsewhere",
+            engine=engine_for_session,
+            before_update=there is BEFORE_SLOTS,
+        )
+        if there is BEFORE_SLOTS:
+            return (
+                "🆕 Antigravity started a new conversation because of the Untether"
+                " update. The resume line of an old answer brings the old one back."
+            )
         runtime = self._cfg.runtime
         place = (
             f"your session in {_format_context(runtime, there)}"
             if there.project is not None
             else "your earlier session"
         )
-        logger.info("session.kept_elsewhere", engine=engine_for_session)
-        await reply(
-            text=f"🆕 Started a new session here. Switch back to carry on {place}."
-        )
+        return f"🆕 Started a new session here. Switch back to carry on {place}."
 
 
 class MediaGroupBuffer:
@@ -4289,22 +4294,6 @@ async def run_main_loop(
                     ):
                         fresh = FreshStart(fresh_key, start_released)
                 if resume_token is None and fresh is None:
-                    # Beside the run: no await may come before ``register``.
-                    # agy's /compact starts no session: it is refused here.
-                    if (
-                        engine_resolution.engine != "antigravity"
-                        or native_compact_prompt(prompt_text) is None
-                    ):
-                        tg.start_soon(
-                            partial(
-                                resume_resolver.note_kept_elsewhere,
-                                reply=make_reply(cfg, msg),
-                                chat_session_key=chat_session_key,
-                                topic_key=topic_key,
-                                engine_for_session=engine_resolution.engine,
-                                context=context,
-                            )
-                        )
                     if start_key is None:
                         arrival_order.done(ticket)
                         await run_job(
@@ -4336,8 +4325,19 @@ async def run_main_loop(
                     async def note_first_known(
                         token: ResumeToken, done: anyio.Event
                     ) -> None:
+                        recovered = starting.resume is not None
                         starting.resume = token
                         await scheduler.note_thread_known(token, done)
+                        if recovered:
+                            return
+                        note = await resume_resolver.new_session_note(
+                            chat_session_key=chat_session_key,
+                            topic_key=topic_key,
+                            engine_for_session=engine_resolution.engine,
+                            context=context,
+                        )
+                        if note is not None:
+                            tg.start_soon(partial(make_reply(cfg, msg), text=note))
 
                     try:
                         await run_job(

@@ -158,7 +158,7 @@ plain message starts a new one (`🆕 Started a new session here. …`, `session
 the old one.
 
 Untether also records where each conversation it starts begins: folder, project and branch, in `antigravity_folders.json`
-beside `untether.toml` (the newest 2,000). A run that would resume one in another folder starts nothing
+beside `untether.toml` (the newest 2,000; a file that can't be read is left alone, a broken one is moved to `.corrupt`). A run that would resume one in another folder starts nothing
 (`antigravity.conversation.other_folder`, INFO, `prespawn_blocked=session_other_project`) and gets a plain reply:
 
 - **A resume line from another project or branch:** `That conversation belongs to /<project>, and Antigravity can't move it
@@ -167,10 +167,20 @@ beside `untether.toml` (the newest 2,000). A run that would resume one in anothe
   started …`, which asks for `/new`.
 - **`/continue`:** the shared-conversation reply below.
 
-A conversation it has no record of is resumed as before: one from before 0.36.3rc11, or one started in a terminal. The
-first message after the update still finds the chat's old conversation, whatever project the chat is on by then; if that isn't
-where it was started, agy works in the old folder until `/new`. In Ask me the cards say so (`agy's workspace isn't this
-chat's project`), on shell commands too.
+A saved entry without a project (0.36.3rc10 or earlier) isn't used: nothing says where it was started. The first message
+after the update starts a new conversation and says so once (`🆕 Antigravity started a new conversation because of the
+Untether update. …`, `session.kept_elsewhere` with `before_update=true`), and the entry goes when the new one is saved. The
+same happens after going back to an old version and forward again, unless the chat has a conversation saved for its project:
+that one is resumed, without a word about the entry. OpenCode and Pi still use such an entry.
+
+A resume line or `/continue` for a conversation Untether has no record of works: one from before 0.36.3rc11, one started in
+a terminal, or one whose record was lost. Refusing those would block every conversation started outside Untether. agy goes on
+in the folder it was started in, whatever project the chat is on, and later messages in that project follow it until `/new`.
+In Ask me the cards say so (`agy's workspace isn't this
+chat's project`), on shell commands too, and "Always allow" neither covers a command there nor is offered.
+
+One more limit: with a project `path` that is a symlink, pointing it at another folder while a live session is open isn't
+noticed until that session closes (about a minute after its last answer). After that the conversation is refused as above.
 
 ### `/continue`
 
@@ -392,7 +402,7 @@ a read's reason too since [#1083](https://github.com/littlebearapps/untether/iss
   \`true\``), one that isn't among that tool's known argument names first and marked ⚠️; an edit whose path resolves
   elsewhere says `→ resolves to …`; a `Cwd` that isn't a plain absolute path is flagged. agy's descriptive fields
   (`Description`, `Instruction`, `toolSummary` …) are never shown as what runs on a command or edit card.
-- **Always allow** is offered only for a shell command shown in full, with no extra arguments and a plain absolute
+- **Always allow** is offered only when agy works in this run's project ([#1864](https://github.com/littlebearapps/untether/issues/1864)), for a shell command shown in full, with no extra arguments and a plain absolute
   `Cwd` (or none). A field agy decodes to its Go zero value counts as absent ([#1085](https://github.com/littlebearapps/untether/issues/1085):
   `RunPersistent` / `BypassSandbox` / `IsDaemon` exactly `false`, an empty `RequestedTerminalID`, or `null`), for the
   offer and for matching a grant; the card still lists them, and any other value keeps the button off. The command and

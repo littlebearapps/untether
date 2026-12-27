@@ -65,11 +65,13 @@ def _load(path: Path | None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _save(path: Path | None, payload: dict[str, Any]) -> bool:
+def _save(
+    path: Path | None, payload: dict[str, Any], *, sort_keys: bool = True
+) -> bool:
     if path is None:
         return True
     try:
-        atomic_write_json(path, payload)
+        atomic_write_json(path, payload, sort_keys=sort_keys)
     except (OSError, TypeError, ValueError) as exc:
         logger.warning(
             "antigravity.state.save_failed",
@@ -192,12 +194,42 @@ class FolderStore:
         self.path = path
         self._unsaved: dict[str, Any] = {}
 
-    def _read(self) -> dict[str, Any]:
-        raw = _load(self.path).get("conversations")
-        return {**(raw if isinstance(raw, dict) else {}), **self._unsaved}
+    def _saved(self) -> dict[str, Any] | None:
+        """The records on disk; None when they can't be read now. A file that
+        isn't ours any more is moved aside."""
+        if self.path is None:
+            return {}
+        try:
+            records = json.loads(self.path.read_bytes())["conversations"]
+            if isinstance(records, dict):
+                return records
+            error = "not_an_object"
+        except FileNotFoundError:
+            return {}
+        except OSError as exc:
+            logger.warning(
+                "antigravity.state.load_failed",
+                path=str(self.path),
+                error_type=exc.__class__.__name__,
+            )
+            return None
+        except (ValueError, KeyError, TypeError) as exc:
+            error = exc.__class__.__name__
+        backup = self.path.with_name(f"{self.path.name}.corrupt")
+        logger.warning(
+            "antigravity.state.quarantined",
+            path=str(self.path),
+            backup=str(backup),
+            error_type=error,
+        )
+        try:
+            os.replace(self.path, backup)
+        except OSError:
+            return None
+        return {}
 
     def get(self, conversation_id: str) -> tuple[str, str | None, str | None] | None:
-        entry = self._read().get(conversation_id)
+        entry = {**(self._saved() or {}), **self._unsaved}.get(conversation_id)
         if not isinstance(entry, dict) or not isinstance(entry.get("folder"), str):
             return None
         project, branch = (
@@ -214,8 +246,13 @@ class FolderStore:
             "project": project,
             "branch": branch,
         }
-        newest = dict(list(self._read().items())[-_MAX_FOLDERS:])
-        if _save(self.path, {"version": 1, "conversations": newest}) and self.path:
+        saved = self._saved()
+        if saved is None:
+            return  # written with the next one
+        newest = dict(list({**saved, **self._unsaved}.items())[-_MAX_FOLDERS:])
+        payload = {"version": 1, "conversations": newest}
+        # Unsorted: the file keeps the order they started in.
+        if _save(self.path, payload, sort_keys=False) and self.path is not None:
             self._unsaved.clear()
 
 

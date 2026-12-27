@@ -146,7 +146,8 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
   Either way Untether clears the saved session (`_RESUME_FAILURE_RE`: `antigravity conversation not found`) unless
   the id came from `/continue`.
 - **agy never leaves the folder a conversation started in** (#1864, agy 1.6.4; cwd, `--add-dir`, `--project` don't move
-  it, `init` reports the new cwd). Chats and topics save one per project and branch (`telegram/state_store.py`), and
+  it, `init` reports the new cwd). Chats and topics save one per project and branch (`telegram/state_store.py`; an entry
+  without a project, from before rc11, is ignored), and
   `_other_folder_refusal` stops any other resume that `antigravity_folders.json` knows is elsewhere.
 - `/compact` uses agy's native command only when `-p /help` lists `compact` (or agy is 1.5.18 or older,
   `_LAST_HEADLESS_COMPACT_VERSION`); otherwise it replies `Compaction isn't available` (`compact_unavailable`, #1472).

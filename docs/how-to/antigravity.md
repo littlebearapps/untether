@@ -121,7 +121,8 @@ When agy finishes, the final message carries the answer, a footer and the resume
   there. It never picks up a conversation from a parent or child folder: if this folder has none, Untether says so
   and starts nothing. See [Cross-environment resume](cross-environment-resume.md).
 - **After `/ctx set`**, your next message starts a new conversation in the new project, because Antigravity keeps working
-  in the folder a conversation started in. Switch back to carry on the old one
+  in the folder a conversation started in. Switch back to carry on the old one. A conversation from before v0.36.3 comes
+  back only with its resume line, and goes on in the folder it was started in
   ([#1864](https://github.com/littlebearapps/untether/issues/1864)).
 
 agy sends one answer per run. If it started a background command or a timer, it holds the answer until that

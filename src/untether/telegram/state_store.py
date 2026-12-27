@@ -18,6 +18,8 @@ from ..utils.json_state import atomic_write_json
 # (#1864). A chat keeps one per project and branch; every other engine can take
 # its session along to another project.
 _FOLDER_BOUND_ENGINES = frozenset({"antigravity", "opencode", "pi"})
+# ``session_kept_elsewhere`` for an agy entry from before the slots.
+BEFORE_SLOTS = RunContext()
 
 
 def session_slot(engine: str, context: RunContext | None) -> str:
@@ -34,8 +36,10 @@ def saved_session(
     sessions: Mapping[str, Any], engine: str, context: RunContext | None
 ) -> str | None:
     # A bare engine key of a folder-bound engine is from before the slots: its
-    # folder isn't known, and the next save replaces it.
-    for key in (session_slot(engine, context), engine):
+    # folder isn't known, and the next save replaces it. agy would silently work
+    # in that folder, so its entry isn't used at all (#1864).
+    slot = session_slot(engine, context)
+    for key in (slot,) if engine == "antigravity" else (slot, engine):
         if key in sessions and sessions[key].resume:
             return sessions[key].resume
     return None
@@ -68,6 +72,8 @@ def session_kept_elsewhere(
 ) -> RunContext | None:
     """Where the engine's newest saved session of another project (or branch)
     is; None without one."""
+    if engine == "antigravity" and engine in sessions:
+        return BEFORE_SLOTS
     here = session_slot(engine, context)
     others = [
         key for key in engine_slots(sessions, engine) if key not in (here, engine)
