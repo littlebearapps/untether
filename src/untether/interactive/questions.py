@@ -440,7 +440,8 @@ def await_typed_answer(flow: AskQuestionState, sender_id: int | None) -> None:
 
 # #1818: (when, channel, thread, request id) of the latest answers, each
 # question of a series too, so text typed right after one isn't taken for
-# another question. "When" is when it arrived, not when it was handled.
+# another question. A message refused because its question is new counts as well
+# (#1865). "When" is when it arrived, not when it was handled.
 _ANSWERS: deque[tuple[float, int, int | None, str]] = deque(maxlen=32)
 
 
@@ -461,14 +462,17 @@ def just_answered(
     within_s: float,
     channel_id: int,
     thread_filter: Callable[[int | None], bool] | None = None,
+    request_filter: Callable[[str], bool] | None = None,
 ) -> bool:
     """A message that *arrived* so soon after an answer in this chat or topic
-    is most likely the rest of it, not the answer to a question still open."""
+    is most likely the rest of it, not the answer to a question still open.
+    ``request_filter``: only the answers to these requests count."""
     return any(
         channel == channel_id
         and (thread_filter is None or thread_filter(thread))
+        and (request_filter is None or request_filter(request))
         and arrived - at < within_s
-        for at, channel, thread, _request in _ANSWERS
+        for at, channel, thread, request in _ANSWERS
     )
 
 

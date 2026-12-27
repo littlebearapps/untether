@@ -5428,18 +5428,19 @@ async def run_main_loop(
                                     flow.current_index if flow is not None else 0,
                                 ),
                             )
-                            # A reply says itself what it's for.
-                            or (
-                                ask_request_filter is None
-                                and just_answered(
-                                    msg.received_at,
-                                    TAP_GUARD_S,
-                                    msg.chat_id,
-                                    ask_thread_filter,
-                                )
+                            # A reply says itself what it's for: only what was
+                            # sent to that request just now holds it.
+                            or just_answered(
+                                msg.received_at,
+                                TAP_GUARD_S,
+                                msg.chat_id,
+                                ask_thread_filter,
+                                ask_request_filter,
                             )
                         ):
                             # #1818: the rest of the last answer, most likely.
+                            # #1865: what comes right behind it is held too.
+                            note_answer(ask_req_id, msg.received_at)
                             logger.info(
                                 "ask_user_question.new_question_held",
                                 request_id=ask_req_id,
