@@ -156,6 +156,7 @@ def _active_run_ref(
     *,
     engine: str,
     token: ResumeToken | None,
+    project: str | None = None,
 ) -> MessageRef | None:
     """The progress ref of the working run in this chat/topic that a message
     for ``token``'s session queues behind, if any (a live session idling
@@ -167,7 +168,8 @@ def _active_run_ref(
     never picks up another topic's run. ``None`` = the whole chat.
 
     #1177, #1821: a run of another engine or session holds nothing up. One
-    that hasn't reported its session yet may be this message's.
+    that hasn't reported its session yet may be this message's, unless it is in
+    another ``project`` than the message.
     """
     from ..runner_bridge import running_task_is_live_idle
 
@@ -187,6 +189,9 @@ def _active_run_ref(
             continue
         session = getattr(task, "resume", None)
         if session is not None and session != token:
+            continue
+        other = getattr(getattr(task, "context", None), "project", None)
+        if session is None and project and other and other != project:
             continue
         return ref
     return None
@@ -258,6 +263,7 @@ async def maybe_steer(
     received_at: float | None = None,
     sender_id: int | None = None,
     may_answer: bool = True,
+    project: str | None = None,
 ) -> bool:
     """Steer ``prompt_text`` into the chat's live Claude session if the
     resolved follow-up mode says so. Returns True when it was written (the
@@ -481,7 +487,12 @@ async def maybe_steer(
 
     assert reason is not None
     active = _active_run_ref(
-        running_tasks, chat_id, thread_filter, engine=target_engine, token=resume_token
+        running_tasks,
+        chat_id,
+        thread_filter,
+        engine=target_engine,
+        token=resume_token,
+        project=project,
     )
     if (
         reason == "no_live"

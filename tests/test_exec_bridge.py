@@ -18073,3 +18073,17 @@ async def test_1792_a_failed_send_never_records_the_tokens_twice(
     assert session.totals["input_tokens"] == 1000
     assert session.last_run["input_tokens"] == 1000
     assert session.runs == 1
+
+
+def test_1891_the_notice_for_several_refused_files() -> None:
+    from untether.runner_bridge import _format_outbox_failed_notice as notice
+
+    big = [("a.bin", "out/a.bin", False), ("b.bin", "out/b.bin", False)]
+    assert notice(big, True).endswith(
+        "Untether removes them after 7 days. They're too large for Telegram, so "
+        "/file get can't send them either."
+    )
+    assert notice(big[:1], True).endswith(
+        "Untether removes it after 7 days. It's too large for Telegram, so "
+        "/file get can't send it either."
+    )

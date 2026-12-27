@@ -12,6 +12,7 @@
 
 ### fixes
 
+- **fix(core):** small corrections: a `/steer` for another project no longer says "queued" while the first run is still starting; in Loop mode Claude is told that a second, different schedule is fine; a message sent while a stopped session is closing no longer says that it waits for the background tasks; the notice about several files that Telegram refused reads right, and such files aren't uploaded again after every turn; naming a topic what it's already called is no error [#1891](https://github.com/littlebearapps/untether/issues/1891)
 - **fix(telegram):** in a busy chat a message sent right after `/planmode`, `/model`, `/ctx` and the like starts as soon as the setting is saved, instead of waiting up to 15 seconds for the command's reply to be sent. If the setting itself takes longer than that, the message isn't run in the old project or mode any more, and a file isn't saved: you're asked to send it again [#1887](https://github.com/littlebearapps/untether/issues/1887)
 - **fix(antigravity):** a cron or webhook run that reaches its `max_elapsed_s` while a command is still running ends with "Stopped at this trigger's time limit". It was shown as done [#1890](https://github.com/littlebearapps/untether/issues/1890)
 - **fix(telegram):** `/cancel` stops your new run while a run you stopped just before is still sending its last messages. In a busy chat it answered "multiple runs active" for up to half a minute, and the new run carried on [#1888](https://github.com/littlebearapps/untether/issues/1888)

@@ -6706,8 +6706,8 @@ def _loop_deny_reason(token: str) -> str:
         f"loop {token}, {_loop_schedule_text(summary.get('cron_expression'))}, "
         f'prompt "{prompt}", {limits}. Each iteration arrives later as a new '
         "user message. Nothing was scheduled in this session, so CronList will "
-        "not show it. Do not retry with CronCreate, ScheduleWakeup or a sleep "
-        "loop. Tell the user it is scheduled and that /cancel stops it; to stop "
+        "not show it. Do not schedule this one again with CronCreate, "
+        "ScheduleWakeup or a sleep loop; a different schedule is fine. Tell the user it is scheduled and that /cancel stops it; to stop "
         f'it yourself, call CronDelete with id "{token}" (Untether stops the '
         "loop even though the tool then reports no scheduled job with that id; "
         "do not retry)."

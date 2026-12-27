@@ -13,6 +13,7 @@ import structlog
 
 from tests.telegram_fakes import FakeTransport
 from untether import runner_bridge as rb
+from untether.context import RunContext
 from untether.model import Action, ActionEvent, ResumeToken
 from untether.runners import claude as claude_mod
 from untether.runners.claude import ClaudeStreamState, LiveSession
@@ -638,6 +639,27 @@ async def test_1821_no_notice_for_a_message_that_starts_at_once(
     )
     (said,) = _texts(cfg)
     assert "queued" in said
+
+
+@pytest.mark.parametrize("project", ["beta", "alpha", None])
+async def test_1891_a_run_that_starts_in_another_project_holds_nothing_up(
+    project: str | None,
+) -> None:
+    """It has no session yet, so only its project tells."""
+    task = _Busy("codex")
+    task.resume = None  # type: ignore[attr-defined]
+    task.context = RunContext(project="alpha")  # type: ignore[attr-defined]
+    running = {MessageRef(channel_id=CHAT, message_id=9): task}
+    cfg = _cfg("queue")
+    assert not await _steer(
+        cfg,
+        engine="codex",
+        token=None,
+        override="steer",
+        running=running,
+        project=project,
+    )
+    assert bool(_texts(cfg)) is (project != "beta")
 
 
 @pytest.mark.parametrize(

@@ -302,12 +302,9 @@ def classify_outbox(
 
         size = st.st_size
         if size > max_download_bytes:
-            scan.skipped.append(
-                (
-                    name,
-                    f"too large: {format_bytes(size)} > {format_bytes(max_download_bytes)}",
-                )
-            )
+            shown, limit = format_bytes(size), format_bytes(max_download_bytes)
+            why = f"{shown} > {limit}" if shown != limit else f"just over {limit}"
+            scan.skipped.append((name, f"too large: {why}"))
             continue
 
         if size == 0:
@@ -1114,7 +1111,8 @@ async def deliver_outbox_files(
                     size=f.size,
                 )
             except Exception as exc:  # noqa: BLE001
-                sent_keys.discard(key)  # still there: the next delivery retries
+                if not _too_large(exc):  # that never works, whatever the turn
+                    sent_keys.discard(key)  # still there: the next delivery retries
                 result.failed.append(
                     (f.rel_path.name, str(f.rel_path), not _too_large(exc))
                 )

@@ -84,6 +84,9 @@ _BENIGN_BURST_WINDOW_S = 60.0  # ... within this many seconds
 _POLL_OUTAGE_ERROR_AFTER_S = 120.0
 
 
+TOPIC_NOT_MODIFIED = "TOPIC_NOT_MODIFIED"  # it has that name already
+
+
 def classify_benign_rejection(
     method: str, description: object, message_id: object
 ) -> str | None:
@@ -96,6 +99,8 @@ def classify_benign_rejection(
     """
     if not isinstance(description, str) or not description:
         return None
+    if method == "editForumTopic" and TOPIC_NOT_MODIFIED in description:
+        return "not_modified"
     if not (method.startswith("editMessage") or method == "deleteMessage"):
         return None
     if isinstance(message_id, bool) or not isinstance(message_id, int):
@@ -1051,4 +1056,7 @@ class HttpBotClient:
                 "name": name,
             },
         )
-        return bool(result)
+        if result:
+            return True
+        error = self.pop_last_api_error("editForumTopic", chat_id, None)
+        return TOPIC_NOT_MODIFIED in (error or "")

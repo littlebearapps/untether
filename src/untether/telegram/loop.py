@@ -2529,6 +2529,8 @@ def _queued_wait_note(resume_token: ResumeToken) -> str | None:
         info = backend.linger_info(resume_token.value)
         live = info is not None and backend.is_accepting(resume_token.value)
         waits_for_turn = live and backend.turn_pending(resume_token.value)
+        # One that is being closed doesn't wait for its tasks: it stops them.
+        closing = getattr(backend.get(resume_token.value), "closing", False)
     except Exception:  # noqa: BLE001 — the note is best-effort decoration;
         # a registry hiccup must never break the queued send itself.
         logger.debug("queued_note.linger_info_failed", exc_info=True)
@@ -2549,7 +2551,7 @@ def _queued_wait_note(resume_token: ResumeToken) -> str | None:
         return (
             f"⏳ Queued — sent as soon as {backend.display_name}'s current turn ends."
         )
-    if bg_count > 0:
+    if bg_count > 0 and not closing:
         plural = "s" if bg_count != 1 else ""
         return (
             f"⏳ Queued behind the previous run's {bg_count} background "
@@ -4688,6 +4690,7 @@ async def run_main_loop(
                     received_at=msg.received_at,
                     sender_id=msg.sender_id,
                     may_answer=may_answer,
+                    project=resolved.context.project if resolved.context else None,
                 )
 
             async def run_prompt_from_upload(
