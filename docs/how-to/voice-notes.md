@@ -1,35 +1,8 @@
 # Voice notes
 
-Give your agent tasks hands-free, while walking or away from a keyboard. There are two ways:
+Dictate coding tasks hands-free — while walking, driving, or away from a keyboard. Untether transcribes your Telegram voice notes via a Whisper-compatible endpoint and runs them as normal text prompts.
 
-| | What Untether gets | Needs a transcription provider |
-|---|---|---|
-| **Dictation** | A text message: Telegram turns your speech into text before you send it | No |
-| **Voice note** | The recording | Yes |
-
-## Dictation: no provider needed
-
-If your Telegram app has its own dictation, speak and send the result **as text**. For Untether it's an ordinary message, so it works with `voice_transcription` off and without an API key ([#1892](https://github.com/littlebearapps/untether/issues/1892)). Your phone's or computer's keyboard dictation works the same way.
-
-In Telegram on an iPhone:
-
-1. In Telegram's settings, open **Transcription**, turn on **Live Text While Recording** and download your language.
-2. Record a voice message as usual. The words appear while you talk.
-3. **Tap the words.** They move into the message box, where you can edit them.
-4. Send them like any typed message.
-
-<img src="../assets/screenshots/voice-dictation-tap.jpg" alt="Telegram on an iPhone while recording: a box with the live words and a small send button, above the recording bar and the big blue send button" width="360" loading="lazy" />
-
-The big send button still sends the recording. You've sent text if the message has no play button.
-
-Android and Telegram Desktop have dictation too.
-
-!!! note "A voice note always needs a provider"
-    Also when the app shows the words while you record: if you send the recording, only the audio arrives, and a bot can't ask Telegram to transcribe it.
-
-## Voice notes: enable transcription
-
-Untether transcribes voice notes via a Whisper-compatible endpoint and runs them as normal text prompts.
+## Enable transcription
 
 === "untether config"
 
@@ -82,10 +55,6 @@ requires a specific model name, set `voice_transcription_model` (for example,
 !!! tip "Hot-reload"
     Voice transcription settings (`voice_transcription`, model, base URL, API key, prompt) can be toggled by editing `untether.toml` — changes take effect immediately without restarting (requires `watch_config = true`).
 
-## When the provider's limit is used up
-
-Many providers allow only so many requests a day; Groq, for example, has refused voice notes after 100 in one day. The limit belongs to the account, so it's shared by every bot and host that uses the same key or organisation. Untether then says that the limit is used up and, if the provider names a time, when voice notes should work again ([#1892](https://github.com/littlebearapps/untether/issues/1892)). Until then, use dictation or type your message.
-
 ## Improve recognition of names
 
 Speech-to-text tends to mangle tool and project names ("Clawed Code", "trollo") while getting the rest of the sentence right. Untether sends the transcription API a short vocabulary hint so those words come out right ([#703](https://github.com/littlebearapps/untether/issues/703), [#789](https://github.com/littlebearapps/untether/issues/789)). The built-in hint is:
@@ -126,5 +95,4 @@ Untether echoes the transcript back as a `🎙 …` reply before the run starts;
 
 ## Related
 
-- [Voice transcription not working](troubleshooting.md#voice-transcription-not-working)
 - [Config reference](../reference/config.md)

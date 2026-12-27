@@ -250,7 +250,7 @@ That's the end of the tutorials. You now know how to:
 
 - [Enable forum topics](../how-to/topics.md) for organised threads
 - [Transfer files](../how-to/file-transfer.md) between Telegram and your repo
-- [Talk instead of typing](../how-to/voice-notes.md): send Telegram's dictation as text, or set up voice notes
+- [Use voice notes](../how-to/voice-notes.md) to dictate tasks
 - [Schedule tasks](../how-to/schedule-tasks.md) to run later
 
 **Want to understand the internals?**

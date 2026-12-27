@@ -164,22 +164,18 @@ mode: read-only, asking before anything more, and the plan is the answer. A plan
 - **💬 Keep planning** (or any reply) plans again. A newer plan replaces the older card. From the moment you send a
   message the older card can't be approved, unless that message never runs ([#1822](https://github.com/littlebearapps/untether/issues/1822)).
 
-`/planmode plan-auto` approves the plan for you and starts on it straight away, unless the chat is in a stricter mode by
-then ([#1874](https://github.com/littlebearapps/untether/issues/1874)). `/planmode off` leaves Plan mode; the
+`/planmode plan-auto` approves the plan for you and starts on it straight away. `/planmode off` leaves Plan mode; the
 next message switches the thread back to Codex's default mode. On exec, `/planmode on` says plan mode needs the
 app-server transport (`off`, `clear` and `show` still work). If you switch a plan-mode chat back to exec, send `/new`.
 See [Plan mode → Codex](plan-mode.md#codex-cli-plan-first).
 
 ### Questions
 
-A question shows as option buttons plus **Other (type reply)**; tap an option or type your answer. Codex asks mostly in
-Plan mode, but recent versions can ask in any mode and then wait. Your answer goes straight into the waiting run, even
-if follow-ups are set to queue ([#1850](https://github.com/littlebearapps/untether/issues/1850)). If Codex doesn't wait, the
-question is in its answer, and yours is the next message. Only the first four options get a button; the card says how
+Codex asks questions only in Plan mode. Each one shows as option buttons plus **Other (type reply)**, up to three
+questions at a time; tap an option or type your answer. Only the first four options get a button; the card says how
 many more there are, and you can type one of those ([#1712](https://github.com/littlebearapps/untether/issues/1712)). A question Codex marks as secret is never echoed, logged or
-shown on the progress message. To stop the buttons, turn off `/config` → **Questions**. Codex
-can still ask then, and the default model may wait for hours for an answer ([#1882](https://github.com/littlebearapps/untether/issues/1882)):
-`/cancel` ends the run, and `max_elapsed_s` limits a scheduled one.
+shown on the progress message. To stop the buttons, turn off `/config` → **Questions (plan mode only)**: Codex then
+gets an empty answer and carries on with its best judgement.
 
 ## Steer and live sessions
 
@@ -240,7 +236,7 @@ In a Safe or Ask before writes chat, a scheduled run is read-only and its answer
 ## Not supported yet
 
 - Approval cards, plan mode, questions, steer, live sessions, `/compact` and context % on the exec transport.
-- Codex's own "clear context and implement" step after a plan.
+- Questions outside Plan mode, and Codex's own "clear context and implement" step after a plan.
 - Other kinds of request from Codex (such as an MCP server asking for input): Untether declines them with one ⚠️
   row.
 - Codex Cloud and remote app servers: `--cloud`, `--env`, `--remote` and `--remote-auth-token-env` are refused in

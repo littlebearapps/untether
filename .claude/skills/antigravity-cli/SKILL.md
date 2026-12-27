@@ -33,7 +33,7 @@ register is at the end of `runner.md`.
 | `src/untether/utils/antigravity_redact.py` | `redact_agy_text()` — every agy string shown or logged at INFO+ |
 | `src/untether/utils/antigravity_agent.py` | The no-shell `untether-workspace` agent file; scheduled-run prompt note (#1055) |
 | `src/untether/utils/antigravity_plan.py`, `telegram/commands/antigravity_plan.py` | Plan first artifact detection and the `agy_plan:` card (#981) |
-| `src/untether/utils/antigravity_scan.py`, `antigravity_state.py` | Planted-config scan (hooks/plugins/agents/MCP) and the runner's persisted state |
+| `src/untether/utils/antigravity_scan.py`, `antigravity_state.py` | Planted-config scan (hooks/plugins/agents/MCP) and its persisted state |
 | `src/untether/utils/antigravity_continue.py` | `/continue` lookup in agy's `last_conversations.json` (#1039) |
 | `src/untether/utils/antigravity_quota.py` | Zero-token `agy -p /usage`, `/credits`, `/effort`, `/config` probes |
 | `src/untether/utils/antigravity_context.py` | Seeded context-window table for the estimated `~N% ctx` (#979) |
@@ -145,10 +145,6 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
   stderr and starts a new conversation (Untether stops it); agy ≥ 1.5.20 refuses with an error `result` and exit 1.
   Either way Untether clears the saved session (`_RESUME_FAILURE_RE`: `antigravity conversation not found`) unless
   the id came from `/continue`.
-- **agy never leaves the folder a conversation started in** (#1864, agy 1.6.4; cwd, `--add-dir`, `--project` don't move
-  it, `init` reports the new cwd). Chats and topics save one per project and branch (`telegram/state_store.py`; an entry
-  without a project, from before rc11, is ignored), and
-  `_other_folder_refusal` stops any other resume that `antigravity_folders.json` knows is elsewhere.
 - `/compact` uses agy's native command only when `-p /help` lists `compact` (or agy is 1.5.18 or older,
   `_LAST_HEADLESS_COMPACT_VERSION`); otherwise it replies `Compaction isn't available` (`compact_unavailable`, #1472).
   agy 1.5.25 to 1.6.4 have no headless `/compact` (only the TUI has it, #1690), so expect the refusal.

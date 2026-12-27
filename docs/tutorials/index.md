@@ -30,6 +30,6 @@ Work through these in order. Each tutorial builds on the previous one.
 
 Once you've completed the learning path:
 
-- **[How-to guides](../how-to/index.md)** — goal-oriented recipes for specific tasks (voice notes and dictation, file transfer, cost budgets, topics, and more)
+- **[How-to guides](../how-to/index.md)** — goal-oriented recipes for specific tasks (voice notes, file transfer, cost budgets, topics, and more)
 - **[Reference](../reference/index.md)** — exact options, defaults, and contracts
 - **[Glossary](../reference/glossary.md)** — quick definitions for terms like "engine", "resume token", and "directive"

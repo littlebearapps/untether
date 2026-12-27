@@ -429,7 +429,7 @@ The stall watchdog monitors engine subprocesses for periods of inactivity (no JS
 | MCP tool running | 15 min | External API call (Cloudflare, GitHub, web search) |
 | Child processes / subagents running | 15 min (`subagent_timeout`) | `⏳ Waiting for child processes (…)` or `⏳ Child processes idle (…)`. On Claude Code, MCP servers aren't counted, and a running command is named instead: `⏳ Bash command still running (15 min)` |
 | Engine process stopped (`kill -STOP`, state `T`) or blocked on I/O (state `D`) | 5 min (10 min while a tool runs) | `⏳ Engine process is stopped (N min) — something on the host paused it` or `⏳ Engine process is waiting on disk or network (N min)` (the state letter is in the logs, [#1439](https://github.com/littlebearapps/untether/issues/1439)) |
-| Pending user approval / question | 10 min after the oldest one still waiting was asked, whatever else the run does, then every 30 min | `⏳ Waiting for your approval to use Write (N min) — tap Approve or Deny above. The session is paused, not stuck.` |
+| Pending user approval / question | 10 min, then every 30 min | `⏳ Waiting for your approval to use Write (N min) — tap Approve or Deny above. The session is paused, not stuck.` |
 
 The pending-approval reminder names what it's waiting for: a question reads "⏳ Waiting for your answer" (with the question underneath) and a plan reads "⏳ Waiting for you to approve the plan". On Antigravity it also says what happens at the deadline: a request is denied, and a question goes unanswered, once it has waited 15 minutes (set `[antigravity] approval_timeout_s` for less, or `untether agy-gate install --wait-s` for more). The reminder is removed once you answer, and a later reminder replaces the earlier one.
 
@@ -598,18 +598,6 @@ To change:
 
 **Symptoms:** Sending a voice note doesn't start a run, or you get a transcription error.
 
-**Text or a recording?** A message with a play button is a recording and needs a transcription service. Words without a play button are text and need nothing: Untether runs them like a typed message.
-
-### I see the words while I record, but Untether still needs a transcription service
-
-You sent the recording. Telegram shows the words on your screen, but only the audio reaches Untether, and a bot can't ask Telegram to transcribe it. Send the words as text instead: see [Dictation](voice-notes.md#dictation-no-provider-needed) for the steps.
-
-### The transcription service's limit is used up
-
-The reply says so and, if the service names a time, when voice notes should work again. The limit belongs to the account, so every bot and host with the same key shares it. Until then, dictate and send as text, or type. The service's full answer is in the log as `openai.transcribe.error`.
-
-### Voice notes fail in another way
-
 1. Check that voice transcription is enabled:
 
     ```toml
@@ -617,7 +605,7 @@ The reply says so and, if the service names a time, when voice notes should work
     voice_transcription = true
     ```
 
-2. Make sure an API key is set: `voice_transcription_api_key`, or `OPENAI_API_KEY` in the environment (voice transcription uses the OpenAI transcription API by default)
+2. Make sure you have an OpenAI API key set (voice transcription uses the OpenAI transcription API by default)
 3. Check the voice note size — default max is 10 MiB (`voice_max_bytes`)
 4. If using a custom transcription server, verify `voice_transcription_base_url` is reachable
 5. **Since v0.35.4**, a `voice_transcription_base_url` that resolves to a private/loopback address (e.g. a self-hosted Whisper on `localhost`, `10.x`, or `192.168.x`) is **rejected by the SSRF guard** ([#381](https://github.com/littlebearapps/untether/issues/381)). Opt the endpoint back in with its CIDR range:

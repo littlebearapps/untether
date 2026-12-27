@@ -102,18 +102,12 @@ no context. See [Chat sessions → Replying to a message or a quote](../../how-t
 
 ### Voice transcription
 
-A voice note arrives as audio only, also when the app showed the words while recording: the
-Bot API has no transcription field or method. Dictation sent as text is an ordinary text
-message and skips this section ([Voice notes](../../how-to/voice-notes.md#dictation-no-provider-needed)).
-
 If voice transcription is enabled, untether downloads the voice payload from Telegram,
-transcribes it with OpenAI or the endpoint you set, and routes the transcript through the same command and
+transcribes it with OpenAI, and routes the transcript through the same command and
 directive pipeline as typed text.
 Transcription runs off the update loop, so a slow speech-to-text endpoint holds up only
 the chat or topic the voice note came from: later messages there wait their turn, while
 other chats and button taps carry on ([#1285](https://github.com/littlebearapps/untether/issues/1285)).
-`/cancel` and `/new` don't wait either: they act at once and drop the sender's voice notes and
-prompts still in that line, with one 🗑️ notice. A `/cancel` in reply to a card drops none ([#1894](https://github.com/littlebearapps/untether/issues/1894)).
 
 Configuration (under `[transports.telegram]`):
 
@@ -144,9 +138,7 @@ Configuration (under `[transports.telegram]`):
 
 Set `OPENAI_API_KEY` in the environment (or `voice_transcription_api_key` in config).
 If transcription is enabled but no API key is available or the audio download fails,
-untether replies with a short error and skips the run. With transcription off or no key, the
-reply names dictation first; when the provider's limit is used up, it says so and when to try
-again ([#1892](https://github.com/littlebearapps/untether/issues/1892)).
+untether replies with a short error and skips the run.
 
 To use a local OpenAI-compatible Whisper server, set `voice_transcription_base_url`
 (and `voice_transcription_api_key` if the server expects one). This keeps engine
@@ -266,9 +258,6 @@ Behaviour:
   with a directive (`/codex …`, `/project …`, `@branch …`), or the chat's
   context changed in between — sends the pending prompt straight away as its own
   run (`forward.prompt.flushed` with a `reason`). Nothing is dropped.
-- The engine's `/compact` (also behind `/<engine>`, `/<project>` or `@branch`) is sent at
-  once and on its own, flushing a pending prompt first (a skill still takes the text and
-  forwards behind it; `reason=compact`, [#1895](https://github.com/littlebearapps/untether/issues/1895)).
 - Slash commands are never merged into a prompt, and a command is a
   **barrier** for the window ([#807](https://github.com/littlebearapps/untether/issues/807)):
   - `/cancel`, `/new` and `/continue` **drop** the pending prompt and reply to

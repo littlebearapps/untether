@@ -124,7 +124,7 @@ These work identically in all three modes:
 - `/export` session transcript
 - `/usage` subscription usage (Claude Code), ChatGPT plan quota (Codex CLI), quota groups and AI credits (Antigravity CLI) or session token totals (other engines)
 - File upload and outbox delivery
-- Voice notes (transcribed by a service you set) and dictation sent as text
+- Voice transcription
 - Cost tracking and budget alerts
 - Stall detection and watchdog
 - Listen mode (all vs mentions, `/listen`)

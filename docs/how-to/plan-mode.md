@@ -38,9 +38,7 @@ Toggle per chat:
 /planmode clear      # remove override, use engine config default
 ```
 
-Mode is stored per chat and persists across sessions. New runs in the chat use the configured mode. The change applies from your next message; until then the current run and any background wake-ups keep the old mode, with one exception: a plan that is still being written in plan-auto is no longer approved for you once the chat is in a stricter mode. You get its card with buttons instead, and a line that says why ([#1874](https://github.com/littlebearapps/untether/issues/1874)). A message sent while a run is working waits for that run, then starts in the new mode, even in a chat set to [steer](steer-follow-ups.md) or with an explicit `/steer` ([#1824](https://github.com/littlebearapps/untether/issues/1824)).
-
-A message that is already waiting, behind a running turn or in a busy chat, never runs in a looser mode than the one it was sent in: send a prompt in plan mode, then `/planmode off`, and that prompt is still planned, while your next one isn't. Its card says *Runs in plan mode, the mode it was sent in*. A stricter mode does apply to waiting messages. If each of the two modes lets the agent do something without asking that the other doesn't (plan-auto and auto, for example, or Ask me and Workspace on Antigravity), the message runs in plan mode, and its card says that the mode was changed while it waited. This goes for Claude Code, Codex and Antigravity; the model, reasoning level and other settings are those at the time the run starts ([#1869](https://github.com/littlebearapps/untether/issues/1869)). To run a waiting message in the new mode, tap **cancel** on its card and send it again.
+Mode is stored per chat and persists across sessions. New runs in the chat use the configured mode. The change applies from your next message; until then the current run and any background wake-ups keep the old mode. A message sent while a run is working waits for that run, then starts in the new mode, even in a chat set to [steer](steer-follow-ups.md) or with an explicit `/steer` ([#1824](https://github.com/littlebearapps/untether/issues/1824)).
 
 In a group, changing the mode needs a group admin or the creator, the same as the Permission mode page in `/config`; anyone else gets `changing settings is restricted to group admins.` and nothing changes. `/planmode show` is open to everyone. See [Admin-only commands](group-chat.md#admin-only-commands).
 
@@ -59,7 +57,7 @@ When Claude Code tries to exit plan mode (ExitPlanMode), you see three buttons i
 
 A message you send while this card is open waits for your answer, even in a chat set to steer ([#1822](https://github.com/littlebearapps/untether/issues/1822)): it runs after the turn ends, and in a plan chat it's planned with a card of its own.
 
-In a plan chat the request also says what approving does: *Approving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.* In a chat where Claude Code switched to plan mode on its own, it says what your mode allows after that. With `/planmode off`, file edits in the project run without asking: *Approving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project.* In the CLI's default (manual) mode: *Approving ends planning; Claude still asks before each action* ([#1878](https://github.com/littlebearapps/untether/issues/1878)). When you approve after an outline (below), the confirmation reads `✅ Plan approved — Claude will carry it out now · plan mode resumes when it's done` (the second half only when plan mode will come back, as in a plan chat).
+In a plan chat the request also says what approving does: *Approving lets Claude carry out this plan. It still asks before some steps, such as writing outside the project. Plan mode resumes when this reply ends, or after the background agents it starts have finished.* In a chat where Claude Code switched to plan mode on its own (`/planmode off`), it reads *Approving ends planning; Claude still asks before each action.* When you approve after an outline (below), the confirmation reads `✅ Plan approved — Claude will carry it out now · plan mode resumes when it's done` (the second half only when plan mode will come back, as in a plan chat).
 
 <div markdown>
 
@@ -217,12 +215,7 @@ to the chat's usual policy, `/planmode show` names the current mode and a bare `
   followed by a card with **✅ Approve Plan**, **❌ Deny** and **💬 Keep planning**.
 - **Approve Plan** starts a run on the same thread in **Ask me** mode. Its answer starts `📋 Plan (approved)`.
 - **Deny** and **Keep planning** run nothing; reply to revise the plan and a new card replaces the old one.
-- `/cancel` right after the approval, before Codex has started on the plan, withdraws it: *cancelled the approved plan
-  before it started* ([#1881](https://github.com/littlebearapps/untether/issues/1881)). The same goes for Antigravity's plans.
-- **plan-auto** posts the card already approved and Codex starts on the plan with no tap. That goes by the chat's mode at
-  that moment: after a switch to **Plan first** or **Ask before writes** you get the usual buttons, and in **Safe**
-  nothing is carried out. A message you sent meanwhile comes first too. If you switch in the few seconds before Codex
-  starts on the plan, a message says that nothing was carried out; send one to go on ([#1874](https://github.com/littlebearapps/untether/issues/1874)).
+- **plan-auto** posts the card already approved and Codex starts on the plan with no tap.
 - Questions Codex asks while planning come as option buttons; see
   [Answering questions](interactive-approval.md#answering-questions).
 - Cron and webhook runs post the plan and change nothing; set `permission_mode = "auto"` on a cron that should make
