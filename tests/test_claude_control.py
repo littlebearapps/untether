@@ -2678,6 +2678,32 @@ def test_non_exitplanmode_approval_unchanged() -> None:
 
 
 @pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        # /planmode off: Claude goes back to it, and edits run without a tap.
+        ("acceptEdits", _CARRY_OUT),
+        ("default", _PROMPTING),
+        ("manual", _PROMPTING),
+        ("plan", _CARRY_OUT + _RESUMES),
+        ("auto", None),
+    ],
+)
+def test_the_plan_caption_says_what_approving_allows(
+    mode: str, expected: str | None
+) -> None:
+    """#1878: every prompting mode said "Claude still asks before each action"."""
+    runner = ClaudeRunner(claude_cmd="claude", permission_mode=mode)
+    state = runner.new_state("hi", None)
+    _, factory = _make_state_with_session("sess-1878")
+    state.factory = factory
+    events = translate_claude_event(
+        _exit_plan_request(), title="claude", state=state, factory=factory
+    )
+    _, _, caption = events[-1].action.title.partition("\n")
+    assert caption == (expected or "")
+
+
+@pytest.mark.parametrize(
     ("command", "expected"),
     [
         ("ls", "(command=`ls`)"),

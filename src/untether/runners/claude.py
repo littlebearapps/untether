@@ -4962,9 +4962,10 @@ def _plan_mode_resumes(state: ClaudeStreamState) -> bool:
 def _plan_approve_caption(state: ClaudeStreamState) -> str | None:
     """#383: the line under an ExitPlanMode approval saying what approving
     does. Plan / plan-auto chats get the carry-out sentence (plus the
-    "resumes" clause only when :func:`_plan_mode_resumes`); a prompting-mode
-    chat (Claude entered plan mode itself) gets its own wording; other
-    autonomous modes get none."""
+    "resumes" clause only when :func:`_plan_mode_resumes`), and so does an
+    acceptEdits chat, where edits in the project run unasked (#1878); another
+    prompting-mode chat (Claude entered plan mode itself) gets its own wording;
+    other autonomous modes get none."""
     if state.configured_plan_mode:
         caption = _PLAN_CAPTION_CARRY_OUT
         if _plan_mode_resumes(state):
@@ -4973,7 +4974,11 @@ def _plan_approve_caption(state: ClaudeStreamState) -> str | None:
             caption += _PLAN_CAPTION_OVERRULED
         return caption
     if state.prompting_mode:
-        return _PLAN_CAPTION_PROMPTING
+        return (
+            _PLAN_CAPTION_CARRY_OUT
+            if state.requested_permission_mode == "acceptEdits"
+            else _PLAN_CAPTION_PROMPTING
+        )
     return None
 
 
