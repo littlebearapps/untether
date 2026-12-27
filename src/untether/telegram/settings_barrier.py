@@ -47,10 +47,37 @@ SETTINGS_COMMANDS = frozenset(
 WAIT_S = 15.0
 
 _IN_FLIGHT: dict[int, dict[int, anyio.Event]] = {}
+# Those that wait behind a voice note and haven't been started.
+_ANNOUNCED: set[anyio.Event] = set()
 
 
 class _TaskGroup(Protocol):
     def start_soon(self, func: Callable[..., Awaitable[Any]], *args: Any) -> None: ...
+
+
+def _landed(chat_id: int, message_id: int, done: anyio.Event) -> None:
+    done.set()
+    chat = _IN_FLIGHT.get(chat_id)
+    if chat is not None and chat.get(message_id) is done:
+        del chat[message_id]
+        if not chat:
+            del _IN_FLIGHT[chat_id]
+
+
+def announce(chat_id: int, message_id: int) -> Callable[[], None]:
+    """Register a settings command that can't be started yet (it waits behind a
+    voice note, #1869). Call the result once the message has been routed: one
+    that wasn't started after all holds nothing."""
+    done = anyio.Event()
+    _ANNOUNCED.add(done)
+    _IN_FLIGHT.setdefault(chat_id, {})[message_id] = done
+
+    def routed() -> None:
+        if done in _ANNOUNCED:
+            _ANNOUNCED.discard(done)
+            _landed(chat_id, message_id, done)
+
+    return routed
 
 
 def start_soon(
@@ -66,8 +93,12 @@ def start_soon(
     With *wait* (typed commands) it first waits for the chat's settings
     commands sent before it; never on itself or later ones (lower ids only).
     """
-    done = anyio.Event()
-    _IN_FLIGHT.setdefault(chat_id, {})[message_id] = done
+    in_flight = _IN_FLIGHT.setdefault(chat_id, {})
+    done = in_flight.get(message_id)
+    if done is not None and done in _ANNOUNCED:
+        _ANNOUNCED.discard(done)
+    else:
+        done = in_flight[message_id] = anyio.Event()
 
     async def _run() -> None:
         arrival_mode.SOURCE.set(done)  # whose writes these are (#1869)
@@ -76,12 +107,7 @@ def start_soon(
                 await wait_before(chat_id, message_id, waiter="command")
             await func(*args)
         finally:
-            done.set()
-            chat = _IN_FLIGHT.get(chat_id)
-            if chat is not None and chat.get(message_id) is done:
-                del chat[message_id]
-                if not chat:
-                    del _IN_FLIGHT[chat_id]
+            _landed(chat_id, message_id, done)
 
     task_group.start_soon(_run)
 

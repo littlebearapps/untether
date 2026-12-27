@@ -47,7 +47,7 @@ from ..model import EngineId, ResumeToken
 from ..progress import ProgressTracker
 from ..runners.run_options import (
     CLAUDE_PLAN_AUTO_MODE,
-    PERMISSION_MODE_STRICTNESS,
+    PERMISSION_MODE_ALLOWS,
     EngineRunOptions,
     claude_tap_waits_for,
     held_mode,
@@ -351,12 +351,15 @@ def _hold_to_arrival_mode(
     for arrival in arrivals:
         mode = held_mode(engine, arrival, mode, runner)
     held = mode != current
+    why = (
+        ", the mode it was sent in"
+        if mode in arrivals
+        else ": the permission mode was changed while it waited"
+    )
     arrival_mode.set_note(
         chat_id,
         user_msg_id,
-        f"Runs in {_mode_name(engine, mode)}, the mode it was sent in"
-        if held
-        else None,
+        f"Runs in {_mode_name(engine, mode)}{why}" if held else None,
     )
     if not held:
         return options
@@ -2048,6 +2051,7 @@ class ForwardCoalescer:
             )
             return
         pending.forwards.append((msg.message_id, text))
+        arrival_mode.join(msg.chat_id, (pending.msg.message_id, msg.message_id))
         logger.debug(
             "forward.message.attached",
             chat_id=msg.chat_id,
@@ -5759,6 +5763,14 @@ async def run_main_loop(
                 done = anyio.Event()
                 voice_tails[scope] = done
                 placed = arrival_order.arrive(*scope)  # #1822
+                command_id, args_text = parse_slash_command(msg.text)
+                routed: Callable[[], None] | None = None
+                if (
+                    command_id in settings_barrier.SETTINGS_COMMANDS
+                    and split_followup_command(command_id, args_text) is None
+                ):
+                    # #1869: the messages after it must know of it already.
+                    routed = settings_barrier.announce(msg.chat_id, msg.message_id)
 
                 async def run() -> None:
                     try:
@@ -5767,6 +5779,8 @@ async def run_main_loop(
                         await route_message(msg)
                     finally:
                         placed()
+                        if routed is not None:
+                            routed()
                         done.set()
                         if voice_tails.get(scope) is done:
                             del voice_tails[scope]
@@ -5775,26 +5789,31 @@ async def run_main_loop(
 
             def note_arrival_mode(msg: TelegramIncomingMessage) -> None:
                 """#1869: the modes this message is sent in, in the order of the
-                updates. From memory, so a slow disk never holds the loop; when
-                a settings file couldn't be read, nothing is known."""
-                chat, topics = state.chat_prefs, state.topic_store
+                updates. From memory, so a slow disk never holds the loop."""
                 topic_key = resolve_topic_key(msg)
-                if chat is None or not chat.loaded:
-                    return
-                if topics is not None and topic_key is not None and not topics.loaded:
-                    return
+                now = partial(modes_now, msg.chat_id, topic_key)
+                chat, topics = state.chat_prefs, state.topic_store
+                known = (
+                    topic_key is None or topics is None or topics.known,
+                    chat is None or chat.known,
+                )
+
+                def modes(engine: EngineId) -> arrival_mode.Modes:
+                    own, whole = now(engine)
+                    return (
+                        own if known[0] else arrival_mode.UNKNOWN,
+                        whole if known[1] else arrival_mode.UNKNOWN,
+                    )
 
                 arrival_mode.note_arrival(
                     msg.chat_id,
                     msg.message_id,
-                    {
-                        engine: modes_now(msg.chat_id, topic_key, engine)
-                        for engine in PERMISSION_MODE_STRICTNESS
-                    },
+                    {engine: modes(engine) for engine in PERMISSION_MODE_ALLOWS},
                     thread_id=topic_key[1] if topic_key is not None else None,
                     awaiting=settings_barrier.commands_before(
                         msg.chat_id, msg.message_id
                     ),
+                    now=now,
                 )
 
             async def route_update(update: TelegramIncomingUpdate) -> None:

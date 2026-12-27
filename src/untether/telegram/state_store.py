@@ -100,6 +100,8 @@ class JsonStateStore[T: _VersionedState]:
         self._path = path
         self._lock = anyio.Lock()
         self._loaded = False
+        # Read at least once: what is in memory is the last good state (#1869).
+        self.known = False
         self._mtime_ns: int | None = None
         self._state_type = state_type
         self._state_factory = state_factory
@@ -110,11 +112,6 @@ class JsonStateStore[T: _VersionedState]:
         # #1381: called with (path, backup) after a quarantine, so the
         # transport can tell the admins their saved settings were reset.
         self.on_quarantine: Callable[[Path, Path], None] | None = None
-
-    @property
-    def loaded(self) -> bool:
-        """The state in memory is the file's (as of the last read or write)."""
-        return self._loaded
 
     def _stat_mtime_ns(self) -> int | None:
         try:
@@ -127,6 +124,7 @@ class JsonStateStore[T: _VersionedState]:
         if self._loaded and current == self._mtime_ns:
             return
         self._load_locked()
+        self.known = self.known or self._loaded
 
     def _load_locked(self) -> None:
         mtime_ns = self._stat_mtime_ns()

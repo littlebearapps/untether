@@ -23,7 +23,7 @@ from untether.runner_bridge import ExecBridgeConfig
 from untether.runners.claude import DEFAULT_ALLOWED_TOOLS, ClaudeRunner
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import (
-    PERMISSION_MODE_STRICTNESS,
+    PERMISSION_MODE_ALLOWS,
     VALID_PERMISSION_MODES_BY_ENGINE,
     EngineRunOptions,
     get_run_options,
@@ -31,11 +31,12 @@ from untether.runners.run_options import (
     real_permission_mode,
 )
 from untether.settings import TelegramTopicsSettings
+from untether.telegram import settings_barrier
 from untether.telegram.bridge import TelegramBridgeConfig
 from untether.telegram.chat_prefs import ChatPrefsStore, shared_prefs_store
 from untether.telegram.engine_overrides import EngineOverrides
 from untether.telegram.topic_state import TopicStateStore, resolve_state_path
-from untether.telegram.types import TelegramIncomingMessage
+from untether.telegram.types import TelegramIncomingMessage, TelegramVoice
 from untether.transport_runtime import TransportRuntime
 
 pytestmark = pytest.mark.anyio
@@ -58,8 +59,11 @@ def _claude(**config: Any) -> ClaudeRunner:
         ("claude", "plan", None, "plan"),  # /planmode clear
         ("claude", "acceptEdits", "plan", "plan"),
         ("claude", "default", "plan-auto", "default"),
-        ("claude", "plan-auto", "auto", "plan-auto"),
-        ("claude", "auto", "plan-auto", "plan-auto"),
+        # Each lets a run do something unasked that the other doesn't.
+        ("claude", "plan-auto", "auto", "plan"),
+        ("claude", "auto", "plan-auto", "plan"),
+        ("claude", "acceptEdits", "auto", "acceptEdits"),
+        ("claude", "auto", "dontAsk", "plan"),
         ("claude", "manual", "default", "default"),
         # No mode, and dontAsk: Bash and edits run, unasked (the default
         # allowlist), so every mode but bypass is stricter.
@@ -72,19 +76,21 @@ def _claude(**config: Any) -> ClaudeRunner:
         ("claude", "bypassPermissions", "dontAsk", "dontAsk"),
         ("claude", "dontAsk", "bypassPermissions", "dontAsk"),
         ("claude", "dontAsk", "default", "default"),
-        ("claude", "dontAsk", None, None),
+        ("claude", "dontAsk", None, "dontAsk"),  # Claude's own settings decide
         ("codex", "plan", None, "plan"),
         ("codex", "plan", "safe", "safe"),
         ("codex", None, "ask", "ask"),
-        ("codex", None, "review", "review"),
+        ("codex", None, "review", "plan"),
+        ("codex", "review", None, "plan"),
         ("codex", "ask", None, "ask"),
         ("codex", "ask", "review", "ask"),
         ("codex", "ask-writes", "plan-auto", "ask-writes"),
         ("codex", None, "auto", "auto"),
         ("antigravity", "plan", "workspace", "plan"),
-        ("antigravity", "ask", "workspace", "ask"),
-        ("antigravity", "workspace", "ask", "ask"),
-        ("antigravity", None, "ask", "ask"),
+        ("antigravity", "ask", "workspace", "plan"),
+        ("antigravity", "workspace", "ask", "plan"),
+        ("antigravity", None, "ask", "plan"),
+        ("antigravity", "ask", "full", "ask"),
         ("antigravity", None, "full", None),
         ("antigravity", "full", None, None),
         ("pi", None, None, None),
@@ -108,6 +114,10 @@ def test_the_stricter_of_the_two(
         ({"allowed_tools": ["Read", "Grep"]}, "dontAsk", "default", "dontAsk"),
         ({"allowed_tools": ["Read", "Grep"]}, "acceptEdits", "dontAsk", "dontAsk"),
         ({"allowed_tools": ["Read", "Grep"]}, "dontAsk", "plan", "plan"),
+        # No mode: the person's own Claude settings can allow anything.
+        ({"allowed_tools": ["Read", "Grep"]}, None, "default", "default"),
+        ({"allowed_tools": ["Read", "Grep"]}, "acceptEdits", None, "acceptEdits"),
+        ({"allowed_tools": ["Read", "Grep"]}, None, "dontAsk", "dontAsk"),
         # A list of its own can't be ranked: the strictest, or the clear one.
         ({"allowed_tools": ["Write"]}, "dontAsk", "auto", "plan"),
         ({"allowed_tools": ["Write"]}, "default", "dontAsk", "plan"),
@@ -136,11 +146,11 @@ def test_an_unknown_codex_mode_ranks_by_what_it_runs_as() -> None:
 
 def test_every_mode_is_ranked() -> None:
     for engine, valid in VALID_PERMISSION_MODES_BY_ENGINE.items():
-        order = PERMISSION_MODE_STRICTNESS[engine]
-        assert len(order) == len(set(order))
+        allows = PERMISSION_MODE_ALLOWS[engine]
+        assert all(allows["plan"] <= allowed for allowed in allows.values() if allowed)
         runner = _claude() if engine == "claude" else None
         for mode in (*valid, None):
-            assert real_permission_mode(engine, mode, runner) in order
+            assert real_permission_mode(engine, mode, runner) in allows
 
 
 # --- the record ---------------------------------------------------------------
@@ -179,7 +189,7 @@ def test_only_commands_sent_before_the_message_change_its_mode() -> None:
 
     def write(source: object | None, thread: int | None, mode: str | None) -> list:
         arrival_mode.SOURCE.set(source)
-        arrival_mode.mode_written(CHAT, thread, "claude", mode)
+        arrival_mode.mode_changed(CHAT, thread, "claude", mode, was="plan")
         return [arrival_mode.arrival_modes(CHAT, n, "claude")[0] for n in (1, 2, 3)]
 
     assert write(after, None, "auto") == ["plan"] * 3
@@ -192,11 +202,93 @@ def test_only_commands_sent_before_the_message_change_its_mode() -> None:
     assert write(before, None, "auto") == ["auto", "default", "plan"]
 
 
+async def test_another_setting_does_not_change_the_mode(tmp_path: Path) -> None:
+    """`/model set` sent before the message, but saved after `/planmode off`."""
+    chat = ChatPrefsStore(tmp_path / "prefs.json")
+    topics = TopicStateStore(tmp_path / "topics.json")
+    model, off = object(), object()
+    plan = EngineOverrides(permission_mode="plan")
+    await chat.set_engine_override(CHAT, "claude", plan)
+    await topics.set_engine_override(CHAT, 7, "claude", plan)
+    for n, thread in ((1, None), (2, 7)):
+        modes = {"claude": ("plan" if thread else None, "plan")}
+        arrival_mode.note_arrival(CHAT, n, modes, thread_id=thread, awaiting=[model])
+    for source, changed in (
+        (off, EngineOverrides(permission_mode="acceptEdits")),
+        (model, EngineOverrides(permission_mode="acceptEdits", model="opus")),
+    ):
+        arrival_mode.SOURCE.set(source)
+        await chat.set_engine_override(CHAT, "claude", changed)
+        await topics.set_engine_override(CHAT, 7, "claude", changed)
+    assert arrival_mode.arrival_modes(CHAT, 1, "claude") == ["plan"]
+    assert arrival_mode.arrival_modes(CHAT, 2, "claude") == ["plan"]
+
+
+@pytest.mark.parametrize("which", ["chat", "topic"])
+async def test_settings_that_could_not_be_read(tmp_path: Path, which: str) -> None:
+    """The disk failed at the start and works again while the message waits."""
+    chat = ChatPrefsStore(tmp_path / "prefs.json")
+    topics = TopicStateStore(tmp_path / "topics.json")
+    unknown = arrival_mode.UNKNOWN
+    known = "default" if which == "topic" else None  # the chat's; the topic has none
+
+    def write(mode: str) -> Any:
+        override = EngineOverrides(permission_mode=mode)
+        if which == "chat":
+            return chat.set_engine_override(CHAT, "claude", override)
+        return topics.set_engine_override(CHAT, 7, "claude", override)
+
+    await write("plan")
+    arrived = (None, unknown) if which == "chat" else (unknown, known)
+    now = ("plan", known) if which == "topic" else (None, "plan")
+    for n in (1, 2):
+        arrival_mode.note_arrival(
+            CHAT, n, {"claude": arrived}, thread_id=7, now=lambda _engine: now
+        )
+    # Nobody changed it meanwhile: what is set now was set then.
+    assert arrival_mode.arrival_modes(CHAT, 1, "claude") == ["plan"]
+    now = (None, None)
+    await write("acceptEdits")
+    assert arrival_mode.arrival_modes(CHAT, 2, "claude") == ["plan"]
+    await write("bypassPermissions")
+    assert arrival_mode.arrival_modes(CHAT, 2, "claude") == ["plan"]
+
+
+async def test_a_change_while_the_settings_still_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "topics.json"
+    await TopicStateStore(path).set_context(CHAT, 7, RunContext(project="p"))
+    topics = TopicStateStore(path)
+
+    def broken(self: Path) -> bytes:
+        raise OSError("EIO")
+
+    arrival_mode.note_arrival(
+        CHAT, 1, {"claude": (arrival_mode.UNKNOWN, None)}, thread_id=7
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", broken)
+        await topics.set_engine_override(
+            CHAT, 7, "claude", EngineOverrides(permission_mode="auto")
+        )
+    assert not topics.known
+    assert arrival_mode.arrival_modes(CHAT, 1, "claude") == ["plan"]
+    # Read once, a later failure leaves the last good state.
+    await topics.get_engine_override(CHAT, 7, "claude")
+    assert topics.known
+    path.write_text(path.read_text() + " ")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", broken)
+        await topics.get_engine_override(CHAT, 7, "claude")
+    assert topics.known
+
+
 async def test_the_mode_is_read_from_memory(tmp_path: Path) -> None:
     """The poll loop reads it for every message: never from a slow disk."""
     prefs = ChatPrefsStore(tmp_path / "prefs.json")
     topics = TopicStateStore(tmp_path / "topics.json")
-    assert not prefs.loaded and not topics.loaded
+    assert not prefs.known and not topics.known
     plan = EngineOverrides(permission_mode="plan")
     await prefs.set_engine_override(CHAT, "claude", plan)
     await topics.set_engine_override(CHAT, 7, "claude", plan)
@@ -206,7 +298,7 @@ async def test_the_mode_is_read_from_memory(tmp_path: Path) -> None:
             raise AssertionError(f"disk: {name}")
 
     prefs._path = topics._path = NoDisk()  # type: ignore[assignment]
-    assert prefs.loaded and topics.loaded
+    assert prefs.known and topics.known
     assert prefs.peek_engine_override(CHAT, "claude") == plan
     assert prefs.peek_engine_override(CHAT, "codex") is None
     assert prefs.peek_engine_override(CHAT + 1, "claude") is None
@@ -380,6 +472,7 @@ async def test_planmode_off_does_not_reach_a_waiting_message(
     [
         ("codex", "plan", [None], "plan"),
         ("codex", "ask", ["review", None], "ask"),
+        ("codex", None, ["review"], "plan"),
         ("codex", None, ["safe"], "safe"),
         ("codex", "plan", [None, "safe"], "safe"),  # off, then stricter again
         ("claude", "plan", ["acceptEdits", "plan"], "plan"),
@@ -391,7 +484,7 @@ async def test_planmode_off_does_not_reach_a_waiting_message(
         ("claude", "dontAsk", ["bypassPermissions"], "dontAsk"),
         ("antigravity", "plan", [None], "plan"),
         ("antigravity", "ask", ["full"], "ask"),
-        ("antigravity", None, ["ask"], "ask"),
+        ("antigravity", None, ["ask"], "plan"),
     ],
 )
 async def test_the_last_setting_counts_only_if_it_is_stricter(
@@ -412,7 +505,12 @@ async def test_the_last_setting_counts_only_if_it_is_stricter(
         _msg("long one", 10), change_nothing, _msg("next", 11), change, runs=2
     )
     assert c.runner.mode_of("next") == runs_in
-    held = any("the mode it was sent in" in text for text in c.shown())
+    said = (
+        "the mode it was sent in"
+        if runs_in == sent_in
+        else "the permission mode was changed while it waited"
+    )
+    held = any(said in text for text in c.shown())
     assert held is (runs_in != then[-1])
 
 
@@ -489,6 +587,74 @@ async def test_merged_parts_while_another_persons_switch_is_pending(
     ((prompt, ran_in),) = c.runner.runs
     assert "part one" in prompt and "part two" in prompt
     assert ran_in == runs_in
+
+
+async def test_a_forward_brings_its_own_mode(chat: Callable[..., _Chat]) -> None:
+    """The prompt was sent with planning off, the forward after "on"."""
+    c = chat(forward_coalesce_s=0.4)
+    await c.set_mode("acceptEdits")
+    await c.drive(
+        _msg("long one", 9),
+        lambda: anyio.sleep(0.5),
+        _msg("part one", 10),
+        lambda: c.set_mode("plan"),
+        _msg("forwarded", 11, raw={"forward_date": 1}),
+        lambda: anyio.sleep(0.5),
+        lambda: c.set_mode("acceptEdits"),
+        runs=2,
+    )
+    _, (prompt, mode) = c.runner.runs
+    assert "part one" in prompt and "forwarded" in prompt
+    assert mode == "plan"
+
+
+@pytest.mark.parametrize(
+    ("mode", "texts", "runs_in"),
+    [
+        ("acceptEdits", ["/planmode on", "next", "/planmode off"], "plan"),
+        ("plan", ["/planmode off", "next"], "acceptEdits"),
+        ("plan", ["next", "/planmode off"], "plan"),
+        # Not a settings command: it runs its text.
+        ("plan", ["/queue first", "next", "/planmode off"], "plan"),
+    ],
+)
+async def test_settings_commands_behind_a_voice_note(
+    chat: Callable[..., _Chat],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    texts: list[str],
+    runs_in: str,
+) -> None:
+    """They wait for its transcription, as the messages after them do."""
+    c = chat()
+    await c.set_mode(mode)
+    release = anyio.Event()
+
+    async def transcribe(**_: Any) -> str:
+        await release.wait()
+        return "long one"
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    voice = TelegramVoice(
+        file_id="v", mime_type="audio/ogg", file_size=1, duration=1, raw={}
+    )
+    steps = [_msg(text, 11 + n) for n, text in enumerate(texts)]
+
+    async def done() -> None:
+        release.set()
+        with anyio.fail_after(5):
+            while not c.runner.runs:
+                await anyio.sleep(0.01)
+        await anyio.sleep(0.4)  # the rest is queued behind the running turn
+
+    await c.drive(
+        _msg("", 10, voice=voice),
+        *steps,
+        done,
+        runs=3 if "/queue first" in texts else 2,
+    )
+    assert c.runner.mode_of("next") == runs_in
+    assert settings_barrier._IN_FLIGHT == {} and not settings_barrier._ANNOUNCED
 
 
 async def test_settings_not_read_yet_are_read_first(

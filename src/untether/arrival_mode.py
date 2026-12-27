@@ -10,8 +10,12 @@ the queue itself: a message without a record runs in the mode of the moment, as
 triggers, loops, ``/at`` and an approved plan's own run do.
 
 A settings command sent just before the message may still be on its way (#1265).
-The record names those commands, and what they write, and nothing else, still
+The record names those commands, and what they change, and nothing else, still
 changes it.
+
+Not covered: the default mode in ``untether.toml`` changed (hot reload) while a
+message waits with no mode set in its chat, and a mode changed in the instant
+between the last look at it and the engine's start.
 """
 
 from __future__ import annotations
@@ -23,6 +27,8 @@ from dataclasses import dataclass, field
 
 # (the topic's own mode, the chat's); None: not set there.
 Modes = tuple[str | None, str | None]
+# Its settings file has never been read: the disk failed at the start.
+UNKNOWN = "?"
 
 
 @dataclass(slots=True)
@@ -35,10 +41,12 @@ class _Record:
     parts: set[int] = field(default_factory=set)
     # What its card says, while the mode it was sent in decides.
     note: str | None = None
+    now: Callable[[str], Modes] | None = None
 
 
 _RECORDS: OrderedDict[tuple[int, int], _Record] = OrderedDict()
-# Most messages never start a run and just age out.
+# Most messages never start a run and just age out. So would one that waits
+# through this many newer ones.
 _RECORDS_MAX = 4096
 
 # The settings command that is running (``settings_barrier``).
@@ -82,33 +90,41 @@ def note_arrival(
     *,
     thread_id: int | None = None,
     awaiting: Collection[object] = (),
+    now: Callable[[str], Modes] | None = None,
 ) -> None:
     """The modes per engine as the message arrives. ``thread_id``: its topic,
-    where topics have settings of their own."""
+    where topics have settings of their own. ``now``: the modes at the time of
+    the call, for a part that is still ``UNKNOWN`` then: nobody changed it."""
     key = (chat_id, message_id)
     _RECORDS[key] = _Record(
-        dict(modes), thread_id, frozenset(awaiting), parts={message_id}
+        dict(modes), thread_id, frozenset(awaiting), parts={message_id}, now=now
     )
     _RECORDS.move_to_end(key)
     while len(_RECORDS) > _RECORDS_MAX:
         _RECORDS.popitem(last=False)
 
 
-def mode_written(
-    chat_id: int, thread_id: int | None, engine: str, mode: str | None
+def mode_changed(
+    chat_id: int,
+    thread_id: int | None,
+    engine: str,
+    mode: str | None,
+    *,
+    was: str | None,
 ) -> None:
-    """A settings store saved a mode (``thread_id`` None: the chat's)."""
+    """A settings store changes a mode (``thread_id`` None: the chat's)."""
     source = SOURCE.get()
-    if source is None:
-        return
     for (chat, _), record in _RECORDS.items():
-        if chat != chat_id or source not in record.awaiting:
+        if chat != chat_id or thread_id not in (None, record.thread_id):
             continue
         topic, whole = record.modes.get(engine, (None, None))
-        if thread_id is None:
-            record.modes[engine] = (topic, mode)
-        elif thread_id == record.thread_id:
-            record.modes[engine] = (mode, whole)
+        if source is not None and source in record.awaiting:
+            new = mode
+        elif (whole if thread_id is None else topic) == UNKNOWN:
+            new = was
+        else:
+            continue
+        record.modes[engine] = (topic, new) if thread_id is None else (new, whole)
 
 
 def waiting(chat_id: int, message_id: int) -> bool:
@@ -129,13 +145,17 @@ def arrival_modes(chat_id: int, message_id: int, engine: str) -> list[str | None
     record = _RECORDS.get((chat_id, message_id))
     if record is None:
         return []
-    found = [_RECORDS.get((chat_id, part)) for part in sorted(record.parts)]
-    return [
-        topic or whole
-        for part in found
-        if part is not None and engine in part.modes
-        for topic, whole in [part.modes[engine]]
-    ]
+    found: list[str | None] = []
+    for message in sorted(record.parts):
+        part = _RECORDS.get((chat_id, message))
+        if part is None or engine not in part.modes:
+            continue
+        modes = part.modes[engine]
+        if UNKNOWN in modes and part.now is not None:
+            pairs = zip(modes, part.now(engine), strict=True)
+            modes = tuple(now if mode == UNKNOWN else mode for mode, now in pairs)
+        found.append(modes[0] or modes[1])
+    return found
 
 
 def set_note(chat_id: int, message_id: int, note: str | None) -> None:

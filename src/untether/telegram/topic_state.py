@@ -5,7 +5,7 @@ from pathlib import Path
 
 import msgspec
 
-from ..arrival_mode import mode_written
+from ..arrival_mode import mode_changed
 from ..context import RunContext
 from ..logging import get_logger
 from ..model import ResumeToken
@@ -325,13 +325,13 @@ class TopicStateStore(JsonStateStore[_TopicState]):
         normalized = normalize_overrides(override)
         async with self._lock:
             self._reload_locked_if_needed()
-            mode = normalized.permission_mode if normalized is not None else None
-            mode_written(chat_id, thread_id, engine_key, mode)
             thread = self._ensure_thread_locked(chat_id, thread_id)
             old = thread.engine_overrides.get(engine_key)
-            if getattr(old, "permission_mode", None) != getattr(
-                normalized, "permission_mode", None
-            ):
+            # Never read: the strictest, for the messages that wait (#1869).
+            was = getattr(old, "permission_mode", None) if self.known else "plan"
+            mode = getattr(normalized, "permission_mode", None)
+            if mode != was:
+                mode_changed(chat_id, thread_id, engine_key, mode, was=was)
                 end_discussion(chat_id, thread_id, engine=engine_key)
             if normalized is None:
                 thread.engine_overrides.pop(engine_key, None)
