@@ -541,8 +541,100 @@ async def test_typed_config_waits_once(
 
 
 def test_continue_is_not_a_settings_command() -> None:
-    # #1265: /continue runs inline in the update loop and never waits.
+    # It waits for them (#1887); nothing waits for it.
     assert "continue" not in settings_barrier.SETTINGS_COMMANDS
+
+
+# ── #1887: /continue waits for them too ────────────────────────────────────
+
+
+class ContinueRunner(ModeRecordingRunner):
+    """Records each run's prompt and resume token as well."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.prompts: list[str] = []
+        self.resumes: list[ResumeToken | None] = []
+
+    async def run(
+        self, prompt: str, resume: ResumeToken | None
+    ) -> AsyncIterator[UntetherEvent]:
+        self.prompts.append(prompt.rsplit("\n", 1)[-1])
+        self.resumes.append(resume)
+        async for event in super().run(prompt, resume):
+            yield event
+
+
+async def test_1887_continue_runs_in_the_mode_set_just_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two settings commands still on their way, then two /continue: the
+    update loop goes on, and both run in the new mode, in the order sent."""
+    original = ChatPrefsStore.set_engine_override
+    release = anyio.Event()
+
+    async def slow_set(self, *args, **kwargs):
+        await release.wait()
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatPrefsStore, "set_engine_override", slow_set)
+    runner = ContinueRunner()
+    cfg = _cfg(tmp_path, runner, FakeTransport())
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        with anyio.fail_after(5):
+            yield _msg("/model set opus", 10)
+            yield _msg("/planmode on", 11)
+            yield _msg("/continue first", 12)
+            yield _msg("/continue second", 13)
+            yield replace(_msg("other", 15), chat_id=CHAT + 1, sender_id=CHAT + 1)
+            while CHAT + 1 not in runner.directories:
+                await anyio.sleep(0.01)
+            assert runner.prompts == ["other"]
+            release.set()
+            while len(runner.prompts) < 3:
+                await anyio.sleep(0.01)
+
+    await telegram_loop.run_main_loop(cfg, poller)
+    assert runner.prompts == ["other", "first", "second"]
+    assert runner.modes == [None, "plan", "plan"]
+    continued = [r is not None and r.is_continue for r in runner.resumes]
+    assert continued == [False, True, True]
+
+
+async def test_1887_continue_after_ctx_set_runs_in_the_new_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = await _ctx_then(
+        tmp_path, monkeypatch, [_msg("/ctx set beta", 10), _msg("/continue go", 11)]
+    )
+    assert runner.ran == [("go", "beta")]
+
+
+@pytest.mark.parametrize("command", ["/new", "/cancel"])
+async def test_1887_drop_a_continue_waiting_for_settings(
+    tmp_path: Path, release_ctx: anyio.Event, command: str
+) -> None:
+    runner = ContinueRunner()
+    transport = FakeTransport()
+    project = ProjectConfig("here", tmp_path, Path(".worktrees"))
+    cfg = _cfg(tmp_path, runner, transport, ProjectsConfig({"here": project}, "here"))
+    cfg.session_mode = "chat"
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/ctx set here", 10)
+        yield _msg("/continue go", 11)
+        yield _msg(command, 12)
+        await anyio.wait_all_tasks_blocked()
+        release_ctx.set()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    assert runner.prompts == []
+    assert any(
+        f"Dropped 1 message sent just before {command}" in call["message"].text
+        for call in transport.send_calls
+    )
 
 
 # ── #1804: the project too, not only the settings ──────────────────────────

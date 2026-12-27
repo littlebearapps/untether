@@ -4234,16 +4234,15 @@ async def run_main_loop(
 
             async def dispatch_prompt_run(
                 *,
+                ticket: arrival_order.Ticket,
                 route: first_start.Route | None = None,
-                ticket: arrival_order.Ticket | None = None,
                 **kwargs: Any,
             ) -> None:
                 # #1157: the prompt counts as routed toward the first-start
                 # wait from here (or from its caller's earlier route), before
                 # any await, so a /new or /cancel that drops the first start
                 # while it is still on its way drops it too.
-                # #1164: ``ticket`` keeps it in arrival order (None: /continue,
-                # which runs inline in the update loop and must never wait).
+                # #1164: ``ticket`` keeps it in arrival order.
                 route = route if route is not None else first_start.route()
                 try:
                     await _dispatch_prompt_run(route=route, ticket=ticket, **kwargs)
@@ -4254,7 +4253,7 @@ async def run_main_loop(
             async def _dispatch_prompt_run(
                 *,
                 route: first_start.Route,
-                ticket: arrival_order.Ticket | None,
+                ticket: arrival_order.Ticket,
                 msg: TelegramIncomingMessage,
                 prompt_text: str,
                 resolved: ResolvedMessage,
@@ -4293,13 +4292,11 @@ async def run_main_loop(
                         command=command,
                     )
 
-                dropped_in_line = await arrival_order.wait_turn(ticket)
-                if ticket is not None:
-                    # #1265: a settings command sent just before this prompt
-                    # (e.g. /planmode) lands first. Not for /continue (no
-                    # ticket), which runs inline in the update loop.
-                    await settings_barrier.wait_before(chat_id, user_msg_id)
-                    dropped_in_line = ticket.dropped_by
+                await arrival_order.wait_turn(ticket)
+                # #1265: a settings command sent just before this prompt
+                # (e.g. /planmode) lands first.
+                await settings_barrier.wait_before(chat_id, user_msg_id)
+                dropped_in_line = ticket.dropped_by
                 if resolved.leaves_chat_context and chat_session_key is not None:
                     # #1269: `/<other-project> …` in chat session mode runs
                     # fresh and leaves the chat's own session alone; a reply
@@ -4315,8 +4312,7 @@ async def run_main_loop(
                     # prompt: no queued card or first-start wait had it yet.
                     await say_dropped(dropped_in_line)
                     return
-                if ticket is not None:
-                    ticket.stoppable = False  # it may be steered from here
+                ticket.stoppable = False  # it may be steered from here
 
                 def start_released(card: MessageRef | None) -> None:
                     """Its hold is over (in the order the messages came): on
@@ -4457,12 +4453,11 @@ async def run_main_loop(
                             engine_for_session=engine_resolution.engine,
                             context=context,
                         )
-                if ticket is not None:
-                    ticket.stoppable = True  # a dropped one never runs now
-                    if ticket.dropped_by is not None:
-                        # #1727: /cancel while it was on its way here.
-                        await say_dropped(ticket.dropped_by)
-                        return
+                ticket.stoppable = True  # a dropped one never runs now
+                if ticket.dropped_by is not None:
+                    # #1727: /cancel while it was on its way here.
+                    await say_dropped(ticket.dropped_by)
+                    return
                 # Past the wait: the scheduler / a registered first start
                 # covers this message from here.
                 first_start.close_route(route)
@@ -4879,6 +4874,55 @@ async def run_main_loop(
                     followup_override=pending.followup_override,
                 )
 
+            async def _dispatch_continue(
+                msg: TelegramIncomingMessage,
+                prompt_text: str,
+                ctx: TelegramMsgContext,
+                settings_pending: bool,
+                ticket: arrival_order.Ticket,
+            ) -> None:
+                """#1887: ``/continue`` waits for the settings commands sent
+                before it, as a prompt does: mode, engine and project."""
+                try:
+                    ambient_context = ctx.ambient_context
+                    if settings_pending:
+                        _, ambient_context = await settled_ambient_context(msg)
+                    try:
+                        resolved = cfg.runtime.resolve_message(
+                            text=prompt_text,
+                            reply_text=msg.routing_reply_text,
+                            ambient_context=ambient_context,
+                            chat_id=ctx.chat_id,
+                        )
+                    except DirectiveError as exc:
+                        await make_reply(cfg, msg)(
+                            text=error_reply(exc, DIRECTIVE_NEXT_STEP)
+                        )
+                        return
+                    engine_resolution = await resolve_engine_defaults(
+                        explicit_engine=resolved.engine_override,
+                        context=resolved.context,
+                        chat_id=ctx.chat_id,
+                        topic_key=ctx.topic_key,
+                    )
+                    continue_token = ResumeToken(
+                        engine=engine_resolution.engine,
+                        value="",
+                        is_continue=True,
+                    )
+                    await dispatch_prompt_run(
+                        ticket=ticket,
+                        msg=msg,
+                        prompt_text=resolved.prompt,
+                        resolved=replace(resolved, resume_token=continue_token),
+                        topic_key=ctx.topic_key,
+                        chat_session_key=ctx.chat_session_key,
+                        reply_ref=ctx.reply_ref,
+                        reply_id=ctx.reply_id,
+                    )
+                finally:
+                    arrival_order.done(ticket)
+
             forward_coalescer = ForwardCoalescer(
                 task_group=tg,
                 debounce_s=state.forward_coalesce_s,
@@ -5248,37 +5292,16 @@ async def run_main_loop(
                     antigravity_plan.reply_plan(
                         chat_id, None, msg.sender_id, thread_filter_for(msg)
                     )
-                    prompt_text = args_text.strip() if args_text else ""
-                    try:
-                        resolved = cfg.runtime.resolve_message(
-                            text=prompt_text,
-                            reply_text=msg.routing_reply_text,
-                            ambient_context=ambient_context,
-                            chat_id=chat_id,
-                        )
-                    except DirectiveError as exc:
-                        await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
-                        return
-                    engine_resolution = await resolve_engine_defaults(
-                        explicit_engine=resolved.engine_override,
-                        context=resolved.context,
-                        chat_id=chat_id,
-                        topic_key=topic_key,
-                    )
-                    continue_token = ResumeToken(
-                        engine=engine_resolution.engine,
-                        value="",
-                        is_continue=True,
-                    )
-                    resolved = replace(resolved, resume_token=continue_token)
-                    await dispatch_prompt_run(
-                        msg=msg,
-                        prompt_text=resolved.prompt,
-                        resolved=resolved,
-                        topic_key=topic_key,
-                        chat_session_key=chat_session_key,
-                        reply_ref=reply_ref,
-                        reply_id=reply_id,
+                    # #1887: in line before the next update, then off the loop.
+                    tg.start_soon(
+                        _dispatch_continue,
+                        msg,
+                        args_text.strip(),
+                        ctx,
+                        settings_pending,
+                        arrival_order.take(
+                            _arrival_scope(msg, chat_session_key, topic_key)
+                        ),
                     )
                     return
                 if command_id is not None and _dispatch_builtin_command(
