@@ -1160,22 +1160,57 @@ async def test_1887_a_command_that_changes_no_run_setting_holds_nothing_up(
     assert runner.modes == [None]
 
 
-async def test_1887_a_slow_topic_rename_never_undoes_the_next_ctx(
-    tmp_path: Path,
+@pytest.mark.parametrize("last", ["alpha", "beta", "gamma", None])
+async def test_1887_the_last_binding_names_the_topic(
+    tmp_path: Path, last: str | None
 ) -> None:
-    """The rename goes on after the write, so it may end after the next /ctx."""
+    """From alpha to beta, and on to *last* while Telegram still renames it: a
+    late rename neither undoes that nor has the last word."""
     from untether.telegram.topics import _maybe_rename_topic
 
     store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
-    first, second = RunContext(project="alpha"), RunContext(project="beta")
+    shown = ["alpha"]  # the names Telegram has shown
+
+    async def bind(project: str) -> None:
+        context = RunContext(project=project)
+        await store.set_context(CHAT, 7, context)
+        await _maybe_rename_topic(
+            cfg, store, chat_id=CHAT, thread_id=7, context=context
+        )
 
     class Bot(FakeBot):
-        async def edit_forum_topic(self, *_: Any, **__: Any) -> bool:
-            await store.set_context(CHAT, 7, second)
+        async def edit_forum_topic(self, *_: Any, name: str, **__: Any) -> bool:
+            if name == "beta" and len(shown) == 1:
+                if last is None:
+                    await store.clear_context(CHAT, 7)
+                else:
+                    await store.set_context(CHAT, 7, RunContext(project=last))
+                    if last == "alpha":  # its own rename finds the name unchanged
+                        await _maybe_rename_topic(
+                            cfg,
+                            store,
+                            chat_id=CHAT,
+                            thread_id=7,
+                            context=RunContext(project=last),
+                        )
+            shown.append(name)
             return True
 
-    cfg = _cfg(tmp_path, ModeRecordingRunner(), FakeTransport())
+    projects = {
+        name: ProjectConfig(name, tmp_path, Path(".worktrees"))
+        for name in ("alpha", "beta", "gamma")
+    }
+    cfg = _cfg(
+        tmp_path,
+        ModeRecordingRunner(),
+        FakeTransport(),
+        ProjectsConfig(projects, "alpha"),
+    )
     cfg.bot = Bot()
-    await store.set_context(CHAT, 7, first)
-    await _maybe_rename_topic(cfg, store, chat_id=CHAT, thread_id=7, context=first)
-    assert await store.get_context(CHAT, 7) == second
+    await store.set_context(CHAT, 7, RunContext(project="alpha"), topic_title="alpha")
+    await bind("beta")
+    bound = await store.get_context(CHAT, 7)
+    assert (bound.project if bound is not None else None) == last
+    assert shown[-1] == (last or "beta")
+    snapshot = await store.get_thread(CHAT, 7)
+    assert snapshot is not None and snapshot.topic_title == shown[-1]
