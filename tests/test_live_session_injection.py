@@ -213,7 +213,8 @@ async def test_935_cancel_loses_to_a_claimed_write(cleanup) -> None:
     sched._queued_by_progress[(123, 99)] = job
     assert isinstance(token, InjectCancel) and token.claim()
     assert await sched.cancel_queued(123, 99) is None
-    assert not token.cancelled
+    assert token.claimed and sched._queued_by_progress  # still being written
+    assert token.cancelled  # #1867: dropped only if that write fails
     # And the other order: a cancelled token can't be claimed.
     other = InjectCancel()
     other.cancelled = True

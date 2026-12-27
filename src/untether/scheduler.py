@@ -70,7 +70,8 @@ class InjectCancel:
     ``inject_when_idle`` can hold a job for a whole turn. The job stays
     listed (cancellable from its queued card) until the injector calls
     :meth:`claim` immediately before writing it; ``cancel_queued`` refuses a
-    claimed job. Both are synchronous, so exactly one of them wins."""
+    claimed job (``cancelled`` then only drops it if the write fails). Both are
+    synchronous, so exactly one of them wins."""
 
     cancelled: bool = False
     claimed: bool = False
@@ -306,7 +307,12 @@ class ThreadScheduler:
         self, chat_id: ChannelId, progress_msg_id: MessageId
     ) -> ThreadJob | None:
         async with self._lock:
-            return self._drop_listed((chat_id, progress_msg_id))
+            key = (chat_id, progress_msg_id)
+            job = self._drop_listed(key)
+            if job is None and (token := self._injecting.get(key)) is not None:
+                # #1867: being written. If that fails, it isn't put back to run.
+                token.cancelled = True
+            return job
 
     def _drop_listed(
         self, progress_key: tuple[ChannelId, MessageId]

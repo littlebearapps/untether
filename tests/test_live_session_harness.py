@@ -18,6 +18,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from tests.telegram_fakes import FakeTransport
+from tests.test_live_session_bridge import _tap_cancel
 from untether.markdown import MarkdownPresenter
 from untether.runner_bridge import (
     ExecBridgeConfig,
@@ -1308,7 +1309,7 @@ async def test_1591_live_session_owned_before_the_bridge_sees_it(
     assert live_sessions._SESSION_OWNER[("claude", args[1])][:2] == (-100555, 42)
 
 
-@pytest.mark.parametrize("command", ["new", "cancel", "cancel, new"])
+@pytest.mark.parametrize("command", ["new", "cancel", "cancel, new", "button"])
 async def test_1732_new_stops_a_written_followup_that_has_not_started(
     monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
@@ -1345,6 +1346,8 @@ async def test_1732_new_stops_a_written_followup_that_has_not_started(
         assert claude_mod._LIVE_SESSIONS[sid].state.awaiting_injected
         if "cancel" in command:
             next(iter(running.values())).cancel_requested.set()
+        if command == "button":  # #1867: the one on the follow-up's own card
+            assert await _tap_cancel(running, card.message_id) == "cancelling..."
         if "new" in command:  # after a /cancel: while the process is stopping
             counts = _cancel_chat_tasks_counted(123, running)
             assert counts.cancelled == (command == "new")
@@ -1375,6 +1378,8 @@ async def test_1732_new_stops_a_written_followup_that_has_not_started(
     assert len(card_texts) == 1
     if "new" in command:
         assert card_texts[0].startswith("🗑️ Dropped 1 message sent just before /new")
+    elif command == "button":
+        assert card_texts[0].startswith("`cancelled`")
     else:
         assert "session ended before this message ran" in card_texts[0]
     # #1765: a stop the user asked for keeps the chat's context.
@@ -1383,7 +1388,7 @@ async def test_1732_new_stops_a_written_followup_that_has_not_started(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("command", ["new", "cancel"])
+@pytest.mark.parametrize("command", ["new", "cancel", "button", "button, late"])
 @pytest.mark.parametrize("answer", [1, 2])
 async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
     monkeypatch: pytest.MonkeyPatch, answer: int, command: str
@@ -1391,7 +1396,8 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
     """The live failure: the previous answer (the run's first or a later one)
     is still going out when ``/new`` (#1765: or ``/cancel``) lands. The
     process must go at once, not after the send, and that answer must still
-    arrive."""
+    arrive. #1867: the same for the cancel button on the follow-up's own card,
+    also when Claude has already answered the follow-up by then."""
     import untether.runner_bridge as rb
     from untether.live_followup import inject_live_followup
     from untether.model import ResumeToken
@@ -1400,7 +1406,8 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
 
     _watchdog(monkeypatch, post_result_limbo_grace=30.0)
     os.environ["FAKE_CLAUDE_SCENARIO"] = "followup"
-    os.environ["FAKE_CLAUDE_START_LAG_S"] = "0.8"
+    late = command == "button, late"
+    os.environ["FAKE_CLAUDE_START_LAG_S"] = "0" if late else "0.8"
     sid = "fake-live-session"
     transport = _OrderedTransport()
     card = await transport.send(channel_id=123, message=RenderedMessage(text="queued"))
@@ -1440,6 +1447,10 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
         assert pid is not None
         if command == "new":
             _cancel_chat_tasks_counted(123, running)
+        elif "button" in command:
+            await anyio.sleep(0.5 if late else 0)
+            for _ in range(2):
+                assert await _tap_cancel(running, card.message_id) == "cancelling..."
         else:
             next(iter(running.values())).cancel_requested.set()
         with anyio.fail_after(0.7):  # before TWO's turn would have started
@@ -1468,11 +1479,13 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
 
     texts = [text for _, text, _ in transport.log]
     assert any(("ECHO: ONE" if answer == 2 else "FIRST") in t for t in texts), texts
-    assert not any("ECHO: TWO" in t or "cancelled" in t for t in texts)
+    assert not any("ECHO: TWO" in t for t in texts)
+    assert sum("cancelled" in t for t in texts) == ("button" in command)
     dropped = [c for c in transport.edit_calls if c["ref"] == card]
-    assert (
-        "just before /new" if command == "new" else "ended before this message ran"
-    ) in dropped[-1]["message"].text
+    assert {
+        "new": "just before /new",
+        "cancel": "ended before this message ran",
+    }.get(command, "`cancelled`") in dropped[-1]["message"].text
     assert not get_quarantine_store().is_quarantined("claude", sid)
     # Untether's own stop is not reported as a crash.
     assert not [e for e in logs if e["event"].endswith("died_unexpectedly")]

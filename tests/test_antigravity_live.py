@@ -1315,3 +1315,18 @@ async def test_1737_followup_is_not_written_to_a_dying_process(
 
     assert _stdin_lines(warm) == ["ONE"]
     assert resumed == ["TWO"]
+
+
+@pytest.mark.anyio
+async def test_1867_the_cards_cancel_button_works_while_the_answer_before_is_sent(
+    project: Path,  # noqa: F811
+    warm: Path,
+    fast: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_live_session_bridge import tap_in_the_gap
+
+    switch_on(monkeypatch, tmp_path)
+    monkeypatch.setattr(agy_live, "_live_settings", lambda: (60.0, 14400.0))
+    await tap_in_the_gap(_runner(), TOKEN, "ONE")

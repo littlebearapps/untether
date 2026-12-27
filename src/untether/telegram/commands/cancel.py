@@ -10,6 +10,7 @@ from ...runner_bridge import (
     RunningTasks,
     running_task_is_delivered_teardown,
     running_task_is_idle_after_result,
+    task_behind_card,
 )
 from ...scheduler import ThreadJob, ThreadScheduler
 from ...transport import MessageRef, message_kind
@@ -297,6 +298,8 @@ async def handle_cancel(
                 )
                 await _edit_cancelled_message(cfg, progress_ref, job)
                 return
+        running_task = task_behind_card(running_tasks, progress_ref)
+    if running_task is None:
         await _reply_nothing_running(
             reply,
             "nothing is currently running for that message.",
@@ -335,6 +338,7 @@ async def handle_cancel(
         chat_id=chat_id,
         progress_message_id=reply_id,
     )
+    running_task.cancelled_cards.add(progress_ref)
     running_task.cancel_requested.set()
     _drop_first_start_waiters(chat_id, running_task)
 
@@ -401,6 +405,8 @@ async def handle_callback_cancel(
                     text="dropped from queue.",
                 )
                 return
+        running_task = task_behind_card(running_tasks, progress_ref)
+    if running_task is None:
         if await _remove_unconfirmed_progress(cfg, query, progress_ref):
             return
         await cfg.bot.answer_callback_query(
@@ -440,6 +446,7 @@ async def handle_callback_cancel(
         chat_id=query.chat_id,
         progress_message_id=query.message_id,
     )
+    running_task.cancelled_cards.add(progress_ref)
     running_task.cancel_requested.set()
     _drop_first_start_waiters(query.chat_id, running_task)
     await cfg.bot.answer_callback_query(
