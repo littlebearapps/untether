@@ -409,6 +409,60 @@ async def test_cancel_after_a_tap(
         assert "Approved, but not carried out" in texts[-1]
 
 
+@pytest.mark.parametrize("engine", ["codex", "antigravity"])
+@pytest.mark.parametrize("how", ["plain", "reply to its card"])
+@pytest.mark.parametrize("window", ["before the spawn", "just spawned"])
+async def test_1889_cancel_while_the_approved_run_starts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+    how: str,
+    window: str,
+) -> None:
+    """The run is there but has no session yet, so nothing linked it to the
+    plan: its card went on saying that the plan is being carried out."""
+    waiting = anyio.Event()
+
+    async def held(*_: Any, **__: Any) -> None:
+        waiting.set()
+        await anyio.sleep(0.2)
+
+    if window == "before the spawn":
+        monkeypatch.setattr("untether.runner_bridge._hold_for_ram", held)
+    else:
+
+        async def run(self: Any, prompt: str, resume: Any) -> AsyncIterator[Any]:
+            assert plan_mod.take_approved(CONV) is not None
+            waiting.set()
+            await anyio.sleep_forever()
+            yield
+
+        monkeypatch.setattr("tests.test_plan_card_order.PlanRunner.run", run)
+    plan = _card(engine)
+    plan_mod.note_card_message(plan.request_id, 900)
+    note_review_card_ref(plan.request_id, MessageRef(CHAT, 900))
+
+    async def script(_runner: Any, transport: Any) -> AsyncIterator[Any]:
+        yield _tap(plan)
+        await waiting.wait()
+        started = [
+            call["ref"].message_id
+            for call in transport.send_calls
+            if "starting" in call["message"].text
+        ]
+        reply_to = started[-1] if how != "plain" else None
+        yield replace(_msg("/cancel", 12), reply_to_message_id=reply_to)
+
+    runner, transport = await _drive(tmp_path, engine, script)
+    assert runner.ran == []
+    (*_, card) = [
+        call["message"].text
+        for call in transport.edit_calls
+        if call["ref"].message_id == 900
+    ]
+    assert "Approved, but not carried out — nothing was changed." in card
+
+
 def test_cancel_leaves_other_topics_and_chats_alone() -> None:
     plans = []
     for n, (chat, thread) in enumerate([(CHAT, 7), (CHAT, 8), (CHAT + 1, 7)]):
