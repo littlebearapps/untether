@@ -47,6 +47,11 @@ SETTINGS_COMMANDS = frozenset(
 # These decide whether the next message counts at all (#1875).
 LISTEN_COMMANDS = frozenset({"listen", "trigger"})
 WAIT_S = 15.0
+# #1887: said instead of going on with the old settings.
+NOT_LANDED = (
+    "A settings command you sent before this is still being handled, so {}."
+    " Send it again in a moment."
+)
 
 _IN_FLIGHT: dict[int, dict[int, anyio.Event]] = {}
 # Those that wait behind a voice note and haven't been started.
@@ -176,11 +181,12 @@ def pending_before(chat_id: int, message_id: int, *, listen: bool = False) -> bo
 
 async def wait_before(
     chat_id: int, message_id: int, *, waiter: str = "prompt", listen: bool = False
-) -> None:
-    """Wait for the chat's settings commands sent before *message_id*."""
+) -> bool:
+    """Wait for the chat's settings commands sent before *message_id*. False
+    when one still hadn't landed after ``WAIT_S``."""
     pending = commands_before(chat_id, message_id, listen=listen)
     if not pending:
-        return
+        return True
     started = anyio.current_time()
     with anyio.move_on_after(WAIT_S) as scope:
         for done in pending:
@@ -192,3 +198,4 @@ async def wait_before(
         waited_s=round(anyio.current_time() - started, 2),
         timed_out=scope.cancelled_caught,
     )
+    return not scope.cancelled_caught

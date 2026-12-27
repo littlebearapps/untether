@@ -194,6 +194,11 @@ async def handle_cancel(
         if len(active) < len(matches) and all(
             running_task_is_idle_after_result(t) for _ref, t in active
         ):
+            # #1887: a message still in line is what it's for, and says so.
+            if arrival_order.drop_waiting(
+                chat_id, thread_filter=tf, command="cancel", in_flight=True
+            ):
+                return
             # #1877: not a double tap: a typed command always gets an answer.
             await reply(text=_ALREADY_STOPPING)
             return

@@ -611,6 +611,36 @@ async def test_1887_continue_after_ctx_set_runs_in_the_new_project(
     assert runner.ran == [("go", "beta")]
 
 
+async def test_1887_continue_does_not_run_when_the_settings_take_too_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_ctx: anyio.Event
+) -> None:
+    """It would run in the old project, or the old mode."""
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+    runner = ContinueRunner()
+    transport = FakeTransport()
+    project = ProjectConfig("here", tmp_path, Path(".worktrees"))
+    cfg = _cfg(tmp_path, runner, transport, ProjectsConfig({"here": project}, "here"))
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/ctx set here", 10)
+        yield _msg("/continue too soon", 11)
+        await anyio.sleep(0.3)
+        release_ctx.set()
+        yield _msg("/continue again", 12)
+        while not runner.prompts:
+            await anyio.sleep(0.01)
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    assert runner.prompts == ["again"]
+    (said,) = [
+        call
+        for call in transport.send_calls
+        if "so /continue didn't run. Send it again" in call["message"].text
+    ]
+    assert said["options"].reply_to.message_id == 11
+
+
 @pytest.mark.parametrize("command", ["/new", "/cancel"])
 async def test_1887_drop_a_continue_waiting_for_settings(
     tmp_path: Path, release_ctx: anyio.Event, command: str

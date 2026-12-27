@@ -4407,7 +4407,10 @@ async def run_main_loop(
                     chat_session_key,
                     session_slot(engine_resolution.engine, context),
                 )
-                while resume_token is None and start_key is not None:
+                # #1887: a /continue waits too, or two runs start side by side;
+                # it keeps its own token.
+                continuing = resume_token is not None and resume_token.is_continue
+                while (resume_token is None or continuing) and start_key is not None:
                     # #1157: no check-then-register gap — nothing awaits
                     # between the stored-session lookup and this.
                     first = first_start.get(start_key)
@@ -4443,6 +4446,8 @@ async def run_main_loop(
                         # /cancel or /new stopped the run it waited for.
                         await say_dropped(first.dropped_by)
                         return
+                    if continuing:
+                        continue
                     resume_token = first.resume
                     if resume_token is None:
                         # It ended without a session: look again, then
@@ -4882,10 +4887,21 @@ async def run_main_loop(
                 ticket: arrival_order.Ticket,
             ) -> None:
                 """#1887: ``/continue`` waits for the settings commands sent
-                before it, as a prompt does: mode, engine and project."""
+                before it, as a prompt does: mode, engine and project. Unlike a
+                prompt it doesn't run if they take too long."""
                 try:
                     ambient_context = ctx.ambient_context
                     if settings_pending:
+                        landed = await settings_barrier.wait_before(
+                            msg.chat_id, msg.message_id
+                        )
+                        if not landed and ticket.dropped_by is None:
+                            await make_reply(cfg, msg)(
+                                text=settings_barrier.NOT_LANDED.format(
+                                    "/continue didn't run"
+                                )
+                            )
+                            return
                         _, ambient_context = await settled_ambient_context(msg)
                     try:
                         resolved = cfg.runtime.resolve_message(
