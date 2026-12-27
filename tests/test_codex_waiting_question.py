@@ -511,10 +511,19 @@ _UNREAD = "Codex stopped before it read"
         (_press("aq:opt:1"), {"steer_unread": "interrupted"}, "your answer"),
         # The final asks the question again.
         (_press("aq:opt:1"), {"steer_unread": "completed"}, "your answer"),
+        (_reply("/steer Bash"), {"steer_unread": "completed"}, "this message"),
         (_reply("/steer Bash"), {"steer_read_then": "interrupted"}, None),
         (_press("aq:opt:1"), {"steer_read_then": "interrupted"}, None),
     ],
-    ids=["steer", "typed", "tap", "completed", "steer-read", "tap-read"],
+    ids=[
+        "steer",
+        "typed",
+        "tap",
+        "completed",
+        "completed-steer",
+        "steer-read",
+        "tap-read",
+    ],
 )
 async def test_1876_a_steer_the_turn_never_read_is_reported_once(
     tmp_path: Path,

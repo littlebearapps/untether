@@ -332,33 +332,19 @@ async def maybe_steer(
         )
         from ..runner_bridge import asking_session_is
 
-        asked = [
-            get_ask_question_flow_by_id(request_id)
-            for request_id in open_ask_requests(
-                chat_id,
-                thread_filter,
-                # #1850: another run's question holds nothing up here.
-                partial(asking_session_is, session_id=session_id),
-            )
-        ]
-        if any(flow is None or flow.steer_uuid is None for flow in asked):
+        # #1850: another run's question holds nothing up here.
+        asked = partial(
+            open_ask_requests,
+            chat_id,
+            thread_filter,
+            partial(asking_session_is, session_id=session_id),
+        )
+        flows = map(get_ask_question_flow_by_id, asked())
+        if any(flow is None or flow.steer_uuid is None for flow in flows):
             # The CLI is blocked on the question; an answer, not a steer, is
             # what it needs. Plain text already answered it upstream.
             logger.info("steer.skipped", chat_id=chat_id, reason="ask_pending")
             return False
-        for flow in filter(None, asked):
-            refusal = answer_refusal(
-                cfg, flow.request_id, chat_id=chat_id, sender_id=sender_id
-            )
-            if refusal is not None:
-                await _send(
-                    cfg,
-                    chat_id=chat_id,
-                    user_msg_id=user_msg_id,
-                    thread_id=thread_id,
-                    text=refusal,
-                )
-                return True
         live = backend.get(session_id)
         if live is None:
             reason = "no_live"
@@ -397,6 +383,20 @@ async def maybe_steer(
                 # session; the queue path refuses it (with Run anyway).
                 logger.info("steer.fallback", chat_id=chat_id, reason="budget")
                 return False
+            # After the awaits above: a question can open during them.
+            for request_id in asked():
+                refusal = answer_refusal(
+                    cfg, request_id, chat_id=chat_id, sender_id=sender_id
+                )
+                if refusal is not None:
+                    await _send(
+                        cfg,
+                        chat_id=chat_id,
+                        user_msg_id=user_msg_id,
+                        thread_id=thread_id,
+                        text=refusal,
+                    )
+                    return True
             from ..runner_bridge import (
                 register_followup_anchor,
                 settle_followup_anchor,

@@ -3283,10 +3283,11 @@ class CodexAppServerRunner(CodexRunner):
         if state.interrupted_turn == turn.id:
             return  # /cancel, /new, time limit: the session's end says it
         undecided = {w.command_uuid for w in state.steer_waits.values()}
+        # steer id -> whether it came from the question's card
         answers = {
-            p.steer_uuid
+            p.steer_uuid: p.answer is not None
             for p in (state.cards.pending.values() if state.cards else ())
-            if p.method == approvals.ASYNC_QUESTION and p.answer is not None
+            if p.method == approvals.ASYNC_QUESTION
         }
         unread = [
             u
@@ -3299,7 +3300,7 @@ class CodexAppServerRunner(CodexRunner):
             del state.steer_texts[command_uuid]
         state.unread_steers = {
             "command_uuids": unread,
-            "answers": [u for u in unread if u in answers],
+            "answers": [u for u in unread if answers.get(u)],
         }
 
     def _later_turn_completed(
