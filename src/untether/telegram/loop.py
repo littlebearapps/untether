@@ -45,6 +45,7 @@ from ..transport import MessageRef, RenderedMessage, SendOptions, message_kind
 from ..transport_runtime import ResolvedMessage
 from ..utils.error_display import (
     DIRECTIVE_NEXT_STEP,
+    RUN_CWD_NEXT_STEP,
     error_reply,
     redact_marked_up_secrets,
 )
@@ -4518,11 +4519,25 @@ async def run_main_loop(
             ) -> None:
                 msg = pending.msg
                 reply = make_reply(cfg, msg)
+
+                async def notify_if_dropped() -> bool:
+                    if ticket.dropped_by is None:
+                        return False
+                    # A dropped directive must not rebind the topic. Its notice
+                    # still takes the prompt's place in the line.
+                    await arrival_order.wait_turn(ticket)
+                    await reply(
+                        text=_dropped_prompt_notice(pending, command=ticket.dropped_by)
+                    )
+                    return True
+
                 if pending.settings_pending:
                     (
                         pending.chat_project,
                         pending.ambient_context,
                     ) = await settled_ambient_context(msg)
+                if await notify_if_dropped():
+                    return
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=pending.text,
@@ -4599,6 +4614,28 @@ async def run_main_loop(
                         forwarded,
                         prompt_text,
                     )
+
+                if (
+                    pending.topic_key is not None
+                    and resolved.context_source == "directives"
+                    and resolved.context is not None
+                    and resolved.context.branch
+                    and resolved.context != pending.ambient_context
+                ):
+                    # Prepare the worktree before saving a branch for later prompts.
+                    try:
+                        await anyio.to_thread.run_sync(
+                            cfg.runtime.resolve_run_cwd, resolved.context
+                        )
+                    except ConfigError as exc:
+                        if await notify_if_dropped():
+                            return
+                        await reply(
+                            text=error_reply(exc, RUN_CWD_NEXT_STEP, keep_paths=True)
+                        )
+                        return
+                    if await notify_if_dropped():
+                        return
 
                 _effective_context, ok = await ensure_topic_context(
                     msg=msg,
