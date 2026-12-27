@@ -193,6 +193,19 @@ def test_store_caps_what_it_could_not_write(
     assert list(store._unsaved) == ["b", "c"]
 
 
+def test_a_reload_keeps_what_could_not_be_written(tmp_path: Path) -> None:
+    """The runner that replaces this one sees the record, and writes it."""
+    path = tmp_path / FOLDERS_FILENAME
+    path.mkdir()  # writing it fails
+    FolderStore(path).note("a", "/a", "p", None)
+    after_reload = FolderStore(path)
+    assert after_reload.get("a") == ("/a", "p", None)
+    path.rmdir()
+    after_reload.note("b", "/b", "p", None)
+    antigravity_state._UNSAVED_FOLDERS.clear()  # a restart
+    assert _known(path, "a", "b") == [True, True]
+
+
 async def test_resume_with_an_unreadable_record_starts_nothing(
     tmp_path: Path,
     record: Path,  # noqa: F811

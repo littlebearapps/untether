@@ -148,6 +148,8 @@ class NoticeStore:
 # Changes that couldn't be written yet, per file: id → cancelled. Shared, so a
 # runner that replaces another one on a config reload still sees them.
 _UNSAVED_CANCELLED: dict[Path, dict[str, bool]] = {}
+# The same for the folder records.
+_UNSAVED_FOLDERS: dict[Path, dict[str, Any]] = {}
 
 
 class CancelledStore:
@@ -192,7 +194,9 @@ class FolderStore:
 
     def __init__(self, path: Path | None) -> None:
         self.path = path
-        self._unsaved: dict[str, Any] = {}
+        self._unsaved: dict[str, Any] = (
+            {} if path is None else _UNSAVED_FOLDERS.setdefault(path, {})
+        )
 
     def _saved(self) -> dict[str, Any]:
         """The records on disk. OSError when there are some but they can't be
