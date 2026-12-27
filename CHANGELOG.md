@@ -12,6 +12,7 @@
 
 ### fixes
 
+- **fix(telegram):** a reply to an answer that was sent with the 🏷 info line hidden still goes to that session's project after you show the line again [#1870](https://github.com/littlebearapps/untether/issues/1870)
 - **fix(questions):** with resume lines hidden (`show_resume_line = false`), a reply to a finished run's message is no longer taken as the answer to another run's open question. It runs as a prompt of its own [#1868](https://github.com/littlebearapps/untether/issues/1868)
 - **fix(telegram):** the cancel button on a queued follow-up also works while the answer before it is still being sent, which can take seconds in a busy group. It said that nothing was running, and the follow-up carried on. That answer still arrives, and the follow-up's card ends as cancelled [#1867](https://github.com/littlebearapps/untether/issues/1867)
 - **fix(codex):** on the exec transport, a session carried on after `/ctx set`, or on another branch, now works in the folder the footer names. Codex went back to the folder the session was started in, so edits could land in the previous project. In a project Codex doesn't trust, or when Untether can't check that, the session becomes read-only and says so, unless your Codex config or `extra_args` allow writing. It stays read-only until `/new` [#1866](https://github.com/littlebearapps/untether/issues/1866)

@@ -25,7 +25,12 @@ from ..context import (
     attended_context,
     unattended_trigger,
 )
-from ..directives import DirectiveError, has_context_line, strip_context_lines
+from ..directives import (
+    DirectiveError,
+    has_context_line,
+    shows_context_footer,
+    strip_context_lines,
+)
 from ..ids import RESERVED_CHAT_COMMANDS, RESERVED_COMMAND_IDS
 from ..interactive.questions import note_answer_tap
 from ..live_sessions import (
@@ -4843,7 +4848,8 @@ async def run_main_loop(
                 """#243: with the 🏷 line hidden for the engine that wrote the
                 replied-to message (its resume line's, else the chat's), the
                 ``dir:`` line Untether recorded for that session, or "". None
-                when the line is shown, or there is nothing to replace."""
+                when the message has its own 🏷 line, or there is nothing to
+                replace. #1870: it may have been hidden only back then."""
                 from ..runner_bridge import _load_footer_settings
 
                 text = msg.reply_to_text or ""
@@ -4887,7 +4893,7 @@ async def run_main_loop(
                 shown = options.show_info_line if options is not None else None
                 if shown is None:
                     shown = _load_footer_settings().show_info_line
-                if shown:
+                if shown and shows_context_footer(text):
                     return None
                 line = cfg.runtime.format_context_line(ran_in)
                 return f"\N{LABEL} {line}" if line else ""

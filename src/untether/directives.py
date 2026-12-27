@@ -136,6 +136,20 @@ def has_context_line(text: str) -> bool:
     return any(_context_line_tokens(line) for line in text.splitlines())
 
 
+def shows_context_footer(text: str) -> bool:
+    """Whether *text* was sent with the 🏷 line shown (or an old ``ctx:`` one):
+    its last 🏷 line has only footer lines below it (#1870). One with more of
+    the answer below it is a card the answer quotes."""
+    lines = text.splitlines()
+    info = [i for i, line in enumerate(lines) if _is_info_line(line)]
+    if not info:
+        return has_context_line(text)
+    return all(
+        not below.strip() or starts_with_pictograph(below)
+        for below in lines[info[-1] + 1 :]
+    )
+
+
 def strip_context_lines(text: str) -> str:
     """*text* without the lines ``parse_context_line`` would read (#243)."""
     return "\n".join(
