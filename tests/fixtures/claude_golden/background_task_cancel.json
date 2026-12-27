@@ -648,7 +648,8 @@
    "logs": [
     "info cancel.requested +[chat_id,logger_name,progress_message_id,thread_id]",
     "info claude.live_session.stdin_closed reason=\"cancel\" session_id=\"golden-session-1\" turn=1 turn_idle=true +[age_s,last_progress_age_s,live_tasks,logger_name]",
-    "info claude.live_session.steer_window_closed reason=\"cancel\" session_id=\"golden-session-1\" +[logger_name]"
+    "info claude.live_session.steer_window_closed reason=\"cancel\" session_id=\"golden-session-1\" +[logger_name]",
+    "info claude.live_session.stopping_now close_reason=\"cancel\" session_id=\"golden-session-1\" +[live_tasks,logger_name,turn_open]"
    ],
    "registry": {
     "idle_live_session_count": 0,
@@ -674,7 +675,7 @@
      "notify": true,
      "op": "send",
      "reply_to": 10,
-     "text": "⏹ Stopped 1 background task: bg b1."
+     "text": "⏹ Stopping 1 background task: bg b1."
     }
    ]
   },
@@ -705,7 +706,8 @@
    "logs": [
     "debug session_lock.released engine=\"claude\" +[logger_name]",
     "info claude.live_session.closed close_reason=\"cancel\" quarantined=false session_id=\"golden-session-1\" +[logger_name,tasks]",
-    "info claude.live_session.lifecycle_exited close_reason=\"cancel\" reason=\"exited_after_close\" session_id=\"golden-session-1\" +[logger_name]",
+    "info claude.live_session.exited_after_sigint close_reason=\"cancel\" quarantined=false session_id=\"golden-session-1\" +[logger_name,pid,stopped_clean]",
+    "info claude.live_session.lifecycle_exited close_reason=\"cancel\" reason=\"sigint\" session_id=\"golden-session-1\" +[logger_name]",
     "info claude.post_result_idle.task_exited reason=\"cancelled\" session_id=\"golden-session-1\" +[logger_name]",
     "info claude_runner.session_cleanup cleaned=[\"active_runners\", \"session_stdin\", \"session_bg_state\", \"live_session\", \"plan_exit_approved\"] session_id=\"golden-session-1\" +[logger_name]",
     "info handle.cancelled_after_delivery +[elapsed_s,logger_name,resume]",
@@ -732,7 +734,7 @@
      "notify": false,
      "op": "send",
      "reply_to": 10,
-     "text": "↩️ Reply to continue in the same session."
+     "text": "⏹ Stopped. ↩️ Reply to continue in the same session."
     }
    ]
   },

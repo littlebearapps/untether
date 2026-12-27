@@ -206,6 +206,34 @@ async def test_502_final_is_resent_once_after_recovery() -> None:
     assert _texts(bot) == ["answer"]
 
 
+async def test_1863_a_kept_final_outlives_the_prompt_it_replies_to() -> None:
+    """Telegram is down when the answer is sent, and the prompt is gone by the
+    time it is back."""
+    up = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not up:
+            return httpx.Response(502, json={"ok": False, "error_code": 502})
+        fields = json.loads(request.content)
+        if "text" in fields and not fields.get("allow_sending_without_reply"):
+            why = "Bad Request: message to be replied not found"
+            return httpx.Response(400, json={"ok": False, "description": why})
+        return _ok(50)
+
+    client = _real_client(handler)
+    await client._outbox.ensure_worker()  # the worker lives in this task
+    transport = TelegramTransport(client)
+    assert await _send_final(transport, _final("answer")) is None
+    up = True
+    with capture_logs() as logs:
+        await transport.pending_finals.redeliver(client)
+    assert [e["event"] for e in logs if e["event"].startswith("final.")] == [
+        "final.redelivered"
+    ]
+    assert len(transport.pending_finals) == 0
+    await client.close()
+
+
 @pytest.mark.parametrize("outcome", ["lost", "rejected"])
 async def test_unknown_or_rejected_final_is_never_stored(outcome: str) -> None:
     bot = _ScriptedBot([outcome])

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import msgspec
 
+from ..arrival_mode import mode_changed
 from ..context import RunContext
 from ..logging import get_logger
 from ..runners.run_options import CLAUDE_PLAN_AUTO_MODE
@@ -314,9 +315,24 @@ class ChatPrefsStore(JsonStateStore[_ChatPrefsState]):
             override = chat.engine_overrides.get(engine_key)
             return normalize_overrides(override)
 
+    def peek_engine_override(
+        self, chat_id: ChannelId, engine: str
+    ) -> EngineOverrides | None:
+        """From memory: no disk and no wait. Reads and writes change the state
+        without awaiting, so this never sees half of one."""
+        chat = self._get_chat_locked(chat_id)
+        return normalize_overrides(chat.engine_overrides.get(engine)) if chat else None
+
     async def set_engine_override(
-        self, chat_id: ChannelId, engine: str, override: EngineOverrides | None
+        self,
+        chat_id: ChannelId,
+        engine: str,
+        override: EngineOverrides | None,
+        *,
+        sets_mode: bool = False,
     ) -> None:
+        """``sets_mode``: this is for the permission mode (#1869), whether or not
+        it had the value already."""
         engine_key = _normalize_engine_id(engine)
         if engine_key is None:
             return
@@ -325,9 +341,13 @@ class ChatPrefsStore(JsonStateStore[_ChatPrefsState]):
             self._reload_for_write_locked()
             chat = self._get_chat_locked(chat_id)
             old = chat.engine_overrides.get(engine_key) if chat is not None else None
-            if getattr(old, "permission_mode", None) != getattr(
-                normalized, "permission_mode", None
-            ):
+            was = getattr(old, "permission_mode", None)
+            mode = getattr(normalized, "permission_mode", None)
+            if sets_mode or mode != was:
+                mode_changed(
+                    int(chat_id), None, engine_key, mode, was=was, asked=sets_mode
+                )
+            if mode != was:
                 end_discussion(chat_id, engine=engine_key)
             if normalized is None:
                 if chat is None:

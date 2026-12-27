@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +178,119 @@ VALID_PERMISSION_MODES_BY_ENGINE: dict[str, frozenset[str]] = {
     "antigravity": ANTIGRAVITY_PERMISSION_MODES,
     "codex": CODEX_PERMISSION_MODES_APP_SERVER,
 }
+
+
+# #1869: what a run may do without a tap in each mode, by what the mode comes down
+# to (``real_permission_mode``). One is stricter than another if it allows only
+# part of it; when each allows something the other doesn't, neither is:
+# - Claude: a classifier judges each action in ``auto`` and may let through what
+#   ``plan-auto`` would ask about (a protected file). ``plan-auto`` approves its
+#   own plan and then runs anything routine, unjudged. ``dontAsk`` runs what the
+#   allowlist names, whatever it does.
+# - Codex: Auto-review can let a run out of the sandbox. Full auto never leaves
+#   it, but the sandbox is the user's own setting, full access included.
+# - Antigravity: Workspace edits files unasked and has no shell. Ask me asks, but
+#   a command allowed for the session runs unasked.
+PERMISSION_MODE_ALLOWS: dict[str, dict[str, frozenset[str]]] = {
+    engine: {mode: frozenset(allowed.split()) for mode, allowed in modes.items()}
+    for engine, modes in {
+        "claude": {
+            "plan": "",
+            "reads": "read",  # dontAsk with only read tools: the rest is denied
+            "default": "read ask",
+            "acceptEdits": "read ask edit",
+            "auto": "read ask edit judged",
+            "plan-auto": "read ask edit planned",
+            "bash": "read ask edit listed",  # dontAsk with Bash in the allowlist
+            "some tools": "own-list",  # dontAsk with another allowlist
+            # No mode: Claude's own settings decide, and may allow nearly all.
+            "unset": "read ask edit judged planned listed own-list",
+            "bypassPermissions": "read ask edit judged planned listed own-list all",
+        },
+        "codex": {
+            "safe": "",
+            "plan": "ask",
+            "ask-writes": "ask act",
+            "plan-auto": "ask act edit",
+            "ask": "ask act edit unplanned",
+            "review": "ask act edit unplanned leave-sandbox",
+            "auto": "ask act edit unplanned own-sandbox",
+        },
+        "antigravity": {
+            "plan": "",
+            "ask": "granted-shell",
+            "workspace": "edit",
+            "full": "granted-shell edit all",
+        },
+    }.items()
+}
+_CLAUDE_READ_TOOLS = frozenset({"Read", "Grep", "Glob", "LS", "NotebookRead"})
+
+
+def real_permission_mode(engine: str, mode: str | None, runner: Any) -> str:
+    """#1869: what a stored *mode* (None: none is set) comes down to with this
+    runner's config: a name in ``PERMISSION_MODE_ALLOWS``, or one Untether
+    doesn't know."""
+    if engine == "claude":
+        if getattr(runner, "dangerously_skip_permissions", False) is True:
+            return "bypassPermissions"
+        mode = mode or getattr(runner, "permission_mode", None)
+        if mode != "dontAsk":
+            return "default" if mode == "manual" else mode or "unset"
+        tools = getattr(runner, "allowed_tools", None) or ()
+        if "Bash" in tools:
+            return "bash"
+        return "reads" if _CLAUDE_READ_TOOLS.issuperset(tools) else "some tools"
+    if engine == "codex":
+        if mode is None or mode in CODEX_PERMISSION_MODES_APP_SERVER:
+            return mode or "auto"
+        # An unknown mode: open on exec, read-only on app-server.
+        return "safe" if getattr(runner, "transport", "") == "app-server" else "auto"
+    if engine == "antigravity":
+        mode = mode or getattr(runner, "default_permission_mode", None)
+        return mode if mode in ANTIGRAVITY_PERMISSION_MODES else "workspace"
+    return mode or ""
+
+
+def _allows_less(engine: str, mode: str, than: str) -> bool:
+    known = PERMISSION_MODE_ALLOWS[engine]
+    # An unknown mode compares with nothing but the strictest.
+    return known.get(mode, frozenset({mode})) < known.get(than, frozenset({than}))
+
+
+def held_mode(
+    engine: str, arrival: str | None, current: str | None, runner: Any
+) -> str | None:
+    """#1869: the mode for a message sent in *arrival* that starts while
+    *current* is set (None: none is): the stricter of the two, or plan mode if
+    neither is."""
+    was = real_permission_mode(engine, arrival, runner)
+    now = real_permission_mode(engine, current, runner)
+    if (
+        was == now
+        or engine not in PERMISSION_MODE_ALLOWS
+        or _allows_less(engine, now, was)
+    ):
+        return current
+    return arrival if _allows_less(engine, was, now) else "plan"
+
+
+def stricter_than(
+    engine: str, current: str | None, mode: str | None, runner: Any
+) -> str | None:
+    """What *current* comes down to, unless it allows all that *mode* does (None)."""
+    now = real_permission_mode(engine, current, runner)
+    was = real_permission_mode(engine, mode, runner)
+    return None if now == was or _allows_less(engine, was, now) else now
+
+
+def overrules_plan_auto(engine: str, current: str | None, runner: Any) -> str | None:
+    """#1874: what the chat's *current* mode comes down to, unless a plan may
+    still be approved by itself in it (None): plan-auto, a mode that allows all
+    of it, or Claude's ``auto``, where no plan is ever put to anybody."""
+    # Codex spells plan-auto the same.
+    now = stricter_than(engine, current, CLAUDE_PLAN_AUTO_MODE, runner)
+    return None if (engine, now) == ("claude", "auto") else now
 
 
 def claude_cli_permission_mode(mode: str | None) -> str | None:

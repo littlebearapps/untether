@@ -17,11 +17,26 @@ runner records against each pending request (``control_request_originator``).
 from __future__ import annotations
 
 from collections import OrderedDict
+from typing import TYPE_CHECKING
 
+from ..arrival_mode import stricter_than_turn
 from ..interactive.buttons import APPROVAL_COMMAND_IDS
-from ..interactive.questions import ask_flow_for_callback
-from ..interactive.registry import control_request_originator
+from ..interactive.questions import (
+    ask_flow_for_callback,
+    get_ask_question_flow_by_id,
+)
+from ..interactive.registry import (
+    _REQUEST_TO_SESSION,
+    _REQUEST_TO_THREAD,
+    control_request_originator,
+    responder_for,
+)
+from ..live_sessions import steer_backend
 from ..logging import get_logger
+from . import settings_barrier
+
+if TYPE_CHECKING:
+    from .bridge import TelegramBridgeConfig
 
 logger = get_logger(__name__)
 
@@ -29,10 +44,13 @@ __all__ = [
     "APPROVER_COMMAND_IDS",
     "NOT_APPROVER_TEXT",
     "NOT_ORIGINATOR_TEXT",
+    "answer_refusal",
     "callback_originator_mismatch",
     "message_sender",
+    "mode_refusal",
     "note_message_sender",
     "request_originator_mismatch",
+    "settings_refusal",
 ]
 
 NOT_ORIGINATOR_TEXT = "Only the person who started this run can answer this."
@@ -42,6 +60,12 @@ NOT_ORIGINATOR_TEXT = "Only the person who started this run can answer this."
 # AskUserQuestion answer, whoever started the run, cron/webhook/`/at` too.
 NOT_APPROVER_TEXT = "Only approvers can answer this."
 APPROVER_COMMAND_IDS: frozenset[str] = APPROVAL_COMMAND_IDS | {"aq", "agy_plan"}
+
+# A toast too, so at most 200 characters.
+MODE_CHANGED_TEXT = (
+    "The permission mode is now {}, stricter than this run's, so your answer wasn't"
+    " sent. /cancel or /new, then a new message, starts again in that mode."
+)
 
 _SENDERS: OrderedDict[tuple[int, int], int] = OrderedDict()
 _SENDERS_MAX = 4096
@@ -71,6 +95,75 @@ def request_originator_mismatch(request_id: str, sender_id: int | None) -> int |
     if originator is None or originator == sender_id:
         return None
     return originator
+
+
+def answer_refusal(
+    cfg: TelegramBridgeConfig, request_id: str, *, chat_id: int, sender_id: int | None
+) -> str | None:
+    """What to tell *sender_id* when their message may not answer *request_id*,
+    else None: typed text, or a steer that would be the answer (#1850)."""
+    if cfg.approver_user_ids and sender_id not in cfg.approver_user_ids:
+        # #1133: with approver_user_ids set, only approvers.
+        logger.warning(
+            "ask_user_question.not_approver",
+            chat_id=chat_id,
+            request_id=request_id,
+            sender_id=sender_id,
+        )
+        return NOT_APPROVER_TEXT
+    # #388: with approval_originator_only on, only the user who started the
+    # run may answer its question.
+    if not cfg.approval_originator_only:
+        return None
+    originator = request_originator_mismatch(request_id, sender_id)
+    if originator is None:
+        return None
+    logger.warning(
+        "ask_user_question.not_originator",
+        chat_id=chat_id,
+        request_id=request_id,
+        sender_id=sender_id,
+        originator_id=originator,
+    )
+    return NOT_ORIGINATOR_TEXT
+
+
+def settings_refusal(landed: bool) -> str | None:
+    """#1850: the same when the wait for the settings commands sent before the
+    answer has run out: the mode isn't known."""
+    if landed:
+        return None
+    return settings_barrier.NOT_LANDED.format("your answer wasn't sent")
+
+
+def mode_refusal(
+    request_id: str, *, chat_id: int, message_id: int | None = None
+) -> str | None:
+    """#1850: what to say when an answer to *request_id* can't go into the turn
+    that waits for it, because the chat has become stricter than that turn, or
+    the message was sent in a stricter mode; else None. Only for a question
+    whose answer is steered in: like any steer (#1824, #1869), but the turn
+    would wait on, so the answer isn't queued behind it."""
+    flow = get_ask_question_flow_by_id(request_id)
+    asker = responder_for(request_id)
+    if flow is None or flow.steer_uuid is None or asker is None:
+        return None
+    session = _REQUEST_TO_SESSION.get(request_id, "").rpartition(":")[2]
+    backend = steer_backend(asker.engine)
+    turn = backend.get(session) if backend is not None else None
+    if turn is None:
+        return None
+    mode = stricter_than_turn(
+        chat_id,
+        _REQUEST_TO_THREAD.get(request_id),
+        asker.engine,
+        turn.spawn_options,
+        message_id,
+    )
+    if mode is None:
+        return None
+    logger.info("ask_user_question.stricter_mode", chat_id=chat_id, mode=mode)
+    return MODE_CHANGED_TEXT.format(mode)
 
 
 def callback_originator_mismatch(

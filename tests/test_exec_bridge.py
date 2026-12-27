@@ -8515,6 +8515,104 @@ async def test_the_chat_hears_of_a_file_telegram_refused(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("thread_id", [None, 7], ids=["chat", "topic"])
+async def test_1863_a_deleted_prompt_loses_no_answer_file_or_notice(
+    tmp_path, thread_id: int | None
+) -> None:
+    """The prompt is deleted while its run works. The answer (in two parts), the
+    file and the notice about an unsent file arrive once each, in their topic."""
+    import functools
+    import json
+    import re
+
+    from untether.telegram.bridge import TelegramPresenter, TelegramTransport
+    from untether.telegram.client import TelegramClient
+    from untether.telegram.outbox_delivery import send_outbox_file
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    answer = "\n\n".join(["word " * 40] * 25 + ["END"])
+    deleted = False
+    taken: list[tuple[str, int | None]] = []
+
+    def telegram(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rpartition("/")[2]
+        if method == "sendDocument":
+            fields: dict[str, Any] = {
+                name.decode(): value.decode()
+                for name, value in re.findall(
+                    rb'name="(\w+)"\r\n\r\n(.*?)\r\n', request.content
+                )
+            }
+        else:
+            fields = json.loads(request.content)
+        if method.startswith("send"):
+            replies = "reply_to_message_id" in fields
+            unanchored = fields.get("allow_sending_without_reply") in (True, "true")
+            if deleted and replies and not unanchored:
+                why = "Bad Request: message to be replied not found"
+                return httpx.Response(
+                    400, json={"ok": False, "error_code": 400, "description": why}
+                )
+            if deleted:
+                topic = fields.get("message_thread_id")
+                taken.append(
+                    (fields.get("text", method), None if topic is None else int(topic))
+                )
+        elif method == "deleteMessage":
+            return httpx.Response(200, json={"ok": True, "result": True})
+        message = {"message_id": 50, "chat": {"id": 1, "type": "private"}}
+        return httpx.Response(200, json={"ok": True, "result": message})
+
+    class _Runner(ScriptRunner):
+        async def run(self, prompt, resume):
+            nonlocal deleted
+            (outbox / "report.md").write_text("text", encoding="utf-8")
+            (outbox / ".env").write_text("KEY=1", encoding="utf-8")
+            async for evt in super().run(prompt, resume):
+                if isinstance(evt, CompletedEvent):
+                    deleted = True
+                yield evt
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(telegram))
+    client = TelegramClient("123:abcDEF_ghij", http_client=http, private_chat_rps=0)
+    await client._outbox.ensure_worker()  # its task group belongs to this task
+    transport = TelegramTransport(client)
+    token = set_run_base_dir(tmp_path)
+    try:
+        with structlog.testing.capture_logs() as logs, anyio.fail_after(20):
+            await handle_message(
+                replace(
+                    _outbox_cfg(
+                        cast(Any, transport),
+                        functools.partial(send_outbox_file, client),
+                    ),
+                    presenter=TelegramPresenter(message_overflow="split"),
+                    final_notify=True,  # the answer is a new message, not an edit
+                ),
+                runner=_Runner([Return(answer=answer)], engine="pi"),
+                incoming=IncomingMessage(
+                    channel_id=1, message_id=1, text="go", thread_id=thread_id
+                ),
+                resume_token=None,
+            )
+            await client.flush_outbox(timeout=5)
+    finally:
+        reset_run_base_dir(token)
+        await client.close()
+
+    arrived = [text for text, _ in taken]
+    assert sum("word word" in text for text in arrived) == 2
+    assert sum("END" in text for text in arrived) == 1
+    assert arrived.count("sendDocument") == 1
+    assert sum(".env" in text for text in arrived) == 1
+    assert {topic for _, topic in taken} == {thread_id}
+    assert not [e for e in logs if e["event"] == "transport.send.failed"]
+    assert not (outbox / "report.md").exists()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("why", ["cut_off", "written_after_the_last_turn"])
 async def test_1802_a_live_runs_last_files_go_out_when_it_ends(
     tmp_path, monkeypatch, why: str
@@ -14777,6 +14875,18 @@ async def test_1240_final_footer_has_untrusted_project_line() -> None:
 
 
 @pytest.mark.anyio
+async def test_1551_final_says_why_the_session_cannot_write() -> None:
+    from untether.runners import codex
+
+    notes = [codex._PLAN_THREAD_NOTE, codex._UNTRUSTED_THREAD_NOTE]
+    text = await _run_codex_final({"session_notes": notes})
+    assert text.index("Done.") < text.index("still in Plan mode")
+    assert text.count("\N{WARNING SIGN}") == 2 and "/new" in text
+    # Plain text in a final: no stray backticks.
+    assert 'set trust_level = "trusted" for it' in text
+
+
+@pytest.mark.anyio
 async def test_1240_no_untrusted_line_without_flag() -> None:
     text = await _run_codex_final({"input_tokens": 1})
     assert "untrusted" not in text
@@ -15251,7 +15361,7 @@ def _tool_action_919(
 
 
 def _snap_919(
-    request_id="r-1", *, age_s=30.0, kind="tool", tool_name="Write", text=False
+    request_id="r-1", *, age_s=0.0, kind="tool", tool_name="Write", text=False
 ):
     from untether.runners.claude import ControlRequestSnapshot
 
@@ -15267,13 +15377,16 @@ def _snap_919(
 
 
 def _with_snaps_919(edits, snaps, *, awaiting=True):
+    """``age_s`` is the age now; it grows with the edits' clock."""
     holder = {"snaps": snaps, "awaiting": awaiting}
+    since = edits.clock()
 
     def _snapshot(now=None):
         current = holder["snaps"]
         if isinstance(current, Exception):
             raise current
-        return list(current)
+        grown = edits.clock() - since
+        return [replace(snap, age_s=snap.age_s + grown) for snap in current]
 
     edits.stream = _make_stream(
         engine_state=_make_engine_state(
@@ -16040,6 +16153,54 @@ async def test_920_cadence_every_30_min() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("kind", ["ask", "tool"])
+@pytest.mark.parametrize("busy", ["one step", "all the time", "a newer request"])
+async def test_1879_the_reminder_counts_from_the_request(kind: str, busy: str) -> None:
+    """A background agent's step at 5.5 minutes put the first reminder off."""
+    transport = FakeTransport()
+    clock = _FakeClock(start=0.0)
+    edits = _make_edits(transport, _KeyboardPresenter(), clock=clock)
+    if kind == "ask":
+        await edits.on_event(_ask_action_919())
+        snap = _snap_919(kind="ask", tool_name="AskUserQuestion", text=True)
+    else:
+        await edits.on_event(_tool_action_919(tool_name="Write", request_id="r-1"))
+        snap = _snap_919("r-1")
+    holder = _with_snaps_919(edits, [snap])
+    edits._stall_check_interval = 0.001
+    edits._heartbeat_interval = 0.001
+    edits._stall_repeat_seconds = 180.0
+    sent_at: list[float] = []
+    orig_send = transport.send
+
+    async def _send(**kwargs):
+        if kwargs["message"].text.startswith("⏳ Waiting for"):
+            sent_at.append(clock())
+        return await orig_send(**kwargs)
+
+    transport.send = _send  # type: ignore[method-assign]
+
+    async def _step(t: int) -> None:
+        clock.set(float(t))
+        if busy == "a newer request" and t == 330:
+            holder["snaps"].append(_snap_919("r-9", age_s=-330.0))
+        if busy == "all the time" or t == 330:
+            await edits.on_event(
+                action_started(f"agent.{t}", "note", "a background agent's step")
+            )
+            await edits.on_event(action_completed(f"agent.{t}", "note", "step", True))
+
+    steps: list[Any] = []
+    for t in range(0, 3001, 30):
+        steps.append(lambda t=t: _step(t))
+        steps.append(1)
+    await _run_920(edits, steps)
+    assert len(sent_at) == 2, sent_at
+    assert 600 <= sent_at[0] < 660
+    assert 2400 <= sent_at[1] < 2460  # half an hour later, as before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["ask", "tool"])
 async def test_920_repeat_reminder_not_swallowed_by_activity_suppression(
     kind: str,
 ) -> None:
@@ -16665,7 +16826,7 @@ async def test_929_delete_ephemeral_retires_run_level_only() -> None:
 
 @pytest.mark.anyio
 async def test_929_live_idle_suppression_unchanged() -> None:
-    edits, transport, clock, _ = _edits_929(snaps=[_snap_919("r-1")])
+    edits, transport, clock, _ = _edits_929(snaps=[_snap_919("r-1", age_s=30.0)])
     await edits.on_event(_kb_action_929())
     await edits._flush_orphans()
     edits._stall_check_interval = edits._heartbeat_interval = 0.002
@@ -17912,3 +18073,41 @@ async def test_1792_a_failed_send_never_records_the_tokens_twice(
     assert session.totals["input_tokens"] == 1000
     assert session.last_run["input_tokens"] == 1000
     assert session.runs == 1
+
+
+def test_1891_the_notice_for_several_refused_files() -> None:
+    from untether.runner_bridge import _format_outbox_failed_notice as notice
+
+    big = [("a.bin", "out/a.bin", False), ("b.bin", "out/b.bin", False)]
+    assert notice(big, True).endswith(
+        "Untether removes them after 7 days. They're too large for Telegram, so "
+        "/file get can't send them either."
+    )
+    assert notice(big[:1], True).endswith(
+        "Untether removes it after 7 days. It's too large for Telegram, so "
+        "/file get can't send it either."
+    )
+
+
+@pytest.mark.anyio
+async def test_1879_the_reminder_gives_the_named_requests_own_wait() -> None:
+    """Due because of an older request, it names the one with the buttons."""
+    transport = FakeTransport()
+    clock = _FakeClock(start=0.0)
+    edits = _make_edits(transport, _KeyboardPresenter(), clock=clock)
+    await edits.on_event(_tool_action_919(tool_name="Write", request_id="r-9"))
+    _with_snaps_919(edits, [_snap_919("r-1", age_s=420.0), _snap_919("r-9")])
+    edits._stall_check_interval = 0.001
+    edits._heartbeat_interval = 0.001
+    steps: list[Any] = []
+    for t in range(0, 241, 30):
+        steps.append(lambda t=t: clock.set(float(t)))
+        steps.append(1)
+    await _run_920(edits, steps)
+    (reminder,) = [
+        c["message"].text
+        for c in transport.send_calls
+        if c["message"].text.startswith("⏳ Waiting for")
+    ]
+    assert "to use Write" in reminder
+    assert "(3 min)" in reminder  # not the ten of the older one

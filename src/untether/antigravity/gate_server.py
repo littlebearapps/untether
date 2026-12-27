@@ -1074,6 +1074,7 @@ class GateRun:
         if (
             tool == "run_command"
             and own
+            and verdict.why != "mismatch"  # another folder than it was given in
             and gate_policy.granted(self.channel_id, self.conversation_id, args)
         ):
             self._decision_log("allow", "approval", step, tool=tool, source="always")
@@ -1187,7 +1188,10 @@ class GateRun:
             diff=self.diff_preview is not False,
         )
         offer_always = (
-            tool == "run_command" and own and gate_policy.always_allowable(args)
+            tool == "run_command"
+            and own
+            and verdict.why != "mismatch"
+            and gate_policy.always_allowable(args)
         )
         register(
             request_id,

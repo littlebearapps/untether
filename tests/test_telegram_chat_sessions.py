@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -10,14 +11,17 @@ from untether.config import ProjectConfig, ProjectsConfig
 from untether.context import RunContext
 from untether.model import CompletedEvent, ResumeToken
 from untether.runners.mock import Return, ScriptRunner
-from untether.telegram.chat_sessions import ChatSessionStore
+from untether.settings import TelegramTopicsSettings
+from untether.telegram.chat_sessions import ChatSessionStore, resolve_sessions_path
 from untether.telegram.loop import run_main_loop
-from untether.telegram.topic_state import TopicStateStore
+from untether.telegram.topic_state import TopicStateStore, resolve_state_path
 from untether.telegram.types import TelegramIncomingMessage
 from untether.transport_runtime import TransportRuntime
 from untether.utils.paths import get_run_base_dir
 
 ENGINES = ("claude", "codex", "antigravity", "opencode", "pi")
+# #1864: agy goes on working in the folder a conversation started in.
+BOUND = ("antigravity", "opencode", "pi")
 
 
 @pytest.mark.anyio
@@ -85,18 +89,21 @@ async def test_chat_sessions_store_drops_sessions_on_cwd_change(
 
 # --- #1843: a session that can't leave its project ------------------------------
 
-HERE, THERE = RunContext(project="mine"), RunContext(project="other", branch="dev")
+HERE, ELSEWHERE = RunContext(project="mine"), RunContext(project="other", branch="dev")
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("topic", [False, True])
+@pytest.mark.parametrize(
+    "THERE", [ELSEWHERE, RunContext(project="mine", branch="dev")], ids=["other", "dev"]
+)
 async def test_1843_saved_session_per_project_where_it_is_bound_to_one(
-    tmp_path: Path, engine: str, topic: bool
+    tmp_path: Path, engine: str, topic: bool, THERE: RunContext
 ) -> None:
     path = tmp_path / "state.json"
     store = TopicStateStore(path) if topic else ChatSessionStore(path)
-    bound = engine in ("opencode", "pi")
+    bound = engine in BOUND
     first, second = (ResumeToken(engine=engine, value=v) for v in ("s1", "s2"))
     await store.set_session_resume(1, 7, first, context=HERE)
     found = await store.get_session_resume(1, 7, engine, context=THERE)
@@ -127,18 +134,68 @@ async def test_1843_saved_session_per_project_where_it_is_bound_to_one(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["opencode", "pi"])
 async def test_1843_session_saved_before_the_update_is_still_found(
-    tmp_path: Path,
+    tmp_path: Path, engine: str
 ) -> None:
     path = tmp_path / "state.json"
     path.write_text(
-        '{"version":1,"chats":{"1:chat":{"sessions":{"pi":{"resume":"old"}}}}}'
+        f'{{"version":1,"chats":{{"1:chat":{{"sessions":{{"{engine}":'
+        '{"resume":"old"}}}}}'
     )
     store = ChatSessionStore(path)
-    old = await store.get_session_resume(1, None, "pi", context=HERE)
-    assert old == ResumeToken(engine="pi", value="old")
+    old = await store.get_session_resume(1, None, engine, context=HERE)
+    assert old == ResumeToken(engine=engine, value="old")
     await store.set_session_resume(1, None, old, context=HERE)
-    assert await store.get_session_resume(1, None, "pi", context=THERE) is None
+    assert await store.get_session_resume(1, None, engine, context=ELSEWHERE) is None
+
+
+UPDATED = "🆕 Antigravity started a new conversation because of the Untether update."
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("topic", [False, True])
+@pytest.mark.parametrize("ctx_first", [False, True])
+async def test_1864_agy_starts_afresh_once_after_the_update(
+    tmp_path: Path, topic: bool, ctx_first: bool
+) -> None:
+    """Nobody knows which project the old entry was for. It goes with the next
+    save, so the note comes once; its resume line still works."""
+    old = ResumeToken(engine="antigravity", value="old-conversation")
+    config = tmp_path / "untether.toml"
+    if topic:
+        store: Any = TopicStateStore(resolve_state_path(config))
+        await store.set_context(123, 77, HERE)
+        path, chats = resolve_state_path(config), "threads"
+    else:
+        path, chats = resolve_sessions_path(config), "chats"
+        store = ChatSessionStore(path)
+    key = (123, 77) if topic else (123, None)
+    # A newer version's entry too: back on rc10 and forward again.
+    away = RunContext(project="other", branch="dev")
+    await store.set_session_resume(
+        *key, ResumeToken(engine="antigravity", value="s0"), context=away
+    )
+    state = json.loads(path.read_text())
+    (entry,) = state[chats].values()
+    entry["sessions"]["antigravity"] = {"resume": old.value}
+    path.write_text(json.dumps(state))
+
+    runner = _SessionPerRun([Return(answer="ok")], engine="antigravity")
+    texts = [
+        *(["/ctx set other"] if ctx_first else []),
+        *("/ctx set mine", "one", "two"),
+        f"{runner.format_resume(old)}\nthree",
+        "four",
+    ]
+    sent = await _private_chat(tmp_path, runner, texts, topic=topic)
+    resumed = [resume.value if resume else None for _, resume in runner.calls]
+    assert resumed[:3] == [None, "s1", old.value]
+    notes = [text for text in sent if text.startswith("🆕")]
+    assert len(notes) == 1 and notes[0].startswith(UPDATED)
+    assert "resume line" in notes[0]
+    (entry,) = json.loads(path.read_text())[chats].values()
+    assert set(entry["sessions"]) == {"antigravity@mine", "antigravity@other@dev"}
 
 
 class _SessionPerRun(ScriptRunner):
@@ -149,9 +206,10 @@ class _SessionPerRun(ScriptRunner):
 
 
 async def _private_chat(
-    tmp_path: Path, runner: ScriptRunner, texts: list[str]
+    tmp_path: Path, runner: ScriptRunner, texts: list[str], *, topic: bool = False
 ) -> list[str]:
-    """Send *texts* one after the other; what the bot sent back."""
+    """Send *texts* one after the other (in a forum topic, with *topic*); what
+    the bot sent back."""
     projects = {}
     for key in ("mine", "other"):
         (tmp_path / key).mkdir()
@@ -165,6 +223,8 @@ async def _private_chat(
         projects=ProjectsConfig(projects=projects),
         config_path=tmp_path / "untether.toml",
     )
+    if topic:
+        cfg = replace(cfg, topics=TelegramTopicsSettings(enabled=True, scope="main"))
 
     async def poller(_cfg: Any):
         for n, text in enumerate(texts, start=1):
@@ -177,7 +237,10 @@ async def _private_chat(
                 reply_to_message_id=None,
                 reply_to_text=None,
                 sender_id=123,
-                chat_type="private",
+                chat_type="supergroup" if topic else "private",
+                thread_id=77 if topic else None,
+                is_topic_message=topic or None,
+                is_forum=topic,
             )
             while len(transport.send_calls) == sends or (
                 not text.startswith("/") and len(runner.calls) == runs
@@ -192,14 +255,19 @@ async def _private_chat(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("engine", ENGINES)
-async def test_1843_plain_messages_after_ctx_set(tmp_path: Path, engine: str) -> None:
+@pytest.mark.parametrize("topic", [False, True])
+async def test_1843_plain_messages_after_ctx_set(
+    tmp_path: Path, engine: str, topic: bool
+) -> None:
     """A plain message tried to resume the saved session in the new project:
-    OpenCode refused every one until /new, and Pi lost the first."""
+    OpenCode refused every one until /new, Pi lost the first, and agy went on
+    working in the old project (#1864)."""
     runner = _SessionPerRun([Return(answer="ok")], engine=engine)
     texts = ["/ctx set mine", "one", "/ctx set other", "two", "three"]
-    sent = await _private_chat(tmp_path, runner, [*texts, "/ctx set mine", "four"])
+    texts = [*texts, "/ctx set mine", "four"]
+    sent = await _private_chat(tmp_path, runner, texts, topic=topic)
 
-    bound = engine in ("opencode", "pi")
+    bound = engine in BOUND
     resumed = [resume.value if resume else None for _, resume in runner.calls]
     assert resumed == ([None, None, "s2", "s1"] if bound else [None, "s1", "s1", "s1"])
     notes = [text for text in sent if text.startswith("🆕")]
@@ -208,6 +276,34 @@ async def test_1843_plain_messages_after_ctx_set(tmp_path: Path, engine: str) ->
         if bound
         else []
     )
+
+
+class _RefusedOnce(_SessionPerRun):
+    """The second run is refused before the engine starts."""
+
+    async def run(self, prompt, resume):
+        if len(self.calls) == 1:
+            self.calls.append((prompt, resume))
+            yield CompletedEvent(
+                engine=self.engine, ok=False, answer="", resume=None, error="not ready"
+            )
+            return
+        async for event in super().run(prompt, resume):
+            yield event
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", BOUND)
+async def test_1864_a_refused_run_announces_no_new_session(
+    tmp_path: Path, engine: str
+) -> None:
+    """Such as Antigravity's /compact with nothing to compact here."""
+    runner = _RefusedOnce([Return(answer="ok")], engine=engine)
+    texts = ["/ctx set mine", "one", "/ctx set other", "two", "three", "four"]
+    sent = await _private_chat(tmp_path, runner, texts)
+    assert [r.value if r else None for _, r in runner.calls] == [None, None, None, "s3"]
+    (note,) = [n for n, text in enumerate(sent) if text.startswith("🆕")]
+    assert note > next(n for n, text in enumerate(sent) if "not ready" in text)
 
 
 class _PiInOneFolder(_SessionPerRun):

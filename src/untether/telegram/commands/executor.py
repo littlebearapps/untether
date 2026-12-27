@@ -17,10 +17,11 @@ from ...logging import bind_run_context, clear_context, get_logger
 from ...model import Action, ActionEvent, EngineId, ResumeToken, UntetherEvent
 from ...progress import ProgressTracker
 from ...router import RunnerUnavailableError
-from ...runner import Runner
+from ...runner import RETIRED_CARDS_KEY, Runner
 from ...runner_bridge import (
     ExecBridgeConfig,
     RunningTasks,
+    _retire_review_cards,
     handle_message,
 )
 from ...runner_bridge import (
@@ -35,6 +36,7 @@ from ...transport import (
     Transport,
 )
 from ...transport_runtime import TransportRuntime
+from ...utils import antigravity_plan
 from ...utils.error_display import (
     ENGINE_UNAVAILABLE_NEXT_STEP,
     RUN_CWD_NEXT_STEP,
@@ -54,6 +56,7 @@ from ...utils.paths import (
     set_run_thread_id,
     set_run_trigger_source,
 )
+from .. import settings_barrier
 from ..approval_originator import message_sender
 from ..bridge import send_plain
 from ..engine_overrides import (
@@ -220,6 +223,19 @@ async def _send_runner_unavailable(
     )
 
 
+async def _carry_out_later(
+    rerun: Callable[[], Awaitable[None]], plan_id: str, transport: Transport
+) -> None:
+    """**Run anyway** on an approved plan: its approval ends with this run."""
+    unused: list[str] = []
+    try:
+        await rerun()
+    finally:
+        unused = antigravity_plan.run_over(plan_id)
+    retired = antigravity_plan.retire(unused, "closed")
+    await _retire_review_cards(transport, {RETIRED_CARDS_KEY: retired})
+
+
 async def _run_engine(
     *,
     exec_cfg: ExecBridgeConfig,
@@ -294,6 +310,11 @@ async def _run_engine(
                 run_options=run_options,
                 budget_bypass=True,
             )
+            if context is not None and context.approved_plan:
+                antigravity_plan.keep_for_retry(context.approved_plan)
+                rerun = partial(
+                    _carry_out_later, rerun, context.approved_plan, exec_cfg.transport
+                )
             await refuse_run(
                 exec_cfg.transport,
                 chat_id=chat_id,
@@ -563,6 +584,7 @@ class _TelegramCommandExecutor(CommandExecutor):
             else RenderedMessage(text=message)
         )
         reply_ref = self._reply_ref if reply_to is None else reply_to
+        settings_barrier.written()
         return await self._exec_cfg.transport.send(
             channel_id=self._chat_id,
             message=rendered,
@@ -583,6 +605,7 @@ class _TelegramCommandExecutor(CommandExecutor):
             if isinstance(message, RenderedMessage)
             else RenderedMessage(text=message)
         )
+        settings_barrier.written()
         return await self._exec_cfg.transport.edit(ref=ref, message=rendered)
 
     async def enqueue_resume(

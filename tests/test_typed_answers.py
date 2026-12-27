@@ -1036,9 +1036,10 @@ async def test_1818_arrival_decides_however_late_it_is_handled(
     assert len(held) == (0 if answers else 1)
     assert runner.calls == []
     if not answers:
-        # Never refused for ever: once it can have been read, it is taken.
-        tap_at = arrived - after_shown + 2.1
-        await _drive(_runner(), _typed("yes", 3, received_at=tap_at))
+        # Never refused for ever: once it can have been read, and 2 s after the
+        # refused one (#1865), it is taken.
+        read_at = max(arrived, arrived - after_shown) + 2.1
+        await _drive(_runner(), _typed("yes", 3, received_at=read_at))
         assert responder.asked == [open_now]
 
 
@@ -1066,7 +1067,7 @@ async def test_1818_the_rest_of_an_answer_never_answers_a_question_long_open(
         _typed("or mango", 2, received_at=now - 4.5),
     )
     assert responder.asked == [first] and _open(other)
-    await _drive(_runner(), _typed("yes", 3, received_at=now - 2.9))
+    await _drive(_runner(), _typed("yes", 3, received_at=now - 2.4))
     assert responder.asked == [first, other]
 
 
@@ -1102,7 +1103,7 @@ async def test_1818_an_answer_by_button_counts_from_the_tap(
     await AskQuestionCommand().handle(ctx)
     await _drive(_runner(), _typed("yes", 1, received_at=now - 2.5))
     assert responder.asked == [RID]
-    await _drive(_runner(), _typed("yes", 2, received_at=now - 1))
+    await _drive(_runner(), _typed("yes", 2, received_at=now - 0.4))
     assert responder.asked == [RID, RID2]
 
 
@@ -1129,10 +1130,13 @@ async def test_1818_a_question_not_on_the_screen_yet_takes_no_text(
     responder: _Responder,
 ) -> None:
     """Claude's question without options has no flow, only its request."""
+    import time
+
     _ask(responder, "Deploy")
     questions._ASK_QUESTION_FLOWS.clear()
     questions.note_question_asked(RID)
-    transport = await _drive(_runner(), _typed("or mango", 1))
+    early = time.monotonic() - 3
+    transport = await _drive(_runner(), _typed("or mango", 1, received_at=early))
     assert responder.asked == []
     assert any("That's a new question" in t for t in _texts(transport))
     questions._ASKED_AT[RID] -= 61  # its edit was lost: not refused for ever
@@ -1327,7 +1331,7 @@ async def test_1818_a_question_that_was_never_displayed_takes_no_text(
     assert any("That's a new question" in t for t in _texts(transport))
     # Once Telegram has taken it, it counts from there.
     _shown(6, RID, ago=0, question=1)
-    later = time.monotonic() + 2.1
+    later = now + 5 + 2.1  # and from the refused one (#1865)
     await _drive(_runner(), _typed("Tin", 3, received_at=later))
     assert flow.answers["Metal?"] == "Tin"
 
@@ -1580,6 +1584,148 @@ async def test_1818_a_question_behind_an_approval_can_be_answered(
         # The same 2 s as for a question with its buttons, from this edit on.
         await _drive(_runner(), _typed("gre", 1, received_at=at + 1, **message))
         assert responder.asked == []
-    later = time.monotonic() + 2.1
+    # 2 s after "gre", however quick that was.
+    later = max(time.monotonic(), (at or 0) + 1) + 2.1
     await _drive(_runner(), _typed("green", 2, received_at=later, **message))
     assert responder.asked == ([RID] if drawn == "whole" else [])
+
+
+@pytest.mark.parametrize("where", [{}, _TOPIC], ids=["chat", "topic"])
+@pytest.mark.parametrize("asks", ["options", "series", "no options"])
+@pytest.mark.parametrize("route", ["plain", "names the session"])
+async def test_1865_a_refused_message_restarts_the_hold(
+    responder: _Responder, route: str, asks: str, where: dict[str, Any]
+) -> None:
+    """Live: "larch" was refused 2 s after the question came up, and "or maple",
+    0.6 s later, answered it."""
+    import time
+
+    names = ("Tree", "Metal") if asks == "series" else ("Tree",)
+    flow = _ask(responder, *names, thread=where.get("thread_id"))
+    if asks == "no options":  # Claude's: no flow, only the request
+        questions._ASK_QUESTION_FLOWS.pop(RID)
+    now = time.monotonic()
+    _shown(5, RID, ago=20)
+    how = where | (_reply_to(SESSION) if route != "plain" else {})
+    runner = _runner()
+
+    def nothing_answered() -> None:
+        assert responder.asked == [] and flow.answers == {} and _open(RID)
+
+    transport = await _drive(
+        runner,
+        _typed("larch", 1, received_at=now - 18.1, **how),
+        _typed("or maple", 2, received_at=now - 17.5, **how),
+        _typed("no, oak", 3, received_at=now - 15.6, **how),
+        nothing_answered,
+        # Two seconds after the last refused one, it is an answer.
+        _typed("yes", 4, received_at=now - 13.5, **how),
+    )
+    assert sum("That's a new question" in t for t in _texts(transport)) == 3
+    assert runner.calls == []
+    if asks == "series":
+        assert flow.answers == {"Tree?": "yes"} and _open(RID)
+    else:
+        assert responder.asked == [RID]
+
+
+@pytest.mark.parametrize("how", ["card", "other"])
+async def test_1865_an_aimed_answer_does_not_wait_after_a_refusal(
+    responder: _Responder, how: str
+) -> None:
+    """A reply to the question's own card, or text after a tap on Other."""
+    import time
+
+    flow = _ask(responder, "Tree")
+    now = time.monotonic()
+    _shown(5, RID, ago=20)
+
+    def tap_other() -> None:
+        assert responder.asked == []
+        flow.awaiting_text = how == "other"
+
+    transport = await _drive(
+        _runner(),
+        _typed("larch", 1, received_at=now - 18.1),
+        tap_other,
+        _typed(
+            "maple",
+            2,
+            received_at=now - 17.5,
+            **(_reply(5, "❓ Tree?") if how == "card" else {}),
+        ),
+    )
+    assert sum("That's a new question" in t for t in _texts(transport)) == 1
+    assert responder.asked == [RID]
+
+
+def _finished(status: str, answer: str = "Saturn", part: int = 0) -> str:
+    """A finished run's message as the chat shows it, with no resume line."""
+    from untether.telegram.bridge import TelegramPresenter
+
+    tracker = ProgressTracker(engine="codex")
+    presenter = TelegramPresenter(message_overflow="split")
+    if status in ("done", "error"):
+        final = presenter.render_final(
+            tracker.snapshot(), elapsed_s=65, status=status, answer=answer
+        )
+    else:
+        final = presenter.render_progress(
+            tracker.snapshot(), elapsed_s=5, label=f"`{status}`"
+        )
+    return [final, *final.extra.get("followups", [])][part].text
+
+
+@pytest.mark.parametrize("other", [False, True], ids=["plain", "after-other"])
+@pytest.mark.parametrize("asked_before", [False, True])
+@pytest.mark.parametrize(
+    "replied",
+    [
+        _finished("done"),
+        _finished("done", "word\n\n" * 1500, part=1),
+        _finished("error"),
+        _finished("cancelled"),
+        _finished("stopped: time limit"),
+    ],
+    ids=["final", "second part", "error", "cancelled", "time limit"],
+)
+async def test_1868_a_reply_to_a_finished_message_is_a_new_prompt(
+    responder: _Responder, replied: str, asked_before: bool, other: bool
+) -> None:
+    """``show_resume_line = false``: Codex's answer is out, Claude is asking."""
+    flow = _ask(responder, "Gem")
+    flow.awaiting_text = other
+    _shown(5, RID, ago=60)
+    if asked_before:  # the finished run's card had a question of its own once
+        _on_card(6, RID2, for_s=90)
+        _close_card(6)
+    runner = _runner()
+
+    def hide(cfg: Any) -> None:
+        cfg.show_resume_line = False
+
+    prompt = _typed("Which planet did I say?", 1, **_reply(6, replied))
+    transport = await _drive(runner, prompt, setup=hide)
+    assert responder.asked == [] and flow.answers == {} and _open(RID)
+    assert not any("Answered" in t for t in _texts(transport))
+    (call,) = runner.calls
+    assert "Which planet did I say?" in call[0]
+
+
+@pytest.mark.parametrize(
+    "replied",
+    [
+        "working · codex · 5s",  # still going, but not known here
+        "done and dusted",
+        "error · build · 2 failures",
+        "done · tests · 5 of 7",
+        "Pick one, please",
+    ],
+)
+async def test_1868_a_reply_to_a_message_that_may_be_the_question_still_answers(
+    responder: _Responder, replied: str
+) -> None:
+    _ask(responder, "Gem")
+    _shown(5, RID, ago=60)
+    await _drive(_runner(), _typed("opal", 1, **_reply(6, replied)))
+    assert responder.asked == [RID]

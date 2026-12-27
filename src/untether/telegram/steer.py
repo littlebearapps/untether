@@ -23,13 +23,16 @@ from __future__ import annotations
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..arrival_mode import stricter_than_turn
 from ..live_sessions import session_owned_elsewhere, steer_backend
 from ..logging import get_logger
 from ..model import ResumeToken
 from ..transport import MessageRef, RenderedMessage, SendOptions
+from .approval_originator import MODE_CHANGED_TEXT, answer_refusal, mode_refusal
 from .followup_mode import FollowupMode, normalize_followup_mode, resolve_followup_mode
 
 if TYPE_CHECKING:
@@ -154,6 +157,7 @@ def _active_run_ref(
     *,
     engine: str,
     token: ResumeToken | None,
+    project: str | None = None,
 ) -> MessageRef | None:
     """The progress ref of the working run in this chat/topic that a message
     for ``token``'s session queues behind, if any (a live session idling
@@ -165,7 +169,8 @@ def _active_run_ref(
     never picks up another topic's run. ``None`` = the whole chat.
 
     #1177, #1821: a run of another engine or session holds nothing up. One
-    that hasn't reported its session yet may be this message's.
+    that hasn't reported its session yet may be this message's, unless it is in
+    another ``project`` than the message.
     """
     from ..runner_bridge import running_task_is_live_idle
 
@@ -185,6 +190,9 @@ def _active_run_ref(
             continue
         session = getattr(task, "resume", None)
         if session is not None and session != token:
+            continue
+        other = getattr(getattr(task, "context", None), "project", None)
+        if session is None and project and other and other != project:
             continue
         return ref
     return None
@@ -254,6 +262,9 @@ async def maybe_steer(
     thread_filter: ThreadFilter | None = None,
     queued_ahead: Callable[[ResumeToken], bool] | None = None,
     received_at: float | None = None,
+    sender_id: int | None = None,
+    may_answer: bool = True,
+    project: str | None = None,
 ) -> bool:
     """Steer ``prompt_text`` into the chat's live Claude session if the
     resolved follow-up mode says so. Returns True when it was written (the
@@ -267,7 +278,12 @@ async def maybe_steer(
     it, so (unless ``/steer`` asked for it explicitly) it queues behind.
 
     ``received_at`` (#1822): when the message arrived; one from before a plan
-    was approved never joins the approved turn."""
+    was approved never joins the approved turn.
+
+    ``sender_id`` (#1850): a steer that can answer the run's open question is
+    refused, and handled (True), when a tap or typed answer of theirs would be.
+    ``may_answer`` False (#1868): the message isn't meant for that question, so
+    only an explicit ``/steer`` goes in while it is open."""
     explicit = normalize_followup_mode(override)
     mode = explicit or await resolve_followup_mode(
         chat_id=chat_id,
@@ -320,12 +336,21 @@ async def maybe_steer(
     if session_id is not None and backend is not None:
         # Pending questions live in the engine-neutral registry (#960), not
         # in live-session state.
-        from ..interactive.questions import get_pending_ask_request
+        from ..interactive.questions import (
+            get_ask_question_flow_by_id,
+            open_ask_requests,
+        )
+        from ..runner_bridge import asking_session_is
 
-        if (
-            get_pending_ask_request(channel_id=chat_id, thread_filter=thread_filter)
-            is not None
-        ):
+        # #1850: another run's question holds nothing up here.
+        asked = partial(
+            open_ask_requests,
+            chat_id,
+            thread_filter,
+            partial(asking_session_is, session_id=session_id),
+        )
+        flows = map(get_ask_question_flow_by_id, asked())
+        if any(flow is None or flow.steer_uuid is None for flow in flows):
             # The CLI is blocked on the question; an answer, not a steer, is
             # what it needs. Plain text already answered it upstream.
             logger.info("steer.skipped", chat_id=chat_id, reason="ask_pending")
@@ -368,6 +393,24 @@ async def maybe_steer(
                 # session; the queue path refuses it (with Run anyway).
                 logger.info("steer.fallback", chat_id=chat_id, reason="budget")
                 return False
+            # After the awaits above: a question can open during them.
+            if explicit is None and not may_answer and asked():
+                logger.info("steer.skipped", chat_id=chat_id, reason="not_an_answer")
+                return False
+            open_now = asked()
+            for request_id in open_now:
+                refusal = answer_refusal(
+                    cfg, request_id, chat_id=chat_id, sender_id=sender_id
+                ) or mode_refusal(request_id, chat_id=chat_id, message_id=user_msg_id)
+                if refusal is not None:
+                    await _send(
+                        cfg,
+                        chat_id=chat_id,
+                        user_msg_id=user_msg_id,
+                        thread_id=thread_id,
+                        text=refusal,
+                    )
+                    return True
             from ..runner_bridge import (
                 register_followup_anchor,
                 settle_followup_anchor,
@@ -391,6 +434,30 @@ async def maybe_steer(
                 engine=backend.engine,
             )
             kwargs: dict[str, Any] = {"command_uuid": command_uuid}
+            blocked: str | None = None
+            if backend.engine == "codex":
+                kwargs["known_questions"] = open_now
+            if backend.engine == "codex" and open_now:
+                from ..interactive.registry import request_stopping
+                from .commands.ask_question import ANSWERS_NOT_SENT
+
+                def may_write() -> bool:
+                    # #1850: asked under the writer lock, as for the card's
+                    # answer: the checks above came earlier.
+                    nonlocal blocked
+                    if any(map(request_stopping, open_now)):
+                        blocked = ANSWERS_NOT_SENT
+                    elif mode := stricter_than_turn(
+                        chat_id,
+                        thread_id,
+                        backend.engine,
+                        live.spawn_options,
+                        user_msg_id,
+                    ):
+                        blocked = MODE_CHANGED_TEXT.format(mode)
+                    return blocked is None
+
+                kwargs["guard"] = may_write
             if has_options:
                 kwargs["run_options"] = options
             if run_cwd is not None:
@@ -430,6 +497,17 @@ async def maybe_steer(
                         else STEERED_ACK,
                     )
                 return True
+            if blocked is not None:
+                # Not queued: the turn waits for an answer, not a new prompt.
+                logger.info("steer.skipped", chat_id=chat_id, reason="answer_blocked")
+                await _send(
+                    cfg,
+                    chat_id=chat_id,
+                    user_msg_id=user_msg_id,
+                    thread_id=thread_id,
+                    text=blocked,
+                )
+                return True
             if outcome == "result_pending":
                 # #896: the session just went idle and its result hasn't been
                 # budget-checked yet — the queue path waits for that check
@@ -443,7 +521,12 @@ async def maybe_steer(
 
     assert reason is not None
     active = _active_run_ref(
-        running_tasks, chat_id, thread_filter, engine=target_engine, token=resume_token
+        running_tasks,
+        chat_id,
+        thread_filter,
+        engine=target_engine,
+        token=resume_token,
+        project=project,
     )
     if (
         reason == "no_live"

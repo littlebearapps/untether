@@ -6,7 +6,8 @@ prompt sent a second or two after ``/planmode auto`` used to run in the old
 mode. A settings command registers here synchronously, in update order, when
 it is dispatched (:func:`start_soon`); a prompt waits for every one still in
 flight in its chat that was sent before it (:func:`wait_before`, by Telegram
-message id, which only grows within a chat). A prompt sent before the command
+message id, which only grows within a chat). It lands with its writes, before
+its reply (:func:`written`). A prompt sent before the command
 never waits on it. The wait is bounded so a stuck command can't hold prompts.
 Its project is looked up again after that wait (#1804: ``/ctx set``). A typed
 settings command waits the same way before it runs (#1539), so a bare
@@ -21,6 +22,7 @@ from typing import Any, Protocol
 
 import anyio
 
+from .. import arrival_mode
 from ..logging import get_logger
 
 logger = get_logger(__name__)
@@ -43,13 +45,70 @@ SETTINGS_COMMANDS = frozenset(
         "verbose",
     }
 )
+# These decide whether the next message counts at all (#1875).
+LISTEN_COMMANDS = frozenset({"listen", "trigger"})
 WAIT_S = 15.0
+# The others don't change where, with what or how freely a prompt runs, so a
+# wait for one of these that runs out holds nothing up.
+_RUN_SETTINGS = frozenset({"agent", "config", "ctx", "model", "planmode", "reasoning"})
+# #1887: said instead of going on with the old settings.
+NOT_LANDED = (
+    "A settings command you sent before this is still being handled, so {}."
+    " Send it again in a moment."
+)
+NOT_HANDLED = NOT_LANDED.format("this message wasn't handled")
 
 _IN_FLIGHT: dict[int, dict[int, anyio.Event]] = {}
+# Those that wait behind a voice note and haven't been started.
+_ANNOUNCED: set[anyio.Event] = set()
+# Chat, message and command of each one in flight.
+_COMMANDS: dict[anyio.Event, tuple[int, int, str | None]] = {}
 
 
 class _TaskGroup(Protocol):
     def start_soon(self, func: Callable[..., Awaitable[Any]], *args: Any) -> None: ...
+
+
+def _landed(done: anyio.Event) -> None:
+    done.set()
+    chat_id, message_id, _ = _COMMANDS.pop(done, (0, 0, None))
+    chat = _IN_FLIGHT.get(chat_id)
+    if chat is not None and chat.get(message_id) is done:
+        del chat[message_id]
+        if not chat:
+            del _IN_FLIGHT[chat_id]
+
+
+def written() -> None:
+    """The settings command this task runs has done its writes, which come before
+    its first message: that can wait long for Telegram's send limit, and nothing
+    has to wait with it. Nothing for any other task."""
+    done = arrival_mode.SOURCE.get()
+    if isinstance(done, anyio.Event):
+        _landed(done)
+
+
+def _register(chat_id: int, message_id: int, command: str | None) -> anyio.Event:
+    done = _IN_FLIGHT.setdefault(chat_id, {})[message_id] = anyio.Event()
+    _COMMANDS[done] = (chat_id, message_id, command)
+    return done
+
+
+def announce(
+    chat_id: int, message_id: int, command: str | None = None
+) -> Callable[[], None]:
+    """Register a settings command that can't be started yet (it waits behind a
+    voice note, #1869). Call the result once the message has been routed: one
+    that wasn't started after all holds nothing."""
+    done = _register(chat_id, message_id, command)
+    _ANNOUNCED.add(done)
+
+    def routed() -> None:
+        if done in _ANNOUNCED:
+            _ANNOUNCED.discard(done)
+            _landed(done)
+
+    return routed
 
 
 def start_soon(
@@ -59,27 +118,27 @@ def start_soon(
     func: Callable[..., Awaitable[Any]],
     *args: Any,
     wait: bool = False,
+    command: str | None = None,
 ) -> None:
     """Start a settings command, registered before this returns.
 
     With *wait* (typed commands) it first waits for the chat's settings
     commands sent before it; never on itself or later ones (lower ids only).
     """
-    done = anyio.Event()
-    _IN_FLIGHT.setdefault(chat_id, {})[message_id] = done
+    done = _IN_FLIGHT.get(chat_id, {}).get(message_id)
+    if done is not None and done in _ANNOUNCED:
+        _ANNOUNCED.discard(done)
+    else:
+        done = _register(chat_id, message_id, command)
 
     async def _run() -> None:
+        arrival_mode.SOURCE.set(done)  # whose writes these are (#1869)
         try:
             if wait:
                 await wait_before(chat_id, message_id, waiter="command")
             await func(*args)
         finally:
-            done.set()
-            chat = _IN_FLIGHT.get(chat_id)
-            if chat is not None and chat.get(message_id) is done:
-                del chat[message_id]
-                if not chat:
-                    del _IN_FLIGHT[chat_id]
+            _landed(done)
 
     task_group.start_soon(_run)
 
@@ -87,7 +146,7 @@ def start_soon(
 class Guarded:
     """A task group whose ``start_soon`` goes through :func:`start_soon`."""
 
-    __slots__ = ("_chat_id", "_message_id", "_task_group", "_wait")
+    __slots__ = ("_chat_id", "_command", "_message_id", "_task_group", "_wait")
 
     def __init__(
         self,
@@ -96,11 +155,13 @@ class Guarded:
         message_id: int,
         *,
         wait: bool = False,
+        command: str | None = None,
     ) -> None:
         self._task_group = task_group
         self._chat_id = chat_id
         self._message_id = message_id
         self._wait = wait
+        self._command = command
 
     def start_soon(self, func: Callable[..., Awaitable[Any]], *args: Any) -> None:
         start_soon(
@@ -110,29 +171,51 @@ class Guarded:
             func,
             *args,
             wait=self._wait,
+            command=self._command,
         )
 
 
-def pending_before(chat_id: int, message_id: int) -> bool:
-    """Whether a settings command sent before *message_id* hasn't landed."""
-    return any(mid < message_id for mid in _IN_FLIGHT.get(chat_id, {}))
-
-
-async def wait_before(chat_id: int, message_id: int, *, waiter: str = "prompt") -> None:
-    """Wait for the chat's settings commands sent before *message_id*."""
-    pending = [
-        done for mid, done in _IN_FLIGHT.get(chat_id, {}).items() if mid < message_id
+def commands_before(
+    chat_id: int, message_id: int, *, listen: bool = False
+) -> list[anyio.Event]:
+    """The settings commands sent before *message_id* that haven't landed
+    (``listen``: only those that set the listen mode)."""
+    in_flight = _IN_FLIGHT.get(chat_id, {})
+    return [
+        done
+        for mid, done in in_flight.items()
+        if mid < message_id and (not listen or _COMMANDS[done][2] in LISTEN_COMMANDS)
     ]
+
+
+def pending_before(chat_id: int, message_id: int, *, listen: bool = False) -> bool:
+    return bool(commands_before(chat_id, message_id, listen=listen))
+
+
+async def wait_before(
+    chat_id: int, message_id: int, *, waiter: str = "prompt", listen: bool = False
+) -> bool:
+    """Wait for the chat's settings commands sent before *message_id*. False
+    when one that decides how a prompt runs hadn't landed after ``WAIT_S``."""
+    pending = commands_before(chat_id, message_id, listen=listen)
     if not pending:
-        return
+        return True
     started = anyio.current_time()
     with anyio.move_on_after(WAIT_S) as scope:
         for done in pending:
             await done.wait()
+    missing = [
+        command
+        for done in pending
+        if not done.is_set()
+        and (command := _COMMANDS[done][2] or "unknown") in _RUN_SETTINGS | {"unknown"}
+    ]
     logger.info(
         f"{waiter}.settings_wait",
         chat_id=chat_id,
         commands=len(pending),
         waited_s=round(anyio.current_time() - started, 2),
         timed_out=scope.cancelled_caught,
+        **({"missing": missing} if missing else {}),
     )
+    return not missing

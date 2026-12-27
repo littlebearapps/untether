@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 
 SESSION_ID = os.environ.get("FAKE_CLAUDE_SESSION_ID", "fake-live-session")
 WAKE_S = float(os.environ.get("FAKE_CLAUDE_WAKE_S", "0.3"))
@@ -37,6 +38,9 @@ RESULT_DELAY_S = float(os.environ.get("FAKE_CLAUDE_RESULT_DELAY_S", "0"))
 # follow-up turn skips ``init`` (as CLI 2.1.28x does), so the turn's first
 # frame is its answer — the tool-free shape whose header read ``0s``.
 FOLLOWUP_DELAY_S = float(os.environ.get("FAKE_CLAUDE_FOLLOWUP_DELAY_S", "0"))
+
+# #1867: how long a follow-up's turn works after its ``init``.
+FOLLOWUP_WORK_S = float(os.environ.get("FAKE_CLAUDE_FOLLOWUP_WORK_S", "0"))
 
 # #1732: how long a written follow-up is held before its turn starts (the
 # real CLI takes 1-2 s). It then runs even if stdin has closed meanwhile.
@@ -70,6 +74,9 @@ _emit_lock = threading.Lock()
 
 def emit(obj: dict) -> None:
     obj.setdefault("session_id", SESSION_ID)
+    if obj.get("type") == "result":  # CLI 2.1.358 (#1877)
+        now = datetime.now(UTC).isoformat(timespec="milliseconds")
+        obj.setdefault("written_at", now.replace("+00:00", "Z"))
     with _emit_lock:  # the stdin reader emits too (#383 acks)
         print(json.dumps(obj), flush=True)
 
@@ -464,8 +471,10 @@ def serve_followups() -> None:
             time.sleep(FOLLOWUP_DELAY_S)
         else:
             init()
+        time.sleep(FOLLOWUP_WORK_S)
         text(f"ECHO: {user_text(obj)}")
         result(f"ECHO: {user_text(obj)}")
+        log_stdin("answered")
     shutdown()
 
 
@@ -479,9 +488,34 @@ def _wait_for_sigint() -> None:
         sys.stdout.flush()
         os._exit(rc)
 
-    signal.signal(signal.SIGINT, _on_sigint)
+    signal.signal(signal.SIGINT, _on_sigint if rc >= 0 else signal.SIG_DFL)
     _maybe_ignore_sigint()
     time.sleep(60)
+    os._exit(0)
+
+
+def _finish_after_eof() -> None:
+    """#1877 (CLI 2.1.358): EOF stops no background work, agent or shell. It
+    runs to its end, then its wake turn runs with full tools (here: it writes
+    ``FAKE_CLAUDE_WAKE_FILE`` half a second in)."""
+    if _live_tasks:
+        time.sleep(WAKE_S)
+        for task_id in list(_live_tasks):
+            end_bg(task_id)
+    init()
+    text("waking")
+    time.sleep(0.5)
+    with open(os.environ["FAKE_CLAUDE_WAKE_FILE"], "w") as fh:
+        fh.write("x")
+    text("WOKE")
+    result("WOKE")
+    sys.exit(0)
+
+
+def _exit_on_sigint(*_: object) -> None:
+    # Between turns the real CLI stops its tasks and exits 0 (#829 G7). Every line
+    # is flushed as it's written; a flush here can meet one in progress, and that
+    # raises.
     os._exit(0)
 
 
@@ -490,7 +524,9 @@ def shutdown() -> None:
     # which keep working after EOF — only a SIGINT ends the process.
     if os.environ.get("FAKE_CLAUDE_EOF_MODE") == "until_sigint":
         _wait_for_sigint()
-    # Stdin closed: stop live background work, as the real CLI does (F3).
+    if os.environ.get("FAKE_CLAUDE_EOF_MODE") == "finish":
+        _finish_after_eof()
+    # Stdin closed: stop live background work, as CLI 2.1.283 did (F3).
     flush_withheld()  # #812: plain async hooks report at teardown
     kill_hooks()
     for task_id in list(_live_tasks):
@@ -514,13 +550,17 @@ _deferred: list[dict] = []
 def wait_idle_or_eof(seconds: float) -> dict | None | str:
     """Sleep while idle but notice EOF (the CLI would kill bg work). A user
     line arriving meanwhile is queued, as the real CLI queues it (F7) — it
-    runs as its own turn once the scripted wake is done."""
+    runs as its own turn once the scripted wake is done.
+    ``FAKE_CLAUDE_WORK_ENDS_FILE``: the work ends when that file is there."""
+    ends = os.environ.get("FAKE_CLAUDE_WORK_ENDS_FILE")
     deadline = time.monotonic() + seconds
     while True:
-        got = next_user(max(0.0, deadline - time.monotonic()))
+        got = next_user(0.02 if ends else max(0.0, deadline - time.monotonic()))
         if got is None:
             return None
         if got == "timeout":
+            if ends and not os.path.exists(ends):
+                continue
             return "timeout"
         _deferred.append(got)
 
@@ -2897,6 +2937,8 @@ def main() -> None:
     if fn is None:
         print(f"unknown scenario {scenario!r}", file=sys.stderr)
         sys.exit(2)
+    signal.signal(signal.SIGINT, _exit_on_sigint)
+    _maybe_ignore_sigint()
     threading.Thread(target=_reader, daemon=True).start()
     first = next_user(30.0)
     if not isinstance(first, dict):

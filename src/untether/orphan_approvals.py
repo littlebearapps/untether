@@ -468,8 +468,8 @@ class OrphanApprovalSurface:
         previous = entry.ref
         ref = await self._send_once(message, reply_to=anchor, replace=previous)
         if ref is None and anchor is not None:
-            # Review amendment 6: no ``allow_sending_without_reply`` — a
-            # deleted anchor fails the send, so retry once unanchored.
+            # Review amendment 6: retry once unanchored. A deleted anchor alone
+            # no longer fails the send (#1863).
             ref = await self._send_once(message, reply_to=None, replace=previous)
         if ref is None:
             if not entry.warned_send_failed:

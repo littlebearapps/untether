@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+import anyio
 import pytest
 
 import untether.runners.claude as claude_mod
@@ -630,3 +631,149 @@ def test_recently_resolved_ask_flow_returns_the_newest(
     # Past the TTL nothing is returned and the entries are pruned.
     clock[0] += questions.ANSWERED_ASK_FLOW_TTL_S + 1
     assert questions.recently_resolved_ask_flow(CHAT_A) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["claude", "codex", "antigravity"])
+async def test_1850_a_cancelled_runs_requests_take_no_answer(engine: str) -> None:
+    """From the /cancel on, though the engine hasn't withdrawn them yet; the
+    other run in the chat keeps its question."""
+    from untether.interactive import questions
+
+    calls: list[str] = []
+
+    class _Responder:
+        callback_prefix = "ia"
+
+        def __init__(self) -> None:
+            self.engine = engine
+
+        def is_alive(self, session_key: str) -> bool:
+            return True
+
+        async def respond(self, request_id: str, *_: Any) -> bool:
+            calls.append(request_id)
+            return True
+
+    stopping, working = anyio.Event(), anyio.Event()
+    try:
+        for rid, stop in (("r-stop", stopping), ("r-work", working)):
+            registry.register(rid, session_key=rid, responder=_Responder())
+            questions._PENDING_ASK_REQUESTS[rid] = (5, "Which?")
+            registry.bind_request_stop(rid, stop)
+        assert questions.open_ask_requests(5) == ["r-stop", "r-work"]
+        stopping.set()
+        assert questions.open_ask_requests(5) == ["r-work"]
+        for rid, status in (
+            ("r-stop", registry.ControlRequestStatus.CANCELLED),
+            ("r-work", registry.ControlRequestStatus.PENDING),
+        ):
+            sent = await registry.respond_to_control_request(
+                rid, True, action="approve"
+            )
+            assert sent.status is status
+        assert calls == ["r-work"]
+        # What a cancel reads to see that the turn waits for an answer.
+        assert questions.pending_control_requests_for_session("r-stop") > 0
+    finally:
+        for rid in ("r-stop", "r-work"):
+            registry.drop_session(rid)
+            registry._REQUEST_TO_STOP.pop(rid, None)
+
+
+@pytest.mark.anyio
+async def test_1850_a_claimed_tap_is_dropped_by_a_cancel() -> None:
+    """Approve reserves its claim, ``/cancel`` lands while the tap is being
+    acknowledged, then the tap's handler answers with the claim it holds."""
+    calls: list[str] = []
+
+    class _Responder:
+        engine = "codex"
+        callback_prefix = "ia"
+
+        def is_alive(self, session_key: str) -> bool:
+            return True
+
+        async def respond(self, request_id: str, *_: Any) -> bool:
+            calls.append(request_id)
+            return True
+
+    stop = anyio.Event()
+    try:
+        registry.register("r", session_key="s", responder=_Responder())
+        registry.bind_request_stop("r", stop)
+        claimed = registry.claim_control_request("r", action="approve", owner="tap")
+        assert claimed.status is registry.ControlRequestStatus.PENDING
+        stop.set()
+        sent = await registry.respond_to_control_request(
+            "r", True, action="approve", claim_owner="tap"
+        )
+        assert sent.status is registry.ControlRequestStatus.CANCELLED
+        assert not sent.sent and calls == []
+        assert registry._INFLIGHT_CONTROL_RESPONSES == {}
+    finally:
+        registry.drop_session("s")
+        registry._REQUEST_TO_STOP.pop("r", None)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancelled", [True, False])
+@pytest.mark.parametrize("engine", ["codex", "claude"])
+async def test_1850_a_cancel_stops_an_approval_waiting_for_the_writer(
+    engine: str, cancelled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tap's claim holds, another write is on its way to the engine, and
+    ``/cancel`` lands before the approval gets its turn."""
+    from untether.runners import codex_approvals
+    from untether.runners.codex_rpc import CodexRpcPeer
+
+    written: list[bytes] = []
+
+    class _Stdin:
+        async def send(self, data: bytes) -> None:
+            written.append(data)
+
+    stdin = _Stdin()
+    if engine == "codex":
+        peer = CodexRpcPeer(stdin.send)
+        peer.deferred[7] = codex_approvals.COMMAND_APPROVAL
+        run = codex_approvals.CodexApprovals("codex:s", peer)
+        run.pending["r"] = codex_approvals.Pending(
+            rpc_id=7,
+            method=codex_approvals.COMMAND_APPROVAL,
+            action_id="a",
+            label="ls",
+            decisions={"approve": {"decision": "accept"}},
+        )
+        monkeypatch.setitem(codex_approvals._RUNS, "codex:s", run)
+        key, responder, lock = "codex:s", codex_approvals.RESPONDER, peer._lock
+    else:
+        runner = claude_mod.ClaudeRunner(claude_cmd="claude")
+        monkeypatch.setitem(claude_mod._ACTIVE_RUNNERS, "s", (runner, 0.0))
+        monkeypatch.setitem(claude_mod._SESSION_STDIN, "s", stdin)
+        key, responder, lock = "s", None, claude_mod._stdin_lock(stdin)
+    stop, sent = anyio.Event(), []
+
+    async def approve() -> None:
+        sent.append(
+            await registry.respond_to_control_request("r", True, action="approve")
+        )
+
+    try:
+        registry.register("r", session_key=key, responder=responder, tool_name="Bash")
+        registry.bind_request_stop("r", stop)
+        async with anyio.create_task_group() as tg, lock:
+            tg.start_soon(approve)
+            await anyio.wait_all_tasks_blocked()
+            if cancelled:
+                stop.set()
+        assert len(written) == (0 if cancelled else 1)
+        assert sent[0].sent is not cancelled
+        status = registry.ControlRequestStatus
+        assert sent[0].status is (status.CANCELLED if cancelled else status.PENDING)
+        # A cancel still sees what the turn waits for.
+        assert ("r" in registry._REQUEST_TO_SESSION) is cancelled
+        assert registry._INFLIGHT_CONTROL_RESPONSES == {}
+    finally:
+        registry.drop_session(key)
+        registry._REQUEST_TO_STOP.pop("r", None)

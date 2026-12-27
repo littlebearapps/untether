@@ -94,6 +94,13 @@ def _isolated_codex_reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     from untether.runners import codex_app_server, codex_reads
 
     monkeypatch.setattr(codex_reads, "WARMUP_ENABLED", False)
+
+    async def trusted(_runner: object, _cwd: str) -> None:
+        """#1866: no read before a resume; ``test_codex_reads.py`` has them."""
+
+    monkeypatch.setattr(codex_reads, "folder_problem", trusted)
+    for store in ("_UNTRUSTED_THREADS", "_RESTRICTED_THREADS"):
+        monkeypatch.setattr(f"untether.runners.codex.{store}", {})
     # #964: build_runner sets the app-server steer flag; restore it per test.
     monkeypatch.setattr(codex_app_server, "APP_SERVER_ACTIVE", False)
     monkeypatch.setattr(codex_app_server, "SPAWN_EXTRA_ARGS", None)  # #1450
@@ -130,7 +137,9 @@ def _clear_cancel_dedup() -> None:
     Auto-clearing per-test keeps the tests independent. The dedup
     behaviour itself is exercised by ``tests/test_cancel_dedup.py``.
     """
+    from untether.arrival_mode import _AGED_OUT, _RECORDS, install_plan_auto_check
     from untether.interactive.questions import _ANSWERS, _ASKED_AT
+    from untether.runner_bridge import _FOLLOWUP_ANCHORS
     from untether.telegram.commands.cancel import _RECENT_CANCELS
     from untether.telegram.tap_guard import (
         _CARDS,
@@ -140,12 +149,16 @@ def _clear_cancel_dedup() -> None:
     )
 
     _RECENT_CANCELS.clear()
+    _FOLLOWUP_ANCHORS.clear()  # #1867
     _RECENT_TAPS.clear()  # #1738
     _CARDS.clear()
     _FIRST_SHOWN.clear()
     _NOTICES.clear()
     _ANSWERS.clear()
     _ASKED_AT.clear()
+    _RECORDS.clear()  # #1869
+    _AGED_OUT.clear()
+    install_plan_auto_check(None)  # #1874
     yield
     _RECENT_CANCELS.clear()
     _RECENT_TAPS.clear()  # #1738

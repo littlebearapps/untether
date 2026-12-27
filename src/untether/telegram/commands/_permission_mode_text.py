@@ -112,7 +112,9 @@ NO_OVERRIDE_TEXT = (
 # ``test_live_session_injection.py::
 # test_changed_chat_options_close_session_instead_of_injecting``).
 APPLY_TIMING_TEXT = (
-    "Until then, the current run and any background wake-ups keep the old mode."
+    "Until then, the current run and any background wake-ups keep the old mode,"
+    " but a mode stricter than plan-auto also stops a plan from being approved"
+    " by itself."
 )
 
 

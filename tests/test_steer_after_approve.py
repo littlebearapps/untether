@@ -175,16 +175,16 @@ async def test_a_message_sent_before_approve_never_joins_the_approved_turn(
         return SLIP
 
     monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
-    landing = anyio.Event()
 
     async def script():
         n = 1
+        landed = None
         if card == "outline":
             yield _tap("discuss", 1)
             await _wait(lambda: _pending(2))
             n = 2
         if way == "settings":  # an earlier settings command is still landing
-            settings_barrier._IN_FLIGHT[CHAT] = {19: landing}
+            landed = settings_barrier.announce(CHAT, 19, "planmode")
         for update in _updates(way):
             yield update
         yield _tap("approve", n)
@@ -193,7 +193,8 @@ async def test_a_message_sent_before_approve_never_joins_the_approved_turn(
             yield _msg("thanks", 21)
         approved.set()
         await anyio.sleep(0.05)
-        landing.set()
+        if landed is not None:
+            landed()
         await _wait(lambda: chat.read("own_turn.txt"))
 
     await chat.drive(script)

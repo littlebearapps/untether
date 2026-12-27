@@ -84,6 +84,9 @@ _BENIGN_BURST_WINDOW_S = 60.0  # ... within this many seconds
 _POLL_OUTAGE_ERROR_AFTER_S = 120.0
 
 
+TOPIC_NOT_MODIFIED = "TOPIC_NOT_MODIFIED"  # it has that name already
+
+
 def classify_benign_rejection(
     method: str, description: object, message_id: object
 ) -> str | None:
@@ -96,6 +99,8 @@ def classify_benign_rejection(
     """
     if not isinstance(description, str) or not description:
         return None
+    if method == "editForumTopic" and TOPIC_NOT_MODIFIED in description:
+        return "not_modified"
     if not (method.startswith("editMessage") or method == "deleteMessage"):
         return None
     if isinstance(message_id, bool) or not isinstance(message_id, int):
@@ -881,6 +886,9 @@ class HttpBotClient:
             params["disable_notification"] = disable_notification
         if reply_to_message_id is not None:
             params["reply_to_message_id"] = reply_to_message_id
+            # #1863: a deleted message is no reason to lose this one. Without the
+            # reply only message_thread_id keeps it in its topic.
+            params["allow_sending_without_reply"] = True
         if message_thread_id is not None:
             params["message_thread_id"] = message_thread_id
         if entities is not None:
@@ -913,6 +921,7 @@ class HttpBotClient:
             params["disable_notification"] = disable_notification
         if reply_to_message_id is not None:
             params["reply_to_message_id"] = reply_to_message_id
+            params["allow_sending_without_reply"] = True  # #1863
         if message_thread_id is not None:
             params["message_thread_id"] = message_thread_id
         if caption is not None:
@@ -1047,4 +1056,7 @@ class HttpBotClient:
                 "name": name,
             },
         )
-        return bool(result)
+        if result:
+            return True
+        error = self.pop_last_api_error("editForumTopic", chat_id, None)
+        return TOPIC_NOT_MODIFIED in (error or "")

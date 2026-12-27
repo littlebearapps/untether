@@ -6,7 +6,9 @@ lifecycle timers shrunk to fractions of a second.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import re
 import time
 from itertools import pairwise
 from pathlib import Path
@@ -15,6 +17,7 @@ from typing import Any
 
 import anyio
 import pytest
+import structlog
 
 from untether.model import CompletedEvent, TurnEvent
 from untether.runners import claude as claude_mod
@@ -47,6 +50,7 @@ _ENV = (
     "FAKE_CLAUDE_MARKER_FILE",
     "FAKE_CLAUDE_OUTPUT_FILE",
     "FAKE_CLAUDE_EOF_MODE",
+    "FAKE_CLAUDE_WAKE_FILE",  # #1877
     "FAKE_CLAUDE_SIGINT_RC",
     # #684
     "FAKE_CLAUDE_STDIN_LOG",
@@ -1369,8 +1373,8 @@ async def test_829_b2_max_hold_close_stopped_by_sigint_is_not_quarantined(
 async def test_829_b2_cancel_close_stopped_by_sigint_is_not_quarantined(
     monkeypatch: pytest.MonkeyPatch, quarantine: QuarantineStore
 ) -> None:
-    """/cancel of an idle session over a running agent keeps the plain grace
-    (it must fit /cancel's 20 s wait) and still stops cleanly."""
+    """/cancel of an idle session over a running agent gives it no grace
+    (#1877) and still stops cleanly."""
     from structlog.testing import capture_logs
 
     _settings(monkeypatch)
@@ -1386,14 +1390,157 @@ async def test_829_b2_cancel_close_stopped_by_sigint_is_not_quarantined(
         runner, _ = await _run("bg_agent_silent", on_event=cancel)
     assert _engine_state(runner).live_close_reason == "cancel"
     assert not quarantine.is_quarantined("claude", SID)
-    expired = _events(logs, "claude.live_session.close_grace_expired")
-    assert (
-        len(expired) == 1 and expired[0]["grace_s"] == _TIMINGS["_live_close_grace_s"]
-    )
+    assert not _events(logs, "claude.live_session.close_grace_expired")
     sigint = _events(logs, "claude.live_session.exited_after_sigint")
     assert sigint and sigint[0]["stopped_clean"] is True
     assert [k for k, _ in notices] == ["closing", "closed"]
     assert notices[1][1]["quarantined"] is False
+
+
+async def _close_over_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str, reason: str
+) -> tuple[list[Any], bool, float, list[tuple[str, dict]], list[dict]]:
+    """Close a session as *reason* right after its first answer, on a CLI whose
+    background work ends 0.4 s later, inside the grace, and starts a turn. The
+    turns seen, whether that turn wrote its file, how long the process lived on,
+    the notices and the log."""
+    from structlog.testing import capture_logs
+
+    _settings(monkeypatch)
+    wake_file = tmp_path / "wake.txt"
+    _progress_env(eof_mode="finish", wake_file=wake_file)
+    notices: list[tuple[str, dict]] = []
+    closed_at = 0.0
+
+    async def close(evt: Any) -> None:
+        nonlocal closed_at
+        if isinstance(evt, CompletedEvent):
+            add_live_session_listener(SID, lambda kind, p: notices.append((kind, p)))
+            await anyio.sleep(0.2)  # the lifecycle watches it by now
+            closed_at = time.monotonic()
+            assert await close_live_session(SID, reason, notice=True)
+
+    # A slow poll: the stop doesn't wait for it.
+    timings = {"_live_close_grace_s": 5.0, "_live_poll_s": 0.1}
+    with capture_logs() as logs:
+        _, events = await _run(scenario, on_event=close, wake_s=0.4, timings=timings)
+    lived = time.monotonic() - closed_at
+    turns = [e for e in events if isinstance(e, TurnEvent)]
+    return turns, wake_file.exists(), lived, notices, logs
+
+
+@pytest.mark.parametrize("scenario", ["bg_agent_silent", "bg_bash_wake"])
+@pytest.mark.parametrize(
+    "reason", ["cancel", "options_changed", "budget_stop", "max_elapsed"]
+)
+async def test_1877_nothing_runs_on_after_a_stop(
+    monkeypatch: pytest.MonkeyPatch,
+    quarantine: QuarantineStore,
+    tmp_path: Path,
+    scenario: str,
+    reason: str,
+) -> None:
+    """The work went on for up to 15 s, and Claude's next turn wrote files."""
+    swept: list[str] = []
+    capture = claude_mod._capture_orphan_descendants
+
+    def note(state: Any, *, source: str, pid: int | None = None) -> None:
+        swept.append(source)
+        capture(state, source=source, pid=pid)
+
+    monkeypatch.setattr(claude_mod, "_capture_orphan_descendants", note)
+    turns, wrote, lived, notices, logs = await _close_over_work(
+        monkeypatch, tmp_path, scenario, reason
+    )
+    assert turns == [] and not wrote
+    assert lived < 0.8
+    assert "close" in swept  # what Claude leaves behind is known before it goes
+    assert [kind for kind, _ in notices] == ["closing", "closed"]
+    assert notices[1][1]["quarantined"] is False
+    assert not quarantine.is_quarantined("claude", SID)
+    (sigint,) = _events(logs, "claude.live_session.exited_after_sigint")
+    assert sigint["stopped_clean"] is True
+
+
+async def test_1877_other_closes_keep_the_grace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    turns, wrote, _, _, logs = await _close_over_work(
+        monkeypatch, tmp_path, "bg_agent_silent", "max_hold"
+    )
+    assert wrote and [t.phase for t in turns] == ["started", "completed"]
+    assert not _events(logs, "claude.live_session.exited_after_sigint")
+
+
+async def test_1877_a_turn_that_opens_after_the_stop_is_cut_off(
+    monkeypatch: pytest.MonkeyPatch, quarantine: QuarantineStore, tmp_path: Path
+) -> None:
+    """The task had just ended when /cancel came, so nothing was live."""
+    turns, wrote, _, _, logs = await _close_over_work(
+        monkeypatch, tmp_path, "followup", "cancel"
+    )
+    assert turns == [] and not wrote
+    (stop,) = _events(logs, "claude.live_session.stopping_now")
+    assert stop["turn_open"] is True and stop["live_tasks"] == 0
+    assert not quarantine.is_quarantined("claude", SID)
+
+
+async def test_1877_a_late_turn_that_ends_well_is_not_delivered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Claude ignored the interrupt long enough to finish its turn."""
+    monkeypatch.setitem(_TIMINGS, "_live_close_sigint_grace_s", 3.0)
+    _progress_env(ignore_sigint=1)
+    turns, wrote, _, _, logs = await _close_over_work(
+        monkeypatch, tmp_path, "bg_agent_silent", "cancel"
+    )
+    assert wrote  # nothing could stop it, but it isn't an answer any more
+    assert turns == []
+    assert _events(logs, "claude.live_session.exited_after_sigint")
+
+
+async def test_1877_an_answer_that_was_ready_before_the_stop_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wake turn ended while the first answer was being sent, so Untether
+    hadn't read it yet when /cancel came."""
+    _settings(monkeypatch)
+
+    async def slow_send_then_cancel(evt: Any) -> None:
+        if isinstance(evt, CompletedEvent):
+            await anyio.sleep(0.8)
+            assert await close_live_session(SID, "cancel")
+
+    _, events = await _run("bg_bash_wake", on_event=slow_send_then_cancel, wake_s=0.1)
+    turns = [e for e in events if isinstance(e, TurnEvent)]
+    assert [t.phase for t in turns] == ["started", "completed"]
+    assert turns[1].answer == "GOT: BG-FINISHED"
+
+
+@pytest.mark.parametrize("written_at", [None, 5, "soon", "2026-12-27T09:33:06.994Z"])
+def test_1877_only_a_result_written_before_the_close_counts(written_at: Any) -> None:
+    for closed_at, kept in ((1_798_363_987.0, True), (1_798_363_986.0, False)):
+        state = ClaudeStreamState()
+        done = TurnEvent(engine="claude", phase="completed", turn=2, ok=True)
+        out = claude_mod._without_late_turn(
+            state, [done], closed_at=closed_at, written_at=written_at
+        )
+        assert out == (
+            [done] if kept and written_at == "2026-12-27T09:33:06.994Z" else []
+        )
+
+
+@pytest.mark.parametrize(
+    ("closed_at", "before"),
+    [(0.9931, False), (0.9942, False), (0.9948, False), (0.9951, True)],
+)
+def test_1877_the_same_millisecond_is_not_before_the_close(
+    closed_at: float, before: bool
+) -> None:
+    """Closed at .9942, and Claude's .9948 reads ".994"."""
+    written_at = "2026-12-27T09:33:06.994Z"
+    second = 1_798_363_986
+    assert claude_mod._written_before(written_at, second + closed_at) is before
 
 
 async def test_829_b2_nonzero_exit_on_sigint_still_quarantines(
@@ -1411,6 +1558,25 @@ async def test_829_b2_nonzero_exit_on_sigint_still_quarantines(
     assert sigint[0]["stopped_clean"] is False and sigint[0]["quarantined"] is True
     closed, _ = clock.first("closed")
     assert closed["quarantined"] is True
+
+
+@pytest.mark.parametrize("rc", [130, -2])
+async def test_829_b2_a_death_by_our_own_sigint_is_a_clean_stop(
+    monkeypatch: pytest.MonkeyPatch, quarantine: QuarantineStore, rc: int
+) -> None:
+    from structlog.testing import capture_logs
+
+    _settings(monkeypatch, post_result_bg_max_hold=0.5)
+    _progress_env(eof_mode="until_sigint", sigint_rc=rc)
+    clock = _CloseClock()
+    with capture_logs() as logs:
+        runner, _ = await _run("bg_agent_silent", on_event=clock.on_event)
+    assert runner.current_stream.proc_returncode == rc
+    assert not quarantine.is_quarantined("claude", SID)
+    (sigint,) = _events(logs, "claude.live_session.exited_after_sigint")
+    assert sigint["stopped_clean"] is True
+    closed, _ = clock.first("closed")
+    assert closed["quarantined"] is False
 
 
 async def test_887_abs_cap_close_of_an_idle_turn_stopped_by_sigint_is_not_quarantined(
@@ -2479,6 +2645,145 @@ async def test_1275_continue_closes_the_idle_live_session_it_resumes(
             assert claude_mod._LIVE_SESSIONS[SID].state is not a_state
             await close_live_session(SID, "cancel")
     assert not quarantine.is_quarantined("claude", SID)
+
+
+def _transcripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path, *oldest_first: str
+) -> None:
+    """Claude's own session files for *folder*."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "config"))
+    slug = re.sub(r"[^a-zA-Z0-9]", "-", str(folder.resolve()))
+    files = tmp_path / "config" / "projects" / slug
+    files.mkdir(parents=True)
+    for age, sid in enumerate(reversed(oldest_first)):
+        (files / f"{sid}.jsonl").touch()
+        os.utime(files / f"{sid}.jsonl", (1000 - age, 1000 - age))
+
+
+async def _live_elsewhere_then_continue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, Any, list[Any]]:
+    """A live session whose process runs in project_b (the conversation was
+    started in project_a), then ``/continue`` in project_a. Returns the first
+    process's live session, the one registered after it, and the events."""
+    from untether.model import ResumeToken
+
+    _settings(monkeypatch, post_result_limbo_grace=30.0)
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "followup")
+    runner = _LiveRunner(claude_cmd=str(FAKE_CLI), permission_mode="bypassPermissions")
+    for name, value in _TIMINGS.items():
+        setattr(runner, name, value)
+    first_done = anyio.Event()
+    events: list[Any] = []
+
+    async def first() -> None:
+        with _in(tmp_path / "project_b"):
+            async for evt in runner.run("hello", None):
+                if isinstance(evt, CompletedEvent):
+                    first_done.set()
+
+    async def then() -> None:
+        token = ResumeToken(engine="claude", value="", is_continue=True)
+        with _in(tmp_path / "project_a"):
+            async for evt in runner.run("again", token):
+                events.append(evt)  # noqa: PERF401 — read while it runs
+
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(first)
+            await first_done.wait()
+            old = claude_mod._LIVE_SESSIONS[SID]
+            tg.start_soon(then)
+            with anyio.fail_after(8):
+                while not any(isinstance(e, CompletedEvent) for e in events):
+                    await anyio.sleep(0.05)
+            now = claude_mod._LIVE_SESSIONS.get(SID)
+            await close_live_session(SID, "cancel")
+    return old, now, events
+
+
+@contextlib.contextmanager
+def _in(folder: Path):
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    folder.mkdir(exist_ok=True)
+    token = set_run_base_dir(folder)
+    try:
+        yield
+    finally:
+        reset_run_base_dir(token)
+
+
+async def test_1884_continue_closes_the_conversation_open_in_another_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quarantine: QuarantineStore
+) -> None:
+    """A, /ctx set B, back to A within a minute, /continue: it hung."""
+    _transcripts(tmp_path, monkeypatch, tmp_path / "project_a", "older", SID)
+    old, now, events = await _live_elsewhere_then_continue(tmp_path, monkeypatch)
+    assert old.state.spawn_cwd == tmp_path / "project_b"
+    assert old.state.live_close_reason == "continue"
+    (done,) = [e for e in events if isinstance(e, CompletedEvent)]
+    assert done.ok and now is not None and now is not old
+    assert not quarantine.is_quarantined("claude", SID)
+
+
+async def test_1884_a_clash_nobody_foresaw_ends_the_new_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No transcript found: the first event names a session we still hold."""
+    _transcripts(tmp_path, monkeypatch, tmp_path / "project_a")
+    with structlog.testing.capture_logs() as logs:
+        old, now, events = await _live_elsewhere_then_continue(tmp_path, monkeypatch)
+    (done,) = events  # not even a started event
+    assert done.ok is False and done.error == claude_mod.CONTINUE_BUSY_TEXT
+    assert now is old and old.state.live_close_reason == "cancel"  # ours, below
+    names = [e["event"] for e in logs]
+    assert names.count("claude.live_session.continue_clash") == 1
+    assert "claude_runner.session_cleanup_skipped" not in names
+
+
+async def test_1884_continue_refuses_while_that_conversation_is_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _transcripts(tmp_path, monkeypatch, tmp_path / "here", "older", "busy")
+    state = ClaudeStreamState()  # no completed turn yet
+    state.spawn_cwd = Path("/elsewhere")
+    monkeypatch.setitem(
+        claude_mod._LIVE_SESSIONS,
+        "busy",
+        LiveSession(session_id="busy", state=state, stdin=None),
+    )
+    with anyio.fail_after(3):
+        busy = await claude_mod._release_live_sessions_for_continue(tmp_path / "here")
+    assert busy == ["busy"]
+
+
+async def test_1884_another_chats_older_conversation_stays_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the newest conversation of the folder is the one /continue takes."""
+    _transcripts(tmp_path, monkeypatch, tmp_path / "here", "other", "newest")
+    state = ClaudeStreamState()
+    state.spawn_cwd = Path("/elsewhere")
+    state.completed_turns = 1
+    monkeypatch.setitem(
+        claude_mod._LIVE_SESSIONS,
+        "other",
+        LiveSession(session_id="other", state=state, stdin=None),
+    )
+    closed: list[str] = []
+
+    async def fake_close(sid: str, reason: str, **_: Any) -> bool:
+        closed.append(sid)
+        return True
+
+    monkeypatch.setattr(claude_mod, "close_live_session", fake_close)
+    with anyio.fail_after(3):
+        assert (
+            await claude_mod._release_live_sessions_for_continue(tmp_path / "here")
+            == []
+        )
+    assert closed == []
 
 
 async def test_1275_continue_ignores_live_sessions_in_other_dirs(

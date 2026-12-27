@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -208,6 +209,50 @@ async def test_followup_during_first_start_waits_and_resumes_same_conversation(
     assert await store.get_session_resume(CHAT, None, engine) == ResumeToken(
         engine=engine, value="conv-1"
     )
+
+
+async def test_1887_continue_waits_for_the_first_start_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It ran beside the new session, on whatever conversation was the latest."""
+    known: list[bool] = []
+    run = StartGatedRunner.run
+
+    def noted(self: StartGatedRunner, prompt: str, resume: ResumeToken | None) -> Any:
+        known.append(self.gate.is_set())
+        return run(self, prompt, resume)
+
+    monkeypatch.setattr(StartGatedRunner, "run", noted)
+    from untether.telegram import first_start
+
+    messages = (_msg("first", 10), _msg("/continue go", 11))
+    runner, _, _ = await _drive(
+        tmp_path,
+        engine="claude",
+        messages=messages,
+        before_stop=partial(
+            _wait_for, lambda: any(s.waiting for s in first_start._PENDING.values())
+        ),
+    )
+    assert [_tail(prompt) for prompt, _ in runner.calls] == ["first", "go"]
+    token = runner.calls[1][1]
+    assert token is not None and token.is_continue  # as asked for
+    assert known == [False, True]
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/new"])
+async def test_1887_a_continue_waiting_for_the_first_start_is_dropped(
+    tmp_path: Path, command: str
+) -> None:
+    runner, _, transport = await _drive(
+        tmp_path,
+        engine="claude",
+        messages=(_msg("first", 10), _msg("/continue go", 11)),
+        stop=_msg(command, 12),
+    )
+    assert len(runner.calls) == 1
+    (dropped,) = _dropped_notices(transport)
+    assert dropped["options"].reply_to.message_id == 11
 
 
 @pytest.mark.parametrize("mode", ["steer", "queue"])
@@ -566,7 +611,7 @@ async def test_arrival_order_line_hands_the_turn_on_in_order() -> None:
     arrival_order.done(a)  # idempotent
     with anyio.fail_after(1):
         await arrival_order.wait_turn(c)
-    await arrival_order.wait_turn(None)  # unordered (/continue): no wait
+    await arrival_order.wait_turn(None)  # unordered: no wait
     arrival_order.done(None)
     arrival_order.done(c)
     arrival_order.done(other)

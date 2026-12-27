@@ -26,6 +26,7 @@ from .registry import (
     _REQUEST_TO_THREAD,
     Decision,
     answer_control_request,
+    request_stopping,
 )
 
 # A1: Pending AskUserQuestion requests: request_id -> (channel_id, question text)
@@ -49,6 +50,10 @@ class AskQuestionState:
     # When the current question was asked, not when it was on the screen: only
     # Telegram's answer says that (``tap_guard.first_shown``).
     asked_at: float = field(default_factory=time.monotonic)
+    # #1850: the engine isn't blocked on it: any message steered into its turn
+    # can be the answer (Codex's async question tool). The id the answer from
+    # the card is steered with, so it can be reported if it's never read (#1876).
+    steer_uuid: str | None = None
 
 
 # Active AskUserQuestion flows: request_id -> AskQuestionState
@@ -258,7 +263,7 @@ def open_ask_requests(
     request_filter: Callable[[str], bool] | None = None,
 ) -> list[str]:
     """Requests with a question open here, oldest first (scoped as in
-    :func:`get_pending_ask_request`)."""
+    :func:`get_pending_ask_request`); not those of a run being cancelled."""
     asked = {rid: channel for rid, (channel, _) in _PENDING_ASK_REQUESTS.items()}
     for flow in _ASK_QUESTION_FLOWS.values():
         asked.setdefault(flow.request_id, flow.channel_id)
@@ -266,6 +271,7 @@ def open_ask_requests(
         rid
         for rid, channel in asked.items()
         if channel == channel_id
+        and not request_stopping(rid)
         and _in_thread(rid, thread_filter)
         and (request_filter is None or request_filter(rid))
     ]
@@ -440,13 +446,16 @@ def await_typed_answer(flow: AskQuestionState, sender_id: int | None) -> None:
 
 # #1818: (when, channel, thread, request id) of the latest answers, each
 # question of a series too, so text typed right after one isn't taken for
-# another question. "When" is when it arrived, not when it was handled.
+# another question. A message refused because its question is new counts as well
+# (#1865). "When" is when it arrived, not when it was handled.
 _ANSWERS: deque[tuple[float, int, int | None, str]] = deque(maxlen=32)
 
 
 def note_answer(request_id: str, at: float | None = None) -> None:
     """*request_id*'s current question is being answered. ``at``: when the
     answer arrived. Nothing for a request that asks no question."""
+    if request_stopping(request_id):
+        return
     flow = _ASK_QUESTION_FLOWS.get(request_id)
     pending = _PENDING_ASK_REQUESTS.get(request_id)
     channel = flow.channel_id if flow is not None else pending and pending[0]
@@ -461,14 +470,17 @@ def just_answered(
     within_s: float,
     channel_id: int,
     thread_filter: Callable[[int | None], bool] | None = None,
+    request_filter: Callable[[str], bool] | None = None,
 ) -> bool:
     """A message that *arrived* so soon after an answer in this chat or topic
-    is most likely the rest of it, not the answer to a question still open."""
+    is most likely the rest of it, not the answer to a question still open.
+    ``request_filter``: only the answers to these requests count."""
     return any(
         channel == channel_id
         and (thread_filter is None or thread_filter(thread))
+        and (request_filter is None or request_filter(request))
         and arrived - at < within_s
-        for at, channel, thread, _request in _ANSWERS
+        for at, channel, thread, request in _ANSWERS
     )
 
 

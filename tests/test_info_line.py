@@ -508,6 +508,43 @@ async def test_shown_routing_is_unchanged(
     assert any("unknown project" in c["message"].text for c in transport.send_calls)
 
 
+@pytest.mark.parametrize(
+    ("answer", "folder"),
+    [
+        ("ANSWER", "other"),
+        ("name: demo\ndir: dist", "other"),  # the answer's own line
+        ("🏷 dir: mine | gpt\n\nThat was the card.", "other"),  # a quoted card
+        ("Set this:\nctx: mine\n\nThen restart.", "other"),  # an old one, quoted
+        ("Set this:\nctx: mine\n✅ Then restart.", "other"),
+        ("Set this:\nctx: mine\n⚠️ Costs 5 dollars", "other"),
+        ("Set this:\nctx: mine\n🔢 2 more steps", "other"),
+        ("Set this:\nctx: mine\n💰 $5.00 is what it costs", "other"),
+        (
+            "ANSWER\n\n`ctx: mine`\n💰 $0.10 · 3 turns · 1m 5s API · 1.2k in / 300 out\n⚡ 5h: 45% (2h 15m) | 7d: 30% (4d 3h)",
+            "mine",
+        ),
+        ("ANSWER\n\n`ctx: mine`\n💰 $0.10 · 3 turns", "mine"),  # an old footer
+        ("ANSWER\n\n🏷 dir: mine | gpt", "mine"),  # sent with the line shown
+        ("ANSWER\n\n🏷 gpt · workspace\n💰 $0.10", "mine"),  # with no project
+    ],
+)
+@pytest.mark.parametrize("override", [None, SHOWN])
+async def test_1870_a_line_shown_again_does_not_lose_the_project(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    answer: str,
+    folder: str,
+    override: EngineOverrides | None,
+) -> None:
+    """The answer from ``other`` was sent while the 🏷 line was hidden."""
+    _footer(monkeypatch, show_info_line=override is None)
+    runner, _ = await _reply_to_answer(
+        tmp_path, f"{answer}\n\n{RESUME_LINE}", first="/other hi", chat=override
+    )
+    assert runner.folders == [tmp_path / "other", tmp_path / folder]
+    assert runner.calls[1][1] == ResumeToken(engine="codex", value="session-1")
+
+
 @pytest.mark.parametrize("shown", [True, False])
 async def test_1828_reply_to_a_part_that_quotes_a_whole_footer(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shown: bool
@@ -526,8 +563,8 @@ async def test_1828_reply_to_a_part_that_quotes_a_whole_footer(
     ("text", "refused"),
     [
         (f"done\n\n`ctx: removed`\n\n{RESUME_LINE}", True),  # our old footer
-        (f"done\n\nctx: removed\n🔢 9k in\n\n{RESUME_LINE}", True),
-        ("ctx: removed\n🔢 9k in", False),
+        (f"done\n\nctx: removed\n💰 $0.10 · 3 turns\n\n{RESUME_LINE}", True),
+        ("ctx: removed\n💰 $0.10 · 3 turns", False),
         (f"ctx: removed\n\nthe answer\n\n{RESUME_LINE}", False),
         (f"dir: removed\n\n{RESUME_LINE}", False),
     ],

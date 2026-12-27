@@ -425,6 +425,25 @@ def _events(logs: list[dict], name: str) -> list[dict]:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("description", "done"),
+    [("Bad Request: TOPIC_NOT_MODIFIED", True), ("Bad Request: no rights", False)],
+)
+async def test_1891_a_topic_that_has_the_name_already_is_no_error(
+    description: str, done: bool
+) -> None:
+    from structlog.testing import capture_logs
+
+    api, http = _api_400(description)
+    try:
+        with capture_logs() as logs:
+            assert await api.edit_forum_topic(123, 7, "untether") is done
+    finally:
+        await http.aclose()
+    assert bool(_events(logs, "telegram.http_error")) is not done
+
+
+@pytest.mark.anyio
 async def test_746_http_400_non_positive_message_id_stays_error() -> None:
     from structlog.testing import capture_logs
 
