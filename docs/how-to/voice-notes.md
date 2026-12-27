@@ -11,8 +11,17 @@ Give your agent tasks hands-free, while walking or away from a keyboard. There a
 
 If your Telegram app has its own dictation, speak and send the result **as text**. For Untether it's an ordinary message, so it works with `voice_transcription` off and without an API key ([#1892](https://github.com/littlebearapps/untether/issues/1892)). Your phone's or computer's keyboard dictation works the same way.
 
+In Telegram on an iPhone:
+
+1. In Telegram's settings, open **Transcription**, turn on **Live Text While Recording** and download your language.
+2. Record a voice message as usual. The words appear while you talk.
+3. **Tap the words.** They move into the message box, where you can edit them.
+4. Send them like any typed message.
+
+The big send button still sends the recording. You've sent text if the message has no play button.
+
 !!! note "A voice note always needs a provider"
-    Also when the app shows a live transcript while you record: what arrives is only the audio, and a bot can't ask Telegram to transcribe it.
+    Also when the app shows the words while you record: if you send the recording, only the audio arrives, and a bot can't ask Telegram to transcribe it.
 
 ## Voice notes: enable transcription
 
