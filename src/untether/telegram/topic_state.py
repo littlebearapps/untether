@@ -243,6 +243,15 @@ class TopicStateStore(JsonStateStore[_TopicState]):
             override = thread.engine_overrides.get(engine_key)
             return normalize_overrides(override)
 
+    def peek_engine_override(
+        self, chat_id: int, thread_id: int, engine: str
+    ) -> EngineOverrides | None:
+        """From memory, as ``ChatPrefsStore.peek_engine_override``."""
+        thread = self._get_thread_locked(chat_id, thread_id)
+        if thread is None:
+            return None
+        return normalize_overrides(thread.engine_overrides.get(engine))
+
     async def set_default_engine(
         self, chat_id: int, thread_id: int, engine: str | None
     ) -> None:

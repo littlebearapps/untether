@@ -179,6 +179,55 @@ VALID_PERMISSION_MODES_BY_ENGINE: dict[str, frozenset[str]] = {
 }
 
 
+# #1869: how much a mode lets a run do without asking, strictest first. Modes on
+# one rung differ in kind, not in strictness; one left out (Claude's ``dontAsk``)
+# can't be ranked. ``plan-auto`` approves its own plan, so it ranks by what it
+# does after that.
+PERMISSION_MODE_STRICTNESS: dict[str, tuple[frozenset[str], ...]] = {
+    "claude": (
+        frozenset({"plan"}),
+        frozenset({"default", "manual"}),
+        frozenset({"acceptEdits"}),
+        frozenset({CLAUDE_PLAN_AUTO_MODE}),
+        frozenset({"auto"}),
+        frozenset({"bypassPermissions"}),
+    ),
+    "codex": (
+        frozenset({"safe"}),
+        frozenset({"plan"}),
+        frozenset({"ask-writes"}),
+        frozenset({"plan-auto"}),
+        frozenset({"ask"}),
+        frozenset({"review"}),
+        frozenset({"auto"}),
+    ),
+    "antigravity": (
+        frozenset({"plan"}),
+        frozenset({"workspace", "ask"}),
+        frozenset({"full"}),
+    ),
+}
+
+
+def held_mode(
+    engine: str, arrival: str | None, current: str | None, default: str | None
+) -> str | None:
+    """#1869: the mode for a message sent in *arrival* that starts while
+    *current* is set: *current* if that is stricter, else *arrival*, also when
+    the two can't be ranked. None is no override: *default*, the engine's own."""
+    was, now = arrival or default, current or default
+    if was == now:
+        return current
+    rungs = PERMISSION_MODE_STRICTNESS.get(engine, ())
+    rank = {mode: n for n, rung in enumerate(rungs) for mode in rung}
+    # The strictest rung is stricter than an unranked mode too.
+    unranked = len(rungs) if 0 in (rank.get(was or ""), rank.get(now or "")) else None
+    before, after = rank.get(was or "", unranked), rank.get(now or "", unranked)
+    if before is None or after is None or after >= before:
+        return arrival
+    return current
+
+
 def claude_cli_permission_mode(mode: str | None) -> str | None:
     """Map an Untether permission mode onto the value the CLI accepts.
 

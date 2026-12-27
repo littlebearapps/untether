@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import anyio
 
+from . import arrival_mode
 from .antigravity import config_hold
 from .background_status import (
     CONTINUED_SUFFIX,
@@ -7574,6 +7575,23 @@ def pop_followup_anchor(
     return None if entry is None else (entry[1], entry[2])
 
 
+def _note_held_mode(
+    tracker: ProgressTracker, channel_id: ChannelId, message_id: MessageId
+) -> None:
+    """#1869: a message's run or turn begins. If the mode it was sent in holds
+    it, its card says so."""
+    note = arrival_mode.started(cast(int, channel_id), cast(int, message_id))
+    if note is not None:
+        tracker.note_event(
+            EventFactory(tracker.engine).action_completed(
+                action_id="untether.arrival_mode",
+                kind="note",
+                title=f"\N{INFORMATION SOURCE}\N{VARIATION SELECTOR-16} {note}",
+                ok=True,
+            )
+        )
+
+
 def task_behind_card(
     running_tasks: RunningTasks, card: MessageRef
 ) -> RunningTask | None:
@@ -9041,6 +9059,8 @@ async def handle_message(
             **(progress_tracker.meta or {}),
             "permissionMode": passed_mode,
         }
+
+    _note_held_mode(progress_tracker, incoming.channel_id, incoming.message_id)
 
     # #269: refresh progress settings on the default presenter so edits
     # to [progress].max_actions / [progress].verbosity in untether.toml
@@ -10634,6 +10654,7 @@ async def handle_message(
         the live run. A follow-up's "⏳ queued" card counts from the turn's
         start: the scheduler has let go of it, and its first edit can wait on
         Telegram's pacing. ``_close_turn_progress`` takes it out again."""
+        _note_held_mode(ctx.tracker, incoming.channel_id, ctx.reply_to.message_id)
         if (
             ctx.progress_ref is not None
             and running_task is not None

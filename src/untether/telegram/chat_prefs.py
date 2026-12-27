@@ -314,6 +314,14 @@ class ChatPrefsStore(JsonStateStore[_ChatPrefsState]):
             override = chat.engine_overrides.get(engine_key)
             return normalize_overrides(override)
 
+    def peek_engine_override(
+        self, chat_id: ChannelId, engine: str
+    ) -> EngineOverrides | None:
+        """From memory: no disk and no wait. Reads and writes change the state
+        without awaiting, so this never sees half of one."""
+        chat = self._get_chat_locked(chat_id)
+        return normalize_overrides(chat.engine_overrides.get(engine)) if chat else None
+
     async def set_engine_override(
         self, chat_id: ChannelId, engine: str, override: EngineOverrides | None
     ) -> None:

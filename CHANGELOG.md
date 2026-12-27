@@ -12,6 +12,7 @@
 
 ### fixes
 
+- **fix(plan):** a message that is waiting to start no longer runs in a looser permission mode than the one you sent it in. A prompt sent in Plan first changed files without a plan if `/planmode off` came before it started. Its card says which mode it is held to, and a stricter mode still applies to it. On Claude Code, Codex and Antigravity; `/at` prompts use the mode at the time they run [#1869](https://github.com/littlebearapps/untether/issues/1869)
 - **fix(telegram):** a reply to an answer that was sent with the 🏷 info line hidden still goes to that session's project after you show the line again [#1870](https://github.com/littlebearapps/untether/issues/1870)
 - **fix(questions):** with resume lines hidden (`show_resume_line = false`), a reply to a finished run's message is no longer taken as the answer to another run's open question. It runs as a prompt of its own [#1868](https://github.com/littlebearapps/untether/issues/1868)
 - **fix(telegram):** the cancel button on a queued follow-up also works while the answer before it is still being sent, which can take seconds in a busy group. It said that nothing was running, and the follow-up carried on. That answer still arrives, and the follow-up's card ends as cancelled [#1867](https://github.com/littlebearapps/untether/issues/1867)

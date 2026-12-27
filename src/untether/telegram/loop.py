@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import shlex
 import time
 from collections import deque
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 import anyio
 from anyio.abc import TaskGroup
 
+from .. import arrival_mode
 from ..antigravity import config_hold
 from ..commands import list_command_ids
 from ..config import ConfigError
@@ -43,7 +45,13 @@ from ..logging import get_logger
 from ..markdown import is_finished_message, visible_controls
 from ..model import EngineId, ResumeToken
 from ..progress import ProgressTracker
-from ..runners.run_options import EngineRunOptions, claude_tap_waits_for
+from ..runners.run_options import (
+    CLAUDE_PLAN_AUTO_MODE,
+    PERMISSION_MODE_STRICTNESS,
+    EngineRunOptions,
+    claude_tap_waits_for,
+    held_mode,
+)
 from ..scheduler import FreshStart, ThreadJob, ThreadScheduler
 from ..settings import TelegramTransportSettings
 from ..transport import MessageRef, RenderedMessage, SendOptions, message_kind
@@ -309,6 +317,66 @@ async def _resolve_engine_run_options(
             web_search=merged.web_search,
         ),
     )
+
+
+def _hold_to_arrival_mode(
+    options: EngineRunOptions | None,
+    *,
+    chat_id: int,
+    user_msg_id: int,
+    engine: EngineId,
+    context: RunContext | None,
+    runtime: TransportRuntime,
+) -> EngineRunOptions | None:
+    """#1869: a message that waited never runs in a looser mode than the one it
+    was sent in. Shared by ``run_job``, the live follow-up and the steer, and
+    before ``_apply_trigger_overrides``: a trigger's mode, and the one a tapped
+    Approve gives a plan's own run, still win."""
+    arrivals = arrival_mode.arrival_modes(chat_id, user_msg_id, engine)
+    if not arrivals or (
+        context is not None
+        and (context.permission_mode is not None or context.trigger_source is not None)
+    ):
+        return options
+    default: str | None = None
+    with contextlib.suppress(Exception):  # the run reports a missing engine
+        runner = runtime.resolve_runner(
+            resume_token=None, engine_override=engine
+        ).runner
+        for name in ("permission_mode", "default_permission_mode"):
+            value = getattr(runner, name, None)
+            default = value if isinstance(value, str) and value else default
+    default = default or {"codex": "auto", "antigravity": "workspace"}.get(engine)
+    current = options.permission_mode if options is not None else None
+    mode = current
+    for arrival in arrivals:
+        mode = held_mode(engine, arrival, mode, default)
+    held = mode != current
+    arrival_mode.set_note(
+        chat_id,
+        user_msg_id,
+        f"Runs in {_mode_name(engine, mode or default)}, the mode it was sent in"
+        if held
+        else None,
+    )
+    if not held:
+        return options
+    base = options if options is not None else EngineRunOptions()
+    wanted = replace(base, permission_mode=mode)
+    # As the resolver gives it with nothing set: a live session compares them.
+    return None if wanted == EngineRunOptions() else wanted
+
+
+def _mode_name(engine: EngineId, mode: str | None) -> str:
+    from ..runners.codex import CODEX_MODE_LABELS
+    from .commands._antigravity_mode_text import antigravity_mode_label
+
+    if engine == "codex":
+        return CODEX_MODE_LABELS.get(mode or "", mode or "")
+    if engine == "antigravity":
+        return antigravity_mode_label(mode).capitalize()
+    names = {"plan": "plan mode", CLAUDE_PLAN_AUTO_MODE: "plan mode (auto-approved)"}
+    return names.get(mode or "", f"`{mode}`" if mode else "the engine's own mode")
 
 
 # Trigger-level fields that win over the resolved chat/topic options for a
@@ -1639,6 +1707,7 @@ def _triggers_enable_needs_restart(
 if TYPE_CHECKING:
     from ..permission_audit import TriggerRisk
     from ..runner_bridge import RunningTasks
+    from ..transport_runtime import TransportRuntime
     from ..triggers.manager import TriggerManager
     from ..triggers.settings import (
         InvalidTrigger,
@@ -1912,6 +1981,9 @@ class ForwardCoalescer:
             existing.msg.message_id,
             *pending.merged_message_ids,
         ]
+        arrival_mode.join(
+            pending.msg.chat_id, (existing.msg.message_id, pending.msg.message_id)
+        )
         logger.info(
             "forward.prompt.merged",
             chat_id=pending.msg.chat_id,
@@ -2278,6 +2350,7 @@ class MediaGroupBuffer:
             del self._groups[key]
             if not messages:
                 return
+            arrival_mode.join(key[0], [msg.message_id for msg in messages])
             listen_mode = await resolve_listen_mode(
                 chat_id=messages[0].chat_id,
                 thread_id=messages[0].thread_id,
@@ -3435,6 +3508,14 @@ async def run_main_loop(
                     chat_prefs=state.chat_prefs,
                     topic_store=state.topic_store,
                 )
+                run_options = _hold_to_arrival_mode(
+                    run_options,
+                    chat_id=chat_id,
+                    user_msg_id=user_msg_id,
+                    engine=engine_for_overrides,
+                    context=context,
+                    runtime=cfg.runtime,
+                )
                 # #330 / #743: trigger-level overrides win over the resolved
                 # chat/topic preference. Dispatchers populate RunContext from
                 # the trigger config; here they are applied to the per-run
@@ -3603,6 +3684,14 @@ async def run_main_loop(
                     job.resume_token.engine,
                     chat_prefs=state.chat_prefs,
                     topic_store=state.topic_store,
+                )
+                options = _hold_to_arrival_mode(
+                    options,
+                    chat_id=job_chat_id,
+                    user_msg_id=cast(int, job.user_msg_id),
+                    engine=job.resume_token.engine,
+                    context=job.context,
+                    runtime=cfg.runtime,
                 )
                 return _apply_trigger_overrides(
                     options, job.context, engine=job.resume_token.engine, log=False
@@ -4149,6 +4238,7 @@ async def run_main_loop(
                     reply_id=reply_id,
                     followup_override=followup_override,
                 ):
+                    arrival_mode.started(chat_id, user_msg_id)
                     return
                 resume_decision = await resume_resolver.resolve(
                     resume_token=resolved.resume_token,
@@ -4395,6 +4485,14 @@ async def run_main_loop(
                         target.engine,
                         chat_prefs=state.chat_prefs,
                         topic_store=state.topic_store,
+                    )
+                    options = _hold_to_arrival_mode(
+                        options,
+                        chat_id=msg.chat_id,
+                        user_msg_id=msg.message_id,
+                        engine=target.engine,
+                        context=resolved.context,
+                        runtime=cfg.runtime,
                     )
                     return _apply_trigger_overrides(
                         options, resolved.context, engine=target.engine, log=False
@@ -5623,6 +5721,51 @@ async def run_main_loop(
 
                 tg.start_soon(run)
 
+            def note_arrival_mode(msg: TelegramIncomingMessage) -> None:
+                """#1869: the modes this message is sent in, in the order of the
+                updates. From memory, so a slow disk never holds the loop; read
+                again once a settings command sent before it has landed."""
+                topic_key = resolve_topic_key(msg)
+                stores = (
+                    state.chat_prefs,
+                    state.topic_store if topic_key is not None else None,
+                )
+
+                def note() -> None:
+                    modes: dict[str, str | None] = {}
+                    for engine in PERMISSION_MODE_STRICTNESS:
+                        merged = merge_overrides(
+                            state.topic_store.peek_engine_override(*topic_key, engine)
+                            if state.topic_store is not None and topic_key is not None
+                            else None,
+                            state.chat_prefs.peek_engine_override(msg.chat_id, engine)
+                            if state.chat_prefs is not None
+                            else None,
+                        )
+                        modes[engine] = merged.permission_mode if merged else None
+                    arrival_mode.note_arrival(msg.chat_id, msg.message_id, modes)
+
+                async def note_settled() -> None:
+                    if settling:
+                        await settings_barrier.wait_before(
+                            msg.chat_id, msg.message_id, waiter="arrival_mode"
+                        )
+                    if state.chat_prefs is not None and not state.chat_prefs.loaded:
+                        await state.chat_prefs.get_engine_override(msg.chat_id, "codex")
+                    if (
+                        state.topic_store is not None
+                        and topic_key is not None
+                        and not state.topic_store.loaded
+                    ):
+                        await state.topic_store.get_engine_override(*topic_key, "codex")
+                    if arrival_mode.waiting(msg.chat_id, msg.message_id):
+                        note()
+
+                note()
+                settling = settings_barrier.pending_before(msg.chat_id, msg.message_id)
+                if settling or any(s is not None and not s.loaded for s in stores):
+                    tg.start_soon(note_settled)
+
             async def route_update(update: TelegramIncomingUpdate) -> None:
                 current_allowed = frozenset(cfg.allowed_user_ids)
                 if current_allowed:
@@ -5681,6 +5824,7 @@ async def run_main_loop(
                     )
                     return
                 if isinstance(update, TelegramIncomingMessage):
+                    note_arrival_mode(update)  # #1869: before any await
                     # #388: remember who sent it, so a run it starts knows
                     # its originator (approval_originator_only).
                     note_message_sender(
