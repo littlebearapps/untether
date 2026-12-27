@@ -133,12 +133,20 @@ async def test_cancel_idle_live_session_closes_gracefully(
     assert stream.proc_returncode == 0
     assert not get_quarantine_store().is_quarantined("claude", "fake-live-session")
     texts = [c["message"].text for c in holder["t"].send_calls]
-    assert any("Stopped 1 background task: bg b1" in t for t in texts)
+    # #1877: "Stopped" only once it's true.
+    said = [t for t in texts if t.startswith("⏹")]
+    assert said == [
+        "⏹ Stopping 1 background task: bg b1.",
+        "⏹ Stopped. ↩️ Reply to continue in the same session.",
+    ]
     assert running_tasks == {}
 
 
-async def test_handle_cancel_fallback_counts_a_live_run_once() -> None:
+async def test_handle_cancel_fallback_counts_a_live_run_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from tests.test_telegram_bridge import make_cfg
+    from untether.telegram.commands import cancel
     from untether.telegram.commands.cancel import handle_cancel
     from untether.telegram.types import TelegramIncomingMessage
 
@@ -159,6 +167,13 @@ async def test_handle_cancel_fallback_counts_a_live_run_once() -> None:
     )
     await handle_cancel(make_cfg(transport), msg, running)
     assert task.cancel_requested.is_set()
+    assert transport.send_calls == []
+
+    # #1877: a second one while it is still stopping gets an answer.
+    monkeypatch.setattr(cancel, "_RECENT_CANCELS", {})
+    await handle_cancel(make_cfg(transport), msg, running)
+    (reply,) = transport.send_calls
+    assert reply["message"].text == "already stopping it."
 
 
 def test_rb_exports() -> None:

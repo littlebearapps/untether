@@ -47,6 +47,7 @@ _ENV = (
     "FAKE_CLAUDE_MARKER_FILE",
     "FAKE_CLAUDE_OUTPUT_FILE",
     "FAKE_CLAUDE_EOF_MODE",
+    "FAKE_CLAUDE_WAKE_FILE",  # #1877
     "FAKE_CLAUDE_SIGINT_RC",
     # #684
     "FAKE_CLAUDE_STDIN_LOG",
@@ -1369,8 +1370,8 @@ async def test_829_b2_max_hold_close_stopped_by_sigint_is_not_quarantined(
 async def test_829_b2_cancel_close_stopped_by_sigint_is_not_quarantined(
     monkeypatch: pytest.MonkeyPatch, quarantine: QuarantineStore
 ) -> None:
-    """/cancel of an idle session over a running agent keeps the plain grace
-    (it must fit /cancel's 20 s wait) and still stops cleanly."""
+    """/cancel of an idle session over a running agent gives it no grace
+    (#1877) and still stops cleanly."""
     from structlog.testing import capture_logs
 
     _settings(monkeypatch)
@@ -1386,14 +1387,106 @@ async def test_829_b2_cancel_close_stopped_by_sigint_is_not_quarantined(
         runner, _ = await _run("bg_agent_silent", on_event=cancel)
     assert _engine_state(runner).live_close_reason == "cancel"
     assert not quarantine.is_quarantined("claude", SID)
-    expired = _events(logs, "claude.live_session.close_grace_expired")
-    assert (
-        len(expired) == 1 and expired[0]["grace_s"] == _TIMINGS["_live_close_grace_s"]
-    )
+    assert not _events(logs, "claude.live_session.close_grace_expired")
     sigint = _events(logs, "claude.live_session.exited_after_sigint")
     assert sigint and sigint[0]["stopped_clean"] is True
     assert [k for k, _ in notices] == ["closing", "closed"]
     assert notices[1][1]["quarantined"] is False
+
+
+async def _close_over_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str, reason: str
+) -> tuple[list[Any], bool, float, list[tuple[str, dict]], list[dict]]:
+    """Close a session as *reason* right after its first answer, on a CLI whose
+    background work ends 0.4 s later, inside the grace, and starts a turn. The
+    turns seen, whether that turn wrote its file, how long the process lived on,
+    the notices and the log."""
+    from structlog.testing import capture_logs
+
+    _settings(monkeypatch)
+    wake_file = tmp_path / "wake.txt"
+    _progress_env(eof_mode="finish", wake_file=wake_file)
+    notices: list[tuple[str, dict]] = []
+    closed_at = 0.0
+
+    async def close(evt: Any) -> None:
+        nonlocal closed_at
+        if isinstance(evt, CompletedEvent):
+            add_live_session_listener(SID, lambda kind, p: notices.append((kind, p)))
+            await anyio.sleep(0.2)  # the lifecycle watches it by now
+            closed_at = time.monotonic()
+            assert await close_live_session(SID, reason, notice=True)
+
+    # A slow poll: the stop doesn't wait for it.
+    timings = {"_live_close_grace_s": 5.0, "_live_poll_s": 0.1}
+    with capture_logs() as logs:
+        _, events = await _run(scenario, on_event=close, wake_s=0.4, timings=timings)
+    lived = time.monotonic() - closed_at
+    turns = [e for e in events if isinstance(e, TurnEvent)]
+    return turns, wake_file.exists(), lived, notices, logs
+
+
+@pytest.mark.parametrize("scenario", ["bg_agent_silent", "bg_bash_wake"])
+@pytest.mark.parametrize(
+    "reason", ["cancel", "options_changed", "budget_stop", "max_elapsed"]
+)
+async def test_1877_nothing_runs_on_after_a_stop(
+    monkeypatch: pytest.MonkeyPatch,
+    quarantine: QuarantineStore,
+    tmp_path: Path,
+    scenario: str,
+    reason: str,
+) -> None:
+    """The work went on for up to 15 s, and Claude's next turn wrote files."""
+    turns, wrote, lived, notices, logs = await _close_over_work(
+        monkeypatch, tmp_path, scenario, reason
+    )
+    assert turns == [] and not wrote
+    assert lived < 0.8
+    assert [kind for kind, _ in notices] == ["closing", "closed"]
+    assert notices[1][1]["quarantined"] is False
+    assert not quarantine.is_quarantined("claude", SID)
+    (sigint,) = _events(logs, "claude.live_session.exited_after_sigint")
+    assert sigint["stopped_clean"] is True
+
+
+async def test_1877_other_closes_keep_the_grace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    turns, wrote, _, _, logs = await _close_over_work(
+        monkeypatch, tmp_path, "bg_agent_silent", "max_hold"
+    )
+    assert wrote and [t.phase for t in turns] == ["started", "completed"]
+    assert not _events(logs, "claude.live_session.exited_after_sigint")
+
+
+async def test_1877_a_turn_that_opens_after_the_stop_is_cut_off(
+    monkeypatch: pytest.MonkeyPatch, quarantine: QuarantineStore, tmp_path: Path
+) -> None:
+    """The task had just ended when /cancel came, so nothing was live."""
+    turns, wrote, _, _, logs = await _close_over_work(
+        monkeypatch, tmp_path, "followup", "cancel"
+    )
+    assert turns == [] and not wrote
+    (stop,) = _events(logs, "claude.live_session.stopping_now")
+    assert stop["turn_open"] is True and stop["live_tasks"] == 0
+    assert not quarantine.is_quarantined("claude", SID)
+
+
+def test_1877_an_answer_that_was_ready_before_the_stop_is_kept() -> None:
+    def turn(phase: Any, **kw: Any) -> TurnEvent:
+        return TurnEvent(engine="claude", phase=phase, turn=2, reason="followup", **kw)
+
+    for ok in (True, False):
+        state = ClaudeStreamState()
+        state.turn_open = True
+        started = [turn("started")]
+        assert claude_mod._without_late_turn(state, list(started)) == []
+        state.turn_open = False
+        done = turn("completed", ok=ok, answer="A")
+        kept = claude_mod._without_late_turn(state, [done])
+        assert kept == ([*started, done] if ok else [])
+        assert claude_mod._without_late_turn(state, []) == []
 
 
 async def test_829_b2_nonzero_exit_on_sigint_still_quarantines(

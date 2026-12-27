@@ -650,7 +650,8 @@
   {
    "logs": [
     "info claude.live_session.options_changed closed=true session_id=\"golden-session-1\" +[logger_name]",
-    "info claude.live_session.stdin_closed reason=\"options_changed\" session_id=\"golden-session-1\" turn=1 turn_idle=true +[age_s,last_progress_age_s,live_tasks,logger_name]"
+    "info claude.live_session.stdin_closed reason=\"options_changed\" session_id=\"golden-session-1\" turn=1 turn_idle=true +[age_s,last_progress_age_s,live_tasks,logger_name]",
+    "info claude.live_session.stopping_now close_reason=\"options_changed\" session_id=\"golden-session-1\" +[live_tasks,logger_name,turn_open]"
    ],
    "registry": {
     "idle_live_session_count": 0,
@@ -709,7 +710,8 @@
     "debug transport.send_message +[channel_id,logger_name,rendered,reply_to_message_id]",
     "info background_status.finalised reason=\"options_changed\" +[channel_id,edits,logger_name,message_id,tasks]",
     "info claude.live_session.closed close_reason=\"options_changed\" quarantined=false session_id=\"golden-session-1\" +[logger_name,tasks]",
-    "info claude.live_session.lifecycle_exited close_reason=\"options_changed\" reason=\"exited_after_close\" session_id=\"golden-session-1\" +[logger_name]",
+    "info claude.live_session.exited_after_sigint close_reason=\"options_changed\" quarantined=false session_id=\"golden-session-1\" +[logger_name,pid,stopped_clean]",
+    "info claude.live_session.lifecycle_exited close_reason=\"options_changed\" reason=\"sigint\" session_id=\"golden-session-1\" +[logger_name]",
     "info claude.post_result_idle.task_exited reason=\"cancelled\" session_id=\"golden-session-1\" +[logger_name]",
     "info claude.post_result_idle.task_started session_id=null +[logger_name,poll_interval_s,timeout_s]",
     "info claude_runner.registered session_id=\"golden-session-1\" +[logger_name,registries]",

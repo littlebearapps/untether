@@ -192,6 +192,9 @@ async def handle_cancel(
                     source="text-fallback",
                 )
                 return
+            if task.cancel_requested.is_set():
+                await reply(text="already stopping it.")  # #1877
+                return
             logger.info(
                 "cancel.requested",
                 chat_id=chat_id,

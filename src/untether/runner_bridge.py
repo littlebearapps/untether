@@ -7067,8 +7067,8 @@ async def run_runner_with_cancel(
                         await delivered.wait()
 
                 # #776: /cancel (or /new) on a live session that is only
-                # holding between turns closes its stdin — the CLI stops its
-                # background tasks and exits cleanly (no SIGTERM, nothing
+                # holding between turns closes it: background work is stopped
+                # and the CLI exits cleanly (no SIGTERM, nothing
                 # quarantined). An active turn is still killed as before.
                 if (
                     running_task_is_live_idle(task)
@@ -7079,6 +7079,8 @@ async def run_runner_with_cancel(
                         task.resume.value,
                         "max_elapsed" if time_limit else "cancel",
                         notice=True,
+                        # A turn that opened just now is killed below.
+                        only_if_idle=True,
                     )
                 ):
                     with anyio.move_on_after(20):
@@ -7440,7 +7442,7 @@ def running_task_is_idle_after_result(task: Any) -> bool:
     if resume is None:
         return True
     # #1267: a Codex plugin job holding the session is work /cancel stops —
-    # the close's "⏹ Stopped …" notice is then the only reply.
+    # the close's "⏹ Stopping …" notice is then the only reply.
     live = live_backend(resume.engine)
     if live is not None and live.holds_background_jobs(resume.value):
         return False
@@ -7782,7 +7784,7 @@ def _live_closing_notice(
         names += f" (+{n - 3} more)"
     noun = f"{n} background task{'s' if n != 1 else ''}"
     if reason == "cancel":
-        return f"\N{BLACK SQUARE FOR STOP} Stopped {noun}: {names}."
+        return f"\N{BLACK SQUARE FOR STOP} Stopping {noun}: {names}."
     if reason == "options_changed":
         return (
             f"\N{GEAR}\N{VARIATION SELECTOR-16} Settings changed — stopping {noun}: "
@@ -7824,7 +7826,7 @@ def _wake_cap_notice(cap: Any) -> str:
     )
 
 
-def _live_closed_notice(quarantined: bool) -> str:
+def _live_closed_notice(quarantined: bool, reason: str | None = None) -> str:
     """#829: the silent follow-up once a close that stopped tasks has ended —
     whether the next message continues the same session."""
     if quarantined:
@@ -7833,9 +7835,10 @@ def _live_closed_notice(quarantined: bool) -> str:
             "cleanly, so your next message starts a fresh session (Claude won't "
             "remember this run). Partial work may be left in the working tree."
         )
+    done = "\N{BLACK SQUARE FOR STOP} Stopped. " if reason == "cancel" else ""
     return (
-        "\N{LEFTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16} Reply to continue "
-        "in the same session."
+        f"{done}\N{LEFTWARDS ARROW WITH HOOK}\N{VARIATION SELECTOR-16} Reply to "
+        "continue in the same session."
     )
 
 
@@ -10350,7 +10353,14 @@ async def handle_message(
             wait_s=_CLOSING_NOTICE_FINAL_WAIT_S,
         )
 
+    # #1877: the process can be gone before "Stopping…" has been sent.
+    live_notice_lock = anyio.Lock()
+
     async def _on_live_notice(kind: str, payload: dict[str, Any]) -> None:
+        async with live_notice_lock:
+            await _send_live_notice(kind, payload)
+
+    async def _send_live_notice(kind: str, payload: dict[str, Any]) -> None:
         if kind == "not_run":
             # Per turn, the first one included (no #887 gate: it isn't a
             # session notice).
@@ -10371,7 +10381,9 @@ async def handle_message(
             try:
                 await cfg.transport.send(
                     channel_id=incoming.channel_id,
-                    message=RenderedMessage(text=_live_closed_notice(quarantined)),
+                    message=RenderedMessage(
+                        text=_live_closed_notice(quarantined, reason)
+                    ),
                     options=SendOptions(
                         reply_to=turn_router.last_reply_to,
                         notify=False,

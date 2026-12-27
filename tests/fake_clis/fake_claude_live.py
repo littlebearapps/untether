@@ -485,12 +485,38 @@ def _wait_for_sigint() -> None:
     os._exit(0)
 
 
+def _finish_after_eof() -> None:
+    """#1877 (CLI 2.1.358): EOF stops no background work, agent or shell. It
+    runs to its end, then its wake turn runs with full tools (here: it writes
+    ``FAKE_CLAUDE_WAKE_FILE`` half a second in)."""
+    if _live_tasks:
+        time.sleep(WAKE_S)
+        for task_id in list(_live_tasks):
+            end_bg(task_id)
+    init()
+    text("waking")
+    time.sleep(0.5)
+    with open(os.environ["FAKE_CLAUDE_WAKE_FILE"], "w") as fh:
+        fh.write("x")
+    text("WOKE")
+    result("WOKE")
+    sys.exit(0)
+
+
+def _exit_on_sigint(*_: object) -> None:
+    # Between turns the real CLI stops its tasks and exits 0 (#829 G7).
+    sys.stdout.flush()
+    os._exit(0)
+
+
 def shutdown() -> None:
     # #829: FAKE_CLAUDE_EOF_MODE=until_sigint models live background agents,
     # which keep working after EOF — only a SIGINT ends the process.
     if os.environ.get("FAKE_CLAUDE_EOF_MODE") == "until_sigint":
         _wait_for_sigint()
-    # Stdin closed: stop live background work, as the real CLI does (F3).
+    if os.environ.get("FAKE_CLAUDE_EOF_MODE") == "finish":
+        _finish_after_eof()
+    # Stdin closed: stop live background work, as CLI 2.1.283 did (F3).
     flush_withheld()  # #812: plain async hooks report at teardown
     kill_hooks()
     for task_id in list(_live_tasks):
@@ -2897,6 +2923,7 @@ def main() -> None:
     if fn is None:
         print(f"unknown scenario {scenario!r}", file=sys.stderr)
         sys.exit(2)
+    signal.signal(signal.SIGINT, _exit_on_sigint)
     threading.Thread(target=_reader, daemon=True).start()
     first = next_user(30.0)
     if not isinstance(first, dict):

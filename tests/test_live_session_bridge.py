@@ -787,7 +787,7 @@ def test_turn_headers(reason: str, detail: dict, expected: str | None) -> None:
         (
             "cancel",
             ["a"],
-            "\N{BLACK SQUARE FOR STOP} Stopped 1 background task: a.",
+            "\N{BLACK SQUARE FOR STOP} Stopping 1 background task: a.",
         ),
         (
             "drain",
@@ -2797,7 +2797,7 @@ def test_1186_closing_notice_names_codex_job() -> None:
     is gone; without jobs the text is exactly today's."""
     job = "Codex Task task-mi3k2x-a8f9q1"
     assert rb._live_closing_notice("cancel", [], codex_jobs=[job]) == (
-        f"\N{BLACK SQUARE FOR STOP} Stopped 1 background task: {job}.\n{_CODEX_LINE}"
+        f"\N{BLACK SQUARE FOR STOP} Stopping 1 background task: {job}.\n{_CODEX_LINE}"
     )
     # The abs_cap close that ends a hold: no native task, one job.
     assert rb._live_closing_notice("abs_cap", [], codex_jobs=[job]) == (

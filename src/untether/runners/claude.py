@@ -581,6 +581,8 @@ class LiveSession:
     had_live_work: bool = False
     closing: bool = False
     close_reason: str | None = None
+    # #1877: set by a close that stops at once, so the lifecycle needn't poll.
+    stop_requested: anyio.Event = field(default_factory=anyio.Event)
     # #791: set when Untether closed stdin on an idle session (turn closed,
     # no injected line pending) with no live background work — the
     # transcript is complete, so a close that overruns its grace must not
@@ -665,6 +667,11 @@ class LiveSession:
     @property
     def accepting_steer(self) -> bool:
         return not self.closing and not self.steer_closed and not self.budget_stopped
+
+    @property
+    def stops_now(self) -> bool:
+        """#1877: closed between turns, and nothing may run on."""
+        return self.close_reason in _STOP_NOW_REASONS and self.closed_turn_idle
 
     @property
     def result_unaccounted(self) -> bool:
@@ -883,10 +890,10 @@ async def close_live_session(
 ) -> bool:
     """Gracefully close a live session's stdin (#776).
 
-    The CLI then stops any live background Bash (recording the stop in the
-    transcript, F3) and exits rc=0 — no SIGTERM, no quarantine. Background
-    *agents* ignore EOF and run to completion (#829 P0 G6), so a close over
-    one runs into the grace and the SIGINT path (``_await_live_exit_or_force``).
+    With nothing live the CLI then exits rc=0. Background agents *and* shell
+    commands ignore EOF: they run to completion and Claude runs their wake
+    turns (2.1.358, #1877), until the grace ends and SIGINT stops them
+    (``_await_live_exit_or_force``). ``_STOP_NOW_REASONS`` don't wait for that.
     Idempotent; returns False when there is nothing (left) to close. With
     ``notice`` listeners get a ``"closing"`` event naming the tasks being
     stopped; the lifecycle later sends one ``"closed"`` event with the
@@ -926,6 +933,9 @@ async def close_live_session(
         live.state.live_close_reason = reason
         live.closed_idle_clean = _is_clean_idle(live)
         live.closed_turn_idle = live.idle and not live.state.awaiting_injected
+        if live.stops_now:
+            live.state.turns_over = True
+            live.stop_requested.set()
         candidates = _hooks_at_close(live)
         # Never claim more hooks than live hook processes (and never more than
         # the candidates); the candidate count only when unreadable.
@@ -1004,6 +1014,11 @@ async def close_live_session(
 # cut short is expected, so it logs at INFO and gets no extra notice.
 _USER_CLOSE_REASONS = frozenset(
     {"cancel", "new", "drain", "options_changed", "continue"}
+)
+# #1877: closes after which no tool call and no turn may start: the user said
+# stop, or the process still has the old settings, or its budget or time is up.
+_STOP_NOW_REASONS = frozenset(
+    {"cancel", "new", "options_changed", "budget_stop", "max_elapsed"}
 )
 # #829 B2: Untether-initiated closes that may stop cleanly on SIGINT (rc 0,
 # transcript complete, resumable — P0 G7-G9). ``error`` follows a failed run
@@ -1187,6 +1202,26 @@ def _is_clean_idle(live: LiveSession) -> bool:
         and not _live_native_tasks(state)
         and not has_live_background_work(state)
     )
+
+
+def _without_late_turn(
+    state: ClaudeStreamState, events: list[UntetherEvent]
+) -> list[UntetherEvent]:
+    """#1877: *events* without a turn that opened after the session was closed
+    for good. One that still ended well had finished before the close, and only
+    its lines came late: its answer isn't lost."""
+    out: list[UntetherEvent] = []
+    for evt in events:
+        late = state.turn_open or state.late_turn or isinstance(evt, TurnEvent)
+        if not late:
+            out.append(evt)
+            continue
+        state.late_turn.append(evt)
+        if isinstance(evt, TurnEvent) and evt.phase == "completed":
+            if evt.ok:
+                out.extend(state.late_turn)
+            state.late_turn.clear()
+    return out
 
 
 def _may_stop_clean(live: LiveSession) -> bool:
@@ -2500,6 +2535,10 @@ class ClaudeStreamState:
     # #776: why the live session's stdin was closed (idle_no_tasks /
     # max_hold / abs_cap / cancel / new / drain); None while still open.
     live_close_reason: str | None = None
+    # #1877: closed for good between turns (``LiveSession.stops_now``), and the
+    # events of a turn that opened all the same.
+    turns_over: bool = False
+    late_turn: list[UntetherEvent] = field(default_factory=list)
     # #1001: the idle live session's process died without a close by
     # Untether (``external_signal`` / ``crash`` / ``exited``); None otherwise.
     live_exit_cause: str | None = None
@@ -11937,8 +11976,8 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
           its result (the turn boundary), for at most
           ``_abs_cap_turn_grace_s``; only a turn still running after that is
           closed mid-turn, always with a notice.
-        Closing stdin makes the CLI stop its tasks and exit rc=0 (F3/F4). Only
-        if it doesn't exit within ``_live_close_grace_s`` does
+        Closing stdin makes the CLI exit rc=0 once its tasks have ended (#1877).
+        Only if it doesn't exit within ``_live_close_grace_s`` does
         ``_await_live_exit_or_force`` log ``close_grace_expired`` and escalate
         (SIGINT, then SIGTERM/SIGKILL); a clean idle close is not quarantined
         (#791). ``claude.live_session.lifecycle_exited`` reports how the
@@ -11953,7 +11992,11 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         tracked: LiveSession | None = None
         try:
             while not reader_done.is_set():
-                await anyio.sleep(self._live_poll_s)
+                if tracked is None:  # soon: a close may come at any moment
+                    await anyio.sleep(min(self._live_poll_s, 0.1))
+                else:
+                    with anyio.move_on_after(self._live_poll_s):
+                        await tracked.stop_requested.wait()
                 if reader_done.is_set():
                     return
                 sid = (
@@ -11963,6 +12006,8 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 )
                 live = _LIVE_SESSIONS.get(sid) if sid else None
                 if live is None:
+                    if tracked is not None:
+                        await anyio.sleep(self._live_poll_s)
                     continue
                 tracked = live
                 if live.closing:
@@ -12230,6 +12275,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             cancelled = True
             raise
         finally:
+            if tracked is None and state.factory.resume is not None:
+                # Closed and gone before the first look at it.
+                tracked = _LIVE_SESSIONS.get(state.factory.resume.value)
             reason = _lifecycle_exit_reason(
                 exit_reason=exit_reason,
                 cancelled=cancelled,
@@ -12459,7 +12507,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # asyncRewake exit wait (+5 s) before signalling it. This only lets
         # plain hooks finish their teardown — a rewake that fires after
         # stdin closed is dropped by the CLI regardless (§A1 P5-B).
-        hooks_evident = bool(live.close_hooks)
+        # #1877: no grace for work that must not run on.
+        no_grace = live.stops_now and not live.closed_idle_clean
+        hooks_evident = bool(live.close_hooks) or no_grace
         if not hooks_evident and grace_start_diag is not None:
             proc_hooks = _scan_hook_children(grace_start_diag.child_pids)
             if proc_hooks:
@@ -12496,12 +12546,18 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     live_hook_processes=len(shells),
                 )
         grace_s = (
-            self._live_close_grace_hooks_s
+            0.0
+            if no_grace
+            else self._live_close_grace_hooks_s
             if hooks_evident
             else self._live_close_grace_s
         )
         with anyio.move_on_after(grace_s):
-            await reader_done.wait()
+            # #1877: a turn that opens after such a close ends the grace.
+            while not reader_done.is_set() and not (live.stops_now and not live.idle):
+                with anyio.move_on_after(0.1):
+                    await reader_done.wait()
+        stopped_early = no_grace or (live.stops_now and not live.idle)
         if reader_done.is_set() or proc is None or proc.returncode is not None:
             return "exited_after_close"
         sid = live.session_id
@@ -12520,17 +12576,26 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # ``error`` never qualifies; ``abs_cap`` only between turns (#887).
         may_stop_clean = not idle_clean and _may_stop_clean(live)
         # #791 (a): record what the CLI was doing before any signal changes it.
-        run_logger.warning(
-            "claude.live_session.close_grace_expired",
-            session_id=sid,
-            pid=proc.pid,
-            close_reason=live.close_reason,
-            grace_s=grace_s,
-            live_tasks=live_tasks,
-            idle_clean=idle_clean,
-            last_progress_age_s=_last_progress_age_s(live.state),
-            **_close_grace_diag(proc.pid, grace_start_diag),
-        )
+        if stopped_early:
+            run_logger.info(
+                "claude.live_session.stopping_now",
+                session_id=sid,
+                close_reason=live.close_reason,
+                live_tasks=live_tasks,
+                turn_open=not live.idle,
+            )
+        else:
+            run_logger.warning(
+                "claude.live_session.close_grace_expired",
+                session_id=sid,
+                pid=proc.pid,
+                close_reason=live.close_reason,
+                grace_s=grace_s,
+                live_tasks=live_tasks,
+                idle_clean=idle_clean,
+                last_progress_age_s=_last_progress_age_s(live.state),
+                **_close_grace_diag(proc.pid, grace_start_diag),
+            )
 
         def quarantine() -> bool:
             if (
@@ -13471,7 +13536,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # Auto-approve queue is drained asynchronously in run_impl
         # after events are yielded (see _drain_auto_approve)
 
-        return events
+        return _without_late_turn(state, events) if state.turns_over else events
 
     def process_error_events(
         self,
