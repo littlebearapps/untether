@@ -11995,6 +11995,9 @@ async def handle_message(
         # #591: deliver the final answer unless the early path already did.
         if not final_delivery["sent"]:
             await _deliver_final(completed, outcome)
+            if budget_stop["held"]:  # #1877: they waited for this answer
+                live_notices["all"] = True
+                await _budget_stop_close()
 
         # Deliver outbox files (agent-initiated file delivery).
         # #524 rc20 follow-up: surface skipped items even when run_ok is False.
