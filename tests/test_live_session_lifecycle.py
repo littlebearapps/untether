@@ -1438,11 +1438,20 @@ async def test_1877_nothing_runs_on_after_a_stop(
     reason: str,
 ) -> None:
     """The work went on for up to 15 s, and Claude's next turn wrote files."""
+    swept: list[str] = []
+    capture = claude_mod._capture_orphan_descendants
+
+    def note(state: Any, *, source: str, pid: int | None = None) -> None:
+        swept.append(source)
+        capture(state, source=source, pid=pid)
+
+    monkeypatch.setattr(claude_mod, "_capture_orphan_descendants", note)
     turns, wrote, lived, notices, logs = await _close_over_work(
         monkeypatch, tmp_path, scenario, reason
     )
     assert turns == [] and not wrote
     assert lived < 0.8
+    assert "close" in swept  # what Claude leaves behind is known before it goes
     assert [kind for kind, _ in notices] == ["closing", "closed"]
     assert notices[1][1]["quarantined"] is False
     assert not quarantine.is_quarantined("claude", SID)
@@ -1473,20 +1482,49 @@ async def test_1877_a_turn_that_opens_after_the_stop_is_cut_off(
     assert not quarantine.is_quarantined("claude", SID)
 
 
-def test_1877_an_answer_that_was_ready_before_the_stop_is_kept() -> None:
-    def turn(phase: Any, **kw: Any) -> TurnEvent:
-        return TurnEvent(engine="claude", phase=phase, turn=2, reason="followup", **kw)
+async def test_1877_a_late_turn_that_ends_well_is_not_delivered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Claude ignored the interrupt long enough to finish its turn."""
+    monkeypatch.setitem(_TIMINGS, "_live_close_sigint_grace_s", 3.0)
+    _progress_env(ignore_sigint=1)
+    turns, wrote, _, _, logs = await _close_over_work(
+        monkeypatch, tmp_path, "bg_agent_silent", "cancel"
+    )
+    assert wrote  # nothing could stop it, but it isn't an answer any more
+    assert turns == []
+    assert _events(logs, "claude.live_session.exited_after_sigint")
 
-    for ok in (True, False):
+
+async def test_1877_an_answer_that_was_ready_before_the_stop_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wake turn ended while the first answer was being sent, so Untether
+    hadn't read it yet when /cancel came."""
+    _settings(monkeypatch)
+
+    async def slow_send_then_cancel(evt: Any) -> None:
+        if isinstance(evt, CompletedEvent):
+            await anyio.sleep(0.8)
+            assert await close_live_session(SID, "cancel")
+
+    _, events = await _run("bg_bash_wake", on_event=slow_send_then_cancel, wake_s=0.1)
+    turns = [e for e in events if isinstance(e, TurnEvent)]
+    assert [t.phase for t in turns] == ["started", "completed"]
+    assert turns[1].answer == "GOT: BG-FINISHED"
+
+
+@pytest.mark.parametrize("written_at", [None, 5, "soon", "2026-12-27T09:33:06.994Z"])
+def test_1877_only_a_result_written_before_the_close_counts(written_at: Any) -> None:
+    for closed_at, kept in ((1_798_363_987.0, True), (1_798_363_986.0, False)):
         state = ClaudeStreamState()
-        state.turn_open = True
-        started = [turn("started")]
-        assert claude_mod._without_late_turn(state, list(started)) == []
-        state.turn_open = False
-        done = turn("completed", ok=ok, answer="A")
-        kept = claude_mod._without_late_turn(state, [done])
-        assert kept == ([*started, done] if ok else [])
-        assert claude_mod._without_late_turn(state, []) == []
+        done = TurnEvent(engine="claude", phase="completed", turn=2, ok=True)
+        out = claude_mod._without_late_turn(
+            state, [done], closed_at=closed_at, written_at=written_at
+        )
+        assert out == (
+            [done] if kept and written_at == "2026-12-27T09:33:06.994Z" else []
+        )
 
 
 async def test_829_b2_nonzero_exit_on_sigint_still_quarantines(

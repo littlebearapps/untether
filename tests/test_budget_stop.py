@@ -119,12 +119,12 @@ def _texts_with(transport: FakeTransport, needle: str) -> list[str]:
 
 @pytest.mark.anyio
 class TestPerRunStop:
-    async def test_wake_turn_past_per_run_budget_closes_after_reply(
+    async def test_wake_turn_past_per_run_budget_closes_the_session(
         self, cfg_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Cumulative run cost (0.60 + a 0.60 turn delta) passes $1.00: the
-        turn's reply is delivered with the stop line, then the session is
-        closed once, never mid-turn (only_if_idle)."""
+        turn's reply is delivered with the stop line, and the session is closed
+        once, before the reply is sent (#1877), never mid-turn (only_if_idle)."""
         _write_config(cfg_path, _PER_RUN)
         transport, closes, logs = await _drive_live(
             monkeypatch, _live_script(0.60, 1.20)
@@ -141,7 +141,7 @@ class TestPerRunStop:
             for i, c in enumerate(transport.send_calls)
             if "TURN-ANSWER" in c["message"].text
         )
-        assert delivered_at < sends_before  # the reply went out first
+        assert delivered_at >= sends_before
         stopped = [e for e in logs if e["event"] == "cost_budget.run_stopped"]
         assert len(stopped) == 1
         assert stopped[0]["scope"] == "per_run"
@@ -290,7 +290,7 @@ async def test_1323_alert_and_stop_use_the_run_total(
     """The issue's acceptance numbers: max_cost_per_run = 2 (warn at 80%,
     so 75% after turn 3 stays quiet). The suffix first shows on turn 4
     ($2.00); with Stop at limit, turn 4's reply carries the stop line and
-    the session closes after it, and both report the same total."""
+    the session closes with it, and both report the same total."""
     budget = (
         f"enabled = true\nmax_cost_per_run = 2.00\nwarn_at_pct = 80\n"
         f"auto_cancel = {str(auto_cancel).lower()}"
@@ -311,11 +311,11 @@ async def test_1323_alert_and_stop_use_the_run_total(
         return
     assert "Stopped: run cost $2.00 passed the per-run budget $2.00" in turn4
     assert [c[1] for c in closes] == ["budget_stop"]
-    assert closes[0][3] > next(
+    assert closes[0][3] <= next(
         i
         for i, c in enumerate(transport.send_calls)
         if "ANSWER-4\n" in c["message"].text
-    )  # closed after turn 4's reply went out
+    )  # closed before turn 4's reply went out (#1877)
     assert len(stopped) == 1 and stopped[0]["run_cost"] == pytest.approx(2.0)
     assert not any("Stopped:" in _final_of(transport, t) for t in (1, 2, 3))
 
@@ -693,7 +693,8 @@ async def test_991_early_delivery_timeout_still_closes_at_the_limit(
     closes: list[tuple] = []
 
     async def _close(sid, reason, *, notice=False, only_if_idle=False):
-        closes.append((sid, reason, only_if_idle))
+        sent = bool(_texts_with(transport, "FIRST-ANSWER"))
+        closes.append((sid, reason, only_if_idle, sent))
         return True
 
     monkeypatch.setattr(claude_mod, "get_live_session", lambda sid: _FakeLive())
@@ -711,5 +712,38 @@ async def test_991_early_delivery_timeout_still_closes_at_the_limit(
         )
 
     assert any(e["event"] == "final.early_delivery_timeout" for e in logs)
-    assert closes == [("sess-896", "budget_stop", True)]
+    # #1877: before the reply is sent.
+    assert closes == [("sess-896", "budget_stop", True, False)]
     assert len(_texts_with(transport, "FIRST-ANSWER")) == 1
+
+
+@pytest.mark.anyio
+async def test_1877_no_turn_starts_while_the_stopping_reply_is_sent(
+    cfg_path: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Telegram takes its time over the reply that passed the budget; the
+    background work ends meanwhile, and Claude would start another turn. The
+    notices still come after the reply."""
+    from tests.test_live_session_harness import _drive, _OrderedTransport
+
+    _write_config(cfg_path, _PER_RUN.replace("1.00", "0.001"))
+    wake_file = tmp_path / "wake.txt"
+    monkeypatch.setenv("FAKE_CLAUDE_EOF_MODE", "finish")
+    monkeypatch.setenv("FAKE_CLAUDE_WAKE_FILE", str(wake_file))
+    edit = _OrderedTransport.edit  # the first answer edits the progress card
+
+    async def slow(self, **kwargs):
+        if "waiting" in kwargs["message"].text:
+            await anyio.sleep(2.0)
+        return await edit(self, **kwargs)
+
+    monkeypatch.setattr(_OrderedTransport, "edit", slow)
+    transport = await _drive("bg_bash_wake", wake_s=0.3)
+    assert not wake_file.exists()
+    texts = [text for _, text, _ in transport.log]
+    assert not any("BG-FINISHED" in t or "WOKE" in t for t in texts)
+    order = [
+        next(n for n, t in enumerate(texts) if part in t)
+        for part in ("Stopped: run cost", "at the cost budget", "Reply to continue")
+    ]
+    assert order == sorted(order)

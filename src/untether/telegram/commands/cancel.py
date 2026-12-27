@@ -60,6 +60,8 @@ def _claim_cancel(chat_id: int, message_id: int) -> bool:
     return True
 
 
+_ALREADY_STOPPING = "already stopping it."
+
 JUST_TAPPED_TOAST = (
     "not cancelled: another button was just tapped, or the buttons just changed."
     " Tap cancel again to stop the run."
@@ -150,6 +152,10 @@ async def handle_cancel(
             matches = [
                 m for m in matches if not running_task_is_delivered_teardown(m[1])
             ]
+        if matches and all(t.cancel_requested.is_set() for _ref, t in matches):
+            # #1877: not a double tap: a typed command always gets an answer.
+            await reply(text=_ALREADY_STOPPING)
+            return
         # #902: live sessions idling after their answer are not runs the user
         # can see. Close them, then carry on to the pending /at and /loop
         # cancel below (the /at confirmation says "Cancel with /cancel"), and
@@ -191,9 +197,6 @@ async def handle_cancel(
                     progress_message_id=ref.message_id,
                     source="text-fallback",
                 )
-                return
-            if task.cancel_requested.is_set():
-                await reply(text="already stopping it.")  # #1877
                 return
             logger.info(
                 "cancel.requested",
@@ -308,6 +311,9 @@ async def handle_cancel(
         )
         return
 
+    if running_task.cancel_requested.is_set():
+        await reply(text=_ALREADY_STOPPING)
+        return
     if not _claim_cancel(chat_id, reply_id):
         logger.debug(
             "cancel.deduped",

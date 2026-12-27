@@ -9249,15 +9249,27 @@ async def handle_message(
         "run_turns": 0,  # #1125
         "sid": None,
         "closed": False,
+        "told": False,  # #1877: the reply is out, so its notices may follow
+        "held": [],
     }
 
-    async def _budget_stop_close() -> None:
-        """#896: end the live session after the reply that passed the budget.
-        Only at idle — a turn already running is never cut; the next turn
-        boundary retries."""
-        sid = budget_stop["sid"]
-        if sid is None or budget_stop["closed"]:
+    async def _budget_stop_close(*, delivered: bool = True) -> None:
+        """#896: end the live session that passed the budget, before its reply
+        is sent (#1877: Telegram can take long, and Claude could start another
+        turn). Only at idle — a turn already running is never cut; the next
+        turn boundary retries. The notices wait for the reply."""
+        if budget_stop["sid"] is None:
             return
+        if not budget_stop["closed"]:
+            await _budget_stop_close_now(budget_stop["sid"])
+        if delivered:
+            async with live_notice_lock:
+                budget_stop["told"] = True
+                for held in budget_stop["held"]:
+                    await _send_live_notice(*held)
+                budget_stop["held"] = []
+
+    async def _budget_stop_close_now(sid: str) -> None:
         from .budget_gate import BUDGET_STOP_REASON
         from .runners.claude import close_live_session
 
@@ -9835,6 +9847,7 @@ async def handle_message(
             answer_len=len(final_answer or ""),
             defer_journal=quiet_line is not None,
         )
+        await _budget_stop_close(delivered=False)
         if quiet_line is not None:
             quiet = (
                 acct.cost_alert is None
@@ -10359,6 +10372,9 @@ async def handle_message(
 
     async def _on_live_notice(kind: str, payload: dict[str, Any]) -> None:
         async with live_notice_lock:
+            if payload.get("reason") == "budget_stop" and not budget_stop["told"]:
+                budget_stop["held"].append((kind, payload))
+                return
             await _send_live_notice(kind, payload)
 
     async def _send_live_notice(kind: str, payload: dict[str, Any]) -> None:
@@ -10794,6 +10810,7 @@ async def handle_message(
                     elapsed_s=clock() - ctx.started_at,
                     answer_len=len(completed.answer or ""),
                 )
+                await _budget_stop_close(delivered=False)
             await _deliver_turn_cancelled(ctx)
             await _deliver_outbox_now(ctx.reply_to.message_id)
             await _bg_after_turn()

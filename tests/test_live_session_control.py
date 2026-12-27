@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -142,11 +143,8 @@ async def test_cancel_idle_live_session_closes_gracefully(
     assert running_tasks == {}
 
 
-async def test_handle_cancel_fallback_counts_a_live_run_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_handle_cancel_fallback_counts_a_live_run_once() -> None:
     from tests.test_telegram_bridge import make_cfg
-    from untether.telegram.commands import cancel
     from untether.telegram.commands.cancel import handle_cancel
     from untether.telegram.types import TelegramIncomingMessage
 
@@ -169,11 +167,12 @@ async def test_handle_cancel_fallback_counts_a_live_run_once(
     assert task.cancel_requested.is_set()
     assert transport.send_calls == []
 
-    # #1877: a second one while it is still stopping gets an answer.
-    monkeypatch.setattr(cancel, "_RECENT_CANCELS", {})
+    # #1877: a second one right after it gets an answer, also as a reply.
     await handle_cancel(make_cfg(transport), msg, running)
-    (reply,) = transport.send_calls
-    assert reply["message"].text == "already stopping it."
+    msg = replace(msg, reply_to_message_id=5, message_id=11)
+    await handle_cancel(make_cfg(transport), msg, running)
+    texts = [c["message"].text for c in transport.send_calls]
+    assert texts == ["already stopping it."] * 2
 
 
 def test_rb_exports() -> None:

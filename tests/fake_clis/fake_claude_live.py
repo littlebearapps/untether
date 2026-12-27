@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 
 SESSION_ID = os.environ.get("FAKE_CLAUDE_SESSION_ID", "fake-live-session")
 WAKE_S = float(os.environ.get("FAKE_CLAUDE_WAKE_S", "0.3"))
@@ -70,6 +71,9 @@ _emit_lock = threading.Lock()
 
 def emit(obj: dict) -> None:
     obj.setdefault("session_id", SESSION_ID)
+    if obj.get("type") == "result":  # CLI 2.1.358 (#1877)
+        now = datetime.now(UTC).isoformat(timespec="milliseconds")
+        obj.setdefault("written_at", now.replace("+00:00", "Z"))
     with _emit_lock:  # the stdin reader emits too (#383 acks)
         print(json.dumps(obj), flush=True)
 
@@ -2924,6 +2928,7 @@ def main() -> None:
         print(f"unknown scenario {scenario!r}", file=sys.stderr)
         sys.exit(2)
     signal.signal(signal.SIGINT, _exit_on_sigint)
+    _maybe_ignore_sigint()
     threading.Thread(target=_reader, daemon=True).start()
     first = next_user(30.0)
     if not isinstance(first, dict):

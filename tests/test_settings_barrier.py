@@ -401,6 +401,23 @@ async def test_1872_a_voice_note_in_between_does_not_save_the_album(
     assert not any("nothing running" in text for text in sent)
 
 
+async def test_1872_a_caption_is_not_a_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Behind a voice note, an album captioned ``/new`` dropped the one before."""
+
+    async def transcribe(**_: Any) -> None:
+        await anyio.sleep(0.1)
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    voice = replace(_msg("", 12), voice=TelegramVoice("v", None, None, None, {}))
+    saved, _, sent = await _albums(
+        tmp_path, [_part("old", 11, "read this"), voice, _part("next", 13, "/new")]
+    )
+    assert any("old11" in name for name in saved)
+    assert not any("Dropped" in text for text in sent)
+
+
 async def test_1872_only_the_senders_own_album_in_that_topic_is_dropped(
     tmp_path: Path,
 ) -> None:

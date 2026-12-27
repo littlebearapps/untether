@@ -4945,9 +4945,9 @@ async def run_main_loop(
 
             def drop_albums(msg: TelegramIncomingMessage) -> None:
                 found = _classify_message(msg, files_enabled=cfg.files.enabled)
-                if not found.is_forward_candidate and (
-                    found.is_cancel or found.command_id == "new"
-                ):
+                if found.is_forward_candidate or found.is_media_group_document:
+                    return
+                if found.is_cancel or found.command_id == "new":
                     media_group_buffer.drop(
                         msg, command="cancel" if found.is_cancel else "new"
                     )

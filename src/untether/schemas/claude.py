@@ -282,6 +282,9 @@ class StreamResultMessage(
     # the subtype is then usually ``success``, sometimes
     # ``error_during_execution`` — classify on this field, never on subtype.
     terminal_reason: str | None = None
+    # #1877: when the CLI wrote the line (ISO 8601, UTC, ms; seen on 2.1.358).
+    # Any, like ``origin``.
+    written_at: Any = None
     # What started the turn (user / task notification / …); read by #812.
     # Any, not dict: a non-object origin must not drop the result line —
     # readers check ``isinstance(origin, dict)`` first.

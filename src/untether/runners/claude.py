@@ -23,7 +23,7 @@ import tty
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -934,7 +934,7 @@ async def close_live_session(
         live.closed_idle_clean = _is_clean_idle(live)
         live.closed_turn_idle = live.idle and not live.state.awaiting_injected
         if live.stops_now:
-            live.state.turns_over = True
+            live.state.turns_over_at = time.time()
             live.stop_requested.set()
         candidates = _hooks_at_close(live)
         # Never claim more hooks than live hook processes (and never more than
@@ -1204,12 +1204,26 @@ def _is_clean_idle(live: LiveSession) -> bool:
     )
 
 
+def _written_before(written_at: Any, at: float) -> bool:
+    try:
+        return datetime.fromisoformat(written_at).timestamp() < at
+    except (TypeError, ValueError):
+        return False
+
+
 def _without_late_turn(
-    state: ClaudeStreamState, events: list[UntetherEvent]
+    state: ClaudeStreamState,
+    events: list[UntetherEvent],
+    *,
+    closed_at: float,
+    written_at: Any = None,
 ) -> list[UntetherEvent]:
-    """#1877: *events* without a turn that opened after the session was closed
-    for good. One that still ended well had finished before the close, and only
-    its lines came late: its answer isn't lost."""
+    """#1877: *events* without a turn that was still open, or opened, after the
+    session was closed for good at *closed_at*. One whose result Claude wrote
+    (*written_at*) before that was only waiting to be read: its answer isn't
+    lost."""
+    if state.turn_open or state.pending_turn_since is not None:
+        state.late_turn_opened.set()
     out: list[UntetherEvent] = []
     for evt in events:
         late = state.turn_open or state.late_turn or isinstance(evt, TurnEvent)
@@ -1218,7 +1232,7 @@ def _without_late_turn(
             continue
         state.late_turn.append(evt)
         if isinstance(evt, TurnEvent) and evt.phase == "completed":
-            if evt.ok:
+            if _written_before(written_at, closed_at):
                 out.extend(state.late_turn)
             state.late_turn.clear()
     return out
@@ -2535,10 +2549,12 @@ class ClaudeStreamState:
     # #776: why the live session's stdin was closed (idle_no_tasks /
     # max_hold / abs_cap / cancel / new / drain); None while still open.
     live_close_reason: str | None = None
-    # #1877: closed for good between turns (``LiveSession.stops_now``), and the
-    # events of a turn that opened all the same.
-    turns_over: bool = False
+    # #1877: when the session was closed for good between turns (wall clock,
+    # ``LiveSession.stops_now``); then the events of a turn read after that, and
+    # the signal that one is opening.
+    turns_over_at: float | None = None
     late_turn: list[UntetherEvent] = field(default_factory=list)
+    late_turn_opened: anyio.Event = field(default_factory=anyio.Event)
     # #1001: the idle live session's process died without a close by
     # Untether (``external_signal`` / ``crash`` / ``exited``); None otherwise.
     live_exit_cause: str | None = None
@@ -12508,7 +12524,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # plain hooks finish their teardown — a rewake that fires after
         # stdin closed is dropped by the CLI regardless (§A1 P5-B).
         # #1877: no grace for work that must not run on.
-        no_grace = live.stops_now and not live.closed_idle_clean
+        no_grace = live.stops_now and (
+            not live.closed_idle_clean or live.state.pending_turn_since is not None
+        )
         hooks_evident = bool(live.close_hooks) or no_grace
         if not hooks_evident and grace_start_diag is not None:
             proc_hooks = _scan_hook_children(grace_start_diag.child_pids)
@@ -12554,10 +12572,16 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         )
         with anyio.move_on_after(grace_s):
             # #1877: a turn that opens after such a close ends the grace.
-            while not reader_done.is_set() and not (live.stops_now and not live.idle):
-                with anyio.move_on_after(0.1):
-                    await reader_done.wait()
-        stopped_early = no_grace or (live.stops_now and not live.idle)
+            late_turn = live.state.late_turn_opened
+            async with anyio.create_task_group() as waits:
+
+                async def until(event: anyio.Event) -> None:
+                    await event.wait()
+                    waits.cancel_scope.cancel()
+
+                waits.start_soon(until, reader_done)
+                waits.start_soon(until, late_turn)
+        stopped_early = no_grace or late_turn.is_set()
         if reader_done.is_set() or proc is None or proc.returncode is not None:
             return "exited_after_close"
         sid = live.session_id
@@ -12582,7 +12606,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 session_id=sid,
                 close_reason=live.close_reason,
                 live_tasks=live_tasks,
-                turn_open=not live.idle,
+                turn_open=live.state.late_turn_opened.is_set(),
             )
         else:
             run_logger.warning(
@@ -12623,6 +12647,8 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # quarantine decision must not be lost to that cancellation.
         stopped_clean = False
         live.exit_stage = "sigint"  # #820: before the signal, not after
+        # #590: what the CLI leaves behind is swept after its exit, by this list.
+        _capture_orphan_descendants(live.state, source="close", pid=proc.pid)
         with anyio.CancelScope(shield=True):
             signal_pid_group(proc.pid, signal.SIGINT)
             with anyio.move_on_after(self._live_close_sigint_grace_s):
@@ -13536,7 +13562,14 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # Auto-approve queue is drained asynchronously in run_impl
         # after events are yielded (see _drain_auto_approve)
 
-        return _without_late_turn(state, events) if state.turns_over else events
+        if state.turns_over_at is None:
+            return events
+        return _without_late_turn(
+            state,
+            events,
+            closed_at=state.turns_over_at,
+            written_at=getattr(data, "written_at", None),
+        )
 
     def process_error_events(
         self,
