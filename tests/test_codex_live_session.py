@@ -1222,3 +1222,14 @@ async def test_1867_the_cards_cancel_button_works_while_the_turn_is_starting(
     fake = Fake(tmp_path, messages=[["ANSWER A", "final_answer"]], followup=followup)
     await tap_in_the_gap(_live_runner(fake), RESUME, "ANSWER A", gap="sent")
     assert len(fake.requests("turn/start")) == 2
+
+
+@pytest.mark.anyio
+async def test_1867_a_second_tap_leaves_the_running_turn_alone(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    from tests.test_live_session_bridge import double_tap_while_running
+
+    fake = Fake(tmp_path, messages=[["ANSWER A", "final_answer"]], complete_delay=1.5)
+    await double_tap_while_running(_live_runner(fake), RESUME, "ANSWER A")
+    assert len(fake.requests("turn/start")) == 1

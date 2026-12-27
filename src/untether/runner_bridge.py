@@ -3092,9 +3092,9 @@ class RunningTask:
     # #1732: set by /new (after a /cancel too): nothing may run on in its live
     # session, not even a turn that opens while the close is finishing.
     reset: anyio.Event = field(default_factory=anyio.Event)
-    # #1867: the cards /cancel was asked for on. A follow-up written into the
-    # session whose turn never opened ends as cancelled, not as "send it again".
-    cancelled_cards: set[MessageRef] = field(default_factory=set)
+    # #1867: follow-ups cancelled from their own card before their turn opened
+    # (card -> the message it answers): the run's end marks the card cancelled.
+    cancelled_followups: dict[MessageRef, MessageRef] = field(default_factory=dict)
 
 
 RunningTasks = dict[MessageRef, RunningTask]
@@ -7577,36 +7577,38 @@ def pop_followup_anchor(
 def task_behind_card(
     running_tasks: RunningTasks, card: MessageRef
 ) -> RunningTask | None:
-    """The run that a cancel on *card* stops.
+    """The run that a cancel on *card* stops, and nothing else with it.
 
     #1867: also for a follow-up written into a live session whose turn isn't
-    open here yet. The engine may be working on it, but its events wait until
-    the answer before it has been sent. Ask the scheduler first: a follow-up
-    still waiting to be written has an anchor too, and is only dropped."""
+    open here yet: its events wait until the answer before it has been sent.
+    Only while the engine's own state says that it is the session's next turn;
+    a follow-up still waiting to be written, or one the engine gave up on, has
+    an anchor too, and a cancel would hit another turn."""
     if (task := running_tasks.get(card)) is not None:
         return task
-    for session_id, _reply_to, placeholder in _FOLLOWUP_ANCHORS.values():
-        if placeholder == card:
-            # The newest: an older process of the session may still be closing.
-            for task in reversed(running_tasks.values()):
-                if task.resume is not None and task.resume.value == session_id:
-                    return task
+    newest_first = [*running_tasks.values()][::-1]  # an older one may be closing
+    for task in newest_first:
+        if card in task.cancelled_followups:
+            return task  # a second tap
+    for command_uuid, (session_id, _reply_to, shown) in _FOLLOWUP_ANCHORS.items():
+        if shown != card:
+            continue
+        for task in newest_first:
+            if task.resume is None or task.resume.value != session_id:
+                continue
+            live = live_backend(task.resume.engine)
+            if live is not None and live.followup_next(session_id, command_uuid):
+                return task
+            return None
     return None
 
 
-def pop_cancelled_followups(
-    cards: set[MessageRef],
-) -> list[tuple[MessageRef, MessageRef]]:
-    """#1867: (reply_to, card) of the follow-ups cancelled from their own card
-    before their turn opened."""
-    found = [
-        (uuid, reply_to, card)
-        for uuid, (_session, reply_to, card) in _FOLLOWUP_ANCHORS.items()
-        if card is not None and card in cards
-    ]
-    for uuid, _, _ in found:
-        del _FOLLOWUP_ANCHORS[uuid]
-    return [(reply_to, card) for _, reply_to, card in found]
+def note_card_cancelled(task: RunningTask, card: MessageRef) -> None:
+    """*task* is cancelled from *card*: if that is a follow-up's whose turn
+    isn't open yet, the run's end closes it."""
+    for _session_id, reply_to, shown in _FOLLOWUP_ANCHORS.values():
+        if shown == card:
+            task.cancelled_followups[card] = reply_to
 
 
 def _consume_absorbed_anchor(evt: UntetherEvent) -> None:
@@ -10638,6 +10640,7 @@ async def handle_message(
             and running_tasks is not None
         ):
             running_tasks[ctx.progress_ref] = running_task
+            running_task.cancelled_followups.pop(ctx.progress_ref, None)
 
     async def _create_turn_progress(ctx: _TurnCtx) -> None:
         st = await send_initial_progress(
@@ -10833,8 +10836,11 @@ async def handle_message(
         """Follow-ups written into the live session whose turn never started
         (the session ended first) must not sit on "⏳ queued" forever."""
         if running_task is not None:
-            # First, also those still being written: the user is done with them.
-            for reply_to, card in pop_cancelled_followups(running_task.cancelled_cards):
+            # First, also one whose write has failed and has no anchor any more.
+            for card, reply_to in [*running_task.cancelled_followups.items()]:
+                for uuid, entry in [*_FOLLOWUP_ANCHORS.items()]:
+                    if entry[2] == card:
+                        del _FOLLOWUP_ANCHORS[uuid]
                 try:
                     await _deliver_turn_cancelled(
                         _TurnCtx(

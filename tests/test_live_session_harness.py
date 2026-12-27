@@ -1592,3 +1592,17 @@ async def test_1732_new_stops_a_turn_that_opens_while_cancel_is_closing(
             timings={"_live_close_grace_s": 15.0},
         )
     assert took[0] < 7  # the grace alone is 15 s
+
+
+async def test_1867_a_second_tap_leaves_the_running_turn_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_live_session_bridge import double_tap_while_running
+    from untether.model import ResumeToken
+
+    _watchdog(monkeypatch, post_result_limbo_grace=30.0)
+    os.environ["FAKE_CLAUDE_SCENARIO"] = "followup"
+    os.environ["FAKE_CLAUDE_RESULT_DELAY_S"] = "1.5"
+    runner = _LiveRunner(claude_cmd=str(FAKE_CLI), permission_mode="bypassPermissions")
+    token = ResumeToken("claude", "fake-live-session")
+    await double_tap_while_running(runner, token, "FIRST")

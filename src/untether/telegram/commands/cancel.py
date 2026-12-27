@@ -8,6 +8,7 @@ from ...progress import ProgressTracker
 from ...runner_bridge import (
     RunningTask,
     RunningTasks,
+    note_card_cancelled,
     running_task_is_delivered_teardown,
     running_task_is_idle_after_result,
     task_behind_card,
@@ -338,7 +339,9 @@ async def handle_cancel(
         chat_id=chat_id,
         progress_message_id=reply_id,
     )
-    running_task.cancelled_cards.add(progress_ref)
+    note_card_cancelled(running_task, progress_ref)
+    if scheduler is not None:
+        scheduler.drop_if_unwritten(progress_ref.channel_id, progress_ref.message_id)
     running_task.cancel_requested.set()
     _drop_first_start_waiters(chat_id, running_task)
 
@@ -446,7 +449,9 @@ async def handle_callback_cancel(
         chat_id=query.chat_id,
         progress_message_id=query.message_id,
     )
-    running_task.cancelled_cards.add(progress_ref)
+    note_card_cancelled(running_task, progress_ref)
+    if scheduler is not None:
+        scheduler.drop_if_unwritten(progress_ref.channel_id, progress_ref.message_id)
     running_task.cancel_requested.set()
     _drop_first_start_waiters(query.chat_id, running_task)
     await cfg.bot.answer_callback_query(

@@ -3020,6 +3020,19 @@ async def test_a_followups_cancel_button_works_before_its_card_is_edited(
     assert not any("SECOND" in text for text in shown)
 
 
+def _next_turn_is(monkeypatch, engine: str, command_uuid: str | None) -> None:
+    """What the engine's backend says is next (the runner here is a fake)."""
+    from untether.live_sessions import live_backend
+
+    monkeypatch.setattr(
+        type(live_backend(engine)),
+        "followup_next",
+        lambda _self, session_id, uuid: (
+            (session_id, uuid) == ("sid-card", command_uuid)
+        ),
+    )
+
+
 class _SlowAnswerTransport(FakeTransport):
     """The answer before the follow-up's takes a while to go out."""
 
@@ -3064,9 +3077,10 @@ class _TwoFollowupsRunner(_FollowupRunner):
 @pytest.mark.parametrize("before", ["FIRST", "WAKE"])
 @pytest.mark.parametrize("engine", ["claude", "codex", "antigravity"])
 async def test_1867_cancel_works_while_the_answer_before_is_sent(
-    engine: str, before: str, via: str
+    engine: str, before: str, via: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The follow-up is in the session, but its turn isn't open here yet."""
+    _next_turn_is(monkeypatch, engine, "uuid-card")
     runner = (_FollowupRunner if before == "FIRST" else _TwoFollowupsRunner)(engine)
     transport = _SlowAnswerTransport(before)
 
@@ -3166,50 +3180,152 @@ async def tap_in_the_gap(
     assert not [n for n in names if n.endswith("died_unexpectedly")]
 
 
-async def test_1867_a_follow_up_not_written_yet_is_only_dropped() -> None:
-    """Its anchor exists while the session is asked: that must not stop the
-    run it waits behind."""
-    from untether.scheduler import InjectCancel, ThreadJob, ThreadScheduler
+async def double_tap_while_running(
+    runner, token: ResumeToken, answer: str, release=lambda: None
+) -> None:
+    """#1867: the follow-up still waits for the turn before it. The first tap
+    drops it; the next ones, before and after the injector has noticed, must
+    not stop that turn."""
+    from untether.live_followup import inject_live_followup
+    from untether.live_sessions import live_backend
+    from untether.scheduler import ThreadScheduler
 
-    job = ThreadJob(
-        chat_id=123,
-        user_msg_id=11,
-        text="B",
-        resume_token=ResumeToken(engine="codex", value="sid-card"),
-        progress_ref=_CARD,
-    )
+    transport, running, resumed = FakeTransport(), {}, []
 
-    async def run_job(_job) -> None:  # pragma: no cover
-        raise AssertionError
+    async def run_job(job) -> None:
+        resumed.append(job.text)
 
+    def texts() -> list[str]:
+        calls = (*transport.edit_calls, *transport.send_calls)
+        return [c["message"].text for c in calls]
+
+    async def drive(scheduler: ThreadScheduler) -> None:
+        while not any(t.resume for t in running.values()):
+            await anyio.sleep(0.01)
+        await scheduler.enqueue_resume(123, 11, "B", token, progress_ref=_CARD)
+        while not rb._FOLLOWUP_ANCHORS:  # offered: it waits for the turn's end
+            await anyio.sleep(0.01)
+        taps = [await _tap_cancel(running, scheduler=scheduler) for _ in range(2)]
+        await anyio.sleep(0.4)
+        assert rb._FOLLOWUP_ANCHORS == {}
+        taps.append(await _tap_cancel(running, scheduler=scheduler))
+        release()
+        assert taps[0] == "dropped from queue."
+        assert all("nothing is currently running" in tap for tap in taps[1:])
+        assert not any(t.cancel_requested.is_set() for t in running.values())
+        while not any(answer in text for text in texts()):
+            await anyio.sleep(0.02)
+        await live_backend(token.engine).close(token.value, "test")
+
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tg:
+            scheduler = ThreadScheduler(
+                task_group=tg, run_job=run_job, inject_job=inject_live_followup
+            )
+            tg.start_soon(drive, scheduler)
+            await rb.handle_message(
+                rb.ExecBridgeConfig(
+                    transport=transport,
+                    presenter=MarkdownPresenter(),
+                    final_notify=False,
+                ),
+                runner=runner,
+                incoming=rb.IncomingMessage(channel_id=123, message_id=10, text="A"),
+                resume_token=None,
+                running_tasks=running,
+                on_thread_known=scheduler.note_thread_known,
+            )
+    assert resumed == [] and not any("cancelled" in text for text in texts())
+
+
+@pytest.mark.parametrize("engine", ["claude", "codex", "antigravity"])
+async def test_1867_a_stale_card_never_cancels_a_later_turn(
+    engine: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine gave up on the follow-up; its card and anchor are left."""
     rb.register_followup_anchor(
-        "uuid-card",
+        "uuid-old",
         session_id="sid-card",
         reply_to=MessageRef(channel_id=123, message_id=11),
         placeholder=_CARD,
-        in_flight=True,
     )
-    task = rb.RunningTask(resume=job.resume_token)
+    task = rb.RunningTask(resume=ResumeToken(engine=engine, value="sid-card"))
     running = {MessageRef(channel_id=123, message_id=5): task}
-    async with anyio.create_task_group() as tg:
-        scheduler = ThreadScheduler(task_group=tg, run_job=run_job)
-        key = (123, _CARD.message_id)
-        scheduler._queued_by_progress[key] = job
-        scheduler._injecting[key] = InjectCancel()
-        assert await _tap_cancel(running, scheduler=scheduler) == "dropped from queue."
-    assert not task.cancel_requested.is_set()
-    rb.settle_followup_anchor("uuid-card", written=False)
+    try:
+        for upcoming in ("uuid-later", None):
+            _next_turn_is(monkeypatch, engine, upcoming)
+            assert "nothing is currently running" in await _tap_cancel(running)
+        assert not task.cancel_requested.is_set()
+    finally:
+        rb._FOLLOWUP_ANCHORS.clear()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("next", True),
+        ("a turn is open", False),
+        ("given up", False),
+        ("another one", False),
+        ("not written", False),
+    ],
+)
+@pytest.mark.parametrize("engine", ["claude", "codex", "antigravity"])
+async def test_1867_what_each_engine_says_is_next(
+    engine: str, case: str, expected: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from collections import deque
+    from types import SimpleNamespace
+
+    from untether.antigravity import live as agy_live
+    from untether.live_sessions import live_backend
+    from untether.runners import claude, codex_app_server
+
+    long_ago = time.monotonic() - 10_000
+    uuids = {"another one": ["other"], "not written": []}.get(case, ["u"])
+    since = long_ago if case == "given up" else time.monotonic()
+    is_open = case == "a turn is open"
+    if engine == "claude":
+        state = claude.ClaudeStreamState()
+        state.completed_turns, state.turn_open = 1, is_open
+        state.awaiting_injected = dict.fromkeys(uuids, since)
+        live = claude.LiveSession(session_id="sid", state=state, stdin=None)
+        monkeypatch.setitem(claude._LIVE_SESSIONS, "sid", live)
+    elif engine == "codex":
+        wait = codex_app_server._StartWait(
+            command_uuid=(uuids or ["u"])[0], text="B", sent=bool(uuids), at=since
+        )
+        state = SimpleNamespace(
+            live_mode=True, thread_id="sid", turn_open=is_open, pending_start=wait
+        )
+        monkeypatch.setitem(codex_app_server._RUNS_BY_THREAD, "sid", state)
+    else:
+        state = SimpleNamespace(
+            session_id="sid",
+            warm_turn_open=is_open,
+            warm_uuids=deque(uuids),
+            warm_expired=0,
+            warm_written_at=since,
+        )
+        entry = SimpleNamespace(state=state)
+        monkeypatch.setattr(agy_live, "entry", lambda _sid: entry)
+    assert live_backend(engine).followup_next("sid", "u") is expected
 
 
 @pytest.mark.parametrize("cancelled", [True, False])
+@pytest.mark.parametrize("engine", ["claude", "codex", "antigravity"])
 async def test_1867_a_write_that_fails_after_the_cancel_is_not_run_later(
-    cancelled: bool,
+    engine: str, cancelled: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The cancel stops the process while the follow-up is being written."""
     from untether.scheduler import ThreadScheduler
 
+    _next_turn_is(monkeypatch, engine, "uuid-card")
     ran: list[str] = []
     claimed, dead = anyio.Event(), anyio.Event()
+    runner, transport = _FollowupRunner(engine), _SlowAnswerTransport("FIRST")
+    key = (123, _CARD.message_id)
 
     async def run_job(job) -> None:
         ran.append(job.text)
@@ -3218,17 +3334,33 @@ async def test_1867_a_write_that_fails_after_the_cancel_is_not_run_later(
         assert cancel.claim()
         claimed.set()
         await dead.wait()
+        rb.settle_followup_anchor("uuid-card", written=False)
         return False
 
     async with anyio.create_task_group() as tg:
         scheduler = ThreadScheduler(task_group=tg, run_job=run_job, inject_job=inject)
-        token = ResumeToken(engine="claude", value="sid-card")
-        await scheduler.enqueue_resume(123, 11, "B", token, progress_ref=_CARD)
-        await claimed.wait()
-        if cancelled:
-            assert await scheduler.cancel_queued(123, _CARD.message_id) is None
-        dead.set()
+
+        async def drive(running) -> None:
+            await transport.sending.wait()
+            token = ResumeToken(engine=engine, value="sid-card")
+            await scheduler.enqueue_resume(123, 11, "B", token, progress_ref=_CARD)
+            await claimed.wait()
+            if cancelled:
+                for _ in range(2):
+                    text = await _tap_cancel(running, scheduler=scheduler)
+                    assert text == "cancelling..."
+            dead.set()
+            await anyio.sleep(0.05)
+            assert key not in scheduler._queued_by_progress
+            transport.go.set()
+            runner.finish.set()
+            runner.close.set()
+
+        await _with_followup(runner, transport, drive)
     assert ran == ([] if cancelled else ["B"])
+    if cancelled:
+        (card,) = [c["message"] for c in transport.edit_calls if c["ref"] == _CARD]
+        assert card.text.startswith("`cancelled`")
 
 
 async def test_a_followup_that_ends_before_its_card_is_edited_leaves_no_card() -> None:
