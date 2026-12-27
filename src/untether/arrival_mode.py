@@ -46,9 +46,13 @@ class _Record:
 
 
 _RECORDS: OrderedDict[tuple[int, int], _Record] = OrderedDict()
-# Most messages never start a run and just age out. So would one that waits
-# through this many newer ones.
+# Most messages never start a run and just age out.
 _RECORDS_MAX = 4096
+# What is left of the records that aged out, per chat: the newest message among
+# them, and every mode one of them was sent in, per engine. A message that still
+# waits after that many newer ones is held to all of these: stricter, maybe, than
+# the mode it was sent in, never looser.
+_AGED_OUT: dict[int, tuple[int, dict[str, set[str | None]]]] = {}
 
 # The settings command that is running (``settings_barrier``).
 SOURCE: ContextVar[object | None] = ContextVar(
@@ -125,7 +129,32 @@ def note_arrival(
     )
     _RECORDS.move_to_end(key)
     while len(_RECORDS) > _RECORDS_MAX:
-        _RECORDS.popitem(last=False)
+        _age_out()
+
+
+def _age_out() -> None:
+    (chat_id, message_id), record = _RECORDS.popitem(last=False)
+    newest, modes = _AGED_OUT.get(chat_id, (message_id, {}))
+    parts = [record, *(_RECORDS.get((chat_id, part)) for part in record.parts)]
+    for part in parts:  # one that ran as one prompt with it, too
+        for engine in part.modes if part is not None else ():
+            modes.setdefault(engine, set()).add(_mode(part, engine))
+    _AGED_OUT[chat_id] = (max(newest, message_id), modes)
+
+
+def _mode(record: _Record, engine: str) -> str | None:
+    modes = record.modes[engine]
+    if UNKNOWN in modes and record.now is not None:
+        pairs = zip(modes, record.now(engine), strict=True)
+        modes = tuple(now if mode == UNKNOWN else mode for mode, now in pairs)
+    return modes[0] or modes[1]
+
+
+def _aged_out_modes(chat_id: int, message_id: int, engine: str) -> list[str | None]:
+    newest, modes = _AGED_OUT.get(chat_id, (None, {}))
+    if newest is None or message_id > newest:
+        return []
+    return sorted(modes.get(engine, ()), key=lambda mode: mode or "")
 
 
 def mode_changed(
@@ -171,17 +200,14 @@ def arrival_modes(chat_id: int, message_id: int, engine: str) -> list[str | None
     """The mode of each part (None: none set)."""
     record = _RECORDS.get((chat_id, message_id))
     if record is None:
-        return []
+        return _aged_out_modes(chat_id, message_id, engine)
     found: list[str | None] = []
     for message in sorted(record.parts):
         part = _RECORDS.get((chat_id, message))
-        if part is None or engine not in part.modes:
-            continue
-        modes = part.modes[engine]
-        if UNKNOWN in modes and part.now is not None:
-            pairs = zip(modes, part.now(engine), strict=True)
-            modes = tuple(now if mode == UNKNOWN else mode for mode, now in pairs)
-        found.append(modes[0] or modes[1])
+        if part is None:
+            found += _aged_out_modes(chat_id, message, engine)
+        elif engine in part.modes:
+            found.append(_mode(part, engine))
     return found
 
 
