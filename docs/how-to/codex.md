@@ -171,8 +171,10 @@ See [Plan mode → Codex](plan-mode.md#codex-cli-plan-first).
 
 ### Questions
 
-Codex asks questions only in Plan mode. Each one shows as option buttons plus **Other (type reply)**, up to three
-questions at a time; tap an option or type your answer. Only the first four options get a button; the card says how
+A question shows as option buttons plus **Other (type reply)**; tap an option or type your answer. Codex asks mostly in
+Plan mode, but recent versions can ask in any mode and then wait. Your answer goes straight into the waiting run, even
+if follow-ups are set to queue ([#1850](https://github.com/littlebearapps/untether/issues/1850)). If Codex doesn't wait, the
+question is in its answer, and yours is the next message. Only the first four options get a button; the card says how
 many more there are, and you can type one of those ([#1712](https://github.com/littlebearapps/untether/issues/1712)). A question Codex marks as secret is never echoed, logged or
 shown on the progress message. To stop the buttons, turn off `/config` → **Questions (plan mode only)**: Codex then
 gets an empty answer and carries on with its best judgement.
@@ -236,7 +238,7 @@ In a Safe or Ask before writes chat, a scheduled run is read-only and its answer
 ## Not supported yet
 
 - Approval cards, plan mode, questions, steer, live sessions, `/compact` and context % on the exec transport.
-- Questions outside Plan mode, and Codex's own "clear context and implement" step after a plan.
+- Codex's own "clear context and implement" step after a plan.
 - Other kinds of request from Codex (such as an MCP server asking for input): Untether declines them with one ⚠️
   row.
 - Codex Cloud and remote app servers: `--cloud`, `--env`, `--remote` and `--remote-auth-token-env` are refused in

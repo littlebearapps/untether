@@ -49,6 +49,9 @@ class AskQuestionState:
     # When the current question was asked, not when it was on the screen: only
     # Telegram's answer says that (``tap_guard.first_shown``).
     asked_at: float = field(default_factory=time.monotonic)
+    # #1850: the engine isn't blocked on it: any message steered into its turn
+    # can be the answer (Codex's async question tool).
+    by_steer: bool = False
 
 
 # Active AskUserQuestion flows: request_id -> AskQuestionState

@@ -680,12 +680,23 @@ async def test_write_failure_falls_back() -> None:
     assert live.state.awaiting_injected == {}
 
 
-async def test_ask_pending_wins_over_steer() -> None:
+async def test_ask_pending_wins_over_steer(monkeypatch: pytest.MonkeyPatch) -> None:
     _live, pipe = _install()
     claude_mod._PENDING_ASK_REQUESTS["req-1"] = (CHAT, "Which one?")
+    monkeypatch.setitem(claude_mod._REQUEST_TO_SESSION, "req-1", SID)
     cfg = _cfg("steer")
     assert await _steer(cfg) is False
     assert pipe.sent == [] and _texts(cfg) == []
+
+
+async def test_1850_another_runs_question_holds_no_steer_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _live, pipe = _install()
+    claude_mod._PENDING_ASK_REQUESTS["req-1"] = (CHAT, "Which one?")
+    monkeypatch.setitem(claude_mod._REQUEST_TO_SESSION, "req-1", "another-session")
+    assert await _steer(_cfg("queue"), override="steer") is True
+    assert len(pipe.sent) == 1
 
 
 async def test_options_changed_on_idle_session_defers_to_queue() -> None:

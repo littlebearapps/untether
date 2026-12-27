@@ -309,7 +309,7 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   your message again" (`codex.app_server.plan_mode_stuck`), and marks the thread so the next run resets it.
 - **Exec.** Exec can't send a collaboration mode, so after switching a plan-touched chat to `transport = "exec"`, send
   `/new`.
-- **Questions.** Codex asks only in Plan mode (`item/tool/requestUserInput`; `default_mode_request_user_input` is off).
+- **Questions.** The blocking tool is offered only in Plan mode (`item/tool/requestUserInput`; `default_mode_request_user_input` is off).
   In an attended run with Ask mode on (`/config` → **Questions (plan mode only)**) the request goes to the shared ask
   keyboard: up to 3 questions, up to 4 option buttons each plus "Other (type reply)", titled `<header>: <question>`
   (`codex.app_server.question`). A tap or typed reply goes back as `{answers: {<id>: {answers: [..]}}}`
@@ -330,6 +330,18 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   Codex: <option>". A typed reply also answers, and any later run on the thread retires the card ("No longer current").
   Several questions, a free-text question, cron/webhook runs and Ask mode off get the text only (typed reply). The
   blocking `item/tool/requestUserInput` path above is unchanged.
+- **Codex waits inside the turn ([#1850](https://github.com/littlebearapps/untether/issues/1850)).** Codex often goes on after the tool call: the default model sleeps
+  ("sleeping 720m") until a user message comes, in any permission mode. So in an attended run with Ask mode on
+  the question gets its card the moment the item completes: the same shared ask keyboard as the blocking tool
+  (`_ask_card`; `codex.app_server.question method=request_user_input_async`), with the usual push and the usual rules for typed
+  answers. All questions of the message are on it, free text too. The answer goes into the open turn as `turn/steer`
+  (`codex.app_server.async_question.answered outcome=…`, length only), whatever the chat's Follow-up setting is, because
+  a queued message would wait for the turn that waits for it. It's the bare answer, or `Q: … / A: …` when Codex has
+  more than one question open. When Codex echoes the steer the row closes `❓ answered` and the question leaves the final. If the
+  turn ends first, the row reads "❓ no answer before the turn ended" and the final and card above follow, so it is
+  asked in one place at a time. A steer that is refused, or not echoed by the turn's end, counts as not answered. A refused typed
+  answer isn't passed on as a prompt (the chat may be on another run): the reply says to send it again.
+  `/steer <answer>` closes the card too when one question is open; with several, it closes none.
 - **Secret questions.** For a question marked `isSecret`, the typed reply is never echoed ("Answer sent to Codex."),
   logged or shown on a row (`❓ answered (hidden)`), and leaves Untether's stores once sent. The user's own message
   stays in the chat.
@@ -338,7 +350,7 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
 - **Unattended plan runs.** A cron or webhook run in `plan` posts the plan as its final with no card and a 🔒 footer
   (`permission.unattended_deny reason=plan_mode`) whose hint names `permission_mode = "auto"`.
 - **Not built.** A fresh-thread "clear context and implement" (`thread/prepareApprovedPlan`, DEC-17),
-  `collaborationMode/list`, and questions outside Plan mode.
+  `collaborationMode/list`, and the blocking question tool outside Plan mode (the async tool isn't tied to it).
 
 ## Native-vs-custom register
 
@@ -405,5 +417,6 @@ What the Codex runner builds itself, and why (native-first rule, step 4). Checke
 | Plan checklist row ([#965](https://github.com/littlebearapps/untether/issues/965)) | native, opportunistic | 0.171.0, 2026-11-28 (P7) | `turn/plan/updated` (stable) depends on the model calling `update_plan`; P7 saw none on `gpt-6.1-sol`. A row only when it arrives |
 | Question buttons ([#965](https://github.com/littlebearapps/untether/issues/965)) | native + rendering | 0.171.0, 2026-11-28 (P7) | `item/tool/requestUserInput` is a stable method with an "EXPERIMENTAL" payload, read leniently (null `options`, at most 3 questions and 4 options); the shared ask keyboard is Untether's surface |
 | Async question card ([#1688](https://github.com/littlebearapps/untether/issues/1688)) | native + rendering | 0.179.0, 2026-12-21 | `request_user_input_async` arrives as the stable `agentMessage.delivery`/`questions` fields; the answer is a plain next user message, as the tool's contract says (Codex has no answer request for it). The option buttons and their store (reusing the plan card's) are Untether's surface. Not built: buttons for several questions or free-text questions (typed reply). No native opt-out exists that keeps the blocking tool (openai/codex#43821) |
+| Answer to an async question while the turn runs ([#1850](https://github.com/littlebearapps/untether/issues/1850)) | native `turn/steer`, shared ask keyboard | 0.179.0, 2026-12-27 (schema, tool text) | No reply channel exists that beats a steer: `AsyncUserInputQuestion` is `{title, options}` with no id to answer to, no server request comes, and the only client methods for a running turn are `turn/steer` and `turn/interrupt`. `expectedTurnId` makes Codex refuse an answer for another turn. Codex doesn't say whether it waits, so every question is shown at once. Not covered: `send_message_to_user_async`, its sibling tool for a plain message, which still shows only with the final |
 | `isSecret` never echoed ([#965](https://github.com/littlebearapps/untether/issues/965), D5) | custom (policy) | 0.171.0, 2026-11-28 | Codex flags the question, but the answer passes through Telegram and Untether. Untether never repeats, logs or shows it and drops it once sent; the user's own message isn't deleted |
 | Empty answers for unattended runs and Ask mode off ([#965](https://github.com/littlebearapps/untether/issues/965)) | native fallback | 0.171.0, 2026-11-28 | `{answers: {}}` is a valid `ToolRequestUserInputResponse`, and Codex's Plan template has the model carry on with its best judgement when a question comes back unanswered. It replaces the old `-32601` refusal |

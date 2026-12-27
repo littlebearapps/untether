@@ -859,9 +859,9 @@ class AppServerRunState(CodexRunState):
     experimental: bool = False
     reset: bool = False
     plan_text: str | None = None
-    # #1688: this turn's ``request_user_input_async`` message (its text and
-    # questions); the answer comes back as the next user message.
-    async_question: cas.AgentMessageItem | None = None
+    # #1688: this turn's ``request_user_input_async`` messages (text and
+    # questions) Codex hasn't read an answer to; the answer is a user message.
+    async_questions: list[cas.AgentMessageItem] = field(default_factory=list)
     # The chat's effort at spawn (a live follow-up has no run options).
     effort: str | None = None
     # 965-2 plan card: ``plan-auto`` approves by itself; ``approved_plan`` =
@@ -1827,6 +1827,30 @@ class CodexAppServerRunner(CodexRunner):
             logger.warning("codex.app_server.question_unreadable")
             state.outbox.append(("reply", msg.id, {"answers": {}}))  # type: ignore[arg-type]
             return []
+        return [self._ask_card(state, cards, msg.id, msg.method, questions, ids)]
+
+    def _async_question_rows(
+        self, item: cas.AgentMessageItem, state: AppServerRunState
+    ) -> list[UntetherEvent]:
+        """#1850: Codex can wait for the answer inside the turn, so the question
+        gets its card now. Nobody to ask (cron/webhook, Ask mode off): the
+        final has the text, as before."""
+        cards, questions = state.cards, approvals.async_questions(item)
+        if cards is None or state.ask_questions is False or not questions:
+            return []
+        ids = {q["question"]: q["question"] for q in questions}
+        method = approvals.ASYNC_QUESTION
+        return [self._ask_card(state, cards, item.id, method, questions, ids)]
+
+    @staticmethod
+    def _ask_card(
+        state: AppServerRunState,
+        cards: approvals.CodexApprovals,
+        rpc_id: int | str,
+        method: str,
+        questions: list[dict[str, Any]],
+        ids: dict[str, str],
+    ) -> UntetherEvent:
         request_id = approvals.new_request_id()
         action_id = f"codex.question.{request_id}"
         channel = get_run_channel_id() or 0
@@ -1839,14 +1863,17 @@ class CodexAppServerRunner(CodexRunner):
             kind="ask",
         )
         flow = AskQuestionState(
-            request_id=request_id, channel_id=channel, questions=questions
+            request_id=request_id,
+            channel_id=channel,
+            questions=questions,
+            by_steer=method == approvals.ASYNC_QUESTION,
         )
         _ASK_QUESTION_FLOWS[request_id] = flow
         _PENDING_ASK_REQUESTS[request_id] = (channel, questions[0]["question"])
-        secret = any(q["secret"] for q in questions)
+        secret = any(q.get("secret") for q in questions)
         cards.pending[request_id] = approvals.Pending(
-            rpc_id=msg.id,
-            method=msg.method,
+            rpc_id=rpc_id,
+            method=method,
             action_id=action_id,
             label="question",
             decisions={},
@@ -1854,30 +1881,29 @@ class CodexAppServerRunner(CodexRunner):
             ids=ids,
             secret=secret,
         )
-        cards.by_rpc[msg.id] = request_id
+        cards.by_rpc[rpc_id] = request_id
         logger.info(
             "codex.app_server.question",
             request_id=request_id,
+            method=method,
             questions=len(questions),
             options=[len(q["options"]) + len(q["more"]) for q in questions],
             secret=secret,
         )
-        return [
-            state.factory.action_started(
-                action_id=action_id,
-                kind="warning",
-                title=format_question_message(flow),
-                detail={
-                    "request_id": request_id,
-                    "tool_name": "ask_question",
-                    "ask_question": questions[0]["question"],
-                    "ask_flow": True,
-                    "literal_title": True,
-                    "line_breaks": True,
-                    "inline_keyboard": {"buttons": get_question_option_buttons(flow)},
-                },
-            )
-        ]
+        return state.factory.action_started(
+            action_id=action_id,
+            kind="warning",
+            title=format_question_message(flow),
+            detail={
+                "request_id": request_id,
+                "tool_name": "ask_question",
+                "ask_question": questions[0]["question"],
+                "ask_flow": True,
+                "literal_title": True,
+                "line_breaks": True,
+                "inline_keyboard": {"buttons": get_question_option_buttons(flow)},
+            },
+        )
 
     def _on_request_resolved(
         self, params: cas.ServerRequestResolvedParams, state: AppServerRunState
@@ -1899,7 +1925,7 @@ class CodexAppServerRunner(CodexRunner):
             None,
             state.interrupted_turn,
         )
-        if pending.method == approvals.USER_INPUT:
+        if pending.method in approvals.QUESTIONS:
             if pending.answer is None:
                 withdraw(request_id)
                 logger.info(
@@ -1911,6 +1937,8 @@ class CodexAppServerRunner(CodexRunner):
                     approvals.QUESTION_CANCELLED
                     if cancelled
                     else approvals.QUESTION_WITHDRAWN
+                    if pending.method == approvals.USER_INPUT
+                    else approvals.QUESTION_LEFT_OPEN
                 )
                 ok = False
             else:
@@ -1967,6 +1995,8 @@ class CodexAppServerRunner(CodexRunner):
         rows = []
         for rid in ending:
             pending = cards.pending.pop(rid)
+            if pending.method == approvals.ASYNC_QUESTION:
+                pending.answer = None  # #1850: Codex never read it (no echo)
             cards.by_rpc.pop(pending.rpc_id, None)
             rows.append(self._close_card(state, rid, pending))
         return rows
@@ -2058,10 +2088,12 @@ class CodexAppServerRunner(CodexRunner):
                 return []
             self._note_moderation(item, state)
             if item.delivery == "async" and item.questions:
+                if any(q.id == item.id for q in state.async_questions):
+                    return []
                 # #1688: a later final_answer must not hide the question
                 # (``_answer`` keeps it; ``_plan_outcome`` adds its card).
-                state.async_question = item
-                return []
+                state.async_questions.append(item)
+                return self._async_question_rows(item, state)
             state.turn_agent_messages.append(
                 _AgentMessageSummary(text=item.text, phase=item.phase)
             )
@@ -2200,11 +2232,12 @@ class CodexAppServerRunner(CodexRunner):
     def _answer(state: AppServerRunState) -> str:
         messages = state.turn_agent_messages
         selected = _select_final_answer(messages)
-        question = state.async_question.text.strip() if state.async_question else ""
-        if question and question not in (selected or ""):
+        for item in reversed(state.async_questions):
             # #1688: Codex's own text for its async question (title and
             # "- option" lines), before whatever it said next.
-            selected = f"{question}\n\n{selected}" if selected else question
+            question = item.text.strip()
+            if question and question not in (selected or ""):
+                selected = f"{question}\n\n{selected}" if selected else question
         if selected is None and state.plan_text:
             return state.plan_text  # #965: a plan turn has no agent message
         if selected is None and messages:
@@ -2361,25 +2394,20 @@ class CodexAppServerRunner(CodexRunner):
             get_run_thread_id,
         )
 
-        item = state.async_question
         if (
-            item is None
+            not state.async_questions
             or not state.thread_id
             or state.unattended is not None
             or state.ask_questions is False
         ):
             return None
-        questions = item.questions or []
-        first = questions[0] if len(questions) == 1 else None
-        title = first.get("title") if isinstance(first, dict) else None
-        raw = first.get("options") if isinstance(first, dict) else None
-        offered = [
-            o.strip()
-            for o in (raw if isinstance(raw, list) else [])
-            if isinstance(o, str) and o.strip()
+        questions = [
+            q for item in state.async_questions for q in approvals.async_questions(item)
         ]
+        first = questions[0] if len(questions) == 1 else {"options": [], "more": []}
+        offered = [*(o["label"] for o in first["options"]), *first["more"]]
         options = offered[: antigravity_plan.QUESTION_MAX_OPTIONS]
-        if not isinstance(title, str) or not title.strip() or not options:
+        if not options:
             logger.info(
                 "codex.app_server.async_question",
                 questions=len(questions),
@@ -2390,7 +2418,7 @@ class CodexAppServerRunner(CodexRunner):
         pending = antigravity_plan.register(
             engine=ENGINE,
             conversation_id=state.thread_id,
-            name=" ".join(title.split()),
+            name=" ".join(first["question"].split()),
             channel_id=get_run_channel_id(),
             thread_id=get_run_thread_id(),
             context=get_run_context(),
@@ -2895,7 +2923,7 @@ class CodexAppServerRunner(CodexRunner):
         state.turn_open = True
         state.turn_agent_messages.clear()
         state.plan_text = None
-        state.async_question = None
+        state.async_questions.clear()
         state.card_stop = False
         if not (state.live_mode and state.completed_turns):
             return []
@@ -2986,9 +3014,8 @@ class CodexAppServerRunner(CodexRunner):
             )
         return []
 
-    @staticmethod
     def _steer_received(
-        item: dict[str, Any], *, state: AppServerRunState
+        self, item: dict[str, Any], *, state: AppServerRunState
     ) -> list[UntetherEvent]:
         """#964: Codex echoes a steer as a ``userMessage`` whose ``clientId``
         is the steer's ``clientUserMessageId`` (P-S1). The row's
@@ -3005,12 +3032,37 @@ class CodexAppServerRunner(CodexRunner):
             thread_id=state.thread_id,
             command_uuid=command_uuid,
         )
+        closed, from_card = self._question_answered(state, command_uuid)
+        if from_card:
+            return closed
         state.note_seq += 1
-        return state.factory.steer_received(
+        return closed + state.factory.steer_received(
             action_id=f"codex.steer.{state.note_seq}",
             text=text,
             command_uuid=command_uuid,
         )
+
+    def _question_answered(
+        self, state: AppServerRunState, steer_uuid: str
+    ) -> tuple[list[UntetherEvent], bool]:
+        """#1850: Codex has read the steer that answers an async question, so
+        its card closes and the final doesn't ask again. Also whether the
+        answer came from the card (no ``↪️ steer received`` row then)."""
+        cards = state.cards
+        for request_id, pending in cards.pending.items() if cards else ():
+            if pending.steer_uuid != steer_uuid:
+                continue
+            from_card = pending.answer is not None
+            if not from_card:
+                withdraw(request_id)  # ``/steer <answer>``
+                pending.answer = "answered"
+            del cards.pending[request_id]
+            cards.by_rpc.pop(pending.rpc_id, None)
+            state.async_questions = [
+                q for q in state.async_questions if q.id != pending.rpc_id
+            ]
+            return [self._close_card(state, request_id, pending)], from_card
+        return [], False
 
     @staticmethod
     def _on_thread_settings(params: Any, state: AppServerRunState) -> None:
@@ -3332,6 +3384,7 @@ class _CodexSteer:
             # window while this waited for the writer stops it (#775).
             return not (state.closing or state.steer_closed)
 
+        approvals.note_question_steer(state.cards, command_uuid)
         params = {
             "threadId": session_id,
             "expectedTurnId": state.turn_id,

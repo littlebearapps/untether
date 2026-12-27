@@ -5464,7 +5464,11 @@ async def run_main_loop(
                         answered = None
                         if len(ask_open) > 1:
                             answered = _question_name(open_question_text(ask_req_id))
-                        if flow is not None and (typing or len(flow.questions) > 1):
+                        # #1850: an answer the turn can't take any more is never
+                        # passed on as a prompt: the chat may be on another run.
+                        if flow is not None and (
+                            typing or flow.by_steer or len(flow.questions) > 1
+                        ):
                             success = await take_typed_answer(
                                 flow, text, at=msg.received_at
                             )

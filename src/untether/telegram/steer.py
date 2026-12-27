@@ -23,6 +23,7 @@ from __future__ import annotations
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -320,12 +321,22 @@ async def maybe_steer(
     if session_id is not None and backend is not None:
         # Pending questions live in the engine-neutral registry (#960), not
         # in live-session state.
-        from ..interactive.questions import get_pending_ask_request
+        from ..interactive.questions import (
+            get_ask_question_flow_by_id,
+            open_ask_requests,
+        )
+        from ..runner_bridge import asking_session_is
 
-        if (
-            get_pending_ask_request(channel_id=chat_id, thread_filter=thread_filter)
-            is not None
-        ):
+        asked = [
+            get_ask_question_flow_by_id(request_id)
+            for request_id in open_ask_requests(
+                chat_id,
+                thread_filter,
+                # #1850: another run's question holds nothing up here.
+                partial(asking_session_is, session_id=session_id),
+            )
+        ]
+        if any(flow is None or not flow.by_steer for flow in asked):
             # The CLI is blocked on the question; an answer, not a steer, is
             # what it needs. Plain text already answered it upstream.
             logger.info("steer.skipped", chat_id=chat_id, reason="ask_pending")
