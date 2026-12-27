@@ -1471,7 +1471,9 @@ async def poll_updates(
 @dataclass(slots=True)
 class _MediaGroupState:
     messages: list[TelegramIncomingMessage]
+    placed: Callable[[], None]
     token: int = 0
+    dropped_by: str | None = None
 
 
 @dataclass(slots=True)
@@ -2225,6 +2227,7 @@ class MediaGroupBuffer:
         self._command_ids = command_ids
         self._reserved_chat_commands = reserved_chat_commands
         self._groups = groups
+        self._dropped: deque[tuple[int, str]] = deque(maxlen=100)
         self._run_prompt_from_upload = run_prompt_from_upload
         self._resolve_prompt_message = resolve_prompt_message
 
@@ -2232,17 +2235,55 @@ class MediaGroupBuffer:
         if msg.media_group_id is None:
             return
         key = (msg.chat_id, msg.media_group_id)
+        if key in self._dropped:
+            return  # a late part
         state = self._groups.get(key)
         if state is None:
-            state = _MediaGroupState(messages=[])
+            placed = arrival_order.arrive(msg.chat_id, msg.thread_id)  # #1822
+            state = _MediaGroupState(messages=[], placed=placed)
             self._groups[key] = state
-            self._task_group.start_soon(
-                self._flush_media_group,
-                key,
-                arrival_order.arrive(msg.chat_id, msg.thread_id),  # #1822
-            )
+            self._task_group.start_soon(self._flush_media_group, key, placed)
         state.messages.append(msg)
         state.token += 1
+
+    async def drop(self, msg: TelegramIncomingMessage, *, command: str) -> bool:
+        """#1872: ``/cancel`` or ``/new`` (*msg*) drops its sender's albums
+        still being collected in this chat (or topic), as the #807 barrier
+        does a prompt. Each says so once its window is over, so parts still
+        on their way go with it. False: none, or none meant for the bot."""
+        in_topic = thread_filter_for(msg)
+        dropped = []
+        for state in self._groups.values():
+            first = state.messages[0]
+            if (
+                state.dropped_by is None
+                and first.chat_id == msg.chat_id
+                and first.sender_id == msg.sender_id
+                and (in_topic is None or in_topic(first.thread_id))
+            ):
+                state.dropped_by = command
+                state.placed()
+                dropped.append(state)
+        return any([await self._meant_for_bot(s.messages) for s in dropped])
+
+    async def _meant_for_bot(self, messages: list[TelegramIncomingMessage]) -> bool:
+        listen_mode = await resolve_listen_mode(
+            chat_id=messages[0].chat_id,
+            thread_id=messages[0].thread_id,
+            chat_prefs=self._chat_prefs,
+            topic_store=self._topic_store,
+        )
+        command_ids = self._command_ids()
+        return listen_mode != "mentions" or any(
+            should_trigger_run(
+                msg,
+                bot_username=self._bot_username,
+                runtime=self._cfg.runtime,
+                command_ids=command_ids,
+                reserved_chat_commands=self._reserved_chat_commands,
+            )
+            for msg in messages
+        )
 
     async def _flush_media_group(
         self, key: tuple[int, str], placed: Callable[[], None]
@@ -2274,23 +2315,22 @@ class MediaGroupBuffer:
             del self._groups[key]
             if not messages:
                 return
-            listen_mode = await resolve_listen_mode(
-                chat_id=messages[0].chat_id,
-                thread_id=messages[0].thread_id,
-                chat_prefs=self._chat_prefs,
-                topic_store=self._topic_store,
-            )
-            command_ids = self._command_ids()
-            if listen_mode == "mentions" and not any(
-                should_trigger_run(
-                    msg,
-                    bot_username=self._bot_username,
-                    runtime=self._cfg.runtime,
-                    command_ids=command_ids,
-                    reserved_chat_commands=self._reserved_chat_commands,
+            if state.dropped_by is not None:
+                self._dropped.append(key)
+            if not await self._meant_for_bot(messages):
+                return
+            if state.dropped_by is not None:
+                logger.info(
+                    "media_group.dropped",
+                    chat_id=key[0],
+                    media_group_id=key[1],
+                    command=state.dropped_by,
+                    message_count=len(messages),
                 )
-                for msg in messages
-            ):
+                captioned = [m for m in messages if m.text.strip()] or messages
+                await make_reply(self._cfg, captioned[0])(
+                    text=dropped_notice(1, command=state.dropped_by)
+                )
                 return
             try:
                 await handle_media_group(
@@ -4958,6 +4998,12 @@ async def run_main_loop(
                         )
                     )
 
+                album_dropped = (
+                    classification.is_cancel or command_id == "new"
+                ) and await media_group_buffer.drop(
+                    msg, command="cancel" if classification.is_cancel else "new"
+                )
+
                 if classification.is_cancel:
                     # #1084: the 🗑️ notice above is this /cancel's reply when
                     # it dropped a prompt — no "nothing running" as well.
@@ -4968,7 +5014,7 @@ async def run_main_loop(
                             msg,
                             state.running_tasks,
                             scheduler,
-                            dropped_pending=barrier_drop is not None,
+                            dropped_pending=barrier_drop is not None or album_dropped,
                         )
                     )
                     return

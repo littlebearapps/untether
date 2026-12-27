@@ -14,16 +14,18 @@ from structlog.testing import capture_logs
 import untether.telegram.loop as telegram_loop
 from tests.telegram_fakes import FakeBot, FakeTransport, _empty_projects, _make_router
 from untether.config import ProjectConfig, ProjectsConfig
+from untether.context import RunContext
 from untether.markdown import MarkdownPresenter
 from untether.model import CompletedEvent, ResumeToken, StartedEvent, UntetherEvent
 from untether.runner_bridge import ExecBridgeConfig
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import get_run_options
-from untether.settings import TelegramFilesSettings
+from untether.settings import TelegramFilesSettings, TelegramTopicsSettings
 from untether.telegram import arrival_order, settings_barrier
 from untether.telegram.api_models import File
 from untether.telegram.bridge import TelegramBridgeConfig
 from untether.telegram.chat_prefs import ChatPrefsStore
+from untether.telegram.topic_state import TopicStateStore, resolve_state_path
 from untether.telegram.types import (
     TelegramDocument,
     TelegramIncomingMessage,
@@ -282,6 +284,143 @@ async def test_drop_upload_waiting_for_settings(
         f"Dropped 1 message sent just before {command}" in call["message"].text
         for call in transport.send_calls
     )
+
+
+class _AlbumBot(FakeBot):
+    async def get_file(self, file_id: str) -> File:
+        return File(file_path=f"files/{file_id}")
+
+    async def download_file(self, file_path: str) -> bytes:
+        return b"hello"
+
+
+def _part(album: str, message_id: int, caption: str = "") -> TelegramIncomingMessage:
+    name = f"{album}{message_id}.txt"
+    doc = TelegramDocument(name, name, "text/plain", 5, {})
+    return replace(_msg(caption, message_id), document=doc, media_group_id=album)
+
+
+async def _albums(
+    tmp_path: Path, updates: list[Any], *, topics: bool = False, listen: str = "all"
+) -> tuple[list[str], list[str], list[str]]:
+    """Feed *updates* (a number: wait so long) with a 0.2 s album window; the
+    files saved, the prompts run and what the bot sent."""
+    transport = FakeTransport()
+    prompts: list[str] = []
+
+    class Runner(ModeRecordingRunner):
+        async def run(self, prompt, resume):
+            prompts.append(prompt)
+            async for event in super().run(prompt, resume):
+                yield event
+
+    project = ProjectConfig("here", tmp_path, Path(".worktrees"))
+    cfg = _cfg(tmp_path, Runner(), transport, ProjectsConfig({"here": project}, "here"))
+    cfg.bot = _AlbumBot()
+    cfg.session_mode = "chat"
+    cfg.media_group_debounce_s = 0.2
+    cfg.files = TelegramFilesSettings(enabled=True, auto_put_mode="prompt")
+    if topics:
+        cfg.topics = TelegramTopicsSettings(enabled=True, scope="main")
+        store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+        for thread in (7, 8):
+            await store.set_context(CHAT, thread, RunContext(project="here"))
+    if listen == "mentions":
+        prefs = ChatPrefsStore(tmp_path / "telegram_chat_prefs_state.json")
+        await prefs.set_listen_mode(CHAT, "mentions")
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        for update in updates:
+            if isinstance(update, float):
+                await anyio.sleep(update)
+            else:
+                yield update
+        await anyio.sleep(0.5)
+
+    with anyio.fail_after(10):
+        await telegram_loop.run_main_loop(cfg, poller)
+    saved = sorted(path.name for path in tmp_path.rglob("*.txt"))
+    return saved, prompts, [c["message"].text for c in transport.send_calls]
+
+
+@pytest.mark.parametrize("command", ["/new", "/cancel"])
+@pytest.mark.parametrize("caption", ["read this", ""])
+@pytest.mark.parametrize("topic", [False, True])
+async def test_1872_drop_an_album_still_being_collected(
+    tmp_path: Path, command: str, caption: str, topic: bool
+) -> None:
+    """Parts that come after the command go with it, in the window or later;
+    an album sent after the command runs."""
+    updates: list[Any] = [
+        _part("old", 11, caption),
+        _msg(command, 12),
+        _part("old", 13),
+        0.4,
+        _part("old", 14),
+        _part("next", 15, "read these"),
+        _part("next", 16),
+    ]
+    if topic:
+        updates = [
+            u
+            if isinstance(u, float)
+            else replace(
+                u,
+                chat_type="supergroup",
+                thread_id=7,
+                is_topic_message=True,
+                is_forum=True,
+            )
+            for u in updates
+        ]
+    saved, prompts, sent = await _albums(tmp_path, updates, topics=topic)
+    assert [name.rsplit("_")[-1] for name in saved] == ["next15.txt", "next16.txt"]
+    assert len(prompts) == 1 and "read these" in prompts[0]
+    notices = [text for text in sent if "Dropped" in text]
+    assert len(notices) == 1
+    assert f"Dropped 1 message sent just before {command}" in notices[0]
+    assert not any("nothing running" in text for text in sent)
+
+
+async def test_1872_only_the_senders_own_album_in_that_topic_is_dropped(
+    tmp_path: Path,
+) -> None:
+    here = {
+        "chat_type": "supergroup",
+        "is_topic_message": True,
+        "is_forum": True,
+        "thread_id": 7,
+    }
+    saved, prompts, _ = await _albums(
+        tmp_path,
+        [
+            replace(_part("side", 11, "side"), **{**here, "thread_id": 8}),
+            replace(_part("bob", 12, "bob"), **here, sender_id=999),
+            replace(_part("own", 13, "own"), **here),
+            replace(_msg("/cancel", 14), **here),
+        ],
+        topics=True,
+    )
+    assert len(saved) == 2 and not any("own" in name for name in saved)
+    assert len(prompts) == 2
+
+
+async def test_1872_an_album_not_meant_for_the_bot_is_not_mentioned(
+    tmp_path: Path,
+) -> None:
+    group = {"chat_type": "supergroup"}
+    saved, prompts, sent = await _albums(
+        tmp_path,
+        [
+            replace(_part("own", 11, "hi"), **group),
+            replace(_msg("/cancel", 12), **group),
+        ],
+        listen="mentions",
+    )
+    assert saved == [] and prompts == []
+    assert [text for text in sent if "Dropped" in text or "nothing" in text] == [
+        "nothing running in this chat."
+    ]
 
 
 async def test_bare_model_after_model_set_shows_the_new_model(
