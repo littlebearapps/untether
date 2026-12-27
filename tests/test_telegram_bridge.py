@@ -5614,6 +5614,52 @@ async def test_run_main_loop_merges_rapid_prompts_in_order() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("command", ["/compact", "/{engine} /compact", "/review x"])
+@pytest.mark.parametrize("engine", ["claude", "codex", "opencode", "pi", "antigravity"])
+async def test_1895_an_engine_command_is_never_merged(
+    engine: str, command: str
+) -> None:
+    """``/compact`` and a prompt behind it became one message, whose prompt was
+    the command's argument: it never ran."""
+    command = command.format(engine=engine)
+    runner = ScriptRunner([Return(answer="ok")], engine=engine)
+    runtime = TransportRuntime(router=_make_router(runner), projects=_empty_projects())
+    cfg = _coalesce_cfg(runtime)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _user_msg(1, "before")
+        yield _user_msg(2, command)
+        yield _user_msg(3, "after one")
+        yield _user_msg(4, "after two")
+        await anyio.sleep(_cfg.forward_coalesce_s * 4)
+
+    await run_main_loop(cfg, poller)
+    prompts = [prompt.rsplit("---", 1)[-1].strip() for prompt, _ in runner.calls]
+    assert sorted(prompts) == sorted(
+        ["before", command.removeprefix(f"/{engine} "), "after one\n\nafter two"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("/compact", True),
+        ("/compact@my_bot keep the names", True),
+        ("/web @main /plugin:review src", True),
+        ("/claude fix the tests", False),
+        ("/etc/hosts is wrong", False),
+        ("run /compact", False),
+        ("@main fix it", False),
+        ("", False),
+    ],
+)
+def test_1895_what_counts_as_an_engine_command(text: str, expected: bool) -> None:
+    from untether.telegram.loop import _is_engine_command
+
+    assert _is_engine_command(text, {"claude", "web", "new"}) is expected
+
+
+@pytest.mark.anyio
 async def test_run_main_loop_command_between_prompts_not_merged() -> None:
     """A slash command inside the window runs as a command; its text never
     joins a prompt, and neither surrounding prompt is lost. Since #807 the

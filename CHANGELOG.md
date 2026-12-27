@@ -12,6 +12,7 @@
 
 ### fixes
 
+- **fix(telegram):** a prompt sent right after `/compact` is no longer merged into it and lost. `/compact`, a skill or any other slash command for the engine runs on its own, also behind `/<engine>` or `/<project>`, on every engine [#1895](https://github.com/littlebearapps/untether/issues/1895)
 - **fix(telegram):** `/cancel` and `/new` stop the running work at once, also while a voice note is still being transcribed. They waited for it, which could take minutes. Your voice note and anything you sent after it are dropped, and you're told; other people's stay [#1894](https://github.com/littlebearapps/untether/issues/1894)
 - **fix(questions):** a message sent right after `/cancel` or `/new` is a new prompt. While a question was open it was taken as the answer to the run being stopped, and lost. Buttons of that run do nothing from then on either (all engines) [#1850](https://github.com/littlebearapps/untether/issues/1850)
 - **fix(voice):** when the transcription provider's limit is used up, the reply says so in plain words, with when voice notes should work again if the provider names a time, instead of its raw error. That reply, and the one for a voice note with transcription off or no API key, now points to Telegram's own dictation, which sends text and needs no provider. The setup wizard and the guides cover it too [#1892](https://github.com/littlebearapps/untether/issues/1892)

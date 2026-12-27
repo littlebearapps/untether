@@ -94,7 +94,7 @@ Codex on the app-server transport, and Antigravity with `[antigravity] live_sess
 
 ## Sending several messages quickly
 
-Messages you send within about a second of each other (`forward_coalesce_s`, default 1 s) are merged, in order, into one prompt, so a thought split across a few quick messages runs once ([#794](https://github.com/littlebearapps/untether/issues/794)). Messages that can't share a run — a reply to a different message, a voice note next to text, a directive, or a context change — run separately.
+Messages you send within about a second of each other (`forward_coalesce_s`, default 1 s) are merged, in order, into one prompt, so a thought split across a few quick messages runs once ([#794](https://github.com/littlebearapps/untether/issues/794)). Messages that can't share a run — a reply to a different message, a voice note next to text, a directive, or a context change — run separately. So does a slash command for the engine itself, such as `/compact` or a skill ([#1895](https://github.com/littlebearapps/untether/issues/1895)).
 
 Commands act as a barrier. `/cancel`, `/new` and `/continue` drop anything still waiting in that window and say so (`🗑️ Dropped 2 messages sent just before /new — send them again if you still need them.`), so a message meant for the old session never lands in the new one. Any other command lets the waiting messages run first ([#807](https://github.com/littlebearapps/untether/issues/807)).
 

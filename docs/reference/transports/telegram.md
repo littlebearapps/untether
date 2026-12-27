@@ -266,6 +266,9 @@ Behaviour:
   with a directive (`/codex …`, `/project …`, `@branch …`), or the chat's
   context changed in between — sends the pending prompt straight away as its own
   run (`forward.prompt.flushed` with a `reason`). Nothing is dropped.
+- A slash command for the engine (`/compact`, a skill; also behind `/<engine>`, `/<project>`
+  or `@branch`) is sent at once and on its own, flushing a pending prompt first
+  (`reason=engine_command`, [#1895](https://github.com/littlebearapps/untether/issues/1895)).
 - Slash commands are never merged into a prompt, and a command is a
   **barrier** for the window ([#807](https://github.com/littlebearapps/untether/issues/807)):
   - `/cancel`, `/new` and `/continue` **drop** the pending prompt and reply to

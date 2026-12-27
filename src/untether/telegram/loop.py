@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import shlex
 import time
 from collections import deque
@@ -1571,6 +1572,8 @@ class _PendingPrompt:
     # #1804: a settings command sent before it (``/ctx set``) hadn't landed
     # when ``ambient_context`` was read: read it again once it has.
     settings_pending: bool = False
+    # #1895: a slash command for the engine itself (``/compact``, a skill).
+    engine_command: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1825,6 +1828,23 @@ def _is_prompt_directive(command_id: str, reserved_commands: set[str]) -> bool:
     return command_id in reserved_commands and command_id not in RESERVED_COMMAND_IDS
 
 
+_ENGINE_COMMAND_RE = re.compile(r"/([A-Za-z0-9][\w:.-]*)(?:@\w+)?")
+
+
+def _is_engine_command(text: str, reserved_commands: set[str]) -> bool:
+    """#1895: *text* is a slash command for the engine (``/compact``), also
+    behind ``/<engine>``, ``/<project>`` or ``@branch``. Not a path."""
+    for token in text.split():
+        if token.startswith("@"):
+            continue
+        match = _ENGINE_COMMAND_RE.fullmatch(token)
+        if match is None:
+            return False
+        if not _is_prompt_directive(match[1].lower(), reserved_commands):
+            return True
+    return False
+
+
 def _apply_command_barrier(
     coalescer: ForwardCoalescer,
     key: ForwardKey,
@@ -1957,6 +1977,13 @@ class ForwardCoalescer:
             return
         key = _forward_key(pending.msg)
         existing = self._pending.get(key)
+        if pending.engine_command:
+            # #1895: what is merged into it becomes its argument, and is lost
+            # as a prompt. It runs now, on its own.
+            if existing is not None:
+                self._flush(key, existing, reason="engine_command")
+            self._flush(key, pending, reason="engine_command")
+            return
         if existing is not None:
             # #794: a newer prompt inside the window used to *replace* the
             # pending one, silently dropping its text. Merge it instead, or,
@@ -5859,6 +5886,8 @@ async def run_main_loop(
                     forwards=[],
                     followup_override=followup_override,
                     settings_pending=settings_pending,
+                    engine_command=not is_voice_transcribed
+                    and _is_engine_command(text, state.reserved_commands),
                 )
                 if reply_id is not None and state.running_tasks.get(
                     MessageRef(channel_id=chat_id, message_id=reply_id)
