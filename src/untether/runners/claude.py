@@ -731,13 +731,44 @@ def live_session_loop_closeable(session_id: str) -> bool:
     )
 
 
+def _continue_target(cwd: Path | None) -> str | None:
+    """#1884: the conversation ``claude --continue`` picks in *cwd*: the newest
+    transcript in that folder's directory (2.1.358). A conversation stays in the
+    folder it was started in, also when it's resumed from another one, so the
+    live process that holds it can have been spawned anywhere. None when it
+    can't be told; ``translate`` then catches a clash."""
+    home = os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+    folder = re.sub(r"[^a-zA-Z0-9]", "-", os.path.realpath(cwd or "."))
+    try:
+        files = [
+            (entry.stat().st_mtime, entry.name)
+            for entry in os.scandir(Path(home, "projects", folder))
+            if entry.name.endswith(".jsonl") and not entry.name.startswith("agent-")
+        ]
+    except OSError:
+        return None
+    return max(files)[1].removesuffix(".jsonl") if files else None
+
+
+async def _continue_owners(cwd: Path | None) -> list[tuple[str, LiveSession]]:
+    """The live sessions a ``/continue`` in *cwd* can meet: spawned there, or
+    holding the conversation it picks."""
+    if not _LIVE_SESSIONS:
+        return []
+    target = await anyio.to_thread.run_sync(_continue_target, cwd)
+    return [
+        (sid, live)
+        for sid, live in _LIVE_SESSIONS.items()
+        if live.state.spawn_cwd == cwd or sid == target
+    ]
+
+
 async def close_idle_live_sessions_for_continue(cwd: Path | None) -> int:
-    """#1275: close the clean-idle live sessions spawned in *cwd* (reason
-    ``continue``), since a ``/continue`` there resumes one of them. Returns
-    how many were closed."""
+    """#1275: close the clean-idle live sessions a ``/continue`` in *cwd* can
+    meet (reason ``continue``). Returns how many were closed."""
     closed = 0
-    for sid, live in list(_LIVE_SESSIONS.items()):
-        if live.state.spawn_cwd == cwd and live_session_loop_closeable(sid):
+    for sid, _live in await _continue_owners(cwd):
+        if live_session_loop_closeable(sid):
             closed += await close_live_session(sid, "continue", only_if_idle=True)
     return closed
 
@@ -762,11 +793,7 @@ async def _release_live_sessions_for_continue(
     approval) isn't waited out: its ids are returned and nothing spawns.
     """
     logged = False
-    while owners := [
-        (sid, live)
-        for sid, live in _LIVE_SESSIONS.items()
-        if live.state.spawn_cwd == cwd
-    ]:
+    while owners := await _continue_owners(cwd):
         busy = [
             sid
             for sid, live in owners
@@ -2469,6 +2496,8 @@ class ClaudeStreamState:
     # resolves to it — after /ctx set or /ctx clear it must resume in the new
     # directory instead.
     spawn_cwd: Path | None = None
+    # #1884: a ``/continue`` run whose conversation another run of ours holds.
+    continue_clash: str | None = None
     # #1467: the runner's ``_spawn_settings`` at spawn (None: not live).
     spawn_settings: tuple[Any, ...] | None = None
     # #776: a ScheduleWakeup the CLI will fire itself while stdin stays open
@@ -11563,6 +11592,19 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     # already-queued notification needs no stdin line.
                     await self._drain_plan_rearm_pre_yield(state, stdin=session_stdin)
                 yield evt
+            if state.continue_clash is not None:
+                # #1884: two processes on one conversation, and this one would
+                # wait on the session lock for good. Killed: at EOF the CLI
+                # would first finish the turn.
+                logger.warning(
+                    "claude.live_session.continue_clash",
+                    session_id=state.continue_clash,
+                    pid=pid,
+                )
+                signal_pid_group(pid, signal.SIGKILL)
+                stream.did_emit_completed = True
+                yield self._continue_busy_event()
+                return
             # Drain auto-approve and auto-deny queues after EVERY line, even if no events
             # were yielded.  This prevents deadlock when auto-handled requests produce no events.
             await self._drain_hook_callbacks(state, stdin=session_stdin)  # #925
@@ -11583,6 +11625,12 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             # carries the #505 protection instead (post-exit drain + close).
             if stream.did_emit_completed and not stream.followup_turns:
                 break
+
+    def _continue_busy_event(self) -> CompletedEvent:
+        return EventFactory(self.engine).completed_error(
+            error=CONTINUE_BUSY_TEXT,
+            usage={PRESPAWN_BLOCKED_KEY: "continue_busy"},
+        )
 
     async def _drain_hook_callbacks(
         self, state: ClaudeStreamState, *, stdin: Any = None
@@ -13447,6 +13495,12 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         resume: ResumeToken | None,
         found_session: ResumeToken | None,
     ) -> list[UntetherEvent]:
+        if resume is not None and resume.is_continue and found_session is None:
+            sid = getattr(data, "session_id", None)
+            if sid and self._session_held(sid, state):
+                # #1884: before anything is registered for it.
+                state.continue_clash = sid
+                return []
         events = translate_claude_event(
             data,
             title=self.session_title,
@@ -13472,6 +13526,13 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # after events are yielded (see _drain_auto_approve)
 
         return events
+
+    def _session_held(self, session_id: str, state: ClaudeStreamState) -> bool:
+        """Another run of ours has this session (its registries or its lock)."""
+        owner = _SESSION_BG_STATE.get(session_id)
+        if owner is not None and owner is not state:
+            return True
+        return self.lock_for(ResumeToken(engine=ENGINE, value=session_id)).value == 0
 
     def process_error_events(
         self,
@@ -13576,10 +13637,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             and resume.is_continue
             and await _release_live_sessions_for_continue(get_run_base_dir())
         ):
-            yield EventFactory(self.engine).completed_error(
-                error=CONTINUE_BUSY_TEXT,
-                usage={PRESPAWN_BLOCKED_KEY: "continue_busy"},
-            )
+            yield self._continue_busy_event()
             return
         block_result = self._check_prespawn_ram_guard(resume)
         if block_result is not None:
