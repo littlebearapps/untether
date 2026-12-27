@@ -1421,7 +1421,7 @@ def _refresh_progress_settings(
 ) -> Any:
     """Push the current ``[progress]`` settings into ``presenter`` (#269).
 
-    ``override`` is a per-chat ``/verbose`` presenter built at run start: it
+    ``override`` is the per-chat ``/verbose`` presenter of the turn before: it
     takes the refreshed values too, except the verbosity it overrides.
     Returns the settings snapshot.
     """
@@ -10869,6 +10869,12 @@ async def handle_message(
                 "message reached it — please send it again.",
             )
 
+    def _refresh_presenter() -> None:
+        """#1871: each turn takes the chat's ``/verbose`` as it is by then."""
+        nonlocal effective_presenter
+        _refresh_progress_settings(cfg.presenter, effective_presenter)
+        effective_presenter = _resolve_presenter(cfg.presenter, incoming.channel_id)
+
     turn_task_group: dict[str, Any] = {"tg": None}
     turn_router = FollowupTurnRouter(
         new_tracker=_new_turn_tracker,
@@ -10888,9 +10894,7 @@ async def handle_message(
             or (evt.action.kind != "note" and not is_collection_action(evt.action))
         ),
         deliver_cancelled=_deliver_turn_cancelled,
-        on_turn_started=lambda: _refresh_progress_settings(
-            cfg.presenter, effective_presenter
-        ),
+        on_turn_started=_refresh_presenter,
     )
 
     edits.control_surface_probe = build_control_surface_probe(edits, turn_router)

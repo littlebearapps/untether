@@ -1032,6 +1032,7 @@ async def _run_with_turn(
     *turn_steps: Emit,
     end_mid_turn: bool = False,
     transport: FakeTransport | None = None,
+    presenter: object = None,
 ) -> tuple[FakeTransport, MessageRef]:
     """A run whose first result carried the #333 marker (as the Claude runner
     sends it), then one live turn. ``end_mid_turn``: the run's result comes
@@ -1059,7 +1060,9 @@ async def _run_with_turn(
         resume_value=_TOKEN.value,
     )
     cfg = ExecBridgeConfig(
-        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+        transport=transport,
+        presenter=presenter or MarkdownPresenter(),
+        final_notify=True,
     )
     await handle_message(
         cfg,
@@ -1127,6 +1130,55 @@ async def test_243_hidden_info_line_covers_a_live_turn() -> None:
         )
     final, progress = _turn_texts(transport, run_progress, "TURN-2-ANSWER")
     assert all("\N{LABEL}" not in t for t in (final, *progress))
+
+
+async def test_1871_verbose_applies_from_the_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """/verbose had no effect until the open live session closed."""
+    from untether.runners.mock import Wait
+    from untether.telegram.bridge import TelegramPresenter
+    from untether.telegram.commands import verbose
+
+    monkeypatch.setattr(verbose, "_VERBOSE_OVERRIDES", {})
+
+    class Set:
+        """A ``Wait`` step that sends /verbose."""
+
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        async def wait(self) -> None:
+            verbose._VERBOSE_OVERRIDES[1] = self.value
+
+    def turn(n: int) -> list[Emit]:
+        write = Action(
+            id=f"w{n}",
+            kind="tool",
+            title="save it",
+            detail={"name": "Write", "input": {"file_path": f"/srv/turn{n}.md"}},
+        )
+        return [
+            Emit(_turn("started", turn=n, reason="followup")),
+            Emit(ActionEvent(engine="claude", action=write, phase="started")),
+            Emit(_turn("completed", turn=n, reason="followup", ok=True, answer="A")),
+        ]
+
+    transport, _ = await _run_with_turn(
+        *turn(2),
+        Wait(Set("verbose")),  # type: ignore[arg-type]
+        *turn(3),
+        Wait(Set("compact")),  # type: ignore[arg-type]
+        *turn(4),
+        presenter=TelegramPresenter(),
+    )
+    texts = [c["message"].text for c in (*transport.send_calls, *transport.edit_calls)]
+    assert sum("save it" in text for text in texts) >= 3  # every turn had a card
+    assert [any(f"/srv/turn{n}.md" in t for t in texts) for n in (2, 3, 4)] == [
+        False,
+        True,
+        False,
+    ]
 
 
 async def test_failed_turn_final_has_no_turn_complete_marker() -> None:
