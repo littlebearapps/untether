@@ -295,7 +295,7 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   `/planmode off`, and `/new` in the chat or topic (text `No longer current`, #1474). Any later turn of a live session retires it too, before it's written, and from a
   message's arrival until then the card is on hold; the approved run checks that no turn or newer plan came since the
   tap (`approval_stands`, else `antigravity.plan.approval_outdated` and nothing runs, #1822). No `plan` item (Codex just answered): no card, no note.
-- **plan-auto.** The card posts already approved ("✅ Plan approved (auto)", no buttons; `codex.plan.card auto=True`,
+- **plan-auto.** Unless the chat is stricter by now or a newer message waits ([#1874](https://github.com/littlebearapps/untether/issues/1874)), the card posts already approved ("✅ Plan approved (auto)", no buttons; `codex.plan.card auto=True`,
   `codex.plan.auto_approved`) and the bridge queues the same run with no tap (`codex.plan.auto_enqueued`).
 - **Leaving plan mode (D1).** Codex saves the mode on the thread (P7), so a plain `turn/start` after a plan turn plans
   again. `_PLAN_THREADS` (in memory) marks a thread once it has planned. The next non-plan run on it (the Approve run,

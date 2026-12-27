@@ -920,7 +920,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
         updated = with_override(
             current, permission_mode=mode_value if mode_value != "auto" else None
         )
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.approval_policy.set",
             chat_id=chat_id,
@@ -938,7 +938,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
         # install hint, never run as something else (#980).
         current = await prefs.get_engine_override(chat_id, engine)
         updated = with_override(current, permission_mode=mode_value)
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.antigravity_permission_mode.set",
             chat_id=chat_id,
@@ -952,7 +952,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
     if engine == "claude" and action in _PM_MODES:
         current = await prefs.get_engine_override(chat_id, engine)
         updated = with_override(current, permission_mode=_PM_MODES[action])
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.planmode.set",
             chat_id=chat_id,
@@ -966,7 +966,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
     if engine == "gemini" and action in _GEMINI_AM_MODES:
         current = await prefs.get_engine_override(chat_id, engine)
         updated = with_override(current, permission_mode=_GEMINI_AM_MODES[action])
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.approval_mode.set",
             chat_id=chat_id,
@@ -979,7 +979,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
     if engine == "gemini" and action == "ro":
         current = await prefs.get_engine_override(chat_id, engine)
         updated = with_override(current, permission_mode=None)
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.approval_mode.set",
             chat_id=chat_id,
@@ -998,7 +998,7 @@ async def _page_planmode(ctx: CommandContext, action: str | None = None) -> None
     ):
         current = await prefs.get_engine_override(chat_id, engine)
         updated = with_override(current, permission_mode=None)
-        await prefs.set_engine_override(chat_id, engine, updated)
+        await prefs.set_engine_override(chat_id, engine, updated, sets_mode=True)
         logger.info(
             "config.permission_mode.cleared",
             chat_id=chat_id,

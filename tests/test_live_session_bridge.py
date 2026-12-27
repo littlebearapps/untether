@@ -3423,6 +3423,75 @@ async def test_1867_a_write_that_fails_after_the_cancel_is_not_run_later(
         assert card.text.startswith("`cancelled`")
 
 
+@pytest.mark.parametrize("carded", [True, False], ids=["card", "still queued"])
+@pytest.mark.parametrize("engine", ["claude", "codex", "antigravity"])
+async def test_1867_an_answered_followups_card_never_stops_the_next_turn(
+    engine: str, carded: bool
+) -> None:
+    """Its answer is on the way out while the engine works on the next one."""
+    runner = _FollowupRunner(engine, action=carded)
+    transport = _SlowAnswerTransport("SECOND")
+
+    async def drive(running) -> None:
+        await runner.opened.wait()
+        runner.finish.set()
+        await transport.sending.wait()
+        try:
+            assert _CARD not in running and running
+            for _ in range(2):
+                assert "nothing is currently running" in await _tap_cancel(running)
+            assert not any(t.cancel_requested.is_set() for t in running.values())
+        finally:
+            transport.go.set()
+        await runner.turn_done.wait()
+        runner.close.set()
+
+    assert await _with_followup(runner, transport, drive) == {}
+    calls = (*transport.edit_calls, *transport.send_calls)
+    assert sum("SECOND" in c["message"].text for c in calls) == 1
+
+
+async def test_1867_a_card_created_late_is_not_registered_again() -> None:
+    """The result comes in while the turn's first progress edit still waits."""
+    runner, transport = _FollowupRunner("claude"), _PacedTransport()
+
+    async def drive(running) -> None:
+        await transport.editing.wait()
+        runner.finish.set()
+        await anyio.sleep(0.05)
+        assert _CARD not in running or not runner.turn_done.is_set()
+        transport.paced.set()
+        await runner.turn_done.wait()
+        assert _CARD not in running
+        runner.close.set()
+
+    assert await _with_followup(runner, transport, drive) == {}
+
+
+async def test_1869_a_live_turns_card_names_the_mode_it_is_held_to() -> None:
+    from untether import arrival_mode
+
+    arrival_mode.note_arrival(123, 11, {"claude": (None, "plan")})
+    arrival_mode.set_note(123, 11, "Runs in plan mode, the mode it was sent in")
+    runner, transport = _FollowupRunner("claude"), _PacedTransport()
+    transport.paced.set()
+
+    async def drive(running) -> None:
+        await runner.opened.wait()
+        while not any("Runs in plan mode" in t for t in shown()):
+            await anyio.sleep(0.01)
+        runner.finish.set()
+        runner.close.set()
+
+    def shown() -> list[str]:
+        calls = (*transport.edit_calls, *transport.send_calls)
+        return [c["message"].text for c in calls]
+
+    assert await _with_followup(runner, transport, drive) == {}
+    assert not any("Runs in plan mode" in t and "FIRST" in t for t in shown())
+    assert not arrival_mode.waiting(123, 11)
+
+
 async def test_a_followup_that_ends_before_its_card_is_edited_leaves_no_card() -> None:
     runner, transport = _FollowupRunner("codex"), _PacedTransport()
 

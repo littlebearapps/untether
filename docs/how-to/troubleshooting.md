@@ -429,7 +429,7 @@ The stall watchdog monitors engine subprocesses for periods of inactivity (no JS
 | MCP tool running | 15 min | External API call (Cloudflare, GitHub, web search) |
 | Child processes / subagents running | 15 min (`subagent_timeout`) | `⏳ Waiting for child processes (…)` or `⏳ Child processes idle (…)`. On Claude Code, MCP servers aren't counted, and a running command is named instead: `⏳ Bash command still running (15 min)` |
 | Engine process stopped (`kill -STOP`, state `T`) or blocked on I/O (state `D`) | 5 min (10 min while a tool runs) | `⏳ Engine process is stopped (N min) — something on the host paused it` or `⏳ Engine process is waiting on disk or network (N min)` (the state letter is in the logs, [#1439](https://github.com/littlebearapps/untether/issues/1439)) |
-| Pending user approval / question | 10 min, then every 30 min | `⏳ Waiting for your approval to use Write (N min) — tap Approve or Deny above. The session is paused, not stuck.` |
+| Pending user approval / question | 10 min after the oldest one still waiting was asked, whatever else the run does, then every 30 min | `⏳ Waiting for your approval to use Write (N min) — tap Approve or Deny above. The session is paused, not stuck.` |
 
 The pending-approval reminder names what it's waiting for: a question reads "⏳ Waiting for your answer" (with the question underneath) and a plan reads "⏳ Waiting for you to approve the plan". On Antigravity it also says what happens at the deadline: a request is denied, and a question goes unanswered, once it has waited 15 minutes (set `[antigravity] approval_timeout_s` for less, or `untether agy-gate install --wait-s` for more). The reminder is removed once you answer, and a later reminder replaces the earlier one.
 

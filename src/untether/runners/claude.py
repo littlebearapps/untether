@@ -30,6 +30,7 @@ from typing import Any, Literal, Protocol
 import anyio
 import msgspec
 
+from ..arrival_mode import plan_auto_overruled
 from ..backends import EngineBackend, EngineConfig
 from ..background_status import CONTINUED_SUFFIX, escape_markdown, format_tokens
 from ..config import ConfigError
@@ -2268,6 +2269,8 @@ class ClaudeStreamState:
     # Auto-approve ExitPlanMode when permission_mode is `plan-auto` (#741;
     # spelled `auto` before 0.35.5rc8)
     auto_approve_exit_plan_mode: bool = False
+    # #1874: the chat's stricter mode, once a plan isn't approved by itself.
+    plan_overruled_by: str | None = None
     # #749 the run's permission mode promises the user a prompt, so every
     # stage-6 `can_use_tool` request routes to Telegram instead of being
     # blanket-approved.  Armed in `new_state()` from
@@ -4435,6 +4438,8 @@ def _autonomous_ask_reason(
         mode = "plan-auto"
     else:
         mode = state.requested_permission_mode
+    if mode == "plan-auto" and plan_auto_overruled("claude") is not None:
+        mode = "plan"  # #1874: no edit before the plan either
     if mode not in ("plan", "plan-auto"):
         # bypassPermissions / auto / dontAsk, and any unknown mode.
         return "ask_class"
@@ -5021,6 +5026,9 @@ _PLAN_CAPTION_RESUMES = (
 _PLAN_CAPTION_PROMPTING = (
     "Approving ends planning; Claude still asks before each action."
 )
+_PLAN_CAPTION_OVERRULED = (  # #1874
+    " This chat is no longer in plan-auto, so the plan isn't approved by itself."
+)
 _PLAN_APPROVED_FEEDBACK = "✅ Plan approved — Claude will carry it out now"
 _PLAN_APPROVED_FEEDBACK_RESUMES = " · plan mode resumes when it's done"
 
@@ -5030,7 +5038,7 @@ def _plan_mode_resumes(state: ClaudeStreamState) -> bool:
     the approved reply ends: live sessions off (every message respawns with
     ``--permission-mode plan``), or the live-session re-arm is on. The
     approval UI only claims it when true."""
-    if not state.configured_plan_mode:
+    if not state.configured_plan_mode or state.plan_overruled_by not in (None, "plan"):
         return False
     return not state.live_mode or state.rearm_plan_mode
 
@@ -5038,16 +5046,23 @@ def _plan_mode_resumes(state: ClaudeStreamState) -> bool:
 def _plan_approve_caption(state: ClaudeStreamState) -> str | None:
     """#383: the line under an ExitPlanMode approval saying what approving
     does. Plan / plan-auto chats get the carry-out sentence (plus the
-    "resumes" clause only when :func:`_plan_mode_resumes`); a prompting-mode
-    chat (Claude entered plan mode itself) gets its own wording; other
-    autonomous modes get none."""
+    "resumes" clause only when :func:`_plan_mode_resumes`), and so does an
+    acceptEdits chat, where edits in the project run unasked (#1878); another
+    prompting-mode chat (Claude entered plan mode itself) gets its own wording;
+    other autonomous modes get none."""
     if state.configured_plan_mode:
         caption = _PLAN_CAPTION_CARRY_OUT
         if _plan_mode_resumes(state):
             caption += _PLAN_CAPTION_RESUMES
+        if state.plan_overruled_by is not None:
+            caption += _PLAN_CAPTION_OVERRULED
         return caption
     if state.prompting_mode:
-        return _PLAN_CAPTION_PROMPTING
+        return (
+            _PLAN_CAPTION_CARRY_OUT
+            if state.requested_permission_mode == "acceptEdits"
+            else _PLAN_CAPTION_PROMPTING
+        )
     return None
 
 
@@ -10305,10 +10320,32 @@ def _translate_claude_event_base(
                         )
                         return []
 
+            # #1822: a message steered in before this plan was finished is read
+            # only at this request's answer, so an Approve would carry it out
+            # with no card. Answer now: Claude reads it and plans again.
+            if (
+                isinstance(request, claude_schema.ControlCanUseToolRequest)
+                and getattr(request, "tool_name", "") == "ExitPlanMode"
+                and state.unattended_trigger is None
+                # At most once per message, so this can't loop.
+                and (unread := _unread_steers(state) - state.plan_sent_back)
+            ):
+                return _send_plan_back(state, factory, request_id, unread)
+
             # Auto-approve ExitPlanMode in "auto" permission mode
             if isinstance(request, claude_schema.ControlCanUseToolRequest):
                 tool_name = getattr(request, "tool_name", "")
-                if tool_name == "ExitPlanMode" and state.auto_approve_exit_plan_mode:
+                auto = tool_name == "ExitPlanMode" and state.auto_approve_exit_plan_mode
+                if auto:
+                    # #1874: in a chat that is stricter by now it waits, below.
+                    state.plan_overruled_by = plan_auto_overruled("claude")
+                    if state.plan_overruled_by is not None:
+                        logger.info(
+                            "control_request.plan_auto_overruled",
+                            request_id=request_id,
+                            mode=state.plan_overruled_by,
+                        )
+                if auto and state.plan_overruled_by is None:
                     logger.debug(
                         "control_request.auto_approve_exit_plan_mode",
                         request_id=request_id,
@@ -10327,18 +10364,6 @@ def _translate_claude_event_base(
                     _REQUEST_TO_INPUT[request_id] = getattr(request, "input", {})
                     state.auto_approve_queue.append(request_id)
                     return []
-
-            # #1822: a message steered in before this plan was finished is read
-            # only at this request's answer, so an Approve would carry it out
-            # with no card. Answer now: Claude reads it and plans again.
-            if (
-                isinstance(request, claude_schema.ControlCanUseToolRequest)
-                and getattr(request, "tool_name", "") == "ExitPlanMode"
-                and state.unattended_trigger is None
-                # At most once per message, so this can't loop.
-                and (unread := _unread_steers(state) - state.plan_sent_back)
-            ):
-                return _send_plan_back(state, factory, request_id, unread)
 
             # Auto-approve ExitPlanMode after user approved via post-outline buttons
             if isinstance(request, claude_schema.ControlCanUseToolRequest):

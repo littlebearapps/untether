@@ -167,6 +167,37 @@ async def test_a_codex_too_old_to_ask_is_read_only(
     assert fake.spawn_count() == 0
 
 
+@pytest.mark.parametrize("failures", [1, 2])
+@pytest.mark.parametrize("how", ["timeout", "killed", "crashed in a shim"])
+async def test_a_failed_version_check_is_not_an_old_codex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failures: int, how: str
+) -> None:
+    """It is tried again; read-only is for good."""
+    checks: list[bool] = []
+
+    def run(argv: list[str], _cwd: str) -> subprocess.CompletedProcess[str]:
+        if "generate-json-schema" not in argv:
+            return subprocess.CompletedProcess(argv, 0, "codex-cli 0.179.0", "")
+        checks.append(True)
+        if how == "timeout":
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=30)
+        return subprocess.CompletedProcess(argv, -9 if how == "killed" else 139)
+
+    generate = gate.probe_schema_subset
+
+    def probe(cmd: str) -> dict[str, Any]:
+        return generate(cmd) if len(checks) < failures else checks.append(True) or {}
+
+    monkeypatch.setattr(gate, "_run", run)
+    monkeypatch.setattr(gate, "_SUPPORT_CACHE", {})
+    monkeypatch.setattr(gate, "probe_schema_subset", probe)
+    monkeypatch.setattr(gate, "unsupported_methods", lambda _subset: [])
+    fake = Fake(tmp_path, override=_config(projects=_level(tmp_path, "trusted")))
+    found = await folder_problem(fake.runner(), str(tmp_path))
+    assert found == (None if failures == 1 else "error")
+    assert len(checks) == 2
+
+
 def _git(folder: Path, *args: str) -> None:
     who = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
     subprocess.run(["git", *who, *args], cwd=folder, check=True, capture_output=True)

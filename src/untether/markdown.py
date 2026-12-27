@@ -163,7 +163,8 @@ def format_header(
 
 
 _FINISHED_HEADER_RE = re.compile(
-    r"(?:done|error|cancelled|stopped: time limit) · [\w-]+ · \d"
+    r"(?:done|error|cancelled|stopped: time limit) · [\w-]+ · "
+    r"(?:\d+h \d\dm|\d+m \d\ds|\d+s)(?: · |\n|$)"  # ``format_elapsed``
 )
 
 

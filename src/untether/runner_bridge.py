@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import anyio
 
+from . import arrival_mode
 from .antigravity import config_hold
 from .background_status import (
     CONTINUED_SUFFIX,
@@ -3327,6 +3328,7 @@ class ProgressEdits:
         # (``_last_approval_pending_emit_at`` stays the #526 log-pacing clock,
         # shared with the rate-limit / api-retry / compacting waits.)
         self._approval_first_reminder_sent: bool = False
+        self._approval_reminded_at: float = 0.0
         # #591: set once the final answer has been (or is about to be)
         # delivered ahead of subprocess exit. Suppresses further progress
         # repaints and the #470 post-result closing message so neither can
@@ -3786,6 +3788,11 @@ class ProgressEdits:
                 else:
                     threshold = self._STALL_THRESHOLD_APPROVAL
                 threshold_reason = "pending_approval"
+                # #1879: what else happens in the run meanwhile (a background
+                # agent's steps, say) doesn't answer the request.
+                waited = self._oldest_request_wait()
+                if waited is not None:
+                    elapsed = waited
             elif self._is_rate_limit_waiting():
                 # #495/#499/#500: throttled upstream — the run resumes on its
                 # own when the retry window elapses. Reuse the approval
@@ -3920,12 +3927,19 @@ class ProgressEdits:
             # not every ``stall_repeat_seconds`` once past the 30-min mark —
             # elapsed never resets while the request waits. Paced here, not
             # in the send block, so paced ticks don't bump ``stall_warn_count``.
+            # #1879: from the last reminder, whatever happened since.
             repeat_s = (
                 self._STALL_THRESHOLD_APPROVAL
                 if threshold_reason == "pending_approval"
                 else self._stall_repeat_seconds
             )
             if self._stall_warned and (now - self._last_stall_warn_at) < repeat_s:
+                continue
+            if (
+                threshold_reason == "pending_approval"
+                and self._approval_first_reminder_sent
+                and now - self._approval_reminded_at < repeat_s
+            ):
                 continue
 
             self._stall_warned = True
@@ -4049,7 +4063,7 @@ class ProgressEdits:
                         channel_id=self.channel_id,
                         engine=getattr(self.tracker, "engine", None),
                         pid=self.pid,
-                        seconds_since_last_event=round(elapsed, 1),
+                        seconds_since_last_event=round(now - self._last_event_at, 1),
                         last_action=last_action,
                         recent_events=[(round(t, 1), lbl) for t, lbl in recent[-3:]],
                         approval_pending=True,
@@ -5055,6 +5069,15 @@ class ProgressEdits:
         except Exception as exc:  # noqa: BLE001 - monitor loop must not die
             logger.debug("progress_edits.request_info_probe_failed", error=str(exc))
             return None
+
+    def _oldest_request_wait(self) -> float | None:
+        """#1879: how long the oldest request that still waits here has waited;
+        None when the engine has no registry of them."""
+        excluded = self._surfaced_request_ids()
+        snaps = self._control_snapshots() or []
+        return max(
+            (s.age_s for s in snaps if s.request_id not in excluded), default=None
+        )
 
     def _surfaced_request_ids(self) -> frozenset[str]:
         """#929: requests a follow-up / wake turn's edits must ignore — they
@@ -6260,6 +6283,7 @@ class ProgressEdits:
         reminders; on a failed send the previous ref is kept.
         """
         self._approval_first_reminder_sent = True
+        self._approval_reminded_at = self.clock()
         previous = self._approval_reminder_ref
         about = self._asked_by(info.request_id if info else None)
         try:
@@ -7577,6 +7601,23 @@ def pop_followup_anchor(
     return None if entry is None else (entry[1], entry[2])
 
 
+def _note_held_mode(
+    tracker: ProgressTracker, channel_id: ChannelId, message_id: MessageId
+) -> None:
+    """#1869: a message's run or turn begins. If the mode it was sent in holds
+    it, its card says so."""
+    note = arrival_mode.started(cast(int, channel_id), cast(int, message_id))
+    if note is not None:
+        tracker.note_event(
+            EventFactory(tracker.engine).action_completed(
+                action_id="untether.arrival_mode",
+                kind="note",
+                title=f"\N{INFORMATION SOURCE}\N{VARIATION SELECTOR-16} {note}",
+                ok=True,
+            )
+        )
+
+
 def task_behind_card(
     running_tasks: RunningTasks, card: MessageRef
 ) -> RunningTask | None:
@@ -8041,6 +8082,7 @@ class FollowupTurnRouter:
         on_turn_started: Callable[[], None] | None = None,
         discard_progress: Callable[[_TurnCtx], Awaitable[None]] | None = None,
         on_turn_opened: Callable[[_TurnCtx], None] | None = None,
+        on_turn_ended: Callable[[_TurnCtx], None] | None = None,
     ) -> None:
         self._new_tracker = new_tracker
         # Re-reads ``[progress]`` so a hot-reloaded toggle reaches turns of
@@ -8049,6 +8091,9 @@ class FollowupTurnRouter:
         self._on_turn_started = on_turn_started
         # Sees the turn as soon as it is open, before any Telegram wait.
         self._on_turn_opened = on_turn_opened
+        # Likewise as soon as its result is in: the next turn may be running
+        # before this one's answer has been sent.
+        self._on_turn_ended = on_turn_ended
         self._create_progress = create_progress
         self._close_progress = close_progress
         self._deliver = deliver
@@ -8280,6 +8325,8 @@ class FollowupTurnRouter:
                 header=ctx.header,
             )
         ctx.delivery["ended"] = True  # #1815: /export has this turn's ending
+        if self._on_turn_ended is not None:
+            self._on_turn_ended(ctx)
         completed = CompletedEvent(
             engine=evt.engine,
             ok=bool(evt.ok),
@@ -8456,6 +8503,7 @@ _PLAIN_PRESPAWN_BLOCKS = frozenset(
         "compact_unavailable",  # #1472
         "codex_mode_needs_app_server",  # #1444
         "session_other_project",  # OpenCode
+        "plan_withdrawn",  # #1881
     }
 )
 
@@ -9045,6 +9093,8 @@ async def handle_message(
             **(progress_tracker.meta or {}),
             "permissionMode": passed_mode,
         }
+
+    _note_held_mode(progress_tracker, incoming.channel_id, incoming.message_id)
 
     # #269: refresh progress settings on the default presenter so edits
     # to [progress].max_actions / [progress].verbosity in untether.toml
@@ -9968,8 +10018,8 @@ async def handle_message(
             )
         final_presenter = effective_presenter
         decision_card = review_card(completed.usage)
-        if decision_card is not None and decision_card["buttons"]:
-            # What the card decides on is shown whole: never trimmed.
+        if decision_card is not None:
+            # What the card is about is shown whole: never trimmed.
             whole = getattr(effective_presenter, "splitting", None)
             final_presenter = whole() if whole is not None else effective_presenter
         final_rendered = final_presenter.render_final(
@@ -10673,13 +10723,20 @@ async def handle_message(
         the live run. A follow-up's "⏳ queued" card counts from the turn's
         start: the scheduler has let go of it, and its first edit can wait on
         Telegram's pacing. ``_close_turn_progress`` takes it out again."""
+        _note_held_mode(ctx.tracker, incoming.channel_id, ctx.reply_to.message_id)
         if (
             ctx.progress_ref is not None
             and running_task is not None
             and running_tasks is not None
+            and not ctx.delivery.get("ended")
         ):
             running_tasks[ctx.progress_ref] = running_task
             running_task.cancelled_followups.pop(ctx.progress_ref, None)
+
+    def _unregister_turn_card(ctx: _TurnCtx) -> None:
+        """#1867: a cancel on it would stop the turn after this one."""
+        if ctx.progress_ref is not None and running_tasks is not None:
+            running_tasks.pop(ctx.progress_ref, None)
 
     async def _create_turn_progress(ctx: _TurnCtx) -> None:
         st = await send_initial_progress(
@@ -10723,9 +10780,7 @@ async def handle_message(
         if running_task is not None:
             turn_edits.cancel_event = running_task.cancel_requested
         ctx.edits = turn_edits
-        if ctx.progress_ref is not None and running_tasks is not None:
-            # The edit may have failed over to a new message.
-            running_tasks.pop(ctx.progress_ref, None)
+        _unregister_turn_card(ctx)  # the edit may have moved to a new message
         ctx.progress_ref = st.ref
         _register_turn_card(ctx)
         scope = anyio.CancelScope()
@@ -10753,8 +10808,7 @@ async def handle_message(
                 await ctx.edits.delete_ephemeral()
         if ctx.edits_scope is not None:
             ctx.edits_scope.cancel()
-        if ctx.progress_ref is not None and running_tasks is not None:
-            running_tasks.pop(ctx.progress_ref, None)
+        _unregister_turn_card(ctx)
 
     async def _delete_turn_ephemeral(turn_edits: ProgressEdits) -> None:
         # Shielded and bounded (as the run-end ``turn_router.aclose``), so a
@@ -10990,6 +11044,7 @@ async def handle_message(
         create_progress=_create_turn_progress,
         close_progress=_close_turn_progress,
         on_turn_opened=_register_turn_card,
+        on_turn_ended=_unregister_turn_card,
         discard_progress=_discard_turn_progress,
         deliver=_deliver_turn,
         default_reply_to=user_ref,
