@@ -178,3 +178,34 @@ async def test_handle_cancel_fallback_counts_a_live_run_once() -> None:
 
 def test_rb_exports() -> None:
     assert callable(rb.close_idle_live_sessions)
+
+
+@pytest.mark.parametrize("other", ["working", "idle", None])
+async def test_1888_cancel_is_for_the_run_that_still_works(other: str | None) -> None:
+    """The run that /new stopped was still sending its messages: "multiple runs
+    active", and the new one carried on."""
+    from tests.test_telegram_bridge import make_cfg
+    from untether.telegram.commands.cancel import handle_cancel
+    from untether.telegram.types import TelegramIncomingMessage
+
+    transport = FakeTransport()
+    stopping = _task(live=True, idle=False)
+    stopping.cancel_requested.set()
+    running = {MessageRef(channel_id=123, message_id=1): stopping}
+    if other is not None:
+        new = _task(live=True, idle=other == "idle")
+        running[MessageRef(channel_id=123, message_id=5)] = new
+    msg = TelegramIncomingMessage(
+        transport="telegram",
+        chat_id=123,
+        message_id=10,
+        text="/cancel",
+        reply_to_message_id=None,
+        reply_to_text=None,
+        sender_id=123,
+    )
+    await handle_cancel(make_cfg(transport), msg, running)
+    texts = [c["message"].text for c in transport.send_calls]
+    assert texts == ([] if other == "working" else ["already stopping it."])
+    if other is not None:
+        assert new.cancel_requested.is_set() is (other == "working")

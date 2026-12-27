@@ -178,10 +178,16 @@ async def handle_cancel(
             matches = [
                 m for m in matches if not running_task_is_delivered_teardown(m[1])
             ]
-        if matches and all(t.cancel_requested.is_set() for _ref, t in matches):
+        # #1888: one that is stopping stays registered until its last message is
+        # out, which can take long. This /cancel is for what still works.
+        active = [m for m in matches if not m[1].cancel_requested.is_set()]
+        if len(active) < len(matches) and all(
+            running_task_is_idle_after_result(t) for _ref, t in active
+        ):
             # #1877: not a double tap: a typed command always gets an answer.
             await reply(text=_ALREADY_STOPPING)
             return
+        matches = active
         # #902: live sessions idling after their answer are not runs the user
         # can see. Close them, then carry on to the pending /at and /loop
         # cancel below (the /at confirmation says "Cancel with /cancel"), and
