@@ -4512,6 +4512,10 @@ class ProgressEdits:
                     # request, in its internal log form).
                     _approval_info = self._pending_request_info()
                     _is_approval_reminder = True
+                    # #1879: due by the oldest request, but about this one.
+                    named = self._request_age(_approval_info)
+                    if named is not None:
+                        mins = int(named // 60)
                     parts = [
                         _approval_reminder_headline(
                             _approval_info, mins, self._request_wait_s(_approval_info)
@@ -5083,6 +5087,11 @@ class ProgressEdits:
         return max(
             (s.age_s for s in snaps if s.request_id not in excluded), default=None
         )
+
+    def _request_age(self, info: _PendingRequestInfo | None) -> float | None:
+        rid = info.request_id if info is not None else None
+        snaps = self._control_snapshots() or []
+        return next((s.age_s for s in snaps if s.request_id == rid), None)
 
     def _surfaced_request_ids(self) -> frozenset[str]:
         """#929: requests a follow-up / wake turn's edits must ignore — they
@@ -11995,6 +12004,9 @@ async def handle_message(
         # #591: deliver the final answer unless the early path already did.
         if not final_delivery["sent"]:
             await _deliver_final(completed, outcome)
+            if budget_stop["held"]:  # #1877: they waited for this answer
+                live_notices["all"] = True
+                await _budget_stop_close()
 
         # Deliver outbox files (agent-initiated file delivery).
         # #524 rc20 follow-up: surface skipped items even when run_ok is False.

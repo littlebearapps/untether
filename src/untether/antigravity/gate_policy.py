@@ -1332,8 +1332,9 @@ def _edit_preview(
             )
             for n, chunk in enumerate(chunks[:_MULTI_CHUNKS_SHOWN])
         ]
-        if not diff:
-            return "\n".join(b for b in blocks if b)
+        if not diff:  # one chunk without text says nothing about the others
+            text = any(chunk.get(old) or chunk.get(new) for chunk in chunks)
+            return "" if text or not blocks else blocks[0]
         more = len(chunks) - _MULTI_CHUNKS_SHOWN
         if more > 0:
             every = sum(

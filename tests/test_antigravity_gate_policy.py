@@ -410,6 +410,22 @@ def test_card_preview_write_overwrite_note(root: Path) -> None:
     assert "overwrites" not in fresh
 
 
+@pytest.mark.parametrize("empty", ["first", "last", "all"])
+def test_1886_a_chunk_without_text_never_hides_the_file(root: Path, empty: str) -> None:
+    """Diff preview off: the card said "no old and no new text", of no file."""
+    full, none = {"Target": "a", "Replacement": "b"}, {"Target": "", "Replacement": ""}
+    edits = {"first": [none, full], "last": [full, none], "all": [none, none]}[empty]
+    card = gate_policy.card_title(
+        "edit_file",
+        {"Path": str(root.parent / "notes.txt"), "Edits": edits},
+        gate_policy.Verdict(False, "outside"),
+        root=root,
+        diff=False,
+    )
+    assert card.count("notes.txt") == 1
+    assert ("no old and no new text" in card) is (empty == "all")
+
+
 @pytest.mark.parametrize("diff", [True, False])
 @pytest.mark.parametrize("name", ["a\tb.txt", "a``b.txt", "a```b.txt", "é \u200b.txt"])
 def test_1886_odd_file_names(root: Path, name: str, diff: bool) -> None:

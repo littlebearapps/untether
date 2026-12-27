@@ -170,6 +170,29 @@ def test_the_record_is_bounded_and_goes_when_the_run_starts() -> None:
     assert arrival_mode.arrival_modes(CHAT, last, "claude") == []
 
 
+def test_a_message_that_outwaits_its_record_is_never_run_in_a_looser_mode() -> None:
+    """Sent in plan mode, behind a long run in a busy group."""
+
+    def arrive(chat: int, message: int, mode: str | None) -> None:
+        arrival_mode.note_arrival(chat, message, {"claude": (None, mode)})
+
+    arrive(1, 10, "plan")
+    arrive(1, 11, "acceptEdits")
+    arrive(1, 12, "plan")
+    arrive(1, 14, "acceptEdits")
+    arrival_mode.join(1, (12, 14))  # one prompt
+    arrive(2, 10, "acceptEdits")
+    for n in range(arrival_mode._RECORDS_MAX):
+        arrive(3, 100 + n, None)
+    assert not arrival_mode.waiting(1, 10)
+    for message in (10, 11, 12):
+        assert "plan" in arrival_mode.arrival_modes(1, message, "claude")
+    assert arrival_mode.arrival_modes(2, 10, "claude") == ["acceptEdits"]
+    # Newer than any of them (or in no such chat): it has a record, or needs none.
+    assert arrival_mode.arrival_modes(1, 15, "claude") == []
+    assert arrival_mode.arrival_modes(4, 10, "claude") == []
+
+
 def test_messages_that_run_as_one_are_held_to_each_ones_mode() -> None:
     """Merged messages and albums, whichever of them the run is started for."""
     for message_id, mode in ((1, "plan"), (2, None), (3, "safe")):

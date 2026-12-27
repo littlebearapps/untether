@@ -749,3 +749,35 @@ async def test_1877_no_turn_starts_while_the_stopping_reply_is_sent(
         for part in ("Stopped: run cost", "at the cost budget", "Reply to continue")
     ]
     assert order == sorted(order)
+
+
+@pytest.mark.anyio
+async def test_1877_the_notices_follow_an_answer_sent_on_the_retry(
+    cfg_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first try to send the answer failed; the one after the run worked,
+    but how the session ended was never said."""
+    from tests.test_live_session_harness import _drive, _OrderedTransport
+
+    _write_config(cfg_path, _PER_RUN.replace("1.00", "0.001"))
+    edit = _OrderedTransport.edit
+    tries: list[str] = []
+
+    async def fails_once(self, **kwargs):
+        if "waiting" in kwargs["message"].text:
+            tries.append(kwargs["message"].text)
+            if len(tries) == 1:
+                raise RuntimeError("Telegram said no")
+        return await edit(self, **kwargs)
+
+    monkeypatch.setattr(_OrderedTransport, "edit", fails_once)
+    with capture_logs() as logs:
+        transport = await _drive("bg_bash_wake", wake_s=20)
+    assert any(e["event"] == "final.early_delivery_failed" for e in logs)
+    texts = [text for _, text, _ in transport.log]
+    order = [
+        [n for n, t in enumerate(texts) if part in t]
+        for part in ("Stopped: run cost", "at the cost budget", "Reply to continue")
+    ]
+    assert [len(found) for found in order] == [1, 1, 1]
+    assert order == sorted(order)

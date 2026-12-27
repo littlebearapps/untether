@@ -513,8 +513,9 @@ def _finish_after_eof() -> None:
 
 
 def _exit_on_sigint(*_: object) -> None:
-    # Between turns the real CLI stops its tasks and exits 0 (#829 G7).
-    sys.stdout.flush()
+    # Between turns the real CLI stops its tasks and exits 0 (#829 G7). Every line
+    # is flushed as it's written; a flush here can meet one in progress, and that
+    # raises.
     os._exit(0)
 
 
