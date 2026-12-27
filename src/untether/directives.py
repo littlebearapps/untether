@@ -136,18 +136,25 @@ def has_context_line(text: str) -> bool:
     return any(_context_line_tokens(line) for line in text.splitlines())
 
 
+def _footer_index(lines: list[str]) -> int | None:
+    """Where one of Untether's messages names its project: its last 🏷 line, or
+    without any, its last old-style ``ctx:`` line. None if more of the answer
+    follows: then the answer quotes it (#1828, #1870). Every footer line
+    Untether adds starts with an emoji."""
+    found = [i for i, line in enumerate(lines) if _is_info_line(line)] or [
+        i for i, line in enumerate(lines) if _context_line_tokens(line)
+    ]
+    if not found or any(
+        below.strip() and not starts_with_pictograph(below)
+        for below in lines[found[-1] + 1 :]
+    ):
+        return None
+    return found[-1]
+
+
 def shows_context_footer(text: str) -> bool:
-    """Whether *text* was sent with the 🏷 line shown (or an old ``ctx:`` one):
-    its last 🏷 line has only footer lines below it (#1870). One with more of
-    the answer below it is a card the answer quotes."""
-    lines = text.splitlines()
-    info = [i for i, line in enumerate(lines) if _is_info_line(line)]
-    if not info:
-        return has_context_line(text)
-    return all(
-        not below.strip() or starts_with_pictograph(below)
-        for below in lines[info[-1] + 1 :]
-    )
+    """Whether *text* was sent with the 🏷 line shown (or an old ``ctx:`` one)."""
+    return _footer_index(text.splitlines()) is not None
 
 
 def strip_context_lines(text: str) -> str:
@@ -160,22 +167,13 @@ def strip_context_lines(text: str) -> str:
 def parse_context_line(
     text: str | None, *, projects: ProjectsConfig
 ) -> RunContext | None:
-    """The project and branch in the footer of one of Untether's messages: its
-    last 🏷 line, or without any, its last old-style ``ctx:`` line if that
-    project exists. #1828: a 🏷 line with more of the answer below it is a card
-    the answer quotes. Every footer line Untether adds starts with an emoji."""
+    """The project and branch in the footer of one of Untether's messages. A
+    removed project is refused, unless an old ``ctx:`` line may not be ours."""
     lines = (text or "").splitlines()
-    info = [i for i, line in enumerate(lines) if _is_info_line(line)]
-    if info:
-        footer = [lines[info[-1]]]
-        if any(
-            below.strip() and not starts_with_pictograph(below)
-            for below in lines[info[-1] + 1 :]
-        ):
-            return None
-    else:
-        footer = [line for line in lines if _context_line_tokens(line)][-1:]
-    tokens = _context_line_tokens(footer[0]) if footer else []
+    index = _footer_index(lines)
+    if index is None:
+        return None
+    tokens = _context_line_tokens(lines[index])
     if not tokens:
         return None
     project = tokens[0]
@@ -187,14 +185,10 @@ def parse_context_line(
             branch = tokens[1][1:]
     project_key = project.lower()
     if project_key not in projects.projects:
-        if not info:
-            # Ours only above our own ↩️ resume line, with nothing but other
-            # footer lines (🔢, 💰) between.
-            below = [ln for ln in lines[lines.index(footer[0]) + 1 :] if ln.strip()]
-            if not any(ln.lstrip().startswith("\u21a9") for ln in below) or not all(
-                map(starts_with_pictograph, below)
-            ):
-                return None
+        if not _is_info_line(lines[index]) and not any(
+            line.lstrip().startswith("\u21a9") for line in lines[index + 1 :]
+        ):
+            return None  # ours only above our own ↩️ resume line
         raise DirectiveError(
             f"unknown project {project!r} in ctx line; start a new thread or "
             "add it back to your config"
