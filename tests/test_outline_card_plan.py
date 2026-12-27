@@ -102,8 +102,7 @@ async def test_1835_card_shows_the_plan_file_not_a_stale_input(tmp_path: Path) -
     state, _ = _epm._live_session()
     _exit(state, "r1", _plan("old"))
     await _tap("discuss", "r1")
-    state.plan_file_path = str(tmp_path / ".claude" / "plans" / "p.md")
-    state.plan_file_content = _plan("new")
+    _write(state, "w1", tmp_path / ".claude" / "plans" / "p.md", _plan("new"))
     assert _shown(_exit(state, "r2", _plan("old"))) == _plan("new")
 
 
@@ -357,8 +356,7 @@ async def test_1835_status_checks_do_not_read_the_plan_again(tmp_path: Path) -> 
     state, _ = _epm._live_session()
     _exit(state, "r1", _plan("old"))
     await _tap("discuss", "r1")
-    state.plan_file_path = str(tmp_path / ".claude" / "plans" / "p.md")
-    state.plan_file_content = _plan("new")
+    _write(state, "w1", tmp_path / ".claude" / "plans" / "p.md", _plan("new"))
     _exit(state, "r2", _plan("old"))
     with capture_logs() as logs:
         for _ in range(3):
@@ -909,3 +907,66 @@ async def test_1860_a_write_that_fails_during_the_tap_is_not_approved(
     assert _shown(_exit(state, "r3", _plan("old"), plan_file)) == _plan("old")
     await _tap("approve", "r3")
     assert state.last_exitplanmode_plan == _plan("old")
+
+
+@pytest.mark.parametrize("verdict", ["approve", "deny"])
+@pytest.mark.parametrize("named", [True, False])
+@pytest.mark.parametrize("arrives", ["before the request", "after it"])
+@pytest.mark.parametrize("target", ["other.md", "p.md"])
+async def test_1860_a_write_behind_the_request_does_not_change_the_plan(
+    plan_file: Path, target: str, arrives: str, named: bool, verdict: str
+) -> None:
+    """Live, 2 of 2: ExitPlanMode, then a Write in the same message, 1 ms
+    after the request. The CLI holds that Write until the card is answered."""
+    state, stdin = await _outlined()
+    plan_file.write_text(_plan("this"))
+    _write(state, "w0", plan_file, _plan("this"))
+    _result(state, "w0", ok=True)
+
+    def behind() -> None:
+        _write(state, "w1", plan_file.with_name(target), _plan("later"))
+
+    early = arrives == "before the request"
+    path = plan_file if named else None
+    card = _exit(state, "r2", _plan("this"), path, between=behind if early else None)
+    assert _shown(card) == _plan("this")
+    if not early:
+        behind()
+    await _tap(verdict, "r2")
+    sent = json.loads(stdin.send.await_args.args[0])["response"]["response"]
+    assert sent["behavior"] == ("allow" if verdict == "approve" else "deny")
+    assert not sent.get("message", "").startswith("Not approved yet")
+    approved = _plan("this") if verdict == "approve" else None
+    assert state.last_exitplanmode_plan == approved
+    # Once it has run, it counts for the next request.
+    plan_file.with_name(target).write_text(_plan("later"))
+    _result(state, "w1", ok=True)
+    _exit(state, "r3", "x", plan_file)
+    await _tap("discuss", "r3")
+    now = _plan("later" if target == "p.md" else "this")
+    assert _shown(_exit(state, "r4", "x", plan_file)) == now
+
+
+@pytest.mark.parametrize("when", ["before the card", "while the card is up"])
+async def test_1856_a_file_changed_by_something_else_is_noticed(
+    plan_file: Path, when: str
+) -> None:
+    state, stdin = await _outlined()
+    _write(state, "w1", plan_file, _plan("written"))
+    plan_file.write_text(_plan("written"))
+    _result(state, "w1", ok=True)
+    if when == "before the card":
+        plan_file.write_text(_plan("hook"))
+        assert _shown(_exit(state, "r2", _plan("hook"), plan_file)) == _plan("hook")
+        await _tap("approve", "r2")
+        assert state.last_exitplanmode_plan == _plan("hook")
+        return
+    assert _shown(_exit(state, "r2", _plan("x"), plan_file)) == _plan("written")
+    plan_file.write_text(_plan("hook"))
+    await _tap("approve", "r2")
+    sent = json.loads(stdin.send.await_args.args[0])["response"]["response"]
+    assert sent["behavior"] == "deny" and state.last_exitplanmode_plan is None
+    # Asked again: the card shows the file as it is now, and can be approved.
+    assert _shown(_exit(state, "r3", _plan("x"), plan_file)) == _plan("hook")
+    await _tap("approve", "r3")
+    assert state.last_exitplanmode_plan == _plan("hook")

@@ -2302,16 +2302,21 @@ class ClaudeStreamState:
     # process — only consulted when the body had to come from the
     # (possibly stale) ``input.plan`` fallback.
     rejected_exitplanmode_plans: set[str] = field(default_factory=set)
-    # #793: the plan file (``…/.claude/plans/*.md``) this session writes, and
-    # its content when the last write was a full ``Write``. The plan file is
-    # the source of truth: on plan-file CLIs ExitPlanMode's ``input.plan``
-    # lags it by one write when both are issued in the same message.
+    # #793: the last plan file (``…/.claude/plans/*.md``) this session tried
+    # to write. Only for a CLI whose request doesn't name its plan file.
     plan_file_path: str | None = None
-    plan_file_content: str | None = None
-    # Those writes as (path, content) by tool_use id: the last one that went
-    # through, then the ones without a result. A failed one is no plan. The
-    # ExitPlanMode request says which file is the plan (#1860).
+    # Those writes as (path, content) by tool_use id: per file the last one
+    # that went through, then the ones without a result. No content: read the
+    # file. It is the source of truth: ExitPlanMode's ``input.plan`` lags it by
+    # one write when both are issued in the same message.
     plan_writes: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    # #1860: per ExitPlanMode request, its plan file and the writes before it.
+    # The CLI holds a later one until the request is answered, but its call can
+    # reach us before the request does: so taken at ExitPlanMode's own call.
+    plan_exit_call: tuple[str, str | None, frozenset[str]] | None = None
+    plan_bases: dict[str, tuple[str | None, frozenset[str]]] = field(
+        default_factory=dict
+    )
     # #1835: the plan (None: chat text only) under each held card's Approve.
     outline_plans: dict[str, str | None] = field(default_factory=dict)
     # Cumulative seconds the session spent in Anthropic-side rate-limit waits (#349).
@@ -7851,6 +7856,10 @@ def _observe_plan_file_write(
     """#793: remember the session's plan file, and its full content when the
     CLI writes it whole — that content is the plan the next ExitPlanMode is
     about, whatever its lagging ``input.plan`` says."""
+    if tool_name == "ExitPlanMode":
+        writes = frozenset(state.plan_writes)
+        state.plan_exit_call = tool_use_id, state.plan_file_path, writes
+        return
     if tool_name not in _PLAN_FILE_TOOLS or not isinstance(raw_input, dict):
         return
     file_path = raw_input.get("file_path")
@@ -7858,24 +7867,31 @@ def _observe_plan_file_write(
         return
     content = raw_input.get("content") if tool_name == "Write" else None
     # An Edit/MultiEdit changes part of the file: read it from disk later.
-    write = file_path, content if isinstance(content, str) else None
-    state.plan_writes[tool_use_id] = write
-    state.plan_file_path, state.plan_file_content = write
+    state.plan_writes[tool_use_id] = (
+        file_path,
+        content if isinstance(content, str) else None,
+    )
+    state.plan_file_path = file_path
 
 
-def _written_plan(state: ClaudeStreamState, path: str) -> str | None:
-    """What the last write of this plan file put there; None: read the file."""
-    writes = reversed(state.plan_writes.values())
-    return next((content for written, content in writes if written == path), None)
-
-
-def _note_named_plan_file(state: ClaudeStreamState, raw_input: Any) -> None:
+def _note_plan_basis(
+    state: ClaudeStreamState,
+    request_id: str,
+    request: claude_schema.ControlCanUseToolRequest,
+) -> None:
     """#1860: ExitPlanMode names its plan file (seen since CLI 2.1.332), which
-    needn't be the last one written. An older CLI doesn't: keep that one."""
-    path = raw_input.get("planFilePath") if isinstance(raw_input, dict) else None
-    if isinstance(path, str) and path and path != state.plan_file_path:
-        state.plan_file_path = path
-        state.plan_file_content = _written_plan(state, path)
+    needn't be the last one written. For an older CLI, take that one."""
+    call = state.plan_exit_call
+    if call is not None and call[0] == request.tool_use_id:
+        _, path, before = call
+    else:
+        path, before = state.plan_file_path, frozenset(state.plan_writes)
+    named = request.input.get("planFilePath")
+    if isinstance(named, str) and named:
+        path = named
+    waiting = state.exitplanmode_plans.keys()
+    state.plan_bases = {k: v for k, v in state.plan_bases.items() if k in waiting}
+    state.plan_bases[request_id] = path, before
 
 
 def _plan_file_write_done(
@@ -7886,18 +7902,17 @@ def _plan_file_write_done(
     no longer shows the plan is taken back, and Claude asks again."""
     if tool_use_id not in state.plan_writes:
         return []
-    if ok:  # it stands on its own: the ones before it are history
+    path, _ = state.plan_writes[tool_use_id]
+    if ok:  # it stands on its own: that file's writes before it are history
         for older in list(state.plan_writes):
             if older == tool_use_id:
                 break
-            del state.plan_writes[older]
-        path, _ = state.plan_writes[tool_use_id]
+            if state.plan_writes[older][0] == path:
+                del state.plan_writes[older]
         if _read_plan_file(path):  # it's there: from now on the file decides
             state.plan_writes[tool_use_id] = path, None
     else:
-        path, _ = state.plan_writes.pop(tool_use_id)
-        if path == state.plan_file_path:  # #1860: never another file's plan
-            state.plan_file_content = _written_plan(state, path)
+        del state.plan_writes[tool_use_id]
     session_id = factory.resume.value if factory.resume else None
     events: list[UntetherEvent] = []
     for rid, shown in list(state.outline_plans.items()):
@@ -7961,10 +7976,18 @@ def _resolve_exitplanmode_plan(
     """
     file_body: str | None = None
     source = "input"
-    if state.plan_file_content is not None and state.plan_file_content.strip():
-        file_body, source = state.plan_file_content, "write"
-    elif state.plan_file_path is not None:
-        disk = _read_plan_file(state.plan_file_path)
+    path, before = state.plan_bases.get(
+        request_id, (state.plan_file_path, state.plan_writes.keys())
+    )
+    written = [
+        content
+        for use_id, (file, content) in state.plan_writes.items()
+        if file == path and use_id in before
+    ]
+    if written and written[-1] and written[-1].strip():
+        file_body, source = written[-1], "write"
+    elif path is not None:
+        disk = _read_plan_file(path)
         if disk is not None and disk.strip():
             file_body, source = disk, "file"
     if file_body is None:
@@ -10084,7 +10107,7 @@ def _translate_claude_event_base(
                 state.exitplanmode_plans[request_id] = (
                     _exitplanmode_plan_input(getattr(request, "input", {})) or ""
                 )
-                _note_named_plan_file(state, getattr(request, "input", {}))
+                _note_plan_basis(state, request_id, request)
 
             # Auto-approve tool requests that don't need user interaction.
             # _DIFF_PREVIEW_TOOLS is module-scoped — see top of file.
@@ -10891,8 +10914,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             and _waiting_plan(plan_state, request_id, session_id=plan_session)
             != plan_state.outline_plans[request_id]
         ):
-            # #1860: a write failed between the tap and here. Same answer as
-            # without a tap, and the tap reads "withdrew", not "approved".
+            # #1860, #1856: the plan file changed under the card (a write that
+            # failed just now, a hook, a person). Same answer as without a tap,
+            # and the tap reads "withdrew", not "approved".
             approved, rejects_plan = False, False
             deny_message = _PLAN_CHANGED_DENY
             _OUTLINE_PENDING.add(plan_session)

@@ -102,9 +102,15 @@ def _feed(state: ClaudeStreamState, payload: dict[str, Any]) -> list[Any]:
 
 
 def _exit_plan_mode(
-    state: ClaudeStreamState, request_id: str, plan: str, path: Any = None
+    state: ClaudeStreamState,
+    request_id: str,
+    plan: str,
+    path: Any = None,
+    *,
+    between: Any = None,
 ) -> list:
-    """``path``: the plan file the CLI names in the request (2.1.332+)."""
+    """``path``: the plan file the CLI names in the request (2.1.332+).
+    ``between``: called after the tool call, before its request."""
     tool_input = {"plan": plan} | ({"planFilePath": str(path)} if path else {})
     # The assistant tool_use precedes the control_request, as on the wire.
     _feed(
@@ -126,6 +132,8 @@ def _exit_plan_mode(
             },
         },
     )
+    if between is not None:
+        between()
     return _feed(
         state,
         {
@@ -134,6 +142,7 @@ def _exit_plan_mode(
             "request": {
                 "subtype": "can_use_tool",
                 "tool_name": "ExitPlanMode",
+                "tool_use_id": f"tu_{request_id}",
                 "input": tool_input,
             },
         },
