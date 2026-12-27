@@ -881,6 +881,9 @@ class HttpBotClient:
             params["disable_notification"] = disable_notification
         if reply_to_message_id is not None:
             params["reply_to_message_id"] = reply_to_message_id
+            # #1863: a deleted message is no reason to lose this one. Without the
+            # reply only message_thread_id keeps it in its topic.
+            params["allow_sending_without_reply"] = True
         if message_thread_id is not None:
             params["message_thread_id"] = message_thread_id
         if entities is not None:
@@ -913,6 +916,7 @@ class HttpBotClient:
             params["disable_notification"] = disable_notification
         if reply_to_message_id is not None:
             params["reply_to_message_id"] = reply_to_message_id
+            params["allow_sending_without_reply"] = True  # #1863
         if message_thread_id is not None:
             params["message_thread_id"] = message_thread_id
         if caption is not None:

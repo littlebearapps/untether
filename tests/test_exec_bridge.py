@@ -8515,6 +8515,104 @@ async def test_the_chat_hears_of_a_file_telegram_refused(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("thread_id", [None, 7], ids=["chat", "topic"])
+async def test_1863_a_deleted_prompt_loses_no_answer_file_or_notice(
+    tmp_path, thread_id: int | None
+) -> None:
+    """The prompt is deleted while its run works. The answer (in two parts), the
+    file and the notice about an unsent file arrive once each, in their topic."""
+    import functools
+    import json
+    import re
+
+    from untether.telegram.bridge import TelegramPresenter, TelegramTransport
+    from untether.telegram.client import TelegramClient
+    from untether.telegram.outbox_delivery import send_outbox_file
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    outbox = tmp_path / ".untether-outbox" / _RUN_OUTBOX
+    outbox.mkdir(parents=True)
+    answer = "\n\n".join(["word " * 40] * 25 + ["END"])
+    deleted = False
+    taken: list[tuple[str, int | None]] = []
+
+    def telegram(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rpartition("/")[2]
+        if method == "sendDocument":
+            fields: dict[str, Any] = {
+                name.decode(): value.decode()
+                for name, value in re.findall(
+                    rb'name="(\w+)"\r\n\r\n(.*?)\r\n', request.content
+                )
+            }
+        else:
+            fields = json.loads(request.content)
+        if method.startswith("send"):
+            replies = "reply_to_message_id" in fields
+            unanchored = fields.get("allow_sending_without_reply") in (True, "true")
+            if deleted and replies and not unanchored:
+                why = "Bad Request: message to be replied not found"
+                return httpx.Response(
+                    400, json={"ok": False, "error_code": 400, "description": why}
+                )
+            if deleted:
+                topic = fields.get("message_thread_id")
+                taken.append(
+                    (fields.get("text", method), None if topic is None else int(topic))
+                )
+        elif method == "deleteMessage":
+            return httpx.Response(200, json={"ok": True, "result": True})
+        message = {"message_id": 50, "chat": {"id": 1, "type": "private"}}
+        return httpx.Response(200, json={"ok": True, "result": message})
+
+    class _Runner(ScriptRunner):
+        async def run(self, prompt, resume):
+            nonlocal deleted
+            (outbox / "report.md").write_text("text", encoding="utf-8")
+            (outbox / ".env").write_text("KEY=1", encoding="utf-8")
+            async for evt in super().run(prompt, resume):
+                if isinstance(evt, CompletedEvent):
+                    deleted = True
+                yield evt
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(telegram))
+    client = TelegramClient("123:abcDEF_ghij", http_client=http, private_chat_rps=0)
+    await client._outbox.ensure_worker()  # its task group belongs to this task
+    transport = TelegramTransport(client)
+    token = set_run_base_dir(tmp_path)
+    try:
+        with structlog.testing.capture_logs() as logs, anyio.fail_after(20):
+            await handle_message(
+                replace(
+                    _outbox_cfg(
+                        cast(Any, transport),
+                        functools.partial(send_outbox_file, client),
+                    ),
+                    presenter=TelegramPresenter(message_overflow="split"),
+                    final_notify=True,  # the answer is a new message, not an edit
+                ),
+                runner=_Runner([Return(answer=answer)], engine="pi"),
+                incoming=IncomingMessage(
+                    channel_id=1, message_id=1, text="go", thread_id=thread_id
+                ),
+                resume_token=None,
+            )
+            await client.flush_outbox(timeout=5)
+    finally:
+        reset_run_base_dir(token)
+        await client.close()
+
+    arrived = [text for text, _ in taken]
+    assert sum("word word" in text for text in arrived) == 2
+    assert sum("END" in text for text in arrived) == 1
+    assert arrived.count("sendDocument") == 1
+    assert sum(".env" in text for text in arrived) == 1
+    assert {topic for _, topic in taken} == {thread_id}
+    assert not [e for e in logs if e["event"] == "transport.send.failed"]
+    assert not (outbox / "report.md").exists()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("why", ["cut_off", "written_after_the_last_turn"])
 async def test_1802_a_live_runs_last_files_go_out_when_it_ends(
     tmp_path, monkeypatch, why: str
