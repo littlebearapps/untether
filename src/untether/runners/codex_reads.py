@@ -48,6 +48,7 @@ from .codex_rpc import (
 
 if TYPE_CHECKING:
     from .codex import CodexRunner
+    from .codex_app_server import AppServerSupport
 
 logger = get_logger(__name__)
 
@@ -107,6 +108,13 @@ class CodexReadUnavailable(CodexReadError):
         self.version = version
 
 
+def _require_support(support: AppServerSupport) -> None:
+    if not support.probed:
+        raise CodexReadError("error", detail="; ".join(support.problems))
+    if not support.ok:
+        raise CodexReadUnavailable(support.version)
+
+
 class CodexNotSignedIn(CodexReadError):
     def __init__(self) -> None:
         super().__init__("not_signed_in")
@@ -149,8 +157,7 @@ async def app_server_read(
 
     cmd = runner.command()
     support = await anyio.to_thread.run_sync(codex_app_server_support, cmd)
-    if not support.ok:
-        raise CodexReadUnavailable(support.version)
+    _require_support(support)
     # #838: a read is a spawn too — refuse on a host short of memory or at
     # its run limit, like every engine run.
     if runner._check_prespawn_ram_guard(None) is not None:
@@ -617,8 +624,7 @@ async def _version(cmd: str) -> str | None:
     from .codex_app_server import codex_app_server_support
 
     support = await anyio.to_thread.run_sync(codex_app_server_support, cmd)
-    if not support.ok:
-        raise CodexReadUnavailable(support.version)
+    _require_support(support)
     return support.version
 
 

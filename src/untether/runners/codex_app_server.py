@@ -274,6 +274,8 @@ def probe_schema_subset(cmd: str) -> Subset:
 class AppServerSupport:
     version: str | None
     problems: tuple[str, ...]
+    # False: the check itself failed, so this says nothing about the CLI (#1866).
+    probed: bool = True
 
     @property
     def ok(self) -> bool:
@@ -323,7 +325,7 @@ def codex_app_server_support(cmd: str) -> AppServerSupport:
         logger.warning(
             "codex.app_server.probe_failed", version=version, error=type(exc).__name__
         )
-        return AppServerSupport(version, ("schema probe could not run",))
+        return AppServerSupport(version, ("schema probe could not run",), probed=False)
     except (RuntimeError, ValueError) as exc:
         # Old CLI without the subcommand, or an unreadable bundle.
         problems = (f"schema unavailable ({exc})",)
