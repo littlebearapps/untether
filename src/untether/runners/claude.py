@@ -1269,7 +1269,7 @@ def _without_late_turn(
 def _may_stop_clean(live: LiveSession) -> bool:
     """#829 B2: an Untether-initiated close (``_STOPPED_CLEAN_REASONS``) of a
     session whose turn was closed when stdin was closed. If the CLI then
-    exits rc 0 on SIGINT it stopped cleanly — no quarantine."""
+    exits rc 0 on SIGINT, or dies of it, it stopped cleanly — no quarantine."""
     return live.close_reason in _STOPPED_CLEAN_REASONS and live.closed_turn_idle
 
 
@@ -12729,9 +12729,12 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             exited = reader_done.is_set() or proc.returncode is not None
             if may_stop_clean:
                 if exited:
-                    stopped_clean = await self._await_returncode(proc) == 0
+                    # -2 or 130: it died of our SIGINT, e.g. on its way out after
+                    # the EOF. No turn was open, so the transcript is complete.
+                    rc = await self._await_returncode(proc)
+                    stopped_clean = rc == 0 or _exit_signal(rc) == signal.SIGINT
                 if not stopped_clean:
-                    # rc != 0, or deaf to SIGINT too (the SIGTERM path below
+                    # Another rc, or deaf to SIGINT too (the SIGTERM path below
                     # keeps today's quarantine).
                     quarantined = quarantine()
         if exited:
