@@ -970,3 +970,33 @@ async def test_1856_a_file_changed_by_something_else_is_noticed(
     assert _shown(_exit(state, "r3", _plan("x"), plan_file)) == _plan("hook")
     await _tap("approve", "r3")
     assert state.last_exitplanmode_plan == _plan("hook")
+
+
+async def test_1860_each_plan_call_keeps_its_own_writes(plan_file: Path) -> None:
+    """Two ExitPlanMode calls in one message, with a Write between them."""
+    state, _ = await _outlined()
+    plan_file.write_text(_plan("this"))
+
+    def behind() -> None:
+        _write(state, "w1", plan_file, _plan("later"))
+        use = {"type": "tool_use", "id": "tu_r3", "name": "ExitPlanMode", "input": {}}
+        message = {"id": "m-r3", "role": "assistant", "model": "claude"}
+        _epm._feed(
+            state, {"type": "assistant", "message": message | {"content": [use]}}
+        )
+
+    card = _exit(state, "r2", _plan("this"), plan_file, between=behind)
+    assert _shown(card) == _plan("this")
+
+
+async def test_1860_line_endings_alone_are_no_change(plan_file: Path) -> None:
+    state, stdin = await _outlined()
+    text = _plan("new").replace("\n", "\r\n")
+    _write(state, "w1", plan_file, text)
+    _exit(state, "r2", "x", plan_file)
+    plan_file.write_bytes(text.encode())
+    _result(state, "w1", ok=True)
+    assert not state.auto_deny_queue
+    await _tap("approve", "r2")
+    sent = json.loads(stdin.send.await_args.args[0])["response"]["response"]
+    assert sent["behavior"] == "allow"

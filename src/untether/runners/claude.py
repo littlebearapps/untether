@@ -2313,7 +2313,9 @@ class ClaudeStreamState:
     # #1860: per ExitPlanMode request, its plan file and the writes before it.
     # The CLI holds a later one until the request is answered, but its call can
     # reach us before the request does: so taken at ExitPlanMode's own call.
-    plan_exit_call: tuple[str, str | None, frozenset[str]] | None = None
+    plan_exit_calls: dict[str, tuple[str | None, frozenset[str]]] = field(
+        default_factory=dict
+    )
     plan_bases: dict[str, tuple[str | None, frozenset[str]]] = field(
         default_factory=dict
     )
@@ -7858,7 +7860,7 @@ def _observe_plan_file_write(
     about, whatever its lagging ``input.plan`` says."""
     if tool_name == "ExitPlanMode":
         writes = frozenset(state.plan_writes)
-        state.plan_exit_call = tool_use_id, state.plan_file_path, writes
+        state.plan_exit_calls[tool_use_id] = state.plan_file_path, writes
         return
     if tool_name not in _PLAN_FILE_TOOLS or not isinstance(raw_input, dict):
         return
@@ -7869,7 +7871,8 @@ def _observe_plan_file_write(
     # An Edit/MultiEdit changes part of the file: read it from disk later.
     state.plan_writes[tool_use_id] = (
         file_path,
-        content if isinstance(content, str) else None,
+        # Line endings as when it's read back.
+        content.replace("\r\n", "\n") if isinstance(content, str) else None,
     )
     state.plan_file_path = file_path
 
@@ -7881,11 +7884,10 @@ def _note_plan_basis(
 ) -> None:
     """#1860: ExitPlanMode names its plan file (seen since CLI 2.1.332), which
     needn't be the last one written. For an older CLI, take that one."""
-    call = state.plan_exit_call
-    if call is not None and call[0] == request.tool_use_id:
-        _, path, before = call
-    else:
-        path, before = state.plan_file_path, frozenset(state.plan_writes)
+    path, before = state.plan_exit_calls.pop(
+        request.tool_use_id or "",
+        (state.plan_file_path, frozenset(state.plan_writes)),
+    )
     named = request.input.get("planFilePath")
     if isinstance(named, str) and named:
         path = named
