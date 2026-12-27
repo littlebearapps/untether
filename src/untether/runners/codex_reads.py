@@ -991,6 +991,26 @@ async def _folder_problem(runner: CodexRunner, cwd: str) -> str | None:
     return None if level == "trusted" else "untrusted"
 
 
+async def _folder_check(runner: CodexRunner, cwd: str) -> str | None:
+    task = asyncio.get_running_loop().create_task(_folder_problem(runner, cwd))
+    _WARM_TASKS.add(task)
+    task.add_done_callback(_WARM_TASKS.discard)
+    done, _ = await asyncio.wait({task}, timeout=RESUME_READ_WAIT_S)
+    if not done:
+        return "timeout"
+    try:
+        return task.result()
+    except CodexReadError as exc:
+        return exc.kind
+    except Exception as exc:  # noqa: BLE001 — unknown trust: read-only
+        logger.warning("codex.reads.trust_failed", error=type(exc).__name__)
+        return "error"
+
+
+# An answer, or one that a second try can't change.
+_FOLDER_SETTLED = frozenset({None, "untrusted", "configured", "unsupported"})
+
+
 async def folder_problem(runner: CodexRunner, cwd: str) -> str | None:
     """Why a resumed exec run must be read-only in *cwd*: a session keeps the
     sandbox it started with, so one from a trusted project could otherwise write
@@ -998,20 +1018,12 @@ async def folder_problem(runner: CodexRunner, cwd: str) -> str | None:
     read-only ``sandbox_mode``) or the kind of a failed read (fail closed);
     None = as Codex decides. *cwd* is the resolved folder that ``--cd`` names: a
     link in a trusted repo can point out of it. A fresh ``config/read`` each
-    time, at most ``RESUME_READ_WAIT_S`` (0.4 s on codex-cli 0.179.0)."""
-    task = asyncio.get_running_loop().create_task(_folder_problem(runner, cwd))
-    _WARM_TASKS.add(task)
-    task.add_done_callback(_WARM_TASKS.discard)
-    done, _ = await asyncio.wait({task}, timeout=RESUME_READ_WAIT_S)
-    problem: str | None = "timeout"
-    if done:
-        try:
-            problem = task.result()
-        except CodexReadError as exc:
-            problem = exc.kind
-        except Exception as exc:  # noqa: BLE001 — unknown trust: read-only
-            logger.warning("codex.reads.trust_failed", error=type(exc).__name__)
-            problem = "error"
+    time (0.4 s on codex-cli 0.179.0). Read-only is for good, so a failed read
+    is tried once more: at most twice ``RESUME_READ_WAIT_S``."""
+    problem = await _folder_check(runner, cwd)
+    if problem not in _FOLDER_SETTLED:
+        logger.info("codex.exec.folder_check_retry", cwd=cwd, reason=problem)
+        problem = await _folder_check(runner, cwd)
     if problem is not None:
         logger.info("codex.exec.resume_read_only", cwd=cwd, reason=problem)
     return problem

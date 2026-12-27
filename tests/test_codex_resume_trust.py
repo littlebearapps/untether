@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 from tests.test_codex_reads import Fake
@@ -120,8 +121,40 @@ async def test_an_unreadable_config_is_read_only(
     monkeypatch.setattr(reads, "RESUME_READ_WAIT_S", 0.5 if problem == "timeout" else 5)
     monkeypatch.setattr(reads, "READ_TIMEOUT_S", 1.0)
     fake = Fake(tmp_path, **scenario)
+    started = anyio.current_time()
     found = await folder_problem(fake.runner(), str(tmp_path))
     assert found == (problem or "unreadable")
+    assert fake.spawn_count() == 2  # tried once more, no longer than that
+    if problem == "timeout":
+        assert anyio.current_time() - started < 2
+
+
+@pytest.mark.parametrize("level", ["trusted", "untrusted"])
+@pytest.mark.parametrize("failure", ["slow", "error"])
+async def test_one_failed_read_is_not_held_against_the_session(
+    tmp_path: Path,
+    supported: None,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    level: str,
+) -> None:
+    monkeypatch.setattr(reads, "RESUME_READ_WAIT_S", 0.5 if failure == "slow" else 5)
+    fake = Fake(tmp_path, override=_config(projects=_level(tmp_path, level)))
+    read, calls = reads.app_server_read, []
+
+    async def flaky(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            if failure == "slow":
+                await anyio.sleep(3)
+            raise reads.CodexReadError("exited")
+        monkeypatch.setattr(reads, "RESUME_READ_WAIT_S", 5)
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(reads, "app_server_read", flaky)
+    found = await folder_problem(fake.runner(), str(tmp_path))
+    assert found == (None if level == "trusted" else "untrusted")
+    assert len(calls) == 2
 
 
 async def test_a_codex_too_old_to_ask_is_read_only(
@@ -282,7 +315,7 @@ async def test_the_row_says_why_the_trust_is_unknown(
 ) -> None:
     execs.problems[str(tmp_path / "a")] = problem
     flagged, (row,) = await execs.run(tmp_path / "a")
-    assert flagged and why in row and "doesn't trust" not in row
+    assert flagged and why in row and "doesn't trust" not in row and "/new" in row
 
 
 async def test_safe_and_fresh_runs_need_no_check(tmp_path: Path, execs: _Exec) -> None:

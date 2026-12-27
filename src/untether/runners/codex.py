@@ -181,9 +181,9 @@ _UNTRUSTED_THREAD_NOTE = (
     ' "trusted"` for it in `~/.codex/config.toml`, then /new.'
 )
 _UNREADABLE_TRUST_NOTE = (
-    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Untether couldn't check whether"
-    " Codex trusts this project ({}), so this session is read-only now and stays"
-    " that way. /new starts one with the project's normal access."
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} The check whether Codex trusts"
+    " this project failed ({}), so this session is read-only now and stays that"
+    " way. /new resets it: the next one has the project's normal access."
 )
 _CONFIGURED_READ_ONLY_NOTE = (
     "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Your Codex settings make this"
