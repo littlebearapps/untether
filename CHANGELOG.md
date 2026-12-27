@@ -12,6 +12,7 @@
 
 ### fixes
 
+- **fix(core):** the reminder for a waiting approval or question comes 10 minutes after it was asked. It started again whenever something else happened in the run, so a busy background agent could put it off for as long as it worked [#1879](https://github.com/littlebearapps/untether/issues/1879)
 - **fix(claude):** with `/planmode off`, a plan card no longer says that Claude still asks before each action: after Approve, file edits in the project run without asking, and the card says so [#1878](https://github.com/littlebearapps/untether/issues/1878)
 - **fix(plan):** in plan-auto on Codex and Claude Code, a plan is approved by itself only if the chat is still in plan-auto, or in a looser mode, at that moment. If you switched to a stricter one while the plan was being written, files still changed. Now you get the plan card with its buttons, and in Safe on Codex nothing is carried out. A newer message of yours also comes before the plan, as with a tap on Approve [#1874](https://github.com/littlebearapps/untether/issues/1874)
 - **fix(plan):** `/cancel` between the approval of a Codex or Antigravity plan and the start of its run now stops the plan, whether you tapped Approve or plan-auto approved it. The chat said that nothing was running, and a few seconds later the plan was carried out [#1881](https://github.com/littlebearapps/untether/issues/1881)

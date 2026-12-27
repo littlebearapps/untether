@@ -15349,7 +15349,7 @@ def _tool_action_919(
 
 
 def _snap_919(
-    request_id="r-1", *, age_s=30.0, kind="tool", tool_name="Write", text=False
+    request_id="r-1", *, age_s=0.0, kind="tool", tool_name="Write", text=False
 ):
     from untether.runners.claude import ControlRequestSnapshot
 
@@ -15365,13 +15365,16 @@ def _snap_919(
 
 
 def _with_snaps_919(edits, snaps, *, awaiting=True):
+    """``age_s`` is the age now; it grows with the edits' clock."""
     holder = {"snaps": snaps, "awaiting": awaiting}
+    since = edits.clock()
 
     def _snapshot(now=None):
         current = holder["snaps"]
         if isinstance(current, Exception):
             raise current
-        return list(current)
+        grown = edits.clock() - since
+        return [replace(snap, age_s=snap.age_s + grown) for snap in current]
 
     edits.stream = _make_stream(
         engine_state=_make_engine_state(
@@ -16138,6 +16141,54 @@ async def test_920_cadence_every_30_min() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("kind", ["ask", "tool"])
+@pytest.mark.parametrize("busy", ["one step", "all the time", "a newer request"])
+async def test_1879_the_reminder_counts_from_the_request(kind: str, busy: str) -> None:
+    """A background agent's step at 5.5 minutes put the first reminder off."""
+    transport = FakeTransport()
+    clock = _FakeClock(start=0.0)
+    edits = _make_edits(transport, _KeyboardPresenter(), clock=clock)
+    if kind == "ask":
+        await edits.on_event(_ask_action_919())
+        snap = _snap_919(kind="ask", tool_name="AskUserQuestion", text=True)
+    else:
+        await edits.on_event(_tool_action_919(tool_name="Write", request_id="r-1"))
+        snap = _snap_919("r-1")
+    holder = _with_snaps_919(edits, [snap])
+    edits._stall_check_interval = 0.001
+    edits._heartbeat_interval = 0.001
+    edits._stall_repeat_seconds = 180.0
+    sent_at: list[float] = []
+    orig_send = transport.send
+
+    async def _send(**kwargs):
+        if kwargs["message"].text.startswith("⏳ Waiting for"):
+            sent_at.append(clock())
+        return await orig_send(**kwargs)
+
+    transport.send = _send  # type: ignore[method-assign]
+
+    async def _step(t: int) -> None:
+        clock.set(float(t))
+        if busy == "a newer request" and t == 330:
+            holder["snaps"].append(_snap_919("r-9", age_s=-330.0))
+        if busy == "all the time" or t == 330:
+            await edits.on_event(
+                action_started(f"agent.{t}", "note", "a background agent's step")
+            )
+            await edits.on_event(action_completed(f"agent.{t}", "note", "step", True))
+
+    steps: list[Any] = []
+    for t in range(0, 3001, 30):
+        steps.append(lambda t=t: _step(t))
+        steps.append(1)
+    await _run_920(edits, steps)
+    assert len(sent_at) == 2, sent_at
+    assert 600 <= sent_at[0] < 660
+    assert 2400 <= sent_at[1] < 2460  # half an hour later, as before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["ask", "tool"])
 async def test_920_repeat_reminder_not_swallowed_by_activity_suppression(
     kind: str,
 ) -> None:
@@ -16763,7 +16814,7 @@ async def test_929_delete_ephemeral_retires_run_level_only() -> None:
 
 @pytest.mark.anyio
 async def test_929_live_idle_suppression_unchanged() -> None:
-    edits, transport, clock, _ = _edits_929(snaps=[_snap_919("r-1")])
+    edits, transport, clock, _ = _edits_929(snaps=[_snap_919("r-1", age_s=30.0)])
     await edits.on_event(_kb_action_929())
     await edits._flush_orphans()
     edits._stall_check_interval = edits._heartbeat_interval = 0.002

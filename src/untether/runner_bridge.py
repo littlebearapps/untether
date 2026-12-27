@@ -3328,6 +3328,7 @@ class ProgressEdits:
         # (``_last_approval_pending_emit_at`` stays the #526 log-pacing clock,
         # shared with the rate-limit / api-retry / compacting waits.)
         self._approval_first_reminder_sent: bool = False
+        self._approval_reminded_at: float = 0.0
         # #591: set once the final answer has been (or is about to be)
         # delivered ahead of subprocess exit. Suppresses further progress
         # repaints and the #470 post-result closing message so neither can
@@ -3787,6 +3788,11 @@ class ProgressEdits:
                 else:
                     threshold = self._STALL_THRESHOLD_APPROVAL
                 threshold_reason = "pending_approval"
+                # #1879: what else happens in the run meanwhile (a background
+                # agent's steps, say) doesn't answer the request.
+                waited = self._oldest_request_wait()
+                if waited is not None:
+                    elapsed = waited
             elif self._is_rate_limit_waiting():
                 # #495/#499/#500: throttled upstream — the run resumes on its
                 # own when the retry window elapses. Reuse the approval
@@ -3921,12 +3927,19 @@ class ProgressEdits:
             # not every ``stall_repeat_seconds`` once past the 30-min mark —
             # elapsed never resets while the request waits. Paced here, not
             # in the send block, so paced ticks don't bump ``stall_warn_count``.
+            # #1879: from the last reminder, whatever happened since.
             repeat_s = (
                 self._STALL_THRESHOLD_APPROVAL
                 if threshold_reason == "pending_approval"
                 else self._stall_repeat_seconds
             )
             if self._stall_warned and (now - self._last_stall_warn_at) < repeat_s:
+                continue
+            if (
+                threshold_reason == "pending_approval"
+                and self._approval_first_reminder_sent
+                and now - self._approval_reminded_at < repeat_s
+            ):
                 continue
 
             self._stall_warned = True
@@ -4050,7 +4063,7 @@ class ProgressEdits:
                         channel_id=self.channel_id,
                         engine=getattr(self.tracker, "engine", None),
                         pid=self.pid,
-                        seconds_since_last_event=round(elapsed, 1),
+                        seconds_since_last_event=round(now - self._last_event_at, 1),
                         last_action=last_action,
                         recent_events=[(round(t, 1), lbl) for t, lbl in recent[-3:]],
                         approval_pending=True,
@@ -5056,6 +5069,15 @@ class ProgressEdits:
         except Exception as exc:  # noqa: BLE001 - monitor loop must not die
             logger.debug("progress_edits.request_info_probe_failed", error=str(exc))
             return None
+
+    def _oldest_request_wait(self) -> float | None:
+        """#1879: how long the oldest request that still waits here has waited;
+        None when the engine has no registry of them."""
+        excluded = self._surfaced_request_ids()
+        snaps = self._control_snapshots() or []
+        return max(
+            (s.age_s for s in snaps if s.request_id not in excluded), default=None
+        )
 
     def _surfaced_request_ids(self) -> frozenset[str]:
         """#929: requests a follow-up / wake turn's edits must ignore — they
@@ -6261,6 +6283,7 @@ class ProgressEdits:
         reminders; on a failed send the previous ref is kept.
         """
         self._approval_first_reminder_sent = True
+        self._approval_reminded_at = self.clock()
         previous = self._approval_reminder_ref
         about = self._asked_by(info.request_id if info else None)
         try:
