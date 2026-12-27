@@ -5614,11 +5614,9 @@ async def test_run_main_loop_merges_rapid_prompts_in_order() -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("command", ["/compact", "/{engine} /compact", "/review x"])
+@pytest.mark.parametrize("command", ["/compact", "/{engine} /compact"])
 @pytest.mark.parametrize("engine", ["claude", "codex", "opencode", "pi", "antigravity"])
-async def test_1895_an_engine_command_is_never_merged(
-    engine: str, command: str
-) -> None:
+async def test_1895_compact_is_never_merged(engine: str, command: str) -> None:
     """``/compact`` and a prompt behind it became one message, whose prompt was
     the command's argument: it never ran."""
     command = command.format(engine=engine)
@@ -5640,12 +5638,35 @@ async def test_1895_an_engine_command_is_never_merged(
     )
 
 
+@pytest.mark.anyio
+async def test_1895_a_skill_still_gets_what_is_sent_behind_it() -> None:
+    runner = ScriptRunner([Return(answer="ok")], engine="claude")
+    runtime = TransportRuntime(router=_make_router(runner), projects=_empty_projects())
+    cfg = _coalesce_cfg(runtime)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _user_msg(1, "/fix-issue")
+        yield replace(
+            _user_msg(2, "Traceback: boom"),
+            raw={"forward_origin": {"type": "user"}, "forward_date": 1},
+        )
+        yield _user_msg(3, "it started today")
+        await anyio.sleep(_cfg.forward_coalesce_s * 4)
+
+    await run_main_loop(cfg, poller)
+    ((prompt, _),) = runner.calls
+    assert prompt.rsplit("---", 1)[-1].strip().startswith("/fix-issue")
+    assert "Traceback: boom" in prompt and "it started today" in prompt
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
         ("/compact", True),
         ("/compact@my_bot keep the names", True),
-        ("/web @main /plugin:review src", True),
+        ("/web @main /Compact", True),
+        ("/web @main /plugin:review src", False),
+        ("/compact-notes", False),
         ("/claude fix the tests", False),
         ("/etc/hosts is wrong", False),
         ("run /compact", False),
@@ -5653,10 +5674,10 @@ async def test_1895_an_engine_command_is_never_merged(
         ("", False),
     ],
 )
-def test_1895_what_counts_as_an_engine_command(text: str, expected: bool) -> None:
-    from untether.telegram.loop import _is_engine_command
+def test_1895_what_counts_as_compact(text: str, expected: bool) -> None:
+    from untether.telegram.loop import _is_compact_command
 
-    assert _is_engine_command(text, {"claude", "web", "new"}) is expected
+    assert _is_compact_command(text, {"claude", "web", "new"}) is expected
 
 
 @pytest.mark.anyio
