@@ -91,6 +91,8 @@ By default, the bot responds to every message (`all` mode). In busy groups, swit
 | `/listen mentions` | Only respond to @bot_name mentions |
 | `/listen clear` | Reset to the default (`all`) |
 
+The new mode counts for every message sent after the command, also one sent before the bot has answered it ([#1875](https://github.com/littlebearapps/untether/issues/1875)).
+
 !!! note "Renamed from `/trigger` in v0.35.3"
     The old `/trigger` command was renamed to `/listen` to disambiguate from the webhook/cron triggers system. `/trigger` still works as a deprecated alias and shows a one-line deprecation notice — it will be removed in a future version.
 

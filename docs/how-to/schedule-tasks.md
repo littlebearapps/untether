@@ -23,7 +23,7 @@ After scheduling, you'll see a confirmation:
     ⏳ Scheduled: will run in 30m
     Cancel with /cancel.
 
-When the delay expires, the prompt runs as a normal agent session. Send `/cancel` (not as a reply) to cancel all pending delays in the current chat, or in a forum topic that topic's; it replies with what it dropped (`❌ cancelled 2 pending /at runs.`). If a run is in progress, that `/cancel` stops the run instead, so send a second one to drop the delays. A Claude session that is only idling after its answer doesn't count as a run: `/cancel` closes it and still drops the delays ([#902](https://github.com/littlebearapps/untether/issues/902)).
+When the delay expires, the prompt runs as a normal agent session, with the permission mode, model and other settings the chat has at that time, not those from when you sent `/at`. Send `/cancel` (not as a reply) to cancel all pending delays in the current chat, or in a forum topic that topic's; it replies with what it dropped (`❌ cancelled 2 pending /at runs.`). If a run is in progress, that `/cancel` stops the run instead, so send a second one to drop the delays. A Claude session that is only idling after its answer doesn't count as a run: `/cancel` closes it and still drops the delays ([#902](https://github.com/littlebearapps/untether/issues/902)).
 
 !!! note "Not persistent"
     Pending `/at` delays are held in memory. They are lost if Untether restarts. For persistent scheduled tasks, use [cron triggers](#cron-triggers) instead.

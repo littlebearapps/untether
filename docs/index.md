@@ -80,7 +80,7 @@ Step-by-step guides for new users:
 - [Switch engines](how-to/switch-engines.md), [Use Antigravity CLI](how-to/antigravity.md)
 - [Chat sessions](how-to/chat-sessions.md), [Topics](how-to/topics.md), [Projects](how-to/projects.md), [Worktrees](how-to/worktrees.md)
 - [Plan mode](how-to/plan-mode.md), [Interactive approval](how-to/interactive-approval.md), [Steer follow-ups](how-to/steer-follow-ups.md), [Cost budgets](how-to/cost-budgets.md)
-- [Voice notes](how-to/voice-notes.md), [File transfer](how-to/file-transfer.md), [Export sessions](how-to/export-sessions.md)
+- [Voice notes and dictation](how-to/voice-notes.md), [File transfer](how-to/file-transfer.md), [Export sessions](how-to/export-sessions.md)
 - [Webhooks & cron](how-to/webhooks-and-cron.md), [Group chat](how-to/group-chat.md), [Schedule tasks](how-to/schedule-tasks.md)
 - [Write a plugin](how-to/write-a-plugin.md), [Add a runner](how-to/add-a-runner.md), [Dev setup](how-to/dev-setup.md)
 

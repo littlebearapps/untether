@@ -124,7 +124,7 @@ launchctl kickstart -k gui/$(id -u)/<your-launchd-label>  # macOS (launchd)
 | `message_overflow` | `"trim"`\|`"split"` | `"split"` | 🔄 How to handle long final responses. Restart-required. A final with a plan you can approve on its card (Antigravity, Codex) is always split, so you can read all of it. |
 | `forward_coalesce_s` | float (≥ 0) | `1.0` | Quiet window for combining a prompt with immediately-following forwarded messages, and for merging rapid back-to-back prompts into one run ([#794](https://github.com/littlebearapps/untether/issues/794)); set `0` to disable. |
 | `media_group_debounce_s` | float (≥ 0) | `1.0` | Quiet window for collecting the items of a Telegram media group (album) before handling them as one message. |
-| `voice_transcription` | bool | `false` | Enable voice note transcription. |
+| `voice_transcription` | bool | `false` | Enable voice note transcription. Not needed for [dictation sent as text](../how-to/voice-notes.md#dictation-no-provider-needed). |
 | `voice_show_transcription` | bool | `true` | Echo the transcript back to the chat (`🎙 …`) before the run starts. |
 | `voice_max_bytes` | int | `10485760` | Max voice note size (bytes). |
 | `voice_transcription_model` | string | `"gpt-4o-mini-transcribe"` | OpenAI transcription model name. |
