@@ -31,7 +31,7 @@ from ..live_sessions import session_owned_elsewhere, steer_backend
 from ..logging import get_logger
 from ..model import ResumeToken
 from ..transport import MessageRef, RenderedMessage, SendOptions
-from .approval_originator import answer_refusal, mode_refusal
+from .approval_originator import answer_refusal, mode_refusal, settings_refusal
 from .followup_mode import FollowupMode, normalize_followup_mode, resolve_followup_mode
 
 if TYPE_CHECKING:
@@ -392,9 +392,13 @@ async def maybe_steer(
                 return False
             open_now = asked()
             for request_id in open_now:
-                refusal = answer_refusal(
-                    cfg, request_id, chat_id=chat_id, sender_id=sender_id
-                ) or mode_refusal(request_id, chat_id=chat_id, message_id=user_msg_id)
+                refusal = (
+                    answer_refusal(
+                        cfg, request_id, chat_id=chat_id, sender_id=sender_id
+                    )
+                    or settings_refusal(chat_id, user_msg_id)
+                    or mode_refusal(request_id, chat_id=chat_id, message_id=user_msg_id)
+                )
                 if refusal is not None:
                     await _send(
                         cfg,

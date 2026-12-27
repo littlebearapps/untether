@@ -5547,7 +5547,11 @@ async def run_main_loop(
                         asking_session_is,
                         retire_answered_keyboard,
                     )
-                    from .approval_originator import answer_refusal, mode_refusal
+                    from .approval_originator import (
+                        answer_refusal,
+                        mode_refusal,
+                        settings_refusal,
+                    )
                     from .commands.ask_question import (
                         ANSWERS_NOT_SENT,
                         send_next_ask_question_message,
@@ -5768,7 +5772,9 @@ async def run_main_loop(
                                     await settings_barrier.wait_before(
                                         chat_id, msg.message_id, waiter="answer"
                                     )
-                                    refusal = mode_refusal(
+                                    refusal = settings_refusal(
+                                        chat_id, msg.message_id
+                                    ) or mode_refusal(
                                         flow.request_id,
                                         chat_id=chat_id,
                                         message_id=msg.message_id,

@@ -36,6 +36,7 @@ from untether.runners import codex_app_server as gate
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.telegram import loop as loop_mod
+from untether.telegram import settings_barrier
 from untether.telegram import steer as steer_mod
 from untether.telegram.approval_originator import (
     NOT_APPROVER_TEXT,
@@ -811,6 +812,57 @@ async def test_1850_no_answer_goes_into_a_looser_turn(
     said += [str(c.get("text")) for c in transport.bot.callback_calls]
     (refusal,) = [text for text in said if _STRICTER in text]
     assert "now Plan first" in refusal and len(refusal) <= 200
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [_typed("change X"), _reply("/steer change X"), _press("aq:opt:1")],
+    ids=["typed", "steer", "tap"],
+)
+async def test_1850_no_answer_while_a_settings_command_takes_too_long(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Callable[[str, int], Any],
+) -> None:
+    """The wait ran out, and the answer went in as if the mode had been saved."""
+    release = anyio.Event()
+    original = ChatPrefsStore.set_engine_override
+
+    async def held(self: ChatPrefsStore, *args: Any, **kwargs: Any) -> None:
+        await release.wait()
+        await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatPrefsStore, "set_engine_override", held)
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+    fake = _waiting(tmp_path)
+    seen: list[Any] = []
+
+    def answering(rid: str, card: int) -> Any:
+        update = answer(rid, card)
+        if isinstance(update, TelegramCallbackQuery):
+            return update
+        return replace(update, message_id=520)
+
+    async def cancel(rid: str, _card: int) -> Any:
+        await anyio.sleep(0.4)
+        seen.append((questions.get_ask_question_flow_by_id(rid), _steers(fake)))
+        release.set()
+        return _388_msg("/cancel", 1, message_id=530)
+
+    transport = await _chat(
+        fake,
+        _switch("/planmode on"),
+        answering,
+        cancel,
+        monkeypatch=monkeypatch,
+        state_dir=tmp_path,
+    )
+    ((flow, steered),) = seen
+    assert flow is not None and steered == []
+    said = [c["message"].text for c in transport.send_calls]
+    said += [str(c.get("text")) for c in transport.bot.callback_calls]
+    assert [t for t in said if "your answer wasn't sent. Send it again" in t]
 
 
 async def test_1850_a_looser_mode_changes_nothing_for_the_answer(
