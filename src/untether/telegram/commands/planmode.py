@@ -131,7 +131,9 @@ class PlanModeCommand:
             mode = PERMISSION_MODES[args]
             current = await chat_prefs.get_engine_override(chat_id, engine)
             updated = with_override(current, permission_mode=mode)
-            await chat_prefs.set_engine_override(chat_id, engine, updated)
+            await chat_prefs.set_engine_override(
+                chat_id, engine, updated, sets_mode=True
+            )
             cli_mode = claude_cli_permission_mode(mode)
             logger.info(
                 "planmode.set",
@@ -156,7 +158,9 @@ class PlanModeCommand:
         if args == "clear":
             current = await chat_prefs.get_engine_override(chat_id, engine)
             updated = with_override(current, permission_mode=None)
-            await chat_prefs.set_engine_override(chat_id, engine, updated)
+            await chat_prefs.set_engine_override(
+                chat_id, engine, updated, sets_mode=True
+            )
             logger.info(
                 "planmode.cleared",
                 chat_id=chat_id,
@@ -232,7 +236,10 @@ async def _handle_antigravity(ctx: CommandContext, config_path) -> CommandResult
     async def _store(value: str | None) -> None:
         current = await prefs.get_engine_override(chat_id, engine)
         await prefs.set_engine_override(
-            chat_id, engine, with_override(current, permission_mode=value)
+            chat_id,
+            engine,
+            with_override(current, permission_mode=value),
+            sets_mode=True,
         )
 
     if args == "show":
@@ -342,7 +349,10 @@ async def _handle_codex(ctx: CommandContext, config_path) -> CommandResult:
     if args != "show":
         mode = _CODEX_MODES.get(args)
         await prefs.set_engine_override(
-            chat_id, "codex", with_override(current, permission_mode=mode)
+            chat_id,
+            "codex",
+            with_override(current, permission_mode=mode),
+            sets_mode=True,
         )
         logger.info(
             "planmode.set",

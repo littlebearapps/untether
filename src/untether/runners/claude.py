@@ -4354,6 +4354,8 @@ def _autonomous_ask_reason(
         mode = "plan-auto"
     else:
         mode = state.requested_permission_mode
+    if mode == "plan-auto" and plan_auto_overruled("claude") is not None:
+        mode = "plan"  # #1874: no edit before the plan either
     if mode not in ("plan", "plan-auto"):
         # bypassPermissions / auto / dontAsk, and any unknown mode.
         return "ask_class"
@@ -10229,6 +10231,18 @@ def _translate_claude_event_base(
                         )
                         return []
 
+            # #1822: a message steered in before this plan was finished is read
+            # only at this request's answer, so an Approve would carry it out
+            # with no card. Answer now: Claude reads it and plans again.
+            if (
+                isinstance(request, claude_schema.ControlCanUseToolRequest)
+                and getattr(request, "tool_name", "") == "ExitPlanMode"
+                and state.unattended_trigger is None
+                # At most once per message, so this can't loop.
+                and (unread := _unread_steers(state) - state.plan_sent_back)
+            ):
+                return _send_plan_back(state, factory, request_id, unread)
+
             # Auto-approve ExitPlanMode in "auto" permission mode
             if isinstance(request, claude_schema.ControlCanUseToolRequest):
                 tool_name = getattr(request, "tool_name", "")
@@ -10261,18 +10275,6 @@ def _translate_claude_event_base(
                     _REQUEST_TO_INPUT[request_id] = getattr(request, "input", {})
                     state.auto_approve_queue.append(request_id)
                     return []
-
-            # #1822: a message steered in before this plan was finished is read
-            # only at this request's answer, so an Approve would carry it out
-            # with no card. Answer now: Claude reads it and plans again.
-            if (
-                isinstance(request, claude_schema.ControlCanUseToolRequest)
-                and getattr(request, "tool_name", "") == "ExitPlanMode"
-                and state.unattended_trigger is None
-                # At most once per message, so this can't loop.
-                and (unread := _unread_steers(state) - state.plan_sent_back)
-            ):
-                return _send_plan_back(state, factory, request_id, unread)
 
             # Auto-approve ExitPlanMode after user approved via post-outline buttons
             if isinstance(request, claude_schema.ControlCanUseToolRequest):

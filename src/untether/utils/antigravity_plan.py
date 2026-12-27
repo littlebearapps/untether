@@ -923,6 +923,34 @@ def approval_stands(request_id: str) -> bool:
     return raw is not None and _digest(raw) == plan.digest
 
 
+# #1881: the approved run reached its start, but the approval was gone.
+WITHDRAWN_BLOCK = "plan_withdrawn"
+WITHDRAWN_TEXT = (
+    "⚠️ The plan wasn't carried out, and nothing was changed: its approval was "
+    "withdrawn, or this chat is in a stricter mode now. Send a message to go on."
+)
+
+
+def carry_out(request_id: str) -> bool:
+    """#1881: whether the approved run may reach the engine now. Asked right
+    before it does; a retry of the same run may too."""
+    from ..arrival_mode import plan_auto_overruled
+
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+    if plan is None or plan.status != "approve":
+        return False
+    if "started" in plan.extra:
+        return True
+    if not approval_stands(request_id) or (
+        "auto" in plan.extra
+        and plan_auto_overruled(plan.engine, approved=True) is not None
+    ):
+        return False
+    plan.extra["started"] = True
+    return True
+
+
 def drop_approval(request_id: str) -> tuple[PendingPlan | None, PendingPlan | None]:
     """The refused plan (its card now reads ``outdated``) and the open card of
     the conversation's newer plan, if there is one."""

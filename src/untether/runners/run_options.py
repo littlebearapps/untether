@@ -276,12 +276,14 @@ def held_mode(
 
 
 def overrules_plan_auto(engine: str, current: str | None, runner: Any) -> str | None:
-    """#1874: what the chat's *current* mode comes down to, if it is stricter
-    than plan-auto, so a plan may no longer be approved by itself; else None."""
+    """#1874: what the chat's *current* mode comes down to, unless a plan may
+    still be approved by itself in it (None): plan-auto, a mode that allows all
+    of it, or Claude's ``auto``, where no plan is ever put to anybody."""
     now = real_permission_mode(engine, current, runner)
     # Codex spells plan-auto the same.
     auto = real_permission_mode(engine, CLAUDE_PLAN_AUTO_MODE, runner)
-    return now if _allows_less(engine, now, auto) else None
+    fine = now == auto or (engine, now) == ("claude", "auto")
+    return None if fine or _allows_less(engine, auto, now) else now
 
 
 def claude_cli_permission_mode(mode: str | None) -> str | None:

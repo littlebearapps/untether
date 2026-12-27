@@ -34,6 +34,8 @@ from untether.settings import TelegramTopicsSettings
 from untether.telegram import settings_barrier
 from untether.telegram.bridge import TelegramBridgeConfig
 from untether.telegram.chat_prefs import ChatPrefsStore, shared_prefs_store
+from untether.telegram.commands.config import ConfigCommand
+from untether.telegram.commands.planmode import PlanModeCommand
 from untether.telegram.engine_overrides import EngineOverrides
 from untether.telegram.topic_state import TopicStateStore, resolve_state_path
 from untether.telegram.types import TelegramIncomingMessage, TelegramVoice
@@ -189,7 +191,7 @@ def test_only_commands_sent_before_the_message_change_its_mode() -> None:
 
     def write(source: object | None, thread: int | None, mode: str | None) -> list:
         arrival_mode.SOURCE.set(source)
-        arrival_mode.mode_changed(CHAT, thread, "claude", mode, was="plan")
+        arrival_mode.mode_changed(CHAT, thread, "claude", mode, was="plan", asked=True)
         return [arrival_mode.arrival_modes(CHAT, n, "claude")[0] for n in (1, 2, 3)]
 
     assert write(after, None, "auto") == ["plan"] * 3
@@ -222,6 +224,66 @@ async def test_another_setting_does_not_change_the_mode(tmp_path: Path) -> None:
         await topics.set_engine_override(CHAT, 7, "claude", changed)
     assert arrival_mode.arrival_modes(CHAT, 1, "claude") == ["plan"]
     assert arrival_mode.arrival_modes(CHAT, 2, "claude") == ["plan"]
+
+
+async def test_setting_the_mode_it_already_has_still_counts(tmp_path: Path) -> None:
+    """`/planmode off`, a prompt, a tap on "off" that lands first, then the
+    command: it was sent before the prompt, so the prompt is not held to plan."""
+    chat = ChatPrefsStore(tmp_path / "prefs.json")
+    topics = TopicStateStore(tmp_path / "topics.json")
+    command, tap = object(), object()
+    off = EngineOverrides(permission_mode="acceptEdits")
+    for n, modes in ((1, (None, "plan")), (2, ("plan", None))):
+        arrival_mode.note_arrival(
+            CHAT, n, {"claude": modes}, thread_id=7, awaiting=[command]
+        )
+    for source in (tap, command):
+        arrival_mode.SOURCE.set(source)
+        await chat.set_engine_override(CHAT, "claude", off, sets_mode=True)
+        await topics.set_engine_override(CHAT, 7, "claude", off, sets_mode=True)
+        held = source is tap
+        for n in (1, 2):
+            (mode,) = arrival_mode.arrival_modes(CHAT, n, "claude")
+            assert mode == ("plan" if held else "acceptEdits")
+
+
+@pytest.mark.parametrize(
+    ("args", "engine"),
+    [
+        ("planmode on", "claude"),
+        ("planmode clear", "claude"),
+        ("planmode on", "codex"),
+        ("planmode on", "antigravity"),
+        ("config pm:on", "claude"),
+        ("config pm:safe", "codex"),
+        ("config pm:clr", "claude"),
+        ("config md:clr", "claude"),
+    ],
+)
+async def test_which_commands_say_that_they_set_the_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: str, engine: str
+) -> None:
+    from tests import test_config_command as config_tests
+
+    seen: list[bool] = []
+
+    async def record(self: Any, *_: Any, sets_mode: bool = False) -> None:
+        seen.append(sets_mode)
+
+    monkeypatch.setattr(ChatPrefsStore, "set_engine_override", record)
+    name, rest = args.split()
+    ctx = config_tests._make_ctx(
+        args_text=rest,
+        text=f"/{args}" if name == "planmode" else f"config:{rest}",
+        config_path=tmp_path / "untether.toml",
+        default_engine=engine,
+    )
+    ctx.runtime.resolve_runner.return_value.runner = SimpleNamespace(
+        transport="app-server", default_permission_mode=None
+    )
+    backend: Any = PlanModeCommand() if name == "planmode" else ConfigCommand()
+    await backend.handle(ctx)
+    assert seen == [rest != "md:clr"]
 
 
 @pytest.mark.parametrize("which", ["chat", "topic"])

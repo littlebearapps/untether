@@ -3,6 +3,7 @@ plan-auto (or looser) at that moment. #1881: /cancel before its run starts."""
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -14,13 +15,22 @@ import pytest
 
 import untether.telegram.loop as telegram_loop
 from tests.test_claude_control import _decode_event, _make_state_with_session
+from tests.test_codex_app_server_runner import THREAD
 from tests.test_new_drops_queue import _msg, _texts, _wait_for
 from tests.test_plan_card_order import CHAT, CONV, PROMPTS, _card, _drive, _tap
 from untether import arrival_mode
 from untether.events import EventFactory
 from untether.model import CompletedEvent, ResumeToken, StartedEvent, UntetherEvent
-from untether.runner import REVIEW_CARD_KEY, note_review_card_ref
+from untether.runner import (
+    REVIEW_CARD_KEY,
+    JsonlSubprocessRunner,
+    note_review_card_ref,
+    prespawn_blocked_reason,
+)
+from untether.runner_bridge import _PLAIN_PRESPAWN_BLOCKS
+from untether.runners import claude as claude_mod
 from untether.runners import codex_app_server as gate
+from untether.runners.antigravity import AntigravityRunner
 from untether.runners.claude import ClaudeRunner, translate_claude_event
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import (
@@ -36,7 +46,12 @@ from untether.telegram.engine_overrides import EngineOverrides
 from untether.telegram.topic_state import TopicStateStore, resolve_state_path
 from untether.transport import MessageRef
 from untether.utils import antigravity_plan as plan_mod
-from untether.utils.paths import reset_run_channel_id, set_run_channel_id
+from untether.utils.paths import (
+    reset_run_channel_id,
+    reset_run_context,
+    set_run_channel_id,
+    set_run_context,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -59,11 +74,15 @@ def _fresh():
         ("codex", "safe", "safe"),
         ("codex", "ask", None),
         ("codex", None, None),  # /planmode off: Full auto
+        ("codex", "review", None),
         ("claude", "plan-auto", None),
         ("claude", "plan", "plan"),
         ("claude", "manual", "default"),
         ("claude", "acceptEdits", "acceptEdits"),  # /planmode off
         ("claude", "bypassPermissions", None),
+        ("claude", "auto", None),  # there no plan is put to anybody
+        ("claude", None, None),
+        ("claude", "something-new", "something-new"),
     ],
 )
 def test_which_modes_stop_it(engine: str, now: str | None, expected: str) -> None:
@@ -78,6 +97,11 @@ def test_the_engines_own_config_counts() -> None:
     assert overrules_plan_auto("claude", None, claude(permission_mode="plan")) == "plan"
     own = claude(permission_mode="plan-auto")
     assert overrules_plan_auto("claude", None, own) is None
+    # An allowlist of its own can't be compared, so the plan waits.
+    listed = claude(allowed_tools=["Write"])
+    assert overrules_plan_auto("claude", "dontAsk", listed) == "some tools"
+    listed = claude(allowed_tools=["Bash", "Write"])
+    assert overrules_plan_auto("claude", "dontAsk", listed) == "bash"
     unchecked = claude(dangerously_skip_permissions=True)
     assert overrules_plan_auto("claude", "plan", unchecked) is None
 
@@ -144,6 +168,14 @@ def codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     return SimpleNamespace(runner=runner, set_mode=set_mode, drive=drive)
 
 
+def _posted_after_finals(transport: Any) -> list[str]:
+    return [
+        part.text
+        for call in transport.send_calls
+        for part in call["message"].extra.get("followups", [])
+    ]
+
+
 def _labels(card: dict[str, Any]) -> list[str]:
     return [b["text"] for row in card["buttons"] for b in row]
 
@@ -159,9 +191,10 @@ async def test_a_stricter_mode_while_codex_plans(codex: Any, mode: str) -> None:
         codex.runner.turn.set()
         await _wait_for(lambda: codex.runner.card)
 
-    await codex.drive(script)
+    transport = await codex.drive(script)
     assert codex.runner.ran == [("plan it", "plan-auto")]  # nothing carried out
     card = codex.runner.card
+    assert card["text"] in _posted_after_finals(transport)
     if mode == "safe":
         assert _labels(card) == []
         assert "Not carried out" in card["text"] and "Safe" in card["text"]
@@ -401,6 +434,92 @@ def test_cancel_leaves_other_topics_and_chats_alone() -> None:
     ]
 
 
+# --- the approval is taken right before the engine starts (#1881) ----------------
+
+
+def _approved(engine: str = "codex", auto: bool = False, session: str = CONV) -> Any:
+    plan = _card(engine)
+    plan.conversation_id = session
+    plan_mod.resolve(plan.request_id, "approve")
+    if auto:
+        plan.extra["auto"] = True
+    return plan
+
+
+def test_the_approval_is_needed_at_the_start() -> None:
+    plan = _approved()
+    assert plan_mod.carry_out(plan.request_id)
+    plan_mod.take_approved(CONV)
+    assert plan_mod.carry_out(plan.request_id)  # a retry of the same run
+    for gone in (
+        lambda p: plan_mod.cancel_approved(lambda _: True),
+        lambda p: plan_mod.supersede_chat(CHAT, None),
+        lambda p: plan_mod.turn_started(CONV),
+        lambda p: plan_mod.take_approved(CONV),  # the marker alone is missing
+        lambda p: plan_mod.drop_approval(p.request_id),
+    ):
+        plan = _approved()
+        gone(plan)
+        assert not plan_mod.carry_out(plan.request_id)
+    assert not plan_mod.carry_out("no-such-plan")
+
+
+@pytest.mark.parametrize("auto", [True, False])
+def test_a_stricter_mode_at_the_start(auto: bool) -> None:
+    """Only for a plan nobody tapped; the run's own mode (Ask me) is no reason."""
+    plan = _approved(auto=auto)
+    arrival_mode.install_plan_auto_check(lambda *_: "plan")
+    token = set_run_channel_id(CHAT)
+    own = EngineRunOptions(permission_mode="ask", trigger_permission_mode="ask")
+    try:
+        with apply_run_options(own):
+            assert plan_mod.carry_out(plan.request_id) is not auto
+    finally:
+        reset_run_channel_id(token)
+
+
+@pytest.mark.parametrize("withdrawn", [True, False])
+@pytest.mark.parametrize("engine", ["codex", "antigravity"])
+async def test_the_runners_ask_before_they_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: str, withdrawn: bool
+) -> None:
+    """The run waited for its card or for memory, and the approval went."""
+    session = THREAD if engine == "codex" else CONV
+    plan = _approved(engine, session=session)
+    if withdrawn:
+        plan_mod.cancel_approved(lambda _: True)
+    spawned: list[bool] = []
+
+    @contextlib.asynccontextmanager
+    async def spawn(*_: Any, **__: Any) -> AsyncIterator[Any]:
+        spawned.append(True)
+        raise RuntimeError("spawned")
+        yield
+
+    monkeypatch.setattr("untether.runner.manage_subprocess", spawn)
+    runner: Any = (
+        gate.CodexAppServerRunner(codex_cmd="codex", extra_args=[])
+        if engine == "codex"
+        else AntigravityRunner(antigravity_cmd="agy")
+    )
+    token = set_run_context(plan_mod.approve_context(plan))
+    events: list[UntetherEvent] = []
+    try:
+        with contextlib.suppress(RuntimeError):
+            run = JsonlSubprocessRunner.run_impl(
+                runner, PROMPTS[engine], ResumeToken(engine, session)
+            )
+            events.extend([event async for event in run])
+    finally:
+        reset_run_context(token)
+    assert spawned == ([] if withdrawn else [True])
+    if withdrawn:
+        (done,) = events
+        assert isinstance(done, CompletedEvent) and not done.ok
+        assert "wasn't carried out" in str(done.error)
+        assert prespawn_blocked_reason(done.usage) in _PLAIN_PRESPAWN_BLOCKS
+
+
 # --- the lookup -----------------------------------------------------------------
 
 
@@ -475,6 +594,62 @@ def test_claude_asks_when_the_chat_is_stricter(
         assert "Approve Plan" in str(card.action.detail)  # type: ignore[union-attr]
     # The rest of the turn is as before; the next plan is judged afresh.
     assert state.auto_approve_exit_plan_mode is True
+
+
+@pytest.mark.parametrize("own_mode", [False, True])
+@pytest.mark.parametrize("now", [None, "plan"])
+def test_claude_writes_before_the_plan(now: str | None, own_mode: bool) -> None:
+    state, factory = _make_state_with_session("sess-1874-write")
+    state.auto_approve_exit_plan_mode = state.configured_plan_mode = True
+    state.requested_permission_mode = "plan"
+    arrival_mode.install_plan_auto_check(lambda *_: now)
+    token = set_run_channel_id(CHAT)
+    request = {
+        "type": "control_request",
+        "request_id": "req-1874-write",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Write",
+            "input": {"file_path": "/x/a.txt", "content": "x"},
+            "decision_reason_type": "mode",
+        },
+    }
+    options = EngineRunOptions(
+        trigger_permission_mode="plan-auto" if own_mode else None
+    )
+    try:
+        with apply_run_options(options):
+            translate_claude_event(
+                _decode_event(request), title="claude", state=state, factory=factory
+            )
+    finally:
+        reset_run_channel_id(token)
+    approved = "req-1874-write" in state.auto_approve_queue
+    assert approved is (now is None or own_mode)
+
+
+def test_claude_reads_a_steered_message_before_its_plan_is_approved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1822, for plan-auto too: once per message."""
+    monkeypatch.setattr(claude_mod, "_unread_steers", lambda _state: {"m1"})
+    state, factory = _make_state_with_session("sess-1874-steer")
+    state.auto_approve_exit_plan_mode = True
+    for n in (1, 2):
+        request = {
+            "type": "control_request",
+            "request_id": f"req-steer-{n}",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "ExitPlanMode",
+                "input": {"plan": "Make kiwi.txt."},
+            },
+        }
+        translate_claude_event(
+            _decode_event(request), title="claude", state=state, factory=factory
+        )
+    assert [rid for rid, _ in state.auto_deny_queue] == ["req-steer-1"]
+    assert state.auto_approve_queue == ["req-steer-2"]
 
 
 def test_a_run_without_a_chat_is_not_checked() -> None:

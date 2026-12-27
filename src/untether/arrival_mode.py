@@ -66,10 +66,11 @@ def install_plan_auto_check(
     _OVERRULES_PLAN_AUTO = fn
 
 
-def plan_auto_overruled(engine: str) -> str | None:
+def plan_auto_overruled(engine: str, *, approved: bool = False) -> str | None:
     """#1874: asked by a plan-auto run right before its plan is approved by
     itself: the stricter mode the chat or topic was switched to meanwhile, else
-    None. A trigger's own mode stands."""
+    None. A trigger's own mode stands. ``approved``: asked by the run that
+    carries the plan out, whose own mode says nothing."""
     from .runners.run_options import get_run_options
     from .utils.paths import get_run_channel_id, get_run_thread_id
 
@@ -77,7 +78,11 @@ def plan_auto_overruled(engine: str) -> str | None:
     if (
         _OVERRULES_PLAN_AUTO is None
         or chat_id is None
-        or (options is not None and options.trigger_permission_mode is not None)
+        or (
+            not approved
+            and options is not None
+            and options.trigger_permission_mode is not None
+        )
     ):
         return None
     return _OVERRULES_PLAN_AUTO(chat_id, get_run_thread_id(), engine)
@@ -111,14 +116,17 @@ def mode_changed(
     mode: str | None,
     *,
     was: str | None,
+    asked: bool,
 ) -> None:
-    """A settings store changes a mode (``thread_id`` None: the chat's)."""
+    """A settings store writes a mode (``thread_id`` None: the chat's).
+    ``asked``: by a command that sets the mode, also to what it was already;
+    another setting only carries it along."""
     source = SOURCE.get()
     for (chat, _), record in _RECORDS.items():
         if chat != chat_id or thread_id not in (None, record.thread_id):
             continue
         topic, whole = record.modes.get(engine, (None, None))
-        if source is not None and source in record.awaiting:
+        if asked and source is not None and source in record.awaiting:
             new = mode
         elif (whole if thread_id is None else topic) == UNKNOWN:
             new = was

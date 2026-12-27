@@ -318,7 +318,10 @@ class TopicStateStore(JsonStateStore[_TopicState]):
         thread_id: int,
         engine: str,
         override: EngineOverrides | None,
+        *,
+        sets_mode: bool = False,
     ) -> None:
+        """``sets_mode``: as ``ChatPrefsStore.set_engine_override``."""
         engine_key = _normalize_engine_id(engine)
         if engine_key is None:
             return
@@ -330,8 +333,11 @@ class TopicStateStore(JsonStateStore[_TopicState]):
             # Never read: the strictest, for the messages that wait (#1869).
             was = getattr(old, "permission_mode", None) if self.known else "plan"
             mode = getattr(normalized, "permission_mode", None)
+            if sets_mode or mode != was:
+                mode_changed(
+                    chat_id, thread_id, engine_key, mode, was=was, asked=sets_mode
+                )
             if mode != was:
-                mode_changed(chat_id, thread_id, engine_key, mode, was=was)
                 end_discussion(chat_id, thread_id, engine=engine_key)
             if normalized is None:
                 thread.engine_overrides.pop(engine_key, None)

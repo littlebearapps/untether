@@ -8476,6 +8476,7 @@ _PLAIN_PRESPAWN_BLOCKS = frozenset(
         "compact_unavailable",  # #1472
         "codex_mode_needs_app_server",  # #1444
         "session_other_project",  # OpenCode
+        "plan_withdrawn",  # #1881
     }
 )
 
@@ -9977,8 +9978,8 @@ async def handle_message(
             )
         final_presenter = effective_presenter
         decision_card = review_card(completed.usage)
-        if decision_card is not None and decision_card["buttons"]:
-            # What the card decides on is shown whole: never trimmed.
+        if decision_card is not None:
+            # What the card is about is shown whole: never trimmed.
             whole = getattr(effective_presenter, "splitting", None)
             final_presenter = whole() if whole is not None else effective_presenter
         final_rendered = final_presenter.render_final(

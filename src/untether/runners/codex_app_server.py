@@ -2326,7 +2326,7 @@ class CodexAppServerRunner(CodexRunner):
                     card["text"] = antigravity_plan.card_text(
                         name, "safe", engine=ENGINE
                     )
-                    card["buttons"] = []
+                    card |= {"buttons": [], "decided": True}
                 elif stricter is not None:
                     card["text"] += f"\n\n{antigravity_plan.NOT_AUTO_ANY_MORE}"
                 elif state.plan_auto and antigravity_plan.on_hold(pending):  # #1822

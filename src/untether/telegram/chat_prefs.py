@@ -324,8 +324,15 @@ class ChatPrefsStore(JsonStateStore[_ChatPrefsState]):
         return normalize_overrides(chat.engine_overrides.get(engine)) if chat else None
 
     async def set_engine_override(
-        self, chat_id: ChannelId, engine: str, override: EngineOverrides | None
+        self,
+        chat_id: ChannelId,
+        engine: str,
+        override: EngineOverrides | None,
+        *,
+        sets_mode: bool = False,
     ) -> None:
+        """``sets_mode``: this is for the permission mode (#1869), whether or not
+        it had the value already."""
         engine_key = _normalize_engine_id(engine)
         if engine_key is None:
             return
@@ -336,8 +343,11 @@ class ChatPrefsStore(JsonStateStore[_ChatPrefsState]):
             old = chat.engine_overrides.get(engine_key) if chat is not None else None
             was = getattr(old, "permission_mode", None)
             mode = getattr(normalized, "permission_mode", None)
+            if sets_mode or mode != was:
+                mode_changed(
+                    int(chat_id), None, engine_key, mode, was=was, asked=sets_mode
+                )
             if mode != was:
-                mode_changed(int(chat_id), None, engine_key, mode, was=was)
                 end_discussion(chat_id, engine=engine_key)
             if normalized is None:
                 if chat is None:

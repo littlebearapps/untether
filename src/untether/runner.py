@@ -143,6 +143,7 @@ ERROR_EXPLAINED_KEY = "error_explained"
 # sends it as the final's last message, after the footers. #965: Codex's
 # plan-auto card is already approved: ``"auto_approve": True``, no buttons,
 # and the bridge queues the approved run (``antigravity_plan.enqueue_approved``).
+# ``"decided": True``: no buttons either, and nothing to queue (#1874).
 REVIEW_CARD_KEY = "review_card"
 
 
@@ -159,8 +160,8 @@ def review_card(usage: dict[str, Any] | None) -> dict[str, Any] | None:
         return None
     if not all(isinstance(row, list) and row for row in buttons):
         return None
-    if not buttons and card.get("auto_approve") is not True:
-        return None  # only a card already decided (#965 plan-auto) has none
+    if not buttons and not (card.get("auto_approve") is True or card.get("decided")):
+        return None  # only a card already decided (#965 plan-auto, #1874) has none
     return card
 
 
@@ -1676,6 +1677,34 @@ class JsonlSubprocessRunner(BaseRunner):
 
         return engine_argv.check_resume(value)
 
+    def _plan_not_approved_refusal(
+        self, resume: ResumeToken | None
+    ) -> CompletedEvent | None:
+        """#1881: the run of an approved plan starts only while the approval
+        stands. It can wait for minutes (its card, memory) after the checks
+        before it, and a ``/cancel`` or a stricter mode may come meanwhile."""
+        from .utils import antigravity_plan
+
+        context = get_run_context()
+        plan_id = context.approved_plan if context is not None else None
+        if plan_id is None or antigravity_plan.carry_out(plan_id):
+            return None
+        self.get_logger().info(
+            "runner.plan_not_approved", engine=self.engine, request_id=plan_id
+        )
+        antigravity_plan.drop_approval(plan_id)
+        return CompletedEvent(
+            engine=self.engine,
+            ok=False,
+            answer="",
+            resume=resume,
+            error=antigravity_plan.WITHDRAWN_TEXT,
+            usage={
+                PRESPAWN_BLOCKED_KEY: antigravity_plan.WITHDRAWN_BLOCK,
+                RETIRED_CARDS_KEY: antigravity_plan.retire([plan_id]),
+            },
+        )
+
     def _invalid_argv_refusal(
         self, resume: ResumeToken | None
     ) -> CompletedEvent | None:
@@ -2112,6 +2141,12 @@ class JsonlSubprocessRunner(BaseRunner):
             return
         # #1034: a model / resume value the CLI could read as a flag.
         refusal = self._invalid_argv_refusal(resume)
+        if refusal is not None:
+            yield refusal
+            return
+
+        # No await from here to the spawn: nothing can come in between.
+        refusal = self._plan_not_approved_refusal(resume)
         if refusal is not None:
             yield refusal
             return
