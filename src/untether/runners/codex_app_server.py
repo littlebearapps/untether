@@ -3466,8 +3466,9 @@ class _CodexSteer:
             # Re-checked under the writer lock: a /cancel that closed the
             # window while this waited for the writer stops it (#775), and so
             # does ``guard`` (an answer: #1850).
-            return not (state.closing or state.steer_closed) and (
-                guard is None or guard()
+            # ``guard`` first: its caller also needs to know why.
+            return (guard is None or guard()) and not (
+                state.closing or state.steer_closed
             )
 
         approvals.note_question_steer(
@@ -3940,6 +3941,7 @@ async def steer_into_session(
     run_options: Any = _UNSET,
     cwd: Any = _UNSET,
     known_questions: Any = None,
+    guard: Callable[[], bool] | None = None,
     **_: Any,
 ) -> str:
     """Steer mode into a live session: mid-turn → ``turn/steer`` (964-2's
@@ -3995,7 +3997,11 @@ async def steer_into_session(
             await close_live_session(session_id, "trust_changed", only_if_idle=True)
             return "options_changed"
     outcome = await STEER_BACKEND.steer(
-        session_id, text, command_uuid=command_uuid, known_questions=known_questions
+        session_id,
+        text,
+        command_uuid=command_uuid,
+        known_questions=known_questions,
+        guard=guard,
     )
     if outcome == "steered" and live:
         logger.info(

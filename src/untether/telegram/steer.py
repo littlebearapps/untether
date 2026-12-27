@@ -27,11 +27,12 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..arrival_mode import stricter_than_turn
 from ..live_sessions import session_owned_elsewhere, steer_backend
 from ..logging import get_logger
 from ..model import ResumeToken
 from ..transport import MessageRef, RenderedMessage, SendOptions
-from .approval_originator import answer_refusal, mode_refusal
+from .approval_originator import MODE_CHANGED_TEXT, answer_refusal, mode_refusal
 from .followup_mode import FollowupMode, normalize_followup_mode, resolve_followup_mode
 
 if TYPE_CHECKING:
@@ -433,8 +434,30 @@ async def maybe_steer(
                 engine=backend.engine,
             )
             kwargs: dict[str, Any] = {"command_uuid": command_uuid}
+            blocked: str | None = None
             if backend.engine == "codex":
                 kwargs["known_questions"] = open_now
+            if backend.engine == "codex" and open_now:
+                from ..interactive.registry import request_stopping
+                from .commands.ask_question import ANSWERS_NOT_SENT
+
+                def may_write() -> bool:
+                    # #1850: asked under the writer lock, as for the card's
+                    # answer: the checks above came earlier.
+                    nonlocal blocked
+                    if any(map(request_stopping, open_now)):
+                        blocked = ANSWERS_NOT_SENT
+                    elif mode := stricter_than_turn(
+                        chat_id,
+                        thread_id,
+                        backend.engine,
+                        live.spawn_options,
+                        user_msg_id,
+                    ):
+                        blocked = MODE_CHANGED_TEXT.format(mode)
+                    return blocked is None
+
+                kwargs["guard"] = may_write
             if has_options:
                 kwargs["run_options"] = options
             if run_cwd is not None:
@@ -473,6 +496,17 @@ async def maybe_steer(
                         if outcome == "steered_held"
                         else STEERED_ACK,
                     )
+                return True
+            if blocked is not None:
+                # Not queued: the turn waits for an answer, not a new prompt.
+                logger.info("steer.skipped", chat_id=chat_id, reason="answer_blocked")
+                await _send(
+                    cfg,
+                    chat_id=chat_id,
+                    user_msg_id=user_msg_id,
+                    thread_id=thread_id,
+                    text=blocked,
+                )
                 return True
             if outcome == "result_pending":
                 # #896: the session just went idle and its result hasn't been

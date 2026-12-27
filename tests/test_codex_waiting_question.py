@@ -1018,6 +1018,65 @@ async def test_1850_an_answer_waiting_for_the_writer_is_judged_again(
     assert change == "cancel" or asked[0][0] == 123
 
 
+@pytest.mark.parametrize("change", ["mode", "cancel", None])
+async def test_1850_a_steer_waiting_for_the_writer_is_judged_again(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch, change: str | None
+) -> None:
+    """As the card's answer: ``/steer <answer>`` has passed its checks, and the
+    chat gets stricter (or a ``/cancel`` comes) before it is written."""
+    fake = _waiting(tmp_path)
+    at_writer = anyio.Event()
+    steer = gate.STEER_BACKEND.steer
+    left: list[list[str]] = []
+
+    async def noted(*args: Any, **kwargs: Any) -> str:
+        at_writer.set()
+        return await steer(*args, **kwargs)
+
+    monkeypatch.setattr(gate.STEER_BACKEND, "steer", noted)
+
+    async def held(rid: str, card: int) -> Any:
+        lock = gate._RUNS_BY_THREAD[THREAD].peer._lock
+        taken = anyio.Event()
+
+        async def hold() -> None:
+            async with lock:
+                taken.set()
+                await at_writer.wait()
+                await anyio.sleep(0.05)
+                if change == "mode":
+                    monkeypatch.setattr(
+                        arrival_mode, "_STRICTER_THAN_TURN", lambda *_: "Plan first"
+                    )
+                elif change == "cancel":
+                    monkeypatch.setitem(registry._REQUEST_TO_STOP, rid, stop)
+
+        tg.start_soon(hold)
+        await taken.wait()
+        return _reply("/steer Bash")(rid, card)
+
+    async def after(rid: str, card: int) -> Any:
+        await anyio.sleep(0.3)
+        left.append(_steers(fake))
+        monkeypatch.setattr(arrival_mode, "_STRICTER_THAN_TURN", lambda *_: None)
+        registry._REQUEST_TO_STOP.pop(rid, None)
+        return _press("aq:opt:0")(rid, card)  # ends the turn
+
+    stop = anyio.Event()
+    stop.set()
+    async with anyio.create_task_group() as tg:
+        steps = [held, after] if change else [held]
+        transport = await _chat(fake, *steps, monkeypatch=monkeypatch)
+    said = [c["message"].text for c in transport.send_calls]
+    assert len(fake.requests("turn/start")) == 1  # never queued as a prompt
+    if change is None:
+        assert _steers(fake) == ["Bash"]
+        return
+    assert left == [[]] and _steers(fake) == ["Python"]
+    told = _STRICTER if change == "mode" else "Failed to send answers"
+    assert len([t for t in said if told in t]) == 1
+
+
 async def test_1850_a_looser_mode_changes_nothing_for_the_answer(
     tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
