@@ -55,7 +55,7 @@ from typing import Any
 
 from ..background_status import escape_markdown
 from ..interactive import format_diff_preview
-from ..interactive.preview import reason_line
+from ..interactive.preview import format_empty_change, reason_line
 from ..settings import DEFAULT_DENY_GLOBS
 from ..utils.paths import relativize_path
 
@@ -1267,12 +1267,11 @@ def preview(tool: str, args: Any, *, root: Path | None, diff: bool = True) -> st
     if tool in EDIT_TOOLS:
         tail = [_resolves_to(target)] if target else ["⚠️ no target file in this call"]
         tail.extend(_other_args(tool, raw, _EDIT_SHOWN))
-        if diff:
-            body = _edit_preview(tool, args, target)
-        elif target:
+        # The file as agy gets it: a tab in its name isn't shown as one.
+        real = edit_target(raw) or ""
+        body = _edit_preview(tool, args, target, real, diff=diff)
+        if target and not body:
             body = f"📝 {escape_markdown(_short(relativize_path(target), 200))}"
-        else:
-            body = ""
         return "\n".join(line for line in (body, *tail) if line)
     if tool == "invoke_subagent":
         return _subagents_preview(raw)
@@ -1285,9 +1284,19 @@ def preview(tool: str, args: Any, *, root: Path | None, diff: bool = True) -> st
 _MAY_CHANGE_EVERY = "May change every match in this file, not only one."
 
 
-def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
+def _edit_preview(
+    tool: str, args: dict[str, Any], target: str, real: str, *, diff: bool
+) -> str:
+    """``real``: *target* as agy gets it. ``diff`` False: only a change without
+    any text says what it does (#1886)."""
+
+    def change(name: str, tool_input: dict[str, Any]) -> str:
+        return format_empty_change(name, tool_input, real_path=real) or (
+            format_diff_preview(name, tool_input) if diff else ""
+        )
+
     if tool == "replace_file_content":
-        return format_diff_preview(
+        return change(
             "Edit",
             {
                 "file_path": target,
@@ -1310,7 +1319,7 @@ def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
         if tool == "edit_file" and (old in args or new in args):
             chunks = [args, *chunks]
         blocks = [
-            format_diff_preview(
+            change(
                 "Edit",
                 {
                     "file_path": target if n == 0 else "",
@@ -1323,6 +1332,8 @@ def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
             )
             for n, chunk in enumerate(chunks[:_MULTI_CHUNKS_SHOWN])
         ]
+        if not diff:
+            return "\n".join(b for b in blocks if b)
         more = len(chunks) - _MULTI_CHUNKS_SHOWN
         if more > 0:
             every = sum(
@@ -1337,10 +1348,16 @@ def _edit_preview(tool: str, args: dict[str, Any], target: str) -> str:
         return "\n".join(b for b in blocks if b)
     if tool in ("write_to_file", "write_file"):
         content = args.get("CodeContent" if tool == "write_to_file" else "Content")
-        text = format_diff_preview(
-            "Write", {"file_path": target, "content": str(content or "")}
-        )
-        if args.get("Overwrite") is True and target and os.path.exists(target):
+        # Nothing appended empties nothing.
+        name = "Edit" if not content and _truthy(args.get("Append")) else "Write"
+        text = change(name, {"file_path": target, "content": str(content or "")})
+        if (
+            diff
+            and content
+            and args.get("Overwrite") is True
+            and real
+            and os.path.exists(real)
+        ):
             text += "\n(overwrites an existing file)"
         return text
     return ""

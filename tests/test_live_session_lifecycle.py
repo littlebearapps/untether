@@ -1547,6 +1547,25 @@ async def test_829_b2_nonzero_exit_on_sigint_still_quarantines(
     assert closed["quarantined"] is True
 
 
+@pytest.mark.parametrize("rc", [130, -2])
+async def test_829_b2_a_death_by_our_own_sigint_is_a_clean_stop(
+    monkeypatch: pytest.MonkeyPatch, quarantine: QuarantineStore, rc: int
+) -> None:
+    from structlog.testing import capture_logs
+
+    _settings(monkeypatch, post_result_bg_max_hold=0.5)
+    _progress_env(eof_mode="until_sigint", sigint_rc=rc)
+    clock = _CloseClock()
+    with capture_logs() as logs:
+        runner, _ = await _run("bg_agent_silent", on_event=clock.on_event)
+    assert runner.current_stream.proc_returncode == rc
+    assert not quarantine.is_quarantined("claude", SID)
+    (sigint,) = _events(logs, "claude.live_session.exited_after_sigint")
+    assert sigint["stopped_clean"] is True
+    closed, _ = clock.first("closed")
+    assert closed["quarantined"] is False
+
+
 async def test_887_abs_cap_close_of_an_idle_turn_stopped_by_sigint_is_not_quarantined(
     monkeypatch: pytest.MonkeyPatch, quarantine: QuarantineStore
 ) -> None:

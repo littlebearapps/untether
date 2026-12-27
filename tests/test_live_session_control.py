@@ -131,7 +131,8 @@ async def test_cancel_idle_live_session_closes_gracefully(
     stream = streams[0]
     assert stream.engine_state.live_close_reason == "cancel"
     assert stream.sigterm_sent is False
-    assert stream.proc_returncode == 0
+    # -2: the SIGINT came while the fake was already on its way out after EOF.
+    assert stream.proc_returncode in (0, -2)
     assert not get_quarantine_store().is_quarantined("claude", "fake-live-session")
     texts = [c["message"].text for c in holder["t"].send_calls]
     # #1877: "Stopped" only once it's true.
@@ -177,3 +178,65 @@ async def test_handle_cancel_fallback_counts_a_live_run_once() -> None:
 
 def test_rb_exports() -> None:
     assert callable(rb.close_idle_live_sessions)
+
+
+@pytest.mark.parametrize("other", ["working", "idle", None])
+async def test_1888_cancel_is_for_the_run_that_still_works(other: str | None) -> None:
+    """The run that /new stopped was still sending its messages: "multiple runs
+    active", and the new one carried on."""
+    from tests.test_telegram_bridge import make_cfg
+    from untether.telegram.commands.cancel import handle_cancel
+    from untether.telegram.types import TelegramIncomingMessage
+
+    transport = FakeTransport()
+    stopping = _task(live=True, idle=False)
+    stopping.cancel_requested.set()
+    running = {MessageRef(channel_id=123, message_id=1): stopping}
+    if other is not None:
+        new = _task(live=True, idle=other == "idle")
+        running[MessageRef(channel_id=123, message_id=5)] = new
+    msg = TelegramIncomingMessage(
+        transport="telegram",
+        chat_id=123,
+        message_id=10,
+        text="/cancel",
+        reply_to_message_id=None,
+        reply_to_text=None,
+        sender_id=123,
+    )
+    await handle_cancel(make_cfg(transport), msg, running)
+    texts = [c["message"].text for c in transport.send_calls]
+    assert texts == ([] if other == "working" else ["already stopping it."])
+    if other is not None:
+        assert new.cancel_requested.is_set() is (other == "working")
+
+
+async def test_1887_cancel_beside_a_stopping_run_drops_the_waiting_message() -> None:
+    """ "already stopping it." was the whole answer, and the /continue that waited
+    for a settings command ran after all."""
+    from tests.test_telegram_bridge import make_cfg
+    from untether.telegram import arrival_order
+    from untether.telegram.commands.cancel import handle_cancel
+    from untether.telegram.types import TelegramIncomingMessage
+
+    transport = FakeTransport()
+    stopping = _task(live=True, idle=False)
+    stopping.cancel_requested.set()
+    msg = TelegramIncomingMessage(
+        transport="telegram",
+        chat_id=123,
+        message_id=10,
+        text="/cancel",
+        reply_to_message_id=None,
+        reply_to_text=None,
+        sender_id=123,
+    )
+    ticket = arrival_order.take((123, None, None))
+    try:
+        await arrival_order.wait_turn(ticket)
+        running = {MessageRef(channel_id=123, message_id=1): stopping}
+        await handle_cancel(make_cfg(transport), msg, running)
+    finally:
+        arrival_order.done(ticket)
+    assert ticket.dropped_by == "cancel"  # it says so itself
+    assert transport.send_calls == []

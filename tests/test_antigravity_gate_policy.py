@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -407,6 +408,69 @@ def test_card_preview_write_overwrite_note(root: Path) -> None:
         root=root,
     )
     assert "overwrites" not in fresh
+
+
+@pytest.mark.parametrize("diff", [True, False])
+@pytest.mark.parametrize("name", ["a\tb.txt", "a``b.txt", "a```b.txt", "é \u200b.txt"])
+def test_1886_odd_file_names(root: Path, name: str, diff: bool) -> None:
+    path = root.parent / name
+    path.write_text("keep me")
+    card = partial(
+        gate_policy.card_title,
+        "write_file",
+        verdict=gate_policy.Verdict(False, "outside"),
+        root=root,
+        diff=diff,
+    )
+    assert "Empties this file" in card({"Path": str(path), "Content": ""})
+    text = card({"Path": str(path), "Content": "x", "Overwrite": True})
+    assert ("overwrites an existing file" in text) is diff
+
+
+@pytest.mark.parametrize("diff", [True, False])
+@pytest.mark.parametrize("child", [None, "File Truncator"])
+@pytest.mark.parametrize(
+    ("tool", "args", "says"),
+    [
+        ("write_file", {"Content": "", "Overwrite": True}, "Empties this file"),
+        ("write_to_file", {"CodeContent": ""}, "Empties this file"),
+        ("write_file", {}, "Empties this file"),
+        ("write_file", {"Content": "", "Append": True}, "no old and no new text"),
+        ("edit_file", {"Target": "", "Replacement": ""}, "no old and no new text"),
+        ("replace_file_content", {}, "no old and no new text"),
+        ("edit_file", {"Edits": []}, None),
+    ],
+)
+def test_1886_a_card_without_text_names_the_file(
+    root: Path,
+    tool: str,
+    args: dict[str, object],
+    says: str | None,
+    child: str | None,
+    diff: bool,
+) -> None:
+    """Approving one emptied a file that the card hadn't named."""
+
+    def card(name: str) -> str:
+        path = root.parent / name
+        return gate_policy.card_title(
+            tool,
+            {"TargetFile" if "content" in tool or "to" in tool else "Path": str(path)}
+            | args,
+            gate_policy.Verdict(False, "outside"),
+            root=root,
+            child_role=child,
+            diff=diff,
+        )
+
+    (root.parent / "old.txt").write_text("keep me")
+    old = card("old.txt")
+    assert "old.txt" in old and "overwrites" not in old
+    if says is not None:
+        assert says in old
+    new = card("new.txt")
+    assert "new.txt" in new and "Empties" not in new
+    assert ("Creates this file, empty." in new) == (says == "Empties this file")
 
 
 def test_card_preview_run_command_multiline_fenced_cwd_wait_daemon(root: Path) -> None:

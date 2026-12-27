@@ -133,6 +133,9 @@ CONVERSATION_GONE_TEXT = (
 )
 # #1125: agy's ``--print-timeout`` expired (a trigger's ``max_elapsed_s``).
 PRINT_TIMEOUT_FLAG = "antigravity.print_timeout"
+# #1890: agy 1.6.4 says only this when the limit comes while a command of its
+# ended turn still runs.
+DEADLINE_STATUS = "DEADLINE_EXCEEDED"
 PRINT_TIMEOUT_TEXT = (
     "Stopped at this trigger's time limit (`max_elapsed_s` in `untether.toml`)."
     " Raise it for the trigger if the task needs longer, or send a message to"
@@ -3555,6 +3558,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             return
         if state.agy_error is None:
             state.agy_error = parsed
+        if parsed.get("status") == DEADLINE_STATUS:
+            state.stderr_flags.add(DEADLINE_STATUS)
         fields = {
             key: _log_scalar(parsed.get(key)) for key in ("status", "code", "retryable")
         }
@@ -5080,7 +5085,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         run_options = get_run_options()
         if (
             status == "SUCCESS"
-            and PRINT_TIMEOUT_FLAG in state.stderr_flags
+            and state.stderr_flags & {PRINT_TIMEOUT_FLAG, DEADLINE_STATUS}
             and run_options is not None
             and run_options.max_elapsed_s is not None
         ):

@@ -515,7 +515,11 @@ async def _dispatch_callback(
             )
         return
 
-    from ..approval_originator import APPROVER_COMMAND_IDS, mode_refusal
+    from ..approval_originator import (
+        APPROVER_COMMAND_IDS,
+        mode_refusal,
+        settings_refusal,
+    )
 
     # #1133: opt-in approver list, before the early answer for the same
     # reason as #388 below. Applies to runs with no originator too.
@@ -593,12 +597,15 @@ async def _dispatch_callback(
         )
 
     if command_id == "aq" and (flow := ask_flow_for_callback(args_text, msg.chat_id)):
+        refusal = None
         if flow.steer_uuid is not None:
             # #1850: every settings command in flight was sent before the tap.
-            await settings_barrier.wait_before(
-                msg.chat_id, sys.maxsize, waiter="answer"
+            refusal = settings_refusal(
+                await settings_barrier.wait_before(
+                    msg.chat_id, sys.maxsize, waiter="answer"
+                )
             )
-        refusal = mode_refusal(flow.request_id, chat_id=msg.chat_id)
+        refusal = refusal or mode_refusal(flow.request_id, chat_id=msg.chat_id)
         if refusal is not None:
             if callback_query_id is not None:
                 await cfg.bot.answer_callback_query(

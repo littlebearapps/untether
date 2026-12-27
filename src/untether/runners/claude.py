@@ -1269,7 +1269,7 @@ def _without_late_turn(
 def _may_stop_clean(live: LiveSession) -> bool:
     """#829 B2: an Untether-initiated close (``_STOPPED_CLEAN_REASONS``) of a
     session whose turn was closed when stdin was closed. If the CLI then
-    exits rc 0 on SIGINT it stopped cleanly — no quarantine."""
+    exits rc 0 on SIGINT, or dies of it, it stopped cleanly — no quarantine."""
     return live.close_reason in _STOPPED_CLEAN_REASONS and live.closed_turn_idle
 
 
@@ -6706,8 +6706,8 @@ def _loop_deny_reason(token: str) -> str:
         f"loop {token}, {_loop_schedule_text(summary.get('cron_expression'))}, "
         f'prompt "{prompt}", {limits}. Each iteration arrives later as a new '
         "user message. Nothing was scheduled in this session, so CronList will "
-        "not show it. Do not retry with CronCreate, ScheduleWakeup or a sleep "
-        "loop. Tell the user it is scheduled and that /cancel stops it; to stop "
+        "not show it. Do not schedule this one again with CronCreate, "
+        "ScheduleWakeup or a sleep loop; a different schedule is fine. Tell the user it is scheduled and that /cancel stops it; to stop "
         f'it yourself, call CronDelete with id "{token}" (Untether stops the '
         "loop even though the tool then reports no scheduled job with that id; "
         "do not retry)."
@@ -12729,9 +12729,12 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             exited = reader_done.is_set() or proc.returncode is not None
             if may_stop_clean:
                 if exited:
-                    stopped_clean = await self._await_returncode(proc) == 0
+                    # -2 or 130: it died of our SIGINT, e.g. on its way out after
+                    # the EOF. No turn was open, so the transcript is complete.
+                    rc = await self._await_returncode(proc)
+                    stopped_clean = rc == 0 or _exit_signal(rc) == signal.SIGINT
                 if not stopped_clean:
-                    # rc != 0, or deaf to SIGINT too (the SIGTERM path below
+                    # Another rc, or deaf to SIGINT too (the SIGTERM path below
                     # keeps today's quarantine).
                     quarantined = quarantine()
         if exited:

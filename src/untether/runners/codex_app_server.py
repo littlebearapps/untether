@@ -3459,7 +3459,9 @@ class _CodexSteer:
             # window while this waited for the writer stops it (#775).
             return not (state.closing or state.steer_closed)
 
-        approvals.note_question_steer(state.cards, command_uuid)
+        approvals.note_question_steer(
+            state.cards, command_uuid, kwargs.get("known_questions")
+        )
         params = {
             "threadId": session_id,
             "expectedTurnId": state.turn_id,
@@ -3926,6 +3928,7 @@ async def steer_into_session(
     command_uuid: str = "",
     run_options: Any = _UNSET,
     cwd: Any = _UNSET,
+    known_questions: Any = None,
     **_: Any,
 ) -> str:
     """Steer mode into a live session: mid-turn → ``turn/steer`` (964-2's
@@ -3980,7 +3983,9 @@ async def steer_into_session(
             # Closed outside the lock it takes; the queue path resumes.
             await close_live_session(session_id, "trust_changed", only_if_idle=True)
             return "options_changed"
-    outcome = await STEER_BACKEND.steer(session_id, text, command_uuid=command_uuid)
+    outcome = await STEER_BACKEND.steer(
+        session_id, text, command_uuid=command_uuid, known_questions=known_questions
+    )
     if outcome == "steered" and live:
         logger.info(
             "codex.live_session.steered",

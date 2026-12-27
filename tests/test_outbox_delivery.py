@@ -1629,3 +1629,55 @@ async def test_a_dropped_upload_does_not_report_an_earlier_ones_error() -> None:
     await client.close()  # so the upload is dropped before it is sent
     assert await client.send_document(1, "a.md", b"a") is None
     assert client.pop_document_error(1) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("error", "tries"), [("Request Entity Too Large", 1), ("Bad Gateway", 2)]
+)
+async def test_1891_a_file_telegram_never_takes_is_tried_once(
+    tmp_path: Path, error: str, tries: int
+) -> None:
+    """Every later turn of the session uploaded 50 MB again."""
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "big.bin").write_text("x")
+    sent: list[str] = []
+
+    async def send_file(
+        _chat: Any, _thread: Any, name: str, *_: Any, **__: Any
+    ) -> None:
+        sent.append(name)
+        raise RuntimeError(error)
+
+    keys: set[Any] = set()
+    for _turn in range(2):
+        await deliver_outbox_files(
+            send_file=send_file,
+            channel_id=1,
+            thread_id=None,
+            reply_to_msg_id=1,
+            run_root=tmp_path,
+            outbox_dir=".untether-outbox",
+            deny_globs=(),
+            max_download_bytes=100,
+            max_files=5,
+            cleanup=False,
+            seen=set(),
+            sent_keys=keys,
+        )
+    assert len(sent) == tries
+
+
+def test_1891_one_byte_over_the_limit_reads_right(tmp_path: Path) -> None:
+    outbox = tmp_path / ".untether-outbox"
+    outbox.mkdir()
+    (outbox / "a.bin").write_bytes(b"x" * (100 * 1024 + 1))
+    _files, skipped = scan_outbox(
+        tmp_path,
+        outbox_dir=".untether-outbox",
+        deny_globs=(),
+        max_download_bytes=100 * 1024,
+        max_files=5,
+    )
+    assert skipped == [("a.bin", "too large: just over 100 kb")]

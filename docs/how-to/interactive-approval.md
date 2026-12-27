@@ -72,7 +72,7 @@ For tools that modify files, the approval message includes a compact diff, shown
 
 Invisible characters that can reorder or hide text (bidi overrides and isolates, zero-width spaces) show as `\u202e` and the like inside these blocks, in the tool name and in the reason line, and count towards the cut.
 
-Long lines are cut at 60 characters and say how many more there are, and a `…(N more added)` line says how many lines were left out. An edit that replaces every match in the file says so ([#1834](https://github.com/littlebearapps/untether/issues/1834)). Before v0.36.0 the preview was rendered as Markdown, so an added `+ x` line could show up as a `- x` bullet; it is now a fenced block that keeps every line as written ([#855](https://github.com/littlebearapps/untether/issues/855)).
+Long lines are cut at 60 characters and say how many more there are, and a `…(N more added)` line says how many lines were left out, with a ⚠️ line below it, as for a long command. A file that would be written without any content is named, with whether that empties an existing file or creates an empty one, also with diff preview off ([#1886](https://github.com/littlebearapps/untether/issues/1886)). An edit that replaces every match in the file says so ([#1834](https://github.com/littlebearapps/untether/issues/1834)). Before v0.36.0 the preview was rendered as Markdown, so an added `+ x` line could show up as a `- x` bullet; it is now a fenced block that keeps every line as written ([#855](https://github.com/littlebearapps/untether/issues/855)).
 
 This lets you make informed approve/deny decisions without leaving Telegram.
 

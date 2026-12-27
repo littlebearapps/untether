@@ -209,7 +209,14 @@ async def _maybe_rename_topic(
             title=title,
         )
         return
-    await store.set_context(chat_id, thread_id, context, topic_title=title)
+    await store.set_topic_title(chat_id, thread_id, title)
+    # The next /ctx may have been handled while Telegram renamed the topic, and
+    # have found its name still there: the last binding names it.
+    latest = await store.get_context(chat_id, thread_id)
+    if latest is not None and latest != context:
+        await _maybe_rename_topic(
+            cfg, store, chat_id=chat_id, thread_id=thread_id, context=latest
+        )
 
 
 async def _maybe_update_topic_context(

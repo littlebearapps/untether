@@ -22,6 +22,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from tests import test_codex_app_server_runner as _rt
+from tests.telegram_fakes import FakeTransport
 from tests.test_codex_app_server_runner import THREAD, Fake, _completed, _runner
 from tests.test_codex_async_questions import _QUESTIONS, _TITLE, _async_item
 from tests.test_codex_plan_mode import _plan_item_frame
@@ -36,6 +37,8 @@ from untether.runners import codex_app_server as gate
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.telegram import loop as loop_mod
+from untether.telegram import settings_barrier
+from untether.telegram import steer as steer_mod
 from untether.telegram.approval_originator import (
     NOT_APPROVER_TEXT,
     NOT_ORIGINATOR_TEXT,
@@ -218,6 +221,23 @@ async def test_a_steer_with_two_questions_open_closes_neither(
     }
     answer = _completed(events).answer
     assert _TITLE in answer and "Which tree?" in answer
+
+
+async def test_a_steer_never_answers_a_question_asked_since(
+    tmp_path: Path, project: Path
+) -> None:
+    """Who may answer was checked before it: the steer goes in, no more."""
+    fake = _waiting(tmp_path)
+
+    async def steer(_rids: list[str]) -> None:
+        await gate.steer_into_session(
+            THREAD, "Bash", command_uuid="u1", known_questions=[]
+        )
+
+    events = await _drive(fake, steer)
+    (closed,) = _closed(events)
+    assert closed.action.title == "❓ no answer before the turn ended"
+    assert _TITLE in _completed(events).answer
 
 
 async def test_refused_answer_is_not_lost(tmp_path: Path, project: Path) -> None:
@@ -524,8 +544,18 @@ async def test_a_steer_answers_only_for_who_may_answer(
     monkeypatch.setattr(loop_mod, "transcribe_voice", heard)
     fake = _waiting(tmp_path)
     left_open: list[bool] = []
+    refused = anyio.Event()
+    check = steer_mod.answer_refusal
 
-    def steps_over(rid: str, card: int) -> Any:
+    def checked(*args: Any, **kwargs: Any) -> str | None:
+        if (said := check(*args, **kwargs)) is not None:
+            refused.set()
+        return said
+
+    monkeypatch.setattr(steer_mod, "answer_refusal", checked)
+
+    async def steps_over(rid: str, card: int) -> Any:
+        await refused.wait()  # a voice note takes its time
         left_open.append(questions.get_ask_question_flow_by_id(rid) is not None)
         return _press("aq:opt:0")(rid, card)  # person 1 ends the turn
 
@@ -785,6 +815,108 @@ async def test_1850_no_answer_goes_into_a_looser_turn(
     assert "now Plan first" in refusal and len(refusal) <= 200
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [_typed("change X"), _reply("/steer change X"), _press("aq:opt:1")],
+    ids=["typed", "steer", "tap"],
+)
+async def test_1850_no_answer_while_a_settings_command_takes_too_long(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Callable[[str, int], Any],
+) -> None:
+    """The wait ran out, and the answer went in as if the mode had been saved."""
+    release = anyio.Event()
+    original = ChatPrefsStore.set_engine_override
+
+    async def held(self: ChatPrefsStore, *args: Any, **kwargs: Any) -> None:
+        await release.wait()
+        await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatPrefsStore, "set_engine_override", held)
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+    fake = _waiting(tmp_path)
+    seen: list[Any] = []
+
+    def answering(rid: str, card: int) -> Any:
+        update = answer(rid, card)
+        if isinstance(update, TelegramCallbackQuery):
+            return update
+        return replace(update, message_id=520)
+
+    async def cancel(rid: str, _card: int) -> Any:
+        await anyio.sleep(0.4)
+        seen.append((questions.get_ask_question_flow_by_id(rid), _steers(fake)))
+        release.set()
+        return _388_msg("/cancel", 1, message_id=530)
+
+    transport = await _chat(
+        fake,
+        _switch("/planmode on"),
+        answering,
+        cancel,
+        monkeypatch=monkeypatch,
+        state_dir=tmp_path,
+    )
+    ((flow, steered),) = seen
+    assert flow is not None and steered == []
+    said = [c["message"].text for c in transport.send_calls]
+    said += [str(c.get("text")) for c in transport.bot.callback_calls]
+    assert len([t for t in said if "still being handled" in t]) == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [_typed("change X"), _press("aq:opt:1")],
+    ids=["typed", "tap"],
+)
+async def test_1850_an_answer_does_not_wait_for_a_commands_reply(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Callable[[str, int], Any],
+) -> None:
+    """The stricter mode is saved; only the reply that says so is slow."""
+    release = anyio.Event()
+    original = FakeTransport.send
+
+    async def slow_send(self: Any, **kwargs: Any) -> Any:
+        reply_to = kwargs["options"].reply_to if kwargs.get("options") else None
+        if reply_to is not None and reply_to.message_id == 512:  # /planmode on
+            await release.wait()
+        return await original(self, **kwargs)
+
+    monkeypatch.setattr(FakeTransport, "send", slow_send)
+    fake = _waiting(tmp_path)
+
+    def answering(rid: str, card: int) -> Any:
+        update = answer(rid, card)
+        if isinstance(update, TelegramCallbackQuery):
+            return update
+        return replace(update, message_id=520)
+
+    async def cancel(_rid: str, _card: int) -> Any:
+        await anyio.sleep(0.3)
+        seen.append(len(_steers(fake)))
+        release.set()
+        return _388_msg("/cancel", 1, message_id=530)
+
+    seen: list[int] = []
+    transport = await _chat(
+        fake,
+        _switch("/planmode on"),
+        answering,
+        cancel,
+        monkeypatch=monkeypatch,
+        state_dir=tmp_path,
+    )
+    assert seen == [0]
+    said = [c["message"].text for c in transport.send_calls]
+    said += [str(c.get("text")) for c in transport.bot.callback_calls]
+    assert [t for t in said if _STRICTER in t]  # judged by the new mode
+
+
 async def test_1850_a_looser_mode_changes_nothing_for_the_answer(
     tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -834,3 +966,42 @@ async def test_1850_which_modes_hold_an_answer(
 
     await run_main_loop(cfg, poller)
     assert (said[0] is not None) is refused
+
+
+async def test_1850_two_answers_behind_a_setting_never_answer_the_next_question(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both were typed for the first question; nobody has seen the second."""
+    original = ChatPrefsStore.set_followup_mode
+
+    async def slow(self: ChatPrefsStore, *args: Any, **kwargs: Any) -> None:
+        await anyio.sleep(0.3)
+        await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatPrefsStore, "set_followup_mode", slow)
+    fake = _waiting(tmp_path, _async_item([_QUESTIONS[0], {"title": "File name?"}]))
+    seen: list[Any] = []
+
+    async def look(rid: str, _card: int) -> Any:
+        await anyio.sleep(0.6)
+        flow = questions.get_ask_question_flow_by_id(rid)
+        assert flow is not None
+        seen.append((dict(flow.answers), flow.current_index))
+        return _388_msg("/cancel", 1, message_id=530)
+
+    transport = await _chat(
+        fake,
+        _switch("/queue"),
+        lambda *_: _388_msg("Bash", 1, message_id=520),
+        lambda *_: _388_msg("or Python", 1, message_id=521),
+        look,
+        monkeypatch=monkeypatch,
+        pause=False,
+        state_dir=tmp_path,
+    )
+    assert seen == [({_TITLE: "Bash"}, 1)]
+    assert _steers(fake) == []
+    (held,) = [
+        c for c in transport.send_calls if "That's a new question" in c["message"].text
+    ]
+    assert held["options"].reply_to.message_id == 521

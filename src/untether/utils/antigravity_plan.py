@@ -753,12 +753,21 @@ def _withdraw_locked(match: Callable[[PendingPlan], bool]) -> list[PendingPlan]:
     return dropped
 
 
-def cancel_approved(match: Callable[[PendingPlan], bool]) -> list[str]:
+def cancel_approved(
+    match: Callable[[PendingPlan], bool], starting: str | None = None
+) -> list[str]:
     """#1881: ``/cancel`` after a plan was approved (by a tap or by itself) and
     before its run has started. Returns the ids of the cards to close; the run
-    drops itself without a message."""
+    drops itself without a message. ``starting`` (#1889): the plan of a run that
+    is being stopped before its engine has reported a session."""
     with _LOCK:
-        dropped = _withdraw_locked(match) + [
+        _sweep(_now())
+        plan = _PENDING.get(starting) if starting is not None else None
+        dropped = _withdraw_locked(lambda p: p is plan or match(p))
+        if plan is not None and plan.status == "approve":  # taken at the spawn
+            plan.status = "outdated"
+            dropped.append(plan)
+        dropped += [
             plan  # its Approve is on its way
             for plan in _PENDING.values()
             if plan.status == "claimed" and "options" not in plan.extra and match(plan)
@@ -952,6 +961,33 @@ def carry_out(request_id: str) -> bool:
         return False
     plan.extra["started"] = True
     return True
+
+
+def keep_for_retry(request_id: str) -> None:
+    """The daily budget refused the approved run, and **Run anyway** can still
+    start it: the next :func:`run_over` is that refusal's. The approval is older
+    than the button, so it doesn't outlive it (``PENDING_TTL_S``)."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is not None:
+            plan.extra["retry"] = True
+
+
+def run_over(request_id: str) -> list[str]:
+    """The approved run has ended, or won't come: its approval goes with it, or
+    a later ``/cancel`` would find it. Returns the card to close when the engine
+    was never reached."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is not None and plan.extra.pop("retry", False):
+            return []
+        if plan is None or _APPROVED.get(plan.conversation_id) is not plan:
+            return []
+        _APPROVED.pop(plan.conversation_id)
+        if "started" in plan.extra:
+            return []
+        plan.status = "outdated"
+        return [request_id]
 
 
 def drop_approval(request_id: str) -> tuple[PendingPlan | None, PendingPlan | None]:

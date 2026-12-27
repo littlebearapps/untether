@@ -896,11 +896,14 @@ def _format_outbox_failed_notice(
     if len(failed) > _OUTBOX_NOTICE_NAME_CAP:
         lines.append(f"- … and {len(failed) - _OUTBOX_NOTICE_NAME_CAP} more")
     again = next((where for _, where, retry in failed if retry), None)
-    last = ["Untether removes it after 7 days."] if cleanup else []
+    it = "it" if len(failed) == 1 else "them"
+    last = [f"Untether removes {it} after 7 days."] if cleanup else []
     last.append(
         f"To try again, send /file get {again}"
         if again is not None
         else "It's too large for Telegram, so /file get can't send it either."
+        if len(failed) == 1
+        else "They're too large for Telegram, so /file get can't send them either."
     )
     lines.append(" ".join(last))
     return "\n".join(lines)

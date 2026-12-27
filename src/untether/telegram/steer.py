@@ -156,6 +156,7 @@ def _active_run_ref(
     *,
     engine: str,
     token: ResumeToken | None,
+    project: str | None = None,
 ) -> MessageRef | None:
     """The progress ref of the working run in this chat/topic that a message
     for ``token``'s session queues behind, if any (a live session idling
@@ -167,7 +168,8 @@ def _active_run_ref(
     never picks up another topic's run. ``None`` = the whole chat.
 
     #1177, #1821: a run of another engine or session holds nothing up. One
-    that hasn't reported its session yet may be this message's.
+    that hasn't reported its session yet may be this message's, unless it is in
+    another ``project`` than the message.
     """
     from ..runner_bridge import running_task_is_live_idle
 
@@ -187,6 +189,9 @@ def _active_run_ref(
             continue
         session = getattr(task, "resume", None)
         if session is not None and session != token:
+            continue
+        other = getattr(getattr(task, "context", None), "project", None)
+        if session is None and project and other and other != project:
             continue
         return ref
     return None
@@ -258,6 +263,7 @@ async def maybe_steer(
     received_at: float | None = None,
     sender_id: int | None = None,
     may_answer: bool = True,
+    project: str | None = None,
 ) -> bool:
     """Steer ``prompt_text`` into the chat's live Claude session if the
     resolved follow-up mode says so. Returns True when it was written (the
@@ -390,7 +396,8 @@ async def maybe_steer(
             if explicit is None and not may_answer and asked():
                 logger.info("steer.skipped", chat_id=chat_id, reason="not_an_answer")
                 return False
-            for request_id in asked():
+            open_now = asked()
+            for request_id in open_now:
                 refusal = answer_refusal(
                     cfg, request_id, chat_id=chat_id, sender_id=sender_id
                 ) or mode_refusal(request_id, chat_id=chat_id, message_id=user_msg_id)
@@ -426,6 +433,8 @@ async def maybe_steer(
                 engine=backend.engine,
             )
             kwargs: dict[str, Any] = {"command_uuid": command_uuid}
+            if backend.engine == "codex":
+                kwargs["known_questions"] = open_now
             if has_options:
                 kwargs["run_options"] = options
             if run_cwd is not None:
@@ -478,7 +487,12 @@ async def maybe_steer(
 
     assert reason is not None
     active = _active_run_ref(
-        running_tasks, chat_id, thread_filter, engine=target_engine, token=resume_token
+        running_tasks,
+        chat_id,
+        thread_filter,
+        engine=target_engine,
+        token=resume_token,
+        project=project,
     )
     if (
         reason == "no_live"

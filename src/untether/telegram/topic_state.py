@@ -175,6 +175,13 @@ class TopicStateStore(JsonStateStore[_TopicState]):
                 project=context.project,
             )
 
+    async def set_topic_title(self, chat_id: int, thread_id: int, title: str) -> None:
+        """The name Telegram shows now; the binding stays as it is."""
+        async with self._lock:
+            self._reload_locked_if_needed()
+            self._ensure_thread_locked(chat_id, thread_id).topic_title = title
+            self._save_locked()
+
     async def clear_context(self, chat_id: int, thread_id: int) -> None:
         end_discussion(chat_id, thread_id)
         async with self._lock:

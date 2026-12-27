@@ -483,7 +483,7 @@ def _wait_for_sigint() -> None:
         sys.stdout.flush()
         os._exit(rc)
 
-    signal.signal(signal.SIGINT, _on_sigint)
+    signal.signal(signal.SIGINT, _on_sigint if rc >= 0 else signal.SIG_DFL)
     _maybe_ignore_sigint()
     time.sleep(60)
     os._exit(0)
