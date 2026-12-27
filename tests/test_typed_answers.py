@@ -1716,6 +1716,8 @@ async def test_1868_a_reply_to_a_finished_message_is_a_new_prompt(
     [
         "working · codex · 5s",  # still going, but not known here
         "done and dusted",
+        "error · build · 2 failures",
+        "done · tests · 5 of 7",
         "Pick one, please",
     ],
 )
