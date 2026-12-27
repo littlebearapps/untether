@@ -412,6 +412,9 @@ NOT_AUTO_ANY_MORE = (
     "This chat is no longer in Plan first (auto), so this plan waits for you."
 )
 NEWER_MESSAGE_FIRST = "You sent a newer message, so this plan waits for you."
+LAST_MESSAGE_UNREAD = (
+    "Codex finished this plan without reading your last message, so it waits for you."
+)
 
 
 @dataclass(frozen=True, slots=True)

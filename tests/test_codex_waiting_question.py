@@ -24,6 +24,7 @@ from structlog.testing import capture_logs
 from tests import test_codex_app_server_runner as _rt
 from tests.test_codex_app_server_runner import THREAD, Fake, _completed, _runner
 from tests.test_codex_async_questions import _QUESTIONS, _TITLE, _async_item
+from tests.test_codex_plan_mode import _plan_item_frame
 from tests.test_codex_questions import _cards, _closed, _labels, _tap
 from tests.test_telegram_bridge import _388_loop_cfg, _388_msg
 from untether.interactive import questions, registry
@@ -601,3 +602,37 @@ async def test_1876_a_steer_the_turn_never_read_is_reported_once(
         assert names.index("codex.steer.not_run") < names.index(
             "codex.live_session.closed"
         )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "auto"),
+    [
+        ({"steer_unread": "completed"}, False),
+        # The turn is over before Codex has even confirmed the answer.
+        ({"steer_complete_first": True}, False),
+        ({"steer_read_then": "completed"}, True),
+    ],
+    ids=["unread", "unconfirmed", "read"],
+)
+async def test_1874_plan_auto_waits_when_codex_missed_the_answer(
+    tmp_path: Path, project: Path, scenario: dict[str, Any], auto: bool
+) -> None:
+    """ "No, leave X alone" came too late for the plan, so nothing is approved."""
+    fake = _waiting(
+        tmp_path,
+        _plan_item_frame(),
+        _async_item(),
+        complete_after_steer=False,
+        **scenario,
+    )
+    events = await _drive(
+        fake,
+        lambda rids: answer_ask_question(rids[0], "No, leave X alone"),
+        options=EngineRunOptions(permission_mode="plan-auto"),
+    )
+    card = review_card(_completed(events).usage)
+    assert card is not None
+    assert card.get("auto_approve", False) is auto
+    assert plan_mod.approval_stands(card["id"]) is auto
+    assert (plan_mod.LAST_MESSAGE_UNREAD in card["text"]) is not auto
+    assert bool(card["buttons"]) is not auto

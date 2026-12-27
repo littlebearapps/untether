@@ -811,6 +811,8 @@ class AppServerRunState(CodexRunState):
     steer_texts: dict[str, str] = field(default_factory=dict)
     # #1876: the ``not_run`` notice for steers the turn that ended never read.
     unread_steers: dict[str, list[str]] | None = None
+    # #1874: the turn ended before Codex read all that was sent into it.
+    ended_unread: bool = False
     # #1412 item 1: thread/status/changed activeFlags per thread (sub-agent
     # threads too), set while ``active``.
     waiting: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -2321,8 +2323,8 @@ class CodexAppServerRunner(CodexRunner):
         """A finished turn's plan card (#965-2): attended plan turns with a
         ``plan`` item get Approve / Deny / Keep planning (``plan-auto``: the
         card already approved, ``auto_approve`` for the bridge to queue the
-        run, unless the chat is stricter by now or a newer message waits,
-        #1874); unattended ones a 🔒 footer instead (#835). No plan item: no
+        run, unless the chat is stricter by now, a newer message waits or
+        Codex missed one, #1874); unattended ones a 🔒 footer instead (#835). No plan item: no
         card and no note (Codex may just answer)."""
         from ..utils import antigravity_plan
         from ..utils.paths import (
@@ -2381,6 +2383,8 @@ class CodexAppServerRunner(CodexRunner):
                     card["text"] += f"\n\n{antigravity_plan.NOT_AUTO_ANY_MORE}"
                 elif state.plan_auto and antigravity_plan.on_hold(pending):  # #1822
                     card["text"] += f"\n\n{antigravity_plan.NEWER_MESSAGE_FIRST}"
+                elif state.plan_auto and state.ended_unread:
+                    card["text"] += f"\n\n{antigravity_plan.LAST_MESSAGE_UNREAD}"
                 elif state.plan_auto:
                     antigravity_plan.resolve(pending.request_id, "approve")
                     pending.extra["auto"] = True
@@ -3299,6 +3303,11 @@ class CodexAppServerRunner(CodexRunner):
         stopped: it drops them, so the bridge says so now, not when the session
         closes. An answer to a question also when the turn completed: its final
         asks again."""
+        state.ended_unread = bool(state.steer_texts) or any(
+            # an answer on its way to the writer
+            p.method == approvals.ASYNC_QUESTION and p.answer is not None
+            for p in (state.cards.pending.values() if state.cards else ())
+        )
         if state.interrupted_turn == turn.id:
             return  # /cancel, /new, time limit: the session's end says it
         undecided = {w.command_uuid for w in state.steer_waits.values()}
