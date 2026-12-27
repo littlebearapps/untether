@@ -12,6 +12,7 @@
 
 ### fixes
 
+- **fix(antigravity):** a cron or webhook run that reaches its `max_elapsed_s` while a command is still running ends with "Stopped at this trigger's time limit". It was shown as done [#1890](https://github.com/littlebearapps/untether/issues/1890)
 - **fix(telegram):** `/cancel` stops your new run while a run you stopped just before is still sending its last messages. In a busy chat it answered "multiple runs active" for up to half a minute, and the new run carried on [#1888](https://github.com/littlebearapps/untether/issues/1888)
 - **fix(core):** the approval card for writing a file with no content names the file and says plainly that it will be emptied, or created empty (Antigravity, its subagents too, and Claude Code; also with diff preview off). On Antigravity it said neither. A card that shows only part of a long change now has the same ⚠️ line as a shortened command, with the number of lines left out [#1886](https://github.com/littlebearapps/untether/issues/1886)
 - **fix(telegram):** `/continue` waits for the settings commands you sent just before it, as an ordinary message does: `/planmode`, `/config`, `/model`, `/reasoning`, `/ctx` and the others. Right after a switch to a stricter mode it could still run in the old one, and change files without asking. It also keeps its place in the order your messages came in, and `/cancel` or `/new` drops it while it waits [#1887](https://github.com/littlebearapps/untether/issues/1887)

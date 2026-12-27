@@ -994,7 +994,7 @@ Other lines Untether notes without stopping the run:
 | `AGY_ERROR: {json}` | Parsed defensively (16 KiB limit; the key names are undocumented). If agy exits 3 with no result: `agy reported a model/agent error (<status>, retryable=<true/false/unknown>; …)`. A result that arrived first still wins |
 | contains `flags provided but not defined` (exit 2) | agy rejected a flag: `antigravity.argv.rejected` is logged and the reply carries the version-mismatch hint |
 | starts with `warning: unrecognized --mode value` | Logged once as `antigravity.mode.rejected` |
-| starts with `[agy] print timeout after` | Logged once as `antigravity.print_timeout` |
+| starts with `[agy] print timeout after` | Logged once as `antigravity.print_timeout`. With a `max_elapsed_s`, a `SUCCESS` after it is a time-limit stop; so is one after `AGY_ERROR` with status `DEADLINE_EXCEEDED`, which is all agy 1.6.4 writes when its turn has ended and a command still runs ([#1890](https://github.com/littlebearapps/untether/issues/1890)) |
 | starts with `jetski: no output produced`, `warning: ignoring unsupported stream input` | Noted at debug level |
 
 Result statuses: `SUCCESS` is the answer; `ERROR` with `interrupted` is `Antigravity was interrupted — the

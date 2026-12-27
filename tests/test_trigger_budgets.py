@@ -587,8 +587,18 @@ def test_agy_argv_uses_print_timeout_for_a_trigger_limit() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("limit", [None, 60])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "[agy] print timeout after 60s",
+        # #1890: a command of the turn still ran (agy 1.6.4).
+        'AGY_ERROR: {"status": "DEADLINE_EXCEEDED", "reason": "r",'
+        ' "short_error": "s", "retryable": false}',
+    ],
+    ids=["print-timeout", "deadline"],
+)
 async def test_agy_print_timeout_success_is_a_time_limit_stop(
-    limit: int | None, tmp_path, monkeypatch
+    line: str, limit: int | None, tmp_path, monkeypatch
 ) -> None:
     from tests import test_antigravity_errors as agy_tests
     from untether.runners import antigravity as agy
@@ -599,7 +609,7 @@ async def test_agy_print_timeout_success_is_a_time_limit_stop(
     agy_tests._script(
         tmp_path,
         monkeypatch,
-        "err:[agy] print timeout after 60s\nsleep:0.3\n"
+        f"err:{line}\nsleep:0.3\n"
         f"out:{agy_tests._INIT}\n"
         f"out:{agy_tests._result('SUCCESS', response='Partial')}\n",
     )
