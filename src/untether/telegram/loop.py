@@ -51,6 +51,7 @@ from ..runners.run_options import (
     EngineRunOptions,
     claude_tap_waits_for,
     held_mode,
+    overrules_plan_auto,
 )
 from ..scheduler import FreshStart, ThreadJob, ThreadScheduler
 from ..settings import TelegramTransportSettings
@@ -319,6 +320,12 @@ async def _resolve_engine_run_options(
     )
 
 
+def _engine_runner(runtime: TransportRuntime, engine: EngineId) -> Any:
+    with contextlib.suppress(Exception):  # the run reports a missing engine
+        return runtime.resolve_runner(resume_token=None, engine_override=engine).runner
+    return None
+
+
 def _hold_to_arrival_mode(
     options: EngineRunOptions | None,
     *,
@@ -338,11 +345,7 @@ def _hold_to_arrival_mode(
         and (context.permission_mode is not None or context.trigger_source is not None)
     ):
         return options
-    runner: Any = None
-    with contextlib.suppress(Exception):  # the run reports a missing engine
-        runner = runtime.resolve_runner(
-            resume_token=None, engine_override=engine
-        ).runner
+    runner = _engine_runner(runtime, engine)
     current = options.permission_mode if options is not None else None
     mode = current
     for arrival in arrivals:
@@ -3408,6 +3411,41 @@ async def run_main_loop(
 
                 return _wrapped
 
+            def modes_now(
+                chat_id: int, topic_key: tuple[int, int] | None, engine: EngineId
+            ) -> arrival_mode.Modes:
+                """The topic's and the chat's own mode, from memory."""
+                chat, topics = state.chat_prefs, state.topic_store
+                own = whole = None
+                if topics is not None and topic_key is not None:
+                    own = topics.peek_engine_override(*topic_key, engine)
+                if chat is not None:
+                    whole = chat.peek_engine_override(chat_id, engine)
+                return (
+                    own.permission_mode if own is not None else None,
+                    whole.permission_mode if whole is not None else None,
+                )
+
+            def stricter_than_plan_auto(
+                chat_id: int, thread_id: int | None, engine: EngineId
+            ) -> str | None:
+                """#1874: the mode the chat (or topic) is in now, if a plan may
+                no longer be approved by itself in it."""
+                topic_key = (
+                    (chat_id, thread_id)
+                    if thread_id is not None
+                    and _topics_chat_allowed(
+                        cfg, chat_id, scope_chat_ids=state.topics_chat_ids
+                    )
+                    else None
+                )
+                own, whole = modes_now(chat_id, topic_key, engine)
+                return overrules_plan_auto(
+                    engine, own or whole, _engine_runner(cfg.runtime, engine)
+                )
+
+            arrival_mode.install_plan_auto_check(stricter_than_plan_auto)
+
             async def run_job(
                 chat_id: int,
                 user_msg_id: int,
@@ -3438,16 +3476,29 @@ async def run_main_loop(
                     if not superseded():
                         plan_id = context.approved_plan if context else None
                         if plan_id and not started:
-                            from ..utils.antigravity_plan import approval_stands
+                            from ..utils.antigravity_plan import approval_stands, peek
                             from .commands.antigravity_plan import refuse_outdated
 
-                            if not approval_stands(plan_id):  # #1822
+                            plan = peek(plan_id, chat_id)
+                            if plan is not None and "cancelled" in plan.extra:
+                                return False  # #1881: /cancel has said so
+                            stricter = (  # #1874
+                                plan is not None
+                                and "auto" in plan.extra
+                                and stricter_than_plan_auto(
+                                    chat_id, thread_id, plan.engine
+                                )
+                                is not None
+                            )
+                            stands = approval_stands(plan_id)  # #1822
+                            if stricter or not stands:
                                 await refuse_outdated(
                                     cfg.exec_cfg.transport,
                                     plan_id,
                                     chat_id=chat_id,
                                     reply_to=user_msg_id,
                                     thread_id=thread_id,
+                                    stricter=stricter and stands,
                                 )
                                 return False
                         started = True
@@ -5733,20 +5784,13 @@ async def run_main_loop(
                 if topics is not None and topic_key is not None and not topics.loaded:
                     return
 
-                def modes(engine: EngineId) -> arrival_mode.Modes:
-                    own = None
-                    if topics is not None and topic_key is not None:
-                        own = topics.peek_engine_override(*topic_key, engine)
-                    whole = chat.peek_engine_override(msg.chat_id, engine)
-                    return (
-                        own.permission_mode if own is not None else None,
-                        whole.permission_mode if whole is not None else None,
-                    )
-
                 arrival_mode.note_arrival(
                     msg.chat_id,
                     msg.message_id,
-                    {engine: modes(engine) for engine in PERMISSION_MODE_STRICTNESS},
+                    {
+                        engine: modes_now(msg.chat_id, topic_key, engine)
+                        for engine in PERMISSION_MODE_STRICTNESS
+                    },
                     thread_id=topic_key[1] if topic_key is not None else None,
                     awaiting=settings_barrier.commands_before(
                         msg.chat_id, msg.message_id

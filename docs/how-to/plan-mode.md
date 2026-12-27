@@ -38,7 +38,7 @@ Toggle per chat:
 /planmode clear      # remove override, use engine config default
 ```
 
-Mode is stored per chat and persists across sessions. New runs in the chat use the configured mode. The change applies from your next message; until then the current run and any background wake-ups keep the old mode. A message sent while a run is working waits for that run, then starts in the new mode, even in a chat set to [steer](steer-follow-ups.md) or with an explicit `/steer` ([#1824](https://github.com/littlebearapps/untether/issues/1824)).
+Mode is stored per chat and persists across sessions. New runs in the chat use the configured mode. The change applies from your next message; until then the current run and any background wake-ups keep the old mode, with one exception: a plan that is still being written in plan-auto is no longer approved for you once the chat is in a stricter mode. You get its card with buttons instead, and a line that says why ([#1874](https://github.com/littlebearapps/untether/issues/1874)). A message sent while a run is working waits for that run, then starts in the new mode, even in a chat set to [steer](steer-follow-ups.md) or with an explicit `/steer` ([#1824](https://github.com/littlebearapps/untether/issues/1824)).
 
 A message that is already waiting, behind a running turn or in a busy chat, never runs in a looser mode than the one it was sent in: send a prompt in plan mode, then `/planmode off`, and that prompt is still planned, while your next one isn't. Its card says *Runs in plan mode, the mode it was sent in*. A stricter mode does apply to waiting messages. This goes for Claude Code, Codex and Antigravity; the model, reasoning level and other settings are those at the time the run starts ([#1869](https://github.com/littlebearapps/untether/issues/1869)). To run a waiting message in the new mode, tap **cancel** on its card and send it again.
 
@@ -217,7 +217,12 @@ to the chat's usual policy, `/planmode show` names the current mode and a bare `
   followed by a card with **✅ Approve Plan**, **❌ Deny** and **💬 Keep planning**.
 - **Approve Plan** starts a run on the same thread in **Ask me** mode. Its answer starts `📋 Plan (approved)`.
 - **Deny** and **Keep planning** run nothing; reply to revise the plan and a new card replaces the old one.
-- **plan-auto** posts the card already approved and Codex starts on the plan with no tap.
+- `/cancel` right after the approval, before Codex has started on the plan, withdraws it: *cancelled the approved plan
+  before it started* ([#1881](https://github.com/littlebearapps/untether/issues/1881)). The same goes for Antigravity's plans.
+- **plan-auto** posts the card already approved and Codex starts on the plan with no tap. That goes by the chat's mode at
+  that moment: after a switch to **Plan first** or **Ask before writes** you get the usual buttons, and in **Safe**
+  nothing is carried out. A message you sent meanwhile comes first too. If you switch in the few seconds before Codex
+  starts on the plan, a message says that nothing was carried out; send one to go on ([#1874](https://github.com/littlebearapps/untether/issues/1874)).
 - Questions Codex asks while planning come as option buttons; see
   [Answering questions](interactive-approval.md#answering-questions).
 - Cron and webhook runs post the plan and change nothing; set `permission_mode = "auto"` on a cron that should make

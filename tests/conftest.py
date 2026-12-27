@@ -137,7 +137,7 @@ def _clear_cancel_dedup() -> None:
     Auto-clearing per-test keeps the tests independent. The dedup
     behaviour itself is exercised by ``tests/test_cancel_dedup.py``.
     """
-    from untether.arrival_mode import _RECORDS
+    from untether.arrival_mode import _RECORDS, install_plan_auto_check
     from untether.interactive.questions import _ANSWERS, _ASKED_AT
     from untether.telegram.commands.cancel import _RECENT_CANCELS
     from untether.telegram.tap_guard import (
@@ -155,6 +155,7 @@ def _clear_cancel_dedup() -> None:
     _ANSWERS.clear()
     _ASKED_AT.clear()
     _RECORDS.clear()  # #1869
+    install_plan_auto_check(None)  # #1874
     yield
     _RECENT_CANCELS.clear()
     _RECENT_TAPS.clear()  # #1738

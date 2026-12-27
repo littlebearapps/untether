@@ -73,6 +73,11 @@ _OUTDATED_TEXT = (
 )
 _OUTDATED_NEWER = " The newer plan is on the card above: check it, then approve that."
 _OUTDATED_NONE = " Send a message to get a new plan."
+# #1874: a stricter mode came between a plan-auto approval and its run.
+_STRICTER_TEXT = (
+    "⚠️ The plan above wasn't carried out, and nothing was changed: this chat is "
+    "no longer in Plan first (auto). Send a message to go on in the new mode."
+)
 _NOT_WHOLE_TEXT = (
     "⚠️ This plan wasn't shown in full, so it can't be approved. Send a message "
     "asking for a shorter plan, or to see it again."
@@ -374,16 +379,20 @@ async def refuse_outdated(
     chat_id: int,
     reply_to: int,
     thread_id: int | None,
+    stricter: bool = False,
 ) -> None:
     """#1822: the approved run was about to start, but the conversation no
     longer holds the plan that was approved. Nothing runs: the card says so,
-    and a message points at the newer plan's card, if there is one."""
+    and a message points at the newer plan's card, if there is one.
+    ``stricter`` (#1874): it was approved by itself, and the chat's mode has
+    become stricter since."""
     plan, newer = antigravity_plan.drop_approval(request_id)
     logger.warning(
         "antigravity.plan.approval_outdated",
         request_id=request_id,
         session_id=plan.conversation_id if plan is not None else None,
         newer=newer.request_id if newer is not None else None,
+        stricter=stricter,
     )
     if plan is not None:
         text = antigravity_plan.plan_card_text(plan, "outdated")
@@ -399,11 +408,10 @@ async def refuse_outdated(
                 )
     newer_ref = review_card_ref(newer.request_id) if newer is not None else None
     text = _OUTDATED_TEXT.format(engine=antigravity_plan.engine_name(_engine_of(plan)))
+    text += _OUTDATED_NEWER if newer is not None else _OUTDATED_NONE
     await transport.send(
         channel_id=chat_id,
-        message=RenderedMessage(
-            text=text + (_OUTDATED_NEWER if newer is not None else _OUTDATED_NONE)
-        ),
+        message=RenderedMessage(text=_STRICTER_TEXT if stricter else text),
         options=SendOptions(
             reply_to=newer_ref
             or MessageRef(channel_id=chat_id, message_id=reply_to, thread_id=thread_id),

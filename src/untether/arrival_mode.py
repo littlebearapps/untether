@@ -17,7 +17,7 @@ changes it.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
@@ -45,6 +45,34 @@ _RECORDS_MAX = 4096
 SOURCE: ContextVar[object | None] = ContextVar(
     "untether_settings_command", default=None
 )
+
+# #1874: a chat's or topic's mode for an engine, if it is stricter than
+# plan-auto now (installed by the Telegram loop, which has the stores).
+_OVERRULES_PLAN_AUTO: Callable[[int, int | None, str], str | None] | None = None
+
+
+def install_plan_auto_check(
+    fn: Callable[[int, int | None, str], str | None] | None,
+) -> None:
+    global _OVERRULES_PLAN_AUTO
+    _OVERRULES_PLAN_AUTO = fn
+
+
+def plan_auto_overruled(engine: str) -> str | None:
+    """#1874: asked by a plan-auto run right before its plan is approved by
+    itself: the stricter mode the chat or topic was switched to meanwhile, else
+    None. A trigger's own mode stands."""
+    from .runners.run_options import get_run_options
+    from .utils.paths import get_run_channel_id, get_run_thread_id
+
+    options, chat_id = get_run_options(), get_run_channel_id()
+    if (
+        _OVERRULES_PLAN_AUTO is None
+        or chat_id is None
+        or (options is not None and options.trigger_permission_mode is not None)
+    ):
+        return None
+    return _OVERRULES_PLAN_AUTO(chat_id, get_run_thread_id(), engine)
 
 
 def note_arrival(

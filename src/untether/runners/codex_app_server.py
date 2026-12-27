@@ -31,6 +31,7 @@ import anyio
 import msgspec
 
 from .. import __version__
+from ..arrival_mode import plan_auto_overruled
 from ..events import EventFactory
 from ..interactive.questions import (
     _ASK_QUESTION_FLOWS,
@@ -2266,7 +2267,8 @@ class CodexAppServerRunner(CodexRunner):
         """A finished turn's plan card (#965-2): attended plan turns with a
         ``plan`` item get Approve / Deny / Keep planning (``plan-auto``: the
         card already approved, ``auto_approve`` for the bridge to queue the
-        run); unattended ones a 🔒 footer instead (#835). No plan item: no
+        run, unless the chat is stricter by now or a newer message waits,
+        #1874); unattended ones a 🔒 footer instead (#835). No plan item: no
         card and no note (Codex may just answer)."""
         from ..utils import antigravity_plan
         from ..utils.paths import (
@@ -2314,8 +2316,20 @@ class CodexAppServerRunner(CodexRunner):
                         pending.request_id, engine=ENGINE
                     ),
                 }
-                if state.plan_auto:
+                stricter = plan_auto_overruled(ENGINE) if state.plan_auto else None
+                if stricter == "safe":  # #1874: read-only, so nothing to approve
+                    antigravity_plan.drop_approval(pending.request_id)
+                    card["text"] = antigravity_plan.card_text(
+                        name, "safe", engine=ENGINE
+                    )
+                    card["buttons"] = []
+                elif stricter is not None:
+                    card["text"] += f"\n\n{antigravity_plan.NOT_AUTO_ANY_MORE}"
+                elif state.plan_auto and antigravity_plan.on_hold(pending):  # #1822
+                    card["text"] += f"\n\n{antigravity_plan.NEWER_MESSAGE_FIRST}"
+                elif state.plan_auto:
                     antigravity_plan.resolve(pending.request_id, "approve")
+                    pending.extra["auto"] = True
                     card["text"] = antigravity_plan.card_text(
                         name, "approve_auto", engine=ENGINE
                     )
@@ -2330,7 +2344,8 @@ class CodexAppServerRunner(CodexRunner):
                     "codex.plan.card",
                     thread_id=state.thread_id,
                     request_id=pending.request_id,
-                    auto=state.plan_auto,
+                    auto="auto_approve" in card,
+                    stricter=stricter,
                 )
                 usage[REVIEW_CARD_KEY] = card
         if REVIEW_CARD_KEY not in usage:

@@ -356,7 +356,11 @@ async def _handle_codex(ctx: CommandContext, config_path) -> CommandResult:
     text = _CODEX_MODE_TEXT.get(mode or "") if transport == "app-server" else None
     label, hint = text or (_codex_pm_label(mode, transport), "no plan phase")
     return CommandResult(
-        text=f"{prefix}<b>{label}</b>: {hint}.", notify=True, parse_mode="HTML"
+        text=f"{prefix}<b>{label}</b>: {hint}."
+        # #1874: also when plan-auto was on until now.
+        + (" A plan being written now waits for you too." if args == "on" else ""),
+        notify=True,
+        parse_mode="HTML",
     )
 
 

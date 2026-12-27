@@ -248,6 +248,16 @@ def held_mode(
     return order[0]
 
 
+def overrules_plan_auto(engine: str, current: str | None, runner: Any) -> str | None:
+    """#1874: what the chat's *current* mode comes down to, if it is stricter
+    than plan-auto, so a plan may no longer be approved by itself; else None."""
+    auto = CLAUDE_PLAN_AUTO_MODE  # Codex spells it the same
+    held = real_permission_mode(
+        engine, held_mode(engine, auto, current, runner), runner
+    )
+    return held if held != real_permission_mode(engine, auto, runner) else None
+
+
 def claude_cli_permission_mode(mode: str | None) -> str | None:
     """Map an Untether permission mode onto the value the CLI accepts.
 

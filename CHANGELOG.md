@@ -12,6 +12,8 @@
 
 ### fixes
 
+- **fix(plan):** in plan-auto on Codex and Claude Code, a plan is approved by itself only if the chat is still in plan-auto, or in a looser mode, at that moment. If you switched to a stricter one while the plan was being written, files still changed. Now you get the plan card with its buttons, and in Safe on Codex nothing is carried out. A newer message of yours also comes before the plan, as with a tap on Approve [#1874](https://github.com/littlebearapps/untether/issues/1874)
+- **fix(plan):** `/cancel` between the approval of a Codex or Antigravity plan and the start of its run now stops the plan, whether you tapped Approve or plan-auto approved it. The chat said that nothing was running, and a few seconds later the plan was carried out [#1881](https://github.com/littlebearapps/untether/issues/1881)
 - **fix(plan):** a message that is waiting to start no longer runs in a looser permission mode than the one you sent it in. A prompt sent in Plan first changed files without a plan if `/planmode off` came before it started. Its card says which mode it is held to, and a stricter mode still applies to it. On Claude Code, Codex and Antigravity; `/at` prompts use the mode at the time they run [#1869](https://github.com/littlebearapps/untether/issues/1869)
 - **fix(telegram):** a reply to an answer that was sent with the 🏷 info line hidden still goes to that session's project after you show the line again [#1870](https://github.com/littlebearapps/untether/issues/1870)
 - **fix(questions):** with resume lines hidden (`show_resume_line = false`), a reply to a finished run's message is no longer taken as the answer to another run's open question. It runs as a prompt of its own [#1868](https://github.com/littlebearapps/untether/issues/1868)

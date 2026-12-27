@@ -148,6 +148,7 @@ async def test_on_reply_wording(tmp_path: Path) -> None:
     text = await _run(tmp_path, "on")
     assert "without editing files" in text
     assert "approve the plan" in text
+    assert "also stops a plan from being approved by itself" in text  # #1874
     assert "read-only" not in text
     assert "every" not in text
 
