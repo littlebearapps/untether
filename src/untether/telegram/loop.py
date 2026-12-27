@@ -2402,17 +2402,20 @@ class MediaGroupBuffer:
             if state.token != token:
                 continue
             messages = list(state.messages)
-            del self._groups[key]
-            if not messages:
-                return
-            if state.dropped_by is not None:
-                self._dropped.append(key)
-            arrival_mode.join(key[0], [msg.message_id for msg in messages])
+            # #1872: still in ``_groups``, where /cancel, /new and a late part
+            # find it.
             await settings_barrier.wait_before(  # #1875
                 key[0], messages[0].message_id, listen=True
             )
-            if not await self._meant_for_bot(messages):
+            meant = await self._meant_for_bot(messages)
+            if state.token != token:
+                continue
+            del self._groups[key]
+            if state.dropped_by is not None:
+                self._dropped.append(key)
+            if not meant:
                 return
+            arrival_mode.join(key[0], [msg.message_id for msg in messages])
             if state.dropped_by is not None:
                 logger.info(
                     "media_group.dropped",

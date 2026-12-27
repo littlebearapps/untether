@@ -887,3 +887,34 @@ async def test_listen_and_an_album_or_a_voice_note(
         partial(anyio.sleep, 0.2),
     )
     assert sorted(heard) == ([11, 12] if counts else [])
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/new", None])
+async def test_1872_drop_an_album_waiting_for_listen(
+    listen: ListenChat, monkeypatch: pytest.MonkeyPatch, command: str | None
+) -> None:
+    """The album is complete, but `/listen all` hasn't landed. Another part that
+    comes in meanwhile belongs to it."""
+    await listen.set_now("mentions")
+    ran: list[list[int]] = []
+
+    async def album(_cfg: Any, messages: list[Any], *_: Any, **__: Any) -> None:
+        ran.append([message.message_id for message in messages])
+
+    monkeypatch.setattr(telegram_loop, "handle_media_group", album)
+    listen.cfg.files = TelegramFilesSettings(enabled=True)
+    doc = TelegramDocument("doc", "hello.txt", "text/plain", 5, {})
+    part = replace(_msg("", 11), document=doc, media_group_id="album")
+    await listen.drive(
+        _msg("/listen all", 10),
+        listen.held.wait,
+        part,
+        partial(anyio.sleep, 0.1),  # its window is over
+        *([_msg(command, 13)] if command else []),
+        replace(part, message_id=12),
+        partial(anyio.sleep, 0.1),
+    )
+    sent = [c["message"].text for c in listen.cfg.exec_cfg.transport.send_calls]  # type: ignore[attr-defined]
+    dropped = [t for t in sent if f"sent just before {command}" in t]
+    assert ran == ([] if command else [[11, 12]])
+    assert len(dropped) == (1 if command else 0)
