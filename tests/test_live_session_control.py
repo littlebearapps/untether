@@ -319,7 +319,9 @@ async def test_1877_a_typed_cancel_is_always_answered(
     assert replies.send_calls == []
     said = [t for _, t, _ in holder["t"].log if t.startswith("\u23f9 S")]
     stopping = "\u23f9 Stopping 1 background task: bg b1."
-    stopped = "\u23f9 Stopped. ↩️ Reply to continue in the same session."
+    stopped = "\u23f9 Stopped."
+    if command == "/cancel":  # after /new a reply starts a new session (#1894)
+        stopped += " ↩️ Reply to continue in the same session."
     if how == "named" or (how != "ended just now" and command == "/cancel"):
         assert said == [stopping, stopped]
     else:  # /new has a reply of its own
