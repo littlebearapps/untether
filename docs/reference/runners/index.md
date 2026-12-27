@@ -57,8 +57,8 @@ writes post approval cards (✅ Approve, 🔁 Allow for session, 📌 Always all
 changes and extra permissions; Auto-review lets Codex's own reviewer decide. Untether never grants project trust, so
 Full auto, Ask me and Auto-review run read-only in a project Codex doesn't list as trusted in `~/.codex/config.toml`,
 with a ⚠️ row saying why. Cron and webhook runs never ask. Detail: [Codex runner](codex/runner.md#approvals-and-tiers-963-421).
-⁴ Codex asks questions only in Plan mode: up to three, each with option buttons and "Other (type reply)". `/config` →
-**Questions (plan mode only)** turns them off, and Codex then carries on with its best judgement.
+⁴ Codex asks questions mostly in Plan mode, each with option buttons and "Other (type reply)". `/config` →
+**Questions** turns them off, and Codex then carries on with its best judgement.
 ⁵ For OAuth subscriptions in headless mode, Pi needs `provider = "openai-codex"` in `[pi]`.
 ⁶ `opencode run` auto-rejects any tool your OpenCode permission rules set to `ask` (it never auto-approves) and denies OpenCode's question and plan tools. Set rules to `allow` for tools you want run unattended.
 ⁷ OpenCode compacts long sessions itself, but `opencode run` doesn't report it, so Untether can't show it.

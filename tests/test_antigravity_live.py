@@ -1315,3 +1315,42 @@ async def test_1737_followup_is_not_written_to_a_dying_process(
 
     assert _stdin_lines(warm) == ["ONE"]
     assert resumed == ["TWO"]
+
+
+@pytest.mark.anyio
+async def test_1867_the_cards_cancel_button_works_while_the_answer_before_is_sent(
+    project: Path,  # noqa: F811
+    warm: Path,
+    fast: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_live_session_bridge import tap_in_the_gap
+
+    switch_on(monkeypatch, tmp_path)
+    monkeypatch.setattr(agy_live, "_live_settings", lambda: (60.0, 14400.0))
+    await tap_in_the_gap(_runner(), TOKEN, "ONE")
+
+
+@pytest.mark.anyio
+async def test_1867_a_second_tap_leaves_the_running_turn_alone(
+    project: Path,  # noqa: F811
+    warm: Path,
+    fast: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_live_session_bridge import double_tap_while_running
+
+    switch_on(monkeypatch, tmp_path)
+    monkeypatch.setattr(agy_live, "_live_settings", lambda: (60.0, 14400.0))
+    go = tmp_path / "go"
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_GO", str(go))
+    lines = (FIXTURES / "warm_two_turns.script").read_text().splitlines()
+    first_result = next(i for i, line in enumerate(lines) if '"event":"result"' in line)
+    lines.insert(first_result, "wait_go:")
+    script = tmp_path / "gated.script"
+    script.write_text("\n".join(lines))
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCRIPT", str(script))
+    await double_tap_while_running(_runner(), TOKEN, "ONE", release=go.touch)
+    assert _stdin_lines(warm)[1:] == []

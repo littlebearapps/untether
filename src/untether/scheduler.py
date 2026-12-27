@@ -70,7 +70,8 @@ class InjectCancel:
     ``inject_when_idle`` can hold a job for a whole turn. The job stays
     listed (cancellable from its queued card) until the injector calls
     :meth:`claim` immediately before writing it; ``cancel_queued`` refuses a
-    claimed job. Both are synchronous, so exactly one of them wins."""
+    claimed job (``cancelled`` then only drops it if the write fails). Both are
+    synchronous, so exactly one of them wins."""
 
     cancelled: bool = False
     claimed: bool = False
@@ -308,6 +309,12 @@ class ThreadScheduler:
         async with self._lock:
             return self._drop_listed((chat_id, progress_msg_id))
 
+    def drop_if_unwritten(self, chat_id: ChannelId, progress_msg_id: MessageId) -> None:
+        """#1867: the job being written is cancelled with its session; if the
+        write fails, it isn't put back to run."""
+        if (token := self._injecting.get((chat_id, progress_msg_id))) is not None:
+            token.cancelled = True
+
     def _drop_listed(
         self, progress_key: tuple[ChannelId, MessageId]
     ) -> ThreadJob | None:
@@ -436,9 +443,9 @@ class ThreadScheduler:
                 with anyio.CancelScope(shield=True):
                     async with self._lock:
                         self._injecting.pop(progress_key, None)
-                        if injected:
+                        if injected or token.cancelled:
                             self._queued_by_progress.pop(progress_key, None)
-                        elif not token.cancelled:
+                        else:
                             self._held.add(progress_key)
         if injected or not token.cancelled:
             return bool(injected)

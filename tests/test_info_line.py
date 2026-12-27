@@ -508,6 +508,33 @@ async def test_shown_routing_is_unchanged(
     assert any("unknown project" in c["message"].text for c in transport.send_calls)
 
 
+@pytest.mark.parametrize(
+    ("answer", "folder"),
+    [
+        ("ANSWER", "other"),
+        ("name: demo\ndir: dist", "other"),  # the answer's own line
+        ("🏷 dir: mine | gpt\n\nThat was the card.", "other"),  # a quoted card
+        ("ANSWER\n\n🏷 dir: mine | gpt", "mine"),  # sent with the line shown
+        ("ANSWER\n\n🏷 gpt · workspace\n💰 $0.10", "mine"),  # with no project
+    ],
+)
+@pytest.mark.parametrize("override", [None, SHOWN])
+async def test_1870_a_line_shown_again_does_not_lose_the_project(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    answer: str,
+    folder: str,
+    override: EngineOverrides | None,
+) -> None:
+    """The answer from ``other`` was sent while the 🏷 line was hidden."""
+    _footer(monkeypatch, show_info_line=override is None)
+    runner, _ = await _reply_to_answer(
+        tmp_path, f"{answer}\n\n{RESUME_LINE}", first="/other hi", chat=override
+    )
+    assert runner.folders == [tmp_path / "other", tmp_path / folder]
+    assert runner.calls[1][1] == ResumeToken(engine="codex", value="session-1")
+
+
 @pytest.mark.parametrize("shown", [True, False])
 async def test_1828_reply_to_a_part_that_quotes_a_whole_footer(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shown: bool

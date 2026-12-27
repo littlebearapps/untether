@@ -25,7 +25,12 @@ from ..context import (
     attended_context,
     unattended_trigger,
 )
-from ..directives import DirectiveError, has_context_line, strip_context_lines
+from ..directives import (
+    DirectiveError,
+    has_context_line,
+    shows_context_footer,
+    strip_context_lines,
+)
 from ..ids import RESERVED_CHAT_COMMANDS, RESERVED_COMMAND_IDS
 from ..interactive.questions import note_answer_tap
 from ..live_sessions import (
@@ -35,7 +40,7 @@ from ..live_sessions import (
     topic_filter,
 )
 from ..logging import get_logger
-from ..markdown import visible_controls
+from ..markdown import is_finished_message, visible_controls
 from ..model import EngineId, ResumeToken
 from ..progress import ProgressTracker
 from ..runners.run_options import EngineRunOptions, claude_tap_waits_for
@@ -4472,6 +4477,7 @@ async def run_main_loop(
                     thread_filter=thread_filter_for(msg),
                     queued_ahead=scheduler.has_unstarted,
                     received_at=msg.received_at,
+                    sender_id=msg.sender_id,
                 )
 
             async def run_prompt_from_upload(
@@ -4894,7 +4900,8 @@ async def run_main_loop(
                 """#243: with the 🏷 line hidden for the engine that wrote the
                 replied-to message (its resume line's, else the chat's), the
                 ``dir:`` line Untether recorded for that session, or "". None
-                when the line is shown, or there is nothing to replace."""
+                when the message has its own 🏷 line, or there is nothing to
+                replace. #1870: it may have been hidden only back then."""
                 from ..runner_bridge import _load_footer_settings
 
                 text = msg.reply_to_text or ""
@@ -4938,7 +4945,7 @@ async def run_main_loop(
                 shown = options.show_info_line if options is not None else None
                 if shown is None:
                     shown = _load_footer_settings().show_info_line
-                if shown:
+                if shown and shows_context_footer(text):
                     return None
                 line = cfg.runtime.format_context_line(ran_in)
                 return f"\N{LABEL} {line}" if line else ""
@@ -5282,6 +5289,7 @@ async def run_main_loop(
                         asking_session_is,
                         retire_answered_keyboard,
                     )
+                    from .approval_originator import answer_refusal
                     from .commands.ask_question import (
                         ANSWERS_NOT_SENT,
                         send_next_ask_question_message,
@@ -5296,46 +5304,6 @@ async def run_main_loop(
                         # handled meanwhile. What the answer changes is done
                         # before, so nothing later can overtake it.
                         tg.start_soon(_reply_about, reply, chat_id, text, asks)
-
-                    async def _ask_answer_refused(ask_request_id: str) -> bool:
-                        # #1133: with approver_user_ids set, only approvers.
-                        if (
-                            cfg.approver_user_ids
-                            and msg.sender_id not in cfg.approver_user_ids
-                        ):
-                            from .approval_originator import NOT_APPROVER_TEXT
-
-                            logger.warning(
-                                "ask_user_question.not_approver",
-                                chat_id=msg.chat_id,
-                                request_id=ask_request_id,
-                                sender_id=msg.sender_id,
-                            )
-                            say(NOT_APPROVER_TEXT)
-                            return True
-                        # #388: with approval_originator_only on, only the
-                        # user who started the run may answer its question.
-                        if not cfg.approval_originator_only:
-                            return False
-                        from .approval_originator import (
-                            NOT_ORIGINATOR_TEXT,
-                            request_originator_mismatch,
-                        )
-
-                        originator = request_originator_mismatch(
-                            ask_request_id, msg.sender_id
-                        )
-                        if originator is None:
-                            return False
-                        logger.warning(
-                            "ask_user_question.not_originator",
-                            chat_id=msg.chat_id,
-                            request_id=ask_request_id,
-                            sender_id=msg.sender_id,
-                            originator_id=originator,
-                        )
-                        say(NOT_ORIGINATOR_TEXT)
-                        return True
 
                     # #1274: only a question raised in this message's topic.
                     ask_thread_filter = thread_filter_for(msg)
@@ -5391,6 +5359,11 @@ async def run_main_loop(
                         else None
                     )
                     same_question = False
+                    if ask_request_filter is None and is_finished_message(replied_text):
+                        # #1868: with resume lines hidden nothing says whose
+                        # answer this is, but it asks nothing: a new prompt.
+                        ask_open = []
+                        about = replied_ask = None
                     if (
                         about is not None
                         and about.question is None
@@ -5443,7 +5416,14 @@ async def run_main_loop(
                     # After a tap on Other, whatever is typed is the answer.
                     typing = flow is not None and awaits_text_from(flow, msg.sender_id)
                     if ask_req_id is not None and (typing or not starts_new_run):
-                        if await _ask_answer_refused(ask_req_id):
+                        refusal = answer_refusal(
+                            cfg,
+                            ask_req_id,
+                            chat_id=msg.chat_id,
+                            sender_id=msg.sender_id,
+                        )
+                        if refusal is not None:
+                            say(refusal)
                             return
                         if same_question and not typing:
                             say(_SAME_QUESTION_TEXT)
@@ -5516,32 +5496,59 @@ async def run_main_loop(
                         answered = None
                         if len(ask_open) > 1:
                             answered = _question_name(open_question_text(ask_req_id))
-                        if flow is not None and (typing or len(flow.questions) > 1):
-                            success = await take_typed_answer(
-                                flow, text, at=msg.received_at
-                            )
-                            if success is None:
-                                tg.start_soon(
-                                    partial(
-                                        send_next_ask_question_message,
-                                        cfg.exec_cfg.transport,
-                                        chat_id=chat_id,
-                                        user_msg_id=msg.message_id,
-                                        thread_id=msg.thread_id,
-                                        flow=flow,
+                        # #1850: an answer the turn can't take any more is never
+                        # passed on as a prompt: the chat may be on another run.
+                        if flow is not None and (
+                            typing or flow.steer_uuid or len(flow.questions) > 1
+                        ):
+
+                            async def answer_flow(flow: Any) -> None:
+                                try:
+                                    success = await take_typed_answer(
+                                        flow,
+                                        text,
+                                        at=msg.received_at,
+                                        reply_to=MessageRef(
+                                            channel_id=chat_id,
+                                            message_id=msg.message_id,
+                                            thread_id=msg.thread_id,
+                                        ),
                                     )
-                                )
+                                except Exception:  # a bare task: it would end the loop
+                                    logger.exception("ask_user_question.answer_failed")
+                                    success = False
+                                if success is None:
+                                    tg.start_soon(
+                                        partial(
+                                            send_next_ask_question_message,
+                                            cfg.exec_cfg.transport,
+                                            chat_id=chat_id,
+                                            user_msg_id=msg.message_id,
+                                            thread_id=msg.thread_id,
+                                            flow=flow,
+                                        )
+                                    )
+                                else:
+                                    say(
+                                        _format_answered_echo(
+                                            text, secret=secret, question=answered
+                                        )
+                                        if success
+                                        else SECRET_NOT_SENT
+                                        if secret
+                                        else ANSWERS_NOT_SENT,
+                                        asks=asked_here,
+                                    )
+
+                            if flow.steer_uuid:
+                                # #1850: Codex confirms a steer, which can take
+                                # seconds: not on the update loop. The checkpoint
+                                # lets the task record the answer and close the
+                                # question before the next message is looked at.
+                                tg.start_soon(answer_flow, flow)
+                                await anyio.lowlevel.checkpoint()
                             else:
-                                say(
-                                    _format_answered_echo(
-                                        text, secret=secret, question=answered
-                                    )
-                                    if success
-                                    else SECRET_NOT_SENT
-                                    if secret
-                                    else ANSWERS_NOT_SENT,
-                                    asks=asked_here,
-                                )
+                                await answer_flow(flow)
                             return
                         logger.info(
                             "ask_user_question.answering",

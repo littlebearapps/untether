@@ -17,11 +17,15 @@ runner records against each pending request (``control_request_originator``).
 from __future__ import annotations
 
 from collections import OrderedDict
+from typing import TYPE_CHECKING
 
 from ..interactive.buttons import APPROVAL_COMMAND_IDS
 from ..interactive.questions import ask_flow_for_callback
 from ..interactive.registry import control_request_originator
 from ..logging import get_logger
+
+if TYPE_CHECKING:
+    from .bridge import TelegramBridgeConfig
 
 logger = get_logger(__name__)
 
@@ -29,6 +33,7 @@ __all__ = [
     "APPROVER_COMMAND_IDS",
     "NOT_APPROVER_TEXT",
     "NOT_ORIGINATOR_TEXT",
+    "answer_refusal",
     "callback_originator_mismatch",
     "message_sender",
     "note_message_sender",
@@ -71,6 +76,37 @@ def request_originator_mismatch(request_id: str, sender_id: int | None) -> int |
     if originator is None or originator == sender_id:
         return None
     return originator
+
+
+def answer_refusal(
+    cfg: TelegramBridgeConfig, request_id: str, *, chat_id: int, sender_id: int | None
+) -> str | None:
+    """What to tell *sender_id* when their message may not answer *request_id*,
+    else None: typed text, or a steer that would be the answer (#1850)."""
+    if cfg.approver_user_ids and sender_id not in cfg.approver_user_ids:
+        # #1133: with approver_user_ids set, only approvers.
+        logger.warning(
+            "ask_user_question.not_approver",
+            chat_id=chat_id,
+            request_id=request_id,
+            sender_id=sender_id,
+        )
+        return NOT_APPROVER_TEXT
+    # #388: with approval_originator_only on, only the user who started the
+    # run may answer its question.
+    if not cfg.approval_originator_only:
+        return None
+    originator = request_originator_mismatch(request_id, sender_id)
+    if originator is None:
+        return None
+    logger.warning(
+        "ask_user_question.not_originator",
+        chat_id=chat_id,
+        request_id=request_id,
+        sender_id=sender_id,
+        originator_id=originator,
+    )
+    return NOT_ORIGINATOR_TEXT
 
 
 def callback_originator_mismatch(

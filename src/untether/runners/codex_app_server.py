@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -605,6 +606,61 @@ def git_repo_root(cwd: Path) -> str | None:
     return None
 
 
+def _git_metadata(path: Path) -> str | None:
+    """A small file of git's own: a real one, or None."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 64 * 1024:
+        return None
+    return os.fsdecode(path.read_bytes().strip()) or None
+
+
+def _gitdir_target(dot_git: Path) -> Path | None:
+    text = _git_metadata(dot_git)
+    target = text.removeprefix("gitdir:").strip() if text else ""
+    if not target or not (text or "").startswith("gitdir:"):
+        return None
+    return dot_git.parent / target
+
+
+def linked_worktree_root(cwd: Path) -> str | None:
+    """The main checkout Codex takes a linked worktree's trust from, with its
+    checks (codex-cli 0.179.0 ``trust.rs``): the worktree's git dir is a real
+    one under ``<common>/worktrees``, points back at this checkout, and the
+    main checkout owns the common dir. Exec only (#1866): there a fresh branch
+    run gets that trust from Codex itself; app-server fails closed (#1413)."""
+    base = cwd if cwd.is_dir() else cwd.parent
+    try:
+        for checkout in (base, *base.parents):
+            dot_git = checkout / ".git"
+            if dot_git.is_file() or (dot_git / "HEAD").exists():
+                break
+        else:
+            return None
+        git_dir = _gitdir_target(dot_git)
+        if git_dir is None or git_dir.is_symlink() or not git_dir.is_dir():
+            return None
+        real = git_dir.resolve(strict=True)
+        back, link = _git_metadata(real / "gitdir"), _git_metadata(real / "commondir")
+        if real.parent.name != "worktrees" or back is None or link is None:
+            return None
+        common = real.parent.parent
+        registered = real / back
+        main_root = git_dir.parent.parent.parent
+        main_git: Path | None = main_root / ".git"
+        if main_git is not None and not main_git.is_dir():
+            main_git = _gitdir_target(main_git)
+        if (
+            registered.name != ".git"
+            or registered.parent.resolve(strict=True) != checkout.resolve(strict=True)
+            or (real / link).resolve(strict=True) != common
+            or main_git is None
+            or main_git.resolve(strict=True) != common
+        ):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return str(main_root)
+
+
 @dataclass(frozen=True, slots=True)
 class Tier:
     """One Codex permission tier (#421) as ``thread/start`` fields.
@@ -748,6 +804,8 @@ class AppServerRunState(CodexRunState):
     # not yet seen as a userMessage (by its clientUserMessageId).
     steer_waits: dict[int, _SteerWait] = field(default_factory=dict)
     steer_texts: dict[str, str] = field(default_factory=dict)
+    # #1876: the ``not_run`` notice for steers the turn that ended never read.
+    unread_steers: dict[str, list[str]] | None = None
     # #1412 item 1: thread/status/changed activeFlags per thread (sub-agent
     # threads too), set while ``active``.
     waiting: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -804,9 +862,9 @@ class AppServerRunState(CodexRunState):
     experimental: bool = False
     reset: bool = False
     plan_text: str | None = None
-    # #1688: this turn's ``request_user_input_async`` message (its text and
-    # questions); the answer comes back as the next user message.
-    async_question: cas.AgentMessageItem | None = None
+    # #1688: this turn's ``request_user_input_async`` messages (text and
+    # questions) Codex hasn't read an answer to; the answer is a user message.
+    async_questions: list[cas.AgentMessageItem] = field(default_factory=list)
     # The chat's effort at spawn (a live follow-up has no run options).
     effort: str | None = None
     # 965-2 plan card: ``plan-auto`` approves by itself; ``approved_plan`` =
@@ -1209,6 +1267,9 @@ class CodexAppServerRunner(CodexRunner):
                             finally:
                                 state.held_since = None
                     state.inbound = None
+                    if state.unread_steers is not None:
+                        unread, state.unread_steers = state.unread_steers, None
+                        await _notify(state, "not_run", unread)
                     while state.outbox and (
                         state.live_mode or not stream.did_emit_completed
                     ):
@@ -1772,6 +1833,30 @@ class CodexAppServerRunner(CodexRunner):
             logger.warning("codex.app_server.question_unreadable")
             state.outbox.append(("reply", msg.id, {"answers": {}}))  # type: ignore[arg-type]
             return []
+        return [self._ask_card(state, cards, msg.id, msg.method, questions, ids)]
+
+    def _async_question_rows(
+        self, item: cas.AgentMessageItem, state: AppServerRunState
+    ) -> list[UntetherEvent]:
+        """#1850: Codex can wait for the answer inside the turn, so the question
+        gets its card now. Nobody to ask (cron/webhook, Ask mode off): the
+        final has the text, as before."""
+        cards, questions = state.cards, approvals.async_questions(item)
+        if cards is None or state.ask_questions is False or not questions:
+            return []
+        ids = {q["question"]: q["question"] for q in questions}
+        method = approvals.ASYNC_QUESTION
+        return [self._ask_card(state, cards, item.id, method, questions, ids)]
+
+    @staticmethod
+    def _ask_card(
+        state: AppServerRunState,
+        cards: approvals.CodexApprovals,
+        rpc_id: int | str,
+        method: str,
+        questions: list[dict[str, Any]],
+        ids: dict[str, str],
+    ) -> UntetherEvent:
         request_id = approvals.new_request_id()
         action_id = f"codex.question.{request_id}"
         channel = get_run_channel_id() or 0
@@ -1784,45 +1869,50 @@ class CodexAppServerRunner(CodexRunner):
             kind="ask",
         )
         flow = AskQuestionState(
-            request_id=request_id, channel_id=channel, questions=questions
+            request_id=request_id,
+            channel_id=channel,
+            questions=questions,
+            steer_uuid=str(uuid.uuid4())
+            if method == approvals.ASYNC_QUESTION
+            else None,
         )
         _ASK_QUESTION_FLOWS[request_id] = flow
         _PENDING_ASK_REQUESTS[request_id] = (channel, questions[0]["question"])
-        secret = any(q["secret"] for q in questions)
+        secret = any(q.get("secret") for q in questions)
         cards.pending[request_id] = approvals.Pending(
-            rpc_id=msg.id,
-            method=msg.method,
+            rpc_id=rpc_id,
+            method=method,
             action_id=action_id,
             label="question",
             decisions={},
             turn_id=state.turn_id,
             ids=ids,
             secret=secret,
+            answer_uuid=flow.steer_uuid or "",
         )
-        cards.by_rpc[msg.id] = request_id
+        cards.by_rpc[rpc_id] = request_id
         logger.info(
             "codex.app_server.question",
             request_id=request_id,
+            method=method,
             questions=len(questions),
             options=[len(q["options"]) + len(q["more"]) for q in questions],
             secret=secret,
         )
-        return [
-            state.factory.action_started(
-                action_id=action_id,
-                kind="warning",
-                title=format_question_message(flow),
-                detail={
-                    "request_id": request_id,
-                    "tool_name": "ask_question",
-                    "ask_question": questions[0]["question"],
-                    "ask_flow": True,
-                    "literal_title": True,
-                    "line_breaks": True,
-                    "inline_keyboard": {"buttons": get_question_option_buttons(flow)},
-                },
-            )
-        ]
+        return state.factory.action_started(
+            action_id=action_id,
+            kind="warning",
+            title=format_question_message(flow),
+            detail={
+                "request_id": request_id,
+                "tool_name": "ask_question",
+                "ask_question": questions[0]["question"],
+                "ask_flow": True,
+                "literal_title": True,
+                "line_breaks": True,
+                "inline_keyboard": {"buttons": get_question_option_buttons(flow)},
+            },
+        )
 
     def _on_request_resolved(
         self, params: cas.ServerRequestResolvedParams, state: AppServerRunState
@@ -1844,7 +1934,7 @@ class CodexAppServerRunner(CodexRunner):
             None,
             state.interrupted_turn,
         )
-        if pending.method == approvals.USER_INPUT:
+        if pending.method in approvals.QUESTIONS:
             if pending.answer is None:
                 withdraw(request_id)
                 logger.info(
@@ -1856,6 +1946,8 @@ class CodexAppServerRunner(CodexRunner):
                     approvals.QUESTION_CANCELLED
                     if cancelled
                     else approvals.QUESTION_WITHDRAWN
+                    if pending.method == approvals.USER_INPUT
+                    else approvals.QUESTION_LEFT_OPEN
                 )
                 ok = False
             else:
@@ -1873,7 +1965,15 @@ class CodexAppServerRunner(CodexRunner):
                 kind="warning",
                 title=title,
                 ok=ok,
-                detail={"request_id": request_id},
+                detail={
+                    "request_id": request_id,
+                    # Read: the bridge owes no "send it again" (#1876).
+                    **(
+                        {"absorbed_command_uuid": pending.steer_uuid}
+                        if pending.answer is not None and pending.steer_uuid
+                        else {}
+                    ),
+                },
             )
         if pending.answer is None:
             withdraw(request_id)
@@ -1912,6 +2012,8 @@ class CodexAppServerRunner(CodexRunner):
         rows = []
         for rid in ending:
             pending = cards.pending.pop(rid)
+            if pending.method == approvals.ASYNC_QUESTION:
+                pending.answer = None  # #1850: Codex never read it (no echo)
             cards.by_rpc.pop(pending.rpc_id, None)
             rows.append(self._close_card(state, rid, pending))
         return rows
@@ -2003,10 +2105,12 @@ class CodexAppServerRunner(CodexRunner):
                 return []
             self._note_moderation(item, state)
             if item.delivery == "async" and item.questions:
+                if any(q.id == item.id for q in state.async_questions):
+                    return []
                 # #1688: a later final_answer must not hide the question
                 # (``_answer`` keeps it; ``_plan_outcome`` adds its card).
-                state.async_question = item
-                return []
+                state.async_questions.append(item)
+                return self._async_question_rows(item, state)
             state.turn_agent_messages.append(
                 _AgentMessageSummary(text=item.text, phase=item.phase)
             )
@@ -2145,11 +2249,12 @@ class CodexAppServerRunner(CodexRunner):
     def _answer(state: AppServerRunState) -> str:
         messages = state.turn_agent_messages
         selected = _select_final_answer(messages)
-        question = state.async_question.text.strip() if state.async_question else ""
-        if question and question not in (selected or ""):
+        for item in reversed(state.async_questions):
             # #1688: Codex's own text for its async question (title and
             # "- option" lines), before whatever it said next.
-            selected = f"{question}\n\n{selected}" if selected else question
+            question = item.text.strip()
+            if question and question not in (selected or ""):
+                selected = f"{question}\n\n{selected}" if selected else question
         if selected is None and state.plan_text:
             return state.plan_text  # #965: a plan turn has no agent message
         if selected is None and messages:
@@ -2306,25 +2411,20 @@ class CodexAppServerRunner(CodexRunner):
             get_run_thread_id,
         )
 
-        item = state.async_question
         if (
-            item is None
+            not state.async_questions
             or not state.thread_id
             or state.unattended is not None
             or state.ask_questions is False
         ):
             return None
-        questions = item.questions or []
-        first = questions[0] if len(questions) == 1 else None
-        title = first.get("title") if isinstance(first, dict) else None
-        raw = first.get("options") if isinstance(first, dict) else None
-        offered = [
-            o.strip()
-            for o in (raw if isinstance(raw, list) else [])
-            if isinstance(o, str) and o.strip()
+        questions = [
+            q for item in state.async_questions for q in approvals.async_questions(item)
         ]
+        first = questions[0] if len(questions) == 1 else {"options": [], "more": []}
+        offered = [*(o["label"] for o in first["options"]), *first["more"]]
         options = offered[: antigravity_plan.QUESTION_MAX_OPTIONS]
-        if not isinstance(title, str) or not title.strip() or not options:
+        if not options:
             logger.info(
                 "codex.app_server.async_question",
                 questions=len(questions),
@@ -2335,7 +2435,7 @@ class CodexAppServerRunner(CodexRunner):
         pending = antigravity_plan.register(
             engine=ENGINE,
             conversation_id=state.thread_id,
-            name=" ".join(title.split()),
+            name=" ".join(first["question"].split()),
             channel_id=get_run_channel_id(),
             thread_id=get_run_thread_id(),
             context=get_run_context(),
@@ -2840,7 +2940,7 @@ class CodexAppServerRunner(CodexRunner):
         state.turn_open = True
         state.turn_agent_messages.clear()
         state.plan_text = None
-        state.async_question = None
+        state.async_questions.clear()
         state.card_stop = False
         if not (state.live_mode and state.completed_turns):
             return []
@@ -2931,9 +3031,8 @@ class CodexAppServerRunner(CodexRunner):
             )
         return []
 
-    @staticmethod
     def _steer_received(
-        item: dict[str, Any], *, state: AppServerRunState
+        self, item: dict[str, Any], *, state: AppServerRunState
     ) -> list[UntetherEvent]:
         """#964: Codex echoes a steer as a ``userMessage`` whose ``clientId``
         is the steer's ``clientUserMessageId`` (P-S1). The row's
@@ -2950,12 +3049,37 @@ class CodexAppServerRunner(CodexRunner):
             thread_id=state.thread_id,
             command_uuid=command_uuid,
         )
+        closed, from_card = self._question_answered(state, command_uuid)
+        if from_card:
+            return closed
         state.note_seq += 1
-        return state.factory.steer_received(
+        return closed + state.factory.steer_received(
             action_id=f"codex.steer.{state.note_seq}",
             text=text,
             command_uuid=command_uuid,
         )
+
+    def _question_answered(
+        self, state: AppServerRunState, steer_uuid: str
+    ) -> tuple[list[UntetherEvent], bool]:
+        """#1850: Codex has read the steer that answers an async question, so
+        its card closes and the final doesn't ask again. Also whether the
+        answer came from the card (no ``↪️ steer received`` row then)."""
+        cards = state.cards
+        for request_id, pending in cards.pending.items() if cards else ():
+            if pending.steer_uuid != steer_uuid:
+                continue
+            from_card = pending.answer is not None
+            if not from_card:
+                withdraw(request_id)  # ``/steer <answer>``
+                pending.answer = "answered"
+            del cards.pending[request_id]
+            cards.by_rpc.pop(pending.rpc_id, None)
+            state.async_questions = [
+                q for q in state.async_questions if q.id != pending.rpc_id
+            ]
+            return [self._close_card(state, request_id, pending)], from_card
+        return [], False
 
     @staticmethod
     def _on_thread_settings(params: Any, state: AppServerRunState) -> None:
@@ -3098,6 +3222,7 @@ class CodexAppServerRunner(CodexRunner):
             logger.info("codex.app_server.stale_turn_completed", turn_id=turn.id)
             return []
         state.saw_result = True  # sub-agent turns are filtered out upstream
+        self._note_unread_steers(turn, state)
         cards = self._retire_cards(state, turn.id)  # #963: none keep buttons
         state.live_wakeups.clear()
         if state.live_mode and state.completed_turns:
@@ -3148,6 +3273,35 @@ class CodexAppServerRunner(CodexRunner):
             # #1196: a deliberate stop, so the card gets no "send again" fallback.
             usage = {**(usage or {}), "user_stopped": True}
         return [*rows, self._error(state, resume, error, usage)]
+
+    @staticmethod
+    def _note_unread_steers(turn: cas.Turn, state: AppServerRunState) -> None:
+        """#1876: steers Codex took but hadn't read (no echo) when the turn
+        stopped: it drops them, so the bridge says so now, not when the session
+        closes. An answer to a question also when the turn completed: its final
+        asks again."""
+        if state.interrupted_turn == turn.id:
+            return  # /cancel, /new, time limit: the session's end says it
+        undecided = {w.command_uuid for w in state.steer_waits.values()}
+        # steer id -> whether it came from the question's card
+        answers = {
+            p.steer_uuid: p.answer is not None
+            for p in (state.cards.pending.values() if state.cards else ())
+            if p.method == approvals.ASYNC_QUESTION
+        }
+        unread = [
+            u
+            for u in state.steer_texts
+            if u not in undecided and (u in answers or turn.status != "completed")
+        ]
+        if not unread:
+            return
+        for command_uuid in unread:
+            del state.steer_texts[command_uuid]
+        state.unread_steers = {
+            "command_uuids": unread,
+            "answers": [u for u in unread if answers.get(u)],
+        }
 
     def _later_turn_completed(
         self, turn: cas.Turn, state: AppServerRunState
@@ -3277,6 +3431,7 @@ class _CodexSteer:
             # window while this waited for the writer stops it (#775).
             return not (state.closing or state.steer_closed)
 
+        approvals.note_question_steer(state.cards, command_uuid)
         params = {
             "threadId": session_id,
             "expectedTurnId": state.turn_id,

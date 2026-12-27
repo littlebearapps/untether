@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import tomllib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -932,3 +933,97 @@ def format_usage_footer(
         parts = " | ".join(_window_text(w, now) for w in bucket.windows)
         lines.append(f"{icon} {prefix}{parts}")
     return lines
+
+
+# --- #1866: what a resumed exec run may do in its folder ----------------------
+
+
+def _profile_sandbox(name: str) -> str | None:
+    """``sandbox_mode`` of ``--profile <name>``: ``config/read`` has no profile."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        config = tomllib.loads((home / f"{name}.config.toml").read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return _str(config.get("sandbox_mode"))
+
+
+def _set_by_user_file(result: Any) -> bool:
+    """``config/read`` took ``sandbox_mode`` from the user's config.toml."""
+    try:
+        return result["origins"]["sandbox_mode"]["name"]["type"] == "user"
+    except (KeyError, TypeError):
+        return False
+
+
+async def _folder_problem(runner: CodexRunner, cwd: str) -> str | None:
+    from .codex import extra_arg_values
+    from .codex_app_server import (
+        _WRITABLE_SANDBOX_MODES,
+        git_repo_root,
+        linked_worktree_root,
+        selected_project_entry,
+    )
+
+    flags = extra_arg_values(runner.extra_args, "--sandbox")
+    if flags:
+        return None if flags[-1] in _WRITABLE_SANDBOX_MODES else "configured"
+    _, results = await app_server_read(
+        runner, [("config/read", {"includeLayers": False, "cwd": cwd})]
+    )
+    result = results.get("config/read")
+    config = result.get("config") if isinstance(result, dict) else None
+    if not isinstance(config, dict):
+        return "unreadable"
+    projects = config.get("projects")
+    if projects is not None and not isinstance(projects, dict):
+        return "unreadable"
+    sandbox = config.get("sandbox_mode")
+    if sandbox is None or _set_by_user_file(result):
+        # A profile beats the user's file, not the project's or `-c`.
+        for name in extra_arg_values(runner.extra_args, "--profile"):
+            sandbox = _profile_sandbox(name) or sandbox
+    if sandbox is not None:
+        return None if sandbox in _WRITABLE_SANDBOX_MODES else "configured"
+    root = git_repo_root(Path(cwd)) or linked_worktree_root(Path(cwd))
+    entry = selected_project_entry(projects, cwd, root)
+    level = entry.get("trust_level") if isinstance(entry, dict) else None
+    return None if level == "trusted" else "untrusted"
+
+
+async def _folder_check(runner: CodexRunner, cwd: str) -> str | None:
+    task = asyncio.get_running_loop().create_task(_folder_problem(runner, cwd))
+    _WARM_TASKS.add(task)
+    task.add_done_callback(_WARM_TASKS.discard)
+    done, _ = await asyncio.wait({task}, timeout=RESUME_READ_WAIT_S)
+    if not done:
+        return "timeout"
+    try:
+        return task.result()
+    except CodexReadError as exc:
+        return exc.kind
+    except Exception as exc:  # noqa: BLE001 — unknown trust: read-only
+        logger.warning("codex.reads.trust_failed", error=type(exc).__name__)
+        return "error"
+
+
+# An answer, or one that a second try can't change.
+_FOLDER_SETTLED = frozenset({None, "untrusted", "configured", "unsupported"})
+
+
+async def folder_problem(runner: CodexRunner, cwd: str) -> str | None:
+    """Why a resumed exec run must be read-only in *cwd*: a session keeps the
+    sandbox it started with, so one from a trusted project could otherwise write
+    where Codex trusts nothing. ``untrusted``, ``configured`` (the user's own
+    read-only ``sandbox_mode``) or the kind of a failed read (fail closed);
+    None = as Codex decides. *cwd* is the resolved folder that ``--cd`` names: a
+    link in a trusted repo can point out of it. A fresh ``config/read`` each
+    time (0.4 s on codex-cli 0.179.0). Read-only is for good, so a failed read
+    is tried once more: at most twice ``RESUME_READ_WAIT_S``."""
+    problem = await _folder_check(runner, cwd)
+    if problem not in _FOLDER_SETTLED:
+        logger.info("codex.exec.folder_check_retry", cwd=cwd, reason=problem)
+        problem = await _folder_check(runner, cwd)
+    if problem is not None:
+        logger.info("codex.exec.resume_read_only", cwd=cwd, reason=problem)
+    return problem

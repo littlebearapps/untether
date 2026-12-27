@@ -105,7 +105,7 @@ When Claude Code calls `AskUserQuestion`, Untether renders the question with int
 
 A plain message always counts as the answer while a question is open. These don't, and run as a new prompt instead ([#1827](https://github.com/littlebearapps/untether/issues/1827)):
 
-- `/steer <text>` and `/queue <text>`: queued until the question is answered
+- `/steer <text>` and `/queue <text>`: queued until the question is answered. With Codex waiting for an answer, `/steer <answer>` goes straight in and answers it, if you're allowed to answer ([#1850](https://github.com/littlebearapps/untether/issues/1850))
 - a message that starts with a directive, such as `/codex fix the tests` or `@feature/x fix the tests`
 - a reply to a message from another conversation (with `show_resume_line = false`, only while that conversation is still running)
 
@@ -117,7 +117,7 @@ Toggle ask mode on or off via `/config` → Ask mode. When off, questions are au
 
 **Antigravity** asks through its own `ask_question` tool, and you get the same card: option buttons, **Other (type reply)**, or a text reply. This needs [Untether's agy plugin](antigravity.md#telegram-questions-and-steer) on the host; without it agy skips the question and carries on with its own default. agy shows your answer to the model and the progress row becomes `❓ answered: …`. If nobody answers within 15 minutes, agy is told to use its best judgement and say what it assumed (`⏱️ No answer — agy carried on`). Cron and webhook runs never show the card.
 
-**Codex** asks only in [Plan first](#codex-plan-first), on the app-server transport ([#965](https://github.com/littlebearapps/untether/issues/965)). You get the same card: option buttons, **Other (type reply)**, or a text reply, for up to three questions. The toggle is `/config` → **Questions (plan mode only)**; when it's off, and in cron and webhook runs, Codex gets no answer and carries on with its best judgement. If Codex marks a question as secret, Untether never repeats your typed answer, shows it in the progress message or logs it; your own message stays in the chat, so delete it yourself if you need to. If a secret answer can't be delivered, don't send it again as a normal message, because it would go to the agent as an ordinary prompt: Codex has to ask again.
+**Codex** asks on the app-server transport, mostly in [Plan first](#codex-plan-first) ([#965](https://github.com/littlebearapps/untether/issues/965)). You get the same card: option buttons, **Other (type reply)**, or a text reply. Recent versions can ask in any mode, and your answer then goes into the run while it waits; if Codex doesn't wait, the question is in its answer ([#1850](https://github.com/littlebearapps/untether/issues/1850)). The toggle is `/config` → **Questions**; when it's off, and in cron and webhook runs, Codex gets no answer and carries on with its best judgement. If Codex marks a question as secret, Untether never repeats your typed answer, shows it in the progress message or logs it; your own message stays in the chat, so delete it yourself if you need to. If a secret answer can't be delivered, don't send it again as a normal message, because it would go to the agent as an ordinary prompt: Codex has to ask again.
 
 <img src="../assets/screenshots/ask-text-reply-howto.jpg" alt="AskUserQuestion with option buttons and &quot;Other (type reply)&quot;" width="360" loading="lazy" />
 

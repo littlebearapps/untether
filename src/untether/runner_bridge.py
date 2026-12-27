@@ -3092,6 +3092,9 @@ class RunningTask:
     # #1732: set by /new (after a /cancel too): nothing may run on in its live
     # session, not even a turn that opens while the close is finishing.
     reset: anyio.Event = field(default_factory=anyio.Event)
+    # #1867: follow-ups cancelled from their own card before their turn opened
+    # (card -> the message it answers): the run's end marks the card cancelled.
+    cancelled_followups: dict[MessageRef, MessageRef] = field(default_factory=dict)
 
 
 RunningTasks = dict[MessageRef, RunningTask]
@@ -7574,6 +7577,43 @@ def pop_followup_anchor(
     return None if entry is None else (entry[1], entry[2])
 
 
+def task_behind_card(
+    running_tasks: RunningTasks, card: MessageRef
+) -> RunningTask | None:
+    """The run that a cancel on *card* stops, and nothing else with it.
+
+    #1867: also for a follow-up written into a live session whose turn isn't
+    open here yet: its events wait until the answer before it has been sent.
+    Only while the engine's own state says that it is the session's next turn;
+    a follow-up still waiting to be written, or one the engine gave up on, has
+    an anchor too, and a cancel would hit another turn."""
+    if (task := running_tasks.get(card)) is not None:
+        return task
+    newest_first = [*running_tasks.values()][::-1]  # an older one may be closing
+    for task in newest_first:
+        if card in task.cancelled_followups:
+            return task  # a second tap
+    for command_uuid, (session_id, _reply_to, shown) in _FOLLOWUP_ANCHORS.items():
+        if shown != card:
+            continue
+        for task in newest_first:
+            if task.resume is None or task.resume.value != session_id:
+                continue
+            live = live_backend(task.resume.engine)
+            if live is not None and live.followup_next(session_id, command_uuid):
+                return task
+            return None
+    return None
+
+
+def note_card_cancelled(task: RunningTask, card: MessageRef) -> None:
+    """*task* is cancelled from *card*: if that is a follow-up's whose turn
+    isn't open yet, the run's end closes it."""
+    for _session_id, reply_to, shown in _FOLLOWUP_ANCHORS.values():
+        if shown == card:
+            task.cancelled_followups[card] = reply_to
+
+
 def _consume_absorbed_anchor(evt: UntetherEvent) -> None:
     """#775: a steered/injected line the CLI folded into an already-running
     turn never opens a turn of its own — drop its anchor so the run-end sweep
@@ -10019,6 +10059,12 @@ async def handle_message(
                 code=str(unattended.get("trigger") or "") or None,  # #1638
             )
 
+        # #1551, #1880: why the Codex session can't write, and /new.
+        for note in (completed.usage or {}).get("session_notes") or ():
+            final_rendered = _insert_footer_line(
+                final_rendered, "\n" + note.replace("`", "")
+            )
+
         if (completed.usage or {}).get("project_config_untrusted") is True:
             final_rendered = _insert_footer_line(
                 final_rendered, _UNTRUSTED_PROJECT_FOOTER
@@ -10381,7 +10427,11 @@ async def handle_message(
         if kind == "not_run":
             # Per turn, the first one included (no #887 gate: it isn't a
             # session notice).
-            await _on_steers_not_run(payload)
+            # Off the reader's task: a busy outbox holds a send for seconds.
+            if (tg := turn_task_group["tg"]) is not None:
+                tg.start_soon(_on_steers_not_run, payload)
+            else:
+                await _on_steers_not_run(payload)
             return
         if not live_notices["all"] and payload.get("reason") != "abs_cap":
             return  # #887: before the first result only the time limit speaks
@@ -10629,6 +10679,7 @@ async def handle_message(
             and running_tasks is not None
         ):
             running_tasks[ctx.progress_ref] = running_task
+            running_task.cancelled_followups.pop(ctx.progress_ref, None)
 
     async def _create_turn_progress(ctx: _TurnCtx) -> None:
         st = await send_initial_progress(
@@ -10825,6 +10876,27 @@ async def handle_message(
     async def _resolve_unrun_followups() -> None:
         """Follow-ups written into the live session whose turn never started
         (the session ended first) must not sit on "⏳ queued" forever."""
+        if running_task is not None:
+            # First, also one whose write has failed and has no anchor any more.
+            for card, reply_to in [*running_task.cancelled_followups.items()]:
+                for uuid, entry in [*_FOLLOWUP_ANCHORS.items()]:
+                    if entry[2] == card:
+                        del _FOLLOWUP_ANCHORS[uuid]
+                try:
+                    await _deliver_turn_cancelled(
+                        _TurnCtx(
+                            turn=0,
+                            reason="followup",
+                            tracker=_new_turn_tracker(),
+                            reply_to=reply_to,
+                            started_at=clock(),
+                            notify=False,
+                            header=None,
+                            progress_ref=card,
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug("live_followup.cancel_failed", exc_info=True)
         sid = progress_tracker.resume or getattr(
             getattr(edits, "stream", None), "found_session", None
         )
@@ -10884,9 +10956,11 @@ async def handle_message(
 
     async def _on_steers_not_run(payload: dict[str, Any]) -> None:
         """#977: a warm Antigravity turn ended with steers its gate never
-        delivered. They won't run in a later turn, so say so now rather
-        than when the whole process ends."""
+        delivered; #1876: a Codex turn stopped with steers it hadn't read.
+        They won't run in a later turn, so say so now rather than when the
+        whole process ends."""
         sid = progress_tracker.resume
+        answers = payload.get("answers", ())
         for command_uuid in payload.get("command_uuids", []):
             anchor = pop_followup_anchor(command_uuid)
             if anchor is None or sid is None:
@@ -10897,7 +10971,11 @@ async def handle_message(
                 reply_to,
                 placeholder,
                 "\N{WARNING SIGN} Antigravity finished its turn before this "
-                "message reached it — please send it again.",
+                "message reached it — please send it again."
+                if runner.engine == "antigravity"
+                else "\N{WARNING SIGN} Codex stopped before it read "
+                + ("your answer" if command_uuid in answers else "this message")
+                + " — please send it again.",
             )
 
     def _refresh_presenter() -> None:
