@@ -511,6 +511,52 @@ async def test_1889_no_approval_outlives_its_run(
 
 
 @pytest.mark.parametrize("engine", ["codex", "antigravity"])
+@pytest.mark.parametrize("then", ["run anyway", "cancel", "expires"])
+async def test_1889_an_approved_plan_past_the_daily_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: str, then: str
+) -> None:
+    """The refused run can still come: its approval waits for **Run anyway**."""
+    monkeypatch.setattr("untether.budget_gate.daily_gate", lambda _options: (2.0, 1.0))
+    plan = _card(engine)
+    plan_mod.note_card_message(plan.request_id, 900)
+    note_review_card_ref(plan.request_id, MessageRef(CHAT, 900))
+    stood: list[bool] = []
+
+    async def script(runner: Any, transport: Any) -> AsyncIterator[Any]:
+        def notice() -> Any:
+            return next(
+                (c for c in transport.send_calls if "budget:run" in str(c)), None
+            )
+
+        yield _tap(plan)
+        await _wait_for(notice)
+        await anyio.sleep(0.1)  # the refused job is over
+        stood.append(plan_mod.approval_stands(plan.request_id))
+        if then == "expires":
+            plan.created_at -= plan_mod.PENDING_TTL_S + 1
+            return
+        if then == "cancel":
+            yield _msg("/cancel", 12)
+            await anyio.sleep(0.1)
+            return
+        call = notice()
+        ((button,),) = call["message"].extra["reply_markup"]["inline_keyboard"]
+        yield replace(
+            _tap(plan), message_id=call["ref"].message_id, data=button["callback_data"]
+        )
+        await _wait_for(lambda: runner.ran)
+
+    runner, transport = await _drive(tmp_path, engine, script)
+    assert stood == [True]
+    assert runner.ran == ([PROMPTS[engine]] if then == "run anyway" else [])
+    assert plan_mod.cancel_approved(lambda _: True) == []  # nothing is left
+    assert plan_mod._APPROVED == {}
+    if then == "cancel":
+        assert "❌ cancelled the approved plan before it started." in _texts(transport)
+        assert not plan_mod.carry_out(plan.request_id)  # a late tap runs nothing
+
+
+@pytest.mark.parametrize("engine", ["codex", "antigravity"])
 @pytest.mark.parametrize("reply", [True, False])
 async def test_1889_cancelling_the_queued_card_withdraws_the_plan(
     engine: str, reply: bool

@@ -761,6 +761,7 @@ def cancel_approved(
     drops itself without a message. ``starting`` (#1889): the plan of a run that
     is being stopped before its engine has reported a session."""
     with _LOCK:
+        _sweep(_now())
         plan = _PENDING.get(starting) if starting is not None else None
         dropped = _withdraw_locked(lambda p: p is plan or match(p))
         if plan is not None and plan.status == "approve":  # taken at the spawn
@@ -962,12 +963,24 @@ def carry_out(request_id: str) -> bool:
     return True
 
 
+def keep_for_retry(request_id: str) -> None:
+    """The daily budget refused the approved run, and **Run anyway** can still
+    start it: the next :func:`run_over` is that refusal's. The approval is older
+    than the button, so it doesn't outlive it (``PENDING_TTL_S``)."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is not None:
+            plan.extra["retry"] = True
+
+
 def run_over(request_id: str) -> list[str]:
     """The approved run has ended, or won't come: its approval goes with it, or
     a later ``/cancel`` would find it. Returns the card to close when the engine
     was never reached."""
     with _LOCK:
         plan = _PENDING.get(request_id)
+        if plan is not None and plan.extra.pop("retry", False):
+            return []
         if plan is None or _APPROVED.get(plan.conversation_id) is not plan:
             return []
         _APPROVED.pop(plan.conversation_id)
