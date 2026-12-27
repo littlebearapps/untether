@@ -102,8 +102,12 @@ no context. See [Chat sessions → Replying to a message or a quote](../../how-t
 
 ### Voice transcription
 
+A voice note arrives as audio only, also when the app showed the words while recording: the
+Bot API has no transcription field or method. Dictation sent as text is an ordinary text
+message and skips this section ([Voice notes](../../how-to/voice-notes.md#dictation-no-provider-needed)).
+
 If voice transcription is enabled, untether downloads the voice payload from Telegram,
-transcribes it with OpenAI, and routes the transcript through the same command and
+transcribes it with OpenAI or the endpoint you set, and routes the transcript through the same command and
 directive pipeline as typed text.
 Transcription runs off the update loop, so a slow speech-to-text endpoint holds up only
 the chat or topic the voice note came from: later messages there wait their turn, while
@@ -138,7 +142,9 @@ Configuration (under `[transports.telegram]`):
 
 Set `OPENAI_API_KEY` in the environment (or `voice_transcription_api_key` in config).
 If transcription is enabled but no API key is available or the audio download fails,
-untether replies with a short error and skips the run.
+untether replies with a short error and skips the run. With transcription off or no key, the
+reply names dictation first; when the provider's limit is used up, it says so and when to try
+again ([#1892](https://github.com/littlebearapps/untether/issues/1892)).
 
 To use a local OpenAI-compatible Whisper server, set `voice_transcription_base_url`
 (and `voice_transcription_api_key` if the server expects one). This keeps engine

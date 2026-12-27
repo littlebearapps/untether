@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import httpx
 import pytest
-from openai import APIConnectionError, APITimeoutError, OpenAIError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    OpenAIError,
+)
+from structlog.testing import capture_logs
 
 from untether.telegram.api_models import (
     Chat,
@@ -229,6 +235,8 @@ async def test_transcribe_voice_disabled_replies_with_hint() -> None:
 
     assert result is None
     assert replies[-1] == VOICE_TRANSCRIPTION_DISABLED_HINT
+    # #1892: what needs no provider comes before the setting.
+    assert 0 < replies[-1].index("dictation") < replies[-1].index("voice_transcription")
     assert transcriber.calls == []
 
 
@@ -725,6 +733,85 @@ async def test_transcribe_voice_timeout_error_replies_with_hint() -> None:
     assert result is None
     assert replies[-1] == VOICE_TRANSCRIPTION_CONNECTION_HINT
     assert transcriber.calls
+
+
+@pytest.mark.anyio
+async def test_1892_no_key_suggests_dictation_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real client, which refuses to start without a key."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    replies: list[str] = []
+
+    async def reply(**kwargs) -> None:
+        replies.append(kwargs["text"])
+
+    result = await transcribe_voice(
+        bot=_Bot(file_info=File(file_path="voice.ogg"), audio=b"ok"),
+        msg=_voice_message(file_size=2),
+        enabled=True,
+        model="whisper-1",
+        reply=reply,
+    )
+    assert result is None
+    (text,) = replies
+    assert 0 < text.index("dictation") < text.index("voice_transcription_api_key")
+
+
+# As Groq sent it on 27 December 2026, with another organisation.
+_GROQ_LIMIT = (
+    "Rate limit reached for model `whisper-large-v3-turbo` in organization "
+    "`org_01secret` service tier `on_demand` on requests per day (RPD): Limit "
+    "100, Used 100, Requested 1. Please try again in {}. Need more tokens? "
+    "Visit https://user:pw@console.groq.com/settings/billing"
+)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "code", "message", "headers", "when"),
+    [
+        (429, None, _GROQ_LIMIT.format("14m24s"), {}, "in about 15 min."),
+        (429, None, _GROQ_LIMIT.format("1h2m3.5s"), {}, "in about 1h 3m."),
+        (429, None, _GROQ_LIMIT.format("870ms"), {}, "in about 1 min."),
+        (429, None, "slow down", {"retry-after": "120"}, "in about 2 min."),
+        (429, None, "slow down", {"retry-after": "Mon, 1 Jan"}, None),
+        (429, "insufficient_quota", "You exceeded your current quota", {}, None),
+        (403, "insufficient_quota", "You exceeded your current quota", {}, None),
+    ],
+)
+async def test_1892_a_used_up_limit_is_said_in_plain_words(
+    status: int, code: str | None, message: str, headers: dict, when: str | None
+) -> None:
+    replies: list[str] = []
+
+    async def reply(**kwargs) -> None:
+        replies.append(kwargs["text"])
+
+    error = APIStatusError(
+        message,
+        response=httpx.Response(status, headers=headers, request=_REQUEST),
+        body={"code": code},
+    )
+    with capture_logs() as logs:
+        result = await transcribe_voice(
+            bot=_Bot(file_info=File(file_path="voice.ogg"), audio=b"ok"),
+            msg=_voice_message(file_size=2),
+            enabled=True,
+            model="whisper-1",
+            reply=reply,
+            transcriber=_Transcriber(error=error),
+        )
+    assert result is None
+    (text,) = replies
+    assert "limit is used up" in text and "dictation" in text
+    assert ("again in about" in text) is (when is not None)
+    if when is not None:
+        assert when in text
+    for private in ("org_", "http", "pw@", "RPD", "429", "quota"):
+        assert private not in text
+    (log,) = [e for e in logs if e["event"] == "openai.transcribe.error"]
+    assert log["error"] == message  # the operator still gets all of it
 
 
 @pytest.mark.anyio
