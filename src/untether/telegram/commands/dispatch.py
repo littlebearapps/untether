@@ -600,10 +600,11 @@ async def _dispatch_callback(
         refusal = None
         if flow.steer_uuid is not None:
             # #1850: every settings command in flight was sent before the tap.
-            await settings_barrier.wait_before(
-                msg.chat_id, sys.maxsize, waiter="answer"
+            refusal = settings_refusal(
+                await settings_barrier.wait_before(
+                    msg.chat_id, sys.maxsize, waiter="answer"
+                )
             )
-            refusal = settings_refusal(msg.chat_id)
         refusal = refusal or mode_refusal(flow.request_id, chat_id=msg.chat_id)
         if refusal is not None:
             if callback_query_id is not None:

@@ -16,7 +16,6 @@ runner records against each pending request (``control_request_originator``).
 
 from __future__ import annotations
 
-import sys
 from collections import OrderedDict
 from typing import TYPE_CHECKING
 
@@ -129,10 +128,10 @@ def answer_refusal(
     return NOT_ORIGINATOR_TEXT
 
 
-def settings_refusal(chat_id: int, message_id: int = sys.maxsize) -> str | None:
-    """#1850: the same once the wait for the settings commands sent before the
-    message (default: a tap, all there are) has run out: the mode isn't known."""
-    if not settings_barrier.pending_before(chat_id, message_id):
+def settings_refusal(landed: bool) -> str | None:
+    """#1850: the same when the wait for the settings commands sent before the
+    answer has run out: the mode isn't known."""
+    if landed:
         return None
     return settings_barrier.NOT_LANDED.format("your answer wasn't sent")
 

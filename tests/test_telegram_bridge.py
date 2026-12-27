@@ -2725,7 +2725,7 @@ async def test_maybe_rename_topic_updates_title(tmp_path: Path) -> None:
     await store.set_context(
         123,
         77,
-        RunContext(project="untether", branch="old"),
+        RunContext(project="untether", branch="new"),  # the caller has saved it
         topic_title="untether @old",
     )
 

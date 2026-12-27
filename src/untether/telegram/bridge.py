@@ -32,6 +32,7 @@ from ..transport import (
     current_message_kind,
 )
 from ..transport_runtime import TransportRuntime
+from . import settings_barrier
 from .client import BotClient
 from .client_api import SendOutcome, classify_benign_rejection
 from .outbox import SUPERSEDED
@@ -867,6 +868,7 @@ async def send_plain(
     notify: bool = True,
     thread_id: int | None = None,
 ) -> MessageRef | None:
+    settings_barrier.written()
     reply_to = MessageRef(channel_id=chat_id, message_id=user_msg_id)
     rendered_text, entities = prepare_telegram(MarkdownParts(header=text))
     return await transport.send(

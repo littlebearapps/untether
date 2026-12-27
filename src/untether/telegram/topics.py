@@ -209,7 +209,9 @@ async def _maybe_rename_topic(
             title=title,
         )
         return
-    await store.set_context(chat_id, thread_id, context, topic_title=title)
+    # The next /ctx may have been handled while Telegram renamed the topic.
+    if await store.get_context(chat_id, thread_id) == context:
+        await store.set_context(chat_id, thread_id, context, topic_title=title)
 
 
 async def _maybe_update_topic_context(

@@ -54,6 +54,7 @@ from ...utils.paths import (
     set_run_thread_id,
     set_run_trigger_source,
 )
+from .. import settings_barrier
 from ..approval_originator import message_sender
 from ..bridge import send_plain
 from ..engine_overrides import (
@@ -563,6 +564,7 @@ class _TelegramCommandExecutor(CommandExecutor):
             else RenderedMessage(text=message)
         )
         reply_ref = self._reply_ref if reply_to is None else reply_to
+        settings_barrier.written()
         return await self._exec_cfg.transport.send(
             channel_id=self._chat_id,
             message=rendered,
@@ -583,6 +585,7 @@ class _TelegramCommandExecutor(CommandExecutor):
             if isinstance(message, RenderedMessage)
             else RenderedMessage(text=message)
         )
+        settings_barrier.written()
         return await self._exec_cfg.transport.edit(ref=ref, message=rendered)
 
     async def enqueue_resume(

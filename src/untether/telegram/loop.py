@@ -4308,7 +4308,8 @@ async def run_main_loop(
                 await arrival_order.wait_turn(ticket)
                 # #1265: a settings command sent just before this prompt
                 # (e.g. /planmode) lands first.
-                await settings_barrier.wait_before(chat_id, user_msg_id)
+                if await settings_late(msg, ticket):
+                    return
                 dropped_in_line = ticket.dropped_by
                 if resolved.leaves_chat_context and chat_session_key is not None:
                     # #1269: `/<other-project> …` in chat session mode runs
@@ -4785,10 +4786,12 @@ async def run_main_loop(
                 msg = pending.msg
                 reply = make_reply(cfg, msg)
                 if pending.settings_pending:
+                    if await settings_late(msg, ticket):
+                        return
                     (
                         pending.chat_project,
                         pending.ambient_context,
-                    ) = await settled_ambient_context(msg)
+                    ) = await resolve_ambient_context(msg.chat_id, pending.topic_key)
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=pending.text,
@@ -4900,22 +4903,15 @@ async def run_main_loop(
                 ticket: arrival_order.Ticket,
             ) -> None:
                 """#1887: ``/continue`` waits for the settings commands sent
-                before it, as a prompt does: mode, engine and project. Unlike a
-                prompt it doesn't run if they take too long."""
+                before it, as a prompt does: mode, engine and project."""
                 try:
                     ambient_context = ctx.ambient_context
                     if settings_pending:
-                        landed = await settings_barrier.wait_before(
-                            msg.chat_id, msg.message_id
-                        )
-                        if not landed and ticket.dropped_by is None:
-                            await make_reply(cfg, msg)(
-                                text=settings_barrier.NOT_LANDED.format(
-                                    "/continue didn't run"
-                                )
-                            )
+                        if await settings_late(msg, ticket):
                             return
-                        _, ambient_context = await settled_ambient_context(msg)
+                        _, ambient_context = await resolve_ambient_context(
+                            ctx.chat_id, ctx.topic_key
+                        )
                     try:
                         resolved = cfg.runtime.resolve_message(
                             text=prompt_text,
@@ -5081,22 +5077,24 @@ async def run_main_loop(
                     )
                 return chat_project, ambient_context
 
-            async def settled_ambient_context(
-                msg: TelegramIncomingMessage,
-            ) -> tuple[str | None, RunContext | None]:
-                """#1804: as above, once the settings commands sent before
-                *msg* have landed."""
-                await settings_barrier.wait_before(msg.chat_id, msg.message_id)
-                return await resolve_ambient_context(
-                    msg.chat_id, resolve_topic_key(msg)
-                )
+            async def settings_late(
+                msg: TelegramIncomingMessage, ticket: arrival_order.Ticket
+            ) -> bool:
+                """#1265: wait for the settings commands sent before *msg*. True
+                when one is still being written: *msg* never runs, and is told so,
+                rather than in the old project or mode."""
+                landed = await settings_barrier.wait_before(msg.chat_id, msg.message_id)
+                if landed or ticket.dropped_by is not None:
+                    return False
+                await make_reply(cfg, msg)(text=settings_barrier.NOT_HANDLED)
+                return True
 
             async def settled_in_line(
                 msg: TelegramIncomingMessage,
             ) -> tuple[bool, RunContext | None]:
                 """The same with a place in the arrival order, for a message
-                that has none: True when /new or /cancel dropped it meanwhile
-                (and it was told so)."""
+                that has none: True when /new or /cancel dropped it meanwhile, or
+                the settings took too long (and it was told so)."""
                 ticket = arrival_order.take(
                     _arrival_scope(
                         msg,
@@ -5105,7 +5103,11 @@ async def run_main_loop(
                     )
                 )
                 try:
-                    _, context = await settled_ambient_context(msg)
+                    if await settings_late(msg, ticket):
+                        return True, None
+                    _, context = await resolve_ambient_context(
+                        msg.chat_id, resolve_topic_key(msg)
+                    )
                 finally:
                     arrival_order.done(ticket)
                 if ticket.dropped_by is None:
@@ -5491,7 +5493,11 @@ async def run_main_loop(
                         # (#1539: and wait for the ones before them).
                         (
                             settings_barrier.Guarded(
-                                tg, msg.chat_id, msg.message_id, wait=True
+                                tg,
+                                msg.chat_id,
+                                msg.message_id,
+                                wait=True,
+                                command=command_id,
                             )
                             if command_id in settings_barrier.SETTINGS_COMMANDS
                             else tg
@@ -5769,12 +5775,10 @@ async def run_main_loop(
                             async def answer_flow(flow: Any) -> None:
                                 if flow.steer_uuid and settings_pending:
                                     # #1850: as any message; the mode may be new.
-                                    await settings_barrier.wait_before(
+                                    landed = await settings_barrier.wait_before(
                                         chat_id, msg.message_id, waiter="answer"
                                     )
-                                    refusal = settings_refusal(
-                                        chat_id, msg.message_id
-                                    ) or mode_refusal(
+                                    refusal = settings_refusal(landed) or mode_refusal(
                                         flow.request_id,
                                         chat_id=chat_id,
                                         message_id=msg.message_id,
@@ -6129,7 +6133,10 @@ async def run_main_loop(
                             # prompts sent after its menu until it lands.
                             (
                                 settings_barrier.Guarded(
-                                    tg, update.chat_id, update.message_id
+                                    tg,
+                                    update.chat_id,
+                                    update.message_id,
+                                    command=cb_command_id,
                                 )
                                 if cb_command_id in settings_barrier.SETTINGS_COMMANDS
                                 else tg

@@ -22,6 +22,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from tests import test_codex_app_server_runner as _rt
+from tests.telegram_fakes import FakeTransport
 from tests.test_codex_app_server_runner import THREAD, Fake, _completed, _runner
 from tests.test_codex_async_questions import _QUESTIONS, _TITLE, _async_item
 from tests.test_codex_plan_mode import _plan_item_frame
@@ -862,7 +863,58 @@ async def test_1850_no_answer_while_a_settings_command_takes_too_long(
     assert flow is not None and steered == []
     said = [c["message"].text for c in transport.send_calls]
     said += [str(c.get("text")) for c in transport.bot.callback_calls]
-    assert [t for t in said if "your answer wasn't sent. Send it again" in t]
+    assert len([t for t in said if "still being handled" in t]) == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [_typed("change X"), _press("aq:opt:1")],
+    ids=["typed", "tap"],
+)
+async def test_1850_an_answer_does_not_wait_for_a_commands_reply(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Callable[[str, int], Any],
+) -> None:
+    """The stricter mode is saved; only the reply that says so is slow."""
+    release = anyio.Event()
+    original = FakeTransport.send
+
+    async def slow_send(self: Any, **kwargs: Any) -> Any:
+        reply_to = kwargs["options"].reply_to if kwargs.get("options") else None
+        if reply_to is not None and reply_to.message_id == 512:  # /planmode on
+            await release.wait()
+        return await original(self, **kwargs)
+
+    monkeypatch.setattr(FakeTransport, "send", slow_send)
+    fake = _waiting(tmp_path)
+
+    def answering(rid: str, card: int) -> Any:
+        update = answer(rid, card)
+        if isinstance(update, TelegramCallbackQuery):
+            return update
+        return replace(update, message_id=520)
+
+    async def cancel(_rid: str, _card: int) -> Any:
+        await anyio.sleep(0.3)
+        seen.append(len(_steers(fake)))
+        release.set()
+        return _388_msg("/cancel", 1, message_id=530)
+
+    seen: list[int] = []
+    transport = await _chat(
+        fake,
+        _switch("/planmode on"),
+        answering,
+        cancel,
+        monkeypatch=monkeypatch,
+        state_dir=tmp_path,
+    )
+    assert seen == [0]
+    said = [c["message"].text for c in transport.send_calls]
+    said += [str(c.get("text")) for c in transport.bot.callback_calls]
+    assert [t for t in said if _STRICTER in t]  # judged by the new mode
 
 
 async def test_1850_a_looser_mode_changes_nothing_for_the_answer(

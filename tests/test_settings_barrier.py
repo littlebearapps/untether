@@ -636,7 +636,7 @@ async def test_1887_continue_does_not_run_when_the_settings_take_too_long(
     (said,) = [
         call
         for call in transport.send_calls
-        if "so /continue didn't run. Send it again" in call["message"].text
+        if "so this message wasn't handled. Send it again" in call["message"].text
     ]
     assert said["options"].reply_to.message_id == 11
 
@@ -934,7 +934,7 @@ async def test_listen_counts_for_the_messages_after_it(
         _msg("and one more", 12),
     )
     assert listen.prompts == ran
-    assert settings_barrier._IN_FLIGHT == {} and not settings_barrier._LISTEN
+    assert settings_barrier._IN_FLIGHT == {} and not settings_barrier._COMMANDS
 
 
 async def test_a_waiting_listen_holds_nothing_else(listen: ListenChat) -> None:
@@ -1040,3 +1040,142 @@ async def test_1872_drop_an_album_waiting_for_listen(
     dropped = [t for t in sent if f"sent just before {command}" in t]
     assert ran == ([] if command else [[11, 12]])
     assert len(dropped) == (1 if command else 0)
+
+
+# ── the wait ends with the write; without it nothing runs ──────────────────
+
+
+class _HeldReply(FakeTransport):
+    """The reply to message 10, a settings command, waits for the send limit."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = anyio.Event()
+
+    async def send(self, *, channel_id, message, options=None):
+        reply_to = options.reply_to if options is not None else None
+        if reply_to is not None and reply_to.message_id == 10:
+            await self.release.wait()
+        return await super().send(
+            channel_id=channel_id, message=message, options=options
+        )
+
+
+@pytest.mark.parametrize("slow", ["reply", "write"])
+@pytest.mark.parametrize(
+    "update",
+    [
+        _msg("hello", 11),
+        _msg("/continue hello", 11),
+        _msg("/queue hello", 11),
+        replace(_msg("read this", 11), document=DOC),
+        replace(_msg("", 11), document=DOC),
+        replace(_msg("read this", 11), document=DOC, media_group_id="album"),
+        replace(_msg("", 11), voice=TelegramVoice("v", None, None, None, {})),
+    ],
+    ids=["prompt", "continue", "queue", "upload", "bare upload", "album", "voice"],
+)
+async def test_1887_what_a_slow_settings_command_holds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    release_ctx: anyio.Event,
+    update: TelegramIncomingMessage,
+    slow: str,
+) -> None:
+    """In a busy chat only the command's reply was slow; its setting had long
+    been saved. With the write itself outstanding, nothing is run or saved."""
+
+    async def transcribe(**_: Any) -> str:
+        return "hello"
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.3 if slow == "write" else 15.0)
+    projects = {}
+    for name in ("alpha", "beta"):
+        (tmp_path / name).mkdir()
+        projects[name] = ProjectConfig(name, tmp_path / name, Path(".worktrees"))
+    runner, transport = ModeRecordingRunner(), _HeldReply()
+    cfg = _cfg(tmp_path, runner, transport, ProjectsConfig(projects, "alpha"))
+    cfg.bot = _UploadBot()
+    cfg.session_mode = "chat"
+    cfg.files = TelegramFilesSettings(enabled=True, auto_put_mode="prompt")
+    if slow == "reply":
+        release_ctx.set()
+
+    def saved(name: str) -> list[Path]:
+        return list((tmp_path / name).rglob("hello*.txt"))
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/ctx set beta", 10)
+        yield update
+        if slow == "write":
+            await anyio.sleep(0.8)
+        elif update.document is not None:
+            while not saved("beta"):
+                await anyio.sleep(0.01)
+        if slow == "reply" and (update.document is None or update.text):
+            while not runner.directories:
+                await anyio.sleep(0.01)
+        release_ctx.set()
+        transport.release.set()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    refused = [
+        call["options"].reply_to.message_id
+        for call in transport.send_calls
+        if "this message wasn't handled" in call["message"].text
+    ]
+    assert not saved("alpha")
+    if slow == "write":
+        assert refused == [11]  # once, and on that message
+        assert not runner.directories and not saved("beta")
+    else:
+        assert refused == []
+        assert set(runner.directories.values()) <= {tmp_path / "beta"}
+
+
+async def test_1887_a_command_that_changes_no_run_setting_holds_nothing_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+    never = anyio.Event()
+
+    async def held(*_: Any, **__: Any) -> None:
+        await never.wait()
+
+    monkeypatch.setattr(ChatPrefsStore, "set_followup_mode", held)
+    runner = ModeRecordingRunner()
+    cfg = _cfg(tmp_path, runner, FakeTransport())
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/steer", 10)
+        yield _msg("hello", 11)
+        while not runner.modes:
+            await anyio.sleep(0.01)
+        never.set()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(cfg, poller)
+    assert runner.modes == [None]
+
+
+async def test_1887_a_slow_topic_rename_never_undoes_the_next_ctx(
+    tmp_path: Path,
+) -> None:
+    """The rename goes on after the write, so it may end after the next /ctx."""
+    from untether.telegram.topics import _maybe_rename_topic
+
+    store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    first, second = RunContext(project="alpha"), RunContext(project="beta")
+
+    class Bot(FakeBot):
+        async def edit_forum_topic(self, *_: Any, **__: Any) -> bool:
+            await store.set_context(CHAT, 7, second)
+            return True
+
+    cfg = _cfg(tmp_path, ModeRecordingRunner(), FakeTransport())
+    cfg.bot = Bot()
+    await store.set_context(CHAT, 7, first)
+    await _maybe_rename_topic(cfg, store, chat_id=CHAT, thread_id=7, context=first)
+    assert await store.get_context(CHAT, 7) == second
