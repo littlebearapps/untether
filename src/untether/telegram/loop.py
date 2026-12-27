@@ -5774,6 +5774,7 @@ async def run_main_loop(
                         if flow is not None and (
                             typing or flow.steer_uuid or len(flow.questions) > 1
                         ):
+                            asked = flow.current_index
 
                             async def answer_flow(flow: Any) -> None:
                                 if flow.steer_uuid and settings_pending:
@@ -5793,6 +5794,13 @@ async def run_main_loop(
                                         flow.request_id
                                     ):
                                         say(ANSWERS_NOT_SENT, asks=asked_here)
+                                        return
+                                    # Any other recheck after the wait (a run
+                                    # that was cancelled meanwhile) goes here.
+                                    if flow.current_index != asked:
+                                        # An earlier message answered it.
+                                        note_answer(flow.request_id, msg.received_at)
+                                        say(_NEW_QUESTION_TEXT, asks=asked_here)
                                         return
                                 try:
                                     success = await take_typed_answer(

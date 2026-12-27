@@ -966,3 +966,42 @@ async def test_1850_which_modes_hold_an_answer(
 
     await run_main_loop(cfg, poller)
     assert (said[0] is not None) is refused
+
+
+async def test_1850_two_answers_behind_a_setting_never_answer_the_next_question(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both were typed for the first question; nobody has seen the second."""
+    original = ChatPrefsStore.set_followup_mode
+
+    async def slow(self: ChatPrefsStore, *args: Any, **kwargs: Any) -> None:
+        await anyio.sleep(0.3)
+        await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatPrefsStore, "set_followup_mode", slow)
+    fake = _waiting(tmp_path, _async_item([_QUESTIONS[0], {"title": "File name?"}]))
+    seen: list[Any] = []
+
+    async def look(rid: str, _card: int) -> Any:
+        await anyio.sleep(0.6)
+        flow = questions.get_ask_question_flow_by_id(rid)
+        assert flow is not None
+        seen.append((dict(flow.answers), flow.current_index))
+        return _388_msg("/cancel", 1, message_id=530)
+
+    transport = await _chat(
+        fake,
+        _switch("/queue"),
+        lambda *_: _388_msg("Bash", 1, message_id=520),
+        lambda *_: _388_msg("or Python", 1, message_id=521),
+        look,
+        monkeypatch=monkeypatch,
+        pause=False,
+        state_dir=tmp_path,
+    )
+    assert seen == [({_TITLE: "Bash"}, 1)]
+    assert _steers(fake) == []
+    (held,) = [
+        c for c in transport.send_calls if "That's a new question" in c["message"].text
+    ]
+    assert held["options"].reply_to.message_id == 521
