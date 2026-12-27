@@ -24,6 +24,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Any
 
 # (the topic's own mode, the chat's); None: not set there.
 Modes = tuple[str | None, str | None]
@@ -57,13 +58,31 @@ SOURCE: ContextVar[object | None] = ContextVar(
 # #1874: a chat's or topic's mode for an engine, if it is stricter than
 # plan-auto now (installed by the Telegram loop, which has the stores).
 _OVERRULES_PLAN_AUTO: Callable[[int, int | None, str], str | None] | None = None
+# #1850: ``(chat, topic, engine, the options a turn runs with, message)`` -> the
+# name of the mode the chat is in now, or the message was sent in, if that is
+# stricter than the turn's.
+type _Stricter = Callable[[int, int | None, str, Any, int | None], str | None]
+_STRICTER_THAN_TURN: _Stricter | None = None
 
 
 def install_plan_auto_check(
     fn: Callable[[int, int | None, str], str | None] | None,
+    than_turn: _Stricter | None = None,
 ) -> None:
-    global _OVERRULES_PLAN_AUTO
-    _OVERRULES_PLAN_AUTO = fn
+    global _OVERRULES_PLAN_AUTO, _STRICTER_THAN_TURN
+    _OVERRULES_PLAN_AUTO, _STRICTER_THAN_TURN = fn, than_turn
+
+
+def stricter_than_turn(
+    chat_id: int,
+    thread_id: int | None,
+    engine: str,
+    options: Any,
+    message_id: int | None,
+) -> str | None:
+    if _STRICTER_THAN_TURN is None:
+        return None
+    return _STRICTER_THAN_TURN(chat_id, thread_id, engine, options, message_id)
 
 
 def plan_auto_overruled(engine: str, *, approved: bool = False) -> str | None:

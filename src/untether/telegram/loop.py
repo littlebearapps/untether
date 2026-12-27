@@ -52,6 +52,7 @@ from ..runners.run_options import (
     claude_tap_waits_for,
     held_mode,
     overrules_plan_auto,
+    stricter_than,
 )
 from ..scheduler import FreshStart, ThreadJob, ThreadScheduler
 from ..settings import TelegramTransportSettings
@@ -3487,11 +3488,9 @@ async def run_main_loop(
                     whole.permission_mode if whole is not None else None,
                 )
 
-            def stricter_than_plan_auto(
+            def mode_now(
                 chat_id: int, thread_id: int | None, engine: EngineId
             ) -> str | None:
-                """#1874: the mode the chat (or topic) is in now, if a plan may
-                no longer be approved by itself in it."""
                 topic_key = (
                     (chat_id, thread_id)
                     if thread_id is not None
@@ -3501,11 +3500,43 @@ async def run_main_loop(
                     else None
                 )
                 own, whole = modes_now(chat_id, topic_key, engine)
+                return own or whole
+
+            def stricter_than_plan_auto(
+                chat_id: int, thread_id: int | None, engine: EngineId
+            ) -> str | None:
+                """#1874: the mode the chat (or topic) is in now, if a plan may
+                no longer be approved by itself in it."""
                 return overrules_plan_auto(
-                    engine, own or whole, _engine_runner(cfg.runtime, engine)
+                    engine,
+                    mode_now(chat_id, thread_id, engine),
+                    _engine_runner(cfg.runtime, engine),
                 )
 
-            arrival_mode.install_plan_auto_check(stricter_than_plan_auto)
+            def stricter_than_turn(
+                chat_id: int,
+                thread_id: int | None,
+                engine: EngineId,
+                turn: EngineRunOptions | None,
+                message_id: int | None,
+            ) -> str | None:
+                """#1850: see ``arrival_mode``. An approved plan's run has a mode
+                of its own, and its chat is in plan mode as a rule."""
+                modes = [mode_now(chat_id, thread_id, engine)]
+                if message_id is not None:
+                    modes += arrival_mode.arrival_modes(chat_id, message_id, engine)
+                if turn is not None and turn.trigger_permission_mode is not None:
+                    modes = [m for m in modes if m not in ("plan", "plan-auto")]
+                runner = _engine_runner(cfg.runtime, engine)
+                than = turn.permission_mode if turn is not None else None
+                for mode in modes:
+                    if stricter_than(engine, mode, than, runner) is not None:
+                        return _mode_name(engine, mode)
+                return None
+
+            arrival_mode.install_plan_auto_check(
+                stricter_than_plan_auto, stricter_than_turn
+            )
 
             async def run_job(
                 chat_id: int,
@@ -5464,7 +5495,7 @@ async def run_main_loop(
                         asking_session_is,
                         retire_answered_keyboard,
                     )
-                    from .approval_originator import answer_refusal
+                    from .approval_originator import answer_refusal, mode_refusal
                     from .commands.ask_question import (
                         ANSWERS_NOT_SENT,
                         send_next_ask_question_message,
@@ -5596,6 +5627,8 @@ async def run_main_loop(
                             ask_req_id,
                             chat_id=msg.chat_id,
                             sender_id=msg.sender_id,
+                        ) or mode_refusal(
+                            ask_req_id, chat_id=chat_id, message_id=msg.message_id
                         )
                         if refusal is not None:
                             say(refusal)
@@ -5678,6 +5711,24 @@ async def run_main_loop(
                         ):
 
                             async def answer_flow(flow: Any) -> None:
+                                if flow.steer_uuid and settings_pending:
+                                    # #1850: as any message; the mode may be new.
+                                    await settings_barrier.wait_before(
+                                        chat_id, msg.message_id, waiter="answer"
+                                    )
+                                    refusal = mode_refusal(
+                                        flow.request_id,
+                                        chat_id=chat_id,
+                                        message_id=msg.message_id,
+                                    )
+                                    if refusal is not None:
+                                        say(refusal)
+                                        return
+                                    if flow is not get_ask_question_flow_by_id(
+                                        flow.request_id
+                                    ):
+                                        say(ANSWERS_NOT_SENT, asks=asked_here)
+                                        return
                                 try:
                                     success = await take_typed_answer(
                                         flow,

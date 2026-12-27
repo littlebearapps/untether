@@ -27,11 +27,13 @@ from tests.test_codex_async_questions import _QUESTIONS, _TITLE, _async_item
 from tests.test_codex_plan_mode import _plan_item_frame
 from tests.test_codex_questions import _cards, _closed, _labels, _tap
 from tests.test_telegram_bridge import _388_loop_cfg, _388_msg
+from untether import arrival_mode
 from untether.interactive import questions, registry
 from untether.interactive.questions import answer_ask_question
 from untether.model import ActionEvent
 from untether.runner import review_card
 from untether.runners import codex_app_server as gate
+from untether.runners.mock import MockRunner
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.telegram import loop as loop_mod
 from untether.telegram.approval_originator import (
@@ -39,6 +41,8 @@ from untether.telegram.approval_originator import (
     NOT_ORIGINATOR_TEXT,
 )
 from untether.telegram.bridge import TelegramPresenter
+from untether.telegram.chat_prefs import ChatPrefsStore, shared_prefs_store
+from untether.telegram.engine_overrides import EngineOverrides
 from untether.telegram.loop import run_main_loop
 from untether.telegram.types import TelegramCallbackQuery, TelegramVoice
 from untether.utils import antigravity_plan as plan_mod
@@ -49,6 +53,7 @@ project = _rt.project
 gate_calls = _rt.gate_calls
 
 OTHER_RID = "req_other_run"
+_PLAN_RUN = EngineRunOptions(permission_mode="ask", trigger_permission_mode="ask")
 
 
 @pytest.fixture(autouse=True)
@@ -343,6 +348,7 @@ async def _chat(
 
     with anyio.fail_after(8):
         await run_main_loop(cfg, poller)
+    transport.bot = cfg.bot
     return transport
 
 
@@ -704,3 +710,127 @@ async def test_1868_what_is_no_answer_leaves_the_question_open(
     assert left_open == [True] and _steers(fake) == ["Python", "Python"]
     asked = [p["input"][0]["text"] for p in fake.requests("turn/start")]
     assert len(asked) == 2 and "which planet?" in asked[1]  # a prompt of its own
+
+
+def _switch(command: str) -> Callable[[str, int], Any]:
+    return lambda _rid, _card: _388_msg(command, 1, message_id=500 + len(command))
+
+
+_STRICTER = "stricter than this run's, so your answer wasn't sent"
+
+
+@pytest.mark.parametrize("quick", [False, True], ids=["landed", "on its way"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _typed("change X"),
+        _reply("change X"),
+        _reply("/steer change X"),
+        _press("aq:opt:1"),
+        _press("aq:other"),
+    ],
+    ids=["typed", "reply", "steer", "tap", "other"],
+)
+async def test_1850_no_answer_goes_into_a_looser_turn(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Callable[[str, int], Any],
+    quick: bool,
+) -> None:
+    """The run may write; the person switches to a stricter mode, then answers.
+    Back in the old mode, the answer goes in."""
+    if quick:
+        original = ChatPrefsStore.set_engine_override
+
+        async def slow(self: ChatPrefsStore, *args: Any, **kwargs: Any) -> None:
+            await anyio.sleep(0.4)
+            await original(self, *args, **kwargs)
+
+        monkeypatch.setattr(ChatPrefsStore, "set_engine_override", slow)
+    fake = _waiting(tmp_path)
+    seen: list[Any] = []
+
+    def answering(rid: str, card: int) -> Any:
+        update = answer(rid, card)
+        if isinstance(update, TelegramCallbackQuery):
+            return update
+        return replace(update, message_id=520)
+
+    async def back(rid: str, _card: int) -> Any:
+        await anyio.sleep(0.8 if quick else 0.1)
+        seen.append((questions.get_ask_question_flow_by_id(rid), _steers(fake)))
+        return _388_msg("/planmode off", 1, message_id=530)
+
+    async def tap(rid: str, card: int) -> Any:
+        await anyio.sleep(0.8 if quick else 0.1)
+        return _press("aq:opt:0")(rid, card)
+
+    transport = await _chat(
+        fake,
+        _switch("/planmode on"),
+        answering,
+        back,
+        tap,
+        monkeypatch=monkeypatch,
+        pause=not quick,
+        state_dir=tmp_path,
+    )
+    ((flow, steered),) = seen
+    assert flow is not None and steered == []  # still open, nothing sent
+    assert _steers(fake) == ["Python"]
+    said = [c["message"].text for c in transport.send_calls]
+    said += [str(c.get("text")) for c in transport.bot.callback_calls]
+    (refusal,) = [text for text in said if _STRICTER in text]
+    assert "now Plan first" in refusal and len(refusal) <= 200
+
+
+async def test_1850_a_looser_mode_changes_nothing_for_the_answer(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _waiting(tmp_path)
+    prefs = shared_prefs_store(tmp_path / "untether.toml")
+    await prefs.set_engine_override(
+        123, "codex", EngineOverrides(permission_mode="safe")
+    )
+    await _chat(
+        fake,
+        _switch("/planmode off"),
+        lambda rid, card: replace(_typed("Bash")(rid, card), message_id=520),
+        monkeypatch=monkeypatch,
+        state_dir=tmp_path,
+    )
+    assert _steers(fake) == ["Bash"]
+
+
+@pytest.mark.parametrize(
+    ("turn", "chat", "refused"),
+    [
+        (EngineRunOptions(permission_mode="ask"), "safe", True),
+        (EngineRunOptions(permission_mode="ask"), "ask", False),
+        (None, "ask", True),
+        (EngineRunOptions(permission_mode="safe"), None, False),
+        # An approved plan is carried out in a mode of its own.
+        (_PLAN_RUN, "plan", False),
+        (_PLAN_RUN, "plan-auto", False),
+        (_PLAN_RUN, "safe", True),
+    ],
+)
+async def test_1850_which_modes_hold_an_answer(
+    tmp_path: Path, turn: EngineRunOptions | None, chat: str | None, refused: bool
+) -> None:
+    cfg, _ = _388_loop_cfg(MockRunner(engine="codex"), originator_only=False)
+    cfg.runtime._config_path = tmp_path / "untether.toml"
+    said: list[str | None] = []
+
+    async def poller(_cfg: Any) -> AsyncIterator[Any]:
+        prefs = shared_prefs_store(tmp_path / "untether.toml")
+        await prefs.set_engine_override(
+            123, "codex", EngineOverrides(permission_mode=chat)
+        )
+        said.append(arrival_mode.stricter_than_turn(123, None, "codex", turn, None))
+        for update in ():
+            yield update
+
+    await run_main_loop(cfg, poller)
+    assert (said[0] is not None) is refused
