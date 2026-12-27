@@ -63,6 +63,7 @@ _ENV = (
     "FAKE_CLAUDE_DEATH",
     # #1732
     "FAKE_CLAUDE_START_LAG_S",
+    "FAKE_CLAUDE_FOLLOWUP_WORK_S",
 )
 
 
@@ -1594,6 +1595,24 @@ async def test_1732_new_stops_a_turn_that_opens_while_cancel_is_closing(
             timings={"_live_close_grace_s": 15.0},
         )
     assert took[0] < 7  # the grace alone is 15 s
+
+
+async def test_1867_the_cards_cancel_button_works_once_claude_has_opened_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_live_session_bridge import AheadOfTheBridge, tap_in_the_gap
+    from untether.model import ResumeToken
+
+    _watchdog(monkeypatch, post_result_limbo_grace=30.0)
+    os.environ["FAKE_CLAUDE_SCENARIO"] = "followup"
+    os.environ["FAKE_CLAUDE_FOLLOWUP_WORK_S"] = "5"
+    runner = _LiveRunner(claude_cmd=str(FAKE_CLI), permission_mode="bypassPermissions")
+    await tap_in_the_gap(
+        AheadOfTheBridge(runner),
+        ResumeToken("claude", "fake-live-session"),
+        "FIRST",
+        reported="claude.turn.started",
+    )
 
 
 async def test_1867_a_second_tap_leaves_the_running_turn_alone(

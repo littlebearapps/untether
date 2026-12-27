@@ -39,6 +39,9 @@ RESULT_DELAY_S = float(os.environ.get("FAKE_CLAUDE_RESULT_DELAY_S", "0"))
 # frame is its answer — the tool-free shape whose header read ``0s``.
 FOLLOWUP_DELAY_S = float(os.environ.get("FAKE_CLAUDE_FOLLOWUP_DELAY_S", "0"))
 
+# #1867: how long a follow-up's turn works after its ``init``.
+FOLLOWUP_WORK_S = float(os.environ.get("FAKE_CLAUDE_FOLLOWUP_WORK_S", "0"))
+
 # #1732: how long a written follow-up is held before its turn starts (the
 # real CLI takes 1-2 s). It then runs even if stdin has closed meanwhile.
 START_LAG_S = float(os.environ.get("FAKE_CLAUDE_START_LAG_S", "0"))
@@ -468,6 +471,7 @@ def serve_followups() -> None:
             time.sleep(FOLLOWUP_DELAY_S)
         else:
             init()
+        time.sleep(FOLLOWUP_WORK_S)
         text(f"ECHO: {user_text(obj)}")
         result(f"ECHO: {user_text(obj)}")
     shutdown()

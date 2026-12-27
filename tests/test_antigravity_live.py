@@ -1333,6 +1333,35 @@ async def test_1867_the_cards_cancel_button_works_while_the_answer_before_is_sen
 
 
 @pytest.mark.anyio
+async def test_1867_the_cards_cancel_button_works_once_agy_has_opened_the_turn(
+    project: Path,  # noqa: F811
+    warm: Path,
+    fast: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As live: agy reports the turn 0.1 s after the write, seconds before the
+    bridge gets to it."""
+    from tests.test_live_session_bridge import AheadOfTheBridge, tap_in_the_gap
+
+    switch_on(monkeypatch, tmp_path)
+    monkeypatch.setattr(agy_live, "_live_settings", lambda: (60.0, 14400.0))
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_GO", str(tmp_path / "never"))
+    lines = (FIXTURES / "warm_two_turns.script").read_text().splitlines()
+    second = next(n for n, line in enumerate(lines) if '"step_index":2' in line)
+    lines.insert(second + 1, "wait_go:")
+    script = tmp_path / "held.script"
+    script.write_text("\n".join(lines))
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_SCRIPT", str(script))
+    await tap_in_the_gap(
+        AheadOfTheBridge(_runner()),
+        TOKEN,
+        "ONE",
+        reported="antigravity.live_session.turn_started",
+    )
+
+
+@pytest.mark.anyio
 async def test_1867_a_second_tap_leaves_the_running_turn_alone(
     project: Path,  # noqa: F811
     warm: Path,

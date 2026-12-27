@@ -7626,7 +7626,8 @@ def task_behind_card(
 
     #1867: also for a follow-up written into a live session whose turn isn't
     open here yet: its events wait until the answer before it has been sent.
-    Only while the engine's own state says that it is the session's next turn;
+    Only while the engine's own state says that it is the session's next turn,
+    or the one it has open already;
     a follow-up still waiting to be written, or one the engine gave up on, has
     an anchor too, and a cancel would hit another turn."""
     if (task := running_tasks.get(card)) is not None:
