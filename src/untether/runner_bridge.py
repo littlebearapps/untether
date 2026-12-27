@@ -3600,6 +3600,7 @@ class ProgressEdits:
             )
 
     # #593: cancel-enforcement tuning. Class-level so tests can shrink them.
+    _CANCEL_NOTICE_TIMEOUT_S: float = 5.0
     _CANCEL_ESCALATION_S: float = 30.0
     _CANCEL_ESCALATION_POLL_S: float = 0.5
     _CANCEL_SIGKILL_GRACE_S: float = 5.0
@@ -3629,9 +3630,19 @@ class ProgressEdits:
             )
             return
 
+        stream = self.stream
+        process = getattr(stream, "process", None)
+
         def _alive() -> bool:
-            stream = self.stream
+            if self.stream is not stream or self.pid != pid:
+                return False
             if stream is not None and stream.proc_returncode is not None:
+                return False
+            # The runner copies the exit code after the orphan sweep. During
+            # that wait the PID can already belong to a different process.
+            if process is not None and (
+                process.pid != pid or process.returncode is not None
+            ):
                 return False
             try:
                 os.kill(pid, 0)
@@ -5489,7 +5500,7 @@ class ProgressEdits:
         """Tiered recovery for stuck-after-tool_result.
 
         Returns:
-            "logged"     - Tier 1 only, first detection this episode
+            "logged"     - Tier 1 only, including log-only mode
             "recovery"   - Tier 2 attempted, waiting to see if engine recovers
             "cancelled"  - Tier 3 fired, cancel_event set, signal_send closed
         """
@@ -5521,16 +5532,12 @@ class ProgressEdits:
             )
             return "logged"
 
-        # Tier 2: adapter-kill recovery (once per episode). When recovery is
-        # disabled we still mark the attempt so Tier 3 can fire after the
-        # configured delay — otherwise the wedge would suppress notifications
-        # forever without ever cancelling.
+        if not self._stuck_after_tool_result_recovery_enabled:
+            return "logged"
+
+        # Tier 2: adapter-kill recovery (once per episode).
         if not state.recovery_attempted:
-            killed = (
-                await self._try_recover_mcp_adapter(diag)
-                if self._stuck_after_tool_result_recovery_enabled
-                else []
-            )
+            killed = await self._try_recover_mcp_adapter(diag)
             state.recovery_attempted = True
             state.recovery_attempted_at = now
             logger.warning(
@@ -5560,18 +5567,22 @@ class ProgressEdits:
             )
             if self.cancel_event is not None:
                 self.cancel_event.set()
+            # The run can cancel this monitor as soon as it sees the event.
             try:
-                await self.transport.send(
-                    channel_id=self.channel_id,
-                    message=RenderedMessage(text=_STUCK_AFTER_TOOL_RESULT_NOTICE),
-                    options=SendOptions(thread_id=self.thread_id),
-                )
+                with anyio.move_on_after(self._CANCEL_NOTICE_TIMEOUT_S, shield=True):
+                    await self.transport.send(
+                        channel_id=self.channel_id,
+                        message=RenderedMessage(text=_STUCK_AFTER_TOOL_RESULT_NOTICE),
+                        options=SendOptions(thread_id=self.thread_id),
+                    )
             except Exception:  # noqa: BLE001
                 logger.debug(
                     "progress_edits.stuck_after_tool_result.notify_failed",
                     exc_info=True,
                 )
-            self.signal_send.close()
+            finally:
+                await self._enforce_cancel_teardown()
+                self.signal_send.close()
             return "cancelled"
 
         # Still within recovery_delay — wait for next tick.
