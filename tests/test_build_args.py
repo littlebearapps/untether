@@ -7,6 +7,7 @@ engine-specific flags. Prevents regressions like #75, #76, #77, #78.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -702,6 +703,37 @@ class TestCodexBuildArgs:
         assert "--last" in args
         assert args[-1] == "-"
 
+    @pytest.mark.parametrize("last", [False, True], ids=["resume", "continue"])
+    @pytest.mark.parametrize("where", ["project", "branch", "link", "no project"])
+    def test_1866_a_resumed_run_works_in_its_own_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str, last: bool
+    ) -> None:
+        """Codex otherwise goes back to the folder saved with the session."""
+        from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+        project = tmp_path.resolve() / "my project"
+        folder = project / ".worktrees" / "feat" if where == "branch" else project
+        folder.mkdir(parents=True)
+        link = tmp_path / "link"
+        link.symlink_to(folder)
+        monkeypatch.chdir(folder if where == "no project" else tmp_path)
+        base = {"no project": None, "link": link}.get(where, folder)
+        resume = ResumeToken(
+            engine="codex", value="" if last else _CODEX_THREAD, is_continue=last
+        )
+        runner = self._runner()
+        token = set_run_base_dir(base)
+        try:
+            state = runner.new_state("hello", resume)
+            args = runner.build_args("hello", resume, state=state)
+            fresh = runner.build_args("hello", None, state=state)
+        finally:
+            reset_run_base_dir(token)
+        # `codex exec resume` has no --cd, so it sits before `resume`.
+        which = "--last" if last else _CODEX_THREAD
+        assert args[-4:] == [f"--cd={folder}", "resume", which, "-"]
+        assert not any(a.startswith("--cd") for a in fresh)
+
     def test_model_override(self) -> None:
         runner = self._runner()
         state = runner.new_state("hello", None)
@@ -753,11 +785,20 @@ class TestCodexBuildArgs:
 
     def test_permission_mode_safe_resume_sandbox_before_resume(self) -> None:
         args = self._safe_args(ResumeToken(engine="codex", value=_CODEX_THREAD))
-        assert args[-5:] == ["--sandbox", "read-only", "resume", _CODEX_THREAD, "-"]
+        folder = f"--cd={Path.cwd()}"
+        assert args[-6:] == [
+            "--sandbox",
+            "read-only",
+            folder,
+            "resume",
+            _CODEX_THREAD,
+            "-",
+        ]
 
     def test_permission_mode_safe_continue(self) -> None:
         args = self._safe_args(ResumeToken(engine="codex", value="", is_continue=True))
-        assert args[-5:] == ["--sandbox", "read-only", "resume", "--last", "-"]
+        folder = f"--cd={Path.cwd()}"
+        assert args[-6:] == ["--sandbox", "read-only", folder, "resume", "--last", "-"]
 
     def test_safe_sandbox_is_exec_level_despite_root_extra_args(self) -> None:
         from untether.runners.codex import CodexRunner

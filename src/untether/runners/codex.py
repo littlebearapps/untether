@@ -1115,6 +1115,11 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         elif mode is not None and _is_unknown_permission_mode(mode):
             _warn_unknown_permission_mode(mode)
         if resume:
+            # #1866: a resumed thread otherwise works in the folder it was saved
+            # with. Resolved, as Codex sees its own cwd; before `resume`, which
+            # has no --cd.
+            folder = (get_run_base_dir() or Path.cwd()).resolve()
+            args.append(engine_argv.joined("--cd", str(folder)))
             if resume.is_continue:
                 args.extend(["resume", "--last", "-"])
             else:
