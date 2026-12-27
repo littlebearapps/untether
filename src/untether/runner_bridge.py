@@ -3099,6 +3099,8 @@ class RunningTask:
     # #1867: follow-ups cancelled from their own card before their turn opened
     # (card -> the message it answers): the run's end marks the card cancelled.
     cancelled_followups: dict[MessageRef, MessageRef] = field(default_factory=dict)
+    # #1877: a typed /cancel left its reply to the session's closing notices.
+    cancel_reply_due: bool = False
 
 
 RunningTasks = dict[MessageRef, RunningTask]
@@ -10505,8 +10507,22 @@ async def handle_message(
             else:
                 await _on_steers_not_run(payload)
             return
+        # /new says itself what it stopped.
+        answers_cancel = (
+            payload.get("reason") == "cancel"
+            and running_task is not None
+            and running_task.cancel_reply_due
+            and not running_task.reset.is_set()
+        )
         if not live_notices["all"] and payload.get("reason") != "abs_cap":
-            return  # #887: before the first result only the time limit speaks
+            if running_task is None or not answers_cancel:
+                return  # #887: before the first result only the time limit speaks
+            # #1877: after the answer that is on its way. If none goes out, the
+            # run's card says "cancelled" instead.
+            while not final_delivery["sent"]:
+                if running_task.done.is_set():
+                    return
+                await anyio.sleep(_CLOSING_NOTICE_POLL_S)
         if kind == "died":
             await _on_live_died(payload)
             return
@@ -10551,6 +10567,8 @@ async def handle_message(
             payload.get("reason") == "abs_cap" and payload.get("mid_turn") is True
         )
         if not tasks and not hooks and not codex_jobs and not cap_mid_turn:
+            if answers_cancel:  # its work ended just now: only "Stopped"
+                closing_named_tasks["reason"] = "cancel"
             if payload.get("reason") == "wake_cap":
                 # #925 §14.4: say why the self-paced loop stopped.
                 try:

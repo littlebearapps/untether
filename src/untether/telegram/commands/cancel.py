@@ -268,6 +268,7 @@ async def handle_cancel(
                 thread_id=msg.thread_id,
                 progress_message_id=ref.message_id,
             )
+            task.cancel_reply_due = True
             task.cancel_requested.set()
             _drop_first_start_waiters(chat_id, task)
             await _cancel_plans_of(cfg, chat_id, task)
@@ -438,6 +439,7 @@ async def handle_cancel(
     note_card_cancelled(running_task, progress_ref)
     if scheduler is not None:
         scheduler.drop_if_unwritten(progress_ref.channel_id, progress_ref.message_id)
+    running_task.cancel_reply_due = True
     running_task.cancel_requested.set()
     _drop_first_start_waiters(chat_id, running_task)
     await _cancel_plans_of(cfg, chat_id, running_task)

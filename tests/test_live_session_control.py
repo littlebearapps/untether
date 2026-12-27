@@ -180,8 +180,11 @@ def test_rb_exports() -> None:
     assert callable(rb.close_idle_live_sessions)
 
 
+@pytest.mark.parametrize("ended", [False, True], ids=["busy", "its work ended"])
 @pytest.mark.parametrize("other", ["working", "idle", None])
-async def test_1888_cancel_is_for_the_run_that_still_works(other: str | None) -> None:
+async def test_1888_cancel_is_for_the_run_that_still_works(
+    other: str | None, ended: bool
+) -> None:
     """The run that /new stopped was still sending its messages: "multiple runs
     active", and the new one carried on."""
     from tests.test_telegram_bridge import make_cfg
@@ -189,7 +192,7 @@ async def test_1888_cancel_is_for_the_run_that_still_works(other: str | None) ->
     from untether.telegram.types import TelegramIncomingMessage
 
     transport = FakeTransport()
-    stopping = _task(live=True, idle=False)
+    stopping = _task(live=True, idle=ended)
     stopping.cancel_requested.set()
     running = {MessageRef(channel_id=123, message_id=1): stopping}
     if other is not None:
@@ -240,3 +243,85 @@ async def test_1887_cancel_beside_a_stopping_run_drops_the_waiting_message() -> 
         arrival_order.done(ticket)
     assert ticket.dropped_by == "cancel"  # it says so itself
     assert transport.send_calls == []
+
+
+@pytest.mark.parametrize("how", ["named", "ended just now", "answer on its way"])
+@pytest.mark.parametrize("command", ["/cancel", "/new"])
+async def test_1877_a_typed_cancel_is_always_answered(
+    monkeypatch: pytest.MonkeyPatch, how: str, command: str
+) -> None:
+    """The work ended as /cancel came, or the answer wasn't out yet: everything
+    stopped, and the chat was told nothing."""
+    from tests.test_live_session_harness import _OrderedTransport
+    from tests.test_telegram_bridge import make_cfg
+    from untether.telegram.commands.cancel import handle_cancel
+    from untether.telegram.types import TelegramIncomingMessage
+
+    _watchdog(monkeypatch)
+    replies = FakeTransport()
+    running: dict[MessageRef, RunningTask] = {}
+    out = anyio.Event()
+    edit = _OrderedTransport.edit
+
+    async def slow(self: Any, **kwargs: Any) -> Any:
+        if how == "answer on its way" and "waiting" in kwargs["message"].text:
+            await out.wait()
+        return await edit(self, **kwargs)
+
+    monkeypatch.setattr(_OrderedTransport, "edit", slow)
+    if how == "ended just now":
+        monkeypatch.setattr(claude_mod, "live_task_descriptions", lambda _state: [])
+    msg = TelegramIncomingMessage(
+        transport="telegram",
+        chat_id=123,
+        message_id=12,
+        text=command,
+        reply_to_message_id=None,
+        reply_to_text=None,
+        sender_id=123,
+    )
+
+    async def stop() -> None:
+        while True:
+            await anyio.sleep(0.02)
+            tasks = [t for _, t in unique_running_tasks(running)]
+            live = claude_mod.get_live_session("fake-live-session")
+            if (
+                tasks
+                and running_task_is_live_idle(tasks[0])
+                and live is not None
+                and live.state.tasks
+                and (
+                    live.listeners
+                    and (how == "answer on its way" or tasks[0].final_sent)
+                )
+            ):
+                break
+        await anyio.sleep(0.1)
+        if command == "/new":
+            tasks[0].reset.set()
+            tasks[0].cancel_requested.set()
+        else:
+            await handle_cancel(make_cfg(replies), msg, running)
+        await anyio.sleep(0.3)
+        out.set()
+
+    holder: dict[str, Any] = {}
+
+    async def drive() -> None:
+        holder["t"] = await _drive("bg_bash_wake", wake_s=30, running_tasks=running)
+
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(stop)
+            tg.start_soon(drive)
+
+    assert replies.send_calls == []
+    said = [t for _, t, _ in holder["t"].log if t.startswith("\u23f9 S")]
+    stopping = "\u23f9 Stopping 1 background task: bg b1."
+    stopped = "\u23f9 Stopped. ↩️ Reply to continue in the same session."
+    if how == "named" or (how != "ended just now" and command == "/cancel"):
+        assert said == [stopping, stopped]
+    else:  # /new has a reply of its own
+        assert said == ([stopped] if command == "/cancel" else [])
+    assert any("waiting" in t for _, t, _ in holder["t"].log)  # the answer is out
