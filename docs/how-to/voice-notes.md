@@ -1,8 +1,22 @@
 # Voice notes
 
-Dictate coding tasks hands-free — while walking, driving, or away from a keyboard. Untether transcribes your Telegram voice notes via a Whisper-compatible endpoint and runs them as normal text prompts.
+Give your agent tasks hands-free, while walking or away from a keyboard. There are two ways:
 
-## Enable transcription
+| | What Untether gets | Needs a transcription provider |
+|---|---|---|
+| **Dictation** | A text message: Telegram turns your speech into text before you send it | No |
+| **Voice note** | The recording | Yes |
+
+## Dictation: no provider needed
+
+If your Telegram app has its own dictation, speak and send the result **as text**. For Untether it's an ordinary message, so it works with `voice_transcription` off and without an API key ([#1892](https://github.com/littlebearapps/untether/issues/1892)). Your phone's or computer's keyboard dictation works the same way.
+
+!!! note "A voice note always needs a provider"
+    Also when the app shows a live transcript while you record: what arrives is only the audio, and a bot can't ask Telegram to transcribe it.
+
+## Voice notes: enable transcription
+
+Untether transcribes voice notes via a Whisper-compatible endpoint and runs them as normal text prompts.
 
 === "untether config"
 
@@ -54,6 +68,10 @@ requires a specific model name, set `voice_transcription_model` (for example,
 
 !!! tip "Hot-reload"
     Voice transcription settings (`voice_transcription`, model, base URL, API key, prompt) can be toggled by editing `untether.toml` — changes take effect immediately without restarting (requires `watch_config = true`).
+
+## When the provider's limit is used up
+
+Many providers allow only so many requests a day; Groq, for example, has refused voice notes after 100 in one day. The limit belongs to the account, so it's shared by every bot and host that uses the same key or organisation. Untether then says that the limit is used up and, if the provider names a time, when voice notes should work again ([#1892](https://github.com/littlebearapps/untether/issues/1892)). Until then, use dictation or type your message.
 
 ## Improve recognition of names
 

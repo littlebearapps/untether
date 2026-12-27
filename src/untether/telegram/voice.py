@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import io
 import ipaddress
+import math
 import re
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 from urllib.parse import urlparse
 
-from openai import APIConnectionError, AsyncOpenAI, OpenAIError
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, OpenAIError
 
 from ..logging import get_logger
 from ..triggers.ssrf import (
@@ -113,12 +114,28 @@ def resolve_transcription_prompt(configured: str | None) -> str | None:
     return configured or None
 
 
+# #1892: Telegram's dictation sends plain text, so it needs no provider. A bot
+# can't ask Telegram to transcribe a voice note (Bot API 10.5).
+VOICE_DICTATION_TIP = (
+    "to talk to your agent without one, use telegram's own dictation if your app "
+    "has it: speak, and send the result as text."
+)
+
 VOICE_TRANSCRIPTION_DISABLED_HINT = (
-    "voice transcription is disabled. enable it in config:\n"
+    "a voice note needs a transcription service, and that's turned off here. "
+    f"{VOICE_DICTATION_TIP}\n"
+    "to use voice notes, turn it on in config:\n"
     "```toml\n"
     "[transports.telegram]\n"
     "voice_transcription = true\n"
     "```"
+)
+
+VOICE_TRANSCRIPTION_NO_KEY_HINT = (
+    "a voice note needs a transcription service, and no API key is set for one. "
+    f"{VOICE_DICTATION_TIP}\n"
+    "to use voice notes, set `voice_transcription_api_key` under "
+    "`[transports.telegram]` in untether.toml."
 )
 
 # Shown when the transcription request fails at the transport level
@@ -360,6 +377,40 @@ async def check_voice_endpoint(
         return None
 
 
+_RETRY_IN_RE = re.compile(
+    r"try again in ((?:\d{1,6}(?:\.\d{1,9})?(?:ms|[dhms]))+)", re.IGNORECASE
+)
+_RETRY_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|[dhms])", re.IGNORECASE)
+_RETRY_UNIT_S = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def _limit_reply(exc: OpenAIError) -> str | None:
+    """#1892: the reply for a provider that refuses because its limit or quota
+    is used up, else None. Only a waiting time is taken from its answer, which
+    can name the organisation."""
+    if not isinstance(exc, APIStatusError) or not (
+        exc.status_code in (402, 429) or exc.code == "insufficient_quota"
+    ):
+        return None
+    wait_s = 0.0
+    if found := _RETRY_IN_RE.search(str(exc)):
+        wait_s = sum(
+            float(number) * _RETRY_UNIT_S[unit.lower()]
+            for number, unit in _RETRY_PART_RE.findall(found[1])
+        )
+    elif re.fullmatch(
+        r"\d{1,6}(\.\d+)?", after := exc.response.headers.get("retry-after", "")
+    ):
+        wait_s = float(after)
+    minutes = math.ceil(wait_s / 60)
+    when = f"{minutes // 60}h {minutes % 60}m" if minutes >= 60 else f"{minutes} min"
+    again = f" voice notes should work again in about {when}." if minutes else ""
+    return (
+        f"the transcription service's limit is used up.{again} telegram's own "
+        "dictation (speak, send as text) or a typed message works right away."
+    )
+
+
 class VoiceTranscriber(Protocol):
     async def transcribe(
         self,
@@ -531,6 +582,13 @@ async def transcribe_voice(
         # "Connection error." string the user would otherwise see.
         if isinstance(exc, APIConnectionError):
             await reply(text=VOICE_TRANSCRIPTION_CONNECTION_HINT)
+            return None
+        if (limit := _limit_reply(exc)) is not None:
+            await reply(text=limit)
+            return None
+        if type(exc) is OpenAIError and "api_key" in str(exc):
+            # The SDK's own error: it won't start without a key.
+            await reply(text=VOICE_TRANSCRIPTION_NO_KEY_HINT)
             return None
         # #200: don't leak URLs / absolute paths / internal class names back
         # to the Telegram user. Full detail is in the structlog record above.

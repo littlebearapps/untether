@@ -374,6 +374,8 @@ Press **y** or **Enter** to save. You'll see:
 
 Untether is now running and listening for messages!
 
+To talk instead of typing, use Telegram's own dictation if your app has it and send the result as text; only voice notes need a transcription service. See [Voice notes](../how-to/voice-notes.md).
+
 !!! untether "Untether"
     🐕 **untether is ready** (v0.36.1)
 

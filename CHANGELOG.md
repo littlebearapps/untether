@@ -12,6 +12,7 @@
 
 ### fixes
 
+- **fix(voice):** when the transcription provider's limit is used up, the reply says so in plain words, with when voice notes should work again if the provider names a time, instead of its raw error. That reply, and the one for a voice note with transcription off or no API key, now points to Telegram's own dictation, which sends text and needs no provider [#1892](https://github.com/littlebearapps/untether/issues/1892)
 - **fix(claude):** `/cancel` and `/new` stop background agents and shell commands at once. Claude Code let them go on for up to 15 seconds, and Claude could start another turn that changed files, after the chat said "Stopped". The same goes for a change of mode, model or project, a cost or time limit. The chat now says "Stopping" first and "Stopped" when it's true, and a second `/cancel` in between gets an answer. The session can still be resumed [#1877](https://github.com/littlebearapps/untether/issues/1877)
 - **fix(telegram):** `/cancel` or `/new` right after an album drops the whole album, as it does a single file: nothing is saved, no run starts and the chat says so. For about a second after you sent it, the album was missed and ran anyway [#1872](https://github.com/littlebearapps/untether/issues/1872)
 - **fix(progress):** `/verbose` now applies from your next message while a live session is open (Claude Code, Codex app-server, Antigravity). It had no effect until the session closed [#1871](https://github.com/littlebearapps/untether/issues/1871)

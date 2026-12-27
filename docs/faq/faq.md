@@ -199,7 +199,9 @@ Yes. Add `model = "sonnet"` (and optionally `reasoning = "low"`) to the `[[trigg
 
 ## Can I send voice notes instead of typing?
 
-Yes — record a voice message in Telegram and Untether transcribes it via a Whisper-compatible endpoint, then runs the transcribed text as a normal prompt. Configure in `untether.toml`:
+Yes. If your Telegram app has its own dictation, speak and send the result as text: that needs no provider or API key.
+
+You can also record a voice message: Untether transcribes it via a Whisper-compatible endpoint, then runs the transcribed text as a normal prompt. Configure in `untether.toml`:
 
 ```toml
 [transports.telegram]
