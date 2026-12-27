@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from untether.runners.claude import _format_diff_preview
+from pathlib import Path
+
+import pytest
+
+from untether.runners.claude import _format_diff_preview, _rescue_input_details
 
 
 class TestFormatDiffPreview:
@@ -230,8 +234,9 @@ class TestUnifiedDiffPreview963:
         diff = "\n".join(f"+line {i} " + "x" * 80 for i in range(12))
         out = format_unified_diff_preview("a.txt", diff)
         body = out.splitlines()[2:-1]  # fence, path … fence
-        assert len(body) == 9  # 8 lines + the "more" note
-        assert "…(4 more lines)" in body[-1]
+        assert len(body) == 10  # 8 lines + the "more" note + the fence
+        assert "…(4 more lines)" in body[-2]
+        assert "⚠️ long change (12 lines): 4 aren't shown" in out.splitlines()[-1]
         # #1834: a cut line says how much is hidden.
         assert all(line.endswith("x…(28 more characters)") for line in body[:8])
 
@@ -386,3 +391,46 @@ class TestInputPreview1586:
         from untether.markdown import inline_code
 
         assert inline_code("café ✅") == "`café ✅`"
+
+
+@pytest.mark.parametrize("diff", [None, True, False])
+@pytest.mark.parametrize("subagent", [None, "agent-1"])
+def test_1886_claude_card_says_what_an_empty_write_does(
+    tmp_path: Path, diff: bool | None, subagent: str | None
+) -> None:
+    from tests.test_waiting_request_card import _claude_card
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+
+    old = tmp_path / "old.txt"
+    old.write_text("keep me")
+
+    def card(tool: str, path: Path, **text: str) -> str:
+        with apply_run_options(EngineRunOptions(diff_preview=diff)):
+            event = _claude_card(
+                "r1", tool_name=tool, agent_id=subagent, file_path=str(path), **text
+            )
+        return event.action.title
+
+    emptied = card("Write", old, content="")
+    assert str(old) in emptied and "Empties this file" in emptied
+    created = card("Write", tmp_path / "new.txt", content="")
+    assert "new.txt" in created and "Creates this file, empty." in created
+    nothing = card("Edit", old, old_string="", new_string="")
+    assert str(old) in nothing and "no old and no new text" in nothing
+    assert "Empties" not in card("Write", old, content="x")
+    # The card of a request that got none in its turn.
+    rescued = _rescue_input_details("Write", {"file_path": str(old), "content": ""})
+    assert "Empties this file" in rescued
+
+
+def test_1886_a_cut_change_says_so_like_a_cut_command() -> None:
+    long = "\n".join(f"line {n}" for n in range(150))
+    text = _format_diff_preview("Write", {"file_path": "a.txt", "content": long})
+    assert text.endswith(
+        "⚠️ long change (150 lines): 142 aren't shown — "
+        "Deny unless you know what it writes"
+    )
+    edit = {"file_path": "a.txt", "old_string": long, "new_string": "a\nb"}
+    assert "(152 lines): 146 aren't shown" in _format_diff_preview("Edit", edit)
+    eight = {"file_path": "a.txt", "content": "x\n" * 8}
+    assert "⚠️" not in _format_diff_preview("Write", eight)

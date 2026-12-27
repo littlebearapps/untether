@@ -8,6 +8,7 @@ own tools onto those shapes before calling it.
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any
 
@@ -48,6 +49,39 @@ def _replace_all_note(tool_input: dict[str, Any]) -> str:
     return "\n⚠️ Replaces every match in this file"
 
 
+def _cut_note(total: int, shown: int) -> str:
+    # #1886: as for a shortened command.
+    if total <= shown:
+        return ""
+    return (
+        f"\n⚠️ long change ({total} lines): {total - shown} aren't shown — "
+        "Deny unless you know what it writes"
+    )
+
+
+def format_empty_change(tool_name: str, tool_input: dict[str, Any]) -> str:
+    """#1886: a Write with no content, or an Edit with neither old nor new text:
+    the file and what Approve does to it, with no diff to show. Else ""."""
+    from ..utils.paths import get_run_base_dir, relativize_path
+
+    path = str(tool_input.get("file_path") or "")
+    if tool_name == "Write" and not tool_input.get("content"):
+        there = os.path.join(get_run_base_dir() or os.getcwd(), path)
+        note = (
+            "⚠️ Empties this file: everything in it is deleted."
+            if path and os.path.exists(there)
+            else "Creates this file, empty."
+        )
+    elif tool_name == "Edit" and not (
+        tool_input.get("old_string") or tool_input.get("new_string")
+    ):
+        note = "⚠️ This edit has no old and no new text."
+    else:
+        return ""
+    name = visible_controls(relativize_path(path)).replace("\n", "\\n")
+    return f"📝 {inline_code(name)}\n{note}" if path else note
+
+
 def format_command_preview(command: str, max_len: int = 1000) -> str:
     """The exact command an approval runs (#963): ``$ `cmd``` or a fenced
     block, cut only past *max_len* with the cut said out loud."""
@@ -85,7 +119,7 @@ def format_unified_diff_preview(path: str, diff: str) -> str:
     out.extend(_truncate(line, _MAX_LINE_LEN) for line in lines[:_MAX_PREVIEW_LINES])
     if len(lines) > _MAX_PREVIEW_LINES:
         out.append(f"  …({len(lines) - _MAX_PREVIEW_LINES} more lines)")
-    return _fenced(out)
+    return _fenced(out) + _cut_note(len(lines), _MAX_PREVIEW_LINES)
 
 
 def format_diff_preview(tool_name: str, tool_input: dict[str, Any]) -> str:
@@ -114,7 +148,14 @@ def format_diff_preview(tool_name: str, tool_input: dict[str, Any]) -> str:
         lines.extend(f"+ {_truncate(line, max_line_len)}" for line in new_lines[:half])
         if len(new_lines) > half:
             lines.append(f"  …({len(new_lines) - half} more added)")
-        return _fenced(lines) + _replace_all_note(tool_input)
+        return (
+            _fenced(lines)
+            + _cut_note(
+                len(old_lines) + len(new_lines),
+                min(len(old_lines), half) + min(len(new_lines), half),
+            )
+            + _replace_all_note(tool_input)
+        )
 
     if tool_name == "Write":
         file_path = tool_input.get("file_path", "")
@@ -132,7 +173,7 @@ def format_diff_preview(tool_name: str, tool_input: dict[str, Any]) -> str:
             lines.append(f"+ {_truncate(line, max_line_len)}")
         if line_count > max_preview_lines:
             lines.append(f"  …({line_count - max_preview_lines} more lines)")
-        return _fenced(lines)
+        return _fenced(lines) + _cut_note(line_count, max_preview_lines)
 
     if tool_name == "Bash":
         return format_input_preview(tool_name, tool_input)
@@ -182,6 +223,8 @@ def format_input_preview(tool_name: str, tool_input: Any) -> str:
         return text.strip("\n")
     if tool_name in _NO_INPUT_DUMP:
         return ""
+    if empty := format_empty_change(tool_name, tool_input):
+        return empty
     body = json.dumps(tool_input, ensure_ascii=False, indent=1, default=str)
     # Escape before the cut so the stated count holds (#1586 review). Not
     # redacted on purpose: the approver must see exactly what Approve runs.
