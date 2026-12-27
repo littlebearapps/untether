@@ -809,6 +809,9 @@ class AppServerRunState(CodexRunState):
     # not yet seen as a userMessage (by its clientUserMessageId).
     steer_waits: dict[int, _SteerWait] = field(default_factory=dict)
     steer_texts: dict[str, str] = field(default_factory=dict)
+    # #1876: the answers to this turn's closed questions, one of which Codex
+    # read (steer id -> whether it came from the card).
+    answer_steers: dict[str, bool] = field(default_factory=dict)
     # #1876: the ``not_run`` notice for steers the turn that ended never read.
     unread_steers: dict[str, list[str]] | None = None
     # #1874: the turn ended before Codex read all that was sent into it.
@@ -3096,6 +3099,9 @@ class CodexAppServerRunner(CodexRunner):
             if pending.answer is None:
                 withdraw(request_id)  # ``/steer <answer>``
             pending.answer, pending.read_uuid = "answered", steer_uuid
+            state.answer_steers |= {
+                u: u == pending.answer_uuid for u in pending.steer_uuids
+            }
             del cards.pending[request_id]
             cards.by_rpc.pop(pending.rpc_id, None)
             state.async_questions = [
@@ -3308,11 +3314,12 @@ class CodexAppServerRunner(CodexRunner):
             p.method == approvals.ASYNC_QUESTION and p.answer is not None
             for p in (state.cards.pending.values() if state.cards else ())
         )
+        closed, state.answer_steers = state.answer_steers, {}
         if state.interrupted_turn == turn.id:
             return  # /cancel, /new, time limit: the session's end says it
         undecided = {w.command_uuid for w in state.steer_waits.values()}
         # steer id -> whether it came from the question's card
-        answers = {
+        answers = closed | {
             u: u == p.answer_uuid
             for p in (state.cards.pending.values() if state.cards else ())
             for u in p.steer_uuids

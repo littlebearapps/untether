@@ -269,6 +269,38 @@ async def test_1850_the_first_of_two_answers_closes_the_card(
     assert _completed(events).answer == "done steered"
 
 
+@pytest.mark.parametrize("second", ["/steer", "card"])
+async def test_1876_the_second_of_two_answers_never_read_is_reported(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch, second: str
+) -> None:
+    """Codex reads the first and ends its turn: the second is lost, and its
+    sender hears that at the turn's end."""
+    told: list[tuple[str, Any]] = []
+
+    async def notify(_state: Any, kind: str, payload: Any) -> None:
+        told.append((kind, payload))
+
+    monkeypatch.setattr(gate, "_notify", notify)
+    fake = _waiting(tmp_path, steer_echo_first_only=True)
+    card_uuid: list[str] = []
+
+    async def answer_twice(rids: list[str]) -> None:
+        cards = gate._RUNS_BY_THREAD[THREAD].cards
+        assert cards is not None
+        card_uuid.append(cards.pending[rids[0]].answer_uuid)
+        await gate.STEER_BACKEND.steer(THREAD, "Bash", command_uuid="u1")
+        if second == "card":
+            await answer_ask_question(rids[0], "Python")
+        else:
+            await gate.STEER_BACKEND.steer(THREAD, "Python", command_uuid="u2")
+
+    await _drive(fake, answer_twice)
+    lost = card_uuid if second == "card" else ["u2"]
+    assert [p for kind, p in told if kind == "not_run"] == [
+        {"command_uuids": lost, "answers": lost if second == "card" else []}
+    ]
+
+
 async def test_refused_answer_is_not_lost(tmp_path: Path, project: Path) -> None:
     """The turn ended first: the final asks."""
     fake = _waiting(tmp_path, steer_error="no active turn to steer")
