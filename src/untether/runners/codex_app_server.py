@@ -3778,6 +3778,9 @@ async def inject_when_idle(
                         return True
                     if outcome != "busy":
                         break
+                    if cancel is not None:
+                        # #1867: nothing was written, so its card can drop it.
+                        cancel.claimed = False
         await anyio.sleep(poll_s)
     await close_live_session(
         session_id,

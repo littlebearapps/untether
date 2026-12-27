@@ -1233,3 +1233,50 @@ async def test_1867_a_second_tap_leaves_the_running_turn_alone(
     fake = Fake(tmp_path, messages=[["ANSWER A", "final_answer"]], complete_delay=1.5)
     await double_tap_while_running(_live_runner(fake), RESUME, "ANSWER A")
     assert len(fake.requests("turn/start")) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_1867_a_busy_codex_leaves_the_message_cancellable(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
+) -> None:
+    """Codex began a turn of its own between the check and the write: nothing
+    was written, so the message waits on, and its card can still drop it."""
+    from untether.scheduler import InjectCancel
+
+    real, tries = gate.start_followup, []
+
+    async def busy_first(state: Any, text: str, **kw: Any) -> str:
+        assert token.claimed
+        tries.append(text)
+        return "busy" if len(tries) == 1 else await real(state, text, **kw)
+
+    monkeypatch.setattr(gate, "start_followup", busy_first)
+    fake, token = Fake(tmp_path), InjectCancel()
+
+    async def body(run: LiveRun) -> None:
+        outcome: list[bool] = []
+
+        async def inject() -> None:
+            outcome.append(
+                await BACKEND.inject_when_idle(
+                    THREAD, "next", command_uuid="f1", cancel=token
+                )
+            )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(inject)
+            while not tries:
+                await anyio.sleep(0.01)
+            assert not token.claimed
+            token.cancelled = cancelled
+        assert outcome == [not cancelled]
+        assert len(tries) == (1 if cancelled else 2)
+        if not cancelled:
+            await run.until(_turn_done(2))
+
+    await _live(fake, body)

@@ -8055,6 +8055,7 @@ class FollowupTurnRouter:
         on_turn_started: Callable[[], None] | None = None,
         discard_progress: Callable[[_TurnCtx], Awaitable[None]] | None = None,
         on_turn_opened: Callable[[_TurnCtx], None] | None = None,
+        on_turn_ended: Callable[[_TurnCtx], None] | None = None,
     ) -> None:
         self._new_tracker = new_tracker
         # Re-reads ``[progress]`` so a hot-reloaded toggle reaches turns of
@@ -8063,6 +8064,9 @@ class FollowupTurnRouter:
         self._on_turn_started = on_turn_started
         # Sees the turn as soon as it is open, before any Telegram wait.
         self._on_turn_opened = on_turn_opened
+        # Likewise as soon as its result is in: the next turn may be running
+        # before this one's answer has been sent.
+        self._on_turn_ended = on_turn_ended
         self._create_progress = create_progress
         self._close_progress = close_progress
         self._deliver = deliver
@@ -8294,6 +8298,8 @@ class FollowupTurnRouter:
                 header=ctx.header,
             )
         ctx.delivery["ended"] = True  # #1815: /export has this turn's ending
+        if self._on_turn_ended is not None:
+            self._on_turn_ended(ctx)
         completed = CompletedEvent(
             engine=evt.engine,
             ok=bool(evt.ok),
@@ -10659,9 +10665,15 @@ async def handle_message(
             ctx.progress_ref is not None
             and running_task is not None
             and running_tasks is not None
+            and not ctx.delivery.get("ended")
         ):
             running_tasks[ctx.progress_ref] = running_task
             running_task.cancelled_followups.pop(ctx.progress_ref, None)
+
+    def _unregister_turn_card(ctx: _TurnCtx) -> None:
+        """#1867: a cancel on it would stop the turn after this one."""
+        if ctx.progress_ref is not None and running_tasks is not None:
+            running_tasks.pop(ctx.progress_ref, None)
 
     async def _create_turn_progress(ctx: _TurnCtx) -> None:
         st = await send_initial_progress(
@@ -10704,9 +10716,7 @@ async def handle_message(
         if running_task is not None:
             turn_edits.cancel_event = running_task.cancel_requested
         ctx.edits = turn_edits
-        if ctx.progress_ref is not None and running_tasks is not None:
-            # The edit may have failed over to a new message.
-            running_tasks.pop(ctx.progress_ref, None)
+        _unregister_turn_card(ctx)  # the edit may have moved to a new message
         ctx.progress_ref = st.ref
         _register_turn_card(ctx)
         scope = anyio.CancelScope()
@@ -10734,8 +10744,7 @@ async def handle_message(
                 await ctx.edits.delete_ephemeral()
         if ctx.edits_scope is not None:
             ctx.edits_scope.cancel()
-        if ctx.progress_ref is not None and running_tasks is not None:
-            running_tasks.pop(ctx.progress_ref, None)
+        _unregister_turn_card(ctx)
 
     async def _delete_turn_ephemeral(turn_edits: ProgressEdits) -> None:
         # Shielded and bounded (as the run-end ``turn_router.aclose``), so a
@@ -10958,6 +10967,7 @@ async def handle_message(
         create_progress=_create_turn_progress,
         close_progress=_close_turn_progress,
         on_turn_opened=_register_turn_card,
+        on_turn_ended=_unregister_turn_card,
         discard_progress=_discard_turn_progress,
         deliver=_deliver_turn,
         default_reply_to=user_ref,
