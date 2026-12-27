@@ -1105,7 +1105,7 @@ def _dispatch_builtin_command(
         # #1265: later prompts in this chat wait for the change to land;
         # #1539: and it waits for the settings commands sent before it.
         task_group = settings_barrier.Guarded(
-            task_group, msg.chat_id, msg.message_id, wait=True
+            task_group, msg.chat_id, msg.message_id, wait=True, command=command_id
         )
     if command_id == "file":
         if not cfg.files.enabled:
@@ -2354,6 +2354,9 @@ class MediaGroupBuffer:
             if not messages:
                 return
             arrival_mode.join(key[0], [msg.message_id for msg in messages])
+            await settings_barrier.wait_before(  # #1875
+                key[0], messages[0].message_id, listen=True
+            )
             listen_mode = await resolve_listen_mode(
                 chat_id=messages[0].chat_id,
                 thread_id=messages[0].thread_id,
@@ -5047,6 +5050,16 @@ async def run_main_loop(
                 line = cfg.runtime.format_context_line(ran_in)
                 return f"\N{LABEL} {line}" if line else ""
 
+            def is_for_bot(msg: TelegramIncomingMessage) -> bool:
+                """Whatever the listen mode is."""
+                return should_trigger_run(
+                    msg,
+                    bot_username=state.bot_username,
+                    runtime=cfg.runtime,
+                    command_ids=state.command_ids,
+                    reserved_chat_commands=state.reserved_chat_commands,
+                )
+
             async def route_message(msg: TelegramIncomingMessage) -> None:
                 if thread_filter_for(msg) is not None:
                     note_thread_scoped_chat(msg.chat_id)  # #1591
@@ -5181,20 +5194,20 @@ async def run_main_loop(
                 ):
                     return
 
-                listen_mode = await resolve_listen_mode(
-                    chat_id=chat_id,
-                    thread_id=msg.thread_id,
-                    chat_prefs=state.chat_prefs,
-                    topic_store=state.topic_store,
-                )
-                if listen_mode == "mentions" and not should_trigger_run(
-                    msg,
-                    bot_username=state.bot_username,
-                    runtime=cfg.runtime,
-                    command_ids=state.command_ids,
-                    reserved_chat_commands=state.reserved_chat_commands,
-                ):
-                    return
+                if not is_for_bot(msg):
+                    # #1875: only in a chat's line (``route_update``), so it
+                    # never holds the update loop.
+                    await settings_barrier.wait_before(
+                        chat_id, msg.message_id, listen=True
+                    )
+                    listen_mode = await resolve_listen_mode(
+                        chat_id=chat_id,
+                        thread_id=msg.thread_id,
+                        chat_prefs=state.chat_prefs,
+                        topic_store=state.topic_store,
+                    )
+                    if listen_mode == "mentions":
+                        return
 
                 if msg.voice is not None:
                     from ..triggers.ssrf import parse_networks
@@ -5770,7 +5783,9 @@ async def run_main_loop(
                     and split_followup_command(command_id, args_text) is None
                 ):
                     # #1869: the messages after it must know of it already.
-                    routed = settings_barrier.announce(msg.chat_id, msg.message_id)
+                    routed = settings_barrier.announce(
+                        msg.chat_id, msg.message_id, command_id
+                    )
 
                 async def run() -> None:
                     try:
@@ -5980,6 +5995,13 @@ async def run_main_loop(
                 if (
                     update.voice is not None
                     or (update.chat_id, update.thread_id) in voice_tails
+                    # #1875: a /listen sent before it decides whether it counts.
+                    or (
+                        settings_barrier.pending_before(
+                            update.chat_id, update.message_id, listen=True
+                        )
+                        and not is_for_bot(update)
+                    )
                 ):
                     route_in_line(update)
                     return

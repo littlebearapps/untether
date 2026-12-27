@@ -12,6 +12,7 @@
 
 ### fixes
 
+- **fix(telegram):** a message sent right after `/listen` is judged by the new listen mode, albums and voice notes too. It could be dropped without a word after `/listen all`, or still be answered after `/listen mentions` [#1875](https://github.com/littlebearapps/untether/issues/1875)
 - **fix(core):** the reminder for a waiting approval or question comes 10 minutes after it was asked. It started again whenever something else happened in the run, so a busy background agent could put it off for as long as it worked [#1879](https://github.com/littlebearapps/untether/issues/1879)
 - **fix(claude):** with `/planmode off`, a plan card no longer says that Claude still asks before each action: after Approve, file edits in the project run without asking, and the card says so [#1878](https://github.com/littlebearapps/untether/issues/1878)
 - **fix(plan):** in plan-auto on Codex and Claude Code, a plan is approved by itself only if the chat is still in plan-auto, or in a looser mode, at that moment. If you switched to a stricter one while the plan was being written, files still changed. Now you get the plan card with its buttons, and in Safe on Codex nothing is carried out. A newer message of yours also comes before the plan, as with a tap on Approve [#1874](https://github.com/littlebearapps/untether/issues/1874)

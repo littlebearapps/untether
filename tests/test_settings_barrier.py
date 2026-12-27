@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ from untether.settings import TelegramFilesSettings
 from untether.telegram import arrival_order, settings_barrier
 from untether.telegram.api_models import File
 from untether.telegram.bridge import TelegramBridgeConfig
-from untether.telegram.chat_prefs import ChatPrefsStore
+from untether.telegram.chat_prefs import ChatPrefsStore, shared_prefs_store
 from untether.telegram.types import (
     TelegramDocument,
     TelegramIncomingMessage,
@@ -561,3 +562,153 @@ async def test_1804_drop_an_at_waiting_for_settings(
     dropped = any(f"Dropped 1 message sent just before {command}" in t for t in texts)
     assert dropped is (command is not None)
     assert scheduled == ([] if command else ["go"])
+
+
+# --- /listen decides about the messages sent after it (#1875) ---------------------
+
+
+class ListenChat:
+    """`/listen <mode>` is held until ``release``; prompts that ran, in order."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.release, self.held = anyio.Event(), anyio.Event()
+        self.prompts: list[str] = []
+        chat = self
+
+        class Runner(ModeRecordingRunner):
+            async def run(
+                self, prompt: str, resume: ResumeToken | None
+            ) -> AsyncIterator[UntetherEvent]:
+                chat.prompts.append(prompt.rsplit("\n", 1)[-1])
+                async for event in super().run(prompt, resume):
+                    yield event
+
+        self.cfg = _cfg(tmp_path, Runner(), FakeTransport())
+        self.prefs = shared_prefs_store(tmp_path / "untether.toml")
+        original = ChatPrefsStore.set_listen_mode
+
+        async def held_set(store: ChatPrefsStore, *args: Any) -> None:
+            self.held.set()
+            await self.release.wait()
+            await original(store, *args)
+
+        self.set_now = partial(original, self.prefs, CHAT)
+        monkeypatch.setattr(ChatPrefsStore, "set_listen_mode", held_set)
+
+    async def drive(self, *steps: Any) -> None:
+        async def poller(_cfg: TelegramBridgeConfig):
+            for step in steps:
+                if callable(step):
+                    await step()
+                else:
+                    yield step
+            self.release.set()
+            await anyio.sleep(0.2)
+
+        with anyio.fail_after(10):
+            await telegram_loop.run_main_loop(self.cfg, poller)
+
+
+@pytest.fixture
+def listen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ListenChat:
+    return ListenChat(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("before", "command", "ran"),
+    [
+        ("mentions", "/listen all", ["after", "and one more"]),
+        ("mentions", "/trigger all", ["after", "and one more"]),
+        ("mentions", "/listen clear", ["after", "and one more"]),
+        ("all", "/listen mentions", ["sent before"]),
+        ("mentions", "/listen show", []),
+    ],
+)
+async def test_listen_counts_for_the_messages_after_it(
+    listen: ListenChat, before: str, command: str, ran: list[str]
+) -> None:
+    await listen.set_now(before)
+    await listen.drive(
+        _msg("sent before", 9),
+        partial(anyio.sleep, 0.1),
+        _msg(command, 10),
+        _msg("after", 11),
+        partial(anyio.sleep, 0.1),
+        _msg("and one more", 12),
+    )
+    assert listen.prompts == ran
+    assert settings_barrier._IN_FLIGHT == {} and not settings_barrier._LISTEN
+
+
+async def test_a_waiting_listen_holds_nothing_else(listen: ListenChat) -> None:
+    """Not the update loop, and no other chat."""
+    await listen.set_now("mentions")
+
+    async def others_ran() -> None:
+        with anyio.fail_after(5):
+            while len(listen.prompts) < 1 or not any(
+                "nothing" in call["message"].text
+                for call in listen.cfg.exec_cfg.transport.send_calls  # type: ignore[attr-defined]
+            ):
+                await anyio.sleep(0.01)
+        assert not listen.release.is_set()
+        assert listen.prompts == ["elsewhere"]
+
+    await listen.drive(
+        _msg("/listen all", 10),
+        listen.held.wait,
+        _msg("here", 11),
+        replace(_msg("elsewhere", 12), chat_id=CHAT + 1, sender_id=CHAT + 1),
+        replace(_msg("/cancel", 13), chat_id=CHAT + 2, sender_id=CHAT + 2),
+        others_ran,
+    )
+    assert listen.prompts == ["elsewhere", "here"]
+
+
+async def test_ignored_messages_wait_for_no_other_setting(
+    listen: ListenChat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def held(*_: Any, **__: Any) -> None:
+        listen.held.set()
+        await listen.release.wait()
+
+    monkeypatch.setattr(ChatPrefsStore, "set_engine_override", held)
+    await listen.set_now("mentions")
+    with capture_logs() as logs:
+        await listen.drive(
+            _msg("/planmode on", 10),
+            listen.held.wait,
+            _msg("chatter", 11),
+            partial(anyio.sleep, 0.1),
+        )
+    assert listen.prompts == []
+    assert not [e for e in logs if e["event"] == "prompt.settings_wait"]
+
+
+@pytest.mark.parametrize("command", ["/listen all", "/listen mentions"])
+async def test_listen_and_an_album_or_a_voice_note(
+    listen: ListenChat, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    counts = command.endswith("all")
+    await listen.set_now("mentions" if counts else "all")
+    heard: list[int] = []
+
+    async def transcribe(*, msg: TelegramIncomingMessage, **_: Any) -> None:
+        heard.append(msg.message_id)
+
+    async def album(_cfg: Any, messages: list[Any], *_: Any, **__: Any) -> None:
+        heard.append(messages[0].message_id)
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    monkeypatch.setattr(telegram_loop, "handle_media_group", album)
+    listen.cfg.files = TelegramFilesSettings(enabled=True)
+    doc = TelegramDocument("doc", "hello.txt", "text/plain", 5, {})
+    voice = TelegramVoice("v", "audio/ogg", 1, 1, {})
+    await listen.drive(
+        _msg(command, 10),
+        listen.held.wait,
+        replace(_msg("read this", 11), document=doc, media_group_id="album"),
+        replace(_msg("", 12), voice=voice),
+        partial(anyio.sleep, 0.2),
+    )
+    assert sorted(heard) == ([11, 12] if counts else [])
