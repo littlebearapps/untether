@@ -431,9 +431,16 @@ for line in sys.stdin:
         out({"id": rid, "result": {"turnId": p["expectedTurnId"]}})
         if SC.get("steer_then_exit"):
             sys.exit(0)
+        if SC.get("steer_unread"):  # #1876: taken, then the turn ends first
+            time.sleep(0.3)
+            completed(p["threadId"], "turn-1", SC["steer_unread"])
+            continue
         out({"method": "item/started", "params": {"threadId": p["threadId"],
              "turnId": "turn-1", "item": {"type": "userMessage", "id": "um-s",
              "clientId": p.get("clientUserMessageId"), "content": p["input"]}}})
+        if SC.get("steer_read_then"):
+            completed(p["threadId"], "turn-1", SC["steer_read_then"])
+            continue
         if SC.get("complete_after_steer"):
             out({"method": "item/completed", "params": {"threadId": p["threadId"],
                  "turnId": "turn-1", "item": {"type": "agentMessage", "id": "m-s",

@@ -5436,10 +5436,17 @@ async def run_main_loop(
                         # #1850: an answer the turn can't take any more is never
                         # passed on as a prompt: the chat may be on another run.
                         if flow is not None and (
-                            typing or flow.by_steer or len(flow.questions) > 1
+                            typing or flow.steer_uuid or len(flow.questions) > 1
                         ):
                             success = await take_typed_answer(
-                                flow, text, at=msg.received_at
+                                flow,
+                                text,
+                                at=msg.received_at,
+                                reply_to=MessageRef(
+                                    channel_id=chat_id,
+                                    message_id=msg.message_id,
+                                    thread_id=msg.thread_id,
+                                ),
                             )
                             if success is None:
                                 tg.start_soon(

@@ -341,7 +341,7 @@ async def maybe_steer(
                 partial(asking_session_is, session_id=session_id),
             )
         ]
-        if any(flow is None or not flow.by_steer for flow in asked):
+        if any(flow is None or flow.steer_uuid is None for flow in asked):
             # The CLI is blocked on the question; an answer, not a steer, is
             # what it needs. Plain text already answered it upstream.
             logger.info("steer.skipped", chat_id=chat_id, reason="ask_pending")

@@ -247,6 +247,10 @@ App-server only; exec is unchanged. Kill switches: `[watchdog] live_sessions = f
   clientUserMessageId}` (`codex.app_server.steer_accepted`, then `steer_delivered` when Codex echoes the
   `userMessage` with that `clientId`, which gives the `↪️ steer received` row). A refusal (`no active turn`, a turn id
   mismatch, a compact or review turn) logs `codex.app_server.steer_refused` and queues with "The current run is ending".
+  A steer Codex took but hadn't echoed when the turn stopped is lost ([#1876](https://github.com/littlebearapps/untether/issues/1876)): `_note_unread_steers`
+  hands it to the bridge's `not_run` notice (shared with Antigravity) at the turn's end, "Codex stopped before it read
+  this message — please send it again" (`codex.steer.not_run`). A card's answer to an async question too, also when the
+  turn completed. After `/cancel`, `/new` or a time limit the session's end says it, as before.
   A steer sent but never answered is reported steered and never queued twice. When the chat's options or folder no
   longer match the ones the run started with (`steer_options_match`), nothing is sent: `options_changed`, the message
   queues ([#1824](https://github.com/littlebearapps/untether/issues/1824)).

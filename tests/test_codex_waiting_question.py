@@ -5,7 +5,8 @@ The fake app-server sends the question and then holds the turn until a
 tests go through ``run_main_loop`` with the chat on its default follow-up
 setting (Queue), where a plain message would wait behind the very turn that
 waits for it. What a turn that ends by itself does is in
-``test_codex_async_questions.py`` (#1688).
+``test_codex_async_questions.py`` (#1688). Last: a steer or an answer the turn
+took but never read before it stopped is reported at once (#1876).
 """
 
 from __future__ import annotations
@@ -297,12 +298,15 @@ async def _chat(
     fake: Fake,
     *steps: Callable[[str, int], Any],
     monkeypatch: pytest.MonkeyPatch,
+    live: bool = False,
     **settings: Any,
 ) -> Any:
     """``hello`` starts the run; once the question and its push are out, each
     step (request id, card's message id) makes an update."""
     monkeypatch.setattr(loop_mod, "TAP_GUARD_S", 0.0)
-    cfg, transport = _388_loop_cfg(_runner(fake), originator_only=False)  # type: ignore[arg-type]
+    runner: Any = _runner(fake)
+    runner.keep_live, runner.live_poll_s = live, 0.05
+    cfg, transport = _388_loop_cfg(runner, originator_only=False)
     cfg.bot_id = 999
     for name, value in settings.items():
         setattr(cfg, name, value)
@@ -493,3 +497,60 @@ async def test_a_steer_answers_only_for_who_may_answer(
         assert sent.count(refusal) == 1 and left_open == [True]
         assert _steers(fake) == ["Python"]  # only the tap
     assert len(fake.requests("turn/start")) == 1  # nor queued as a prompt
+
+
+_UNREAD = "Codex stopped before it read"
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["live", "per-run"])
+@pytest.mark.parametrize(
+    ("step", "scenario", "notice"),
+    [
+        (_reply("/steer Bash"), {"steer_unread": "interrupted"}, "this message"),
+        (_typed("Bash"), {"steer_unread": "interrupted"}, "your answer"),
+        (_press("aq:opt:1"), {"steer_unread": "interrupted"}, "your answer"),
+        # The final asks the question again.
+        (_press("aq:opt:1"), {"steer_unread": "completed"}, "your answer"),
+        (_reply("/steer Bash"), {"steer_read_then": "interrupted"}, None),
+        (_press("aq:opt:1"), {"steer_read_then": "interrupted"}, None),
+    ],
+    ids=["steer", "typed", "tap", "completed", "steer-read", "tap-read"],
+)
+async def test_1876_a_steer_the_turn_never_read_is_reported_once(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live: bool,
+    step: Callable[[str, int], Any],
+    scenario: dict[str, Any],
+    notice: str | None,
+) -> None:
+    monkeypatch.setattr(gate, "_live_settings", lambda: (True, 0.5, 14400.0))
+    fake = _waiting(tmp_path, complete_after_steer=False, **scenario)
+    cards: list[int] = []
+
+    def noted(rid: str, card: int) -> Any:
+        cards.append(card)
+        return step(rid, card)
+
+    with capture_logs() as logs:
+        # Until the run is over: its end says nothing a second time.
+        transport = await _chat(fake, noted, monkeypatch=monkeypatch, live=live)
+    assert len(_steers(fake)) == 1
+    lost = [c for c in transport.send_calls if "send it again" in c["message"].text]
+    if notice is None:
+        assert lost == []
+        return
+    (told,) = lost
+    replied = told["options"].reply_to.message_id
+    tapped = isinstance(step("", 0), TelegramCallbackQuery)
+    assert replied == (cards[0] if tapped else 501)
+    if live:
+        assert told["message"].text == (
+            f"\N{WARNING SIGN} {_UNREAD} {notice} — please send it again."
+        )
+        # At the turn's end, not when the session closes.
+        names = [e["event"] for e in logs]
+        assert names.index("codex.steer.not_run") < names.index(
+            "codex.live_session.closed"
+        )

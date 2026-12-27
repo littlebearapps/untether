@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -117,7 +116,9 @@ class Pending:
     # any question is ``isSecret`` (D5). Never holds an answer.
     ids: dict[str, str] = field(default_factory=dict)
     secret: bool = False
-    # #1850: the steer that carries the answer to an async question.
+    # #1850, async questions: the id the card's answer is steered with, and
+    # that of the steer that is the answer (the card's, or a ``/steer``).
+    answer_uuid: str = ""
     steer_uuid: str | None = None
 
 
@@ -801,7 +802,7 @@ class CodexResponder:
             else answers[0][1]
         )
         # Before the write: Codex can read the answer before this task goes on.
-        pending.answer, pending.steer_uuid = "answered", str(uuid.uuid4())
+        pending.answer, pending.steer_uuid = "answered", pending.answer_uuid
         outcome = await STEER_BACKEND.steer(
             run.session_key.removeprefix(f"{ENGINE}:"),
             text,

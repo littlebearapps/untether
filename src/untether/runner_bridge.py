@@ -10394,7 +10394,11 @@ async def handle_message(
         if kind == "not_run":
             # Per turn, the first one included (no #887 gate: it isn't a
             # session notice).
-            await _on_steers_not_run(payload)
+            # Off the reader's task: a busy outbox holds a send for seconds.
+            if (tg := turn_task_group["tg"]) is not None:
+                tg.start_soon(_on_steers_not_run, payload)
+            else:
+                await _on_steers_not_run(payload)
             return
         if not live_notices["all"] and payload.get("reason") != "abs_cap":
             return  # #887: before the first result only the time limit speaks
@@ -10915,9 +10919,11 @@ async def handle_message(
 
     async def _on_steers_not_run(payload: dict[str, Any]) -> None:
         """#977: a warm Antigravity turn ended with steers its gate never
-        delivered. They won't run in a later turn, so say so now rather
-        than when the whole process ends."""
+        delivered; #1876: a Codex turn stopped with steers it hadn't read.
+        They won't run in a later turn, so say so now rather than when the
+        whole process ends."""
         sid = progress_tracker.resume
+        answers = payload.get("answers", ())
         for command_uuid in payload.get("command_uuids", []):
             anchor = pop_followup_anchor(command_uuid)
             if anchor is None or sid is None:
@@ -10928,7 +10934,11 @@ async def handle_message(
                 reply_to,
                 placeholder,
                 "\N{WARNING SIGN} Antigravity finished its turn before this "
-                "message reached it — please send it again.",
+                "message reached it — please send it again."
+                if runner.engine == "antigravity"
+                else "\N{WARNING SIGN} Codex stopped before it read "
+                + ("your answer" if command_uuid in answers else "this message")
+                + " — please send it again.",
             )
 
     turn_task_group: dict[str, Any] = {"tg": None}

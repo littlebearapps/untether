@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -803,6 +804,8 @@ class AppServerRunState(CodexRunState):
     # not yet seen as a userMessage (by its clientUserMessageId).
     steer_waits: dict[int, _SteerWait] = field(default_factory=dict)
     steer_texts: dict[str, str] = field(default_factory=dict)
+    # #1876: the ``not_run`` notice for steers the turn that ended never read.
+    unread_steers: dict[str, list[str]] | None = None
     # #1412 item 1: thread/status/changed activeFlags per thread (sub-agent
     # threads too), set while ``active``.
     waiting: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -1264,6 +1267,9 @@ class CodexAppServerRunner(CodexRunner):
                             finally:
                                 state.held_since = None
                     state.inbound = None
+                    if state.unread_steers is not None:
+                        unread, state.unread_steers = state.unread_steers, None
+                        await _notify(state, "not_run", unread)
                     while state.outbox and (
                         state.live_mode or not stream.did_emit_completed
                     ):
@@ -1866,7 +1872,9 @@ class CodexAppServerRunner(CodexRunner):
             request_id=request_id,
             channel_id=channel,
             questions=questions,
-            by_steer=method == approvals.ASYNC_QUESTION,
+            steer_uuid=str(uuid.uuid4())
+            if method == approvals.ASYNC_QUESTION
+            else None,
         )
         _ASK_QUESTION_FLOWS[request_id] = flow
         _PENDING_ASK_REQUESTS[request_id] = (channel, questions[0]["question"])
@@ -1880,6 +1888,7 @@ class CodexAppServerRunner(CodexRunner):
             turn_id=state.turn_id,
             ids=ids,
             secret=secret,
+            answer_uuid=flow.steer_uuid or "",
         )
         cards.by_rpc[rpc_id] = request_id
         logger.info(
@@ -1956,7 +1965,15 @@ class CodexAppServerRunner(CodexRunner):
                 kind="warning",
                 title=title,
                 ok=ok,
-                detail={"request_id": request_id},
+                detail={
+                    "request_id": request_id,
+                    # Read: the bridge owes no "send it again" (#1876).
+                    **(
+                        {"absorbed_command_uuid": pending.steer_uuid}
+                        if pending.answer is not None and pending.steer_uuid
+                        else {}
+                    ),
+                },
             )
         if pending.answer is None:
             withdraw(request_id)
@@ -3205,6 +3222,7 @@ class CodexAppServerRunner(CodexRunner):
             logger.info("codex.app_server.stale_turn_completed", turn_id=turn.id)
             return []
         state.saw_result = True  # sub-agent turns are filtered out upstream
+        self._note_unread_steers(turn, state)
         cards = self._retire_cards(state, turn.id)  # #963: none keep buttons
         state.live_wakeups.clear()
         if state.live_mode and state.completed_turns:
@@ -3255,6 +3273,34 @@ class CodexAppServerRunner(CodexRunner):
             # #1196: a deliberate stop, so the card gets no "send again" fallback.
             usage = {**(usage or {}), "user_stopped": True}
         return [*rows, self._error(state, resume, error, usage)]
+
+    @staticmethod
+    def _note_unread_steers(turn: cas.Turn, state: AppServerRunState) -> None:
+        """#1876: steers Codex took but hadn't read (no echo) when the turn
+        stopped: it drops them, so the bridge says so now, not when the session
+        closes. An answer to a question also when the turn completed: its final
+        asks again."""
+        if state.interrupted_turn == turn.id:
+            return  # /cancel, /new, time limit: the session's end says it
+        undecided = {w.command_uuid for w in state.steer_waits.values()}
+        answers = {
+            p.steer_uuid
+            for p in (state.cards.pending.values() if state.cards else ())
+            if p.method == approvals.ASYNC_QUESTION and p.answer is not None
+        }
+        unread = [
+            u
+            for u in state.steer_texts
+            if u not in undecided and (u in answers or turn.status != "completed")
+        ]
+        if not unread:
+            return
+        for command_uuid in unread:
+            del state.steer_texts[command_uuid]
+        state.unread_steers = {
+            "command_uuids": unread,
+            "answers": [u for u in unread if u in answers],
+        }
 
     def _later_turn_completed(
         self, turn: cas.Turn, state: AppServerRunState
