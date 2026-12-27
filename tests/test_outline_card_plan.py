@@ -4,6 +4,7 @@ out, and text or plans from earlier in the session never stand in for it."""
 from __future__ import annotations
 
 import contextlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -818,3 +819,93 @@ async def test_a_card_taken_back_leaves_no_outline_buttons(plan_file: Path) -> N
         tg.start_soon(edits.run)
         tg.start_soon(drive)
     assert seen == [ref.message_id for ref in transport.delete_calls]
+
+
+# ── #1860: two plan files in one session ────────────────────────────────────
+
+
+@pytest.mark.parametrize("named", [True, False])
+async def test_1860_a_failed_edit_does_not_bring_back_another_plan_file(
+    plan_file: Path, named: bool
+) -> None:
+    state, _ = await _outlined()
+    other = plan_file.with_name("other.md")
+    other.write_text(_plan("other"))
+    plan_file.write_text(_plan("this"))
+    _write(state, "w1", other, _plan("other"))
+    _result(state, "w1", ok=True)
+    _write(state, "e1", plan_file, None, tool="Edit")
+    _result(state, "e1", ok=False)
+    path = plan_file if named else None  # older CLIs don't name it
+    assert _shown(_exit(state, "r2", _plan("this"), path)) == _plan("this")
+    await _tap("approve", "r2")
+    assert state.last_exitplanmode_plan == _plan("this")
+
+
+@pytest.mark.parametrize("ok", [True, False, None])
+async def test_1860_the_request_says_which_file_is_the_plan(
+    plan_file: Path, ok: bool | None
+) -> None:
+    """The last plan file written needn't be the one Approve is about; its
+    result (None: only after the card) doesn't matter either."""
+    state, _ = await _outlined()
+    plan_file.write_text(_plan("this"))
+    other = plan_file.with_name("other.md")
+    _write(state, "w1", other, _plan("other"))
+    if ok is not None:
+        _result(state, "w1", ok=ok)
+    assert _shown(_exit(state, "r2", _plan("this"), plan_file)) == _plan("this")
+    if ok is None:
+        _result(state, "w1", ok=False)
+    assert claude_mod.plan_approval_pending(SID) and not state.auto_deny_queue
+    await _tap("approve", "r2")
+    assert state.last_exitplanmode_plan == _plan("this")
+
+
+async def test_1860_a_write_of_the_named_file_still_beats_a_stale_input(
+    plan_file: Path,
+) -> None:
+    state, _ = await _outlined()
+    plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, _plan("new"))
+    _write(state, "w2", plan_file.with_name("other.md"), _plan("other"))
+    assert _shown(_exit(state, "r2", _plan("old"), plan_file)) == _plan("new")
+
+
+async def test_1860_a_named_file_that_cannot_be_read_leaves_the_input(
+    plan_file: Path, tmp_path: Path
+) -> None:
+    """Such as a custom ``plansDirectory``: never another plan file instead."""
+    state, _ = await _outlined()
+    _write(state, "w1", plan_file, _plan("other"))
+    _result(state, "w1", ok=True)
+    named = tmp_path / "docs" / "p.md"
+    assert _shown(_exit(state, "r2", _plan("this"), named)) == _plan("this")
+
+
+async def test_1860_a_write_that_fails_during_the_tap_is_not_approved(
+    plan_file: Path,
+) -> None:
+    """The tap is claimed before its toast is sent; the write's result can
+    arrive in between, and then the card no longer shows the plan."""
+    from untether.telegram.commands.claude_control import ClaudeControlCommand
+
+    state, stdin = await _outlined()
+    plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, _plan("new"))
+    assert _shown(_exit(state, "r2", _plan("old"), plan_file)) == _plan("new")
+    ClaudeControlCommand.early_answer_toast(
+        "approve:r2", channel_id=1, claim_owner="q1"
+    )
+    _result(state, "w1", ok=False)
+    reply = await _tap("approve", "r2", query="q1")
+    sent = json.loads(stdin.send.await_args.args[0])["response"]["response"]
+    assert sent["behavior"] == "deny"
+    assert "call ExitPlanMode again" in sent["message"]
+    assert reply is not None and "approved" not in reply.text.lower()
+    assert state.last_exitplanmode_plan is None
+    assert SID not in claude_mod._PLAN_EXIT_APPROVED
+    # The next request gets an outline card again, with the real plan.
+    assert _shown(_exit(state, "r3", _plan("old"), plan_file)) == _plan("old")
+    await _tap("approve", "r3")
+    assert state.last_exitplanmode_plan == _plan("old")

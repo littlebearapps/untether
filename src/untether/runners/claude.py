@@ -2309,7 +2309,8 @@ class ClaudeStreamState:
     plan_file_path: str | None = None
     plan_file_content: str | None = None
     # Those writes as (path, content) by tool_use id: the last one that went
-    # through, then the ones without a result. A failed one is no plan.
+    # through, then the ones without a result. A failed one is no plan. The
+    # ExitPlanMode request says which file is the plan (#1860).
     plan_writes: dict[str, tuple[str, str | None]] = field(default_factory=dict)
     # #1835: the plan (None: chat text only) under each held card's Approve.
     outline_plans: dict[str, str | None] = field(default_factory=dict)
@@ -7862,6 +7863,21 @@ def _observe_plan_file_write(
     state.plan_file_path, state.plan_file_content = write
 
 
+def _written_plan(state: ClaudeStreamState, path: str) -> str | None:
+    """What the last write of this plan file put there; None: read the file."""
+    writes = reversed(state.plan_writes.values())
+    return next((content for written, content in writes if written == path), None)
+
+
+def _note_named_plan_file(state: ClaudeStreamState, raw_input: Any) -> None:
+    """#1860: ExitPlanMode names its plan file (seen since CLI 2.1.332), which
+    needn't be the last one written. An older CLI doesn't: keep that one."""
+    path = raw_input.get("planFilePath") if isinstance(raw_input, dict) else None
+    if isinstance(path, str) and path and path != state.plan_file_path:
+        state.plan_file_path = path
+        state.plan_file_content = _written_plan(state, path)
+
+
 def _plan_file_write_done(
     state: ClaudeStreamState, factory: EventFactory, tool_use_id: str, *, ok: bool
 ) -> list[UntetherEvent]:
@@ -7879,11 +7895,9 @@ def _plan_file_write_done(
         if _read_plan_file(path):  # it's there: from now on the file decides
             state.plan_writes[tool_use_id] = path, None
     else:
-        del state.plan_writes[tool_use_id]
-        state.plan_file_content = None  # nothing left: what is on disk
-        if state.plan_writes:
-            last = next(reversed(state.plan_writes.values()))
-            state.plan_file_path, state.plan_file_content = last
+        path, _ = state.plan_writes.pop(tool_use_id)
+        if path == state.plan_file_path:  # #1860: never another file's plan
+            state.plan_file_content = _written_plan(state, path)
     session_id = factory.resume.value if factory.resume else None
     events: list[UntetherEvent] = []
     for rid, shown in list(state.outline_plans.items()):
@@ -10070,6 +10084,7 @@ def _translate_claude_event_base(
                 state.exitplanmode_plans[request_id] = (
                     _exitplanmode_plan_input(getattr(request, "input", {})) or ""
                 )
+                _note_named_plan_file(state, getattr(request, "input", {}))
 
             # Auto-approve tool requests that don't need user interaction.
             # _DIFF_PREVIEW_TOOLS is module-scoped — see top of file.
@@ -10868,6 +10883,26 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # state (per-session, never the shared runner attributes).
         plan_session = _REQUEST_TO_SESSION.get(request_id)
         plan_state = _SESSION_BG_STATE.get(plan_session) if plan_session else None
+        if (
+            approved
+            and plan_session is not None
+            and plan_state is not None
+            and request_id in plan_state.outline_plans
+            and _waiting_plan(plan_state, request_id, session_id=plan_session)
+            != plan_state.outline_plans[request_id]
+        ):
+            # #1860: a write failed between the tap and here. Same answer as
+            # without a tap, and the tap reads "withdrew", not "approved".
+            approved, rejects_plan = False, False
+            deny_message = _PLAN_CHANGED_DENY
+            _OUTLINE_PENDING.add(plan_session)
+            withdraw(request_id)
+            logger.info(
+                "control_request.plan_changed",
+                request_id=request_id,
+                session_id=plan_session,
+                during_tap=True,
+            )
         if plan_state is not None:
             if approved:
                 _approve_exitplanmode_plan(
