@@ -66,6 +66,7 @@ def _level(folder: Path, level: str) -> dict[str, Any]:
         ({}, ["--profile", "write"], None),
         ({}, ["-p", "read"], "configured"),
         ({}, ["-p", "missing"], "untrusted"),
+        ({}, ["-p", "write", "-c", 'notify=["my_sandbox_mode"]'], None),
         # A profile beats the user's file, not `-c` or a trusted project's.
         (
             {"set_by": "sessionFlags", "sandbox_mode": "read-only"},
