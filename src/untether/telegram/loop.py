@@ -6046,12 +6046,18 @@ async def run_main_loop(
                 return bool(meant)
 
             def is_prompt(msg: TelegramIncomingMessage) -> bool:
+                """It starts a run, now or later: also a skill or another command
+                that is passed on to the engine."""
                 command_id, args_text = parse_slash_command(msg.text)
                 return (
                     command_id is None
-                    or command_id == "continue"
+                    or command_id in ("continue", "at")
                     or split_followup_command(command_id, args_text) is not None
                     or _is_prompt_directive(command_id, state.reserved_commands)
+                    or command_id
+                    not in state.command_ids
+                    | state.reserved_commands
+                    | state.reserved_chat_commands
                 )
 
             def route_in_line(msg: TelegramIncomingMessage) -> None:

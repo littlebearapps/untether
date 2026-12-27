@@ -1308,6 +1308,30 @@ async def test_1894_the_work_stops_though_a_voice_note_is_being_transcribed(
     assert not any("nothing running" in text for text in sent)
 
 
+@pytest.mark.parametrize("command", ["/cancel", "/new"])
+@pytest.mark.parametrize(
+    "behind", ["/fix-issue 123", "/at 60s later", "/codex now", "/continue go on"]
+)
+async def test_1894_whatever_starts_a_run_goes_with_the_voice_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, behind: str
+) -> None:
+    from untether.telegram import at_scheduler
+
+    runs, _, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11),
+        _msg(behind, 12),
+        _msg(command, 13),
+        _is_stopped,
+    )
+    assert len(runs) == 1  # only the long job
+    assert at_scheduler.cancel_pending_for_chat(CHAT) == 0
+    assert not any("Scheduled" in text for text in sent)
+    (notice,) = [text for text in sent if "Dropped" in text]
+    assert f"Dropped 2 messages sent just before {command}" in notice
+
+
 async def test_1894_another_persons_voice_note_stays(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
