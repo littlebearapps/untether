@@ -883,7 +883,7 @@ async def test_1823_files_left_out_means_no_approve_on_card_or_wire() -> None:
         closed_reason = None
         replies: ClassVar[list[Any]] = []
 
-        async def reply(self, rpc_id: Any, result: Any) -> bool:
+        async def reply(self, rpc_id: Any, result: Any, **_: Any) -> bool:
             self.replies.append(result)
             return True
 

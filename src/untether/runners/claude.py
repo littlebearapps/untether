@@ -100,6 +100,7 @@ from ..interactive.registry import (
     new_control_claim_owner,  # noqa: F401 — re-exported
     register,
     release_control_claims,  # noqa: F401 — re-exported
+    request_stopping,
     respond_to_control_request,  # noqa: F401 — re-exported
     set_default_responder,
     withdraw,
@@ -504,13 +505,16 @@ def _stdin_lock(stdin: Any) -> anyio.Lock | None:
         return None
 
 
-async def _locked_send(stdin: Any, data: bytes) -> None:
-    lock = _stdin_lock(stdin)
-    if lock is None:
+async def _locked_send(
+    stdin: Any, data: bytes, guard: Callable[[], bool] | None = None
+) -> bool:
+    """False: ``guard()``, asked under the lock right before the write, said no
+    and nothing was written."""
+    async with _stdin_lock(stdin) or contextlib.nullcontext():
+        if guard is not None and not guard():
+            return False
         await stdin.send(data)
-        return
-    async with lock:
-        await stdin.send(data)
+        return True
 
 
 async def write_user_message(session_id: str, text: str, *, command_uuid: str) -> bool:
@@ -11103,7 +11107,19 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         stdin_to_use = session_stdin
         if stdin_to_use is not None:
             try:
-                await _locked_send(stdin_to_use, jsonl_line.encode())
+                if not await _locked_send(
+                    stdin_to_use,
+                    jsonl_line.encode(),
+                    lambda: not request_stopping(request_id),
+                ):
+                    logger.info(
+                        "control_response.run_stopping",
+                        request_id=request_id,
+                        approved=approved,
+                        session_id=session_id,
+                        **write_log,
+                    )
+                    return False
                 logger.info(
                     "control_response.sent",
                     request_id=request_id,

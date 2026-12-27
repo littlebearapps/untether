@@ -38,7 +38,7 @@ from ..interactive.preview import (
     reason_line,
 )
 from ..interactive.questions import _ASK_QUESTION_FLOWS
-from ..interactive.registry import _REQUEST_TO_INPUT, Decision
+from ..interactive.registry import _REQUEST_TO_INPUT, Decision, request_stopping
 from ..logging import get_logger
 from ..markdown import inline_code, utf16_len, visible_controls
 from ..schemas import codex_app_server as cas
@@ -743,7 +743,11 @@ class CodexResponder:
             if action not in pending.decisions:
                 return False
         try:
-            written = await run.peer.reply(pending.rpc_id, pending.decisions[action])
+            written = await run.peer.reply(
+                pending.rpc_id,
+                pending.decisions[action],
+                guard=lambda: not request_stopping(request_id),
+            )
         except (CodexRpcClosed, CodexRpcWriteTimeout):
             return False
         if written:
@@ -766,7 +770,9 @@ class CodexResponder:
         # the flow right after this returns).
         _REQUEST_TO_INPUT.pop(request_id, None)
         try:
-            written = await run.peer.reply(pending.rpc_id, result)
+            written = await run.peer.reply(
+                pending.rpc_id, result, guard=lambda: not request_stopping(request_id)
+            )
         except (CodexRpcClosed, CodexRpcWriteTimeout):
             return False
         if written:

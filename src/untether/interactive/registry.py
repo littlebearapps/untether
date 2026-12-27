@@ -392,6 +392,17 @@ def control_request_originator(request_id: str) -> int | None:
     return None
 
 
+def _stopped_record(request_id: str, channel_id: int | None) -> HandledControl:
+    asker = _REQUEST_TO_RESPONDER.get(request_id)
+    return HandledControl(
+        action="cancelled",
+        outcome="cancelled",
+        channel_id=channel_id,
+        at=time.monotonic(),
+        engine=asker.engine if asker is not None else None,
+    )
+
+
 def classify_control_request(
     request_id: str, *, channel_id: int | None = None
 ) -> ControlLookup:
@@ -425,16 +436,8 @@ def classify_control_request(
             ),
         )
     if request_id in _REQUEST_TO_SESSION and request_stopping(request_id):
-        asker = _REQUEST_TO_RESPONDER.get(request_id)
         return ControlLookup(
-            ControlRequestStatus.CANCELLED,
-            HandledControl(
-                action="cancelled",
-                outcome="cancelled",
-                channel_id=channel_id,
-                at=time.monotonic(),
-                engine=asker.engine if asker is not None else None,
-            ),
+            ControlRequestStatus.CANCELLED, _stopped_record(request_id, channel_id)
         )
     if request_id in _REQUEST_TO_SESSION:
         if channel_id is not None and request_id not in _REQUEST_TO_CHANNEL:
@@ -660,6 +663,20 @@ async def respond(
             )
 
         success = await responder.respond(request_id, session_id, decision)
+        if (
+            not success
+            and request_stopping(request_id)
+            and request_id not in _CANCELLED_DURING_WRITE  # withdrawn: below
+        ):
+            # #1850: cancelled while this waited for the engine's writer, which
+            # sent nothing. The entries stay for the cancel, as in classify.
+            return ControlSendResult(
+                status=ControlRequestStatus.CANCELLED,
+                sent=False,
+                session_id=session_id,
+                prior=_stopped_record(request_id, channel_id),
+                tool_name=tool_name,
+            )
         # #1273: an answer by any path (a typed reply to an option question,
         # a standalone tap) retires the question's flow with the request, so
         # the chat's next question isn't answered by a tap on this stale one.
