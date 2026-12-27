@@ -480,10 +480,11 @@ def claim_control_request(
     """
     existing = _INFLIGHT_CONTROL_RESPONSES.get(request_id)
     if existing is not None and owner is not None and existing.owner == owner:
-        if request_id in _REQUEST_TO_SESSION:
+        if request_id in _REQUEST_TO_SESSION and not request_stopping(request_id):
             return ControlLookup(ControlRequestStatus.PENDING)
-        # The request vanished under our claim (session cleanup) — drop it
-        # and report what the registries say now.
+        # The request vanished under our claim (session cleanup), or its run is
+        # being cancelled since (#1850) — drop it and report what the
+        # registries say now.
         del _INFLIGHT_CONTROL_RESPONSES[request_id]
     lookup = classify_control_request(request_id, channel_id=channel_id)
     if lookup.status is ControlRequestStatus.PENDING and owner is not None:

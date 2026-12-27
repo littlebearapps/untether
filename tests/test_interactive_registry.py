@@ -679,3 +679,38 @@ async def test_1850_a_cancelled_runs_requests_take_no_answer(engine: str) -> Non
         for rid in ("r-stop", "r-work"):
             registry.drop_session(rid)
             registry._REQUEST_TO_STOP.pop(rid, None)
+
+
+@pytest.mark.anyio
+async def test_1850_a_claimed_tap_is_dropped_by_a_cancel() -> None:
+    """Approve reserves its claim, ``/cancel`` lands while the tap is being
+    acknowledged, then the tap's handler answers with the claim it holds."""
+    calls: list[str] = []
+
+    class _Responder:
+        engine = "codex"
+        callback_prefix = "ia"
+
+        def is_alive(self, session_key: str) -> bool:
+            return True
+
+        async def respond(self, request_id: str, *_: Any) -> bool:
+            calls.append(request_id)
+            return True
+
+    stop = anyio.Event()
+    try:
+        registry.register("r", session_key="s", responder=_Responder())
+        registry.bind_request_stop("r", stop)
+        claimed = registry.claim_control_request("r", action="approve", owner="tap")
+        assert claimed.status is registry.ControlRequestStatus.PENDING
+        stop.set()
+        sent = await registry.respond_to_control_request(
+            "r", True, action="approve", claim_owner="tap"
+        )
+        assert sent.status is registry.ControlRequestStatus.CANCELLED
+        assert not sent.sent and calls == []
+        assert registry._INFLIGHT_CONTROL_RESPONSES == {}
+    finally:
+        registry.drop_session("s")
+        registry._REQUEST_TO_STOP.pop("r", None)
