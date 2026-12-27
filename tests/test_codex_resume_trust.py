@@ -34,8 +34,9 @@ def supported(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gate, "codex_app_server_support", lambda _cmd: support)
 
 
-def _config(**config: Any) -> dict[str, Any]:
-    return {"config/read": {"result": {"config": config, "origins": {}}}}
+def _config(set_by: str = "user", **config: Any) -> dict[str, Any]:
+    origins = {"sandbox_mode": {"name": {"type": set_by}, "version": "x"}}
+    return {"config/read": {"result": {"config": config, "origins": origins}}}
 
 
 def _level(folder: Path, level: str) -> dict[str, Any]:
@@ -53,18 +54,28 @@ def _level(folder: Path, level: str) -> dict[str, Any]:
         ({}, [], "untrusted"),  # not listed
         ({"sandbox_mode": "workspace-write"}, [], None),
         ({"sandbox_mode": "danger-full-access"}, [], None),
-        ({"sandbox_mode": "read-only"}, [], "untrusted"),
+        ({"sandbox_mode": "read-only"}, [], "configured"),
+        # What the user set decides before trust does.
+        ({"projects": "trusted", "sandbox_mode": "read-only"}, [], "configured"),
+        ({"projects": "trusted"}, ["--sandbox", "read-only"], "configured"),
+        ({"projects": "trusted"}, ["-p", "read"], "configured"),
+        ({"sandbox_mode": "read-only"}, ["-p", "write"], None),
         ({}, ["--sandbox", "workspace-write"], None),
         ({}, ["-sworkspace-write"], None),
-        ({}, ["--sandbox=read-only"], "untrusted"),
+        ({}, ["--sandbox=read-only"], "configured"),
         ({}, ["--profile", "write"], None),
-        ({}, ["-p", "read"], "untrusted"),
+        ({}, ["-p", "read"], "configured"),
         ({}, ["-p", "missing"], "untrusted"),
-        # `-c` beats the profile, and config/read has it.
+        # A profile beats the user's file, not `-c` or a trusted project's.
         (
-            {"sandbox_mode": "read-only"},
+            {"set_by": "sessionFlags", "sandbox_mode": "read-only"},
             ["-p", "write", "-c", 'sandbox_mode="read-only"'],
-            "untrusted",
+            "configured",
+        ),
+        (
+            {"set_by": "project", "sandbox_mode": "read-only"},
+            ["-p", "write"],
+            "configured",
         ),
     ],
 )
@@ -82,7 +93,7 @@ async def test_what_a_folder_allows(
     (home / "read.config.toml").write_text('sandbox_mode = "read-only"\n')
     monkeypatch.setenv("CODEX_HOME", str(home))
     if level := config.get("projects"):
-        config = {"projects": _level(tmp_path, level)}
+        config = {**config, "projects": _level(tmp_path, level)}
     fake = Fake(tmp_path, override=_config(**config))
     assert await folder_problem(fake.runner(extra_args), str(tmp_path)) == problem
 
@@ -262,6 +273,7 @@ async def test_a_session_moved_to_an_untrusted_folder_is_read_only(
         ("timeout", "took too long"),
         ("unsupported", "0.169.0 or newer"),
         ("error", "reading its config failed"),
+        ("configured", "Your Codex settings"),
     ],
 )
 async def test_the_row_says_why_the_trust_is_unknown(
@@ -280,14 +292,32 @@ async def test_safe_and_fresh_runs_need_no_check(tmp_path: Path, execs: _Exec) -
     assert execs.checks == []
 
 
-async def test_a_trust_change_is_checked_again(
-    tmp_path: Path, execs: _Exec, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home, a = tmp_path / "home", tmp_path / "a"
-    home.mkdir()
-    monkeypatch.setenv("CODEX_HOME", str(home))
+async def test_trust_revoked_between_two_messages(tmp_path: Path, execs: _Exec) -> None:
+    """A session that may write is checked before every message."""
+    a = tmp_path / "a"
     assert await execs.run(a) == (False, [])
-    (home / "config.toml").write_text("")
+    assert await execs.run(a) == (False, [])
     execs.problems[str(a)] = "untrusted"
     flagged, rows = await execs.run(a)
-    assert flagged and len(rows) == 1 and len(execs.checks) == 2
+    assert flagged and len(rows) == 1
+    assert await execs.run(a) == (True, [])
+    assert len(execs.checks) == 3
+
+
+async def test_a_link_out_of_a_trusted_repo_is_not_trusted(
+    tmp_path: Path, execs: _Exec, supported: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex works in the folder behind the link, so that one is checked."""
+    trusted, outside = tmp_path / "trusted", tmp_path / "outside"
+    trusted.mkdir()
+    outside.mkdir()
+    _git(trusted, "init", "-q")
+    (trusted / "link").symlink_to(outside)
+    fake = Fake(tmp_path, override=_config(projects=_level(trusted, "trusted")))
+    monkeypatch.setattr(
+        reads, "folder_problem", lambda _runner, cwd: folder_problem(fake.runner(), cwd)
+    )
+    assert await execs.run(trusted) == (False, [])
+    flagged, (row,) = await execs.run(trusted / "link")
+    assert flagged and "doesn't trust this project" in row
+    assert f"--cd={outside.resolve()}" in json.loads(execs.argv.read_text())

@@ -99,7 +99,7 @@ def _isolated_codex_reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         """#1866: no read before a resume; ``test_codex_reads.py`` has them."""
 
     monkeypatch.setattr(codex_reads, "folder_problem", trusted)
-    for store in ("_UNTRUSTED_THREADS", "_CHECKED_THREADS"):
+    for store in ("_UNTRUSTED_THREADS", "_RESTRICTED_THREADS"):
         monkeypatch.setattr(f"untether.runners.codex.{store}", {})
     # #964: build_runner sets the app-server steer flag; restore it per test.
     monkeypatch.setattr(codex_app_server, "APP_SERVER_ACTIVE", False)

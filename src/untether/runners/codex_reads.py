@@ -948,6 +948,14 @@ def _profile_sandbox(name: str) -> str | None:
     return _str(config.get("sandbox_mode"))
 
 
+def _set_by_user_file(result: Any) -> bool:
+    """``config/read`` took ``sandbox_mode`` from the user's config.toml."""
+    try:
+        return result["origins"]["sandbox_mode"]["name"]["type"] == "user"
+    except (KeyError, TypeError):
+        return False
+
+
 async def _folder_problem(runner: CodexRunner, cwd: str) -> str | None:
     from .codex import extra_arg_values
     from .codex_app_server import (
@@ -957,11 +965,9 @@ async def _folder_problem(runner: CodexRunner, cwd: str) -> str | None:
         selected_project_entry,
     )
 
-    if any(
-        value in _WRITABLE_SANDBOX_MODES
-        for value in extra_arg_values(runner.extra_args, "--sandbox")
-    ):
-        return None
+    flags = extra_arg_values(runner.extra_args, "--sandbox")
+    if flags:
+        return None if flags[-1] in _WRITABLE_SANDBOX_MODES else "configured"
     _, results = await app_server_read(
         runner, [("config/read", {"includeLayers": False, "cwd": cwd})]
     )
@@ -972,15 +978,13 @@ async def _folder_problem(runner: CodexRunner, cwd: str) -> str | None:
     projects = config.get("projects")
     if projects is not None and not isinstance(projects, dict):
         return "unreadable"
-    sandbox = config.get("sandbox_mode")  # with `-c`; a project's if trusted
-    if not any(
-        "sandbox_mode" in value
-        for value in extra_arg_values(runner.extra_args, "--config")
-    ):
+    sandbox = config.get("sandbox_mode")
+    if sandbox is None or _set_by_user_file(result):
+        # A profile beats the user's file, not the project's or `-c`.
         for name in extra_arg_values(runner.extra_args, "--profile"):
             sandbox = _profile_sandbox(name) or sandbox
-    if sandbox in _WRITABLE_SANDBOX_MODES:
-        return None
+    if sandbox is not None:
+        return None if sandbox in _WRITABLE_SANDBOX_MODES else "configured"
     root = git_repo_root(Path(cwd)) or linked_worktree_root(Path(cwd))
     entry = selected_project_entry(projects, cwd, root)
     level = entry.get("trust_level") if isinstance(entry, dict) else None
@@ -990,9 +994,11 @@ async def _folder_problem(runner: CodexRunner, cwd: str) -> str | None:
 async def folder_problem(runner: CodexRunner, cwd: str) -> str | None:
     """Why a resumed exec run must be read-only in *cwd*: a session keeps the
     sandbox it started with, so one from a trusted project could otherwise write
-    where Codex trusts nothing. ``untrusted``, or the kind of a failed read
-    (fail closed); None = as Codex decides. A fresh ``config/read`` each time,
-    at most ``RESUME_READ_WAIT_S`` (0.4 s on codex-cli 0.179.0)."""
+    where Codex trusts nothing. ``untrusted``, ``configured`` (the user's own
+    read-only ``sandbox_mode``) or the kind of a failed read (fail closed);
+    None = as Codex decides. *cwd* is the resolved folder that ``--cd`` names: a
+    link in a trusted repo can point out of it. A fresh ``config/read`` each
+    time, at most ``RESUME_READ_WAIT_S`` (0.4 s on codex-cli 0.179.0)."""
     task = asyncio.get_running_loop().create_task(_folder_problem(runner, cwd))
     _WARM_TASKS.add(task)
     task.add_done_callback(_WARM_TASKS.discard)

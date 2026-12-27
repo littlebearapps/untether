@@ -169,9 +169,10 @@ _READ_ONLY_THREAD_NOTE = (
 # gets `--sandbox read-only` (Nathan, 2026-12-27). Thread id -> the folders its
 # ⚠️ row was shown in. In memory only as well.
 _UNTRUSTED_THREADS: dict[str, set[str]] = {}
-# Thread id -> the folder and config files (``_config_stamp``) its last check was
-# for, and the result. The next message there needs no new check.
-_CHECKED_THREADS: dict[str, tuple[tuple[Any, ...], str | None]] = {}
+# Thread id -> the folder and config files (``_config_stamp``) it was made
+# read-only for, and why. The next message there needs no new check; one that may
+# write is checked every time, as nothing here sees all that decides it.
+_RESTRICTED_THREADS: dict[str, tuple[tuple[Any, ...], str]] = {}
 # Rows are cut at 300 characters.
 _UNTRUSTED_THREAD_NOTE = (
     "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Codex doesn't trust this project,"
@@ -183,6 +184,11 @@ _UNREADABLE_TRUST_NOTE = (
     "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Untether couldn't check whether"
     " Codex trusts this project ({}), so this session is read-only now and stays"
     " that way. /new starts one with the project's normal access."
+)
+_CONFIGURED_READ_ONLY_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Your Codex settings make this"
+    " project read-only (`sandbox_mode`), so this session is read-only now and"
+    " stays that way in other projects too. Use /new after switching project."
 )
 _STILL_READ_ONLY_NOTE = (
     "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} This session became read-only in"
@@ -1014,7 +1020,7 @@ class CodexRunState:
     # #1747: a resumed run, and the model passed for it with no chat override.
     resumed: bool = False
     resume_model: str | None = None
-    # #1866: a resumed exec run's folder check (as in ``_CHECKED_THREADS``).
+    # #1866: a resumed exec run's folder check: ((folder, config stamp), problem).
     folder_check: tuple[tuple[Any, ...], str | None] | None = None
     # Duck-typed by the bridge's live-session predicates. ``live_mode``: the
     # process works on after the run's first turn, and later turns are
@@ -1038,6 +1044,11 @@ def extra_arg_values(extra_args: list[str], flag: str) -> list[str]:
         )
         if tok.flag == flag and (value := option_value(extra_args, tok)) is not None
     ]
+
+
+def _run_folder() -> str:
+    """The run's folder with links resolved, as Codex sees its own cwd."""
+    return str((get_run_base_dir() or Path.cwd()).resolve())
 
 
 # #1866: this run's folder check, from ``run_impl`` to ``new_state``.
@@ -1113,9 +1124,9 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         """#1866: may this session write in the run's folder?"""
         from . import codex_reads
 
-        cwd = str(get_run_base_dir() or Path.cwd())
+        cwd = _run_folder()
         key = (cwd, codex_reads._config_stamp(cwd))
-        last = None if resume.is_continue else _CHECKED_THREADS.get(resume.value)
+        last = None if resume.is_continue else _RESTRICTED_THREADS.get(resume.value)
         if last is not None and last[0] == key:
             out.append(last)
         else:
@@ -1191,10 +1202,11 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             _warn_unknown_permission_mode(mode)
         if resume:
             # #1866: a resumed thread otherwise works in the folder it was saved
-            # with. Resolved, as Codex sees its own cwd; before `resume`, which
-            # has no --cd.
-            folder = (get_run_base_dir() or Path.cwd()).resolve()
-            args.append(engine_argv.joined("--cd", str(folder)))
+            # with. The very folder that was checked; before `resume`, which has
+            # no --cd.
+            args.append(
+                engine_argv.joined("--cd", check[0][0] if check else _run_folder())
+            )
             if resume.is_continue:
                 args.extend(["resume", "--last", "-"])
             else:
@@ -1313,21 +1325,20 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             _READ_ONLY_THREADS.add(thread_id)
             return []
         title = _READ_ONLY_THREAD_NOTE
-        problem = None
-        if state.folder_check is not None:
-            _CHECKED_THREADS[thread_id] = state.folder_check
-            problem = state.folder_check[1]
+        key, problem = state.folder_check or ((_run_folder(),), None)
         if problem is not None:
+            _RESTRICTED_THREADS[thread_id] = (key, problem)
             _UNTRUSTED_THREADS.setdefault(thread_id, set())
         if (told := _UNTRUSTED_THREADS.get(thread_id)) is not None:
-            folder = str(get_run_base_dir() or Path.cwd())
-            if folder in told:
+            if key[0] in told:
                 return []
-            told.add(folder)
+            told.add(key[0])
             if problem is None:
                 title = _STILL_READ_ONLY_NOTE
             elif problem == "untrusted":
                 title = _UNTRUSTED_THREAD_NOTE
+            elif problem == "configured":
+                title = _CONFIGURED_READ_ONLY_NOTE
             else:
                 why = _UNREADABLE_WHY.get(problem, "reading its config failed")
                 title = _UNREADABLE_TRUST_NOTE.format(why)
