@@ -42,7 +42,7 @@ from .error_hints import codex_error_info_hint as _codex_error_info_hint
 from .error_hints import get_error_hint as _get_error_hint
 from .events import EventFactory
 from .interactive.buttons import CONTROL_CALLBACK_PREFIXES
-from .interactive.registry import _REQUEST_TO_SESSION
+from .interactive.registry import _REQUEST_TO_SESSION, bind_request_stop
 from .live_sessions import live_backend, record_session_owner, wait_closing_exited
 from .logging import bind_run_context, get_logger
 from .markdown import (
@@ -6137,6 +6137,7 @@ class ProgressEdits:
             if isinstance(_kb_rid, str) and _kb_rid:
                 _KEYBOARD_ACTIONS[_kb_rid] = (self, str(evt.action.id))
                 _KEYBOARD_ACTIONS_TS[_kb_rid] = time.monotonic()
+                bind_request_stop(_kb_rid, self.cancel_event)
         if isinstance(evt, ActionEvent) and evt.phase == "completed":
             # Withdrawn, timed out or cancelled: an answer has closed them.
             await self._close_question_messages(str(evt.action.id))
@@ -7630,7 +7631,8 @@ def task_behind_card(
 
     #1867: also for a follow-up written into a live session whose turn isn't
     open here yet: its events wait until the answer before it has been sent.
-    Only while the engine's own state says that it is the session's next turn;
+    Only while the engine's own state says that it is the session's next turn,
+    or the one it has open already;
     a follow-up still waiting to be written, or one the engine gave up on, has
     an anchor too, and a cancel would hit another turn."""
     if (task := running_tasks.get(card)) is not None:
@@ -7915,7 +7917,9 @@ def _wake_cap_notice(cap: Any) -> str:
 
 def _live_closed_notice(quarantined: bool, reason: str | None = None) -> str:
     """#829: the silent follow-up once a close that stopped tasks has ended —
-    whether the next message continues the same session."""
+    whether the next message continues the same session. Never after /new."""
+    if reason == "new":
+        return "\N{BLACK SQUARE FOR STOP} Stopped."
     if quarantined:
         return (
             "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} The session didn't stop "
@@ -10530,6 +10534,8 @@ async def handle_message(
             reason = closing_named_tasks.pop("reason", None)
             if reason is None:
                 return
+            if running_task is not None and running_task.reset.is_set():
+                reason = "new"
             quarantined = payload.get("quarantined") is True
             if reason == "options_changed" and not quarantined:
                 return  # the queued message already resumes the session

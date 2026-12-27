@@ -66,7 +66,7 @@ The two [deprecated engines](#which-ai-coding-agents-does-untether-support) are 
 
 API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.) are only needed if you specifically want API billing instead of a subscription, or for engines that don't offer subscription auth (e.g. some OpenCode providers). For Antigravity CLI a personal Google sign-in is fine for your own use; a bot that several people use needs a key (`GEMINI_API_KEY`) or an Enterprise sign-in — see [the question above](#can-i-use-antigravity-cli-with-my-google-account). Untether doesn't run any models itself — it spawns the agent CLI as a subprocess. For Claude it also reads your subscription quota from Anthropic using Claude Code's existing login (only for `/usage` and the opt-in quota footer), so there's nothing extra to set up.
 
-The one exception is voice transcription: Untether ships with optional Whisper-via-Groq support. That's a separate API key (`voice_transcription_api_key`) which is masked in logs as `SecretStr` and only sent to your configured transcription endpoint — as are credentials embedded in a configured URL (`https://user:pass@host/v1`), which are masked in every log line.
+The one exception is transcribing voice notes: Untether ships with optional Whisper-via-Groq support. That's a separate API key (`voice_transcription_api_key`) which is masked in logs as `SecretStr` and only sent to your configured transcription endpoint — as are credentials embedded in a configured URL (`https://user:pass@host/v1`), which are masked in every log line. A message you dictate and send as text needs none of this.
 
 ## Where does my code and data go?
 
@@ -75,7 +75,7 @@ Untether runs entirely on your machine (or your server). Your repo, your environ
 - **Telegram** sees the messages you exchange with your bot — that's the user-content channel by design. Messages are encrypted in transit but Telegram does have access to them on its servers, so treat the bot like any other chat: don't paste production secrets into prompts.
 - **Your agent CLI** sees whatever you send in the message plus your project's filesystem (subject to whatever permission controls the engine has — Claude's `--permission-mode`, Codex's sandbox (`--sandbox`), etc.). It gets only an allowlisted part of Untether's environment (OS basics, provider keys, its own settings), not every variable in it; Codex and OpenCode joined that allowlist in 0.36.2.
 - **The agent's vendor** (Anthropic / OpenAI / Google / Sourcegraph / etc.) sees whatever the agent CLI sends to its API — same as if you ran the CLI directly in a terminal.
-- **Untether itself** doesn't phone home, doesn't send analytics, doesn't have a remote service. Crash logs stay on your machine. The bot token, allowlisted user IDs, webhook secrets and any optional voice-transcription API key live in your local `untether.toml` (or, from 0.36.2, the bot token and webhook secrets can come from the service environment or an owner-only file instead) and are masked in operational logs. Its only outbound calls are the Telegram Bot API, Anthropic's subscription-usage endpoint (with Claude Code's own login, only when you send `/usage` or turn on the subscription-usage footer; Codex's quota is read through the Codex CLI itself), the voice-transcription endpoint you configure, and any URLs your own cron or webhook triggers fetch or forward to.
+- **Untether itself** doesn't phone home, doesn't send analytics, doesn't have a remote service. Crash logs stay on your machine. The bot token, allowlisted user IDs, webhook secrets and any optional voice-transcription API key live in your local `untether.toml` (or, from 0.36.2, the bot token and webhook secrets can come from the service environment or an owner-only file instead) and are masked in operational logs. Its only outbound calls are the Telegram Bot API, Anthropic's subscription-usage endpoint (with Claude Code's own login, only when you send `/usage` or turn on the subscription-usage footer; Codex's quota is read through the Codex CLI itself), the voice-transcription endpoint you configure (for voice notes only), and any URLs your own cron or webhook triggers fetch or forward to.
 
 If you want stricter sandboxing, run Untether inside a container or on a VM. The whole bridge is one Python process and a few state files in `~/.untether/`.
 
@@ -199,7 +199,11 @@ Yes. Add `model = "sonnet"` (and optionally `reasoning = "low"`) to the `[[trigg
 
 ## Can I send voice notes instead of typing?
 
-Yes — record a voice message in Telegram and Untether transcribes it via a Whisper-compatible endpoint, then runs the transcribed text as a normal prompt. Configure in `untether.toml`:
+Yes: you can dictate a message in Telegram and send it as text, which needs no extra service or API key, or send a voice note, which Untether transcribes through a service you set up.
+
+Only the audio of a voice note reaches Untether, even if the app shows the words while you record. How to send the words instead: [Voice notes](https://littlebearapps.com/help/untether/voice-notes/). Android and Telegram Desktop have dictation too.
+
+For voice notes, Untether uses a Whisper-compatible endpoint and runs the transcribed text as a normal prompt. Configure it in `untether.toml`:
 
 ```toml
 [transports.telegram]

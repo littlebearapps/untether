@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import shlex
 import time
 from collections import deque
@@ -1571,6 +1572,8 @@ class _PendingPrompt:
     # #1804: a settings command sent before it (``/ctx set``) hadn't landed
     # when ``ambient_context`` was read: read it again once it has.
     settings_pending: bool = False
+    # #1895: the engine's own ``/compact``.
+    compact_command: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1825,6 +1828,23 @@ def _is_prompt_directive(command_id: str, reserved_commands: set[str]) -> bool:
     return command_id in reserved_commands and command_id not in RESERVED_COMMAND_IDS
 
 
+_COMMAND_TOKEN_RE = re.compile(r"/(\w[\w-]*)(?:@\w+)?")
+
+
+def _is_compact_command(text: str, reserved_commands: set[str]) -> bool:
+    """#1895: *text* is the engine's ``/compact``, also behind ``/<engine>``,
+    ``/<project>`` or ``@branch``. A skill isn't meant: it takes the text and
+    forwards sent right behind it."""
+    for token in text.split():
+        if token.startswith("@"):
+            continue
+        match = _COMMAND_TOKEN_RE.fullmatch(token)
+        command = match[1].lower() if match is not None else ""
+        if not _is_prompt_directive(command, reserved_commands):
+            return command == "compact"
+    return False
+
+
 def _apply_command_barrier(
     coalescer: ForwardCoalescer,
     key: ForwardKey,
@@ -1852,6 +1872,15 @@ def _apply_command_barrier(
     if not _is_prompt_directive(command, reserved_commands):
         coalescer.flush(key, reason="command")
     return None
+
+
+@dataclass(slots=True, eq=False)
+class _InLine:
+    """A message in a chat's voice line (#1285): transcribing, or behind one."""
+
+    msg: TelegramIncomingMessage
+    scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
+    routing: bool = False
 
 
 def _dropped_prompt_notice(pending: _PendingPrompt, *, command: str) -> str:
@@ -1948,6 +1977,13 @@ class ForwardCoalescer:
             return
         key = _forward_key(pending.msg)
         existing = self._pending.get(key)
+        if pending.compact_command:
+            # #1895: what is merged into it becomes its argument, and is lost
+            # as a prompt. It runs now, on its own.
+            if existing is not None:
+                self._flush(key, existing, reason="compact")
+            self._flush(key, pending, reason="compact")
+            return
         if existing is not None:
             # #794: a newer prompt inside the window used to *replace* the
             # pending one, silently dropping its text. Merge it instead, or,
@@ -2355,9 +2391,9 @@ class MediaGroupBuffer:
     async def dropped_by(self, msg: TelegramIncomingMessage) -> bool:
         """Whether *msg* dropped an album that was meant for the bot."""
         dropped = self._stopped_by.pop((msg.chat_id, msg.message_id), [])
-        return any([await self._meant_for_bot(s.messages) for s in dropped])
+        return any([await self.meant(s.messages) for s in dropped])
 
-    async def _meant_for_bot(self, messages: list[TelegramIncomingMessage]) -> bool:
+    async def meant(self, messages: list[TelegramIncomingMessage]) -> bool:
         listen_mode = await resolve_listen_mode(
             chat_id=messages[0].chat_id,
             thread_id=messages[0].thread_id,
@@ -2408,7 +2444,7 @@ class MediaGroupBuffer:
             await settings_barrier.wait_before(  # #1875
                 key[0], messages[0].message_id, listen=True
             )
-            meant = await self._meant_for_bot(messages)
+            meant = await self.meant(messages)
             if state.token != token:
                 continue
             del self._groups[key]
@@ -5224,14 +5260,18 @@ async def run_main_loop(
                 line = cfg.runtime.format_context_line(ran_in)
                 return f"\N{LABEL} {line}" if line else ""
 
-            def drop_albums(msg: TelegramIncomingMessage) -> None:
+            def stop_command(msg: TelegramIncomingMessage) -> str | None:
+                """``cancel`` or ``new`` when *msg* is that command."""
                 found = _classify_message(msg, files_enabled=cfg.files.enabled)
                 if found.is_forward_candidate or found.is_media_group_document:
-                    return
-                if found.is_cancel or found.command_id == "new":
-                    media_group_buffer.drop(
-                        msg, command="cancel" if found.is_cancel else "new"
-                    )
+                    return None
+                if found.is_cancel:
+                    return "cancel"
+                return "new" if found.command_id == "new" else None
+
+            def drop_albums(msg: TelegramIncomingMessage) -> None:
+                if (command := stop_command(msg)) is not None:
+                    media_group_buffer.drop(msg, command=command)
 
             def is_for_bot(msg: TelegramIncomingMessage) -> bool:
                 """Whatever the listen mode is."""
@@ -5243,7 +5283,9 @@ async def run_main_loop(
                     reserved_chat_commands=state.reserved_chat_commands,
                 )
 
-            async def route_message(msg: TelegramIncomingMessage) -> None:
+            async def route_message(
+                msg: TelegramIncomingMessage, *, dropped_in_line: bool = False
+            ) -> None:
                 if thread_filter_for(msg) is not None:
                     note_thread_scoped_chat(msg.chat_id)  # #1591
                 reply = make_reply(cfg, msg)
@@ -5316,7 +5358,9 @@ async def run_main_loop(
                             msg,
                             state.running_tasks,
                             scheduler,
-                            dropped_pending=barrier_drop is not None or album_dropped,
+                            dropped_pending=barrier_drop is not None
+                            or album_dropped
+                            or dropped_in_line,
                         )
                     )
                     return
@@ -5549,6 +5593,7 @@ async def run_main_loop(
                         questions_in_text,
                         quote_is_of_another_question,
                         reply_is_to_another_question,
+                        request_stopping,
                         typed_answer_target,
                     )
                     from ..runner_bridge import (
@@ -5792,11 +5837,10 @@ async def run_main_loop(
                                         return
                                     if flow is not get_ask_question_flow_by_id(
                                         flow.request_id
-                                    ):
+                                    ) or request_stopping(flow.request_id):
+                                        # Gone, or its run was cancelled meanwhile.
                                         say(ANSWERS_NOT_SENT, asks=asked_here)
                                         return
-                                    # Any other recheck after the wait (a run
-                                    # that was cancelled meanwhile) goes here.
                                     if flow.current_index != asked:
                                         # An earlier message answered it.
                                         note_answer(flow.request_id, msg.received_at)
@@ -5915,6 +5959,8 @@ async def run_main_loop(
                     forwards=[],
                     followup_override=followup_override,
                     settings_pending=settings_pending,
+                    compact_command=not is_voice_transcribed
+                    and _is_compact_command(text, state.reserved_commands),
                 )
                 if reply_id is not None and state.running_tasks.get(
                     MessageRef(channel_id=chat_id, message_id=reply_id)
@@ -5965,6 +6011,48 @@ async def run_main_loop(
             # update loop. Later messages in the same chat/topic queue behind
             # it so they keep their order; other chats and button taps don't.
             voice_tails: dict[tuple[int, int | None], anyio.Event] = {}
+            in_line: list[_InLine] = []
+
+            async def drop_in_line(msg: TelegramIncomingMessage, command: str) -> bool:
+                """#1894: ``/cancel`` or ``/new`` (*msg*) doesn't wait for its
+                sender's voice notes: they go, with the prompts and files behind
+                them. Commands stay, and so does what others sent. Whether one
+                was meant for the bot."""
+                in_topic = thread_filter_for(msg)
+                dropped = [
+                    waiting
+                    for waiting in in_line
+                    if waiting.msg.chat_id == msg.chat_id
+                    and waiting.msg.sender_id == msg.sender_id
+                    and (in_topic is None or in_topic(waiting.msg.thread_id))
+                    and not waiting.scope.cancel_called
+                    and (
+                        waiting.msg.voice is not None
+                        or (not waiting.routing and is_prompt(waiting.msg))
+                    )
+                ]
+                for waiting in dropped:
+                    waiting.scope.cancel()
+                meant = [
+                    w.msg for w in dropped if await media_group_buffer.meant([w.msg])
+                ]
+                if meant:
+                    tg.start_soon(
+                        partial(
+                            make_reply(cfg, meant[0]),
+                            text=dropped_notice(len(meant), command=command),
+                        )
+                    )
+                return bool(meant)
+
+            def is_prompt(msg: TelegramIncomingMessage) -> bool:
+                command_id, args_text = parse_slash_command(msg.text)
+                return (
+                    command_id is None
+                    or command_id == "continue"
+                    or split_followup_command(command_id, args_text) is not None
+                    or _is_prompt_directive(command_id, state.reserved_commands)
+                )
 
             def route_in_line(msg: TelegramIncomingMessage) -> None:
                 scope = (msg.chat_id, msg.thread_id)
@@ -5983,12 +6071,19 @@ async def run_main_loop(
                         msg.chat_id, msg.message_id, command_id
                     )
 
+                waiting = _InLine(msg)
+                in_line.append(waiting)
+
                 async def run() -> None:
                     try:
                         if prev is not None:
                             await prev.wait()
-                        await route_message(msg)
+                        with waiting.scope:
+                            await anyio.lowlevel.checkpoint_if_cancelled()
+                            waiting.routing = True
+                            await route_message(msg)
                     finally:
+                        in_line.remove(waiting)
                         placed()
                         if routed is not None:
                             routed()
@@ -6204,8 +6299,16 @@ async def run_main_loop(
                 ):
                     # #1872: an album from before the voice note doesn't wait.
                     drop_albums(update)
-                    route_in_line(update)
-                    return
+                    command = stop_command(update)
+                    if command is None:
+                        route_in_line(update)
+                        return
+                    # #1894: at once, also with a voice note being transcribed. A
+                    # reply to a card is about that card's run only.
+                    if command == "new" or update.reply_to_message_id is None:
+                        dropped = await drop_in_line(update, command)
+                        await route_message(update, dropped_in_line=dropped)
+                        return
                 await route_message(update)
 
             async for update in poller_fn(cfg):

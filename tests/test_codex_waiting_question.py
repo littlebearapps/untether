@@ -11,6 +11,7 @@ took but never read before it stopped is reported at once (#1876).
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import replace
@@ -45,6 +46,7 @@ from untether.telegram.approval_originator import (
 )
 from untether.telegram.bridge import TelegramPresenter
 from untether.telegram.chat_prefs import ChatPrefsStore, shared_prefs_store
+from untether.telegram.commands.ask_question import AskQuestionCommand
 from untether.telegram.engine_overrides import EngineOverrides
 from untether.telegram.loop import run_main_loop
 from untether.telegram.types import TelegramCallbackQuery, TelegramVoice
@@ -1005,3 +1007,42 @@ async def test_1850_two_answers_behind_a_setting_never_answer_the_next_question(
         c for c in transport.send_calls if "That's a new question" in c["message"].text
     ]
     assert held["options"].reply_to.message_id == 521
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/new"])
+@pytest.mark.parametrize("how", ["typed", "reply", "other", "steer"])
+async def test_a_prompt_right_after_a_cancel_is_a_prompt(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    how: str,
+) -> None:
+    """Codex takes seconds to end the turn (here it never does), and the
+    question was open till then: the prompt went to it and was lost."""
+    monkeypatch.setattr(gate, "_live_settings", lambda: (True, 0.3, 14400.0))
+    monkeypatch.setattr(gate, "_INTERRUPT_BOUND_S", 1.0)
+    fake = _waiting(tmp_path, ignore_interrupt=True)
+    taps: list[str | None] = []
+
+    def cancel(_rid: str, _card: int) -> Any:
+        return _388_msg(command, 1, message_id=501)
+
+    def prompt(rid: str, card: int) -> Any:
+        # The next process answers at once.
+        (fake.dir / "scenario.json").write_text(json.dumps({"thread_id": THREAD}))
+        taps.append(AskQuestionCommand.early_answer_toast(f"opt:1:q0:{rid}"))
+        text = "/steer Name a bird" if how == "steer" else "Name a bird"
+        made = _reply(text) if how == "reply" else _typed(text)
+        return replace(made(rid, card), message_id=502)
+
+    steps = [cancel, prompt]
+    if how == "other":
+        steps.insert(0, _press("aq:other"))
+    transport = await _chat(fake, *steps, monkeypatch=monkeypatch, live=True)
+    texts = [c["message"].text for c in transport.send_calls]
+    assert not any("Failed to send answers" in t for t in texts)
+    assert taps == ["No longer needed"] and _steers(fake) == []
+    asked = [p["input"][0]["text"] for p in fake.requests("turn/start")]
+    assert len(asked) == 2 and asked[1].endswith("Name a bird")
+    assert questions.open_ask_requests(123) == []

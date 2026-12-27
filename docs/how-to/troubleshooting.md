@@ -598,6 +598,18 @@ To change:
 
 **Symptoms:** Sending a voice note doesn't start a run, or you get a transcription error.
 
+**Text or a recording?** A message with a play button is a recording and needs a transcription service. Words without a play button are text and need nothing: Untether runs them like a typed message.
+
+### I see the words while I record, but Untether still needs a transcription service
+
+You sent the recording. Telegram shows the words on your screen, but only the audio reaches Untether, and a bot can't ask Telegram to transcribe it. Send the words as text instead: see [Dictation](voice-notes.md#dictation-no-provider-needed) for the steps.
+
+### The transcription service's limit is used up
+
+The reply says so and, if the service names a time, when voice notes should work again. The limit belongs to the account, so every bot and host with the same key shares it. Until then, dictate and send as text, or type. The service's full answer is in the log as `openai.transcribe.error`.
+
+### Voice notes fail in another way
+
 1. Check that voice transcription is enabled:
 
     ```toml
@@ -605,7 +617,7 @@ To change:
     voice_transcription = true
     ```
 
-2. Make sure you have an OpenAI API key set (voice transcription uses the OpenAI transcription API by default)
+2. Make sure an API key is set: `voice_transcription_api_key`, or `OPENAI_API_KEY` in the environment (voice transcription uses the OpenAI transcription API by default)
 3. Check the voice note size — default max is 10 MiB (`voice_max_bytes`)
 4. If using a custom transcription server, verify `voice_transcription_base_url` is reachable
 5. **Since v0.35.4**, a `voice_transcription_base_url` that resolves to a private/loopback address (e.g. a self-hosted Whisper on `localhost`, `10.x`, or `192.168.x`) is **rejected by the SSRF guard** ([#381](https://github.com/littlebearapps/untether/issues/381)). Opt the endpoint back in with its CIDR range:

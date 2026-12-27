@@ -37,7 +37,7 @@ If you need exact options and defaults, use **[Reference](../reference/index.md)
 
 ## Messaging extras
 
-- [Voice notes](voice-notes.md) (transcribe and run)
+- [Voice notes](voice-notes.md) (dictate and send as text, or have Untether transcribe a recording)
 - [File transfer](file-transfer.md) (`/file put` and `/file get`)
 - [Export sessions](export-sessions.md) (export transcripts as markdown or JSON)
 

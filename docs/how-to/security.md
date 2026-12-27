@@ -11,7 +11,7 @@ Untether runs on your machine as your user and bridges your agents to Telegram. 
 | **Network** | Telegram Bot API (`api.telegram.org`) | The transport: messages, buttons and file transfers. Always on |
 | **Network** | Agent APIs (Anthropic, OpenAI, …) | Called by the engine CLIs Untether spawns, not by Untether itself |
 | **Network** | Anthropic usage endpoint (`api.anthropic.com`) | Only for `/usage` and the opt-in subscription-usage footer (`[footer] show_subscription_usage` or the chat's **Subscription usage** toggle, both off by default), using your local Claude Code login. With the footer off, a Claude run makes no usage call: near-limit warnings come from the rate-limit data Claude Code itself streams (since v0.36.1, [#1150](https://github.com/littlebearapps/untether/issues/1150)) |
-| **Network** | Whisper-compatible transcription endpoint | Only when `voice_transcription = true` (off by default) |
+| **Network** | Whisper-compatible transcription endpoint | Only when `voice_transcription = true` (off by default), and only for voice notes: it gets the recording. A dictated message sent as text doesn't use it |
 | **Network** | Webhook server | Only when `[triggers] enabled = true`; listens on `127.0.0.1:9876` by default (see [Bind webhook server to localhost](#bind-webhook-server-to-localhost)) |
 | **Network** | Cron `fetch` and webhook `http_forward` | Only when configured; outbound to URLs you set, [SSRF-protected](#ssrf-protection-for-outbound-requests) |
 | **Filesystem** | `~/.untether/untether.toml` | Config, including the bot token in plain text. Protect it with `chmod 600` (see [Protect your bot token](#protect-your-bot-token)) |

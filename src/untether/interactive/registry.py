@@ -109,6 +109,28 @@ _REQUEST_TO_ORIGINATOR: dict[str, int] = {}
 _REQUEST_TO_THREAD: dict[str, int | None] = {}
 
 
+# #1850: request_id -> the cancel event of the run that asked. Set the moment a
+# /cancel, /new or time limit is handled, while the engine's own withdrawal can
+# take seconds (an interrupt). The entries above stay until then: a cancel
+# reads them to see what the turn waits for.
+_REQUEST_TO_STOP: dict[str, Any] = {}
+
+
+def bind_request_stop(request_id: str, stop: Any) -> None:
+    """*stop*: the run's cancel event (``is_set()``), or None."""
+    if stop is not None:
+        _REQUEST_TO_STOP[request_id] = stop
+    if len(_REQUEST_TO_STOP) > _REQUEST_TO_CHANNEL_MAX:
+        for rid in [r for r in _REQUEST_TO_STOP if r not in _REQUEST_TO_SESSION]:
+            del _REQUEST_TO_STOP[rid]
+
+
+def request_stopping(request_id: str) -> bool:
+    """The run that asked is being cancelled: nothing can answer it now."""
+    stop = _REQUEST_TO_STOP.get(request_id)
+    return stop is not None and stop.is_set()
+
+
 @dataclass(slots=True)
 class InflightClaim:
     """A tap that is answering a request right now (#685)."""
@@ -402,6 +424,18 @@ def classify_control_request(
                 at=claim.at,
             ),
         )
+    if request_id in _REQUEST_TO_SESSION and request_stopping(request_id):
+        asker = _REQUEST_TO_RESPONDER.get(request_id)
+        return ControlLookup(
+            ControlRequestStatus.CANCELLED,
+            HandledControl(
+                action="cancelled",
+                outcome="cancelled",
+                channel_id=channel_id,
+                at=time.monotonic(),
+                engine=asker.engine if asker is not None else None,
+            ),
+        )
     if request_id in _REQUEST_TO_SESSION:
         if channel_id is not None and request_id not in _REQUEST_TO_CHANNEL:
             # #388: a registration site that forgot _bind_request_channel
@@ -446,10 +480,11 @@ def claim_control_request(
     """
     existing = _INFLIGHT_CONTROL_RESPONSES.get(request_id)
     if existing is not None and owner is not None and existing.owner == owner:
-        if request_id in _REQUEST_TO_SESSION:
+        if request_id in _REQUEST_TO_SESSION and not request_stopping(request_id):
             return ControlLookup(ControlRequestStatus.PENDING)
-        # The request vanished under our claim (session cleanup) — drop it
-        # and report what the registries say now.
+        # The request vanished under our claim (session cleanup), or its run is
+        # being cancelled since (#1850) — drop it and report what the
+        # registries say now.
         del _INFLIGHT_CONTROL_RESPONSES[request_id]
     lookup = classify_control_request(request_id, channel_id=channel_id)
     if lookup.status is ControlRequestStatus.PENDING and owner is not None:

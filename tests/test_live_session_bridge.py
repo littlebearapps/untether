@@ -935,6 +935,9 @@ def test_829_closed_notice_wording() -> None:
     warning = rb._live_closed_notice(True)
     assert warning.startswith("\N{WARNING SIGN}")
     assert "fresh session" in warning and "Partial work" in warning
+    # #1894: /new has left that session.
+    for quarantined in (True, False):
+        assert rb._live_closed_notice(quarantined, "new") == "⏹ Stopped."
 
 
 async def test_router_tracks_last_reply_anchor_for_notices() -> None:
@@ -3237,13 +3240,48 @@ async def test_1867_cancel_works_while_the_answer_before_is_sent(
     assert "nothing is currently running" in await _tap_cancel({})
 
 
+class AheadOfTheBridge:
+    """*runner* read on while the bridge is busy, as Antigravity is with its
+    gate plugin (``_iter_jsonl_events``' pump)."""
+
+    def __init__(self, runner) -> None:
+        self._runner = runner
+
+    def __getattr__(self, name: str):
+        return getattr(self._runner, name)
+
+    async def run(self, prompt: str, resume: ResumeToken | None):
+        import contextlib
+
+        send, receive = anyio.create_memory_object_stream(64)
+
+        async def pump() -> None:
+            events = self._runner.run(prompt, resume)
+            async with send, contextlib.aclosing(events):
+                async for evt in events:
+                    await send.send(evt)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(pump)
+            async with receive:
+                async for evt in receive:
+                    yield evt
+            tg.cancel_scope.cancel()
+
+
 async def tap_in_the_gap(
-    runner, token: ResumeToken, answer: str, *, gap: str = "sending"
+    runner,
+    token: ResumeToken,
+    answer: str,
+    *,
+    gap: str = "sending",
+    reported: str | None = None,
 ) -> None:
     """#1867 with an engine's real runner and process, and the scheduler: the
     follow-up is queued while ``answer`` goes out and cancelled from its card,
     once written, before Untether has read its turn's start. ``gap``: while that
-    answer is still being sent, or once it is out."""
+    answer is still being sent, or once it is out. ``reported``: only after this
+    log event, the engine's own turn start."""
     from structlog.testing import capture_logs
 
     from untether.live_followup import inject_live_followup
@@ -3269,6 +3307,8 @@ async def tap_in_the_gap(
             await anyio.sleep(0.01)
         if gap == "sending":
             await anyio.sleep(0.3)  # the engine is on it, or done with it
+        while reported and reported not in [e["event"] for e in logs]:
+            await anyio.sleep(0.01)
         try:
             assert _CARD not in running
             for _ in range(2):
@@ -3392,6 +3432,8 @@ async def test_1867_a_stale_card_never_cancels_a_later_turn(
     [
         ("next", True),
         ("a turn is open", False),
+        ("its own turn is open", True),
+        ("its own turn is over", False),
         ("given up", False),
         ("another one", False),
         ("not written", False),
@@ -3410,12 +3452,16 @@ async def test_1867_what_each_engine_says_is_next(
     from untether.runners import claude, codex_app_server
 
     long_ago = time.monotonic() - 10_000
+    own = case.startswith("its own")
     uuids = {"another one": ["other"], "not written": []}.get(case, ["u"])
+    uuids = [] if own else uuids  # the engine has taken it
     since = long_ago if case == "given up" else time.monotonic()
-    is_open = case == "a turn is open"
+    is_open = case.endswith("turn is open")
+    turn_uuid = "u" if own else "other"
     if engine == "claude":
         state = claude.ClaudeStreamState()
         state.completed_turns, state.turn_open = 1, is_open
+        state.turn_command_uuid = turn_uuid  # Claude's stays after the turn
         state.awaiting_injected = dict.fromkeys(uuids, since)
         live = claude.LiveSession(session_id="sid", state=state, stdin=None)
         monkeypatch.setitem(claude._LIVE_SESSIONS, "sid", live)
@@ -3424,13 +3470,18 @@ async def test_1867_what_each_engine_says_is_next(
             command_uuid=(uuids or ["u"])[0], text="B", sent=bool(uuids), at=since
         )
         state = SimpleNamespace(
-            live_mode=True, thread_id="sid", turn_open=is_open, pending_start=wait
+            live_mode=True,
+            thread_id="sid",
+            turn_open=is_open,
+            turn_command_uuid=turn_uuid if is_open else None,
+            pending_start=None if own else wait,
         )
         monkeypatch.setitem(codex_app_server._RUNS_BY_THREAD, "sid", state)
     else:
         state = SimpleNamespace(
             session_id="sid",
             warm_turn_open=is_open,
+            warm_turn_uuid=turn_uuid if is_open else None,
             warm_uuids=deque(uuids),
             warm_expired=0,
             warm_written_at=since,

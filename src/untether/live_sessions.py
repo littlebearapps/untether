@@ -134,8 +134,9 @@ class LiveSessionBackend(Protocol):
 
     def followup_next(self, session_id: str, command_uuid: str) -> bool:
         """#1867: the engine has been given this very follow-up, hasn't given
-        up on it, and no turn of the session is open: a cancel now stops it and
-        nothing else. False when that isn't certain."""
+        up on it, and no turn of the session is open but its own (the engine
+        can be ahead of the bridge): a cancel now stops it and nothing else.
+        False when that isn't certain."""
         ...
 
     async def inject_when_idle(
@@ -244,6 +245,8 @@ class _ClaudeLive:
 
     def followup_next(self, session_id: str, command_uuid: str) -> bool:
         live = self.get(session_id)
+        if live is not None and live.state.turn_open:
+            return live.state.turn_command_uuid == command_uuid
         return (
             live is not None
             and live.idle
@@ -384,9 +387,10 @@ class _CodexLive:
 
     def followup_next(self, session_id: str, command_uuid: str) -> bool:
         live = self._live(session_id)
+        if live is not None and live.turn_open:
+            return live.turn_command_uuid == command_uuid
         return (
             live is not None
-            and not live.turn_open
             and self._cas()._expire_stale_start(live)
             and (wait := live.pending_start) is not None
             and wait.sent
@@ -520,9 +524,10 @@ class _AgyLive:
     def followup_next(self, session_id: str, command_uuid: str) -> bool:
         live = self._live()
         entry = live.entry(session_id)
+        if entry is not None and entry.state.warm_turn_open:
+            return entry.state.warm_turn_uuid == command_uuid
         return (
             entry is not None
-            and not entry.state.warm_turn_open
             and live.line_pending(entry.state)
             and command_uuid in [*entry.state.warm_uuids][entry.state.warm_expired :]
         )
