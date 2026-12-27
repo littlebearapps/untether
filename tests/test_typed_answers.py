@@ -1584,7 +1584,8 @@ async def test_1818_a_question_behind_an_approval_can_be_answered(
         # The same 2 s as for a question with its buttons, from this edit on.
         await _drive(_runner(), _typed("gre", 1, received_at=at + 1, **message))
         assert responder.asked == []
-    later = time.monotonic() + 2.1
+    # 2 s after "gre", however quick that was.
+    later = max(time.monotonic(), (at or 0) + 1) + 2.1
     await _drive(_runner(), _typed("green", 2, received_at=later, **message))
     assert responder.asked == ([RID] if drawn == "whole" else [])
 

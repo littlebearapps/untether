@@ -131,7 +131,8 @@ async def test_cancel_idle_live_session_closes_gracefully(
     stream = streams[0]
     assert stream.engine_state.live_close_reason == "cancel"
     assert stream.sigterm_sent is False
-    assert stream.proc_returncode == 0
+    # -2: the SIGINT came while the fake was already on its way out after EOF.
+    assert stream.proc_returncode in (0, -2)
     assert not get_quarantine_store().is_quarantined("claude", "fake-live-session")
     texts = [c["message"].text for c in holder["t"].send_calls]
     # #1877: "Stopped" only once it's true.
