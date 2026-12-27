@@ -14875,6 +14875,18 @@ async def test_1240_final_footer_has_untrusted_project_line() -> None:
 
 
 @pytest.mark.anyio
+async def test_1551_final_says_why_the_session_cannot_write() -> None:
+    from untether.runners import codex
+
+    notes = [codex._PLAN_THREAD_NOTE, codex._UNTRUSTED_THREAD_NOTE]
+    text = await _run_codex_final({"session_notes": notes})
+    assert text.index("Done.") < text.index("still in Plan mode")
+    assert text.count("\N{WARNING SIGN}") == 2 and "/new" in text
+    # Plain text in a final: no stray backticks.
+    assert 'set trust_level = "trusted" for it' in text
+
+
+@pytest.mark.anyio
 async def test_1240_no_untrusted_line_without_flag() -> None:
     text = await _run_codex_final({"input_tokens": 1})
     assert "untrusted" not in text

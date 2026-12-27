@@ -274,6 +274,8 @@ class _Exec:
         ]
         assert isinstance(events[0], StartedEvent)
         assert all(len(row) <= 300 for row in rows)
+        # #1551: the row goes with the progress card, so the final says it too.
+        assert (events[-1].usage or {}).get("session_notes") == (rows or None)
         return flagged, rows
 
 

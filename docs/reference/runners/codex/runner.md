@@ -312,7 +312,10 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   files). It adds one ⚠️ row, "This Codex thread was still in Plan mode, so this turn planned instead of acting; send
   your message again" (`codex.app_server.plan_mode_stuck`), and marks the thread so the next run resets it.
 - **Exec.** Exec can't send a collaboration mode, so after switching a plan-touched chat to `transport = "exec"`, send
-  `/new`.
+  `/new`. A thread this Untether process saw planning (`_PLAN_THREADS`) says so on every exec run
+  (`codex.exec.plan_mode_stuck`, [#1880](https://github.com/littlebearapps/untether/issues/1880)): a ⚠️ row, and the same line under the final
+  (`usage["session_notes"]`, shared with the read-only rows of #1521 and #1866, [#1551](https://github.com/littlebearapps/untether/issues/1551)).
+  After a restart, or for a thread planned in the Codex TUI, exec can't tell: its events don't name the mode.
 - **Questions.** The blocking tool is offered only in Plan mode (`item/tool/requestUserInput`; `default_mode_request_user_input` is off).
   In an attended run with Ask mode on (`/config` → **Questions (plan mode only)**) the request goes to the shared ask
   keyboard: up to 3 questions, up to 4 option buttons each plus "Other (type reply)", titled `<header>: <question>`

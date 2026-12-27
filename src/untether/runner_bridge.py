@@ -10042,6 +10042,12 @@ async def handle_message(
                 code=str(unattended.get("trigger") or "") or None,  # #1638
             )
 
+        # #1551, #1880: why the Codex session can't write, and /new.
+        for note in (completed.usage or {}).get("session_notes") or ():
+            final_rendered = _insert_footer_line(
+                final_rendered, "\n" + note.replace("`", "")
+            )
+
         if (completed.usage or {}).get("project_config_untrusted") is True:
             final_rendered = _insert_footer_line(
                 final_rendered, _UNTRUSTED_PROJECT_FOOTER

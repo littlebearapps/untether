@@ -195,6 +195,14 @@ _STILL_READ_ONLY_NOTE = (
     " another project and stays read-only here. /new starts one with this"
     " project's normal access."
 )
+# #1880: exec can't send a collaboration mode, so a thread Codex saved in plan
+# mode goes on planning. shortcut: only threads this process saw planning on
+# app-server (``_PLAN_THREADS``); exec's events don't name the mode.
+_PLAN_THREAD_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} This Codex session is still in"
+    " Plan mode, so Codex only plans and writes nothing. The exec transport"
+    " can't switch it back: use /new."
+)
 _UNREADABLE_WHY = {
     "timeout": "Codex took too long to answer",
     "unsupported": "this needs codex-cli 0.169.0 or newer",
@@ -1022,6 +1030,8 @@ class CodexRunState:
     resume_model: str | None = None
     # #1866: a resumed exec run's folder check: ((folder, config stamp), problem).
     folder_check: tuple[tuple[Any, ...], str | None] | None = None
+    # #1551: why this run can't write, for the final (rows aren't kept there).
+    session_notes: list[str] = field(default_factory=list)
     # Duck-typed by the bridge's live-session predicates. ``live_mode``: the
     # process works on after the run's first turn, and later turns are
     # TurnEvent segments. ``turn_open`` spans a turn; ``completed_turns``
@@ -1315,6 +1325,32 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
         ]
 
+    @staticmethod
+    def _cannot_write_note(
+        state: CodexRunState, action_id: str, title: str
+    ) -> list[UntetherEvent]:
+        """A ⚠️ row saying why the session can't write; the final repeats it."""
+        state.session_notes.append(title)
+        return [
+            state.factory.action_completed(
+                action_id=action_id,
+                kind="warning",
+                title=title,
+                ok=True,
+                level="warning",
+            )
+        ]
+
+    def _plan_thread_note(
+        self, state: CodexRunState, thread_id: str
+    ) -> list[UntetherEvent]:
+        from .codex_app_server import _PLAN_THREADS
+
+        if thread_id not in _PLAN_THREADS:
+            return []
+        logger.info("codex.exec.plan_mode_stuck", thread_id=thread_id)
+        return self._cannot_write_note(state, "codex.plan_thread", _PLAN_THREAD_NOTE)
+
     def _read_only_thread_note(
         self, state: CodexRunState, thread_id: str
     ) -> list[UntetherEvent]:
@@ -1344,15 +1380,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 title = _UNREADABLE_TRUST_NOTE.format(why)
         elif thread_id not in _READ_ONLY_THREADS:
             return []
-        return [
-            state.factory.action_completed(
-                action_id="codex.read_only_thread",
-                kind="warning",
-                title=title,
-                ok=True,
-                level="warning",
-            )
-        ]
+        return self._cannot_write_note(state, "codex.read_only_thread", title)
 
     def env(self, *, state: Any) -> dict[str, str] | None:
         """#1241: the allowlisted env, not Untether's whole service env.
@@ -1364,7 +1392,11 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state: CodexRunState, usage: dict[str, Any] | None
     ) -> dict[str, Any] | None:
         """#1240: rows aren't kept in the final, so the bridge's footer line
-        reads this flag from ``usage["project_config_untrusted"]``."""
+        reads this flag from ``usage["project_config_untrusted"]``, and #1551
+        the notes from ``usage["session_notes"]`` (the run's first final only)."""
+        if state.session_notes:
+            usage = {**(usage or {}), "session_notes": state.session_notes}
+            state.session_notes = []
         if not state.untrusted_project_config:
             return usage
         return {**(usage or {}), "project_config_untrusted": True}
@@ -1686,6 +1718,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if isinstance(data, codex_schema.ThreadStarted):
             # #1240: the row goes right after StartedEvent (3-event contract).
             events.extend(self._untrusted_note(state))
+            events.extend(self._plan_thread_note(state, data.thread_id))
             events.extend(self._read_only_thread_note(state, data.thread_id))
         return events
 
@@ -1730,6 +1763,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 error=message,
                 answer=state.final_answer or "",
                 resume=resume_for_completed,
+                usage=self._untrusted_usage(state, None),
             ),
         ]
 
@@ -1761,6 +1795,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             state.factory.completed_ok(
                 answer=state.final_answer or "",
                 resume=found_session,
+                usage=self._untrusted_usage(state, None),
             )
         ]
 
