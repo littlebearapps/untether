@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import secrets
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -618,16 +619,21 @@ def async_questions(item: cas.AgentMessageItem) -> list[dict[str, Any]]:
     return list(questions.values())
 
 
-def note_question_steer(run: CodexApprovals | None, steer_uuid: str) -> None:
+def note_question_steer(
+    run: CodexApprovals | None, steer_uuid: str, known: Collection[str] | None = None
+) -> None:
     """#1850: a message steered in while one async question is open (``/steer
-    <answer>``) is its answer. With several open nothing says which."""
+    <answer>``) is its answer. With several open nothing says which. ``known``:
+    the questions its sender was checked against; not one asked since."""
     pending = [
         p for p in (run.pending.values() if run else ()) if p.method == ASYNC_QUESTION
     ]
     if any(p.steer_uuid == steer_uuid for p in pending):
         return  # the answer to a card
     waiting = [p for p in pending if p.answer is None]
-    if len(waiting) == 1:
+    if len(waiting) == 1 and (
+        known is None or any(run.pending.get(rid) is waiting[0] for rid in known)
+    ):
         waiting[0].steer_uuid = steer_uuid
 
 

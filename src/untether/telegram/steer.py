@@ -390,7 +390,8 @@ async def maybe_steer(
             if explicit is None and not may_answer and asked():
                 logger.info("steer.skipped", chat_id=chat_id, reason="not_an_answer")
                 return False
-            for request_id in asked():
+            open_now = asked()
+            for request_id in open_now:
                 refusal = answer_refusal(
                     cfg, request_id, chat_id=chat_id, sender_id=sender_id
                 ) or mode_refusal(request_id, chat_id=chat_id, message_id=user_msg_id)
@@ -426,6 +427,8 @@ async def maybe_steer(
                 engine=backend.engine,
             )
             kwargs: dict[str, Any] = {"command_uuid": command_uuid}
+            if backend.engine == "codex":
+                kwargs["known_questions"] = open_now
             if has_options:
                 kwargs["run_options"] = options
             if run_cwd is not None:

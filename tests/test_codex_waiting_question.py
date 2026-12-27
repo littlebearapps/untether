@@ -36,6 +36,7 @@ from untether.runners import codex_app_server as gate
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.telegram import loop as loop_mod
+from untether.telegram import steer as steer_mod
 from untether.telegram.approval_originator import (
     NOT_APPROVER_TEXT,
     NOT_ORIGINATOR_TEXT,
@@ -218,6 +219,23 @@ async def test_a_steer_with_two_questions_open_closes_neither(
     }
     answer = _completed(events).answer
     assert _TITLE in answer and "Which tree?" in answer
+
+
+async def test_a_steer_never_answers_a_question_asked_since(
+    tmp_path: Path, project: Path
+) -> None:
+    """Who may answer was checked before it: the steer goes in, no more."""
+    fake = _waiting(tmp_path)
+
+    async def steer(_rids: list[str]) -> None:
+        await gate.steer_into_session(
+            THREAD, "Bash", command_uuid="u1", known_questions=[]
+        )
+
+    events = await _drive(fake, steer)
+    (closed,) = _closed(events)
+    assert closed.action.title == "❓ no answer before the turn ended"
+    assert _TITLE in _completed(events).answer
 
 
 async def test_refused_answer_is_not_lost(tmp_path: Path, project: Path) -> None:
@@ -524,8 +542,18 @@ async def test_a_steer_answers_only_for_who_may_answer(
     monkeypatch.setattr(loop_mod, "transcribe_voice", heard)
     fake = _waiting(tmp_path)
     left_open: list[bool] = []
+    refused = anyio.Event()
+    check = steer_mod.answer_refusal
 
-    def steps_over(rid: str, card: int) -> Any:
+    def checked(*args: Any, **kwargs: Any) -> str | None:
+        if (said := check(*args, **kwargs)) is not None:
+            refused.set()
+        return said
+
+    monkeypatch.setattr(steer_mod, "answer_refusal", checked)
+
+    async def steps_over(rid: str, card: int) -> Any:
+        await refused.wait()  # a voice note takes its time
         left_open.append(questions.get_ask_question_flow_by_id(rid) is not None)
         return _press("aq:opt:0")(rid, card)  # person 1 ends the turn
 
