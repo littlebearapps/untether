@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -407,6 +408,23 @@ def test_card_preview_write_overwrite_note(root: Path) -> None:
         root=root,
     )
     assert "overwrites" not in fresh
+
+
+@pytest.mark.parametrize("diff", [True, False])
+@pytest.mark.parametrize("name", ["a\tb.txt", "a``b.txt", "a```b.txt", "é \u200b.txt"])
+def test_1886_odd_file_names(root: Path, name: str, diff: bool) -> None:
+    path = root.parent / name
+    path.write_text("keep me")
+    card = partial(
+        gate_policy.card_title,
+        "write_file",
+        verdict=gate_policy.Verdict(False, "outside"),
+        root=root,
+        diff=diff,
+    )
+    assert "Empties this file" in card({"Path": str(path), "Content": ""})
+    text = card({"Path": str(path), "Content": "x", "Overwrite": True})
+    assert ("overwrites an existing file" in text) is diff
 
 
 @pytest.mark.parametrize("diff", [True, False])

@@ -59,14 +59,17 @@ def _cut_note(total: int, shown: int) -> str:
     )
 
 
-def format_empty_change(tool_name: str, tool_input: dict[str, Any]) -> str:
+def format_empty_change(
+    tool_name: str, tool_input: dict[str, Any], *, real_path: str | None = None
+) -> str:
     """#1886: a Write with no content, or an Edit with neither old nor new text:
-    the file and what Approve does to it, with no diff to show. Else ""."""
+    the file and what Approve does to it, with no diff to show. Else "".
+    ``real_path``: the file to look for, if ``file_path`` was made readable."""
     from ..utils.paths import get_run_base_dir, relativize_path
 
     path = str(tool_input.get("file_path") or "")
     if tool_name == "Write" and not tool_input.get("content"):
-        there = os.path.join(get_run_base_dir() or os.getcwd(), path)
+        there = os.path.join(get_run_base_dir() or os.getcwd(), real_path or path)
         note = (
             "⚠️ Empties this file: everything in it is deleted."
             if path and os.path.exists(there)
