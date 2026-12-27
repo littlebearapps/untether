@@ -117,10 +117,12 @@ class Pending:
     # any question is ``isSecret`` (D5). Never holds an answer.
     ids: dict[str, str] = field(default_factory=dict)
     secret: bool = False
-    # #1850, async questions: the id the card's answer is steered with, and
-    # that of the steer that is the answer (the card's, or a ``/steer``).
+    # #1850, async questions: the id the card's answer is steered with, those of
+    # every steer that can be the answer (the card's, each ``/steer``), and the
+    # one Codex read.
     answer_uuid: str = ""
-    steer_uuid: str | None = None
+    steer_uuids: set[str] = field(default_factory=set)
+    read_uuid: str | None = None
 
 
 @dataclass(slots=True)
@@ -628,13 +630,13 @@ def note_question_steer(
     pending = [
         p for p in (run.pending.values() if run else ()) if p.method == ASYNC_QUESTION
     ]
-    if any(p.steer_uuid == steer_uuid for p in pending):
+    if any(steer_uuid in p.steer_uuids for p in pending):
         return  # the answer to a card
     waiting = [p for p in pending if p.answer is None]
     if len(waiting) == 1 and (
         known is None or any(run.pending.get(rid) is waiting[0] for rid in known)
     ):
-        waiting[0].steer_uuid = steer_uuid
+        waiting[0].steer_uuids.add(steer_uuid)
 
 
 def question_answers(
@@ -814,11 +816,12 @@ class CodexResponder:
             else answers[0][1]
         )
         # Before the write: Codex can read the answer before this task goes on.
-        pending.answer, pending.steer_uuid = "answered", pending.answer_uuid
+        pending.answer = "answered"
+        pending.steer_uuids.add(pending.answer_uuid)
         outcome = await STEER_BACKEND.steer(
             run.session_key.removeprefix(f"{ENGINE}:"),
             text,
-            command_uuid=pending.steer_uuid,
+            command_uuid=pending.answer_uuid,
         )
         if outcome != "steered":
             pending.answer = None

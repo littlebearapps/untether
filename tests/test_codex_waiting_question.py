@@ -245,6 +245,29 @@ async def test_a_steer_never_answers_a_question_asked_since(
     assert _TITLE in _completed(events).answer
 
 
+@pytest.mark.parametrize("second", ["/steer", "card"])
+async def test_1850_the_first_of_two_answers_closes_the_card(
+    tmp_path: Path, project: Path, second: str
+) -> None:
+    """Codex reads one answer while another is on its way: the question is
+    answered, and the final doesn't ask it again."""
+    fake = _waiting(tmp_path, steer_echo_first_only=True)
+
+    async def answer_twice(rids: list[str]) -> None:
+        await gate.STEER_BACKEND.steer(THREAD, "Bash", command_uuid="u1")
+        if second == "card":
+            await answer_ask_question(rids[0], "Python")
+        else:
+            await gate.STEER_BACKEND.steer(THREAD, "Python", command_uuid="u2")
+
+    events = await _drive(fake, answer_twice)
+    assert _steers(fake) == ["Bash", "Python"]
+    (closed,) = _closed(events)
+    assert closed.action.title == "❓ answered"
+    assert closed.action.detail["absorbed_command_uuid"] == "u1"
+    assert _completed(events).answer == "done steered"
+
+
 async def test_refused_answer_is_not_lost(tmp_path: Path, project: Path) -> None:
     """The turn ended first: the final asks."""
     fake = _waiting(tmp_path, steer_error="no active turn to steer")

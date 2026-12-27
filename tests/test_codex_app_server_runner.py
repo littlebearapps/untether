@@ -429,6 +429,11 @@ for line in sys.stdin:
                               "error": None}}})
             continue
         out({"id": rid, "result": {"turnId": p["expectedTurnId"]}})
+        if SC.get("steer_echo_first_only"):  # #1850: two on their way
+            CUR.setdefault("steers", []).append(p)
+            if len(CUR["steers"]) < 2:
+                continue
+            p = CUR["steers"][0]
         if SC.get("steer_then_exit"):
             sys.exit(0)
         if SC.get("steer_unread"):  # #1876: taken, then the turn ends first

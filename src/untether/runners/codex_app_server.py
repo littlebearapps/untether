@@ -1976,8 +1976,8 @@ class CodexAppServerRunner(CodexRunner):
                     "request_id": request_id,
                     # Read: the bridge owes no "send it again" (#1876).
                     **(
-                        {"absorbed_command_uuid": pending.steer_uuid}
-                        if pending.answer is not None and pending.steer_uuid
+                        {"absorbed_command_uuid": pending.read_uuid}
+                        if pending.read_uuid
                         else {}
                     ),
                 },
@@ -3090,12 +3090,12 @@ class CodexAppServerRunner(CodexRunner):
         answer came from the card (no ``↪️ steer received`` row then)."""
         cards = state.cards
         for request_id, pending in cards.pending.items() if cards else ():
-            if pending.steer_uuid != steer_uuid:
+            if steer_uuid not in pending.steer_uuids:
                 continue
-            from_card = pending.answer is not None
-            if not from_card:
+            from_card = steer_uuid == pending.answer_uuid
+            if pending.answer is None:
                 withdraw(request_id)  # ``/steer <answer>``
-                pending.answer = "answered"
+            pending.answer, pending.read_uuid = "answered", steer_uuid
             del cards.pending[request_id]
             cards.by_rpc.pop(pending.rpc_id, None)
             state.async_questions = [
@@ -3313,9 +3313,9 @@ class CodexAppServerRunner(CodexRunner):
         undecided = {w.command_uuid for w in state.steer_waits.values()}
         # steer id -> whether it came from the question's card
         answers = {
-            p.steer_uuid: p.answer is not None
+            u: u == p.answer_uuid
             for p in (state.cards.pending.values() if state.cards else ())
-            if p.method == approvals.ASYNC_QUESTION
+            for u in p.steer_uuids
         }
         unread = [
             u
