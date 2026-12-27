@@ -317,7 +317,7 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   (`usage["session_notes"]`, shared with the read-only rows of #1521 and #1866, [#1551](https://github.com/littlebearapps/untether/issues/1551)).
   After a restart, or for a thread planned in the Codex TUI, exec can't tell: its events don't name the mode.
 - **Questions.** The blocking tool is offered only in Plan mode (`item/tool/requestUserInput`; `default_mode_request_user_input` is off).
-  In an attended run with Ask mode on (`/config` → **Questions (plan mode only)**) the request goes to the shared ask
+  In an attended run with Ask mode on (`/config` → **Questions**) the request goes to the shared ask
   keyboard: up to 3 questions, up to 4 option buttons each plus "Other (type reply)", titled `<header>: <question>`
   (`codex.app_server.question`). A tap or typed reply goes back as `{answers: {<id>: {answers: [..]}}}`
   (`codex.app_server.question.answered`, lengths only) and the row closes `❓ answered`. `serverRequest/resolved`
@@ -347,7 +347,8 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   more than one question open. When Codex echoes the steer the row closes `❓ answered` and the question leaves the final. If the
   turn ends first, the row reads "❓ no answer before the turn ended" and the final and card above follow, so it is
   asked in one place at a time. A steer that is refused, or not echoed by the turn's end, counts as not answered. A refused typed
-  answer isn't passed on as a prompt (the chat may be on another run): the reply says to send it again.
+  answer isn't passed on as a prompt (the chat may be on another run): the reply says to send it again. The wait for
+  Codex's confirmation (up to 5 s) runs off the update loop; the answer is recorded and the question closed first.
   `/steer <answer>` closes the card too when one question is open; with several, it closes none.
   While such a question is open, a steer (a voice note too) is refused for anyone who may not answer it
   (`approver_user_ids`, `approval_originator_only`; `approval_originator.answer_refusal`, shared with typed answers).

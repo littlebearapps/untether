@@ -176,7 +176,7 @@ Plan mode, but recent versions can ask in any mode and then wait. Your answer go
 if follow-ups are set to queue ([#1850](https://github.com/littlebearapps/untether/issues/1850)). If Codex doesn't wait, the
 question is in its answer, and yours is the next message. Only the first four options get a button; the card says how
 many more there are, and you can type one of those ([#1712](https://github.com/littlebearapps/untether/issues/1712)). A question Codex marks as secret is never echoed, logged or
-shown on the progress message. To stop the buttons, turn off `/config` → **Questions (plan mode only)**: Codex then
+shown on the progress message. To stop the buttons, turn off `/config` → **Questions**: Codex then
 gets an empty answer and carries on with its best judgement.
 
 ## Steer and live sessions

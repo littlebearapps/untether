@@ -454,7 +454,7 @@ async def _page_home(ctx: CommandContext) -> None:
             pm_hint = f"  · {codex_hint}" if codex_hint else _home_hint("pm", pm_label)
             lines.append(f"Approval policy: <b>{pm_label}</b>{pm_hint}")
             if show_ask_questions:
-                # #965: Codex asks only in Plan mode (app-server).
+                # #965: app-server only.
                 lines.append(
                     f"{_CODEX_ASK_LABEL}: <b>{aq_display}</b>"
                     f"{_home_hint('aq', aq_label)}"
@@ -772,8 +772,8 @@ _CODEX_PM_LABELS: dict[str, str] = {
 }
 
 
-# #965: Codex's Ask mode toggle (app-server): it only asks in Plan mode.
-_CODEX_ASK_LABEL = "Questions (plan mode only)"
+# #965: Codex's Ask mode toggle (app-server).
+_CODEX_ASK_LABEL = "Questions"
 
 # #421: Codex tier labels share "ask me" with Antigravity, whose hint is wrong here.
 _CODEX_HOME_HINTS: dict[str, str] = {
@@ -2498,7 +2498,10 @@ async def _page_ask_questions(ctx: CommandContext, action: str | None = None) ->
         "Let the agent ask you questions mid-task instead of guessing.",
         "Answers appear as tappable buttons.",
         *(
-            ["Codex asks only in Plan mode (<code>/planmode on</code>)."]
+            [
+                "Codex asks mostly in Plan mode (<code>/planmode on</code>). When"
+                " this is off, its question can still be in its answer."
+            ]
             if codex
             else []
         ),

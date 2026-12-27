@@ -5438,38 +5438,54 @@ async def run_main_loop(
                         if flow is not None and (
                             typing or flow.steer_uuid or len(flow.questions) > 1
                         ):
-                            success = await take_typed_answer(
-                                flow,
-                                text,
-                                at=msg.received_at,
-                                reply_to=MessageRef(
-                                    channel_id=chat_id,
-                                    message_id=msg.message_id,
-                                    thread_id=msg.thread_id,
-                                ),
-                            )
-                            if success is None:
-                                tg.start_soon(
-                                    partial(
-                                        send_next_ask_question_message,
-                                        cfg.exec_cfg.transport,
-                                        chat_id=chat_id,
-                                        user_msg_id=msg.message_id,
-                                        thread_id=msg.thread_id,
-                                        flow=flow,
+
+                            async def answer_flow(flow: Any) -> None:
+                                try:
+                                    success = await take_typed_answer(
+                                        flow,
+                                        text,
+                                        at=msg.received_at,
+                                        reply_to=MessageRef(
+                                            channel_id=chat_id,
+                                            message_id=msg.message_id,
+                                            thread_id=msg.thread_id,
+                                        ),
                                     )
-                                )
+                                except Exception:  # a bare task: it would end the loop
+                                    logger.exception("ask_user_question.answer_failed")
+                                    success = False
+                                if success is None:
+                                    tg.start_soon(
+                                        partial(
+                                            send_next_ask_question_message,
+                                            cfg.exec_cfg.transport,
+                                            chat_id=chat_id,
+                                            user_msg_id=msg.message_id,
+                                            thread_id=msg.thread_id,
+                                            flow=flow,
+                                        )
+                                    )
+                                else:
+                                    say(
+                                        _format_answered_echo(
+                                            text, secret=secret, question=answered
+                                        )
+                                        if success
+                                        else SECRET_NOT_SENT
+                                        if secret
+                                        else ANSWERS_NOT_SENT,
+                                        asks=asked_here,
+                                    )
+
+                            if flow.steer_uuid:
+                                # #1850: Codex confirms a steer, which can take
+                                # seconds: not on the update loop. The checkpoint
+                                # lets the task record the answer and close the
+                                # question before the next message is looked at.
+                                tg.start_soon(answer_flow, flow)
+                                await anyio.lowlevel.checkpoint()
                             else:
-                                say(
-                                    _format_answered_echo(
-                                        text, secret=secret, question=answered
-                                    )
-                                    if success
-                                    else SECRET_NOT_SENT
-                                    if secret
-                                    else ANSWERS_NOT_SENT,
-                                    asks=asked_here,
-                                )
+                                await answer_flow(flow)
                             return
                         logger.info(
                             "ask_user_question.answering",

@@ -580,7 +580,7 @@ async def test_ask_supported_only_on_app_server(tmp_path: Path) -> None:
     await ConfigCommand().handle(ctx)
     msg = _last_send_msg(ctx)
     assert "config:aq" not in _buttons_data(msg)
-    assert "Questions (plan mode only)" not in msg.text
+    assert "Questions:" not in msg.text
 
     ctx = _app_server(
         _make_ctx(config_path=tmp_path / "prefs.json", default_engine="codex")
@@ -588,7 +588,7 @@ async def test_ask_supported_only_on_app_server(tmp_path: Path) -> None:
     await ConfigCommand().handle(ctx)
     msg = _last_send_msg(ctx)
     assert "config:aq" in _buttons_data(msg)
-    assert "Questions (plan mode only)" in msg.text
+    assert "Questions:" in msg.text
 
     page = _app_server(
         _make_ctx(
@@ -603,4 +603,4 @@ async def test_ask_supported_only_on_app_server(tmp_path: Path) -> None:
 
     edited = _last_edit_msg(page)
     assert "config:aq:off" in _buttons_data(edited)
-    assert "plan mode" in edited.text
+    assert "mostly in Plan mode" in edited.text

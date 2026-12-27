@@ -11,6 +11,7 @@ took but never read before it stopped is reported at once (#1876).
 
 from __future__ import annotations
 
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -299,6 +300,7 @@ async def _chat(
     *steps: Callable[[str, int], Any],
     monkeypatch: pytest.MonkeyPatch,
     live: bool = False,
+    pause: bool = True,
     **settings: Any,
 ) -> Any:
     """``hello`` starts the run; once the question and its push are out, each
@@ -329,7 +331,8 @@ async def _chat(
         flow.asked_at -= 3600  # read long ago
         for step in steps:
             yield step(rid, cards[-1]["ref"].message_id)
-            await anyio.sleep(0.05)
+            if pause:
+                await anyio.sleep(0.05)
 
     with anyio.fail_after(8):
         await run_main_loop(cfg, poller)
@@ -397,6 +400,41 @@ async def test_an_answer_the_turn_refuses_is_no_prompt(
     assert len(fake.requests("turn/start")) == 1
     assert any(
         "Failed to send answers" in c["message"].text for c in transport.send_calls
+    )
+
+
+async def test_other_updates_go_on_while_codex_confirms(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex never confirms: what comes next isn't held up, and a second quick
+    message isn't taken for the answer to another question that is open."""
+    monkeypatch.setattr(gate, "STEER_RESPONSE_S", 1.5)
+    fake = _waiting(tmp_path, steer_no_response=True)
+    seen: list[tuple[bool, float]] = []
+    started: list[float] = []
+
+    def answer(rid: str, card: int) -> Any:
+        started.append(time.monotonic())
+        return _typed("Bash")(rid, card)
+
+    def quick(rid: str, _card: int) -> Any:
+        closed = questions.get_ask_question_flow_by_id(rid) is None
+        seen.append((closed, time.monotonic() - started[0]))
+        _ask_from_another_run()
+        monkeypatch.setattr(loop_mod, "TAP_GUARD_S", 2.0)
+        return _388_msg("or Python", 1, message_id=502)
+
+    def check(_rid: str, card: int) -> Any:
+        seen.append((OTHER_RID in questions._PENDING_ASK_REQUESTS, 0.0))
+        return replace(_388_msg("/cancel", 1, message_id=503), reply_to_message_id=card)
+
+    transport = await _chat(
+        fake, answer, quick, check, monkeypatch=monkeypatch, pause=False
+    )
+    assert [ok for ok, _ in seen] == [True, True] and seen[0][1] < 1.0
+    assert _steers(fake) == ["Bash"]
+    assert any(
+        "That's a new question" in c["message"].text for c in transport.send_calls
     )
 
 
