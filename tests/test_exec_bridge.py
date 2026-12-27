@@ -9271,7 +9271,9 @@ class TestHandleStuckAfterToolResult:
             await edits._handle_stuck_after_tool_result(
                 diag=None, mcp_server=None, last_action=None
             )
+        assert edits.cancel_event is not None
         assert not edits.cancel_event.is_set()
+        assert isinstance(edits.transport, FakeTransport)
         assert not edits.transport.send_calls
 
     @pytest.mark.anyio

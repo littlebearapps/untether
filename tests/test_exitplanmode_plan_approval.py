@@ -101,7 +101,17 @@ def _feed(state: ClaudeStreamState, payload: dict[str, Any]) -> list[Any]:
     )
 
 
-def _exit_plan_mode(state: ClaudeStreamState, request_id: str, plan: str) -> list:
+def _exit_plan_mode(
+    state: ClaudeStreamState,
+    request_id: str,
+    plan: str,
+    path: Any = None,
+    *,
+    between: Any = None,
+) -> list:
+    """``path``: the plan file the CLI names in the request (2.1.332+).
+    ``between``: called after the tool call, before its request."""
+    tool_input = {"plan": plan} | ({"planFilePath": str(path)} if path else {})
     # The assistant tool_use precedes the control_request, as on the wire.
     _feed(
         state,
@@ -116,12 +126,14 @@ def _exit_plan_mode(state: ClaudeStreamState, request_id: str, plan: str) -> lis
                         "type": "tool_use",
                         "id": f"tu_{request_id}",
                         "name": "ExitPlanMode",
-                        "input": {"plan": plan},
+                        "input": tool_input,
                     }
                 ],
             },
         },
     )
+    if between is not None:
+        between()
     return _feed(
         state,
         {
@@ -130,7 +142,8 @@ def _exit_plan_mode(state: ClaudeStreamState, request_id: str, plan: str) -> lis
             "request": {
                 "subtype": "can_use_tool",
                 "tool_name": "ExitPlanMode",
-                "input": {"plan": plan},
+                "tool_use_id": f"tu_{request_id}",
+                "input": tool_input,
             },
         },
     )
@@ -154,7 +167,7 @@ def _final(state: ClaudeStreamState, answer: str = "Done.") -> str:
     return completed[0].answer
 
 
-async def _tap(action: str, request_id: str) -> None:
+async def _tap(action: str, request_id: str, *, query: str | None = None) -> Any:
     executor = AsyncMock()
     executor.send = AsyncMock(return_value=MessageRef(channel_id=1, message_id=99))
     ctx = CommandContext(
@@ -169,8 +182,9 @@ async def _tap(action: str, request_id: str) -> None:
         plugin_config=None,  # type: ignore[arg-type]
         runtime=None,  # type: ignore[arg-type]
         executor=executor,
+        callback_query_id=query,
     )
-    await ClaudeControlCommand().handle(ctx)
+    return await ClaudeControlCommand().handle(ctx)
 
 
 # ── Telegram Approve / Deny ────────────────────────────────────────────────

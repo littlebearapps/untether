@@ -4,6 +4,7 @@ out, and text or plans from earlier in the session never stand in for it."""
 from __future__ import annotations
 
 import contextlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -101,8 +102,7 @@ async def test_1835_card_shows_the_plan_file_not_a_stale_input(tmp_path: Path) -
     state, _ = _epm._live_session()
     _exit(state, "r1", _plan("old"))
     await _tap("discuss", "r1")
-    state.plan_file_path = str(tmp_path / ".claude" / "plans" / "p.md")
-    state.plan_file_content = _plan("new")
+    _write(state, "w1", tmp_path / ".claude" / "plans" / "p.md", _plan("new"))
     assert _shown(_exit(state, "r2", _plan("old"))) == _plan("new")
 
 
@@ -356,8 +356,7 @@ async def test_1835_status_checks_do_not_read_the_plan_again(tmp_path: Path) -> 
     state, _ = _epm._live_session()
     _exit(state, "r1", _plan("old"))
     await _tap("discuss", "r1")
-    state.plan_file_path = str(tmp_path / ".claude" / "plans" / "p.md")
-    state.plan_file_content = _plan("new")
+    _write(state, "w1", tmp_path / ".claude" / "plans" / "p.md", _plan("new"))
     _exit(state, "r2", _plan("old"))
     with capture_logs() as logs:
         for _ in range(3):
@@ -818,3 +817,186 @@ async def test_a_card_taken_back_leaves_no_outline_buttons(plan_file: Path) -> N
         tg.start_soon(edits.run)
         tg.start_soon(drive)
     assert seen == [ref.message_id for ref in transport.delete_calls]
+
+
+# ── #1860: two plan files in one session ────────────────────────────────────
+
+
+@pytest.mark.parametrize("named", [True, False])
+async def test_1860_a_failed_edit_does_not_bring_back_another_plan_file(
+    plan_file: Path, named: bool
+) -> None:
+    state, _ = await _outlined()
+    other = plan_file.with_name("other.md")
+    other.write_text(_plan("other"))
+    plan_file.write_text(_plan("this"))
+    _write(state, "w1", other, _plan("other"))
+    _result(state, "w1", ok=True)
+    _write(state, "e1", plan_file, None, tool="Edit")
+    _result(state, "e1", ok=False)
+    path = plan_file if named else None  # older CLIs don't name it
+    assert _shown(_exit(state, "r2", _plan("this"), path)) == _plan("this")
+    await _tap("approve", "r2")
+    assert state.last_exitplanmode_plan == _plan("this")
+
+
+@pytest.mark.parametrize("ok", [True, False, None])
+async def test_1860_the_request_says_which_file_is_the_plan(
+    plan_file: Path, ok: bool | None
+) -> None:
+    """The last plan file written needn't be the one Approve is about; its
+    result (None: only after the card) doesn't matter either."""
+    state, _ = await _outlined()
+    plan_file.write_text(_plan("this"))
+    other = plan_file.with_name("other.md")
+    _write(state, "w1", other, _plan("other"))
+    if ok is not None:
+        _result(state, "w1", ok=ok)
+    assert _shown(_exit(state, "r2", _plan("this"), plan_file)) == _plan("this")
+    if ok is None:
+        _result(state, "w1", ok=False)
+    assert claude_mod.plan_approval_pending(SID) and not state.auto_deny_queue
+    await _tap("approve", "r2")
+    assert state.last_exitplanmode_plan == _plan("this")
+
+
+async def test_1860_a_write_of_the_named_file_still_beats_a_stale_input(
+    plan_file: Path,
+) -> None:
+    state, _ = await _outlined()
+    plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, _plan("new"))
+    _write(state, "w2", plan_file.with_name("other.md"), _plan("other"))
+    assert _shown(_exit(state, "r2", _plan("old"), plan_file)) == _plan("new")
+
+
+async def test_1860_a_named_file_that_cannot_be_read_leaves_the_input(
+    plan_file: Path, tmp_path: Path
+) -> None:
+    """Such as a custom ``plansDirectory``: never another plan file instead."""
+    state, _ = await _outlined()
+    _write(state, "w1", plan_file, _plan("other"))
+    _result(state, "w1", ok=True)
+    named = tmp_path / "docs" / "p.md"
+    assert _shown(_exit(state, "r2", _plan("this"), named)) == _plan("this")
+
+
+async def test_1860_a_write_that_fails_during_the_tap_is_not_approved(
+    plan_file: Path,
+) -> None:
+    """The tap is claimed before its toast is sent; the write's result can
+    arrive in between, and then the card no longer shows the plan."""
+    from untether.telegram.commands.claude_control import ClaudeControlCommand
+
+    state, stdin = await _outlined()
+    plan_file.write_text(_plan("old"))
+    _write(state, "w1", plan_file, _plan("new"))
+    assert _shown(_exit(state, "r2", _plan("old"), plan_file)) == _plan("new")
+    ClaudeControlCommand.early_answer_toast(
+        "approve:r2", channel_id=1, claim_owner="q1"
+    )
+    _result(state, "w1", ok=False)
+    reply = await _tap("approve", "r2", query="q1")
+    sent = json.loads(stdin.send.await_args.args[0])["response"]["response"]
+    assert sent["behavior"] == "deny"
+    assert "call ExitPlanMode again" in sent["message"]
+    assert reply is not None and "approved" not in reply.text.lower()
+    assert state.last_exitplanmode_plan is None
+    assert SID not in claude_mod._PLAN_EXIT_APPROVED
+    # The next request gets an outline card again, with the real plan.
+    assert _shown(_exit(state, "r3", _plan("old"), plan_file)) == _plan("old")
+    await _tap("approve", "r3")
+    assert state.last_exitplanmode_plan == _plan("old")
+
+
+@pytest.mark.parametrize("verdict", ["approve", "deny"])
+@pytest.mark.parametrize("named", [True, False])
+@pytest.mark.parametrize("arrives", ["before the request", "after it"])
+@pytest.mark.parametrize("target", ["other.md", "p.md"])
+async def test_1860_a_write_behind_the_request_does_not_change_the_plan(
+    plan_file: Path, target: str, arrives: str, named: bool, verdict: str
+) -> None:
+    """Live, 2 of 2: ExitPlanMode, then a Write in the same message, 1 ms
+    after the request. The CLI holds that Write until the card is answered."""
+    state, stdin = await _outlined()
+    plan_file.write_text(_plan("this"))
+    _write(state, "w0", plan_file, _plan("this"))
+    _result(state, "w0", ok=True)
+
+    def behind() -> None:
+        _write(state, "w1", plan_file.with_name(target), _plan("later"))
+
+    early = arrives == "before the request"
+    path = plan_file if named else None
+    card = _exit(state, "r2", _plan("this"), path, between=behind if early else None)
+    assert _shown(card) == _plan("this")
+    if not early:
+        behind()
+    await _tap(verdict, "r2")
+    sent = json.loads(stdin.send.await_args.args[0])["response"]["response"]
+    assert sent["behavior"] == ("allow" if verdict == "approve" else "deny")
+    assert not sent.get("message", "").startswith("Not approved yet")
+    approved = _plan("this") if verdict == "approve" else None
+    assert state.last_exitplanmode_plan == approved
+    # Once it has run, it counts for the next request.
+    plan_file.with_name(target).write_text(_plan("later"))
+    _result(state, "w1", ok=True)
+    _exit(state, "r3", "x", plan_file)
+    await _tap("discuss", "r3")
+    now = _plan("later" if target == "p.md" else "this")
+    assert _shown(_exit(state, "r4", "x", plan_file)) == now
+
+
+@pytest.mark.parametrize("when", ["before the card", "while the card is up"])
+async def test_1856_a_file_changed_by_something_else_is_noticed(
+    plan_file: Path, when: str
+) -> None:
+    state, stdin = await _outlined()
+    _write(state, "w1", plan_file, _plan("written"))
+    plan_file.write_text(_plan("written"))
+    _result(state, "w1", ok=True)
+    if when == "before the card":
+        plan_file.write_text(_plan("hook"))
+        assert _shown(_exit(state, "r2", _plan("hook"), plan_file)) == _plan("hook")
+        await _tap("approve", "r2")
+        assert state.last_exitplanmode_plan == _plan("hook")
+        return
+    assert _shown(_exit(state, "r2", _plan("x"), plan_file)) == _plan("written")
+    plan_file.write_text(_plan("hook"))
+    await _tap("approve", "r2")
+    sent = json.loads(stdin.send.await_args.args[0])["response"]["response"]
+    assert sent["behavior"] == "deny" and state.last_exitplanmode_plan is None
+    # Asked again: the card shows the file as it is now, and can be approved.
+    assert _shown(_exit(state, "r3", _plan("x"), plan_file)) == _plan("hook")
+    await _tap("approve", "r3")
+    assert state.last_exitplanmode_plan == _plan("hook")
+
+
+async def test_1860_each_plan_call_keeps_its_own_writes(plan_file: Path) -> None:
+    """Two ExitPlanMode calls in one message, with a Write between them."""
+    state, _ = await _outlined()
+    plan_file.write_text(_plan("this"))
+
+    def behind() -> None:
+        _write(state, "w1", plan_file, _plan("later"))
+        use = {"type": "tool_use", "id": "tu_r3", "name": "ExitPlanMode", "input": {}}
+        message = {"id": "m-r3", "role": "assistant", "model": "claude"}
+        _epm._feed(
+            state, {"type": "assistant", "message": message | {"content": [use]}}
+        )
+
+    card = _exit(state, "r2", _plan("this"), plan_file, between=behind)
+    assert _shown(card) == _plan("this")
+
+
+async def test_1860_line_endings_alone_are_no_change(plan_file: Path) -> None:
+    state, stdin = await _outlined()
+    text = _plan("new").replace("\n", "\r\n")
+    _write(state, "w1", plan_file, text)
+    _exit(state, "r2", "x", plan_file)
+    plan_file.write_bytes(text.encode())
+    _result(state, "w1", ok=True)
+    assert not state.auto_deny_queue
+    await _tap("approve", "r2")
+    sent = json.loads(stdin.send.await_args.args[0])["response"]["response"]
+    assert sent["behavior"] == "allow"
