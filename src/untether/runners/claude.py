@@ -1237,8 +1237,10 @@ def _is_clean_idle(live: LiveSession) -> bool:
 
 
 def _written_before(written_at: Any, at: float) -> bool:
+    """*written_at* has whole milliseconds: in that of *at* it may be later."""
     try:
-        return datetime.fromisoformat(written_at).timestamp() < at
+        written_ms = round(datetime.fromisoformat(written_at).timestamp() * 1000)
+        return written_ms < int(at * 1000)
     except (TypeError, ValueError):
         return False
 

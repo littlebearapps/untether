@@ -1530,6 +1530,19 @@ def test_1877_only_a_result_written_before_the_close_counts(written_at: Any) -> 
         )
 
 
+@pytest.mark.parametrize(
+    ("closed_at", "before"),
+    [(0.9931, False), (0.9942, False), (0.9948, False), (0.9951, True)],
+)
+def test_1877_the_same_millisecond_is_not_before_the_close(
+    closed_at: float, before: bool
+) -> None:
+    """Closed at .9942, and Claude's .9948 reads ".994"."""
+    written_at = "2026-12-27T09:33:06.994Z"
+    second = 1_798_363_986
+    assert claude_mod._written_before(written_at, second + closed_at) is before
+
+
 async def test_829_b2_nonzero_exit_on_sigint_still_quarantines(
     monkeypatch: pytest.MonkeyPatch, quarantine: QuarantineStore
 ) -> None:
