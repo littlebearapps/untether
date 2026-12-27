@@ -257,6 +257,25 @@ def test_workspace_paths_mismatch_asks(root: Path, tmp_path: Path) -> None:
     ).allow
 
 
+def test_shell_card_says_agy_works_in_another_folder(
+    root: Path, tmp_path: Path
+) -> None:
+    """#1864: a resumed conversation can still be in another project's folder,
+    and agy needn't name a folder in the call."""
+    args = {"CommandLine": "touch x"}
+    for folder, noted in ((tmp_path, True), (root, False)):
+        verdict = classify(
+            "run_command",
+            args,
+            root=root,
+            conversation_id=CID,
+            workspace_paths=[str(folder)],
+        )
+        assert not verdict.allow
+        title = gate_policy.card_title("run_command", args, verdict, root=root)
+        assert ("(agy's workspace isn't this chat's project)" in title) is noted
+
+
 def test_diff_preview_toggle_routes_edits_to_card(root: Path) -> None:
     verdict = classify(
         "write_to_file",

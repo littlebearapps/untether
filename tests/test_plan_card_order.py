@@ -177,7 +177,8 @@ async def _drive(
 ) -> tuple[PlanRunner, FakeTransport]:
     state_path = tmp_path / "untether.toml"
     store = ChatSessionStore(resolve_sessions_path(state_path))
-    await store.set_session_resume(CHAT, None, ResumeToken(engine, CONV))
+    where = RunContext(project=projects.default_project) if projects else None
+    await store.set_session_resume(CHAT, None, ResumeToken(engine, CONV), context=where)
     runner = PlanRunner(engine, plan_mode=plan_mode, replan=replan)
     transport = transport or FakeTransport()
     cfg = TelegramBridgeConfig(

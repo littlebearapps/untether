@@ -693,14 +693,20 @@ def classify_edit(
     return _classify_paths(paths, scope, write=True)
 
 
+def _other_workspace(scope: _Scope) -> bool:
+    """agy works in another folder than this run's project."""
+    paths = scope.workspace_paths
+    if not isinstance(paths, list) or not paths:
+        return False
+    first = paths[0]
+    return not isinstance(first, str) or _fold(_real(first)) != _fold(_real(scope.root))
+
+
 def _classify_paths(paths: list[Any], scope: _Scope, *, write: bool) -> Verdict:
     root = scope.root
     base = _real(root)
-    workspace_paths = scope.workspace_paths
-    if isinstance(workspace_paths, list) and workspace_paths:
-        first = workspace_paths[0]
-        if not isinstance(first, str) or _fold(_real(first)) != _fold(base):
-            return Verdict(False, "mismatch")
+    if _other_workspace(scope):
+        return Verdict(False, "mismatch")
     for target in paths:
         if not plain_absolute(target):
             # Relative, ``~``, ``..`` …: agy may resolve it differently.
@@ -836,6 +842,8 @@ def _classify(
         if verdict.allow and diff_preview is True:
             return Verdict(False, "preview")
         return verdict
+    if tool == "run_command" and scope is not None and _other_workspace(scope):
+        return Verdict(False, "mismatch")  # the card says so (#1864)
     # Shell, web, MCP, browser, subagents, timers, ``sed_file`` /
     # ``notebook_edit`` (path argument unprobed, P-H13) and every tool this
     # version doesn't know.
@@ -1416,7 +1424,9 @@ def card_title(
     note = _WHY_NOTE.get(verdict.why)
     # #1816: every card says why.
     reason: str | None = _WHY_PREVIEW if verdict.why == "preview" else _WHY_ASK
-    if note is not None and (tool in EDIT_TOOLS or tool in READ_TOOLS):
+    if note is not None and (
+        tool in EDIT_TOOLS or tool in READ_TOOLS or verdict.why == "mismatch"
+    ):
         # #1083: a read that asks says why too (outside the project, agy's
         # workspace isn't the project, or paths Untether can't check).
         head += f" ({note})"

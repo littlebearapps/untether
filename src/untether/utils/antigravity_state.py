@@ -10,8 +10,11 @@ These files live beside ``chat_prefs.json`` (the config file's directory):
 
 - ``antigravity_cancelled.json`` — conversations whose last prompt was stopped
   before the model answered it (#1841).
+- ``antigravity_folders.json`` — the folder each conversation started in, which
+  agy never leaves (#1864). Losing it only means an old resume line isn't
+  checked.
 
-Without a config path (tests, ad-hoc runners) both stay in memory. A read or
+Without a config path (tests, ad-hoc runners) they stay in memory. A read or
 write failure is logged: losing the first two only means a notice or warning is
 shown once more; losing the third, that agy may carry out a cancelled prompt
 (so an unsaved change is kept and written later, ``CancelledStore``).
@@ -38,10 +41,12 @@ logger = get_logger(__name__)
 SEEN_CONFIG_FILENAME = "antigravity_seen_config.json"
 NOTICES_FILENAME = "antigravity_notices.json"
 CANCELLED_FILENAME = "antigravity_cancelled.json"
+FOLDERS_FILENAME = "antigravity_folders.json"
 TRUST_FILENAME = "antigravity_trust.json"
 _MAX_PROJECTS = 500
 _MAX_CHATS = 5000
 _MAX_CANCELLED = 500
+_MAX_FOLDERS = 2000
 _MAX_TRUST = 500
 
 
@@ -176,6 +181,42 @@ class CancelledStore:
             return False
         self._unsaved.clear()
         return True
+
+
+class FolderStore:
+    """Where each conversation started: its folder, project and branch
+    (#1864). Written once, when it starts, so a run elsewhere can't change it;
+    read from the file each time, as :class:`CancelledStore`."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self._unsaved: dict[str, Any] = {}
+
+    def _read(self) -> dict[str, Any]:
+        raw = _load(self.path).get("conversations")
+        return {**(raw if isinstance(raw, dict) else {}), **self._unsaved}
+
+    def get(self, conversation_id: str) -> tuple[str, str | None, str | None] | None:
+        entry = self._read().get(conversation_id)
+        if not isinstance(entry, dict) or not isinstance(entry.get("folder"), str):
+            return None
+        project, branch = (
+            value if isinstance(value, str) else None
+            for value in (entry.get("project"), entry.get("branch"))
+        )
+        return entry["folder"], project, branch
+
+    def note(
+        self, conversation_id: str, folder: str, project: str | None, branch: str | None
+    ) -> None:
+        self._unsaved[conversation_id] = {
+            "folder": folder,
+            "project": project,
+            "branch": branch,
+        }
+        newest = dict(list(self._read().items())[-_MAX_FOLDERS:])
+        if _save(self.path, {"version": 1, "conversations": newest}) and self.path:
+            self._unsaved.clear()
 
 
 _FP_HEX = re.compile(r"[0-9a-f]{64}")

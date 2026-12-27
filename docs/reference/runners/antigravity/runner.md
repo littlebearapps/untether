@@ -149,6 +149,29 @@ Final messages end with the resume line:
 That line is what you copy into a terminal. Replying to it (or chat mode) resumes the conversation; Untether
 itself passes the id to agy in the joined form `--conversation=<id>`.
 
+### One conversation per project
+
+agy keeps working in the folder a conversation started in. Resumed from another folder, its shell and "here" still mean
+the old one, while `init` names the new one and Workspace's file check allows only the new one ([#1864](https://github.com/littlebearapps/untether/issues/1864),
+agy 1.6.4). So a chat or topic saves one conversation per project and branch, as OpenCode and Pi do: after `/ctx set` a
+plain message starts a new one (`🆕 Started a new session here. …`, `session.kept_elsewhere`), and switching back resumes
+the old one.
+
+Untether also records where each conversation it starts begins: folder, project and branch, in `antigravity_folders.json`
+beside `untether.toml` (the newest 2,000). A run that would resume one in another folder starts nothing
+(`antigravity.conversation.other_folder`, INFO, `prespawn_blocked=session_other_project`) and gets a plain reply:
+
+- **A resume line from another project or branch:** `That conversation belongs to /<project>, and Antigravity can't move it
+  to another folder. …`, with how to carry it on.
+- **The same project, whose `path` or branch folder has changed:** `This project's folder has changed since the conversation
+  started …`, which asks for `/new`.
+- **`/continue`:** the shared-conversation reply below.
+
+A conversation it has no record of is resumed as before: one from before 0.36.3rc11, or one started in a terminal. The
+first message after the update still finds the chat's old conversation, whatever project the chat is on by then; if that isn't
+where it was started, agy works in the old folder until `/new`. In Ask me the cards say so (`agy's workspace isn't this
+chat's project`), on shell commands too.
+
 ### `/continue`
 
 `/continue` resumes the conversation agy last ran from **this project's own directory**, including one you started
@@ -343,7 +366,8 @@ a read's reason too since [#1083](https://github.com/littlebearapps/untether/iss
 
 - `run_command`: `$ <command>`, first and verbatim (a fenced block when it has several lines or is long; past 1,500
   characters only its first and last 600 with a warning that the middle isn't shown, and no "Always allow"; a call
-  with no command line says so), `in <dir>` when `Cwd` isn't the project,
+  with no command line says so), `in <dir>` when `Cwd` isn't the project, `(agy's workspace isn't this chat's project)` in the
+  heading when agy says it works in another folder ([#1864](https://github.com/littlebearapps/untether/issues/1864)),
   `moves to the background after N s if still running` (`WaitMsBeforeAsync`), and a ⚠️ line for `IsDaemon` (a daemon
   approved once keeps running after the turn).
 - `replace_file_content` / `multi_replace_file_content`: `📝 path` and `-` / `+` lines (the first two chunks, then
@@ -1114,8 +1138,8 @@ unchanged.
   Untether, so nothing was sent. agy still compacts long conversations on its own.`, a plain reply
   (`prespawn_blocked=compact_unavailable`, `antigravity.compact.unavailable`); the saved conversation is kept. If `/help` can't be read
   (`antigravity.help.probe_failed`, WARNING), `/compact` is sent as before and an unconfirmed result says so.
-- **No conversation.** With no saved conversation (a new chat, or after `/new`) nothing starts:
-  `Nothing to compact: this chat has no Antigravity conversation yet. Send a normal message to start one.`, a
+- **No conversation.** With no saved conversation in this project (a new chat, or after `/new`) nothing starts:
+  `Nothing to compact: this chat has no Antigravity conversation in this project yet. Send a normal message to start one.`, a
   plain reply like `/continue`'s (`prespawn_blocked=compact_no_conversation`, `antigravity.compact.no_conversation`).
 - **While a run is working** it waits like any follow-up and runs on the same conversation when that run ends,
   the way every command queues. It is never steered (`steer.skipped reason=native_command`), because a steered
@@ -1306,6 +1330,7 @@ rows give their own version and date (latest: agy 1.6.4, 2026-12-24).
 | agy 1.5.19 to 1.6.2 ([#1742](https://github.com/littlebearapps/untether/issues/1742)) | — (no change needed) | `agy changelog` read for every release in the range; the CLI drift suite, gated tier included, is green on 1.6.2 and `PROBED_CLI_VERSION` is 1.6.2. The breaking entries already had their own fixes: unknown `--conversation` ids error (1.5.20), hooks fail open and headless `/compact` is gone (1.5.25), subagents can't ask (1.6.0). Others that touch Untether: `accept-edits` no longer skips agy's own protection of `.env`, `.git`, `.vscode` and `~/.gemini` (1.5.24), so a Workspace run can refuse more; a hook `deny` now also holds for tools without a static permission (1.5.27); a hook that exits 0 without a `decision` means "allow, with agy's normal checks" (1.5.30), and Untether's hook always prints one when it decides. The Workspace agent on 1.6.2 named `read_file`, `write_file`, `edit_file`, `ask_question` and `manage_task` as its tools (its own report), so there is still no list or search tool. Checked 2026-12-23 |
 | agy 1.6.3 and 1.6.4 ([#1769](https://github.com/littlebearapps/untether/issues/1769)) | — (no change needed) | `agy changelog` read for both; the CLI drift suite, gated tier included, is green on 1.6.4 and `PROBED_CLI_VERSION` is 1.6.4. `--dangerously-skip-permissions` can no longer win a startup race against a Gemini Enterprise admin's controls (1.6.3): only a host with such a policy sees a difference, and there Full access and Ask me may now be refused more, never less. 1.6.4 also shows an `ask_question` that a `PreToolUse` hook allowed (it used to hang); Untether's gate answers that tool itself, so nothing changes. `run_command` now always accepts `NotificationTimeoutSeconds`; a plain command on 1.6.4 didn't send it, and an Ask me card that has it shows it as an extra argument. Subagents nest 5 deep instead of 10, and headless runs can be hidden from `/resume` in agy's terminal (`showHeadlessSessions`, shown by default); `--conversation <id>` still opens them. Not tried: a host with an admin policy. Checked 2026-12-24 |
 | Not carrying out a cancelled prompt ([#1841](https://github.com/littlebearapps/untether/issues/1841)) | — (**custom**: a note before the next prompt) | Nothing native drops or rewinds a prompt headlessly. `/rewind` is refused in print mode (`is not available in print mode`) and exists only in the terminal UI; `agy conversations` has `list`, `clean` and `compact`; a stdin `control_request` ends the session; SIGINT and SIGTERM leave the same history. Probed on 1.6.4: stopped 0.3 s after `user_input`, the next prompt ("What colour is grass?") ran the cancelled command 4 of 4 times (one-shot and warm, both signals); with the note 0 of 9. Not repeated when stopped during a command, between two commands or mid-text (1 try each). Checked 2026-12-26. Retire when agy can drop an unanswered prompt headlessly |
+| Moving a resumed conversation to another folder ([#1864](https://github.com/littlebearapps/untether/issues/1864)) | — (**custom**: one saved conversation per project and branch, and a record of where each started, `antigravity_folders.json`) | Nothing native moves it. Resumed from B with `--conversation=<id>`, a conversation started in A ran `pwd` and wrote in A in every case: the process's own folder, `--add-dir=B`, `--project` (the default and B's own) and `--new-project`, one try each. `--add-dir` and the process folder change only what Workspace's file check allows, for that run. `init` reports the process's folder, so the stream can't reveal it either; a `PreToolUse` payload's `workspacePaths` does, but only in runs with the gate. A line in the prompt ("your working folder is now B") worked in two tries, but it is a request to the model, not a guarantee. Probed on agy 1.6.4, 2026-12-27. Retire when agy can resume a conversation in another folder |
 | Removing a plugin folder agy didn't install ([#1751](https://github.com/littlebearapps/untether/issues/1751)) | `agy plugin uninstall untether-gate` | Native, nothing to work round. agy 1.6.4 removes whatever is at `~/.gemini/config/plugins/untether-gate` with rc 0, listed in `import_manifest.json` or not (tried: a hand-made copy, a lost manifest, a missing or broken `plugin.json`, another name in it, an empty folder, a file, a link). It exits 1 with `is not installed` only when nothing is there, and Untether doesn't call it then. Checked 2026-12-26 in a sandbox with its own home. Not tried on 1.6.2 or 1.6.3 |
 | Keeping the run's token from the commands agy runs (security review 3 L1) | — (**gap**) | agy 1.3.4 has no flag or setting to drop variables from a tool's environment (`--help`, `--sandbox` only restricts the terminal). Probed 2026-10-13: a `run_command` is a direct child of agy and sees the `UNTETHER_AGY_GATE*` variables, exactly as a hook does. Untether instead checks the connecting process (below agy's pid, the hook's exact command line); the residual is in [Security](../../../how-to/security.md#antigravity-telegram-questions-and-steer) |
 | Search arguments as flags (security review 3 M4) | Native: agy 1.3.4 runs `git grep --untracked --no-recurse-submodules --fixed-strings -l -- <Query> <Includes…>` in a git repo and searches itself elsewhere; `find_by_name` searches itself. A `Query` of `--pre=<script>`, an `Includes` of `--pre=…`, a `Pattern` / `Excludes` of `--exec=…` ran nothing | Untether still refuses the safe list to any `grep_search` / `find_by_name` value starting with `-` (another version or backend could read it as a flag). Probed 2026-10-13, agy 1.3.4 (argv-logging `git` / `rg` / `find` shims on `PATH`; the Workspace agent — the default agent offers neither tool to the model in print mode) |

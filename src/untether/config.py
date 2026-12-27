@@ -172,6 +172,7 @@ STATE_FILE_NAMES = frozenset(
         "active_loops.json",
         "active_progress.json",
         "antigravity_cancelled.json",
+        "antigravity_folders.json",
         "antigravity_notices.json",
         "antigravity_seen_config.json",
         "antigravity_trust.json",

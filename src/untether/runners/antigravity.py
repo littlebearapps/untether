@@ -89,10 +89,12 @@ from ..utils.antigravity_argv import MODEL_ID_PUNCTUATION_TEXT, native_compact_p
 from ..utils.antigravity_redact import redact_agy_text
 from ..utils.antigravity_state import (
     CANCELLED_FILENAME,
+    FOLDERS_FILENAME,
     NOTICES_FILENAME,
     SEEN_CONFIG_FILENAME,
     TRUST_FILENAME,
     CancelledStore,
+    FolderStore,
     NoticeStore,
     SeenConfigStore,
     TrustStore,
@@ -101,6 +103,7 @@ from ..utils.error_display import redact_error_secrets
 from ..utils.paths import (
     get_run_base_dir,
     get_run_channel_id,
+    get_run_context,
     get_run_trigger_source,
 )
 from .run_options import (
@@ -222,12 +225,24 @@ CONTINUE_UNREADABLE_TEXT = (
     "reply to a resume line to carry on a particular conversation."
 )
 CONTINUE_BLOCK = "continue_unresolved"
+# #1864: agy always works in the folder a conversation started in.
+OTHER_FOLDER_TEXT = (
+    "That conversation belongs to {place}, and Antigravity can't move it to"
+    " another folder. To carry it on, {how}. To stay in this chat's project,"
+    " send your message without the resume line."
+)
+FOLDER_CHANGED_TEXT = (
+    "This project's folder has changed since the conversation started, and"
+    " Antigravity can't move it to another folder. Send /new, then your message"
+    " again, to start a new one here."
+)
+OTHER_FOLDER_BLOCK = "session_other_project"
 # /compact (#1114): agy's own compaction of the chat's conversation
 # (``antigravity_argv.native_compact_prompt``). With no conversation there is
 # nothing to compact, so nothing is started (a plain reply on the bridge).
 NOTHING_TO_COMPACT_TEXT = (
-    "Nothing to compact: this chat has no Antigravity conversation yet. "
-    "Send a normal message to start one."
+    "Nothing to compact: this chat has no Antigravity conversation in this "
+    "project yet. Send a normal message to start one."
 )
 COMPACT_NO_CONVERSATION_BLOCK = "compact_no_conversation"
 # #1472: agy's own ``-p /help`` doesn't list ``compact`` (agy 1.5.25), so it
@@ -1829,6 +1844,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     _cancelled_store: CancelledStore | None = field(
         default=None, init=False, repr=False
     )
+    _folder_store: FolderStore | None = field(default=None, init=False, repr=False)
     _config_rows_shown: set[tuple[str, str]] = field(
         default_factory=set, init=False, repr=False
     )
@@ -1877,6 +1893,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         argv_block = self._invalid_argument_refusal(resume)
         if argv_block is not None:
             yield argv_block
+            return
+        folder_block = self._other_folder_refusal(resume, from_continue)
+        if folder_block is not None:
+            yield folder_block
             return
         gate_block = self._gate_missing_refusal(resume)
         if gate_block is not None:
@@ -2162,6 +2182,45 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             usage={PRESPAWN_BLOCKED_KEY: CONTINUE_BLOCK},
         )
 
+    def _other_folder_refusal(
+        self, resume: ResumeToken | None, from_continue: bool
+    ) -> UntetherEvent | None:
+        """#1864: ``--conversation`` in another folder works in the old one, and
+        ``init`` names the new one. Known only for a conversation that started
+        under this Untether."""
+        home = self._folders().get(resume.value) if resume is not None else None
+        base = get_run_base_dir()
+        if home is None or base is None:
+            return None
+        folder, project, branch = home
+        if os.path.realpath(base) == folder:
+            return None
+        here = get_run_context()
+        logger.info(
+            "antigravity.conversation.other_folder",
+            session_id=resume.value if resume is not None else None,
+            session_project=project,
+            session_branch=branch,
+            from_continue=from_continue,
+        )
+        block = OTHER_FOLDER_BLOCK
+        if from_continue:
+            resume, text, block = None, CONTINUE_SHARED_TEXT, CONTINUE_BLOCK
+        elif project is None or (
+            here is not None and (here.project, here.branch) == (project, branch)
+        ):
+            text = FOLDER_CHANGED_TEXT
+        else:
+            place = f"/{project} @{branch}" if branch else f"/{project}"
+            how = "reply to one of its answers"
+            if branch or here is None or here.project != project:
+                # Else ``/<project>`` alone would keep the chat's branch.
+                how += f", or send {place} and the resume line in one message"
+            text = OTHER_FOLDER_TEXT.format(place=place, how=how)
+        return EventFactory(ENGINE).completed_error(
+            error=text, resume=resume, usage={PRESPAWN_BLOCKED_KEY: block}
+        )
+
     def _invalid_argument_refusal(
         self, resume: ResumeToken | None
     ) -> UntetherEvent | None:
@@ -2323,6 +2382,16 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
             self._cancelled_store = CancelledStore(path)
         return self._cancelled_store
+
+    def _folders(self) -> FolderStore:
+        if self._folder_store is None:
+            path = (
+                self.config_path.with_name(FOLDERS_FILENAME)
+                if self.config_path is not None
+                else None
+            )
+            self._folder_store = FolderStore(path)
+        return self._folder_store
 
     def _trust(self) -> TrustStore:
         """#1032 trust records (``antigravity_trust.json``, fails closed)."""
@@ -3758,6 +3827,15 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if state.expected_resume and cid != state.expected_resume:
             return self._conversation_gone(state, cid)
         state.session_id = cid
+        base = get_run_base_dir()
+        if state.expected_resume is None and base is not None:
+            here = get_run_context()
+            self._folders().note(
+                cid,
+                os.path.realpath(base),
+                here.project if here is not None else None,
+                here.branch if here is not None else None,
+            )
         if state.gate is not None:
             state.gate.set_conversation(cid)
         logger.info(
@@ -4797,11 +4875,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         plan and change nothing: no card, a 🔒 footer instead. A turn that
         wrote no plan is an ordinary answer with a one-line note."""
         from ..utils import antigravity_plan
-        from ..utils.paths import (
-            get_run_context,
-            get_run_sender_id,
-            get_run_thread_id,
-        )
+        from ..utils.paths import get_run_sender_id, get_run_thread_id
 
         plan = antigravity_plan.find_plan(state.session_id, state.plan_writes)
         if plan is None:

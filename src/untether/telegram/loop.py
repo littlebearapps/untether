@@ -43,6 +43,7 @@ from ..scheduler import FreshStart, ThreadJob, ThreadScheduler
 from ..settings import TelegramTransportSettings
 from ..transport import MessageRef, RenderedMessage, SendOptions, message_kind
 from ..transport_runtime import ResolvedMessage
+from ..utils.antigravity_argv import native_compact_prompt
 from ..utils.error_display import (
     DIRECTIVE_NEXT_STEP,
     error_reply,
@@ -4249,16 +4250,21 @@ async def run_main_loop(
                         fresh = FreshStart(fresh_key, start_released)
                 if resume_token is None and fresh is None:
                     # Beside the run: no await may come before ``register``.
-                    tg.start_soon(
-                        partial(
-                            resume_resolver.note_kept_elsewhere,
-                            reply=make_reply(cfg, msg),
-                            chat_session_key=chat_session_key,
-                            topic_key=topic_key,
-                            engine_for_session=engine_resolution.engine,
-                            context=context,
+                    # agy's /compact starts no session: it is refused here.
+                    if (
+                        engine_resolution.engine != "antigravity"
+                        or native_compact_prompt(prompt_text) is None
+                    ):
+                        tg.start_soon(
+                            partial(
+                                resume_resolver.note_kept_elsewhere,
+                                reply=make_reply(cfg, msg),
+                                chat_session_key=chat_session_key,
+                                topic_key=topic_key,
+                                engine_for_session=engine_resolution.engine,
+                                context=context,
+                            )
                         )
-                    )
                     if start_key is None:
                         arrival_order.done(ticket)
                         await run_job(

@@ -14,9 +14,10 @@ from ..context import RunContext
 from ..utils.json_state import atomic_write_json
 
 # Engines whose session belongs to the folder it started in: Pi refuses it
-# anywhere else, and OpenCode hangs. A chat keeps one per project and branch;
-# every other engine can take its session along to another project.
-_FOLDER_BOUND_ENGINES = frozenset({"opencode", "pi"})
+# anywhere else, OpenCode hangs, and agy goes on working in the old folder
+# (#1864). A chat keeps one per project and branch; every other engine can take
+# its session along to another project.
+_FOLDER_BOUND_ENGINES = frozenset({"antigravity", "opencode", "pi"})
 
 
 def session_slot(engine: str, context: RunContext | None) -> str:

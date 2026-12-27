@@ -120,6 +120,9 @@ When agy finishes, the final message carries the answer, a footer and the resume
   up the most recent conversation run from this project's own directory, including one you started in a terminal
   there. It never picks up a conversation from a parent or child folder: if this folder has none, Untether says so
   and starts nothing. See [Cross-environment resume](cross-environment-resume.md).
+- **After `/ctx set`**, your next message starts a new conversation in the new project, because Antigravity keeps working
+  in the folder a conversation started in. Switch back to carry on the old one
+  ([#1864](https://github.com/littlebearapps/untether/issues/1864)).
 
 agy sends one answer per run. If it started a background command or a timer, it holds the answer until that
 finishes and the progress message shows `⏳ Antigravity is waiting for 1 background task …`.
@@ -405,7 +408,7 @@ then answers the message, under a `🗜️ Context compacted.` line.
   `agy conversations compact` is something else: it shrinks old conversation files on disk and doesn't free any
   context.
 - In a new chat, or after `/new`, there is nothing to compact: Untether replies
-  `Nothing to compact: this chat has no Antigravity conversation yet.` and starts nothing.
+  `Nothing to compact: this chat has no Antigravity conversation in this project yet.` and starts nothing.
 - Sent while a run is working, `/compact` waits its turn like any follow-up and runs when that run ends. It is
   never steered into the running turn, even with `/steer` mode on.
 - It runs in the chat's permission mode. Compaction runs no tools, so it asks for no approvals.
