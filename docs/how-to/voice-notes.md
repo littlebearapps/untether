@@ -18,6 +18,8 @@ In Telegram on an iPhone:
 3. **Tap the words.** They move into the message box, where you can edit them.
 4. Send them like any typed message.
 
+<img src="../assets/screenshots/voice-dictation-tap.jpg" alt="Telegram on an iPhone while recording: a box with the live words and a small send button, above the recording bar and the big blue send button" width="360" loading="lazy" />
+
 The big send button still sends the recording. You've sent text if the message has no play button.
 
 Android and Telegram Desktop have dictation too.

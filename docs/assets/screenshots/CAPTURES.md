@@ -45,7 +45,7 @@ bars, no keyboard, no notification tray.
 - [ ] `outline-approve-buttons.jpg` — Written outline + Approve Plan / Deny buttons below.
 - [x] `cost-warning-alert.jpg` — Cost warning alert showing budget threshold exceeded.
 - [x] `voice-transcription.jpg` — Voice note followed by transcribed text and agent output. (iPhone)
-- [ ] `voice-dictation-tap.jpg` — Telegram's transcription box while recording, with the words to tap, for `how-to/voice-notes.md` ([#1892](https://github.com/littlebearapps/untether/issues/1892)). (iPhone)
+- [x] `voice-dictation-tap.jpg` — Telegram's transcription box while recording, with the words to tap, for `how-to/voice-notes.md` ([#1892](https://github.com/littlebearapps/untether/issues/1892)). (iPhone)
 - [x] `file-put.jpg` — Document upload with `/file put` caption and saved confirmation. (iPhone)
 - [x] `file-get.jpg` — `/file get` response with fetched file as document. (iPhone)
 - [ ] `session-auto-resume.jpg` — Chat session auto-resume. (iPhone)
