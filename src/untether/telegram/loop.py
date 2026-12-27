@@ -1880,6 +1880,7 @@ class _InLine:
 
     msg: TelegramIncomingMessage
     scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
+    # Past the wait for a ``/listen``: a later stage drops or runs it.
     routing: bool = False
 
 
@@ -5284,7 +5285,10 @@ async def run_main_loop(
                 )
 
             async def route_message(
-                msg: TelegramIncomingMessage, *, dropped_in_line: bool = False
+                msg: TelegramIncomingMessage,
+                *,
+                dropped_in_line: bool = False,
+                waiting: _InLine | None = None,
             ) -> None:
                 if thread_filter_for(msg) is not None:
                     note_thread_scoped_chat(msg.chat_id)  # #1591
@@ -5417,6 +5421,8 @@ async def run_main_loop(
                     )
                     if listen_mode == "mentions":
                         return
+                if waiting is not None:
+                    waiting.routing = True
 
                 if msg.voice is not None:
                     from ..triggers.ssrf import parse_networks
@@ -6034,7 +6040,13 @@ async def run_main_loop(
                 for waiting in dropped:
                     waiting.scope.cancel()
                 meant = [
-                    w.msg for w in dropped if await media_group_buffer.meant([w.msg])
+                    w.msg
+                    for w in dropped
+                    # A /listen on its way: most likely the one that lets it in.
+                    if settings_barrier.pending_before(
+                        w.msg.chat_id, w.msg.message_id, listen=True
+                    )
+                    or await media_group_buffer.meant([w.msg])
                 ]
                 if meant:
                     tg.start_soon(
@@ -6086,8 +6098,7 @@ async def run_main_loop(
                             await prev.wait()
                         with waiting.scope:
                             await anyio.lowlevel.checkpoint_if_cancelled()
-                            waiting.routing = True
-                            await route_message(msg)
+                            await route_message(msg, waiting=waiting)
                     finally:
                         in_line.remove(waiting)
                         placed()

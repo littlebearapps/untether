@@ -1012,6 +1012,28 @@ async def test_listen_and_an_album_or_a_voice_note(
     assert sorted(heard) == ([11, 12] if counts else [])
 
 
+@pytest.mark.parametrize("command", ["/cancel", "/new"])
+async def test_1894_drop_a_prompt_waiting_for_listen(
+    listen: ListenChat, command: str
+) -> None:
+    """It ran when the setting landed, after the ``/cancel``."""
+    await listen.set_now("mentions")
+    await listen.drive(
+        _msg("/listen all", 10),
+        listen.held.wait,
+        _msg("dropped", 11),
+        partial(anyio.sleep, 0.1),  # it waits for the setting by now
+        _msg(command, 12),
+        _msg("sent after", 13),
+        partial(anyio.sleep, 0.1),
+    )
+    assert listen.prompts == ["sent after"]
+    sent = [c["message"].text for c in listen.cfg.exec_cfg.transport.send_calls]  # type: ignore[attr-defined]
+    (notice,) = [text for text in sent if "Dropped" in text]
+    assert f"Dropped 1 message sent just before {command}" in notice
+    assert not any("nothing running" in text for text in sent)
+
+
 @pytest.mark.parametrize("command", ["/cancel", "/new", None])
 async def test_1872_drop_an_album_waiting_for_listen(
     listen: ListenChat, monkeypatch: pytest.MonkeyPatch, command: str | None
