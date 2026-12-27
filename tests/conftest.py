@@ -94,6 +94,13 @@ def _isolated_codex_reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     from untether.runners import codex_app_server, codex_reads
 
     monkeypatch.setattr(codex_reads, "WARMUP_ENABLED", False)
+
+    async def trusted(_runner: object, _cwd: str) -> None:
+        """#1866: no read before a resume; ``test_codex_reads.py`` has them."""
+
+    monkeypatch.setattr(codex_reads, "folder_problem", trusted)
+    for store in ("_UNTRUSTED_THREADS", "_CHECKED_THREADS"):
+        monkeypatch.setattr(f"untether.runners.codex.{store}", {})
     # #964: build_runner sets the app-server steer flag; restore it per test.
     monkeypatch.setattr(codex_app_server, "APP_SERVER_ACTIVE", False)
     monkeypatch.setattr(codex_app_server, "SPAWN_EXTRA_ARGS", None)  # #1450

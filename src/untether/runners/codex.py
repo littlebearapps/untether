@@ -6,6 +6,7 @@ import os
 import re
 import tomllib
 from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -164,6 +165,34 @@ _READ_ONLY_THREAD_NOTE = (
     " read-only (Safe) and Codex keeps that sandbox on resume: use /new to"
     " leave read-only."
 )
+# #1866: the same for a session resumed in a folder Codex doesn't trust, which
+# gets `--sandbox read-only` (Nathan, 2026-12-27). Thread id -> the folders its
+# ⚠️ row was shown in. In memory only as well.
+_UNTRUSTED_THREADS: dict[str, set[str]] = {}
+# Thread id -> the folder and config files (``_config_stamp``) its last check was
+# for, and the result. The next message there needs no new check.
+_CHECKED_THREADS: dict[str, tuple[tuple[Any, ...], str | None]] = {}
+# Rows are cut at 300 characters.
+_UNTRUSTED_THREAD_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Codex doesn't trust this project,"
+    " so this session is read-only now and stays that way in other projects too."
+    " Use /new after switching project. To allow writes here, set `trust_level ="
+    ' "trusted"` for it in `~/.codex/config.toml`, then /new.'
+)
+_UNREADABLE_TRUST_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Untether couldn't check whether"
+    " Codex trusts this project ({}), so this session is read-only now and stays"
+    " that way. /new starts one with the project's normal access."
+)
+_STILL_READ_ONLY_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} This session became read-only in"
+    " another project and stays read-only here. /new starts one with this"
+    " project's normal access."
+)
+_UNREADABLE_WHY = {
+    "timeout": "Codex took too long to answer",
+    "unsupported": "this needs codex-cli 0.169.0 or newer",
+}
 # #1142: (trigger, mode) pairs whose webhook run was moved to ``safe``.
 _WEBHOOK_UNKNOWN_PM_WARNED: set[tuple[str, str]] = set()
 _WEBHOOK_UNKNOWN_PM_WARNED_MAX = 256
@@ -985,6 +1014,8 @@ class CodexRunState:
     # #1747: a resumed run, and the model passed for it with no chat override.
     resumed: bool = False
     resume_model: str | None = None
+    # #1866: a resumed exec run's folder check (as in ``_CHECKED_THREADS``).
+    folder_check: tuple[tuple[Any, ...], str | None] | None = None
     # Duck-typed by the bridge's live-session predicates. ``live_mode``: the
     # process works on after the run's first turn, and later turns are
     # TurnEvent segments. ``turn_open`` spans a turn; ``completed_turns``
@@ -994,6 +1025,25 @@ class CodexRunState:
     completed_turns: int = 0
     # #1746: exec's usage summed over this process's turns.
     usage_total: dict[str, int] = field(default_factory=dict)
+
+
+def extra_arg_values(extra_args: list[str], flag: str) -> list[str]:
+    """The values given for *flag* (long name) in ``extra_args``."""
+    return [
+        value
+        for tok in iter_option_tokens(
+            extra_args,
+            short_aliases=_CODEX_SHORT_ALIASES,
+            short_value_flags=_CODEX_SHORT_VALUE_FLAGS,
+        )
+        if tok.flag == flag and (value := option_value(extra_args, tok)) is not None
+    ]
+
+
+# #1866: this run's folder check, from ``run_impl`` to ``new_state``.
+_FOLDER_CHECK: ContextVar[tuple[tuple[Any, ...], str | None] | None] = ContextVar(
+    "untether_codex_folder_check", default=None
+)
 
 
 class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
@@ -1029,24 +1079,47 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             yield refusal
             return
         run_options = get_run_options()
-        if (
-            resume is not None
-            and not (run_options and run_options.model)
-            and not self.model_in_extra_args()
-        ):
-            from . import codex_reads
+        _FOLDER_CHECK.set(None)
+        if resume is not None:
+            blocked = None
+            checked: list[tuple[tuple[Any, ...], str | None]] = []
+            async with anyio.create_task_group() as tg:  # two reads at once
+                if self._permission_mode() != CODEX_SAFE_PERMISSION_MODE:
+                    tg.start_soon(self._check_folder, resume, checked)
+                if (
+                    not (run_options and run_options.model)
+                    and not self.model_in_extra_args()
+                ):
+                    from . import codex_reads
 
-            blocked = await codex_reads.ensure_effective_model(
-                self, str(get_run_base_dir() or Path.cwd()), resume
-            )
+                    blocked = await codex_reads.ensure_effective_model(
+                        self, str(get_run_base_dir() or Path.cwd()), resume
+                    )
             if blocked is not None:
                 yield blocked
                 return
+            _FOLDER_CHECK.set(checked[0] if checked else None)
         async with contextlib.aclosing(
             JsonlSubprocessRunner.run_impl(self, prompt, resume)
         ) as events:
             async for evt in events:
                 yield evt
+
+    async def _check_folder(
+        self,
+        resume: ResumeToken,
+        out: list[tuple[tuple[Any, ...], str | None]],
+    ) -> None:
+        """#1866: may this session write in the run's folder?"""
+        from . import codex_reads
+
+        cwd = str(get_run_base_dir() or Path.cwd())
+        key = (cwd, codex_reads._config_stamp(cwd))
+        last = None if resume.is_continue else _CHECKED_THREADS.get(resume.value)
+        if last is not None and last[0] == key:
+            out.append(last)
+        else:
+            out.append((key, await codex_reads.folder_problem(self, cwd)))
 
     def check_resume_value(self, value: Any) -> str:
         """#1065: only a thread UUID — anything else would start an orphan
@@ -1109,10 +1182,12 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if webhook is not None and raw_mode is not None:
             _warn_webhook_unknown_mode(webhook, raw_mode)
         mode = self._permission_mode()
-        if mode == CODEX_SAFE_PERMISSION_MODE:
+        check = state.folder_check if isinstance(state, CodexRunState) else None
+        if mode == CODEX_SAFE_PERMISSION_MODE or (check and check[1]):
             # Must sit before `resume`: `codex exec resume` has no --sandbox.
+            # #1866: also for a session moved to a folder Codex doesn't trust.
             args.extend(["--sandbox", _CODEX_SAFE_SANDBOX])
-        elif mode is not None and _is_unknown_permission_mode(mode):
+        if mode is not None and _is_unknown_permission_mode(mode):
             _warn_unknown_permission_mode(mode)
         if resume:
             # #1866: a resumed thread otherwise works in the folder it was saved
@@ -1149,7 +1224,11 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         return None
 
     def new_state(self, prompt: str, resume: ResumeToken | None) -> CodexRunState:
-        return CodexRunState(factory=EventFactory(ENGINE), resumed=resume is not None)
+        return CodexRunState(
+            factory=EventFactory(ENGINE),
+            resumed=resume is not None,
+            folder_check=_FOLDER_CHECK.get() if resume is not None else None,
+        )
 
     def _late_model_meta(
         self, state: CodexRunState, found_session: ResumeToken | None
@@ -1227,17 +1306,38 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     def _read_only_thread_note(
         self, state: CodexRunState, thread_id: str
     ) -> list[UntetherEvent]:
-        """The #1521 ⚠️ row: a non-Safe run resuming a thread Safe last ran."""
+        """The ⚠️ row of a non-Safe run on a read-only thread: Safe last ran it
+        (#1521), or it was resumed where Codex doesn't trust the folder (#1866,
+        once per folder)."""
         if self._permission_mode() == CODEX_SAFE_PERMISSION_MODE:
             _READ_ONLY_THREADS.add(thread_id)
             return []
-        if thread_id not in _READ_ONLY_THREADS:
+        title = _READ_ONLY_THREAD_NOTE
+        problem = None
+        if state.folder_check is not None:
+            _CHECKED_THREADS[thread_id] = state.folder_check
+            problem = state.folder_check[1]
+        if problem is not None:
+            _UNTRUSTED_THREADS.setdefault(thread_id, set())
+        if (told := _UNTRUSTED_THREADS.get(thread_id)) is not None:
+            folder = str(get_run_base_dir() or Path.cwd())
+            if folder in told:
+                return []
+            told.add(folder)
+            if problem is None:
+                title = _STILL_READ_ONLY_NOTE
+            elif problem == "untrusted":
+                title = _UNTRUSTED_THREAD_NOTE
+            else:
+                why = _UNREADABLE_WHY.get(problem, "reading its config failed")
+                title = _UNREADABLE_TRUST_NOTE.format(why)
+        elif thread_id not in _READ_ONLY_THREADS:
             return []
         return [
             state.factory.action_completed(
                 action_id="codex.read_only_thread",
                 kind="warning",
-                title=_READ_ONLY_THREAD_NOTE,
+                title=title,
                 ok=True,
                 level="warning",
             )

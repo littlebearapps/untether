@@ -605,6 +605,61 @@ def git_repo_root(cwd: Path) -> str | None:
     return None
 
 
+def _git_metadata(path: Path) -> str | None:
+    """A small file of git's own: a real one, or None."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 64 * 1024:
+        return None
+    return os.fsdecode(path.read_bytes().strip()) or None
+
+
+def _gitdir_target(dot_git: Path) -> Path | None:
+    text = _git_metadata(dot_git)
+    target = text.removeprefix("gitdir:").strip() if text else ""
+    if not target or not (text or "").startswith("gitdir:"):
+        return None
+    return dot_git.parent / target
+
+
+def linked_worktree_root(cwd: Path) -> str | None:
+    """The main checkout Codex takes a linked worktree's trust from, with its
+    checks (codex-cli 0.179.0 ``trust.rs``): the worktree's git dir is a real
+    one under ``<common>/worktrees``, points back at this checkout, and the
+    main checkout owns the common dir. Exec only (#1866): there a fresh branch
+    run gets that trust from Codex itself; app-server fails closed (#1413)."""
+    base = cwd if cwd.is_dir() else cwd.parent
+    try:
+        for checkout in (base, *base.parents):
+            dot_git = checkout / ".git"
+            if dot_git.is_file() or (dot_git / "HEAD").exists():
+                break
+        else:
+            return None
+        git_dir = _gitdir_target(dot_git)
+        if git_dir is None or git_dir.is_symlink() or not git_dir.is_dir():
+            return None
+        real = git_dir.resolve(strict=True)
+        back, link = _git_metadata(real / "gitdir"), _git_metadata(real / "commondir")
+        if real.parent.name != "worktrees" or back is None or link is None:
+            return None
+        common = real.parent.parent
+        registered = real / back
+        main_root = git_dir.parent.parent.parent
+        main_git: Path | None = main_root / ".git"
+        if main_git is not None and not main_git.is_dir():
+            main_git = _gitdir_target(main_git)
+        if (
+            registered.name != ".git"
+            or registered.parent.resolve(strict=True) != checkout.resolve(strict=True)
+            or (real / link).resolve(strict=True) != common
+            or main_git is None
+            or main_git.resolve(strict=True) != common
+        ):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return str(main_root)
+
+
 @dataclass(frozen=True, slots=True)
 class Tier:
     """One Codex permission tier (#421) as ``thread/start`` fields.
