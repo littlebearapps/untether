@@ -20,6 +20,8 @@ In Telegram on an iPhone:
 
 The big send button still sends the recording. You've sent text if the message has no play button.
 
+Android and Telegram Desktop have dictation too.
+
 !!! note "A voice note always needs a provider"
     Also when the app shows the words while you record: if you send the recording, only the audio arrives, and a bot can't ask Telegram to transcribe it.
 
@@ -122,4 +124,5 @@ Untether echoes the transcript back as a `🎙 …` reply before the run starts;
 
 ## Related
 
+- [Voice transcription not working](troubleshooting.md#voice-transcription-not-working)
 - [Config reference](../reference/config.md)
