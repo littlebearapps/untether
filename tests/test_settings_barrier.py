@@ -443,6 +443,21 @@ async def test_1872_only_the_senders_own_album_in_that_topic_is_dropped(
     assert len(prompts) == 2
 
 
+@pytest.mark.parametrize(("command", "kept"), [("/cancel", True), ("/new", False)])
+async def test_1872_a_cancel_of_one_card_leaves_the_album(
+    tmp_path: Path, command: str, kept: bool
+) -> None:
+    saved, prompts, sent = await _albums(
+        tmp_path,
+        [
+            _part("own", 11, "read this"),
+            replace(_msg(command, 12), reply_to_message_id=5),
+        ],
+    )
+    assert bool(saved) is bool(prompts) is kept
+    assert any("Dropped" in text for text in sent) is not kept
+
+
 async def test_1872_an_album_not_meant_for_the_bot_is_not_mentioned(
     tmp_path: Path,
 ) -> None:

@@ -5270,8 +5270,14 @@ async def run_main_loop(
                     return "cancel"
                 return "new" if found.command_id == "new" else None
 
+            def drops_waiting(msg: TelegramIncomingMessage, command: str) -> bool:
+                """A ``/cancel`` in reply to a card is about that card's run
+                only, not what its sender has on the way (#1894)."""
+                return command == "new" or msg.reply_to_message_id is None
+
             def drop_albums(msg: TelegramIncomingMessage) -> None:
-                if (command := stop_command(msg)) is not None:
+                command = stop_command(msg)
+                if command is not None and drops_waiting(msg, command):
                     media_group_buffer.drop(msg, command=command)
 
             def is_for_bot(msg: TelegramIncomingMessage) -> bool:
@@ -6320,9 +6326,8 @@ async def run_main_loop(
                     if command is None:
                         route_in_line(update)
                         return
-                    # #1894: at once, also with a voice note being transcribed. A
-                    # reply to a card is about that card's run only.
-                    if command == "new" or update.reply_to_message_id is None:
+                    # #1894: at once, also with a voice note being transcribed.
+                    if drops_waiting(update, command):
                         dropped = await drop_in_line(update, command)
                         await route_message(update, dropped_in_line=dropped)
                         return
