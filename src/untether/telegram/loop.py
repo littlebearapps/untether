@@ -2233,6 +2233,7 @@ class MediaGroupBuffer:
         self._reserved_chat_commands = reserved_chat_commands
         self._groups = groups
         self._dropped: deque[tuple[int, str]] = deque(maxlen=100)
+        self._stopped_by: dict[tuple[int, int], list[_MediaGroupState]] = {}
         self._run_prompt_from_upload = run_prompt_from_upload
         self._resolve_prompt_message = resolve_prompt_message
 
@@ -2251,13 +2252,13 @@ class MediaGroupBuffer:
         state.messages.append(msg)
         state.token += 1
 
-    async def drop(self, msg: TelegramIncomingMessage, *, command: str) -> bool:
+    def drop(self, msg: TelegramIncomingMessage, *, command: str) -> None:
         """#1872: ``/cancel`` or ``/new`` (*msg*) drops its sender's albums
         still being collected in this chat (or topic), as the #807 barrier
         does a prompt. Each says so once its window is over, so parts still
-        on their way go with it. False: none, or none meant for the bot."""
+        on their way go with it."""
         in_topic = thread_filter_for(msg)
-        dropped = []
+        dropped = self._stopped_by.setdefault((msg.chat_id, msg.message_id), [])
         for state in self._groups.values():
             first = state.messages[0]
             if (
@@ -2269,6 +2270,10 @@ class MediaGroupBuffer:
                 state.dropped_by = command
                 state.placed()
                 dropped.append(state)
+
+    async def dropped_by(self, msg: TelegramIncomingMessage) -> bool:
+        """Whether *msg* dropped an album that was meant for the bot."""
+        dropped = self._stopped_by.pop((msg.chat_id, msg.message_id), [])
         return any([await self._meant_for_bot(s.messages) for s in dropped])
 
     async def _meant_for_bot(self, messages: list[TelegramIncomingMessage]) -> bool:
@@ -4938,6 +4943,15 @@ async def run_main_loop(
                 line = cfg.runtime.format_context_line(ran_in)
                 return f"\N{LABEL} {line}" if line else ""
 
+            def drop_albums(msg: TelegramIncomingMessage) -> None:
+                found = _classify_message(msg, files_enabled=cfg.files.enabled)
+                if not found.is_forward_candidate and (
+                    found.is_cancel or found.command_id == "new"
+                ):
+                    media_group_buffer.drop(
+                        msg, command="cancel" if found.is_cancel else "new"
+                    )
+
             async def route_message(msg: TelegramIncomingMessage) -> None:
                 if thread_filter_for(msg) is not None:
                     note_thread_scoped_chat(msg.chat_id)  # #1591
@@ -4998,11 +5012,8 @@ async def run_main_loop(
                         )
                     )
 
-                album_dropped = (
-                    classification.is_cancel or command_id == "new"
-                ) and await media_group_buffer.drop(
-                    msg, command="cancel" if classification.is_cancel else "new"
-                )
+                drop_albums(msg)
+                album_dropped = await media_group_buffer.dropped_by(msg)
 
                 if classification.is_cancel:
                     # #1084: the 🗑️ notice above is this /cancel's reply when
@@ -5828,6 +5839,8 @@ async def run_main_loop(
                     update.voice is not None
                     or (update.chat_id, update.thread_id) in voice_tails
                 ):
+                    # #1872: an album from before the voice note doesn't wait.
+                    drop_albums(update)
                     route_in_line(update)
                     return
                 await route_message(update)

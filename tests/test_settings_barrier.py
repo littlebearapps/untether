@@ -382,6 +382,25 @@ async def test_1872_drop_an_album_still_being_collected(
     assert not any("nothing running" in text for text in sent)
 
 
+@pytest.mark.parametrize("command", ["/new", "/cancel"])
+async def test_1872_a_voice_note_in_between_does_not_save_the_album(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """The command waits for the transcription; the album's window doesn't."""
+
+    async def transcribe(**_: Any) -> None:
+        await anyio.sleep(0.5)
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    voice = replace(_msg("", 12), voice=TelegramVoice("v", None, None, None, {}))
+    saved, prompts, sent = await _albums(
+        tmp_path, [_part("old", 11, "read this"), voice, _msg(command, 13)]
+    )
+    assert saved == [] and prompts == []
+    assert len([text for text in sent if "Dropped 1 message" in text]) == 1
+    assert not any("nothing running" in text for text in sent)
+
+
 async def test_1872_only_the_senders_own_album_in_that_topic_is_dropped(
     tmp_path: Path,
 ) -> None:

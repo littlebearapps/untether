@@ -194,9 +194,9 @@ class FolderStore:
         self.path = path
         self._unsaved: dict[str, Any] = {}
 
-    def _saved(self) -> dict[str, Any] | None:
-        """The records on disk; None when they can't be read now. A file that
-        isn't ours any more is moved aside."""
+    def _saved(self) -> dict[str, Any]:
+        """The records on disk. OSError when there are some but they can't be
+        read now. A file that isn't ours any more is moved aside."""
         if self.path is None:
             return {}
         try:
@@ -212,7 +212,7 @@ class FolderStore:
                 path=str(self.path),
                 error_type=exc.__class__.__name__,
             )
-            return None
+            raise
         except (ValueError, KeyError, TypeError) as exc:
             error = exc.__class__.__name__
         backup = self.path.with_name(f"{self.path.name}.corrupt")
@@ -222,14 +222,12 @@ class FolderStore:
             backup=str(backup),
             error_type=error,
         )
-        try:
-            os.replace(self.path, backup)
-        except OSError:
-            return None
+        os.replace(self.path, backup)
         return {}
 
     def get(self, conversation_id: str) -> tuple[str, str | None, str | None] | None:
-        entry = {**(self._saved() or {}), **self._unsaved}.get(conversation_id)
+        """None: nobody knows. OSError: the record can't be read now."""
+        entry = self._unsaved.get(conversation_id) or self._saved().get(conversation_id)
         if not isinstance(entry, dict) or not isinstance(entry.get("folder"), str):
             return None
         project, branch = (
@@ -246,8 +244,11 @@ class FolderStore:
             "project": project,
             "branch": branch,
         }
-        saved = self._saved()
-        if saved is None:
+        while len(self._unsaved) > _MAX_FOLDERS:
+            self._unsaved.pop(next(iter(self._unsaved)))
+        try:
+            saved = self._saved()
+        except OSError:
             return  # written with the next one
         newest = dict(list({**saved, **self._unsaved}.items())[-_MAX_FOLDERS:])
         payload = {"version": 1, "conversations": newest}

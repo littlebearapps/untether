@@ -6480,6 +6480,7 @@ async def send_initial_progress(
     thread_id: ThreadId | None = None,
     trigger: str | None = None,
     followup_progress: bool = False,
+    presenter: Presenter | None = None,
 ) -> ProgressMessageState:
     last_rendered: RenderedMessage | None = None
 
@@ -6489,7 +6490,7 @@ async def send_initial_progress(
         context_line=context_line,
         meta_formatter=None,
     )
-    initial_rendered = cfg.presenter.render_progress(
+    initial_rendered = (presenter or cfg.presenter).render_progress(
         state,
         elapsed_s=0.0,
         label=label,
@@ -10626,6 +10627,7 @@ async def handle_message(
             thread_id=incoming.thread_id,
             trigger=unattended_trigger(context),  # #1515
             followup_progress=True,
+            presenter=effective_presenter,  # it can show rows already (#1871)
         )
         if st.ref is None:
             ctx.progress_gave_up |= st.unconfirmed  # #1029

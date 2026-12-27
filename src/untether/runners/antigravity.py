@@ -236,6 +236,12 @@ FOLDER_CHANGED_TEXT = (
     " Antigravity can't move it to another folder. Send /new, then your message"
     " again, to start a new one here."
 )
+FOLDER_UNKNOWN_TEXT = (
+    "Untether couldn't read where this conversation was started, so it didn't"
+    " run your message: Antigravity might have worked in another folder. Send it"
+    " again. If this keeps happening, check that Untether can read"
+    " `antigravity_folders.json` beside `untether.toml`."
+)
 OTHER_FOLDER_BLOCK = "session_other_project"
 # /compact (#1114): agy's own compaction of the chat's conversation
 # (``antigravity_argv.native_compact_prompt``). With no conversation there is
@@ -2188,7 +2194,14 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         """#1864: ``--conversation`` in another folder works in the old one, and
         ``init`` names the new one. Known only for a conversation that started
         under this Untether."""
-        home = self._folders().get(resume.value) if resume is not None else None
+        try:
+            home = self._folders().get(resume.value) if resume is not None else None
+        except OSError:
+            return EventFactory(ENGINE).completed_error(
+                error=FOLDER_UNKNOWN_TEXT,
+                resume=None if from_continue else resume,
+                usage={PRESPAWN_BLOCKED_KEY: OTHER_FOLDER_BLOCK},
+            )
         base = get_run_base_dir()
         if home is None or base is None:
             return None

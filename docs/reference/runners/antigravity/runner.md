@@ -158,7 +158,8 @@ plain message starts a new one (`🆕 Started a new session here. …`, `session
 the old one.
 
 Untether also records where each conversation it starts begins: folder, project and branch, in `antigravity_folders.json`
-beside `untether.toml` (the newest 2,000; a file that can't be read is left alone, a broken one is moved to `.corrupt`). A run that would resume one in another folder starts nothing
+beside `untether.toml` (the newest 2,000; a file that can't be read is left alone, a broken one is moved to `.corrupt`). While it can't be read,
+a run that resumes a conversation starts nothing and asks you to send the message again. A run that would resume one in another folder starts nothing
 (`antigravity.conversation.other_folder`, INFO, `prespawn_blocked=session_other_project`) and gets a plain reply:
 
 - **A resume line from another project or branch:** `That conversation belongs to /<project>, and Antigravity can't move it

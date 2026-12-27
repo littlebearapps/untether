@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import anyio
 import pytest
 
@@ -1158,8 +1160,13 @@ async def test_1871_verbose_applies_from_the_next_turn(
             title="save it",
             detail={"name": "Write", "input": {"file_path": f"/srv/turn{n}.md"}},
         )
+        # A lone read doesn't open the turn's card; the write does, and the
+        # card starts with both.
+        read = replace(write, id=f"r{n}", title="read it", detail={**write.detail})
+        read.detail["name"] = "Read"
         return [
             Emit(_turn("started", turn=n, reason="followup")),
+            Emit(ActionEvent(engine="claude", action=read, phase="started")),
             Emit(ActionEvent(engine="claude", action=write, phase="started")),
             Emit(_turn("completed", turn=n, reason="followup", ok=True, answer="A")),
         ]
@@ -1173,7 +1180,10 @@ async def test_1871_verbose_applies_from_the_next_turn(
         presenter=TelegramPresenter(),
     )
     texts = [c["message"].text for c in (*transport.send_calls, *transport.edit_calls)]
-    assert sum("save it" in text for text in texts) >= 3  # every turn had a card
+    cards = [c["message"].text for c in transport.send_calls]
+    cards = [text for text in cards if "read it" in text]
+    assert len(cards) == 3  # every turn had one, and it's right from the start
+    assert ["/srv/turn" in text for text in cards] == [False, True, False]
     assert [any(f"/srv/turn{n}.md" in t for t in texts) for n in (2, 3, 4)] == [
         False,
         True,

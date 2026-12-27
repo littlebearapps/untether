@@ -174,10 +174,39 @@ def test_store_keeps_records_it_cannot_read_now(
         patch.setattr(Path, "read_bytes", fail)
         store.note("new", "/b", "p", None)
         assert store.get("new") == ("/b", "p", None)
-        assert store.get("old") is None
+        with pytest.raises(OSError, match="Too many"):  # not the same as unknown
+            store.get("old")
     assert path.read_bytes() == before
     store.note("newer", "/c", "p", None)
     assert _known(path, "old", "new", "newer") == [True, True, True]
+
+
+def test_store_caps_what_it_could_not_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(antigravity_state, "_MAX_FOLDERS", 2)
+    path = tmp_path / FOLDERS_FILENAME
+    path.mkdir()  # reading and writing it fail
+    store = FolderStore(path)
+    for cid in ("a", "b", "c"):
+        store.note(cid, f"/{cid}", "p", None)
+    assert list(store._unsaved) == ["b", "c"]
+
+
+async def test_resume_with_an_unreadable_record_starts_nothing(
+    tmp_path: Path,
+    record: Path,  # noqa: F811
+) -> None:
+    path = tmp_path / FOLDERS_FILENAME
+    path.mkdir()
+    done = await _run(tmp_path, B, LINE)
+    assert not record.exists(), "agy was started"
+    assert done.error == agy.FOLDER_UNKNOWN_TEXT and done.resume == LINE
+    assert _plain_prespawn_refusal(done.usage) == "session_other_project"
+    assert not _RESUME_FAILURE_RE.search(done.error)
+    assert (await _run(tmp_path, B)).ok  # a new conversation isn't held up
+    path.rmdir()
+    assert (await _run(tmp_path, B, LINE)).ok
 
 
 @pytest.mark.parametrize("raw", ["not json", "[]", '{"conversations": []}'])
