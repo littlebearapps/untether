@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -222,8 +223,17 @@ async def test_1887_continue_waits_for_the_first_start_too(
         return run(self, prompt, resume)
 
     monkeypatch.setattr(StartGatedRunner, "run", noted)
+    from untether.telegram import first_start
+
     messages = (_msg("first", 10), _msg("/continue go", 11))
-    runner, _, _ = await _drive(tmp_path, engine="claude", messages=messages)
+    runner, _, _ = await _drive(
+        tmp_path,
+        engine="claude",
+        messages=messages,
+        before_stop=partial(
+            _wait_for, lambda: any(s.waiting for s in first_start._PENDING.values())
+        ),
+    )
     assert [_tail(prompt) for prompt, _ in runner.calls] == ["first", "go"]
     token = runner.calls[1][1]
     assert token is not None and token.is_continue  # as asked for

@@ -5629,7 +5629,9 @@ async def test_1895_compact_is_never_merged(engine: str, command: str) -> None:
         yield _user_msg(2, command)
         yield _user_msg(3, "after one")
         yield _user_msg(4, "after two")
-        await anyio.sleep(_cfg.forward_coalesce_s * 4)
+        with anyio.fail_after(10):
+            while len(runner.calls) < 3:
+                await anyio.sleep(0.01)
 
     await run_main_loop(cfg, poller)
     prompts = [prompt.rsplit("---", 1)[-1].strip() for prompt, _ in runner.calls]
@@ -5651,7 +5653,9 @@ async def test_1895_a_skill_still_gets_what_is_sent_behind_it() -> None:
             raw={"forward_origin": {"type": "user"}, "forward_date": 1},
         )
         yield _user_msg(3, "it started today")
-        await anyio.sleep(_cfg.forward_coalesce_s * 4)
+        with anyio.fail_after(10):
+            while len(runner.calls) < 1:
+                await anyio.sleep(0.01)
 
     await run_main_loop(cfg, poller)
     ((prompt, _),) = runner.calls

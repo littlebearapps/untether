@@ -64,6 +64,7 @@ _ENV = (
     # #1732
     "FAKE_CLAUDE_START_LAG_S",
     "FAKE_CLAUDE_FOLLOWUP_WORK_S",
+    "FAKE_CLAUDE_STDIN_LOG",
 )
 
 
@@ -1394,7 +1395,7 @@ async def test_1732_new_stops_a_written_followup_that_has_not_started(
 @pytest.mark.parametrize("command", ["new", "cancel", "button", "button, late"])
 @pytest.mark.parametrize("answer", [1, 2])
 async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
-    monkeypatch: pytest.MonkeyPatch, answer: int, command: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: int, command: str
 ) -> None:
     """The live failure: the previous answer (the run's first or a later one)
     is still going out when ``/new`` (#1765: or ``/cancel``) lands. The
@@ -1411,6 +1412,9 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
     os.environ["FAKE_CLAUDE_SCENARIO"] = "followup"
     late = command == "button, late"
     os.environ["FAKE_CLAUDE_START_LAG_S"] = "0" if late else "0.8"
+    cli_log = tmp_path / "cli.log"
+    cli_log.touch()
+    os.environ["FAKE_CLAUDE_STDIN_LOG"] = str(cli_log)
     sid = "fake-live-session"
     transport = _OrderedTransport()
     card = await transport.send(channel_id=123, message=RenderedMessage(text="queued"))
@@ -1451,7 +1455,8 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
         if command == "new":
             _cancel_chat_tasks_counted(123, running)
         elif "button" in command:
-            await anyio.sleep(0.5 if late else 0)
+            while late and cli_log.read_text().count(" answered") < answer:
+                await anyio.sleep(0.02)  # Claude has answered TWO as well
             for _ in range(2):
                 assert await _tap_cancel(running, card.message_id) == "cancelling..."
         else:

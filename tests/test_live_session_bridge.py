@@ -3373,8 +3373,8 @@ async def double_tap_while_running(
         while not rb._FOLLOWUP_ANCHORS:  # offered: it waits for the turn's end
             await anyio.sleep(0.01)
         taps = [await _tap_cancel(running, scheduler=scheduler) for _ in range(2)]
-        await anyio.sleep(0.4)
-        assert rb._FOLLOWUP_ANCHORS == {}
+        while rb._FOLLOWUP_ANCHORS:  # until the injector has noticed
+            await anyio.sleep(0.01)
         taps.append(await _tap_cancel(running, scheduler=scheduler))
         release()
         assert taps[0] == "dropped from queue."
@@ -3528,8 +3528,8 @@ async def test_1867_a_write_that_fails_after_the_cancel_is_not_run_later(
                     text = await _tap_cancel(running, scheduler=scheduler)
                     assert text == "cancelling..."
             dead.set()
-            await anyio.sleep(0.05)
-            assert key not in scheduler._queued_by_progress
+            while key in scheduler._queued_by_progress:
+                await anyio.sleep(0.01)
             transport.go.set()
             runner.finish.set()
             runner.close.set()
@@ -3569,16 +3569,42 @@ async def test_1867_an_answered_followups_card_never_stops_the_next_turn(
     assert sum("SECOND" in c["message"].text for c in calls) == 1
 
 
-async def test_1867_a_card_created_late_is_not_registered_again() -> None:
-    """The result comes in while the turn's first progress edit still waits."""
-    runner, transport = _FollowupRunner("claude"), _PacedTransport()
+async def test_1867_a_card_created_late_is_not_registered_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The result comes in while the turn's first progress edit still waits
+    (the timer's, which holds no events up); then the answer takes its time."""
+    monkeypatch.setattr(rb, "_TURN_LAZY_PROGRESS_S", 0.0)
+    answering, answered = anyio.Event(), anyio.Event()
+
+    class Transport(_PacedTransport):
+        async def _answer(self, message) -> None:
+            if "SECOND" in message.text:
+                answering.set()
+                await answered.wait()
+
+        async def send(self, *, channel_id, message, options=None):
+            await self._answer(message)
+            return await super().send(
+                channel_id=channel_id, message=message, options=options
+            )
+
+        async def edit(self, *, ref, message, wait=True):
+            await self._answer(message)
+            return await super().edit(ref=ref, message=message, wait=wait)
+
+    runner, transport = _FollowupRunner("claude", action=False), Transport()
 
     async def drive(running) -> None:
         await transport.editing.wait()
+        assert _CARD in running
         runner.finish.set()
-        await anyio.sleep(0.05)
-        assert _CARD not in running or not runner.turn_done.is_set()
+        while _CARD in running:  # until the result is in
+            await anyio.sleep(0.01)
         transport.paced.set()
+        await answering.wait()  # the late card is there now
+        assert _CARD not in running
+        answered.set()
         await runner.turn_done.wait()
         assert _CARD not in running
         runner.close.set()

@@ -474,6 +474,7 @@ def serve_followups() -> None:
         time.sleep(FOLLOWUP_WORK_S)
         text(f"ECHO: {user_text(obj)}")
         result(f"ECHO: {user_text(obj)}")
+        log_stdin("answered")
     shutdown()
 
 
