@@ -18087,3 +18087,27 @@ def test_1891_the_notice_for_several_refused_files() -> None:
         "Untether removes it after 7 days. It's too large for Telegram, so "
         "/file get can't send it either."
     )
+
+
+@pytest.mark.anyio
+async def test_1879_the_reminder_gives_the_named_requests_own_wait() -> None:
+    """Due because of an older request, it names the one with the buttons."""
+    transport = FakeTransport()
+    clock = _FakeClock(start=0.0)
+    edits = _make_edits(transport, _KeyboardPresenter(), clock=clock)
+    await edits.on_event(_tool_action_919(tool_name="Write", request_id="r-9"))
+    _with_snaps_919(edits, [_snap_919("r-1", age_s=420.0), _snap_919("r-9")])
+    edits._stall_check_interval = 0.001
+    edits._heartbeat_interval = 0.001
+    steps: list[Any] = []
+    for t in range(0, 241, 30):
+        steps.append(lambda t=t: clock.set(float(t)))
+        steps.append(1)
+    await _run_920(edits, steps)
+    (reminder,) = [
+        c["message"].text
+        for c in transport.send_calls
+        if c["message"].text.startswith("⏳ Waiting for")
+    ]
+    assert "to use Write" in reminder
+    assert "(3 min)" in reminder  # not the ten of the older one
