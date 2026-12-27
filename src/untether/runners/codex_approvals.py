@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .. import arrival_mode
 from ..background_status import escape_markdown
 from ..interactive.preview import (
     format_command_preview,
@@ -38,7 +39,13 @@ from ..interactive.preview import (
     reason_line,
 )
 from ..interactive.questions import _ASK_QUESTION_FLOWS
-from ..interactive.registry import _REQUEST_TO_INPUT, Decision, request_stopping
+from ..interactive.registry import (
+    _REQUEST_TO_CHANNEL,
+    _REQUEST_TO_INPUT,
+    _REQUEST_TO_THREAD,
+    Decision,
+    request_stopping,
+)
 from ..logging import get_logger
 from ..markdown import inline_code, utf16_len, visible_controls
 from ..schemas import codex_app_server as cas
@@ -815,13 +822,30 @@ class CodexResponder:
             if several or len(pending.ids) > 1
             else answers[0][1]
         )
+        session = run.session_key.removeprefix(f"{ENGINE}:")
+        turn = STEER_BACKEND.get(session)
+        chat = _REQUEST_TO_CHANNEL.get(request_id)
+
+        def may_answer() -> bool:
+            # Asked under the writer lock: the tap's own checks came earlier.
+            return not request_stopping(request_id) and (
+                turn is None
+                or chat is None
+                or arrival_mode.stricter_than_turn(
+                    chat,
+                    _REQUEST_TO_THREAD.get(request_id),
+                    ENGINE,
+                    turn.spawn_options,
+                    None,
+                )
+                is None
+            )
+
         # Before the write: Codex can read the answer before this task goes on.
         pending.answer = "answered"
         pending.steer_uuids.add(pending.answer_uuid)
         outcome = await STEER_BACKEND.steer(
-            run.session_key.removeprefix(f"{ENGINE}:"),
-            text,
-            command_uuid=pending.answer_uuid,
+            session, text, command_uuid=pending.answer_uuid, guard=may_answer
         )
         if outcome != "steered":
             pending.answer = None

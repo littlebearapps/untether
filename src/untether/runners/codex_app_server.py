@@ -3446,6 +3446,7 @@ class _CodexSteer:
         if state is None or state.peer is None:
             return "window_closed"
         command_uuid = str(kwargs.get("command_uuid") or "")
+        guard: Callable[[], bool] | None = kwargs.get("guard")
         wait = _SteerWait(command_uuid=command_uuid)
         rids: list[int] = []
 
@@ -3456,8 +3457,11 @@ class _CodexSteer:
 
         def window_open() -> bool:
             # Re-checked under the writer lock: a /cancel that closed the
-            # window while this waited for the writer stops it (#775).
-            return not (state.closing or state.steer_closed)
+            # window while this waited for the writer stops it (#775), and so
+            # does ``guard`` (an answer: #1850).
+            return not (state.closing or state.steer_closed) and (
+                guard is None or guard()
+            )
 
         approvals.note_question_steer(
             state.cards, command_uuid, kwargs.get("known_questions")

@@ -51,6 +51,7 @@ from untether.telegram.engine_overrides import EngineOverrides
 from untether.telegram.loop import run_main_loop
 from untether.telegram.types import TelegramCallbackQuery, TelegramVoice
 from untether.utils import antigravity_plan as plan_mod
+from untether.utils.paths import reset_run_channel_id, set_run_channel_id
 
 pytestmark = pytest.mark.anyio
 
@@ -943,6 +944,46 @@ async def test_1850_an_answer_does_not_wait_for_a_commands_reply(
     said = [c["message"].text for c in transport.send_calls]
     said += [str(c.get("text")) for c in transport.bot.callback_calls]
     assert [t for t in said if _STRICTER in t]  # judged by the new mode
+
+
+@pytest.mark.parametrize("change", ["mode", "cancel", None])
+async def test_1850_an_answer_waiting_for_the_writer_is_judged_again(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch, change: str | None
+) -> None:
+    """The tap has passed its checks; the stricter mode (or a ``/cancel``) is
+    saved while another write is on its way to Codex."""
+    fake = _waiting(tmp_path, complete_after_steer=False, steer_read_then="completed")
+    sent: list[bool] = []
+    asked: list[tuple[Any, ...]] = []
+
+    def stricter(*args: Any) -> str | None:
+        asked.append(args)
+        return "plan first" if change == "mode" else None
+
+    async def answer(rids: list[str]) -> None:
+        state = gate._RUNS_BY_THREAD[THREAD]
+        stop = anyio.Event()
+        registry.bind_request_stop(rids[0], stop)
+
+        async def tap() -> None:
+            sent.append(await answer_ask_question(rids[0], "Bash"))
+
+        async with anyio.create_task_group() as tg, state.peer._lock:
+            tg.start_soon(tap)
+            await anyio.sleep(0.05)
+            assert sent == []
+            monkeypatch.setattr(arrival_mode, "_STRICTER_THAN_TURN", stricter)
+            if change == "cancel":
+                stop.set()
+
+    token = set_run_channel_id(123)
+    try:
+        await _drive(fake, answer, stop=change is not None)
+    finally:
+        reset_run_channel_id(token)
+    assert sent == [change is None]
+    assert _steers(fake) == ([] if change else ["Bash"])
+    assert change == "cancel" or asked[0][0] == 123
 
 
 async def test_1850_a_looser_mode_changes_nothing_for_the_answer(
