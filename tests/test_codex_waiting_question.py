@@ -302,15 +302,20 @@ async def _chat(
     monkeypatch: pytest.MonkeyPatch,
     live: bool = False,
     pause: bool = True,
+    state_dir: Path | None = None,
     **settings: Any,
 ) -> Any:
     """``hello`` starts the run; once the question and its push are out, each
-    step (request id, card's message id) makes an update."""
+    step (request id, card's message id) makes an update. ``state_dir``: the
+    chat has a session and settings of its own, kept there."""
     monkeypatch.setattr(loop_mod, "TAP_GUARD_S", 0.0)
     runner: Any = _runner(fake)
     runner.keep_live, runner.live_poll_s = live, 0.05
     cfg, transport = _388_loop_cfg(runner, originator_only=False)
     cfg.bot_id = 999
+    if state_dir is not None:
+        cfg.session_mode = "chat"
+        cfg.runtime._config_path = state_dir / "untether.toml"
     for name, value in settings.items():
         setattr(cfg, name, value)
     # The mock presenter draws no buttons.
@@ -331,7 +336,8 @@ async def _chat(
         assert flow is not None
         flow.asked_at -= 3600  # read long ago
         for step in steps:
-            yield step(rid, cards[-1]["ref"].message_id)
+            update = step(rid, cards[-1]["ref"].message_id)
+            yield await update if isinstance(update, Awaitable) else update
             if pause:
                 await anyio.sleep(0.05)
 
@@ -636,3 +642,65 @@ async def test_1874_plan_auto_waits_when_codex_missed_the_answer(
     assert plan_mod.approval_stands(card["id"]) is auto
     assert (plan_mod.LAST_MESSAGE_UNREAD in card["text"]) is not auto
     assert bool(card["buttons"]) is not auto
+
+
+@pytest.mark.parametrize("kind", ["text", "voice", "directive", "/steer"])
+async def test_1868_what_is_no_answer_leaves_the_question_open(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Follow-up on Steer and resume lines hidden: a reply to an old finished
+    answer went into the waiting turn, and that used the question up."""
+
+    async def transcribe(**_kwargs: Any) -> str:
+        return "which planet?"
+
+    monkeypatch.setattr(loop_mod, "transcribe_voice", transcribe)
+    fake = _waiting(tmp_path)
+    left_open: list[bool] = []
+    text = {"voice": "", "directive": "/codex which planet?"}.get(
+        kind, "which planet?" if kind == "text" else "/steer which planet?"
+    )
+
+    def ask(_rid: str, _card: int) -> Any:
+        return replace(
+            _388_msg(text, 1, message_id=501),
+            voice=TelegramVoice("v", None, None, None, {}) if kind == "voice" else None,
+            **(
+                {}
+                if kind == "directive"
+                else {
+                    "reply_to_message_id": 77,
+                    "reply_to_text": "done · codex · 3s\n\nMars",
+                    "reply_to_is_self": True,
+                }
+            ),
+        )
+
+    def then_tap(rid: str, card: int) -> Any:
+        left_open.append(questions.get_ask_question_flow_by_id(rid) is not None)
+        return _press("aq:opt:0")(rid, card)
+
+    async def end_the_next_run(rid: str, card: int) -> Any:
+        """It asks the same question."""
+        while not (now := [r for r in questions.open_ask_requests(123) if r != rid]):
+            await anyio.sleep(0.01)
+        assert await answer_ask_question(now[0], "Python")
+        return _press("aq:opt:0")(rid, card)  # an old button: nothing
+
+    steps = [ask] if kind == "/steer" else [ask, then_tap, end_the_next_run]
+    await _chat(
+        fake,
+        *steps,
+        monkeypatch=monkeypatch,
+        followup_mode="steer",
+        voice_transcription=True,
+        show_resume_line=False,
+        state_dir=tmp_path,
+    )
+    if kind == "/steer":  # asked for by name
+        (steered,) = _steers(fake)
+        assert steered.startswith("which planet?")
+        return
+    assert left_open == [True] and _steers(fake) == ["Python", "Python"]
+    asked = [p["input"][0]["text"] for p in fake.requests("turn/start")]
+    assert len(asked) == 2 and "which planet?" in asked[1]  # a prompt of its own

@@ -257,6 +257,7 @@ async def maybe_steer(
     queued_ahead: Callable[[ResumeToken], bool] | None = None,
     received_at: float | None = None,
     sender_id: int | None = None,
+    may_answer: bool = True,
 ) -> bool:
     """Steer ``prompt_text`` into the chat's live Claude session if the
     resolved follow-up mode says so. Returns True when it was written (the
@@ -273,7 +274,9 @@ async def maybe_steer(
     was approved never joins the approved turn.
 
     ``sender_id`` (#1850): a steer that can answer the run's open question is
-    refused, and handled (True), when a tap or typed answer of theirs would be."""
+    refused, and handled (True), when a tap or typed answer of theirs would be.
+    ``may_answer`` False (#1868): the message isn't meant for that question, so
+    only an explicit ``/steer`` goes in while it is open."""
     explicit = normalize_followup_mode(override)
     mode = explicit or await resolve_followup_mode(
         chat_id=chat_id,
@@ -384,6 +387,9 @@ async def maybe_steer(
                 logger.info("steer.fallback", chat_id=chat_id, reason="budget")
                 return False
             # After the awaits above: a question can open during them.
+            if explicit is None and not may_answer and asked():
+                logger.info("steer.skipped", chat_id=chat_id, reason="not_an_answer")
+                return False
             for request_id in asked():
                 refusal = answer_refusal(
                     cfg, request_id, chat_id=chat_id, sender_id=sender_id

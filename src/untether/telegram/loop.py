@@ -4613,6 +4613,15 @@ async def run_main_loop(
                         cfg.runtime.resolve_run_cwd, resolved.context
                     )
 
+                # #1868: text that was the answer to an open question has been
+                # taken as one; a voice note is judged here.
+                may_answer = msg.voice is not None and not (
+                    msg.reply_to_is_self
+                    and is_finished_message(msg.reply_to_text)
+                    and resolved.resume_token is None
+                    and MessageRef(channel_id=msg.chat_id, message_id=reply_id or 0)
+                    not in state.running_tasks
+                )
                 return await maybe_steer(
                     cfg,
                     chat_id=msg.chat_id,
@@ -4633,6 +4642,7 @@ async def run_main_loop(
                     queued_ahead=scheduler.has_unstarted,
                     received_at=msg.received_at,
                     sender_id=msg.sender_id,
+                    may_answer=may_answer,
                 )
 
             async def run_prompt_from_upload(
