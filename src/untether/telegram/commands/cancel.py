@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from ...logging import get_logger
 from ...progress import ProgressTracker
@@ -69,6 +69,17 @@ JUST_TAPPED_TOAST = (
     "not cancelled: another button was just tapped, or the buttons just changed."
     " Tap cancel again to stop the run."
 )
+
+
+def _cancelled_text(what: list[str]) -> str:
+    return f"\u274c cancelled {' and '.join(what)}."
+
+
+def _waiting(count: int) -> list[str]:
+    """Messages dropped in line; each says so itself too."""
+    if not count:
+        return []
+    return ["the message you just sent" if count == 1 else f"{count} waiting messages"]
 
 
 def _drop_first_start_waiters(chat_id: int, task: RunningTask) -> int:
@@ -194,13 +205,19 @@ async def handle_cancel(
         if len(active) < len(matches) and all(
             running_task_is_idle_after_result(t) for _ref, t in active
         ):
-            # #1887: a message still in line is what it's for, and says so.
-            if arrival_order.drop_waiting(
+            # #1887: a message still in line is what it's for, and says so; an
+            # approved plan that waits for the stopping run is too.
+            plans = await _cancel_approved_plans(
+                cfg, chat_id, lambda plan: tf is None or tf(plan.thread_id)
+            )
+            waiting = arrival_order.drop_waiting(
                 chat_id, thread_filter=tf, command="cancel", in_flight=True
-            ):
-                return
-            # #1877: not a double tap: a typed command always gets an answer.
-            await reply(text=_ALREADY_STOPPING)
+            )
+            if plans:
+                await reply(text=_cancelled_text([_PLANS_LABEL, *_waiting(waiting)]))
+            elif not waiting:
+                # #1877: not a double tap: a typed command always gets an answer.
+                await reply(text=_ALREADY_STOPPING)
             return
         matches = active
         # #902: live sessions idling after their answer are not runs the user
@@ -265,32 +282,44 @@ async def handle_cancel(
         plans = await _cancel_approved_plans(
             cfg, chat_id, lambda plan: tf is None or tf(plan.thread_id)
         )
+        own_card = False
         # Check queued jobs
         if scheduler is not None:
             queued = scheduler.queued_for_chat(chat_id, thread_filter=tf)
-            if plans:  # only that plan's own run, if it has a (held) card
-                queued = [j for j in queued if j.context and j.context.approved_plan]
+            if plans:  # that plan's own run, if it has a (held) card
+                for own in [j for j in queued if j.context and j.context.approved_plan]:
+                    queued.remove(own)
+                    if job := await scheduler.cancel_queued(
+                        chat_id, own.progress_ref.message_id
+                    ):
+                        await _edit_cancelled_message(cfg, own.progress_ref, job)
+                        own_card = True
             if len(queued) == 1:
                 job = await scheduler.cancel_queued(
                     chat_id, queued[0].progress_ref.message_id
                 )
                 if job:
                     await _edit_cancelled_message(cfg, queued[0].progress_ref, job)
+                    if plans:
+                        text = _cancelled_text([_PLANS_LABEL, "your queued message"])
+                        await reply(text=text)
                     return
             if len(queued) > 1:
                 logger.debug(
                     "cancel.ambiguous", chat_id=chat_id, queued_jobs=len(queued)
                 )
-                await reply(
-                    text="multiple jobs queued — reply to the progress message to cancel a specific one."
-                )
+                text = "multiple jobs queued — reply to the progress message to cancel a specific one."
+                if plans:
+                    text = f"{_cancelled_text([_PLANS_LABEL])} {text}"
+                await reply(text=text)
                 return
         # #1727: a prompt still on its way to the queue (sending its queued
         # card, say) is in neither list above; its card says it was dropped.
-        if not plans and arrival_order.drop_waiting(
+        waiting = arrival_order.drop_waiting(
             chat_id, thread_filter=tf, command="cancel", in_flight=True
-        ):
-            return
+        )
+        if (waiting and not plans) or (own_card and not waiting):
+            return  # the message, or the plan's card, says it
         # Check pending /at delays for this chat (#288).
         from .. import at_scheduler
 
@@ -305,7 +334,7 @@ async def handle_cancel(
         pending_loops = loop_scheduler.cancel_pending_for_chat(
             chat_id, thread_filter=tf
         )
-        dropped = [_PLANS_LABEL] if plans else []
+        dropped = [_PLANS_LABEL, *_waiting(waiting)] if plans else []
         if pending_at:
             dropped.append(
                 f"{pending_at} pending /at run{'s' if pending_at != 1 else ''}"
@@ -316,7 +345,7 @@ async def handle_cancel(
             )
         if dropped:
             # The idle-session close (#902) is incidental \u2014 not mentioned.
-            await reply(text=f"\u274c cancelled {' and '.join(dropped)}.")
+            await reply(text=_cancelled_text(dropped))
             return
         logger.debug(
             "cancel.nothing_running",
@@ -575,6 +604,10 @@ async def _edit_cancelled_message(
     progress_ref: MessageRef,
     job: ThreadJob,
 ) -> None:
+    if job.context is not None and job.context.approved_plan:
+        await _cancel_approved_plans(
+            cfg, cast(int, job.chat_id), lambda _: False, job.context.approved_plan
+        )
     tracker = ProgressTracker(engine=job.resume_token.engine)
     tracker.set_resume(job.resume_token)
     context_line = await queued_context_line(

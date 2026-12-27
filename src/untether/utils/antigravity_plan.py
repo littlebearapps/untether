@@ -962,6 +962,21 @@ def carry_out(request_id: str) -> bool:
     return True
 
 
+def run_over(request_id: str) -> list[str]:
+    """The approved run has ended, or won't come: its approval goes with it, or
+    a later ``/cancel`` would find it. Returns the card to close when the engine
+    was never reached."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is None or _APPROVED.get(plan.conversation_id) is not plan:
+            return []
+        _APPROVED.pop(plan.conversation_id)
+        if "started" in plan.extra:
+            return []
+        plan.status = "outdated"
+        return [request_id]
+
+
 def drop_approval(request_id: str) -> tuple[PendingPlan | None, PendingPlan | None]:
     """The refused plan (its card now reads ``outdated``) and the open card of
     the conversation's newer plan, if there is one."""

@@ -463,6 +463,120 @@ async def test_1889_cancel_while_the_approved_run_starts(
     assert "Approved, but not carried out — nothing was changed." in card
 
 
+@pytest.mark.parametrize("engine", ["codex", "antigravity"])
+@pytest.mark.parametrize(
+    "end", ["cancelled while starting", "refused before the spawn"]
+)
+async def test_1889_no_approval_outlives_its_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: str, end: str
+) -> None:
+    """Minutes later /cancel, meant for a prompt, found the old approval: it
+    said the plan was cancelled, and the prompt ran."""
+    waiting = anyio.Event()
+    if end == "cancelled while starting":
+
+        async def held(*_: Any, **__: Any) -> None:
+            waiting.set()
+            await anyio.sleep(0.2)
+
+        monkeypatch.setattr("untether.runner_bridge._hold_for_ram", held)
+    elif end == "refused before the spawn":
+
+        async def refuse(self: Any, prompt: str, resume: Any) -> AsyncIterator[Any]:
+            waiting.set()
+            yield CompletedEvent(engine=engine, ok=False, answer="", error="no")
+
+        monkeypatch.setattr("tests.test_plan_card_order.PlanRunner.run", refuse)
+    plan = _card(engine)
+    plan_mod.note_card_message(plan.request_id, 900)
+    note_review_card_ref(plan.request_id, MessageRef(CHAT, 900))
+
+    async def script(_runner: Any, transport: Any) -> AsyncIterator[Any]:
+        yield _tap(plan)
+        await waiting.wait()
+        if end == "cancelled while starting":
+            yield _msg("/cancel", 12)
+        await anyio.sleep(0.4)
+
+    runner, transport = await _drive(tmp_path, engine, script, plan_mode=False)
+    assert PROMPTS[engine] not in runner.ran
+    assert plan_mod._APPROVED == {}
+    assert plan_mod.cancel_approved(lambda _: True) == []
+    (*_, card) = [
+        call["message"].text
+        for call in transport.edit_calls
+        if call["ref"].message_id == 900
+    ]
+    assert "Approved, but not carried out — nothing was changed." in card
+
+
+@pytest.mark.parametrize("engine", ["codex", "antigravity"])
+@pytest.mark.parametrize("reply", [True, False])
+async def test_1889_cancelling_the_queued_card_withdraws_the_plan(
+    engine: str, reply: bool
+) -> None:
+    from tests.telegram_fakes import FakeTransport
+    from tests.test_telegram_bridge import make_cfg
+    from untether.scheduler import ThreadJob
+    from untether.telegram.commands.cancel import handle_cancel
+
+    plan = _approved(engine)
+    job = ThreadJob(
+        chat_id=CHAT,
+        user_msg_id=900,
+        text=PROMPTS[engine],
+        resume_token=ResumeToken(engine, CONV),
+        context=plan_mod.approve_context(plan),
+        progress_ref=MessageRef(CHAT, 5),
+    )
+
+    async def cancel_queued(*_: Any) -> ThreadJob:
+        return job
+
+    scheduler: Any = SimpleNamespace(
+        cancel_queued=cancel_queued, queued_for_chat=lambda *_a, **_k: [job]
+    )
+    transport = FakeTransport()
+    msg = replace(_msg("/cancel", 12), reply_to_message_id=5 if reply else None)
+    await handle_cancel(make_cfg(transport), msg, {}, scheduler)
+    assert plan_mod._APPROVED == {}
+    assert "cancelled" in transport.edit_calls[-1]["message"].text
+    assert transport.send_calls == []  # the card says it
+
+
+@pytest.mark.parametrize("engine", ["codex", "antigravity"])
+@pytest.mark.parametrize("beside", ["nothing", "a stopping run"])
+async def test_1889_cancel_takes_the_plan_and_the_message(
+    tmp_path: Path, engine: str, beside: str
+) -> None:
+    """A plan that is about to run never hides a message that waits in line."""
+    from tests.telegram_fakes import FakeTransport
+    from tests.test_live_session_control import _task
+    from tests.test_telegram_bridge import make_cfg
+    from untether.telegram import arrival_order
+    from untether.telegram.commands.cancel import handle_cancel
+
+    plan = _approved(engine)
+    transport = FakeTransport()
+    running = {}
+    if beside != "nothing":
+        stopping = _task(live=True, idle=False)
+        stopping.cancel_requested.set()
+        running[MessageRef(CHAT, 1)] = stopping
+    ticket = arrival_order.take((CHAT, None, None))
+    try:
+        await handle_cancel(make_cfg(transport), _msg("/cancel", 12), running)
+    finally:
+        arrival_order.done(ticket)
+    assert ticket.dropped_by == "cancel"
+    assert not plan_mod.approval_stands(plan.request_id)
+    assert (
+        "❌ cancelled the approved plan before it started and the message you just"
+        " sent."
+    ) in _texts(transport)
+    assert "already stopping it." not in _texts(transport)
+
+
 def test_cancel_leaves_other_topics_and_chats_alone() -> None:
     plans = []
     for n, (chat, thread) in enumerate([(CHAT, 7), (CHAT, 8), (CHAT + 1, 7)]):

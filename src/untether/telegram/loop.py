@@ -3783,6 +3783,19 @@ async def run_main_loop(
                 return True
 
             async def run_thread_job(job: ThreadJob) -> None:
+                from ..utils.antigravity_plan import run_over
+                from .commands.topics import _retire_plan_cards
+
+                plan = job.context.approved_plan if job.context else None
+                unused: list[str] = []
+                try:
+                    await start_thread_job(job)
+                finally:
+                    if plan is not None:
+                        unused = run_over(plan)
+                await _retire_plan_cards(cfg, unused)
+
+            async def start_thread_job(job: ThreadJob) -> None:
                 from ..utils.antigravity_plan import run_starting
 
                 with run_starting(job.resume_token, cast(int, job.chat_id)):
