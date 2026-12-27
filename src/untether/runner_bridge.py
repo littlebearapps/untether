@@ -3600,6 +3600,7 @@ class ProgressEdits:
             )
 
     # #593: cancel-enforcement tuning. Class-level so tests can shrink them.
+    _CANCEL_NOTICE_TIMEOUT_S: float = 5.0
     _CANCEL_ESCALATION_S: float = 30.0
     _CANCEL_ESCALATION_POLL_S: float = 0.5
     _CANCEL_SIGKILL_GRACE_S: float = 5.0
@@ -5566,19 +5567,22 @@ class ProgressEdits:
             )
             if self.cancel_event is not None:
                 self.cancel_event.set()
+            # The run can cancel this monitor as soon as it sees the event.
             try:
-                await self.transport.send(
-                    channel_id=self.channel_id,
-                    message=RenderedMessage(text=_STUCK_AFTER_TOOL_RESULT_NOTICE),
-                    options=SendOptions(thread_id=self.thread_id),
-                )
+                with anyio.move_on_after(self._CANCEL_NOTICE_TIMEOUT_S, shield=True):
+                    await self.transport.send(
+                        channel_id=self.channel_id,
+                        message=RenderedMessage(text=_STUCK_AFTER_TOOL_RESULT_NOTICE),
+                        options=SendOptions(thread_id=self.thread_id),
+                    )
             except Exception:  # noqa: BLE001
                 logger.debug(
                     "progress_edits.stuck_after_tool_result.notify_failed",
                     exc_info=True,
                 )
-            await self._enforce_cancel_teardown()
-            self.signal_send.close()
+            finally:
+                await self._enforce_cancel_teardown()
+                self.signal_send.close()
             return "cancelled"
 
         # Still within recovery_delay — wait for next tick.

@@ -9340,6 +9340,49 @@ class TestHandleStuckAfterToolResult:
         assert not any("#322" in t for t in texts)
 
     @pytest.mark.anyio
+    @pytest.mark.cancel_enforcement
+    @pytest.mark.parametrize("timeout", [False, True])
+    async def test_tier3_tears_down_when_run_ends_during_notice(
+        self, monkeypatch: pytest.MonkeyPatch, timeout: bool
+    ) -> None:
+        import signal
+
+        edits, clock = self._prepare()
+        edits.pid = 88888
+        edits.stream.proc_returncode = None
+        edits._CANCEL_ESCALATION_S = edits._CANCEL_SIGKILL_GRACE_S = 0
+        if timeout:
+            edits._CANCEL_NOTICE_TIMEOUT_S = 0
+        signals = []
+        monkeypatch.setattr("untether.runner_bridge.os.kill", lambda pid, sig: None)
+        monkeypatch.setattr(
+            "untether.utils.subprocess.signal_pid_group",
+            lambda pid, sig: signals.append(sig),
+        )
+        send = edits.transport.send
+        scope = anyio.CancelScope()
+
+        async def finish_run_during_send(**kwargs):
+            # The run unwinds as soon as it sees the cancellation event.
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+            return await send(**kwargs)
+
+        monkeypatch.setattr(edits.transport, "send", finish_run_during_send)
+        params = {"diag": None, "mcp_server": None, "last_action": None}
+        await edits._handle_stuck_after_tool_result(**params)
+        await edits._handle_stuck_after_tool_result(**params)
+        clock.set(1120.0)
+        with scope:
+            await edits._handle_stuck_after_tool_result(**params)
+
+        assert signals == [signal.SIGTERM, signal.SIGKILL]
+        assert isinstance(edits.transport, FakeTransport)
+        assert len(edits.transport.send_calls) == (0 if timeout else 1)
+        with pytest.raises(anyio.ClosedResourceError):
+            edits.signal_send.send_nowait(None)
+
+    @pytest.mark.anyio
     async def test_on_event_clears_stuck_state(self) -> None:
         edits, _ = self._prepare()
         # Seed a stuck state as if Tier 1 had fired
