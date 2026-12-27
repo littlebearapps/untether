@@ -2499,8 +2499,9 @@ async def _page_ask_questions(ctx: CommandContext, action: str | None = None) ->
         "Answers appear as tappable buttons.",
         *(
             [
-                "Codex asks mostly in Plan mode (<code>/planmode on</code>). When"
-                " this is off, its question can still be in its answer."
+                "Codex asks mostly in Plan mode (<code>/planmode on</code>). With"
+                " this off it can still ask, without a card, and wait for hours:"
+                " /cancel ends the run."
             ]
             if codex
             else []

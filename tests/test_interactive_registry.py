@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+import anyio
 import pytest
 
 import untether.runners.claude as claude_mod
@@ -630,3 +631,51 @@ def test_recently_resolved_ask_flow_returns_the_newest(
     # Past the TTL nothing is returned and the entries are pruned.
     clock[0] += questions.ANSWERED_ASK_FLOW_TTL_S + 1
     assert questions.recently_resolved_ask_flow(CHAT_A) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["claude", "codex", "antigravity"])
+async def test_1850_a_cancelled_runs_requests_take_no_answer(engine: str) -> None:
+    """From the /cancel on, though the engine hasn't withdrawn them yet; the
+    other run in the chat keeps its question."""
+    from untether.interactive import questions
+
+    calls: list[str] = []
+
+    class _Responder:
+        callback_prefix = "ia"
+
+        def __init__(self) -> None:
+            self.engine = engine
+
+        def is_alive(self, session_key: str) -> bool:
+            return True
+
+        async def respond(self, request_id: str, *_: Any) -> bool:
+            calls.append(request_id)
+            return True
+
+    stopping, working = anyio.Event(), anyio.Event()
+    try:
+        for rid, stop in (("r-stop", stopping), ("r-work", working)):
+            registry.register(rid, session_key=rid, responder=_Responder())
+            questions._PENDING_ASK_REQUESTS[rid] = (5, "Which?")
+            registry.bind_request_stop(rid, stop)
+        assert questions.open_ask_requests(5) == ["r-stop", "r-work"]
+        stopping.set()
+        assert questions.open_ask_requests(5) == ["r-work"]
+        for rid, status in (
+            ("r-stop", registry.ControlRequestStatus.CANCELLED),
+            ("r-work", registry.ControlRequestStatus.PENDING),
+        ):
+            sent = await registry.respond_to_control_request(
+                rid, True, action="approve"
+            )
+            assert sent.status is status
+        assert calls == ["r-work"]
+        # What a cancel reads to see that the turn waits for an answer.
+        assert questions.pending_control_requests_for_session("r-stop") > 0
+    finally:
+        for rid in ("r-stop", "r-work"):
+            registry.drop_session(rid)
+            registry._REQUEST_TO_STOP.pop(rid, None)

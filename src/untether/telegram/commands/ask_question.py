@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from ...commands import CommandBackend, CommandContext, CommandResult
+from ...interactive.registry import request_stopping
 from ...logging import get_logger
 from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 
@@ -226,6 +227,8 @@ class AskQuestionCommand:
         from ...runners.claude import recently_resolved_ask_flow
 
         tap = parse_ask_callback(args_text)
+        if tap.request_id and request_stopping(tap.request_id):
+            return _NO_LONGER_NEEDED_TOAST  # #1850: its run is being cancelled
         # #698: the early answer fires before `handle` runs, so this toast is
         # the only feedback a late tap on an already-answered keyboard gets.
         # Don't tell the user "Selected" for a tap that will do nothing.
@@ -265,6 +268,9 @@ class AskQuestionCommand:
 
         tap = parse_ask_callback(ctx.args_text)
         action, option_idx_str = tap.action, tap.option
+        if tap.request_id and request_stopping(tap.request_id):
+            logger.info("ask_question.run_stopping", request_id=tap.request_id)
+            return None  # the early toast said so
 
         # #715: scope the lookup to the chat the tap came from. The resolver
         # returns the FIRST flow in the registry when unscoped, so with two
