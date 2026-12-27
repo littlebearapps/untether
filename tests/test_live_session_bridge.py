@@ -935,6 +935,9 @@ def test_829_closed_notice_wording() -> None:
     warning = rb._live_closed_notice(True)
     assert warning.startswith("\N{WARNING SIGN}")
     assert "fresh session" in warning and "Partial work" in warning
+    # #1894: /new has left that session.
+    for quarantined in (True, False):
+        assert rb._live_closed_notice(quarantined, "new") == "⏹ Stopped."
 
 
 async def test_router_tracks_last_reply_anchor_for_notices() -> None:

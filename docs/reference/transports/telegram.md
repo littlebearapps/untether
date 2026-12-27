@@ -112,6 +112,8 @@ directive pipeline as typed text.
 Transcription runs off the update loop, so a slow speech-to-text endpoint holds up only
 the chat or topic the voice note came from: later messages there wait their turn, while
 other chats and button taps carry on ([#1285](https://github.com/littlebearapps/untether/issues/1285)).
+`/cancel` and `/new` don't wait either: they act at once and drop the sender's voice notes and
+prompts still in that line, with one 🗑️ notice. A `/cancel` in reply to a card drops none ([#1894](https://github.com/littlebearapps/untether/issues/1894)).
 
 Configuration (under `[transports.telegram]`):
 

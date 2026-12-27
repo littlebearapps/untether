@@ -7912,7 +7912,9 @@ def _wake_cap_notice(cap: Any) -> str:
 
 def _live_closed_notice(quarantined: bool, reason: str | None = None) -> str:
     """#829: the silent follow-up once a close that stopped tasks has ended —
-    whether the next message continues the same session."""
+    whether the next message continues the same session. Never after /new."""
+    if reason == "new":
+        return "\N{BLACK SQUARE FOR STOP} Stopped."
     if quarantined:
         return (
             "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} The session didn't stop "
@@ -10513,6 +10515,8 @@ async def handle_message(
             reason = closing_named_tasks.pop("reason", None)
             if reason is None:
                 return
+            if running_task is not None and running_task.reset.is_set():
+                reason = "new"
             quarantined = payload.get("quarantined") is True
             if reason == "options_changed" and not quarantined:
                 return  # the queued message already resumes the session

@@ -387,7 +387,7 @@ async def test_1872_drop_an_album_still_being_collected(
 async def test_1872_a_voice_note_in_between_does_not_save_the_album(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
-    """The command waits for the transcription; the album's window doesn't."""
+    """The album's window runs on during the transcription."""
 
     async def transcribe(**_: Any) -> None:
         await anyio.sleep(0.5)
@@ -398,7 +398,8 @@ async def test_1872_a_voice_note_in_between_does_not_save_the_album(
         tmp_path, [_part("old", 11, "read this"), voice, _msg(command, 13)]
     )
     assert saved == [] and prompts == []
-    assert len([text for text in sent if "Dropped 1 message" in text]) == 1
+    # One for the album, one for the voice note (#1894).
+    assert len([text for text in sent if "Dropped 1 message" in text]) == 2
     assert not any("nothing running" in text for text in sent)
 
 
@@ -918,3 +919,153 @@ async def test_1872_drop_an_album_waiting_for_listen(
     dropped = [t for t in sent if f"sent just before {command}" in t]
     assert ran == ([] if command else [[11, 12]])
     assert len(dropped) == (1 if command else 0)
+
+
+async def _voice_chat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *steps: Any,
+    listen: str = "all",
+) -> tuple[list[tuple[str, bool]], list[str], list[str]]:
+    """A run is working on "long job"; then *steps*, one after the other. A
+    voice note takes until the end to transcribe; a callable step gets what was
+    stopped so far. (prompt, resumed) of each run, the prompts of the stopped
+    ones and what the bot sent."""
+    transport, release = FakeTransport(), anyio.Event()
+    runs: list[tuple[str, bool]] = []
+    stopped: list[str] = []
+    working = anyio.Event()
+
+    class Runner(MockRunner):
+        async def run(self, prompt, resume):
+            runs.append((prompt.splitlines()[-1], resume is not None))
+            token = resume or ResumeToken(engine="codex", value=f"s{len(runs)}")
+            yield StartedEvent(engine="codex", resume=token, title="t")
+            if "long job" in prompt:
+                working.set()
+                try:
+                    await anyio.sleep_forever()
+                finally:
+                    stopped.append("long job")
+            yield CompletedEvent(engine="codex", ok=True, answer="ok", resume=token)
+
+    async def transcribe(*, msg: Any, **_: Any) -> str:
+        await release.wait()
+        return f"spoken {msg.message_id}"
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    project = ProjectConfig("here", tmp_path, Path(".worktrees"))
+    runner = Runner(events=[], engine="codex", answer="")
+    cfg = _cfg(tmp_path, runner, transport, ProjectsConfig({"here": project}, "here"))
+    cfg.session_mode = "chat"
+    cfg.voice_show_transcription = False
+    if listen == "mentions":
+        prefs = ChatPrefsStore(tmp_path / "telegram_chat_prefs_state.json")
+        await prefs.set_listen_mode(CHAT, "mentions")
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("/codex long job", 10)
+        await working.wait()
+        for step in steps:
+            if callable(step):
+                await anyio.sleep(0.1)
+                step(stopped)
+            else:
+                yield step
+        await anyio.sleep(0.1)
+        release.set()
+
+    with anyio.fail_after(10):
+        await telegram_loop.run_main_loop(cfg, poller)
+    return runs, stopped, [c["message"].text for c in transport.send_calls]
+
+
+def _voice(message_id: int, **changes: Any) -> TelegramIncomingMessage:
+    note = TelegramVoice(f"v{message_id}", None, None, None, {})
+    return replace(_msg("", message_id), voice=note, **changes)
+
+
+def _is_stopped(stopped: list[str]) -> None:
+    assert stopped == ["long job"]
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/new"])
+async def test_1894_the_work_stops_though_a_voice_note_is_being_transcribed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    runs, _, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11),
+        _msg("and typed", 12),
+        _msg(command, 13),
+        _msg("the next one", 14),
+        _is_stopped,  # with the transcription still running
+        _msg("and another", 15),
+    )
+    assert [prompt for prompt, _ in runs[1:]] == ["the next one", "and another"]
+    # /new has cleared the session before the next prompt.
+    assert runs[1][1] is (command == "/cancel")
+    notices = [text for text in sent if "Dropped" in text]
+    assert len(notices) == 1
+    assert f"Dropped 2 messages sent just before {command}" in notices[0]
+    assert not any("nothing running" in text for text in sent)
+
+
+async def test_1894_another_persons_voice_note_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, _, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11, sender_id=999, chat_type="supergroup"),
+        replace(_msg("/cancel", 12), chat_type="supergroup"),
+        _is_stopped,
+    )
+    assert any("spoken 11" in prompt for prompt, _ in runs)
+    assert not any("Dropped" in text for text in sent)
+
+
+async def test_1894_a_cancel_of_one_card_leaves_the_voice_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, stopped, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11),
+        replace(_msg("/cancel", 12), reply_to_message_id=1),  # the run's card
+        _is_stopped,
+    )
+    assert any("spoken 11" in prompt for prompt, _ in runs)
+    assert not any("Dropped" in text for text in sent)
+
+
+async def test_1894_a_setting_sent_before_the_cancel_still_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11),
+        _msg("/verbose on", 12),
+        _msg("/cancel", 13),
+        _is_stopped,
+    )
+    assert any("Dropped 1 message" in text for text in sent)
+    assert any("verbose" in text.lower() for text in sent)
+
+
+async def test_1894_a_voice_note_not_meant_for_the_bot_is_not_mentioned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    group = {"chat_type": "supergroup"}
+    _, _, sent = await _voice_chat(
+        tmp_path,
+        monkeypatch,
+        _voice(11, sender_id=999, **group),
+        _voice(12, **group),
+        replace(_msg("/cancel", 13), **group),
+        _is_stopped,
+        listen="mentions",
+    )
+    assert not any("Dropped" in text for text in sent)
