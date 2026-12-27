@@ -515,6 +515,9 @@ async def test_shown_routing_is_unchanged(
         ("name: demo\ndir: dist", "other"),  # the answer's own line
         ("🏷 dir: mine | gpt\n\nThat was the card.", "other"),  # a quoted card
         ("Set this:\nctx: mine\n\nThen restart.", "other"),  # an old one, quoted
+        ("Set this:\nctx: mine\n✅ Then restart.", "other"),
+        ("Set this:\nctx: mine\n⚠️ Costs 5 dollars", "other"),
+        ("ANSWER\n\n`ctx: mine`\n💰 $0.10 · 2 tn\n⚡ 5h: 12% | 7d: 40%", "mine"),
         ("ANSWER\n\n`ctx: mine`\n🔢 9k in", "mine"),  # an old footer
         ("ANSWER\n\n🏷 dir: mine | gpt", "mine"),  # sent with the line shown
         ("ANSWER\n\n🏷 gpt · workspace\n💰 $0.10", "mine"),  # with no project

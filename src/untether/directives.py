@@ -136,17 +136,23 @@ def has_context_line(text: str) -> bool:
     return any(_context_line_tokens(line) for line in text.splitlines())
 
 
+# What Untether put under an old ``ctx:`` line: cost, usage limits, tokens and
+# the resume line. Any other emoji line is the answer's own.
+_OLD_FOOTER_LINE = re.compile(r"\s*(?:💰 [$\d]|⚡ .*\d%|🔢 \d|(?:🛑|⚠️) 5h\b|\u21a9)")
+
+
 def _footer_index(lines: list[str]) -> int | None:
     """Where one of Untether's messages names its project: its last 🏷 line, or
     without any, its last old-style ``ctx:`` line. None if more of the answer
     follows: then the answer quotes it (#1828, #1870). Every footer line
     Untether adds starts with an emoji."""
-    found = [i for i, line in enumerate(lines) if _is_info_line(line)] or [
-        i for i, line in enumerate(lines) if _context_line_tokens(line)
-    ]
+    found = [i for i, line in enumerate(lines) if _is_info_line(line)]
+    ours: Callable[[str], object] = starts_with_pictograph
+    if not found:
+        found = [i for i, line in enumerate(lines) if _context_line_tokens(line)]
+        ours = _OLD_FOOTER_LINE.match
     if not found or any(
-        below.strip() and not starts_with_pictograph(below)
-        for below in lines[found[-1] + 1 :]
+        below.strip() and not ours(below) for below in lines[found[-1] + 1 :]
     ):
         return None
     return found[-1]
