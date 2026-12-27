@@ -35,7 +35,7 @@ from ..live_sessions import (
     topic_filter,
 )
 from ..logging import get_logger
-from ..markdown import visible_controls
+from ..markdown import is_finished_message, visible_controls
 from ..model import EngineId, ResumeToken
 from ..progress import ProgressTracker
 from ..runners.run_options import EngineRunOptions, claude_tap_waits_for
@@ -5328,6 +5328,11 @@ async def run_main_loop(
                         else None
                     )
                     same_question = False
+                    if ask_request_filter is None and is_finished_message(replied_text):
+                        # #1868: with resume lines hidden nothing says whose
+                        # answer this is, but it asks nothing: a new prompt.
+                        ask_open = []
+                        about = replied_ask = None
                     if (
                         about is not None
                         and about.question is None

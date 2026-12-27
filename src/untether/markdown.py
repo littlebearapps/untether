@@ -162,6 +162,17 @@ def format_header(
     return HEADER_SEP.join(parts)
 
 
+_FINISHED_HEADER_RE = re.compile(
+    r"(?:done|error|cancelled|stopped: time limit) · [\w-]+ · \d"
+)
+
+
+def is_finished_message(text: str | None) -> bool:
+    """*text*, as the chat shows it, is a finished run's message, or a part of
+    one: every part starts with ``format_header``'s line."""
+    return _FINISHED_HEADER_RE.match(text or "") is not None
+
+
 def shorten(text: str, width: int | None) -> str:
     if width is None:
         return text

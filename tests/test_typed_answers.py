@@ -1656,3 +1656,73 @@ async def test_1865_an_aimed_answer_does_not_wait_after_a_refusal(
     )
     assert sum("That's a new question" in t for t in _texts(transport)) == 1
     assert responder.asked == [RID]
+
+
+def _finished(status: str, answer: str = "Saturn", part: int = 0) -> str:
+    """A finished run's message as the chat shows it, with no resume line."""
+    from untether.telegram.bridge import TelegramPresenter
+
+    tracker = ProgressTracker(engine="codex")
+    presenter = TelegramPresenter(message_overflow="split")
+    if status in ("done", "error"):
+        final = presenter.render_final(
+            tracker.snapshot(), elapsed_s=65, status=status, answer=answer
+        )
+    else:
+        final = presenter.render_progress(
+            tracker.snapshot(), elapsed_s=5, label=f"`{status}`"
+        )
+    return [final, *final.extra.get("followups", [])][part].text
+
+
+@pytest.mark.parametrize("other", [False, True], ids=["plain", "after-other"])
+@pytest.mark.parametrize("asked_before", [False, True])
+@pytest.mark.parametrize(
+    "replied",
+    [
+        _finished("done"),
+        _finished("done", "word\n\n" * 1500, part=1),
+        _finished("error"),
+        _finished("cancelled"),
+        _finished("stopped: time limit"),
+    ],
+    ids=["final", "second part", "error", "cancelled", "time limit"],
+)
+async def test_1868_a_reply_to_a_finished_message_is_a_new_prompt(
+    responder: _Responder, replied: str, asked_before: bool, other: bool
+) -> None:
+    """``show_resume_line = false``: Codex's answer is out, Claude is asking."""
+    flow = _ask(responder, "Gem")
+    flow.awaiting_text = other
+    _shown(5, RID, ago=60)
+    if asked_before:  # the finished run's card had a question of its own once
+        _on_card(6, RID2, for_s=90)
+        _close_card(6)
+    runner = _runner()
+
+    def hide(cfg: Any) -> None:
+        cfg.show_resume_line = False
+
+    prompt = _typed("Which planet did I say?", 1, **_reply(6, replied))
+    transport = await _drive(runner, prompt, setup=hide)
+    assert responder.asked == [] and flow.answers == {} and _open(RID)
+    assert not any("Answered" in t for t in _texts(transport))
+    (call,) = runner.calls
+    assert "Which planet did I say?" in call[0]
+
+
+@pytest.mark.parametrize(
+    "replied",
+    [
+        "working · codex · 5s",  # still going, but not known here
+        "done and dusted",
+        "Pick one, please",
+    ],
+)
+async def test_1868_a_reply_to_a_message_that_may_be_the_question_still_answers(
+    responder: _Responder, replied: str
+) -> None:
+    _ask(responder, "Gem")
+    _shown(5, RID, ago=60)
+    await _drive(_runner(), _typed("opal", 1, **_reply(6, replied)))
+    assert responder.asked == [RID]
