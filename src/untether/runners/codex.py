@@ -1063,6 +1063,8 @@ def _run_folder() -> str:
     return str((get_run_base_dir() or Path.cwd()).resolve())
 
 
+# #1882: this run's Codex CLI has a sleep tool to turn off.
+_NO_SLEEP: ContextVar[bool] = ContextVar("codex_no_sleep", default=False)
 # #1866: this run's folder check, from ``run_impl`` to ``new_state``.
 _FOLDER_CHECK: ContextVar[tuple[tuple[Any, ...], str | None] | None] = ContextVar(
     "untether_codex_folder_check", default=None
@@ -1089,8 +1091,6 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         self.codex_cmd = codex_cmd
         self.extra_args = extra_args
         self.session_title = title
-        # #1882: set once the CLI is known to have the feature (``run_impl``).
-        self.no_sleep_args: list[str] = []
 
     def command(self) -> str:
         return self.codex_cmd
@@ -1106,12 +1106,10 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         run_options = get_run_options()
         from . import codex_app_server
 
-        self.no_sleep_args = (
-            ["-c", "features.sleep_tool=false"]
-            if await anyio.to_thread.run_sync(
+        _NO_SLEEP.set(
+            await anyio.to_thread.run_sync(
                 codex_app_server.knows_feature, self.codex_cmd, "sleep_tool"
             )
-            else []
         )
         _FOLDER_CHECK.set(None)
         if resume is not None:
@@ -1173,7 +1171,8 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         run_options = get_run_options()
         # #1882: nobody can answer an exec run, but Codex can ask and then sleep
         # for 12 hours. First, so the user's own ``-c`` wins.
-        args = [*self.no_sleep_args, *self.extra_args]
+        no_sleep = ["-c", "features.sleep_tool=false"] if _NO_SLEEP.get() else []
+        args = [*no_sleep, *self.extra_args]
         if resume is not None and not (run_options and run_options.model):
             # #1747: a resumed thread otherwise keeps its saved model (and
             # reasoning level), such as one cleared with `/model clear`.
@@ -1435,7 +1434,9 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         raw.setdefault("mode", self._permission_mode())
         raw.setdefault("denied", {})
         raw["read_only"] = label
-        if trigger.startswith(WEBHOOK_TRIGGER_PREFIX):
+        if "hint" in raw:
+            pass  # #1882: a question; a looser mode wouldn't answer it
+        elif trigger.startswith(WEBHOOK_TRIGGER_PREFIX):
             raw["hint"] = antigravity_plan.unattended_hint(
                 trigger, permission_mode_source(run_options), engine=ENGINE
             )
@@ -1709,7 +1710,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 )
             ) if state.turn_agent_messages:
                 # Exec prints the question as the message just before this.
-                state.turn_questions.append(state.turn_agent_messages[-1].text)
+                state.turn_questions.append(state.turn_agent_messages[-1].text.strip())
             case codex_schema.ItemCompleted(
                 item=codex_schema.ErrorItem(message=message)
             ):

@@ -30,6 +30,7 @@ from tests.test_codex_plan_mode import _plan_item_frame
 from tests.test_codex_questions import _cards, _closed, _labels, _tap
 from tests.test_telegram_bridge import _388_loop_cfg, _388_msg
 from untether import arrival_mode
+from untether.events import EventFactory
 from untether.interactive import questions, registry
 from untether.interactive.questions import answer_ask_question
 from untether.model import ActionEvent
@@ -395,6 +396,61 @@ async def test_1882_nobody_to_ask_ends_the_wait(
         assert denied["hint"] == gate._QUESTION_HINT
     else:
         assert denied is None
+
+
+@pytest.mark.parametrize("trigger", ["cron:nightly", "webhook:push"])
+@pytest.mark.parametrize("mode", ["plan", "safe"])
+async def test_1882_the_footer_says_what_helps(
+    tmp_path: Path, project: Path, mode: str, trigger: str
+) -> None:
+    """A looser permission mode would not have answered the question."""
+    options = EngineRunOptions(permission_mode=mode, unattended_trigger=trigger)
+    done = _completed(await _drive(_waiting(tmp_path), options=options))
+    assert (done.usage or {})["unattended"]["hint"] == gate._QUESTION_HINT
+
+
+def _asked_state() -> Any:
+    state = gate.AppServerRunState(factory=EventFactory("codex"))
+    state.thread_id, state.turn_id, state.turn_open = THREAD, "turn-2", True
+    state.ask_questions = False
+    return state
+
+
+@pytest.mark.parametrize(("asked_in", "steers"), [("turn-2", 1), ("turn-1", 0)])
+def test_1882_a_question_of_an_earlier_turn_steers_nothing(
+    tmp_path: Path, asked_in: str, steers: int
+) -> None:
+    state = _asked_state()
+    item = _async_item()["params"]["item"]
+    _runner(Fake(tmp_path))._item_rows("completed", item, state=state, turn_id=asked_in)
+    assert len(state.outbox) == steers
+
+
+@pytest.mark.parametrize("change", [None, "turn_open", "turn_id", "steer_closed"])
+async def test_1882_the_steer_is_only_for_the_turn_that_asked(
+    change: str | None,
+) -> None:
+    """It can wait for the writer while the turn ends or a /cancel comes."""
+    state, written = _asked_state(), []
+
+    class Peer:
+        closed_reason = None
+
+        async def submit(self, method: str, params: Any, *, guard: Any) -> None:
+            if change is not None:
+                setattr(
+                    state,
+                    change,
+                    {"turn_id": "turn-3"}.get(change, change != "turn_open"),
+                )
+            if not guard():
+                raise gate.CodexRpcClosed("guard")
+            written.append(method)
+
+    await gate.CodexAppServerRunner._send_nobody_answers(
+        state, Peer(), {"expectedTurnId": "turn-2"}
+    )
+    assert written == ([] if change else ["turn/steer"])
 
 
 async def test_1882_a_refused_steer_is_not_the_runs_error(

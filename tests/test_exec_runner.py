@@ -490,6 +490,19 @@ async def test_1882_exec_never_sleeps_on_a_question(
         ]
 
 
+def test_1882_the_feature_probe_gets_the_filtered_environment(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("SOME_BOT_TOKEN_1882", "x")
+    path = tmp_path / "codex"
+    path.write_text(
+        '#!/bin/sh\n[ -z "$SOME_BOT_TOKEN_1882" ] && echo "sleep_tool stable true"\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    assert _KNOWS_FEATURE(str(path), "sleep_tool") is True
+
+
 @pytest.mark.parametrize("script", ["exit 1", None])
 def test_1882_a_failed_feature_probe_is_asked_again(tmp_path, script) -> None:
     path = tmp_path / "codex"

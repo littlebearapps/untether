@@ -361,7 +361,8 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   with a quiet ❓ note. Codex then carries on with its best judgement. The async tool takes no such
   answer, and the default model can sleep for 12 hours after it, so the runner sends one `turn/steer` (`_nobody_answers`):
   nobody can answer, use your best judgement, say what you assumed, and leave out a step that could do harm that can't be
-  undone ([#1882](https://github.com/littlebearapps/untether/issues/1882)). Same rows as above, and the question stays in the final.
+  undone ([#1882](https://github.com/littlebearapps/untether/issues/1882)). Same rows as above, and the question stays in the final. The steer
+  is dropped if that turn is over or being cancelled by the time it can be written. Sub-agents can't ask (0.180.0).
 - **Exec.** `codex exec` offers the async tool too, in every run, and takes no steer. It gets `-c
   features.sleep_tool=false`, so the turn ends after the question; the runner keeps the question in the final
   (`turn_questions`), and the user's reply resumes the thread. Codex refuses to start on a feature name it doesn't know,
