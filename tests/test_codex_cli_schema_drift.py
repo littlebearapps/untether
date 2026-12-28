@@ -31,7 +31,7 @@ from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.schemas.codex import CODEX_USAGE_FIELDS
 
 # Last CLI these probes were re-derived against.
-PROBED_CLI_VERSION = "0.179.0"
+PROBED_CLI_VERSION = "0.180.0"
 
 pytestmark = pytest.mark.skipif(
     shutil.which("codex") is None, reason="codex CLI not installed"
@@ -197,6 +197,15 @@ _209_ROOT_REJECTED = (
     "--trust",
     "--subagents",
     "--no-subagents",
+    # 0.180.0 (#1905)
+    "--approvals-reviewer",
+    "--effort",
+    "--no-read-memories",
+    "--read-memories",
+    "--reasoning-summary",
+    "--service-tier",
+    "--verbosity",
+    "--web-search",
 )
 
 # Every long flag in `codex --help` plus `codex exec --help` on 0.169.0, classified
@@ -246,6 +255,16 @@ CODEX_FLAGS_CLASSIFIED_0_169_0: dict[str, str] = {
     # turn's sandbox and approval policy. Exec-only and fresh-prompt-only (#1695).
     "--subagents": "managed",
     "--no-subagents": "managed",
+    # 0.180.0: exec-only, so in extra_args Codex refuses each one (rc 2, see
+    # _209_ROOT_REJECTED); a clearer refusal can come with #851 (#1905).
+    "--approvals-reviewer": "d16",
+    "--effort": "d16",
+    "--no-read-memories": "d16",
+    "--read-memories": "d16",
+    "--reasoning-summary": "d16",
+    "--service-tier": "d16",
+    "--verbosity": "d16",
+    "--web-search": "d16",
     "--no-alt-screen": "root-only",
     "--no-daemon": "root-only",
 }

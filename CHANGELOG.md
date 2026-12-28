@@ -4,6 +4,7 @@
 
 ### changes
 
+- **chore(codex):** reviewed the eight new command-line flags of codex-cli 0.180.0; nothing changes in how Untether runs Codex [#1905](https://github.com/littlebearapps/untether/issues/1905)
 - **chore(antigravity):** reviewed agy 1.6.3 and 1.6.4; the tested version is now 1.6.4 [#1769](https://github.com/littlebearapps/untether/issues/1769)
 - **feat(telegram):** you can now hide the 🏷 info line (project, branch, model and permission mode) under Untether's messages, on every engine: set `[footer] show_info_line = false`, or turn off 🏷 Info line in `/config` for one chat and engine. It stays on by default, and the resume line and warnings always show. With it off, a reply can't read the project or branch from an old message: it goes back to that session's project if the message shows a resume line and Untether hasn't restarted since, and otherwise runs in the chat's or topic's own project. Thanks to [@kronk307](https://github.com/kronk307) for the suggestion [#243](https://github.com/littlebearapps/untether/issues/243)
 - **feat(opencode):** in a chat on OpenCode, `/config` → ⚙️ Engine & model now has **Choose model**: pick a provider, then a model, from the list OpenCode itself gives for that project (`opencode models`). ↻ Refresh asks again, for example after you add a provider. A button from an old list changes nothing and says so, and `/model set` works as before. Thanks to [@downwind7clawd-ctrl](https://github.com/downwind7clawd-ctrl) for the suggestion [#512](https://github.com/littlebearapps/untether/issues/512)
