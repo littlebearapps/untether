@@ -2500,8 +2500,7 @@ async def _page_ask_questions(ctx: CommandContext, action: str | None = None) ->
         *(
             [
                 "Codex asks mostly in Plan mode (<code>/planmode on</code>). With"
-                " this off it can still ask, without a card, and wait for hours:"
-                " /cancel ends the run."
+                " this off you get no card: it goes on and says what it assumed."
             ]
             if codex
             else []
