@@ -594,11 +594,13 @@ def test_agy_argv_uses_print_timeout_for_a_trigger_limit() -> None:
         # #1890: a command of the turn still ran (agy 1.6.4).
         'AGY_ERROR: {"status": "DEADLINE_EXCEEDED", "reason": "r",'
         ' "short_error": "s", "retryable": false}',
+        "unrelated diagnostic",
     ],
-    ids=["print-timeout", "deadline"],
+    ids=["print-timeout", "deadline", "unrelated"],
 )
+@pytest.mark.parametrize("late", [False, True], ids=["before-result", "after-result"])
 async def test_agy_print_timeout_success_is_a_time_limit_stop(
-    line: str, limit: int | None, tmp_path, monkeypatch
+    line: str, limit: int | None, late: bool, tmp_path, monkeypatch
 ) -> None:
     from tests import test_antigravity_errors as agy_tests
     from untether.runners import antigravity as agy
@@ -606,12 +608,16 @@ async def test_agy_print_timeout_success_is_a_time_limit_stop(
 
     monkeypatch.setattr(agy, "_probe_agy_version", agy._run_agy_version)
     monkeypatch.setenv("UNTETHER_FAKE_AGY_TIME_SCALE", "1")
+    result = agy_tests._result("SUCCESS", response="Partial")
     agy_tests._script(
         tmp_path,
         monkeypatch,
-        f"err:{line}\nsleep:0.3\n"
         f"out:{agy_tests._INIT}\n"
-        f"out:{agy_tests._result('SUCCESS', response='Partial')}\n",
+        + (
+            f"out:{result}\nsleep:0.01\nerr:{line}\n"
+            if late
+            else f"err:{line}\nsleep:0.3\nout:{result}\n"
+        ),
     )
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -621,7 +627,7 @@ async def test_agy_print_timeout_success_is_a_time_limit_stop(
             done = agy_tests._done(await agy_tests._run())
     finally:
         reset_run_base_dir(token)
-    if limit is None:
+    if limit is None or line == "unrelated diagnostic":
         assert done.ok is True  # not our limit: unchanged
         return
     assert done.ok is False

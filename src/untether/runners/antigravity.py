@@ -1587,6 +1587,7 @@ class AntigravityStreamState:
     # P19) and the one-shot stderr notices already logged.
     agy_error: dict[str, Any] | None = None
     stderr_flags: set[str] = field(default_factory=set)
+    stderr_drained: anyio.Event = field(default_factory=anyio.Event)
     result_seen: bool = False
     # #981 Plan first: ``TargetFile`` of every finished write in a plan run
     # (the plan is the one inside ``brain/<conversation id>/``), and the
@@ -1974,6 +1975,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                             # message respawns and runs every check again.
                             await self.close_warm(state, "config_changed")
                     state = warm["state"]
+                    if isinstance(evt, CompletedEvent) and evt.ok and state is not None:
+                        evt = await self._check_trigger_timeout(evt, state)
                     if turn_end and state is not None and not agy_live.stopping(state):
                         # An error end was reported; nothing was cancelled.
                         state.unanswered = False
@@ -3469,6 +3472,46 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             state.agy_pid = pid
 
     # -- stderr (phase 03, D27) ---------------------------------------------
+
+    async def _drain_stderr_hooked(
+        self,
+        proc: Any,
+        state: AntigravityStreamState,
+        logger: Any,
+        tag: str,
+        capture: list[str],
+    ) -> None:
+        await JsonlSubprocessRunner._drain_stderr_hooked(
+            self, proc, state, logger, tag, capture
+        )
+        state.stderr_drained.set()
+
+    @staticmethod
+    async def _check_trigger_timeout(
+        evt: CompletedEvent, state: AntigravityStreamState
+    ) -> CompletedEvent:
+        options = get_run_options()
+        if options is None or options.max_elapsed_s is None:
+            return evt
+        # #1927: agy reports SUCCESS with a partial answer. Its timeout
+        # diagnostic can arrive on stderr just after the stdout result.
+        timeouts = {PRINT_TIMEOUT_FLAG, DEADLINE_STATUS}
+        if state.stderr_flags.isdisjoint(timeouts):
+            # A child can hold the pipe open after agy exits (#502).
+            with anyio.move_on_after(0.1):
+                await state.stderr_drained.wait()
+            if state.stderr_flags.isdisjoint(timeouts):
+                return evt
+        return replace(
+            evt,
+            ok=False,
+            error=PRINT_TIMEOUT_TEXT,
+            usage={
+                **(evt.usage or {}),
+                "limit": "max_elapsed",
+                ERROR_EXPLAINED_KEY: True,
+            },
+        )
 
     def on_stderr_line(self, line: str, *, state: Any, proc: Any) -> None:
         """Kill agy on the stderr lines that announce a headless hang
@@ -5082,25 +5125,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
         usage = _with_retired_cards(usage, state)
         factory = state.factory
-        run_options = get_run_options()
-        if (
-            status == "SUCCESS"
-            and state.stderr_flags & {PRINT_TIMEOUT_FLAG, DEADLINE_STATUS}
-            and run_options is not None
-            and run_options.max_elapsed_s is not None
-        ):
-            # #1125: agy hit the trigger's `--print-timeout` and reports
-            # SUCCESS with a partial answer (REVIEW m2): a time-limit stop.
-            # Read only if agy wrote the stderr line before its result.
-            out.append(
-                factory.completed_error(
-                    error=PRINT_TIMEOUT_TEXT,
-                    answer=answer,
-                    resume=resume_token,
-                    usage={**usage, "limit": "max_elapsed", ERROR_EXPLAINED_KEY: True},
-                )
-            )
-        elif status == "SUCCESS":
+        if status == "SUCCESS":
             out.append(
                 factory.completed_ok(answer=answer, resume=resume_token, usage=usage)
             )

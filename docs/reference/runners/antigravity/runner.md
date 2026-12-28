@@ -117,8 +117,10 @@ agy --input-format stream-json --output-format stream-json --print-timeout 0 [--
 - `--print-timeout 0` is agy's default (no limit) made explicit. If agy ever hits a print timeout it reports
   success with a partial answer, so Untether logs `antigravity.print_timeout` when it sees that line. A cron or
   webhook with `max_elapsed_s` passes `--print-timeout=<n>s` instead
-  ([#1125](https://github.com/littlebearapps/untether/issues/1125)); when that run's result arrives after the
-  timeout line, Untether reports it as an error ("Stopped at this trigger's time limit …", with the next step and no "send again" fallback, partial answer kept, journal
+  ([#1125](https://github.com/littlebearapps/untether/issues/1125)). Before accepting success, Untether waits up to
+  100 ms for stderr to finish so a timeout line just after the result also counts
+  ([#1927](https://github.com/littlebearapps/untether/issues/1927)). Untether reports the timeout as an error
+  ("Stopped at this trigger's time limit …", with the next step and no "send again" fallback, partial answer kept, journal
   `max_elapsed`) rather than as an answer.
 - The last arguments are the permission mode: `--mode=accept-edits --agent=untether-workspace` for Workspace,
   `--mode=plan --agent=untether-workspace` for Plan first, and `--dangerously-skip-permissions` only in Full access
@@ -994,7 +996,7 @@ Other lines Untether notes without stopping the run:
 | `AGY_ERROR: {json}` | Parsed defensively (16 KiB limit; the key names are undocumented). If agy exits 3 with no result: `agy reported a model/agent error (<status>, retryable=<true/false/unknown>; …)`. A result that arrived first still wins |
 | contains `flags provided but not defined` (exit 2) | agy rejected a flag: `antigravity.argv.rejected` is logged and the reply carries the version-mismatch hint |
 | starts with `warning: unrecognized --mode value` | Logged once as `antigravity.mode.rejected` |
-| starts with `[agy] print timeout after` | Logged once as `antigravity.print_timeout`. With a `max_elapsed_s`, a `SUCCESS` after it is a time-limit stop; so is one after `AGY_ERROR` with status `DEADLINE_EXCEEDED`, which is all agy 1.6.4 writes when its turn has ended and a command still runs ([#1890](https://github.com/littlebearapps/untether/issues/1890)) |
+| starts with `[agy] print timeout after` | Logged once as `antigravity.print_timeout`. With `max_elapsed_s` set, this line before or just after `SUCCESS` means a time-limit stop. So does `AGY_ERROR` with status `DEADLINE_EXCEEDED`, which is all agy 1.6.4 writes when its turn has ended and a command still runs ([#1890](https://github.com/littlebearapps/untether/issues/1890)) |
 | starts with `jetski: no output produced`, `warning: ignoring unsupported stream input` | Noted at debug level |
 
 Result statuses: `SUCCESS` is the answer; `ERROR` with `interrupted` is `Antigravity was interrupted — the
