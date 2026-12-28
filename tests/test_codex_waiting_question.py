@@ -368,6 +368,43 @@ async def test_nobody_to_ask_gets_no_card(
     assert _TITLE in _completed(events).answer
 
 
+@pytest.mark.parametrize(
+    ("options", "row"),
+    [
+        (
+            EngineRunOptions(unattended_trigger="cron:nightly"),
+            "codex.unattended_deny",
+        ),
+        (EngineRunOptions(ask_questions=False), "codex.question_off"),
+    ],
+)
+async def test_1882_nobody_to_ask_ends_the_wait(
+    tmp_path: Path, project: Path, options: EngineRunOptions, row: str
+) -> None:
+    """The turn is held until a steer comes: it used to wait for 12 hours."""
+    fake = _waiting(tmp_path)
+    events = await _drive(fake, options=options)
+    assert _steers(fake) == [gate._NOBODY_ANSWERS]
+    # One quiet row, no card, and no "steer received" for a text nobody sent.
+    assert [e.action.id for e in events if isinstance(e, ActionEvent)] == [row]
+    done = _completed(events)
+    assert done.ok and _TITLE in done.answer and "done steered" in done.answer
+    denied = (done.usage or {}).get("unattended")
+    if options.unattended_trigger:
+        assert denied["denied"] == {"question": 1}
+        assert denied["hint"] == gate._QUESTION_HINT
+    else:
+        assert denied is None
+
+
+async def test_1882_a_refused_steer_is_not_the_runs_error(
+    tmp_path: Path, project: Path
+) -> None:
+    fake = _waiting(tmp_path, steer_error="no active turn to steer")
+    events = await _drive(fake, options=EngineRunOptions(ask_questions=False))
+    assert _completed(events).ok
+
+
 # --- through the main loop, Follow-up on Queue -------------------------------------
 
 

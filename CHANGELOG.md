@@ -12,6 +12,7 @@
 
 ### fixes
 
+- **fix(codex):** a run no longer waits up to 12 hours for an answer that nobody can give. In cron and webhook runs, and with **Questions** off, Codex on app-server is told to carry on with its best judgement and to say what it assumed. On the exec transport, which can't take an answer while it works, a run now ends with the question as its answer, so you can reply to it [#1882](https://github.com/littlebearapps/untether/issues/1882)
 - **fix(telegram):** a prompt sent right after `/compact` is no longer merged into it and lost. `/compact` runs on its own, also behind `/<engine>` or `/<project>`, on every engine [#1895](https://github.com/littlebearapps/untether/issues/1895)
 - **fix(telegram):** `/cancel` and `/new` stop the running work at once, also while a voice note is still being transcribed. They waited for it, which could take minutes. Your voice note and anything you sent after it are dropped, and you're told; other people's stay [#1894](https://github.com/littlebearapps/untether/issues/1894)
 - **fix(questions):** a message sent right after `/cancel` or `/new` is a new prompt. While a question was open it was taken as the answer to the run being stopped, and lost. Buttons of that run do nothing from then on either (all engines) [#1850](https://github.com/littlebearapps/untether/issues/1850)

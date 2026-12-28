@@ -1014,6 +1014,8 @@ class CodexRunState:
     note_seq: int = 0
     final_answer: str | None = None
     turn_agent_messages: list[_AgentMessageSummary] = field(default_factory=list)
+    # #1882: the questions among them; what Codex says next must not hide one.
+    turn_questions: list[str] = field(default_factory=list)
     turn_index: int = 0
     # #987: Codex emits each config warning twice (two item ids, one message).
     seen_warnings: set[str] = field(default_factory=set)
@@ -1087,6 +1089,8 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         self.codex_cmd = codex_cmd
         self.extra_args = extra_args
         self.session_title = title
+        # #1882: set once the CLI is known to have the feature (``run_impl``).
+        self.no_sleep_args: list[str] = []
 
     def command(self) -> str:
         return self.codex_cmd
@@ -1100,6 +1104,15 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             yield refusal
             return
         run_options = get_run_options()
+        from . import codex_app_server
+
+        self.no_sleep_args = (
+            ["-c", "features.sleep_tool=false"]
+            if await anyio.to_thread.run_sync(
+                codex_app_server.knows_feature, self.codex_cmd, "sleep_tool"
+            )
+            else []
+        )
         _FOLDER_CHECK.set(None)
         if resume is not None:
             blocked = None
@@ -1158,7 +1171,9 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state: Any,
     ) -> list[str]:
         run_options = get_run_options()
-        args = [*self.extra_args]
+        # #1882: nobody can answer an exec run, but Codex can ask and then sleep
+        # for 12 hours. First, so the user's own ``-c`` wins.
+        args = [*self.no_sleep_args, *self.extra_args]
         if resume is not None and not (run_options and run_options.model):
             # #1747: a resumed thread otherwise keeps its saved model (and
             # reasoning level), such as one cleared with `/model clear`.
@@ -1531,6 +1546,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 state.live_mode = state.turn_open = True
                 state.final_answer = None
                 state.turn_agent_messages.clear()
+                state.turn_questions.clear()
                 turn = state.completed_turns + 1
                 logger.info("codex.exec.goal_turn_started", turn=turn)
                 return [state.factory.turn_started(turn=turn)]
@@ -1652,6 +1668,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 state.turn_index += 1
                 state.final_answer = None
                 state.turn_agent_messages.clear()
+                state.turn_questions.clear()
                 return [
                     factory.action_started(
                         action_id=action_id,
@@ -1679,9 +1696,20 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 )
                 selected = _select_final_answer(state.turn_agent_messages)
                 if selected is not None:
+                    for question in reversed(state.turn_questions):
+                        if question not in selected:
+                            selected = f"{question}\n\n{selected}"
                     state.final_answer = selected
                 if len(state.turn_agent_messages) > 1:
                     logger.debug("codex.multiple_agent_messages")
+            case codex_schema.ItemCompleted(
+                item=codex_schema.UnknownItem(
+                    item_type="tool_call",
+                    payload={"tool": "request_user_input_async"},
+                )
+            ) if state.turn_agent_messages:
+                # Exec prints the question as the message just before this.
+                state.turn_questions.append(state.turn_agent_messages[-1].text)
             case codex_schema.ItemCompleted(
                 item=codex_schema.ErrorItem(message=message)
             ):

@@ -58,7 +58,7 @@ changes and extra permissions; Auto-review lets Codex's own reviewer decide. Unt
 Full auto, Ask me and Auto-review run read-only in a project Codex doesn't list as trusted in `~/.codex/config.toml`,
 with a ⚠️ row saying why. Cron and webhook runs never ask. Detail: [Codex runner](codex/runner.md#approvals-and-tiers-963-421).
 ⁴ Codex asks questions mostly in Plan mode, each with option buttons and "Other (type reply)". `/config` →
-**Questions** turns the buttons off, but Codex can still ask and wait ([#1882](https://github.com/littlebearapps/untether/issues/1882)): `/cancel`, or `max_elapsed_s` on a scheduled run, ends it.
+**Questions** turns the buttons off: Codex then carries on with its best judgement, as in cron and webhook runs ([#1882](https://github.com/littlebearapps/untether/issues/1882)).
 ⁵ For OAuth subscriptions in headless mode, Pi needs `provider = "openai-codex"` in `[pi]`.
 ⁶ `opencode run` auto-rejects any tool your OpenCode permission rules set to `ask` (it never auto-approves) and denies OpenCode's question and plan tools. Set rules to `allow` for tools you want run unattended.
 ⁷ OpenCode compacts long sessions itself, but `opencode run` doesn't report it, so Untether can't show it.

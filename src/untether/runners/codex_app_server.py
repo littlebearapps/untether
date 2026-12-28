@@ -343,6 +343,32 @@ def codex_app_server_support(cmd: str) -> AppServerSupport:
     return support
 
 
+_FEATURE_CACHE: dict[tuple[str, float], frozenset[str]] = {}
+
+
+def knows_feature(cmd: str, name: str) -> bool:
+    """#1882: does this Codex CLI list feature *name*? It refuses to start on
+    ``-c features.<name>`` when it doesn't. Cached per (binary path, mtime);
+    a probe that failed is not. Blocking: call it off the event loop."""
+    path = shutil.which(cmd)
+    if path is None:
+        return False
+    try:
+        real = os.path.realpath(path)
+        key = (real, os.stat(real).st_mtime)
+        if key not in _FEATURE_CACHE:
+            proc = _run([path, "features", "list"], tempfile.gettempdir())
+            if proc.returncode != 0:
+                raise subprocess.CalledProcessError(proc.returncode, path)
+            _FEATURE_CACHE[key] = frozenset(
+                line.split()[0] for line in proc.stdout.splitlines() if line.strip()
+            )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        logger.warning("codex.features_probe_failed", error=type(exc).__name__)
+        return False
+    return name in _FEATURE_CACHE[key]
+
+
 def unsupported_message(support: AppServerSupport) -> str:
     version = support.version or "unknown version"
     detail = "; ".join(support.problems[:3])
@@ -426,6 +452,14 @@ _UNTRUSTED_CONFIG_WARNING_PREFIX = (
 )
 # Before the run has a thread nobody can be shown a card (never seen: Codex
 # asks only mid-turn), so the peer's fail-closed decline stands.
+# #1882: steered in when Codex asks and nobody can answer.
+_NOBODY_ANSWERS = (
+    "Nobody can answer questions in this run, so don't wait for a reply. Carry on"
+    " with your best judgement, and say in your final answer what you asked and what"
+    " you assumed. If a wrong guess could do harm that can't be undone, leave that"
+    " step out and say so."
+)
+_QUESTION_HINT = "put the answer in this trigger's prompt, so Codex needn't ask"
 _APPROVAL_DECLINED_NOTE = (
     f"{_WARNING} Codex asked for approval before the run started; declined"
 )
@@ -1671,17 +1705,7 @@ class CodexAppServerRunner(CodexRunner):
                 self._unattended_decline(state, method)
                 return None
         if method == approvals.USER_INPUT and state.ask_questions is False:
-            logger.info("codex.app_server.question.ask_off")
-            state.pending_rows.append(
-                state.factory.action_completed(
-                    action_id="codex.question_off",
-                    kind="note",
-                    title="❓ Codex asked a question; Ask mode is off, so it"
-                    " carries on with its best judgement",
-                    ok=True,
-                    level="info",
-                )
-            )
+            self._ask_off_note(state)
             return None
         state.server_requests += 1
         title = (
@@ -1702,6 +1726,20 @@ class CodexAppServerRunner(CodexRunner):
         return None
 
     # --- #963 approval cards ---------------------------------------------------
+
+    @staticmethod
+    def _ask_off_note(state: AppServerRunState) -> None:
+        logger.info("codex.app_server.question.ask_off")
+        state.pending_rows.append(
+            state.factory.action_completed(
+                action_id="codex.question_off",
+                kind="note",
+                title="❓ Codex asked a question; Ask mode is off, so it"
+                " carries on with its best judgement",
+                ok=True,
+                level="info",
+            )
+        )
 
     def _unattended_decline(self, state: AppServerRunState, method: str) -> None:
         """A request in a cron/webhook run (none expected under ``never``):
@@ -1850,13 +1888,38 @@ class CodexAppServerRunner(CodexRunner):
     ) -> list[UntetherEvent]:
         """#1850: Codex can wait for the answer inside the turn, so the question
         gets its card now. Nobody to ask (cron/webhook, Ask mode off): the
-        final has the text, as before."""
+        final has the text, and Codex is told not to wait (#1882)."""
         cards, questions = state.cards, approvals.async_questions(item)
-        if cards is None or state.ask_questions is False or not questions:
+        if cards is None or state.ask_questions is False:
+            self._nobody_answers(state)
+            return []
+        if not questions:
             return []
         ids = {q["question"]: q["question"] for q in questions}
         method = approvals.ASYNC_QUESTION
         return [self._ask_card(state, cards, item.id, method, questions, ids)]
+
+    def _nobody_answers(self, state: AppServerRunState) -> None:
+        """#1882: the async tool takes no empty answer, and Codex can sleep for
+        12 hours waiting for one: only a steer wakes it. Not in
+        ``steer_texts``, so its echo makes no row."""
+        if state.unattended is not None:
+            self._unattended_decline(state, approvals.USER_INPUT)
+            state.plan_hint = state.plan_hint or _QUESTION_HINT
+        else:
+            self._ask_off_note(state)
+        state.outbox.append(
+            (
+                "request",
+                "turn/steer",
+                {
+                    "threadId": state.thread_id,
+                    "expectedTurnId": state.turn_id,
+                    "input": [{"type": "text", "text": _NOBODY_ANSWERS}],
+                    "clientUserMessageId": str(uuid.uuid4()),
+                },
+            )
+        )
 
     @staticmethod
     def _ask_card(
@@ -2576,6 +2639,8 @@ class CodexAppServerRunner(CodexRunner):
     def _on_steer_response(msg: Response, state: AppServerRunState) -> None:
         wait = state.steer_waits.pop(msg.id, None)  # type: ignore[arg-type]
         if wait is None:
+            if msg.error is not None:  # e.g. #1882's, when the turn just ended
+                logger.info("codex.app_server.steer_refused", reason=msg.error.message)
             return
         if msg.error is not None:
             wait.error = msg.error.message
