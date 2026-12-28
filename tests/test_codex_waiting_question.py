@@ -417,13 +417,13 @@ def _asked_state() -> Any:
 
 
 @pytest.mark.parametrize(("asked_in", "steers"), [("turn-2", 1), ("turn-1", 0)])
-def test_1882_a_question_of_an_earlier_turn_steers_nothing(
+def test_1882_a_question_of_an_earlier_turn_is_not_this_ones(
     tmp_path: Path, asked_in: str, steers: int
 ) -> None:
     state = _asked_state()
     item = _async_item()["params"]["item"]
     _runner(Fake(tmp_path))._item_rows("completed", item, state=state, turn_id=asked_in)
-    assert len(state.outbox) == steers
+    assert len(state.outbox) == len(state.async_questions) == steers
 
 
 @pytest.mark.parametrize("change", [None, "turn_open", "turn_id", "steer_closed"])
@@ -451,6 +451,19 @@ async def test_1882_the_steer_is_only_for_the_turn_that_asked(
         state, Peer(), {"expectedTurnId": "turn-2"}
     )
     assert written == ([] if change else ["turn/steer"])
+
+
+async def test_1882_a_broken_pipe_still_ends_the_run() -> None:
+    class Peer:
+        closed_reason = None  # as codex_rpc leaves it for a failed write
+
+        async def submit(self, *_: Any, **__: Any) -> None:
+            raise gate.CodexRpcClosed("BrokenResourceError")
+
+    with pytest.raises(gate.CodexRpcClosed):
+        await gate.CodexAppServerRunner._send_nobody_answers(
+            _asked_state(), Peer(), {"expectedTurnId": "turn-2"}
+        )
 
 
 async def test_1882_a_refused_steer_is_not_the_runs_error(

@@ -1897,15 +1897,13 @@ class CodexAppServerRunner(CodexRunner):
         self,
         item: cas.AgentMessageItem,
         state: AppServerRunState,
-        turn_id: str | None,
     ) -> list[UntetherEvent]:
         """#1850: Codex can wait for the answer inside the turn, so the question
         gets its card now. Nobody to ask (cron/webhook, Ask mode off): the
         final has the text, and Codex is told not to wait (#1882)."""
         cards, questions = state.cards, approvals.async_questions(item)
         if cards is None or state.ask_questions is False:
-            if not turn_id or turn_id == state.turn_id:  # else that turn is over
-                self._nobody_answers(state)
+            self._nobody_answers(state)
             return []
         if not questions:
             return []
@@ -1951,8 +1949,8 @@ class CodexAppServerRunner(CodexRunner):
 
         try:
             await peer.submit("turn/steer", params, guard=still_open)
-        except CodexRpcClosed:
-            if peer.closed_reason is not None:
+        except CodexRpcClosed as exc:
+            if exc.args != ("guard",):  # a broken pipe ends the run
                 raise
             logger.info("codex.app_server.steer_unsent", reason="turn_over")
 
@@ -2220,10 +2218,14 @@ class CodexAppServerRunner(CodexRunner):
             if item.delivery == "async" and item.questions:
                 if any(q.id == item.id for q in state.async_questions):
                     return []
+                if turn_id and turn_id != state.turn_id:
+                    # That turn's answer is out: it's no question of this one.
+                    logger.warning("codex.app_server.question_too_late")
+                    return []
                 # #1688: a later final_answer must not hide the question
                 # (``_answer`` keeps it; ``_plan_outcome`` adds its card).
                 state.async_questions.append(item)
-                return self._async_question_rows(item, state, turn_id)
+                return self._async_question_rows(item, state)
             state.turn_agent_messages.append(
                 _AgentMessageSummary(text=item.text, phase=item.phase)
             )
