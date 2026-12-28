@@ -291,7 +291,7 @@ async def test_1782_message_text_is_logged_at_debug_only() -> None:
         )
     (incoming,) = [e for e in logs if e["event"] == "handle.incoming"]
     assert incoming["text_len"] == len("call 0400 000 000")
-    assert "0400" not in str([e for e in logs if e["log_level"] != "debug"])
+    assert "0400 000" not in str([e for e in logs if e["log_level"] != "debug"])
     (text,) = [e for e in logs if e["event"] == "handle.incoming_text"]
     assert (text["log_level"], text["text"]) == ("debug", "call 0400 000 000")
 

@@ -177,9 +177,14 @@ Plan mode, but recent versions can ask in any mode and then wait. Your answer go
 if follow-ups are set to queue ([#1850](https://github.com/littlebearapps/untether/issues/1850)). If Codex doesn't wait, the
 question is in its answer, and yours is the next message. Only the first four options get a button; the card says how
 many more there are, and you can type one of those ([#1712](https://github.com/littlebearapps/untether/issues/1712)). A question Codex marks as secret is never echoed, logged or
-shown on the progress message. To stop the buttons, turn off `/config` → **Questions**. Codex
-can still ask then, and the default model may wait for hours for an answer ([#1882](https://github.com/littlebearapps/untether/issues/1882)):
-`/cancel` ends the run, and `max_elapsed_s` limits a scheduled one.
+shown on the progress message. To stop the buttons, turn off `/config` → **Questions**. If Codex
+asks anyway, or asks in a cron or webhook run, it's told that nobody can answer: it carries on with its best judgement
+and says in its answer what it asked and assumed ([#1882](https://github.com/littlebearapps/untether/issues/1882)).
+
+On the exec transport, Codex can't be answered while it works. A run that has a question ends with it, and your reply is
+the next message. Untether turns off Codex's `sleep_tool` feature for that. If you turn it back on in `extra_args`, or your
+Codex version can't say whether it has it, a run can still wait: `/cancel` ends it, and `max_elapsed_s` limits a scheduled
+one.
 
 ## Steer and live sessions
 

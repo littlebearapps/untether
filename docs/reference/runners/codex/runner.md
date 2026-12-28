@@ -358,9 +358,16 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   logged or shown on a row (`❓ answered (hidden)`), and leaves Untether's stores once sent. The user's own message
   stays in the chat.
 - **No one to ask.** Cron and webhook runs answer `{answers: {}}` with the #835 🔒 row; Ask mode off answers the same
-  with a quiet ❓ note. Codex then carries on with its best judgement. That holds for the blocking tool only: after an async
-  question the default model can sleep for 12 hours with nobody to answer it ([#1882](https://github.com/littlebearapps/untether/issues/1882)). `/cancel` ends the
-  run, or `max_elapsed_s` on a trigger.
+  with a quiet ❓ note. Codex then carries on with its best judgement. The async tool takes no such
+  answer, and the default model can sleep for 12 hours after it, so the runner sends one `turn/steer` (`_nobody_answers`):
+  nobody can answer, use your best judgement, say what you assumed, and leave out a step that could do harm that can't be
+  undone ([#1882](https://github.com/littlebearapps/untether/issues/1882)). Same rows as above, and the question stays in the final. The steer
+  is dropped if that turn is over or being cancelled by the time it can be written. Sub-agents can't ask (0.180.0).
+- **Exec.** `codex exec` offers the async tool too, in every run, and takes no steer. It gets `-c
+  features.sleep_tool=false`, so the turn ends after the question; the runner keeps the question in the final
+  (`turn_questions`), and the user's reply resumes the thread. Codex refuses to start on a feature name it doesn't know,
+  so the flag is only passed when `codex features list` names it (`knows_feature`, cached per binary). It comes before
+  `extra_args`, so the user's own `-c` wins ([#1882](https://github.com/littlebearapps/untether/issues/1882)).
 - **Unattended plan runs.** A cron or webhook run in `plan` posts the plan as its final with no card and a 🔒 footer
   (`permission.unattended_deny reason=plan_mode`) whose hint names `permission_mode = "auto"`.
 - **Not built.** A fresh-thread "clear context and implement" (`thread/prepareApprovedPlan`, DEC-17),
@@ -433,4 +440,5 @@ What the Codex runner builds itself, and why (native-first rule, step 4). Checke
 | Async question card ([#1688](https://github.com/littlebearapps/untether/issues/1688)) | native + rendering | 0.179.0, 2026-12-21 | `request_user_input_async` arrives as the stable `agentMessage.delivery`/`questions` fields; the answer is a plain next user message, as the tool's contract says (Codex has no answer request for it). The option buttons and their store (reusing the plan card's) are Untether's surface. Not built: buttons for several questions or free-text questions (typed reply). No native opt-out exists that keeps the blocking tool (openai/codex#43821) |
 | Answer to an async question while the turn runs ([#1850](https://github.com/littlebearapps/untether/issues/1850)) | native `turn/steer`, shared ask keyboard | 0.179.0, 2026-12-27 (schema, tool text) | No reply channel exists that beats a steer: `AsyncUserInputQuestion` is `{title, options}` with no id to answer to, no server request comes, and the only client methods for a running turn are `turn/steer` and `turn/interrupt`. `expectedTurnId` makes Codex refuse an answer for another turn. Codex doesn't say whether it waits, so every question is shown at once. Not covered: `send_message_to_user_async`, its sibling tool for a plain message, which still shows only with the final |
 | `isSecret` never echoed ([#965](https://github.com/littlebearapps/untether/issues/965), D5) | custom (policy) | 0.171.0, 2026-11-28 | Codex flags the question, but the answer passes through Telegram and Untether. Untether never repeats, logs or shows it and drops it once sent; the user's own message isn't deleted |
-| Empty answers for unattended runs and Ask mode off ([#965](https://github.com/littlebearapps/untether/issues/965)) | native fallback | 0.171.0, 2026-11-28 | `{answers: {}}` is a valid `ToolRequestUserInputResponse`, and Codex's Plan template has the model carry on with its best judgement when a question comes back unanswered. Not for the async tool, which takes no such answer ([#1882](https://github.com/littlebearapps/untether/issues/1882)). It replaces the old `-32601` refusal |
+| Empty answers for unattended runs and Ask mode off ([#965](https://github.com/littlebearapps/untether/issues/965)) | native fallback | 0.171.0, 2026-11-28 | `{answers: {}}` is a valid `ToolRequestUserInputResponse`, and Codex's Plan template has the model carry on with its best judgement when a question comes back unanswered. Not for the async tool, which takes no such answer: see the next row. It replaces the old `-32601` refusal |
+| No waiting on an async question nobody can answer ([#1882](https://github.com/littlebearapps/untether/issues/1882)) | native `turn/steer` (app-server), native `sleep_tool` feature flag (exec); custom text | 0.180.0, 2026-12-28 | Codex has no setting that turns off `request_user_input_async` alone. A `model_catalog_json` without the tool would have to be rebuilt for each Codex version and would replace the user's own, and the model still slept with it. `sleep_tool=false` alone left an app-server turn open on 0.179.0; on exec the turn ends |

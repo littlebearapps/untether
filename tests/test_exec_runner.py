@@ -1,3 +1,4 @@
+import json
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -15,9 +16,11 @@ from untether.model import (
     UntetherEvent,
 )
 from untether.runner import JsonlSubprocessRunner
+from untether.runners import codex_app_server
 from untether.runners.codex import CodexRunner, find_exec_only_flag
 
 CODEX_ENGINE = "codex"
+_KNOWS_FEATURE = codex_app_server.knows_feature  # conftest turns it off per test
 
 
 @pytest.mark.anyio
@@ -421,6 +424,94 @@ async def test_codex_runner_prefers_final_answer_phase(tmp_path) -> None:
     assert seen[2].ok is True
     assert isinstance(seen[3], CompletedEvent)
     assert seen[3].answer == "Done."
+
+
+def _codex_that_asks(tmp_path: Path, features: str) -> Path:
+    """codex-cli 0.180.0's frames for a question (#1882), and its feature list."""
+    item = "{'type': 'item.completed', 'item': {'id': '%s', 'type': '%s', %s}}"
+    frames = [
+        "{'type': 'thread.started', 'thread_id': '019b73c4-0c3f-7701-a0bb-aac6b4d8a3bc'}",
+        "{'type': 'turn.started'}",
+        item
+        % (
+            "i2",
+            "agent_message",
+            "'text': 'Which gem?\\n- opal\\n- ruby', 'phase': 'final_answer'",
+        ),
+        item % ("i3", "tool_call", "'tool': 'request_user_input_async'"),
+        item
+        % ("i4", "agent_message", "'text': 'I will wait.', 'phase': 'final_answer'"),
+        "{'type': 'turn.completed', 'usage': {'input_tokens': 1, 'cached_input_tokens': 0, 'output_tokens': 1}}",
+    ]
+    path = tmp_path / "codex"
+    path.write_text(
+        "#!/usr/bin/env python3\nimport json, pathlib, sys\n"
+        f"log = pathlib.Path({str(tmp_path / 'argv.jsonl')!r}).open('a')\n"
+        "print(json.dumps(sys.argv[1:]), file=log, flush=True)\n"
+        "if sys.argv[1:] == ['features', 'list']:\n"
+        f"    print({features!r})\n    sys.exit()\n"
+        "sys.stdin.read()\n"
+        + "".join(f"print(json.dumps({f}), flush=True)\n" for f in frames),
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("known", [True, False])
+async def test_1882_exec_never_sleeps_on_a_question(
+    tmp_path, monkeypatch, known: bool
+) -> None:
+    """Codex refuses to start on a feature it doesn't know, so only a CLI that
+    lists ``sleep_tool`` gets the flag; and it's asked once per binary."""
+    monkeypatch.setattr(codex_app_server, "knows_feature", _KNOWS_FEATURE)
+    features = "shell_tool  stable  true" + ("\nsleep_tool  stable  true" * known)
+    codex = _codex_that_asks(tmp_path, features)
+    runner = CodexRunner(
+        codex_cmd=str(codex), extra_args=["-c", "features.sleep_tool=true"]
+    )
+    for _ in range(2):
+        seen = [evt async for evt in runner.run("hi", None)]
+        assert isinstance(seen[-1], CompletedEvent)
+        # The question stays in the answer, ahead of what Codex said next.
+        assert seen[-1].answer == "Which gem?\n- opal\n- ruby\n\nI will wait."
+    probe, *runs = [
+        json.loads(line) for line in (tmp_path / "argv.jsonl").read_text().splitlines()
+    ]
+    assert probe == ["features", "list"] and len(runs) == 2
+    ours = ["-c", "features.sleep_tool=false"] if known else []
+    for argv in runs:  # the user's own setting comes later, so it wins
+        assert argv[: len(ours) + 3] == [
+            *ours,
+            "-c",
+            "features.sleep_tool=true",
+            "exec",
+        ]
+
+
+def test_1882_the_feature_probe_gets_the_filtered_environment(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("SOME_BOT_TOKEN_1882", "x")
+    path = tmp_path / "codex"
+    path.write_text(
+        '#!/bin/sh\n[ -z "$SOME_BOT_TOKEN_1882" ] && echo "sleep_tool stable true"\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    assert _KNOWS_FEATURE(str(path), "sleep_tool") is True
+
+
+@pytest.mark.parametrize("script", ["exit 1", None])
+def test_1882_a_failed_feature_probe_is_asked_again(tmp_path, script) -> None:
+    path = tmp_path / "codex"
+    if script is not None:
+        path.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+        path.chmod(0o755)
+    before = dict(codex_app_server._FEATURE_CACHE)
+    assert _KNOWS_FEATURE(str(path), "sleep_tool") is False
+    assert before == codex_app_server._FEATURE_CACHE
 
 
 @pytest.mark.anyio

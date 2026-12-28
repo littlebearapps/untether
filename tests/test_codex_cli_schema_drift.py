@@ -107,6 +107,13 @@ def test_build_args_argv_accepted_by_installed_codex(
     assert "No prompt provided via stdin" in proc.stderr, proc.stderr[-500:]
 
 
+def test_1882_sleep_tool_can_still_be_turned_off(tmp_path: Path) -> None:
+    """Without the switch, an exec run that asks a question sleeps for hours."""
+    proc = _run_codex(["-c", "features.sleep_tool=false", "features", "list"], tmp_path)
+    row = re.search(r"^sleep_tool\s.*$", proc.stdout, re.MULTILINE)
+    assert row is not None and row.group().endswith("false"), proc.stderr[-300:]
+
+
 # --- D-C2: why safe mode no longer passes -a untrusted ----------------------
 
 

@@ -1014,6 +1014,8 @@ class CodexRunState:
     note_seq: int = 0
     final_answer: str | None = None
     turn_agent_messages: list[_AgentMessageSummary] = field(default_factory=list)
+    # #1882: the questions among them; what Codex says next must not hide one.
+    turn_questions: list[str] = field(default_factory=list)
     turn_index: int = 0
     # #987: Codex emits each config warning twice (two item ids, one message).
     seen_warnings: set[str] = field(default_factory=set)
@@ -1061,6 +1063,8 @@ def _run_folder() -> str:
     return str((get_run_base_dir() or Path.cwd()).resolve())
 
 
+# #1882: this run's Codex CLI has a sleep tool to turn off.
+_NO_SLEEP: ContextVar[bool] = ContextVar("codex_no_sleep", default=False)
 # #1866: this run's folder check, from ``run_impl`` to ``new_state``.
 _FOLDER_CHECK: ContextVar[tuple[tuple[Any, ...], str | None] | None] = ContextVar(
     "untether_codex_folder_check", default=None
@@ -1100,6 +1104,13 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             yield refusal
             return
         run_options = get_run_options()
+        from . import codex_app_server
+
+        _NO_SLEEP.set(
+            await anyio.to_thread.run_sync(
+                codex_app_server.knows_feature, self.codex_cmd, "sleep_tool"
+            )
+        )
         _FOLDER_CHECK.set(None)
         if resume is not None:
             blocked = None
@@ -1158,7 +1169,10 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state: Any,
     ) -> list[str]:
         run_options = get_run_options()
-        args = [*self.extra_args]
+        # #1882: nobody can answer an exec run, but Codex can ask and then sleep
+        # for 12 hours. First, so the user's own ``-c`` wins.
+        no_sleep = ["-c", "features.sleep_tool=false"] if _NO_SLEEP.get() else []
+        args = [*no_sleep, *self.extra_args]
         if resume is not None and not (run_options and run_options.model):
             # #1747: a resumed thread otherwise keeps its saved model (and
             # reasoning level), such as one cleared with `/model clear`.
@@ -1420,7 +1434,9 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         raw.setdefault("mode", self._permission_mode())
         raw.setdefault("denied", {})
         raw["read_only"] = label
-        if trigger.startswith(WEBHOOK_TRIGGER_PREFIX):
+        if "hint" in raw:
+            pass  # #1882: a question; a looser mode wouldn't answer it
+        elif trigger.startswith(WEBHOOK_TRIGGER_PREFIX):
             raw["hint"] = antigravity_plan.unattended_hint(
                 trigger, permission_mode_source(run_options), engine=ENGINE
             )
@@ -1531,6 +1547,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 state.live_mode = state.turn_open = True
                 state.final_answer = None
                 state.turn_agent_messages.clear()
+                state.turn_questions.clear()
                 turn = state.completed_turns + 1
                 logger.info("codex.exec.goal_turn_started", turn=turn)
                 return [state.factory.turn_started(turn=turn)]
@@ -1652,6 +1669,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 state.turn_index += 1
                 state.final_answer = None
                 state.turn_agent_messages.clear()
+                state.turn_questions.clear()
                 return [
                     factory.action_started(
                         action_id=action_id,
@@ -1679,9 +1697,20 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 )
                 selected = _select_final_answer(state.turn_agent_messages)
                 if selected is not None:
+                    for question in reversed(state.turn_questions):
+                        if question not in selected:
+                            selected = f"{question}\n\n{selected}"
                     state.final_answer = selected
                 if len(state.turn_agent_messages) > 1:
                     logger.debug("codex.multiple_agent_messages")
+            case codex_schema.ItemCompleted(
+                item=codex_schema.UnknownItem(
+                    item_type="tool_call",
+                    payload={"tool": "request_user_input_async"},
+                )
+            ) if state.turn_agent_messages:
+                # Exec prints the question as the message just before this.
+                state.turn_questions.append(state.turn_agent_messages[-1].text.strip())
             case codex_schema.ItemCompleted(
                 item=codex_schema.ErrorItem(message=message)
             ):
