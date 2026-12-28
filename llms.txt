@@ -19,7 +19,7 @@ Website: [untether.cc](https://untether.cc) · User guides: [help centre](https:
 - [Chat sessions](https://github.com/littlebearapps/untether/blob/master/docs/how-to/chat-sessions.md): Auto-resume and stateless session management
 - [Steer follow-ups](https://github.com/littlebearapps/untether/blob/master/docs/how-to/steer-follow-ups.md): Steer a message into a running Claude Code, Antigravity CLI or Codex (app-server) run, or queue it
 - [Cross-environment resume](https://github.com/littlebearapps/untether/blob/master/docs/how-to/cross-environment-resume.md): Pick up terminal sessions from Telegram with /continue
-- [Voice notes](https://github.com/littlebearapps/untether/blob/master/docs/how-to/voice-notes.md): Dictate tasks with Whisper-compatible transcription
+- [Voice notes](https://github.com/littlebearapps/untether/blob/master/docs/how-to/voice-notes.md): Send Telegram dictation as text with no extra service, or voice notes with Whisper-compatible transcription
 - [File transfer](https://github.com/littlebearapps/untether/blob/master/docs/how-to/file-transfer.md): Upload files to repos, download results back
 - [Forum topics](https://github.com/littlebearapps/untether/blob/master/docs/how-to/topics.md): Map Telegram topics to projects and branches
 - [Projects](https://github.com/littlebearapps/untether/blob/master/docs/how-to/projects.md): Register and manage project aliases

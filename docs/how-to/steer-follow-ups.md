@@ -95,6 +95,7 @@ In either mode, one notice can appear on a follow-up after the run ends:
 | Reply | Meaning |
 |---|---|
 | `⚠️ The session ended before this message ran — please send it again.` | The follow-up was written into the session, but the session ended before Claude started it. It did not run. |
+| `⚠️ Codex stopped before it read this message — please send it again.` | The run was stopped or failed before Codex got to your message, or to your answer to its question ([#1876](https://github.com/littlebearapps/untether/issues/1876)). |
 
 `/cancel` on a run doesn't drop a follow-up already queued behind it: it runs next, so you don't need to send it again. If you send `/cancel` just as an answer lands, though, the follow-up may already have gone into the open session. It's then stopped before it starts, its card shows the notice above, and your next message carries on in the same conversation ([#1765](https://github.com/littlebearapps/untether/issues/1765)). `/new` does drop it: its queued card changes to `🗑️ Dropped 1 message sent just before /new — send it again if you still need it.`, so nothing you sent before `/new` carries on in the old conversation ([#1717](https://github.com/littlebearapps/untether/issues/1717)). For `/cancel` the one exception is a chat's first run that hasn't started its conversation yet (below).
 

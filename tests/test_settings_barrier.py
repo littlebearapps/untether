@@ -897,6 +897,8 @@ class ListenChat:
                     yield event
 
         self.cfg = _cfg(tmp_path, Runner(), FakeTransport())
+        # One conversation: stateless runs start side by side, in no set order.
+        self.cfg.session_mode = "chat"
         self.prefs = shared_prefs_store(tmp_path / "untether.toml")
         original = ChatPrefsStore.set_listen_mode
 

@@ -6618,6 +6618,9 @@ _STARTING_CARD_TIMEOUT_S = 60.0
 # #845: after a native interrupt ended the turn, how long /cancel lets the
 # engine process exit by itself before the cancel scope tears it down.
 _INTERRUPTED_EXIT_WAIT_S = 5.0
+# /cancel or /new on an idle live session: how long its CLI gets to exit (SIGINT,
+# then SIGTERM) before the run is torn down.
+_LIVE_CLOSE_WAIT_S = 20.0
 
 # #1125: the card of a trigger run stopped at its ``max_elapsed_s``.
 _TIME_LIMIT_LABEL = "`stopped: time limit`"
@@ -7126,7 +7129,7 @@ async def run_runner_with_cancel(
                         only_if_idle=True,
                     )
                 ):
-                    with anyio.move_on_after(20):
+                    with anyio.move_on_after(_LIVE_CLOSE_WAIT_S):
                         async with anyio.create_task_group() as closing:
 
                             async def stop_on_reset() -> None:

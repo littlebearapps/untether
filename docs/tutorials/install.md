@@ -367,12 +367,14 @@ Press **y** or **Enter** to save. You'll see:
   next steps:
   • send a message to test: what is 2+2?
   • change settings from telegram: /config
-  • enable voice notes: add voice_transcription = true to config
+  • talk instead of typing: send telegram's dictation as text, or add voice_transcription = true to config for voice notes
   • set up projects: see littlebearapps.com/help/untether/projects/
   • bot is locked to your account (user id 123456789)
 ```
 
 Untether is now running and listening for messages!
+
+To talk instead of typing, use Telegram's own dictation if your app has it and send the result as text; only voice notes need a transcription service. See [Voice notes](../how-to/voice-notes.md).
 
 !!! untether "Untether"
     🐕 **untether is ready** (v0.36.1)
