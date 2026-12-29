@@ -1653,12 +1653,10 @@ class CodexAppServerRunner(CodexRunner):
         )
         if state.superseded_cards:
             # #965: a failed replacement plan still retires the older cards
-            # (supersede() already made them unanswerable).
+            # (supersede() already made them unanswerable). No newer one came.
             from ..utils import antigravity_plan
 
-            retired = antigravity_plan.retire(
-                state.superseded_cards, "superseded" if state.plan else "closed"
-            )
+            retired = antigravity_plan.retire(state.superseded_cards, "closed")
             state.superseded_cards = []
             if retired:
                 usage = {**(usage or {}), RETIRED_CARDS_KEY: retired}
@@ -2534,8 +2532,9 @@ class CodexAppServerRunner(CodexRunner):
             if card is not None:
                 usage[REVIEW_CARD_KEY] = card
         if state.superseded_cards:
+            newer_plan = state.plan and state.plan_text  # #1935: not a question
             retired = antigravity_plan.retire(
-                state.superseded_cards, "superseded" if state.plan else "closed"
+                state.superseded_cards, "superseded" if newer_plan else "closed"
             )
             state.superseded_cards = []
             if retired:

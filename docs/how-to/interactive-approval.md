@@ -349,7 +349,8 @@ Pick **Plan first** in `/config` → **Permission mode** (or send `/planmode on`
 Good to know:
 
 - Only the newest card for a conversation can be approved, and a card can be answered once. When a newer plan
-  replaces a card, the old card loses its buttons and says `Replaced by a newer plan — use the latest card.` Cards
+  replaces a card, the old card loses its buttons and says `Replaced by a newer plan — use the latest card.` If Codex
+  went on without a new plan, for example with a question, it says `No longer current` ([#1935](https://github.com/littlebearapps/untether/issues/1935)). Cards
   expire after 24 hours or when Untether restarts; tapping an expired card takes its buttons off. Send a message to
   get a fresh plan.
 - As soon as you send a new message, the earlier plan's card is on hold ([#1822](https://github.com/littlebearapps/untether/issues/1822)). If that message is cancelled,

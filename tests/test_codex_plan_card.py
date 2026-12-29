@@ -22,6 +22,7 @@ from structlog.testing import capture_logs
 from tests import test_codex_app_server_runner as _rt
 from tests.test_antigravity_plan import _ctx, _Executor
 from tests.test_codex_app_server_runner import THREAD, Fake, _completed, _run, _runner
+from tests.test_codex_async_questions import _async_item
 from tests.test_codex_plan_mode import _fake, _plan_item_frame
 from untether.model import ResumeToken
 from untether.runner import RETIRED_CARDS_KEY, REVIEW_CARD_KEY, review_card
@@ -219,6 +220,26 @@ async def test_newer_plan_supersedes_card(
     retired = done.usage[RETIRED_CARDS_KEY]
     assert [r["id"] for r in retired] == [first]
     assert "Replaced by a newer plan" in retired[0]["text"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("then", ["question", "failed", "answer"])
+async def test_1935_no_newer_plan_is_named_when_none_came(
+    tmp_path: Path, project: Path, gate_calls: list[str], then: str
+) -> None:
+    """The next Plan turn asked something, failed or just answered."""
+    first = _card_id(await _plan_run(tmp_path, "one"))
+    scenario: dict[str, Any] = {
+        "question": {"notifications": [_async_item()], "messages": []},
+        "failed": {"status": "failed", "turn_error": {"message": "boom"}},
+        "answer": {},
+    }[then]
+    fake = _fake(tmp_path, "two", **scenario)
+    done = _completed(await _run(_runner(fake), resume=_RESUME, options=_PLAN))
+    (retired,) = done.usage[RETIRED_CARDS_KEY]
+    assert retired["id"] == first
+    assert "No longer current" in retired["text"]
+    assert "newer plan" not in retired["text"]
 
 
 @pytest.mark.anyio
