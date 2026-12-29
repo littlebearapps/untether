@@ -62,11 +62,12 @@ SHARED_ID = "shared_id"
 # #1936, by real folder: the conversation of Untether's latest finished turn
 # there, the one of a follow-up sent since, ``(the one an idle exit left in the
 # file, the one it replaced)``, and the file as a process of Untether's left it
-# (agy replaces it on every write).
+# (agy replaces it on every write): one that answered, or one stopped before.
 _LAST_TURN: dict[str, str] = {}
 _PROMPTED: dict[str, str] = {}
 _REPLACED: dict[str, tuple[str, str]] = {}
 _SEEN: dict[str, tuple[int, int]] = {}
+_STOPPED: dict[str, tuple[int, int]] = {}
 
 
 def note_prompt(cwd: Path, conversation_id: str) -> None:
@@ -75,12 +76,16 @@ def note_prompt(cwd: Path, conversation_id: str) -> None:
 
 
 def note_end(cwd: Path, conversation_id: str) -> None:
-    """Its open session is gone. A follow-up it never answered no longer
-    counts, and what was used before that isn't known: agy's entry stands."""
+    """Its process is gone. A follow-up it never answered no longer counts, and
+    what was used before that isn't known: agy's entry stands until the next
+    finished turn."""
     folder = os.path.realpath(cwd)
     if _PROMPTED.get(folder) == conversation_id:
         del _PROMPTED[folder]
         _SEEN.pop(folder, None)
+    data, _, stamp = _read_entries()
+    if data is not None and stamp and data.get(folder) == conversation_id:
+        _STOPPED[folder] = stamp
 
 
 def note_turn(cwd: Path, conversation_id: str) -> None:
@@ -91,6 +96,9 @@ def note_turn(cwd: Path, conversation_id: str) -> None:
     note_file(cwd, conversation_id)
     if _PROMPTED.get(folder) == conversation_id or _SEEN.get(folder) != seen:
         _PROMPTED.pop(folder, None)  # answered, or older than this process
+    stopped = _STOPPED.pop(folder, None)
+    if stopped is not None and stopped == _read_entries()[2]:
+        _SEEN[folder] = stopped  # this turn ended after the stop
 
 
 def note_idle_exit(cwd: Path, conversation_id: str) -> None:

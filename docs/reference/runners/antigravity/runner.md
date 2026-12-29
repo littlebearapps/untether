@@ -206,7 +206,11 @@ directory and passes `--conversation=<id>`.
   applies only while nothing has written the file since one of Untether's own processes did, because a turn in an open
   terminal session leaves no trace. So after a terminal run, a restart of Untether, or an agy start or exit in any other
   directory, `/continue` can still pick (and close, or be refused for) the session opened last. The first one doesn't
-  notice when the conversation that was closed is run again in a terminal.
+  notice when the conversation that was closed is run again in a terminal. A terminal run is also lost when an idle
+  session of Untether's in the same directory closes after it (by itself about a minute after its last answer, or for
+  the next `/continue` if a `/continue` started it): agy then writes that session's conversation once more. Its file
+  can't show whether the terminal was used after the session's last answer or only exited after it, so Untether goes by
+  its own last turn.
 - **One process per conversation** ([#1931](https://github.com/littlebearapps/untether/issues/1931)). `/continue` takes the session lock of the
   conversation it looked up before the checks and the spawn (`claim_session`), as a resume by id does, so a message or a
   second `/continue` can't start another `agy` on it. While a run has it, `/continue` is refused.

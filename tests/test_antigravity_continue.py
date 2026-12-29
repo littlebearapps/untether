@@ -11,6 +11,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,8 @@ def _agy(cache: Path, folder: Path, conversation: str) -> None:
     data = json.loads(cache.read_text()) if cache.exists() else {}
     new = cache.with_suffix(".new")
     _write(new, {**data, str(folder): conversation})
+    # A freed inode can come back within one tick of the file clock.
+    os.utime(new, ns=(tick := time.monotonic_ns(), tick))
     new.replace(cache)
 
 
@@ -188,6 +191,11 @@ _WARM_TURN = ["agy B", "turn B", "prompt A", "turn A"]
         (["agy B", "turn B", "prompt A", "agy B", "exit B"], "A"),
         ([*_WARM_TURN, "prompt B", "agy B"], "B"),
         ([*_WARM_TURN[:-1], "agy C", "turn C"], "C"),
+        # A is stopped and agy writes that: A, until another turn has ended.
+        (["agy B", "turn B", "prompt A", "agy A", "stop A"], "A"),
+        (["agy B", "turn B", "prompt A", "agy A", "stop A", "turn B"], "B"),
+        (["agy B", "turn B", "agy A", "stop A", "prompt C", "turn B"], "C"),
+        (["agy B", "turn B", "agy A", "stop A", "agy C", "turn B"], "C"),
         # agy 1.6.4 also writes as a turn ends.
         ([*_WARM_TURN, "agy A"], "A"),
         ([*_WARM_TURN, "agy A", "turn B", "agy B"], "B"),
@@ -217,7 +225,7 @@ def test_1936_the_conversation_used_last(
     for step in steps:
         what, _, who = step.partition(" ")
         if what == "restart":
-            for name in ("_LAST_TURN", "_PROMPTED", "_REPLACED", "_SEEN"):
+            for name in ("_LAST_TURN", "_PROMPTED", "_REPLACED", "_SEEN", "_STOPPED"):
                 monkeypatch.setattr(cont, name, {})
         elif who == "elsewhere":
             _agy(cache, tree["sibling"], "39900510-0dfc-44b4-b691-2f3314724abf")
@@ -225,6 +233,8 @@ def test_1936_the_conversation_used_last(
             _agy(cache, proj, ids[who])
         elif what == "exit":
             cont.note_idle_exit(proj, ids[who])
+        elif what == "stop":
+            cont.note_end(proj, ids[who])
         elif what == "prompt":
             cont.note_prompt(proj, ids[who])
         else:
