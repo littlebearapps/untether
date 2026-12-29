@@ -1213,7 +1213,11 @@ async def test_1133_an_approver_removed_while_the_answer_waits(
         await anyio.sleep(0.2)
         cfgs[0].approver_user_ids = (9,)
         release.set()
-        await anyio.sleep(0.4)
+        sent = cfgs[0].exec_cfg.transport.send_calls
+        while not _steers(fake) and not any(
+            NOT_APPROVER_TEXT == c["message"].text for c in sent
+        ):
+            await anyio.sleep(0.01)  # until it was refused, or got through
         cfgs[0].approver_user_ids = ()
         return _press("aq:opt:0")(rid, card)  # ends the turn
 
