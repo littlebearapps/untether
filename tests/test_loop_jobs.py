@@ -338,7 +338,7 @@ async def test_1909_a_chat_without_any_project_keeps_its_loops(tmp_path: Path) -
 
     jobs: list[Any] = []
     path = tmp_path / loop_scheduler.STATE_FILENAME
-    for _ in range(2):
+    for runs in (1, 2):
         async with anyio.create_task_group() as tg:
             loop_scheduler.install(tg, run_job, FakeTransport(), 1, state_path=path)
             if not jobs and not loop_scheduler.active_count():
@@ -353,7 +353,7 @@ async def test_1909_a_chat_without_any_project_keeps_its_loops(tmp_path: Path) -
             await anyio.wait_all_tasks_blocked()
             assert loop_scheduler.active_count() == 1
             _fire_now()
-            await _until(lambda: jobs)
+            await _until(lambda runs=runs: len(jobs) == runs)
             tg.cancel_scope.cancel()
         loop_scheduler.uninstall()
 
@@ -414,10 +414,6 @@ async def _during_a_job(
     left: set[str] = set()
 
     async def poller(_cfg: TelegramBridgeConfig):
-        await _until(lambda: loop_scheduler.active_count())
-        await anyio.sleep(0.05)
-        if not runner.jobs:
-            loop_scheduler._TASK_GROUP.start_soon(loop_scheduler._fire, job["token"])
         await _until(lambda: runner.jobs)
         card = next(
             c["ref"]
@@ -586,6 +582,13 @@ async def test_1929_a_job_stopped_while_the_old_session_closes_never_starts(
         wait_for_handoff,
         raising=False,
     )
+    fire, over = loop_scheduler._fire, anyio.Event()
+
+    async def fired(token: str) -> None:
+        await fire(token)
+        over.set()
+
+    monkeypatch.setattr(loop_scheduler, "_fire", fired)
     runner = LoopRunner()
     transport = FakeTransport()
     _save(
@@ -599,12 +602,11 @@ async def test_1929_a_job_stopped_while_the_old_session_closes_never_starts(
     )
 
     async def poller(_cfg: TelegramBridgeConfig):
-        with anyio.fail_after(5):
-            await closing.wait()
+        await _until(closing.is_set)
         yield _msg(command, 20)
-        await anyio.sleep(0.1)
+        await _until(lambda: loop_scheduler.active_count() == 0)
         closed.set()
-        await anyio.sleep(0.2)
+        await _until(over.is_set)
         assert loop_scheduler.active_count() == 0
 
     await telegram_loop.run_main_loop(_cfg(tmp_path, runner, transport), poller)
