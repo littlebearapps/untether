@@ -67,6 +67,8 @@ async def _close_if_outdated(
             # (/planmode, /model, reasoning, /config toggles): a follow-up
             # written into it would run with the old ones. Close it (once
             # idle) so the message resumes a fresh process instead.
+            if backend.get(session_id) is not live:  # another process by now
+                return await _close_if_outdated(job, backend, options_for, cwd_for)
             closed = await backend.close(
                 session_id, "options_changed", notice=True, only_if_idle=True
             )
@@ -96,6 +98,8 @@ async def _close_if_outdated(
             # message resumes the session in the new directory. A context
             # that no longer resolves takes the same path, so the resume
             # reports the error instead of writing into the old cwd.
+            if backend.get(session_id) is not live:  # another process by now
+                return await _close_if_outdated(job, backend, options_for, cwd_for)
             closed = await backend.close(
                 session_id, "options_changed", notice=True, only_if_idle=True
             )
