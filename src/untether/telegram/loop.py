@@ -6129,10 +6129,19 @@ async def run_main_loop(
                                     landed = await settings_barrier.wait_before(
                                         chat_id, msg.message_id, waiter="answer"
                                     )
-                                    refusal = settings_refusal(landed) or mode_refusal(
-                                        flow.request_id,
-                                        chat_id=chat_id,
-                                        message_id=msg.message_id,
+                                    refusal = (
+                                        settings_refusal(landed)
+                                        or answer_refusal(  # #1133: as it is now
+                                            cfg,
+                                            flow.request_id,
+                                            chat_id=msg.chat_id,
+                                            sender_id=msg.sender_id,
+                                        )
+                                        or mode_refusal(
+                                            flow.request_id,
+                                            chat_id=chat_id,
+                                            message_id=msg.message_id,
+                                        )
                                     )
                                     if refusal is not None:
                                         say(refusal)

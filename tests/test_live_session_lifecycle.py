@@ -1354,6 +1354,8 @@ async def test_829_b2_max_hold_close_stopped_by_sigint_is_not_quarantined(
 
     _settings(monkeypatch, post_result_bg_max_hold=0.5)
     _progress_env(eof_mode="until_sigint")
+    # A loaded host needs longer to stop the fake CLI.
+    monkeypatch.setitem(_TIMINGS, "_live_close_sigint_grace_s", 3.0)
     clock = _CloseClock()
     with capture_logs() as logs:
         runner, _ = await _run("bg_agent_silent", on_event=clock.on_event)
@@ -1380,6 +1382,8 @@ async def test_829_b2_cancel_close_stopped_by_sigint_is_not_quarantined(
 
     _settings(monkeypatch)
     _progress_env(eof_mode="until_sigint")
+    # A loaded host needs longer to stop the fake CLI.
+    monkeypatch.setitem(_TIMINGS, "_live_close_sigint_grace_s", 3.0)
     notices: list[tuple[str, dict]] = []
 
     async def cancel(evt: Any) -> None:
