@@ -882,6 +882,33 @@ async def test_1936_a_warm_follow_up_is_the_newest_turn(
 
 
 @pytest.mark.anyio
+async def test_1936_a_slow_re_scan_does_not_make_a_turn_newer(
+    project: Path,  # noqa: F811
+    warm: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chat B answers while the config re-scan after chat A's answer runs."""
+    other = "90ca6744-e8d4-46d4-b5fc-64a30ae2fa6d"
+    _last_run(project, other)
+    scans: list[int] = []
+
+    async def rescan(*_args: Any, **_kwargs: Any) -> list[Any]:
+        scans.append(1)
+        antigravity_continue.note_turn(project, other)
+        return []
+
+    runner = _runner()
+    monkeypatch.setattr(AntigravityRunner, "_rescan", rescan)
+
+    async def body(run: WarmRun) -> None:
+        look = antigravity_continue.lookup_conversation
+        assert scans and look(project).conversation_id == other
+        await BACKEND.close(CID, "test")
+
+    await _drive(runner, body)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("written", [False, True])
 async def test_1936_a_stopped_follow_up_is_not_the_newest_turn(
     project: Path,  # noqa: F811
