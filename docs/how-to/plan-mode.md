@@ -172,6 +172,8 @@ Only a plan you actually approved gets that header. That means you tapped Approv
 
 Claude Code keeps the plan in a plan file and also sends a copy with its plan request. When it writes the file and asks for approval in the same step, that copy can still hold the *previous* plan. Untether takes the plan from the file instead, so the plan under the header is the one you approved. If Claude Code doesn't use a plan file and the copy matches a plan you denied, Untether leaves the plan out rather than label the denied text as approved ([#793](https://github.com/littlebearapps/untether/issues/793)).
 
+If the plan file changes while a plan card waits for you (you or another tool edited it, emptied it or deleted it), Approve doesn't carry the change out unseen: the plan goes back to Claude, and you get a new card that shows it as it is now ([#1913](https://github.com/littlebearapps/untether/issues/1913)).
+
 ## Per-cron override (scheduled runs) {#cron-override}
 
 When a scheduled cron fires into a plan-mode chat, the default behaviour is to inherit the chat's plan mode — which means the cron run pauses for an approval nobody's awake to give. Set `permission_mode` on the cron itself to override just that run:

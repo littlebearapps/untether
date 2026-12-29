@@ -1899,7 +1899,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             yield refusal
             return
         from_continue = resume is not None and resume.is_continue
-        if from_continue:
+        if from_continue and (claimed := self.claimed_session()) is not None:
+            # A retry (#1915) stays with what it claimed, not the newest by now.
+            resume = ResumeToken(engine=ENGINE, value=claimed)
+        elif from_continue:
             # #1039: from here on the run is an ordinary resume by id.
             resume, continue_block = await self._resolve_continue()
             if resume is not None and not await self._conversation_free(resume):
