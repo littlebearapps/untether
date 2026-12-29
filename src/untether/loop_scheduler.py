@@ -52,7 +52,7 @@ import anyio.lowlevel
 from anyio.abc import TaskGroup
 
 from .context import RunContext
-from .logging import get_logger
+from .logging import clear_context, get_logger
 from .model import EngineId, ResumeToken
 from .transport import ChannelId, RenderedMessage, SendOptions, Transport
 from .triggers.cron import cron_matches
@@ -102,6 +102,7 @@ CLI_CRON_MAX_AGE_S = 30 * 86_400
 LoopKind = Literal["cron", "wakeup"]
 RunJobFn = Callable[..., Awaitable[None]]
 IsChatBusyFn = Callable[[int], bool]
+ResolveContextFn = Callable[[int, int | None], Awaitable[RunContext | None]]
 
 
 @dataclass(slots=True)
@@ -124,6 +125,8 @@ class _LoopEntry:
     max_total_duration_hours: int
     created_at_wallclock: float
     expires_at_wallclock: float
+    # None: saved by a version that left the project out (#1909), not looked
+    # up yet (``_find_context``).
     context: RunContext | None
     engine_override: EngineId | None
     resume_token: str
@@ -136,6 +139,9 @@ class _LoopEntry:
     cancel_event: anyio.Event = field(default_factory=anyio.Event)
     cancelled: bool = False
     fired: bool = False
+    # #1929: by the user, so its job must not start either. Claude's own
+    # CronDelete, or a cap, lets the job at hand finish.
+    stopped: bool = False
 
 
 # Module globals — mirror at_scheduler.py shape so install/uninstall feels
@@ -147,6 +153,7 @@ _DEFAULT_CHAT_ID: int | None = None
 _STATE_PATH: Path | None = None
 _IS_CHAT_BUSY: IsChatBusyFn | None = None
 _DEFAULT_TIMEZONE: Callable[[], str | None] | None = None
+_RESOLVE_CONTEXT: ResolveContextFn | None = None
 
 _PENDING_BY_TOKEN: dict[str, _LoopEntry] = {}
 _PENDING_BY_CHAT: dict[int, set[str]] = defaultdict(set)
@@ -183,6 +190,7 @@ def install(
     state_path: Path | None = None,
     is_chat_busy: IsChatBusyFn | None = None,
     default_timezone: Callable[[], str | None] | None = None,
+    resolve_context: ResolveContextFn | None = None,
 ) -> None:
     """Register the task group, ``run_job`` closure, and persistence path.
 
@@ -195,9 +203,12 @@ def install(
     ``is_chat_busy`` is an optional callable used by :func:`_fire` to
     drop iterations when a previous loop fire (or any other run) is still
     running for the same chat.  Mirrors upstream's "no catch-up" semantic.
+
+    ``resolve_context`` (#1909): the project a plain message in a chat (and
+    topic) would run in, for restored jobs that were saved without theirs.
     """
     global _TASK_GROUP, _RUN_JOB, _TRANSPORT, _DEFAULT_CHAT_ID
-    global _STATE_PATH, _IS_CHAT_BUSY, _DEFAULT_TIMEZONE
+    global _STATE_PATH, _IS_CHAT_BUSY, _DEFAULT_TIMEZONE, _RESOLVE_CONTEXT
     _TASK_GROUP = task_group
     _RUN_JOB = run_job
     _TRANSPORT = transport
@@ -205,6 +216,7 @@ def install(
     _STATE_PATH = state_path
     _IS_CHAT_BUSY = is_chat_busy
     _DEFAULT_TIMEZONE = default_timezone
+    _RESOLVE_CONTEXT = resolve_context
     if state_path is not None:
         _restore_from_disk(state_path)
     logger.info(
@@ -218,7 +230,7 @@ def install(
 def uninstall() -> None:
     """Clear installed references — tests and graceful shutdown use this."""
     global _TASK_GROUP, _RUN_JOB, _TRANSPORT, _DEFAULT_CHAT_ID
-    global _STATE_PATH, _IS_CHAT_BUSY, _DEFAULT_TIMEZONE
+    global _STATE_PATH, _IS_CHAT_BUSY, _DEFAULT_TIMEZONE, _RESOLVE_CONTEXT
     _TASK_GROUP = None
     _RUN_JOB = None
     _TRANSPORT = None
@@ -226,6 +238,7 @@ def uninstall() -> None:
     _STATE_PATH = None
     _IS_CHAT_BUSY = None
     _DEFAULT_TIMEZONE = None
+    _RESOLVE_CONTEXT = None
     _PENDING_BY_TOKEN.clear()
     _PENDING_BY_CHAT.clear()
     _PENDING_BY_TOOL_USE_ID.clear()
@@ -514,6 +527,7 @@ def cancel_by_token(token: str, *, reason: str = "user_cancel") -> bool:
     if entry is None or entry.cancelled:
         return False
     entry.cancelled = True
+    entry.stopped = reason == "user_cancel"
     entry.cancel_event.set()
     _drop_indexes(entry)
     _DO_NOT_RESUME_AT[entry.resume_token] = time.time()
@@ -848,6 +862,12 @@ async def _arm_timer(token: str, generation: int) -> None:
     without double-firing.  The sleep is interrupted promptly via
     ``entry.cancel_event``.
     """
+    # #1909: started from the run that set the job up; its ``cwd`` and the
+    # rest of its log context aren't this job's.
+    clear_context()
+    entry = _PENDING_BY_TOKEN.get(token)
+    if entry is not None and entry.context is None:
+        await _find_context(entry)
     while True:
         entry = _PENDING_BY_TOKEN.get(token)
         if entry is None or entry.cancelled or entry.generation != generation:
@@ -865,6 +885,38 @@ async def _arm_timer(token: str, generation: int) -> None:
             await entry.cancel_event.wait()
             return
     await _fire(token)
+
+
+async def _find_context(entry: _LoopEntry) -> None:
+    """#1909: a job saved without its project gets the chat's (or topic's)
+    own. With none to find it is dropped: it must not run in whatever folder
+    the service was started from."""
+    context = None
+    if _RESOLVE_CONTEXT is not None:
+        try:
+            context = await _RESOLVE_CONTEXT(entry.chat_id, entry.thread_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "loop.restore.context_failed",
+                loop=entry.token,
+                chat_id=entry.chat_id,
+                error=str(exc),
+                error_type=exc.__class__.__name__,
+            )
+    if entry.cancelled:
+        return
+    if context is None or context.project is None:
+        _expire(entry, reason="no_project")
+        return
+    entry.context = replace(context, trigger_source=f"loop:{entry.token}")
+    _persist()
+    logger.info(
+        "loop.restore.context_found",
+        loop=entry.token,
+        chat_id=entry.chat_id,
+        project=context.project,
+        branch=context.branch,
+    )
 
 
 async def _fire(token: str) -> None:
@@ -1102,6 +1154,7 @@ async def _spawn_loop_iteration(entry: _LoopEntry) -> bool:
             None,  # on_thread_known
             entry.engine_override,
             None,  # progress_ref
+            stopped=lambda: entry.stopped,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
@@ -1184,6 +1237,7 @@ _EXPIRY_NOTICE_CAUSES: dict[str, str] = {
     "max_total_duration": "reached its time limit of {hours}",
     "expired_7d": "expired {days} after it was created",
     "cron_unparseable": "has a schedule that could not be read",
+    "no_project": "was saved by an earlier version without its project",
 }
 
 
@@ -1421,6 +1475,8 @@ def _serialize_entry(entry: _LoopEntry) -> dict[str, Any]:
         "max_total_duration_hours": entry.max_total_duration_hours,
         "created_at_wallclock": entry.created_at_wallclock,
         "expires_at_wallclock": entry.expires_at_wallclock,
+        # #1909: False or missing means unknown, not "a chat with no project".
+        "context_known": ctx is not None,
         "context_project": ctx.project if ctx is not None else None,
         "context_branch": ctx.branch if ctx is not None else None,
         "context_permission_mode": ctx.permission_mode if ctx is not None else None,
@@ -1442,12 +1498,14 @@ def _deserialize_entry(data: dict[str, Any]) -> _LoopEntry | None:
         offset = max(0.0, fire_at_wallclock - now_wallclock)
         fire_at_monotonic = now_monotonic + offset
         token = str(data["token"])
-        ctx = RunContext(
-            project=data.get("context_project"),
-            branch=data.get("context_branch"),
-            trigger_source=f"loop:{token}",
-            permission_mode=data.get("context_permission_mode"),
-        )
+        ctx = None
+        if data.get("context_known") or data.get("context_project"):
+            ctx = RunContext(
+                project=data.get("context_project"),
+                branch=data.get("context_branch"),
+                trigger_source=f"loop:{token}",
+                permission_mode=data.get("context_permission_mode"),
+            )
         return _LoopEntry(
             token=token,
             upstream_cron_id=data.get("upstream_cron_id"),

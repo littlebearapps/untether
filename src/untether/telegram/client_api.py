@@ -57,6 +57,9 @@ _UNSENT_ERRORS: tuple[type[httpx.HTTPError], ...] = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
     httpx.PoolTimeout,
+    # #1910: only raised while the proxy sets up the connection (its answer to
+    # CONNECT, or the SOCKS handshake), before the request is written.
+    httpx.ProxyError,
 )
 # May have reached Telegram: repeat only where a duplicate is harmless.
 _IDEMPOTENT_METHODS = frozenset(

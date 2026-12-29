@@ -531,7 +531,7 @@ class TestAtScheduler:
                 at_scheduler.install(tg, recorder, transport, 555)
                 at_scheduler.schedule_delayed_run(
                     555,
-                    None,
+                    10,
                     1,
                     "go",
                     context=captured_context,
@@ -557,6 +557,9 @@ class TestAtScheduler:
         assert args[4].trigger_source is not None
         assert args[4].trigger_source.startswith("at:")
         assert args[9] == "pi"  # engine_override (was None pre-#362)
+        # #1920: the notice is posted in the topic, as the run is.
+        assert args[5] == 10
+        assert transport.sent[0][2].thread_id == 10
 
 
 async def _fake_run_job(*args, **kwargs):

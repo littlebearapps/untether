@@ -1876,12 +1876,15 @@ def _apply_command_barrier(
 
 @dataclass(slots=True, eq=False)
 class _InLine:
-    """A message in a chat's voice line (#1285): transcribing, or behind one."""
+    """A message in a chat's voice line (#1285): transcribing, or behind one.
+    #1914: or an upload (an album: its first caption) that isn't saved yet."""
 
     msg: TelegramIncomingMessage
     scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
     # Past the wait for a ``/listen``: a later stage drops or runs it.
     routing: bool = False
+    # #1914: its files are being saved.
+    upload: bool = False
 
 
 def _dropped_prompt_notice(pending: _PendingPrompt, *, command: str) -> str:
@@ -2338,9 +2341,14 @@ class MediaGroupBuffer:
         settled_in_line: Callable[
             [TelegramIncomingMessage], Awaitable[tuple[bool, Any]]
         ],
+        track_upload: Callable[
+            [TelegramIncomingMessage, Callable[[], None]],
+            tuple[anyio.CancelScope, Callable[[], None]],
+        ],
     ) -> None:
         self._task_group = task_group
         self._settled_in_line = settled_in_line
+        self._track_upload = track_upload
         self._debounce_s = debounce_s
         self._sleep = sleep
         self._cfg = cfg
@@ -2389,6 +2397,11 @@ class MediaGroupBuffer:
                 state.placed()
                 dropped.append(state)
 
+    def drop_late_parts(self, msg: TelegramIncomingMessage) -> None:
+        """#1914: *msg*'s album was dropped while it was being downloaded."""
+        if msg.media_group_id is not None:
+            self._dropped.append((msg.chat_id, msg.media_group_id))
+
     async def dropped_by(self, msg: TelegramIncomingMessage) -> bool:
         """Whether *msg* dropped an album that was meant for the bot."""
         dropped = self._stopped_by.pop((msg.chat_id, msg.message_id), [])
@@ -2425,7 +2438,7 @@ class MediaGroupBuffer:
         self, key: tuple[int, str], placed: Callable[[], None]
     ) -> None:
         async def run_prompt(*args: Any) -> None:
-            placed()  # it joins the line now: the run may last for hours
+            joined()  # the line, now: the run may last for hours
             await self._run_prompt_from_upload(*args)
 
         while True:
@@ -2454,6 +2467,7 @@ class MediaGroupBuffer:
             if not meant:
                 return
             arrival_mode.join(key[0], [msg.message_id for msg in messages])
+            captioned = [m for m in messages if m.text.strip()] or messages
             if state.dropped_by is not None:
                 logger.info(
                     "media_group.dropped",
@@ -2462,21 +2476,23 @@ class MediaGroupBuffer:
                     command=state.dropped_by,
                     message_count=len(messages),
                 )
-                captioned = [m for m in messages if m.text.strip()] or messages
                 await make_reply(self._cfg, captioned[0])(
                     text=dropped_notice(1, command=state.dropped_by)
                 )
                 return
+            scope, joined = self._track_upload(captioned[0], placed)
+            arrival_order.UPLOADED.set(joined)
             try:
-                await handle_media_group(
-                    self._cfg,
-                    messages,
-                    self._topic_store,
-                    run_prompt,
-                    self._resolve_prompt_message,
-                    chat_prefs=self._chat_prefs,
-                    settled_in_line=self._settled_in_line,
-                )
+                with scope:
+                    await handle_media_group(
+                        self._cfg,
+                        messages,
+                        self._topic_store,
+                        run_prompt,
+                        self._resolve_prompt_message,
+                        chat_prefs=self._chat_prefs,
+                        settled_in_line=self._settled_in_line,
+                    )
                 logger.debug(
                     "media_group.flush.ok",
                     chat_id=key[0],
@@ -2499,6 +2515,8 @@ class MediaGroupBuffer:
                     )
                 except Exception:  # noqa: BLE001
                     logger.debug("media_group.flush.notify_failed")
+            finally:
+                joined()
             return
 
 
@@ -3594,8 +3612,10 @@ async def run_main_loop(
                 superseded: Callable[[], bool] | None = None,
                 on_spawn: Callable[[bool], None] | None = None,
                 save_topic: bool = True,
+                stopped: Callable[[], bool] | None = None,
             ) -> None:
-                """``on_spawn`` (#1568): see ``handle_message``."""
+                """``on_spawn`` (#1568): see ``handle_message``. ``stopped``
+                (#1929): what the run belongs to is over; that was said."""
                 # #1717: ``superseded`` — a /new has reached this chat/thread
                 # since the message arrived (default: since now).
                 if superseded is None:
@@ -3604,6 +3624,8 @@ async def run_main_loop(
 
                 async def may_start() -> bool:
                     nonlocal started
+                    if stopped is not None and stopped():
+                        return False
                     if not superseded():
                         plan_id = context.approved_plan if context else None
                         if plan_id and not started:
@@ -3980,6 +4002,20 @@ async def run_main_loop(
                         return True
                 return False
 
+            async def _loop_context(
+                chat_id: int, thread_id: int | None
+            ) -> RunContext | None:
+                """#1909: where a plain message there would run."""
+                _, ambient_context = await resolve_ambient_context(
+                    chat_id, callback_topic_key(chat_id, thread_id)
+                )
+                return cfg.runtime.resolve_message(
+                    text="",
+                    reply_text=None,
+                    ambient_context=ambient_context,
+                    chat_id=chat_id,
+                ).context
+
             trigger_manager: TriggerManager | None = None
             loop_scheduler.install(
                 tg,
@@ -3991,6 +4027,7 @@ async def run_main_loop(
                 default_timezone=lambda: trigger_manager.default_timezone
                 if trigger_manager
                 else None,
+                resolve_context=_loop_context,
             )
 
             # #1219: a readable config holding a secret, or a readable backup.
@@ -5000,6 +5037,23 @@ async def run_main_loop(
             # in a worker thread), so a finite poller waits for them as it
             # does for voice notes, not on a checkpoint count.
             uploads_in_flight: set[anyio.Event] = set()
+            in_line: list[_InLine] = []
+
+            def track_upload(
+                msg: TelegramIncomingMessage, placed: Callable[[], None]
+            ) -> tuple[anyio.CancelScope, Callable[[], None]]:
+                """#1914: ``/cancel`` and ``/new`` stop the upload through the
+                scope, until the returned function is called: it has its place
+                in the arrival line, its files are saved, or it is over."""
+                upload = _InLine(msg, upload=True)
+                in_line.append(upload)
+
+                def joined() -> None:
+                    placed()
+                    if upload in in_line:
+                        in_line.remove(upload)
+
+                return upload.scope, joined
 
             def start_upload(
                 msg: TelegramIncomingMessage,
@@ -5012,18 +5066,23 @@ async def run_main_loop(
                 # Registered before the task starts, so the wait can't miss it.
                 done = anyio.Event()
                 uploads_in_flight.add(done)
-                placed = arrival_order.arrive(msg.chat_id, msg.thread_id)  # #1822
+                scope, placed = track_upload(
+                    msg,
+                    arrival_order.arrive(msg.chat_id, msg.thread_id),  # #1822
+                )
                 if handler is handle_prompt_upload:
                     args = (*args, placed)
 
                 async def _run() -> None:
+                    arrival_order.UPLOADED.set(placed)
                     try:
-                        context = ambient_context
-                        if settings_pending:
-                            dropped, context = await settled_in_line(msg)
-                            if dropped:
-                                return
-                        await handler(*args, context, state.topic_store)
+                        with scope:
+                            context = ambient_context
+                            if settings_pending:
+                                dropped, context = await settled_in_line(msg)
+                                if dropped:
+                                    return
+                            await handler(*args, context, state.topic_store)
                     except Exception as exc:  # noqa: BLE001
                         # #1578: one upload must never cancel the main task
                         # group (and with it every run in every chat).
@@ -5086,6 +5145,7 @@ async def run_main_loop(
                 run_prompt_from_upload=run_prompt_from_upload,
                 resolve_prompt_message=resolve_prompt_message,
                 settled_in_line=lambda msg: settled_in_line(msg),
+                track_upload=track_upload,
             )
 
             async def resolve_ambient_context(
@@ -5390,6 +5450,21 @@ async def run_main_loop(
                         arrival_order.take(
                             _arrival_scope(msg, chat_session_key, topic_key)
                         ),
+                    )
+                    return
+                if (
+                    command_id == "file"
+                    and msg.document is not None
+                    and cfg.files.enabled
+                ):
+                    start_upload(
+                        msg,
+                        ambient_context,
+                        settings_pending,
+                        handle_file_command,
+                        cfg,
+                        msg,
+                        args_text,
                     )
                     return
                 if command_id is not None and _dispatch_builtin_command(
@@ -6023,13 +6098,12 @@ async def run_main_loop(
             # update loop. Later messages in the same chat/topic queue behind
             # it so they keep their order; other chats and button taps don't.
             voice_tails: dict[tuple[int, int | None], anyio.Event] = {}
-            in_line: list[_InLine] = []
 
             async def drop_in_line(msg: TelegramIncomingMessage, command: str) -> bool:
                 """#1894: ``/cancel`` or ``/new`` (*msg*) doesn't wait for its
                 sender's voice notes: they go, with the prompts and files behind
-                them. Commands stay, and so does what others sent. Whether one
-                was meant for the bot."""
+                them, and #1914 the uploads being saved. Commands stay, and so
+                does what others sent. Whether one was meant for the bot."""
                 in_topic = thread_filter_for(msg)
                 dropped = [
                     waiting
@@ -6039,17 +6113,21 @@ async def run_main_loop(
                     and (in_topic is None or in_topic(waiting.msg.thread_id))
                     and not waiting.scope.cancel_called
                     and (
-                        waiting.msg.voice is not None
+                        waiting.upload
+                        or waiting.msg.voice is not None
                         or (not waiting.routing and is_prompt(waiting.msg))
                     )
                 ]
                 for waiting in dropped:
                     waiting.scope.cancel()
+                    if waiting.upload:
+                        media_group_buffer.drop_late_parts(waiting.msg)
                 meant = [
                     w.msg
                     for w in dropped
                     # A /listen on its way: most likely the one that lets it in.
-                    if settings_barrier.pending_before(
+                    if w.upload
+                    or settings_barrier.pending_before(
                         w.msg.chat_id, w.msg.message_id, listen=True
                     )
                     or await media_group_buffer.meant([w.msg])
@@ -6069,6 +6147,7 @@ async def run_main_loop(
                 command_id, args_text = parse_slash_command(msg.text)
                 return (
                     command_id is None
+                    or msg.document is not None  # ``/file put``
                     or command_id in ("continue", "at")
                     or split_followup_command(command_id, args_text) is not None
                     or _is_prompt_directive(command_id, state.reserved_commands)
@@ -6319,6 +6398,7 @@ async def run_main_loop(
                         )
                         and not is_for_bot(update)
                     )
+                    or (in_line and stop_command(update) is not None)  # #1914
                 ):
                     # #1872: an album from before the voice note doesn't wait.
                     drop_albums(update)

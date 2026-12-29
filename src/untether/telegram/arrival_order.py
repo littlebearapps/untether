@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -66,6 +67,10 @@ class Ticket:
 _LINES: dict[Scope, deque[Ticket]] = {}
 # #1822: messages still on their way to a line: ``(chat_id, thread_id)``.
 _ARRIVING: list[tuple[int, int | None]] = []
+# #1914: of the upload this task saves: from here a stop is too late.
+UPLOADED: ContextVar[Callable[[], None] | None] = ContextVar(
+    "untether_uploaded", default=None
+)
 
 
 def arrive(chat_id: int, thread_id: int | None) -> Callable[[], None]:
@@ -80,6 +85,13 @@ def arrive(chat_id: int, thread_id: int | None) -> Callable[[], None]:
             _ARRIVING.remove(entry.pop())
 
     return placed
+
+
+def uploaded() -> None:
+    """#1914: the files this task was sent are saved and nothing else is to be
+    done with them, so ``/cancel`` can't drop them any more."""
+    if (done := UPLOADED.get()) is not None:
+        done()
 
 
 def message_waiting(chat_id: int, thread_filter: ThreadFilter | None) -> bool:

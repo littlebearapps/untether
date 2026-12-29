@@ -53,6 +53,8 @@ If you send a file **without a caption**, Untether saves it to `incoming/<origin
 
 A brief Telegram network error while fetching the file is retried up to three times. If it still fails, the reply says the file wasn't saved and your caption wasn't sent, so you can send both again.
 
+To stop an upload that is still under way, send `/cancel` (not as a reply) or `/new`: your files in that chat or topic aren't saved, a caption doesn't run, and the bot says what it dropped ([#1914](https://github.com/littlebearapps/untether/issues/1914)).
+
 !!! note "iOS: captions on documents"
     Telegram on iOS doesn't always show a caption field when sending files via the "File" picker — the file sends immediately. To add a `/file put <path>` caption on iOS, send photos (which always show the caption field) or use **Telegram Desktop / macOS**, which shows a caption field for all file types. Alternatively, skip the caption and let files auto-save to `incoming/`.
 

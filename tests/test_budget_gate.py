@@ -784,3 +784,30 @@ async def test_1120_run_engine_binds_trigger_and_run_id(
 
     assert bound[0]["trigger"] == "cron:d" and bound[0]["run_id"] == "r-1"
     assert "trigger" not in bound[1] and "run_id" not in bound[1]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("card_gone", [False, True])
+async def test_1935_a_restart_ends_the_queued_card(card_gone: bool) -> None:
+    """The message was told to try again, but its card stayed on "queued"."""
+    from untether.shutdown import request_shutdown, reset_shutdown
+
+    runner, transport, exec_cfg, runtime = _engine_kit()
+    card = MessageRef(channel_id=1, message_id=77)
+    if card_gone:
+
+        async def no_edit(**_: Any) -> None:
+            return None
+
+        transport.edit = no_edit  # type: ignore[method-assign]
+    request_shutdown()
+    try:
+        await _run(exec_cfg, runtime, progress_ref=card)
+    finally:
+        reset_shutdown()
+    told = "Untether is restarting — try again shortly."
+    assert runner.calls == []
+    sent = [c["message"].text for c in transport.send_calls]
+    edits = [(c["ref"], c["message"].text) for c in transport.edit_calls]
+    assert (sent, edits) == (([told], []) if card_gone else ([], [(card, told)]))
+    assert all("reply_markup" not in c["message"].extra for c in transport.edit_calls)

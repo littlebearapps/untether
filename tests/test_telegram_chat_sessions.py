@@ -344,3 +344,20 @@ async def test_1843_a_refused_line_does_not_forget_the_other_projects_session(
     (card,) = [text for text in sent if "belongs to another project" in text]
     assert "cleared" not in card and "starts a new session" not in card
     assert [r.value if r else None for _, r in runner.calls] == [None, "s1", "s1"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", BOUND)
+@pytest.mark.parametrize("topic", [False, True])
+async def test_1935_the_project_used_last_is_the_one_to_switch_back_to(
+    tmp_path: Path, engine: str, topic: bool
+) -> None:
+    """A message into a project's warm process saves no session."""
+    path = tmp_path / "state.json"
+    store = TopicStateStore(path) if topic else ChatSessionStore(path)
+    for n, place in enumerate((HERE, ELSEWHERE)):
+        token = ResumeToken(engine=engine, value=f"s{n}")
+        await store.set_session_resume(1, 7, token, context=place)
+    await store.get_session_resume(1, 7, engine, context=HERE)  # that message
+    third = RunContext(project="third")
+    assert await store.session_kept_elsewhere(1, 7, engine, third) == HERE
