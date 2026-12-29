@@ -84,7 +84,12 @@ from ..runner import (
 )
 from ..schemas import antigravity as agy_schema
 from ..session_costs import RUN_TOKENS_KEY
-from ..utils import antigravity_context, antigravity_quota, antigravity_scan
+from ..utils import (
+    antigravity_context,
+    antigravity_continue,
+    antigravity_quota,
+    antigravity_scan,
+)
 from ..utils.antigravity_argv import MODEL_ID_PUNCTUATION_TEXT, native_compact_prompt
 from ..utils.antigravity_redact import redact_agy_text
 from ..utils.antigravity_state import (
@@ -226,6 +231,10 @@ CONTINUE_UNREADABLE_TEXT = (
     "Untether couldn't read Antigravity's record of recent conversations, so "
     "/continue didn't resume anything. Send a normal message instead, or "
     "reply to a resume line to carry on a particular conversation."
+)
+CONTINUE_BUSY_TEXT = (
+    "⏳ An Antigravity run is still active in this conversation. Let it finish "
+    "(or /cancel it), then send /continue again."
 )
 CONTINUE_BLOCK = "continue_unresolved"
 # #1864: agy always works in the folder a conversation started in.
@@ -1887,6 +1896,12 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if from_continue:
             # #1039: from here on the run is an ordinary resume by id.
             resume, continue_block = await self._resolve_continue()
+            if resume is not None and not await self._conversation_free(resume):
+                continue_block = EventFactory(ENGINE).completed_error(
+                    error=CONTINUE_BUSY_TEXT,
+                    resume=None,
+                    usage={PRESPAWN_BLOCKED_KEY: CONTINUE_BLOCK},
+                )
             if continue_block is not None:
                 yield continue_block
                 return
@@ -1977,6 +1992,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     if turn_end and state is not None and not agy_live.stopping(state):
                         # An error end was reported; nothing was cancelled.
                         state.unanswered = False
+                    if turn_end and state is not None and state.session_id:
+                        base = get_run_base_dir()
+                        if base is not None:  # #1936
+                            antigravity_continue.note_turn(base, state.session_id)
                     if turn_end and state is not None and state.warm:
                         # Only now is the session between turns (#977-3).
                         await agy_live.turn_ended(state)
@@ -2150,8 +2169,6 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         see the register in ``docs/reference/runners/antigravity/runner.md``).
         Never falls back to ``--continue``.
         """
-        from ..utils import antigravity_continue
-
         base = get_run_base_dir()
         reason = "no_run_dir"
         if base is not None:
@@ -2190,6 +2207,22 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             resume=None,
             usage={PRESPAWN_BLOCKED_KEY: CONTINUE_BLOCK},
         )
+
+    async def _conversation_free(self, resume: ResumeToken) -> bool:
+        """#1275: never a second ``agy`` on one conversation. The scheduler has
+        closed an idle holder; this catches one that came since (#1936). False
+        while a run is working in it."""
+        await agy_live.close(resume.value, "continue", only_if_idle=True)
+        lock = self.lock_for(resume)
+        with anyio.move_on_after(2 * agy_live.EXIT_GRACE_S):
+            while (
+                holder := agy_live.entry(resume.value)
+            ) is not None or lock.value == 0:
+                if agy_live.accepting(holder):
+                    return False
+                await anyio.sleep(agy_live.INJECT_POLL_S)
+            return True
+        return False
 
     def _other_folder_refusal(
         self, resume: ResumeToken | None, from_continue: bool

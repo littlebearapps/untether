@@ -267,11 +267,11 @@ def record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return path
 
 
-async def _continue(base: Path) -> list[Any]:
+async def _continue(base: Path, runner: AntigravityRunner | None = None) -> list[Any]:
     """``/continue`` with *base* as the run directory (set in the test's own
     context, as the bridge does)."""
     assert os.access(FAKE_AGY, os.X_OK), f"chmod +x {FAKE_AGY}"
-    runner = AntigravityRunner(antigravity_cmd=str(FAKE_AGY))
+    runner = runner or AntigravityRunner(antigravity_cmd=str(FAKE_AGY))
     resume = ResumeToken(engine=ENGINE, value="", is_continue=True)
     token = set_run_base_dir(base)
     try:
@@ -310,6 +310,23 @@ async def test_continue_passes_this_projects_conversation(
     assert "--continue" not in rec["argv"]
     assert os.path.realpath(rec["cwd"]) == os.path.realpath(proj)
     assert [e for e in logs if e["event"] == "antigravity.continue.resolved"]
+
+
+@pytest.mark.anyio
+async def test_1936_continue_never_starts_a_second_agy_on_a_conversation(
+    cache: Path,
+    record: Path,
+    tree: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(agy.agy_live, "EXIT_GRACE_S", 0.1)
+    _write(cache, {str(tree["proj"]): CONV})
+    runner = AntigravityRunner(antigravity_cmd=str(FAKE_AGY))
+    lock = runner.lock_for(ResumeToken(engine=ENGINE, value=CONV))
+    async with lock:  # another run is working in it
+        events = await _continue(tree["proj"], runner)
+        _refused(events, agy.CONTINUE_BUSY_TEXT, record)
+    assert (await _continue(tree["proj"], runner))[-1].ok is True
 
 
 @pytest.mark.anyio
