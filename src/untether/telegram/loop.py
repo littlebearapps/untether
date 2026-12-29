@@ -2397,6 +2397,11 @@ class MediaGroupBuffer:
                 state.placed()
                 dropped.append(state)
 
+    def drop_late_parts(self, msg: TelegramIncomingMessage) -> None:
+        """#1914: *msg*'s album was dropped while it was being downloaded."""
+        if msg.media_group_id is not None:
+            self._dropped.append((msg.chat_id, msg.media_group_id))
+
     async def dropped_by(self, msg: TelegramIncomingMessage) -> bool:
         """Whether *msg* dropped an album that was meant for the bot."""
         dropped = self._stopped_by.pop((msg.chat_id, msg.message_id), [])
@@ -2512,8 +2517,6 @@ class MediaGroupBuffer:
                     logger.debug("media_group.flush.notify_failed")
             finally:
                 joined()
-                if scope.cancel_called:
-                    self._dropped.append(key)  # late parts go with it
             return
 
 
@@ -6117,6 +6120,8 @@ async def run_main_loop(
                 ]
                 for waiting in dropped:
                     waiting.scope.cancel()
+                    if waiting.upload:
+                        media_group_buffer.drop_late_parts(waiting.msg)
                 meant = [
                     w.msg
                     for w in dropped

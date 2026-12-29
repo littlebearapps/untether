@@ -295,3 +295,31 @@ async def test_1914_a_file_another_upload_uses_too_stays(
     )
     assert saved == ["quick11.txt"]
     assert "Dropped 1 message" in _notice(sent)
+
+
+async def test_1914_a_file_that_was_changed_since_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """By an agent or an editor, while the album's next part was downloaded."""
+    download = SlowBot.download_file
+
+    async def edit_first(self, file_path: str) -> bytes:
+        for path in tmp_path.rglob("quick11.txt"):
+            path.write_text("edited")
+        return await download(self, file_path)
+
+    monkeypatch.setattr(SlowBot, "download_file", edit_first)
+    saved, _, _ = await _drive(
+        tmp_path, _album("/file put kept/"), [_msg("/cancel", 13)]
+    )
+    assert saved == ["quick11.txt"]
+
+
+async def test_1914_the_same_file_twice_in_a_dropped_album(tmp_path: Path) -> None:
+    first, slow = _album("read this")
+    saved, prompts, _ = await _drive(
+        tmp_path,
+        [first, replace(first, message_id=10, text=""), slow],
+        [_msg("/cancel", 13)],
+    )
+    assert saved == [] and prompts == []

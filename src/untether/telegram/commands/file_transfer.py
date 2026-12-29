@@ -71,8 +71,9 @@ class _FilePutResult:
     # True when an identical file was already there and nothing was written
     # (#1031); ``rel_path`` is then that existing file.
     reused: bool = False
-    # The new file (None: written over another, ``--force``).
+    # The new file (None: written over another, ``--force``) as it was written.
     created: Path | None = None
+    stamp: tuple[int, int] | None = None
 
 
 # #1914: the last upload that wrote or reused a file, while it matters.
@@ -396,7 +397,8 @@ async def _save_document_payload(
 
         identical = await anyio.to_thread.run_sync(_find_identical)
         await anyio.lowlevel.checkpoint_if_cancelled()  # #1914
-        if identical is not None:
+        # Not one that a dropped album has just taken back (``_discard_saved``).
+        if identical is not None and os.path.exists(identical):
             reused_path = identical.relative_to(root)
             logger.info(
                 "file_transfer.reused",
@@ -437,16 +439,29 @@ async def _save_document_payload(
         size=len(payload),
         error=None,
         created=created,
+        stamp=_stamp(target),
     )
     _OWNER[target] = result
     return result
 
 
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns
+
+
 def _discard_saved(saved: Sequence[_FilePutResult]) -> None:
     """#1914: a dropped album leaves no half behind. Not a file that it wrote
-    over another, or that a later upload uses too."""
+    over another, that changed since, or that another upload uses too."""
     for item in saved:
-        if item.created is not None and _OWNER.get(item.created) is item:
+        if (
+            item.created is not None
+            and any(_OWNER.get(item.created) is own for own in saved)
+            and item.stamp == _stamp(item.created)
+        ):
             with suppress(OSError):
                 item.created.unlink()
 

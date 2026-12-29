@@ -36,6 +36,8 @@ pytestmark = pytest.mark.anyio
 
 CHAT = 123
 SESSION = "conv-1"
+# Due only when a test says so (``_fire_now``, or a restored entry's own time).
+RARELY = "0 0 1 6 *"
 
 
 @pytest.fixture(autouse=True)
@@ -78,7 +80,7 @@ class LoopRunner(MockRunner):
                 id="toolu_1",
                 name=self.tool,
                 input={
-                    "cron": "* * * * *",
+                    "cron": RARELY,
                     "delaySeconds": 900,
                     "prompt": "tick",
                 },
@@ -254,7 +256,7 @@ async def test_1909_only_the_project_and_branch_go_along(tmp_path: Path) -> None
         async with anyio.create_task_group() as tg:
             loop_scheduler.install(tg, run_job, FakeTransport(), 1)
             token, error = claude_runner._register_cron_from_input(
-                state, "t1", {"cron": "* * * * *", "prompt": "x"}, session_id=SESSION
+                state, "t1", {"cron": RARELY, "prompt": "x"}, session_id=SESSION
             )
             tg.cancel_scope.cancel()
     finally:
@@ -304,7 +306,7 @@ async def test_1909_a_job_with_no_project_to_find_is_dropped_with_a_notice(
             raise OSError("unreadable")
 
         monkeypatch.setattr(telegram_loop, "_merge_topic_context", boom)
-    path = _save(tmp_path, _saved_entry(kind="cron", cron_expression="* * * * *"))
+    path = _save(tmp_path, _saved_entry(kind="cron", cron_expression=RARELY))
 
     async def poller(_cfg: TelegramBridgeConfig):
         await _until(lambda: transport.send_calls)
@@ -337,7 +339,7 @@ async def test_1909_a_chat_without_any_project_keeps_its_loops(tmp_path: Path) -
                 loop_scheduler.register_pending_cron(
                     session_id=SESSION,
                     tool_use_id="t",
-                    cron_expression="* * * * *",
+                    cron_expression=RARELY,
                     prompt="x",
                     recurring=True,
                     chat_id=CHAT,
@@ -394,7 +396,7 @@ async def _during_a_job(
     transport = FakeTransport()
     job = _saved_entry(
         kind="cron",
-        cron_expression="* * * * *",
+        cron_expression=RARELY,
         recurring=recurring,
         context_project="alpha",
         **(entry or {}),
@@ -417,7 +419,7 @@ async def _during_a_job(
         for item in updates if isinstance(updates, list) else [updates]:
             yield item
         await _until(lambda: any("cancelled` ·" in t for t in _texts(transport)))
-        await anyio.sleep(0.1)
+        await anyio.sleep(0.3)
         left.update(loop_scheduler._PENDING_BY_TOKEN)
 
     await telegram_loop.run_main_loop(_cfg(tmp_path, runner, transport), poller)
@@ -491,6 +493,22 @@ async def test_1934_a_cancel_of_one_run_says_that_the_loop_goes_on(
     assert _texts(transport).count(GOES_ON) == 1
 
 
+@pytest.mark.parametrize(("limit", "goes_on"), [(1, False), (2, True)])
+async def test_1934_the_last_jobs_loop_does_not_go_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int, goes_on: bool
+) -> None:
+    """Counted before the job ends, which can be before Telegram has taken the
+    answer to the tap."""
+
+    async def slow_answer(self, *_: Any, **__: Any) -> bool:
+        await anyio.sleep(0.2)
+        return True
+
+    monkeypatch.setattr(FakeBot, "answer_callback_query", slow_answer)
+    transport, _ = await _during_a_job(tmp_path, _tap, entry={"max_iterations": limit})
+    assert (GOES_ON in _texts(transport)) is goes_on
+
+
 @pytest.mark.parametrize("how", ["typed", "button"])
 async def test_1934_a_one_off_job_is_just_cancelled(tmp_path: Path, how: str) -> None:
     transport, left = await _during_a_job(
@@ -516,7 +534,7 @@ async def test_1934_a_cancel_of_an_ordinary_run(
         tmp_path,
         _saved_entry(
             kind=kind,
-            cron_expression="0 0 1 1 *" if kind == "cron" else None,
+            cron_expression=RARELY if kind == "cron" else None,
             recurring=kind == "cron",
             fire_at_wallclock=time.time() + 600,
             context_project="alpha",
@@ -565,7 +583,7 @@ async def test_1929_a_job_stopped_while_the_old_session_closes_never_starts(
         tmp_path,
         _saved_entry(
             kind="cron",
-            cron_expression="* * * * *",
+            cron_expression=RARELY,
             recurring=True,
             context_project="alpha",
         ),

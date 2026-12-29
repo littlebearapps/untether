@@ -188,7 +188,8 @@ def _drop_loops_of(
 async def _say_loop_goes_on(
     cfg: TelegramBridgeConfig, chat_id: int, reply_to: int, task: RunningTask
 ) -> None:
-    if _loop_goes_on(chat_id, None, task):
+    # Unless a typed /cancel has stopped it in the meantime.
+    if loop_scheduler.pending_for_chat(chat_id):
         await send_plain(
             cfg.exec_cfg.transport,
             chat_id=chat_id,
@@ -486,6 +487,7 @@ async def handle_cancel(
             idle=1,
             progress_message_ids=[reply_id],
         )
+        goes_on = _loop_goes_on(chat_id, None, running_task)
         running_task.cancel_requested.set()
         plans = await _cancel_plans_of(cfg, chat_id, running_task)
         await reply(
@@ -494,7 +496,8 @@ async def handle_cancel(
             else "nothing is currently running for that message — "
             f"{_idle_closed_label(1)}."
         )
-        await _say_loop_goes_on(cfg, chat_id, msg.message_id, running_task)
+        if goes_on:
+            await _say_loop_goes_on(cfg, chat_id, msg.message_id, running_task)
         return
     logger.info(
         "cancel.requested",
@@ -505,10 +508,12 @@ async def handle_cancel(
     if scheduler is not None:
         scheduler.drop_if_unwritten(progress_ref.channel_id, progress_ref.message_id)
     running_task.cancel_reply_due = True
+    goes_on = _loop_goes_on(chat_id, None, running_task)
     running_task.cancel_requested.set()
     _drop_first_start_waiters(chat_id, running_task)
     await _cancel_plans_of(cfg, chat_id, running_task)
-    await _say_loop_goes_on(cfg, chat_id, msg.message_id, running_task)
+    if goes_on:
+        await _say_loop_goes_on(cfg, chat_id, msg.message_id, running_task)
 
 
 async def _reply_nothing_running(
@@ -617,6 +622,7 @@ async def handle_callback_cancel(
     note_card_cancelled(running_task, progress_ref)
     if scheduler is not None:
         scheduler.drop_if_unwritten(progress_ref.channel_id, progress_ref.message_id)
+    goes_on = _loop_goes_on(query.chat_id, None, running_task)
     running_task.cancel_requested.set()
     _drop_first_start_waiters(query.chat_id, running_task)
     await _cancel_plans_of(cfg, query.chat_id, running_task)
@@ -624,7 +630,8 @@ async def handle_callback_cancel(
         callback_query_id=query.callback_query_id,
         text=f"{_idle_closed_label(1)}." if idle else "cancelling...",
     )
-    await _say_loop_goes_on(cfg, query.chat_id, query.message_id, running_task)
+    if goes_on:
+        await _say_loop_goes_on(cfg, query.chat_id, query.message_id, running_task)
 
 
 async def _remove_unconfirmed_progress(
