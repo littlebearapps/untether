@@ -139,6 +139,9 @@ class _LoopEntry:
     cancel_event: anyio.Event = field(default_factory=anyio.Event)
     cancelled: bool = False
     fired: bool = False
+    # #1929: by the user, so its job must not start either. Claude's own
+    # CronDelete, or a cap, lets the job at hand finish.
+    stopped: bool = False
 
 
 # Module globals — mirror at_scheduler.py shape so install/uninstall feels
@@ -524,6 +527,7 @@ def cancel_by_token(token: str, *, reason: str = "user_cancel") -> bool:
     if entry is None or entry.cancelled:
         return False
     entry.cancelled = True
+    entry.stopped = reason == "user_cancel"
     entry.cancel_event.set()
     _drop_indexes(entry)
     _DO_NOT_RESUME_AT[entry.resume_token] = time.time()
@@ -1150,6 +1154,7 @@ async def _spawn_loop_iteration(entry: _LoopEntry) -> bool:
             None,  # on_thread_known
             entry.engine_override,
             None,  # progress_ref
+            stopped=lambda: entry.stopped,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(

@@ -25,9 +25,10 @@ from untether.runners import claude as claude_runner
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.settings import TelegramTopicsSettings
-from untether.telegram.bridge import TelegramBridgeConfig
+from untether.telegram.bridge import CANCEL_CALLBACK_DATA, TelegramBridgeConfig
 from untether.telegram.topic_state import TopicStateStore, resolve_state_path
-from untether.telegram.types import TelegramIncomingMessage
+from untether.telegram.types import TelegramCallbackQuery, TelegramIncomingMessage
+from untether.transport import MessageRef
 from untether.transport_runtime import TransportRuntime
 from untether.utils.paths import get_run_base_dir, get_run_thread_id
 
@@ -369,3 +370,246 @@ async def test_1909_the_log_context_of_the_run_that_set_it_up_ends_with_it() -> 
         await _until(lambda: logged)
         tg.cancel_scope.cancel()
     assert logged == [{}]
+
+
+# ---------------------------------------------------------------------------
+# #1934: /cancel while a loop's job works
+# ---------------------------------------------------------------------------
+
+LOOP_STOPPED = "❌ cancelled 1 active loop."
+GOES_ON = "The loop goes on. Send /cancel (not as a reply) to stop it."
+
+
+async def _during_a_job(
+    tmp_path: Path,
+    update: Callable[[MessageRef], Any],
+    *,
+    recurring: bool = True,
+    entry: dict[str, Any] | None = None,
+    others: tuple[dict[str, Any], ...] = (),
+) -> tuple[FakeTransport, set[str]]:
+    """Send ``update(card)`` while the loop's first job works; what was said
+    and the loops left."""
+    runner = LoopRunner(hold=True)
+    transport = FakeTransport()
+    job = _saved_entry(
+        kind="cron",
+        cron_expression="* * * * *",
+        recurring=recurring,
+        context_project="alpha",
+        **(entry or {}),
+    )
+    _save(tmp_path, job, *others)
+    left: set[str] = set()
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        await _until(lambda: loop_scheduler.active_count())
+        await anyio.sleep(0.05)
+        if not runner.jobs:
+            loop_scheduler._TASK_GROUP.start_soon(loop_scheduler._fire, job["token"])
+        await _until(lambda: runner.jobs)
+        card = next(
+            c["ref"]
+            for c in transport.send_calls
+            if "claude" in c["message"].text and "/loop" not in c["message"].text
+        )
+        updates = update(card)
+        for item in updates if isinstance(updates, list) else [updates]:
+            yield item
+        await _until(lambda: any("cancelled` ·" in t for t in _texts(transport)))
+        await anyio.sleep(0.1)
+        left.update(loop_scheduler._PENDING_BY_TOKEN)
+
+    await telegram_loop.run_main_loop(_cfg(tmp_path, runner, transport), poller)
+    assert len(runner.jobs) == 1
+    return transport, left
+
+
+def _tap(card: MessageRef) -> TelegramCallbackQuery:
+    return TelegramCallbackQuery(
+        transport="telegram",
+        chat_id=CHAT,
+        message_id=int(card.message_id),
+        callback_query_id="q1",
+        data=CANCEL_CALLBACK_DATA,
+        sender_id=CHAT,
+    )
+
+
+async def test_1934_a_typed_cancel_during_a_job_stops_the_loop(tmp_path: Path) -> None:
+    transport, left = await _during_a_job(tmp_path, lambda _card: _msg("/cancel", 20))
+    assert left == set()
+    assert _texts(transport).count(LOOP_STOPPED) == 1
+
+
+async def test_1934_also_when_the_job_is_being_stopped_already(tmp_path: Path) -> None:
+    transport, left = await _during_a_job(
+        tmp_path, lambda card: [_tap(card), _msg("/cancel", 20)]
+    )
+    assert left == set()
+    assert LOOP_STOPPED in _texts(transport)
+    assert "already stopping it." not in _texts(transport)
+
+
+async def test_1934_only_the_topics_own_loops(tmp_path: Path) -> None:
+    topic = {"thread_id": 7}
+    other = _saved_entry(
+        token="ut_loop_other",
+        tool_use_id="t2",
+        thread_id=8,
+        fire_at_wallclock=time.time() + 600,
+        context_project="alpha",
+    )
+    same = {**other, "token": "ut_loop_same", "tool_use_id": "t3", "thread_id": 7}
+    _, left = await _during_a_job(
+        tmp_path,
+        lambda _card: _msg(
+            "/cancel",
+            20,
+            thread_id=7,
+            chat_type="supergroup",
+            is_forum=True,
+            is_topic_message=True,
+        ),
+        entry=topic,
+        others=(other, same),
+    )
+    assert left == {"ut_loop_other"}
+
+
+@pytest.mark.parametrize("how", ["reply", "button"])
+async def test_1934_a_cancel_of_one_run_says_that_the_loop_goes_on(
+    tmp_path: Path, how: str
+) -> None:
+    transport, left = await _during_a_job(
+        tmp_path,
+        lambda card: _tap(card)
+        if how == "button"
+        else _msg("/cancel", 20, reply_to_message_id=int(card.message_id)),
+    )
+    assert left == {"ut_loop_00000001"}
+    assert _texts(transport).count(GOES_ON) == 1
+
+
+@pytest.mark.parametrize("how", ["typed", "button"])
+async def test_1934_a_one_off_job_is_just_cancelled(tmp_path: Path, how: str) -> None:
+    transport, left = await _during_a_job(
+        tmp_path,
+        lambda card: _tap(card) if how == "button" else _msg("/cancel", 20),
+        recurring=False,
+    )
+    assert left == set()
+    assert not any("loop goes on" in t or "active loop" in t for t in _texts(transport))
+
+
+@pytest.mark.parametrize(
+    ("kind", "stops"), [("cron", False), ("wakeup", True)], ids=["cron", "self_paced"]
+)
+async def test_1934_a_cancel_of_an_ordinary_run(
+    tmp_path: Path, kind: str, stops: bool
+) -> None:
+    """It leaves the loops Untether runs; a self-paced wake-up belongs to the
+    session it stops, and would start that again."""
+    runner = LoopRunner(hold=True)
+    transport = FakeTransport()
+    _save(
+        tmp_path,
+        _saved_entry(
+            kind=kind,
+            cron_expression="0 0 1 1 *" if kind == "cron" else None,
+            recurring=kind == "cron",
+            fire_at_wallclock=time.time() + 600,
+            context_project="alpha",
+        ),
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _msg("Loop iteration (typed)", 10)
+        await _until(lambda: runner.jobs)
+        yield _msg("/cancel", 20)
+        await _until(lambda: any("cancelled` ·" in t for t in _texts(transport)))
+        await anyio.sleep(0.1)
+        assert loop_scheduler.active_count() == (0 if stops else 1)
+
+    await telegram_loop.run_main_loop(_cfg(tmp_path, runner, transport), poller)
+    assert (LOOP_STOPPED in _texts(transport)) is stops
+
+
+# ---------------------------------------------------------------------------
+# #1929: /cancel in the second a job starts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command", ["/cancel", "/new"])
+async def test_1929_a_job_stopped_while_the_old_session_closes_never_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    from untether import live_sessions
+
+    closing, closed = anyio.Event(), anyio.Event()
+
+    async def wait_for_handoff(session_id: str, timeout_s: float) -> str:
+        closing.set()
+        await closed.wait()
+        return "exited"
+
+    monkeypatch.setattr(
+        live_sessions.live_backend("claude"),
+        "wait_for_handoff",
+        wait_for_handoff,
+        raising=False,
+    )
+    runner = LoopRunner()
+    transport = FakeTransport()
+    _save(
+        tmp_path,
+        _saved_entry(
+            kind="cron",
+            cron_expression="* * * * *",
+            recurring=True,
+            context_project="alpha",
+        ),
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        with anyio.fail_after(5):
+            await closing.wait()
+        yield _msg(command, 20)
+        await anyio.sleep(0.1)
+        closed.set()
+        await anyio.sleep(0.2)
+        assert loop_scheduler.active_count() == 0
+
+    await telegram_loop.run_main_loop(_cfg(tmp_path, runner, transport), poller)
+    assert runner.jobs == []
+    said = _texts(transport)
+    assert not any("starting" in t or "sent just before" in t for t in said)
+    assert (LOOP_STOPPED in said) is (command == "/cancel")
+
+
+async def test_1929_a_job_that_ends_its_own_loop_works_on(tmp_path: Path) -> None:
+    """Claude's CronDelete stops the jobs after this one."""
+    asked: list[bool] = []
+
+    async def run_job(*_args: Any, stopped: Callable[[], bool], **_kw: Any) -> None:
+        for reason in ("cron_delete", "user_cancel"):
+            entry = next(iter(entries))
+            loop_scheduler._PENDING_BY_TOKEN[entry.token] = entry
+            entry.cancelled = False
+            loop_scheduler.cancel_by_token(entry.token, reason=reason)
+            asked.append(stopped())
+
+    entries: list[Any] = []
+    async with anyio.create_task_group() as tg:
+        loop_scheduler.install(tg, run_job, FakeTransport(), 1)
+        loop_scheduler.register_pending_wakeup(
+            session_id=SESSION,
+            tool_use_id="t",
+            delay_seconds=0.01,
+            prompt="x",
+            chat_id=CHAT,
+        )
+        entries += loop_scheduler.pending_for_chat(CHAT)
+        await _until(lambda: len(asked) == 2)
+        tg.cancel_scope.cancel()
+    assert asked == [False, True]

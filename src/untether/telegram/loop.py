@@ -3594,8 +3594,10 @@ async def run_main_loop(
                 superseded: Callable[[], bool] | None = None,
                 on_spawn: Callable[[bool], None] | None = None,
                 save_topic: bool = True,
+                stopped: Callable[[], bool] | None = None,
             ) -> None:
-                """``on_spawn`` (#1568): see ``handle_message``."""
+                """``on_spawn`` (#1568): see ``handle_message``. ``stopped``
+                (#1929): what the run belongs to is over; that was said."""
                 # #1717: ``superseded`` — a /new has reached this chat/thread
                 # since the message arrived (default: since now).
                 if superseded is None:
@@ -3604,6 +3606,8 @@ async def run_main_loop(
 
                 async def may_start() -> bool:
                     nonlocal started
+                    if stopped is not None and stopped():
+                        return False
                     if not superseded():
                         plan_id = context.approved_plan if context else None
                         if plan_id and not started:
