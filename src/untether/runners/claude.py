@@ -8292,6 +8292,20 @@ def _waiting_plan(
     return body if body and body.strip() else None
 
 
+def _plan_changed_under_card(
+    state: ClaudeStreamState, request_id: str, *, session_id: str
+) -> bool:
+    """#1860, #1856: Approve would carry out another plan than the card shows."""
+    shown = state.outline_plans[request_id]
+    if _waiting_plan(state, request_id, session_id=session_id) != shown:
+        return True
+    # #1913: that can be what Claude wrote, while its write has no result yet.
+    # By the time of a tap it's on disk, so the file must say the same.
+    path, _ = state.plan_bases.get(request_id, (state.plan_file_path, None))
+    disk = _read_plan_file(path) if path is not None else None
+    return bool(disk and disk.strip()) and disk != shown
+
+
 def _reset_outline(state: ClaudeStreamState) -> None:
     state.max_text_len_since_cooldown = 0
     state.outline_text = None
@@ -11162,12 +11176,13 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             and plan_session is not None
             and plan_state is not None
             and request_id in plan_state.outline_plans
-            and _waiting_plan(plan_state, request_id, session_id=plan_session)
-            != plan_state.outline_plans[request_id]
+            and _plan_changed_under_card(
+                plan_state, request_id, session_id=plan_session
+            )
         ):
-            # #1860, #1856: the plan file changed under the card (a write that
-            # failed just now, a hook, a person). Same answer as without a tap,
-            # and the tap reads "withdrew", not "approved".
+            # The plan file changed under the card (a write that failed just
+            # now, a hook, a person). Same answer as without a tap, and the tap
+            # reads "withdrew", not "approved".
             approved, rejects_plan = False, False
             deny_message = _PLAN_CHANGED_DENY
             _OUTLINE_PENDING.add(plan_session)
