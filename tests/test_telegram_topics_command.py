@@ -1217,7 +1217,16 @@ async def test_1935_two_ctx_set_are_confirmed_in_order(tmp_path: Path) -> None:
     """The first one's rename used to hold its reply back past the second's."""
     from untether.telegram import settings_barrier
 
-    transport = FakeTransport()
+    second_said = anyio.Event()
+
+    class Transport(FakeTransport):
+        async def send(self, **kwargs):
+            ref = await super().send(**kwargs)
+            if "@two" in kwargs["message"].text:
+                second_said.set()
+            return ref
+
+    transport = Transport()
     runtime, _ = _runtime(tmp_path)
     store = TopicStateStore(tmp_path / "topics.json")
     names: list[str] = []
@@ -1226,7 +1235,8 @@ async def test_1935_two_ctx_set_are_confirmed_in_order(tmp_path: Path) -> None:
         async def edit_forum_topic(self, *_, name: str, **__) -> bool:
             names.append(name)
             if len(names) == 1:
-                await anyio.sleep(0.2)
+                with anyio.fail_after(5):
+                    await second_said.wait()
             return True
 
     cfg = replace(_topic_cfg(transport), runtime=runtime, bot=SlowBot())

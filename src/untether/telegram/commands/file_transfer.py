@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -74,9 +74,11 @@ class _FilePutResult:
     # The new file (None: written over another, ``--force``) as it was written.
     created: Path | None = None
     stamp: tuple[int, int] | None = None
+    # The uploads that reused it since.
+    reuses: list[_FilePutResult] = field(default_factory=list)
 
 
-# #1914: the last upload that wrote or reused a file, while it matters.
+# #1914: the last upload that wrote a file, while it matters.
 _OWNER: WeakValueDictionary[Path, _FilePutResult] = WeakValueDictionary()
 
 
@@ -413,7 +415,8 @@ async def _save_document_payload(
                 error=None,
                 reused=True,
             )
-            _OWNER[identical] = result
+            if (owner := _OWNER.get(identical)) is not None:
+                owner.reuses.append(result)
             return result
     # #1914: a /cancel or /new that came as the download ended.
     await anyio.lowlevel.checkpoint_if_cancelled()
@@ -459,7 +462,8 @@ def _discard_saved(saved: Sequence[_FilePutResult]) -> None:
     for item in saved:
         if (
             item.created is not None
-            and any(_OWNER.get(item.created) is own for own in saved)
+            and _OWNER.get(item.created) is item
+            and all(any(use is own for own in saved) for use in item.reuses)
             and item.stamp == _stamp(item.created)
         ):
             with suppress(OSError):
