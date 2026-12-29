@@ -945,10 +945,19 @@ async def test_1911_read_while_the_run_is_cancelled(
         steer_read_on_interrupt=read,
     )
 
+    accepted = anyio.Event()
+    answered = gate.CodexAppServerRunner._on_steer_response
+
+    def on_response(msg: Any, state: Any) -> None:
+        answered(msg, state)
+        accepted.set()
+
+    monkeypatch.setattr(
+        gate.CodexAppServerRunner, "_on_steer_response", staticmethod(on_response)
+    )
+
     async def cancel(_rid: str, _card: int) -> Any:
-        while not _steers(fake):
-            await anyio.sleep(0.01)
-        await anyio.sleep(0.1)  # accepted
+        await accepted.wait()
         return _388_msg("/cancel", 1, message_id=530)
 
     transport = await _chat(fake, step, cancel, monkeypatch=monkeypatch, live=True)

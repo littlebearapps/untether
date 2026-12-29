@@ -1689,7 +1689,11 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # A resumed run shows no question tool: it may be a slow end of the turn.
         # Codex puts the options of a question below it, one "- " line each.
         guess = state.resumed or not state.turn_questions
-        if guess and "?" not in text and not text.rpartition("\n")[2].startswith("- "):
+        options = any(
+            asked.rstrip().rpartition("\n")[2].startswith("- ")
+            for asked in (text, *state.turn_questions)
+        )
+        if guess and "?" not in text and not options:
             return []
         return [
             state.factory.action_completed(

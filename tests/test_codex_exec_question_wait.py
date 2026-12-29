@@ -401,12 +401,14 @@ async def test_1933_a_question_without_a_question_mark_is_on_the_card(
     text = "Choose a colour:\n- Red\n- Blue"
     asked = _msg(text)
     asked["item"]["phase"] = "final_answer"
-    asks = [asked] if resumed else [asked, _item_event(*ASK)]
+    wait = _msg("I'll wait.")
+    wait["item"]["phase"] = "final_answer"
+    asks = [asked, wait] if resumed else [asked, _item_event(*ASK)]
     codex = _codex(tmp_path, STARTED, TURN, *asks, COMMAND, 1.5, _done(5, 1))
     resume = ResumeToken(engine="codex", value=THREAD) if resumed else None
     rows = [e.action.title for e in await _events(codex, resume) if _is_question_row(e)]
     assert [row.partition("): ")[2] for row in rows] == [
-        "Choose a colour: - Red - Blue"
+        "Choose a colour: - Red - Blue" + (" I'll wait." if resumed else "")
     ]
 
 
