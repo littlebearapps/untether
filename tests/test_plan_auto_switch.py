@@ -141,6 +141,8 @@ class _Codex(MockRunner):
         plan_mod.turn_started(token.value)
         yield StartedEvent(engine="codex", resume=token, title="t")
         usage = None
+        if text == "take your time":
+            await anyio.sleep_forever()
         if text == "plan it":
             await self.turn.wait()
             state = gate.AppServerRunState(factory=EventFactory("codex"))
@@ -526,6 +528,64 @@ async def test_1925_a_message_that_was_refused_still_counts(
 
     await codex.drive(script)
     assert [text for text, _ in codex.runner.ran] == ["plan it", APPROVE]
+
+
+@pytest.mark.parametrize("mode", ["plan-auto", "plan"])
+async def test_1925_cancelling_the_newer_message_closes_the_card(
+    codex: Any, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Its run had begun, so the plan was over, but the card kept its buttons
+    and "this plan waits for you": only a finished run took them off."""
+    at_the_gate, go_on = anyio.Event(), anyio.Event()
+    enqueue = plan_mod.enqueue_approved
+
+    async def gated(*args: Any, **kwargs: Any) -> Any:
+        at_the_gate.set()
+        await go_on.wait()
+        return await enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(plan_mod, "enqueue_approved", gated)
+    cards: list[str] = []
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode(mode)
+        yield _msg("plan it", 10)
+        codex.runner.turn.set()
+        await _wait_for(lambda: codex.runner.card)
+        rid = codex.runner.card["id"]
+        cards.append(rid)
+        note_review_card_ref(rid, MessageRef(channel_id=CHAT, message_id=900))
+        if mode == "plan-auto":
+            await at_the_gate.wait()
+        yield _msg("take your time", 11)
+        await transport.card_in_flight.wait()
+        go_on.set()
+        await anyio.sleep(0.05)
+        transport.release.set()
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+        yield _msg("/cancel", 12)
+        await anyio.sleep(0.2)
+
+    transport = CardGatedTransport()
+    await codex.drive(script, transport=transport)
+    edits = [c["message"] for c in transport.edit_calls if c["ref"].message_id == 900]
+    assert "No longer current" in edits[-1].text
+    assert edits[-1].extra["reply_markup"] == {"inline_keyboard": []}
+    assert plan_mod.claim(cards[0], CHAT, "later")[0] == "closed"
+    assert APPROVE not in [text for text, _ in codex.runner.ran]
+
+
+def test_1925_a_cancelled_plan_turn_leaves_its_old_card_to_be_closed() -> None:
+    """Antigravity: the turn had begun to rewrite the plan."""
+    plan = _card("antigravity")
+    plan_mod.turn_started(CONV, hold=True)
+    assert plan_mod.dead_cards([CONV]) == []  # it may still be approved after
+    plan_mod.supersede(CONV)
+    plan_mod.plan_turn_ended(CONV)
+    assert plan_mod.dead_cards([None, CONV, "other"]) == [plan.request_id]
+    (closed,) = plan_mod.retire([plan.request_id], "closed")
+    assert "No longer current" in closed["text"]
+    assert plan_mod.dead_cards([CONV]) == []
 
 
 async def test_1925_a_message_counts_from_its_arrival(
