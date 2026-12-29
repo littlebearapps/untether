@@ -172,7 +172,7 @@ Only a plan you actually approved gets that header. That means you tapped Approv
 
 Claude Code keeps the plan in a plan file and also sends a copy with its plan request. When it writes the file and asks for approval in the same step, that copy can still hold the *previous* plan. Untether takes the plan from the file instead, so the plan under the header is the one you approved. If Claude Code doesn't use a plan file and the copy matches a plan you denied, Untether leaves the plan out rather than label the denied text as approved ([#793](https://github.com/littlebearapps/untether/issues/793)).
 
-## Per-cron override (scheduled runs) {#cron-override}
+## Per-cron override (scheduled runs)
 
 When a scheduled cron fires into a plan-mode chat, the default behaviour is to inherit the chat's plan mode — which means the cron run pauses for an approval nobody's awake to give. Set `permission_mode` on the cron itself to override just that run:
 
@@ -191,7 +191,7 @@ For unattended crons, `auto` is usually the better choice: Claude Code's classif
 !!! warning "`auto` changed meaning in v0.36.0"
     Before v0.36.0, `permission_mode = "auto"` on a cron meant plan mode with the plan gate auto-approved. It now selects Claude Code's own auto mode. Existing crons keep working but behave differently — set `"plan-auto"` to restore the previous behaviour. Untether logs one warning at startup, and again if a config reload changes the list, naming every engine setting and cron that uses `"auto"`. It also logs a warning (`trigger.unattended_approval_risk`) at startup for crons set to `default`, `manual`, `acceptEdits` or `plan`, and when a cron or webhook fires into a chat whose mode will ask for approval. Since v0.36.0 nothing waits: an unattended run denies anything it would have asked about and lists the denials in its final ([#835](https://github.com/littlebearapps/untether/issues/835)), so set an explicit `permission_mode` (`plan-auto`, `auto` or `bypassPermissions`) on every Claude cron that should act on its own.
 
-Precedence: cron `permission_mode` > per-chat `/planmode` > engine config default. The rest of the chat's interactive traffic continues to honour plan mode. See [Schedule tasks — Autonomous crons](schedule-tasks.md#autonomous-crons) for the full reference.
+Precedence: cron `permission_mode` > per-chat `/planmode` > engine config default. The rest of the chat's interactive traffic continues to honour plan mode. See [Schedule tasks — Autonomous crons](schedule-tasks.md#autonomous-crons-in-plan-mode-chats-claude) for the full reference.
 
 ## Antigravity CLI: Plan first
 
@@ -234,5 +234,5 @@ Details: [Interactive approval — Codex: Plan first](interactive-approval.md#co
 ## Related
 
 - [Interactive approval](interactive-approval.md) — how approval buttons and diff previews work
-- [Schedule tasks](schedule-tasks.md#autonomous-crons) — per-cron permission override
+- [Schedule tasks](schedule-tasks.md#autonomous-crons-in-plan-mode-chats-claude) — per-cron permission override
 - [Configuration](../reference/config.md) — setting default permission mode in `untether.toml`
