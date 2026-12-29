@@ -399,6 +399,16 @@ def test_1173_line_that_never_ran_releases_the_hold_keeps_anchor(
     )
 
 
+def test_1930_a_line_that_never_ran_leaves_the_other_one_unanswered(cleanup) -> None:
+    """Cancelled now, that one still gets the note."""
+    state, factory = _fold_state("u1", "u2")
+    state.unfinished = state.turn_answered = True
+    _translate(state, factory, _lifecycle("u1", "refused"))
+    assert state.unfinished
+    _translate(state, factory, _lifecycle("u2", "refused"))
+    assert not state.unfinished
+
+
 def test_1173_single_line_turn_unchanged(cleanup) -> None:
     state, factory = _fold_state("u1")
     _translate(state, factory, _lifecycle("u1", "started"))
