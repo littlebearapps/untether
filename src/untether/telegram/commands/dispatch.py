@@ -481,6 +481,65 @@ async def _dispatch_command(
         await executor.send(msg, reply_to=reply_to, notify=result.notify)
 
 
+def _sender_refusal(
+    cfg: TelegramBridgeConfig,
+    msg: TelegramCallbackQuery,
+    command_id: str,
+    args_text: str,
+) -> str | None:
+    """What to tell the sender of a tap who may not make it, else None. A tap
+    that waits is checked again: the config can be another by then (#1133)."""
+    from ..approval_originator import (
+        APPROVER_COMMAND_IDS,
+        NOT_APPROVER_TEXT,
+        NOT_ORIGINATOR_TEXT,
+        callback_originator_mismatch,
+    )
+
+    # In group chats, nobody else presses a user's approval buttons (#192).
+    if (
+        cfg.allowed_user_ids
+        and msg.sender_id is not None
+        and msg.sender_id not in cfg.allowed_user_ids
+    ):
+        logger.warning(
+            "callback.sender_not_allowed",
+            chat_id=msg.chat_id,
+            sender_id=msg.sender_id,
+            command=command_id,
+        )
+        return "Not authorised"
+    # #1133: opt-in approver list. Applies to runs with no originator too.
+    if (
+        cfg.approver_user_ids
+        and command_id in APPROVER_COMMAND_IDS
+        and msg.sender_id not in cfg.approver_user_ids
+    ):
+        logger.warning(
+            "callback.not_approver",
+            chat_id=msg.chat_id,
+            command=command_id,
+            sender_id=msg.sender_id,
+        )
+        return NOT_APPROVER_TEXT
+    # #388: opt-in "only the originator can approve".
+    if cfg.approval_originator_only and (
+        mismatch := callback_originator_mismatch(
+            command_id, args_text, msg.chat_id, msg.sender_id
+        )
+    ):
+        logger.warning(
+            "callback.not_originator",
+            chat_id=msg.chat_id,
+            command=command_id,
+            request_id=mismatch[0],
+            sender_id=msg.sender_id,
+            originator_id=mismatch[1],
+        )
+        return NOT_ORIGINATOR_TEXT
+    return None
+
+
 async def _dispatch_callback(
     cfg: TelegramBridgeConfig,
     msg: TelegramCallbackQuery,
@@ -502,78 +561,17 @@ async def _dispatch_callback(
     context for ``CommandContext.ambient_context`` — after the early answer,
     so it never delays clearing the button spinner.
     """
-    # Validate sender in group chats — prevent unauthorised users pressing
-    # another user's approval buttons (#192).
-    if (
-        cfg.allowed_user_ids
-        and msg.sender_id is not None
-        and msg.sender_id not in cfg.allowed_user_ids
-    ):
-        logger.warning(
-            "callback.sender_not_allowed",
-            chat_id=msg.chat_id,
-            sender_id=msg.sender_id,
-            command=command_id,
-        )
-        if callback_query_id is not None:
-            await cfg.bot.answer_callback_query(
-                callback_query_id, text="Not authorised"
-            )
-        return
-
     from ..approval_originator import (
         APPROVER_COMMAND_IDS,
-        answer_refusal,
         mode_refusal,
         settings_refusal,
     )
 
-    # #1133: opt-in approver list, before the early answer for the same
-    # reason as #388 below. Applies to runs with no originator too.
-    if cfg.approver_user_ids:
-        from ..approval_originator import NOT_APPROVER_TEXT
-
-        if (
-            command_id in APPROVER_COMMAND_IDS
-            and msg.sender_id not in cfg.approver_user_ids
-        ):
-            logger.warning(
-                "callback.not_approver",
-                chat_id=msg.chat_id,
-                command=command_id,
-                sender_id=msg.sender_id,
-            )
-            if callback_query_id is not None:
-                await cfg.bot.answer_callback_query(
-                    callback_query_id, text=NOT_APPROVER_TEXT
-                )
-            return
-
-    # #388: opt-in "only the originator can approve". Checked before the
-    # early answer, which reserves a claim and toasts "Approved".
-    if cfg.approval_originator_only:
-        from ..approval_originator import (
-            NOT_ORIGINATOR_TEXT,
-            callback_originator_mismatch,
-        )
-
-        mismatch = callback_originator_mismatch(
-            command_id, args_text, msg.chat_id, msg.sender_id
-        )
-        if mismatch is not None:
-            logger.warning(
-                "callback.not_originator",
-                chat_id=msg.chat_id,
-                command=command_id,
-                request_id=mismatch[0],
-                sender_id=msg.sender_id,
-                originator_id=mismatch[1],
-            )
-            if callback_query_id is not None:
-                await cfg.bot.answer_callback_query(
-                    callback_query_id, text=NOT_ORIGINATOR_TEXT
-                )
-            return
+    # Before the early answer, which reserves a claim and toasts "Approved".
+    if refused := _sender_refusal(cfg, msg, command_id, args_text):
+        if callback_query_id is not None:
+            await cfg.bot.answer_callback_query(callback_query_id, text=refused)
+        return
 
     if command_id in APPROVER_COMMAND_IDS:
         if new_request_tapped(
@@ -635,12 +633,7 @@ async def _dispatch_callback(
                     await settings_barrier.wait_before(
                         msg.chat_id, sys.maxsize, waiter="answer"
                     )
-                ) or answer_refusal(  # #1133: the config can be another by now
-                    cfg,
-                    flow.request_id if flow else args_text.partition(":")[2],
-                    chat_id=msg.chat_id,
-                    sender_id=msg.sender_id,
-                )
+                ) or _sender_refusal(cfg, msg, command_id, args_text)  # as it is now
             finally:
                 if not again:
                     _WAITING_TAPS.discard(card)
