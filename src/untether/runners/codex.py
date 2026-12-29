@@ -7,7 +7,7 @@ import re
 import signal
 import time
 import tomllib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1011,6 +1011,10 @@ def translate_codex_event(
             return []
 
 
+# #1933: is a message queued for this session? Set by ``telegram/loop.py``.
+MESSAGE_WAITING: Callable[[ResumeToken], bool] | None = None
+
+
 @dataclass(slots=True)
 class _QuestionWait:
     """#1933: is exec's Codex doing nothing but waiting for an answer?
@@ -1018,8 +1022,14 @@ class _QuestionWait:
     With its sleep tool off, Codex waits with a timer in its code tool, or for
     agents it doesn't have. Exec names the tool but not what runs in it, so a
     timer is a code cell (``exec``, then ``wait`` while it runs on) in which
-    nothing else happens. Time without a tool (Codex thinks) never counts, nor
-    does any while a command, a tool or an agent is still at work.
+    nothing else happens. No time counts while a command, a tool or an agent is
+    still at work.
+
+    Exec reports a cell as completed when it only yields, and a ``wait`` not
+    until it returns. So silence after a cell can be a wait, or Codex thinking
+    or writing (seen: 51 s for a 900-word answer). It counts, up to the longer
+    limit, only after a cell that lasted: Codex yields after 1 s or more, and a
+    cell that was simply done took under 0.6 s (0.180.0).
     shortcut: a shell ``sleep`` counts as work, until Codex waits that way
     without being told to."""
 
@@ -1028,6 +1038,8 @@ class _QuestionWait:
     waited: float = 0.0  # seconds spent in timers since the last work
     cell_since: float | None = None  # a timer tool is open
     last_timer: float | None = None  # when the last timer event came
+    yielded: bool = False  # and its cell may run on
+    for_agents: bool = False  # the open tool waits for agents it doesn't have
     open_work: set[str] = field(default_factory=set)
     agents: int = 0
 
@@ -1035,6 +1047,7 @@ class _QuestionWait:
         self.asked = self.worked = False
         self.waited = 0.0
         self.cell_since = self.last_timer = None
+        self.yielded = self.for_agents = False
 
     def note(self, item: Any, *, started: bool, now: float) -> None:
         if isinstance(
@@ -1045,8 +1058,8 @@ class _QuestionWait:
             | codex_schema.ErrorItem,
         ):
             return
-        if not started:
-            self.open_work.discard(item.id)
+        finishes = not started and item.id in self.open_work
+        self.open_work.discard(item.id)
         tool = None
         if isinstance(item, codex_schema.UnknownItem):
             if item.item_type == "tool_call":
@@ -1067,30 +1080,43 @@ class _QuestionWait:
             self.asked = True
         elif tool in ("exec", "wait", "sleep"):
             since = self.last_timer if self.cell_since is None else self.cell_since
+            self.for_agents = isinstance(item, codex_schema.CollabToolCallItem)
             if started:
                 self.cell_since = now
                 return
             # Codex's code ``wait`` has no started event.
             if since is not None:
                 self.waited += now - since
+            self.yielded = not self.for_agents and (
+                tool == "wait" or (since is not None and now - since >= 1)
+            )
             self.cell_since = None
             self.last_timer = now
         else:
             self.worked = True
             self.waited = 0.0
-            self.last_timer = None
+            # A command in the background can finish while Codex waits for a
+            # cell. Anything else shows that Codex went on.
+            self.yielded = self.yielded and finishes
+            self.last_timer = now if self.yielded else None
             if self.cell_since is not None:
                 self.cell_since = now
             if started:
                 self.open_work.add(item.id)
 
-    def left(self, now: float, *, idle_s: float, after_work_s: float) -> float | None:
-        """Seconds until the wait has lasted long enough; None = not waiting."""
+    def left(
+        self, now: float, *, idle_s: float, long_s: float, answered: bool = False
+    ) -> float | None:
+        """Seconds until the wait has lasted long enough; None = not waiting.
+        ``answered``: a message for this session is queued behind the run."""
         if not self.asked or self.open_work or self.agents:
             return None
-        left = (after_work_s if self.worked else idle_s) - self.waited
+        looking = self.worked and not (answered or self.for_agents)
+        left = (long_s if looking else idle_s) - self.waited
         if self.cell_since is not None:
             return left - (now - self.cell_since)
+        if left > 0 and self.yielded and self.last_timer is not None:
+            return long_s - self.waited - (now - self.last_timer)
         return left if left <= 0 else None
 
 
@@ -1536,11 +1562,12 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
     # One line can be up to 10 MB (``utils.streams``).
     _READ_AHEAD_BYTES: int = 16 * 1024 * 1024
-    # #1933: how long Codex may do nothing but wait for an answer: from its
-    # question, and once it has worked on something else since (it may be
-    # looking at that again and again, about once a minute).
+    # #1933: how long Codex may do nothing but wait for an answer. Longer if
+    # exec doesn't show that it waits, or if it worked on something since it
+    # asked (it may be looking at that again and again, about once a minute).
     _QUESTION_WAIT_S: float = 15.0
-    _QUESTION_WAIT_AFTER_WORK_S: float = 120.0
+    _QUESTION_WAIT_LONG_S: float = 75.0
+    _QUESTION_WAIT_POLL_S: float = 5.0  # an answer can be queued meanwhile
 
     async def _iter_jsonl_events(
         self,
@@ -1589,13 +1616,20 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             tg.start_soon(read_ahead)
             async with receive:
                 while True:
-                    left = self._question_wait_left(state)
+                    left = self._question_wait_left(state, stream, resume)
+                    if left is not None:
+                        # Lines already read come first, however long the
+                        # consumer paused.
+                        left = min(max(left, 1.0), self._QUESTION_WAIT_POLL_S)
                     try:
                         with anyio.move_on_after(left) as quiet:
                             raw_line = await receive.receive()
                     except anyio.EndOfStream:
                         break
                     if quiet.cancelled_caught:
+                        left = self._question_wait_left(state, stream, resume)
+                        if left is None or left > 0:
+                            continue
                         tg.start_soon(self._stop_process, pid)
                         yield self._end_on_question(stream, state, resume, pid)
                         continue
@@ -1634,14 +1668,19 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             await anyio.sleep(0.05)
         signal_pid_group(pid, signal.SIGKILL)
 
-    def _question_wait_left(self, state: CodexRunState) -> float | None:
-        left = state.question_wait.left(
+    def _question_wait_left(
+        self,
+        state: CodexRunState,
+        stream: JsonlStreamState,
+        resume: ResumeToken | None,
+    ) -> float | None:
+        token = stream.found_session or resume
+        return state.question_wait.left(
             time.monotonic(),
             idle_s=self._QUESTION_WAIT_S,
-            after_work_s=self._QUESTION_WAIT_AFTER_WORK_S,
+            long_s=self._QUESTION_WAIT_LONG_S,
+            answered=bool(MESSAGE_WAITING and token and MESSAGE_WAITING(token)),
         )
-        # Lines already read come first, however long the consumer paused.
-        return None if left is None else max(left, 1.0)
 
     def _end_on_question(
         self,
