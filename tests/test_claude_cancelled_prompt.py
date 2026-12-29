@@ -94,7 +94,7 @@ class Chat:
         async def watch() -> None:
             while (live := claude_mod.get_live_session(SID)) is None or (
                 (live.state.turn_open and not waits)
-                or (word == "WORK" and live.state.unanswered)
+                or (word == "WORK" and not live.state.saw_assistant_output)
                 or (word == "WAKE" and live.state.turn < 2)
             ):
                 await anyio.sleep(0.01)
@@ -177,11 +177,18 @@ async def test_a_follow_up_in_the_open_session_gets_the_note(chat: Chat) -> None
     assert not chat.marked
 
 
-async def test_a_prompt_claude_had_started_on_is_left_alone(chat: Chat) -> None:
-    """It doesn't repeat those (4 of 4), and *continue* is common after one."""
+async def test_a_prompt_claude_was_working_on_is_covered_too(chat: Chat) -> None:
+    """2 of 6 went on with the rest of its steps after the next prompt; 0 of 10
+    with the note. A prompt that was finished gets none."""
     await chat.send("please WORK", resume=None, stop="cut")
+    assert chat.marked
+    await chat.send("again WORK", stop="cut")  # told, begun on, and cancelled
+    assert chat.marked
     await chat.send("one", stop="cancel")
-    assert not chat.marked and chat.prompts == ["please WORK", "one"]
+    assert not chat.marked
+    await chat.send("two")
+    noted = [p.startswith(CANCELLED_PROMPT_NOTE) for p in chat.prompts]
+    assert noted == [False, True, True, False]
 
 
 async def test_continue_gets_the_note_too(
@@ -191,3 +198,14 @@ async def test_continue_gets_the_note_too(
     monkeypatch.setattr(claude_mod, "_continue_target", lambda _cwd: SID)
     await chat.send("one", resume=ResumeToken("claude", "", is_continue=True))
     assert chat.prompts[-1] == f"{CANCELLED_PROMPT_NOTE}\n\none"
+
+
+@pytest.mark.parametrize("why", ["cancel", "max_elapsed", None])
+def test_an_interrupted_turn_whose_process_then_ends_by_itself(
+    chat: Chat, why: str | None
+) -> None:
+    """``live_sessions = false``: no close and no cancelled run, only the stop."""
+    state = claude_mod.ClaudeStreamState()
+    state.unfinished, state.interrupt_reason = True, why
+    ClaudeRunner()._note_cancelled_prompt(state, SID, cut_off=False)
+    assert chat.marked is (why is not None)

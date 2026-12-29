@@ -993,6 +993,48 @@ async def test_1913_a_change_before_the_write_has_a_result_is_noticed(
     assert state.last_exitplanmode_plan == _plan("hook")
 
 
+@pytest.mark.parametrize(
+    "how",
+    [
+        "emptied",
+        "deleted",
+        "reported late",
+        "deleted before the report",
+        "zero bytes before the report",
+        "blank before",
+    ],
+)
+async def test_1913_an_emptied_plan_file_is_a_changed_plan(
+    plan_file: Path, how: str
+) -> None:
+    """Live, 3 of 3: the request's own plan stood in for the blank file, and it
+    is what the card shows. A file that was blank already is no change."""
+    state, stdin = await _outlined()
+    if how != "blank before":
+        _write(state, "w1", plan_file, _plan("this"))
+        plan_file.write_text(_plan("this"))
+        if how in ("emptied", "deleted"):
+            _result(state, "w1", ok=True)
+    else:
+        plan_file.write_text("\n")
+    assert _shown(_exit(state, "r2", _plan("this"), plan_file)) == _plan("this")
+    if how == "reported late":
+        _result(state, "w1", ok=True)
+    if "deleted" in how:
+        plan_file.unlink()
+    else:
+        plan_file.write_text("" if "zero" in how else "\n")
+    if "zero" in how:
+        _result(state, "w1", ok=True)
+    await _tap("approve", "r2")
+    sent = json.loads(stdin.send.await_args.args[0])["response"]["response"]
+    assert sent["behavior"] == ("allow" if how == "blank before" else "deny")
+    if how != "blank before":  # asked again: no loop, the file is blank by now
+        assert _shown(_exit(state, "r3", _plan("this"), plan_file)) == _plan("this")
+        await _tap("approve", "r3")
+        assert state.last_exitplanmode_plan == _plan("this")
+
+
 async def test_1860_each_plan_call_keeps_its_own_writes(plan_file: Path) -> None:
     """Two ExitPlanMode calls in one message, with a Write between them."""
     state, _ = await _outlined()

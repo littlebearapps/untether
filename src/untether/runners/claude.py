@@ -541,8 +541,8 @@ async def write_user_message(session_id: str, text: str, *, command_uuid: str) -
         # Record before writing: command_lifecycle can race the send.
         state.injected_commands[command_uuid] = time.monotonic()
         state.awaiting_injected[command_uuid] = time.monotonic()
-        before = state.unanswered, state.cancel_noted
-        state.unanswered = True
+        before = state.unfinished, state.cancel_noted
+        state.unfinished = True
         if not state.turn_open:
             text = _with_cancelled_note(text, session_id, state)
     payload = {
@@ -558,7 +558,7 @@ async def write_user_message(session_id: str, text: str, *, command_uuid: str) -
         if state is not None:
             state.injected_commands.pop(command_uuid, None)
             state.awaiting_injected.pop(command_uuid, None)
-            state.unanswered, state.cancel_noted = before
+            state.unfinished, state.cancel_noted = before
         logger.warning(
             "claude.live_session.write_failed",
             session_id=session_id,
@@ -1049,7 +1049,7 @@ async def close_live_session(
     tasks = live_task_descriptions(live.state)
     live.close_tasks = list(tasks)
     if tasks and reason in _CANCEL_REASONS:
-        live.state.unanswered = True  # #1930: what was to follow them
+        live.state.unfinished = True  # #1930: what was to follow them
     logger.info(
         "claude.live_session.stdin_closed",
         session_id=session_id,
@@ -1122,10 +1122,11 @@ _CANCEL_REASONS = frozenset({"cancel", "new", "max_elapsed"})
 # do once background work had ended (2.1.358).
 CANCELLED_PROMPT_NOTE = (
     "[From Untether: the user cancelled your work before this message. Drop"
-    " every earlier request in this conversation that you haven't answered, and"
-    " anything you still meant to do once background work finished or stopped."
-    " Do any of it only if the user asks for it again after this note, for"
-    " example by saying to continue. Don't mention this note.]"
+    " every earlier request in this conversation that you haven't finished (what"
+    " you have already done stays done), and anything you still meant to do once"
+    " background work finished or stopped. Take any of it up again only if the"
+    " user asks for it or builds on it after this note, for example by saying to"
+    " continue. Don't mention this note.]"
 )
 _CANCELLED_FILE = "claude_cancelled.json"
 # #1877: closes after which no tool call and no turn may start: the user said
@@ -2488,6 +2489,9 @@ class ClaudeStreamState:
     )
     # #1835: the plan (None: chat text only) under each held card's Approve.
     outline_plans: dict[str, str | None] = field(default_factory=dict)
+    # #1913: the cards whose plan file had text when they were made (or got it
+    # from a write reported later).
+    outline_with_file: set[str] = field(default_factory=set)
     # Cumulative seconds the session spent in Anthropic-side rate-limit waits (#349).
     # #790: only *throttling* events accrue (a `rejected` snapshot, or the
     # legacy retry_after_ms/reset-ts shape) — `allowed` heartbeats never do.
@@ -2641,10 +2645,10 @@ class ClaudeStreamState:
     # (None: Claude picks it).
     continued: bool = False
     continue_target: str | None = None
-    # #1930: a prompt was written and Claude hasn't said or done anything on it
-    # (or work it was waiting for was cancelled). Still True when the run is
+    # #1930: a prompt was written and Claude hasn't finished its turn (or work
+    # it was waiting for was cancelled). Still True when the run is
     # stopped: the next prompt gets a note. ``cancel_noted``: this one did.
-    unanswered: bool = False
+    unfinished: bool = False
     cancel_noted: bool = False
     # #1923: follow-ups a stop cut off after Claude had begun on them, whose
     # turn was never opened here.
@@ -8158,7 +8162,7 @@ def _plan_file_write_done(
                 break
             if state.plan_writes[older][0] == path:
                 del state.plan_writes[older]
-        if _read_plan_file(path):  # it's there: from now on the file decides
+        if _read_plan_file(path) is not None:  # from now on the file decides
             state.plan_writes[tool_use_id] = path, None
     else:
         del state.plan_writes[tool_use_id]
@@ -8172,6 +8176,8 @@ def _plan_file_write_done(
             rid in _INFLIGHT_CONTROL_RESPONSES
             or _waiting_plan(state, rid, session_id=session_id) == shown
         ):
+            if (_plan_file_text(state, rid) or "").strip():
+                state.outline_with_file.add(rid)
             continue
         del state.outline_plans[rid]
         state.pending_control_requests.pop(rid, None)
@@ -8288,6 +8294,11 @@ def _send_plan_back(
     ]
 
 
+def _plan_file_text(state: ClaudeStreamState, request_id: str) -> str | None:
+    path, _ = state.plan_bases.get(request_id, (state.plan_file_path, None))
+    return _read_plan_file(path) if path is not None else None
+
+
 def _waiting_plan(
     state: ClaudeStreamState, request_id: str, *, session_id: str | None
 ) -> str | None:
@@ -8316,13 +8327,16 @@ def _plan_changed_under_card(
     )
     if (body if body and body.strip() else None) != shown:
         return True
-    if source != "write":
-        return False
-    # #1913: what Claude wrote, but its write has no result yet. By the time of
-    # a tap it's on disk, so the file must say the same.
-    path, _ = state.plan_bases.get(request_id, (state.plan_file_path, None))
-    disk = _read_plan_file(path) if path is not None else None
-    return disk is not None and disk != shown
+    disk = _plan_file_text(state, request_id)
+    if source == "write":
+        # #1913: what Claude wrote, but its write has no result yet. By the time
+        # of a tap it's on disk, so the file must say the same.
+        if disk is None:
+            return request_id in state.outline_with_file
+        return disk != shown
+    # The request's own plan stands in for a file without text: right for one
+    # that never had any, but not for one emptied under the card.
+    return request_id in state.outline_with_file and not (disk and disk.strip())
 
 
 def _reset_outline(state: ClaudeStreamState) -> None:
@@ -9443,7 +9457,7 @@ def translate_claude_event(
         state.awaiting_injected.pop(event.command_uuid, None)
         state.unplanned_commands.pop(event.command_uuid, None)
         if not state.turn_open:
-            state.unanswered = state.cancel_noted = False
+            state.unfinished = state.cancel_noted = False
         logger.info(
             "claude.live_session.injected_not_run",
             session_id=factory.resume.value if factory.resume else None,
@@ -10715,6 +10729,9 @@ def _translate_claude_event_base(
                                 outline = f"{outline}\n\n---\n\n{_UNREAD_NOTE}"
                             state.outline_shown[request_id] = outline
                             state.outline_plans[request_id] = plan
+                            state.outline_with_file &= state.outline_plans.keys()
+                            if (_plan_file_text(state, request_id) or "").strip():
+                                state.outline_with_file.add(request_id)
                             outline_detail["outline_full_text"] = outline
                             # #383: say what approving does.
                             if caption := _plan_approve_caption(state):
@@ -13839,13 +13856,10 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
         if state.turns_over_at is None:
             if state.turn != turn:
-                state.unanswered = True  # a wake turn has no prompt of ours
-            if (
-                state.unanswered
-                and not state.awaiting_injected
-                and _answers(data, state)
-            ):
-                state.unanswered = False
+                state.unfinished = True  # a wake turn has no prompt of ours
+            if not state.awaiting_injected and _answers(data, state):
+                if isinstance(data, claude_schema.StreamResultMessage):
+                    state.unfinished = False
                 if state.cancel_noted and state.factory.resume is not None:
                     state.cancel_noted = False
                     _cancelled_prompts().set(state.factory.resume.value, False)
@@ -13866,10 +13880,12 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
         cut_off = cut_off and not is_shutting_down()
         if not session_id or not (
-            cut_off or state.live_close_reason in _CANCEL_REASONS
+            cut_off
+            or state.live_close_reason in _CANCEL_REASONS
+            or state.interrupt_reason in _CANCEL_REASONS
         ):
             return
-        if state.unanswered or (cut_off and _live_native_tasks(state)):
+        if state.unfinished or (cut_off and _live_native_tasks(state)):
             saved = _cancelled_prompts().set(session_id, True)
             logger.info(
                 "claude.cancelled_prompt.marked", session_id=session_id, saved=saved
@@ -14192,7 +14208,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     await proc.stdin.send(payload)
                     await proc.stdin.aclose()
 
-                state.unanswered = True
+                state.unfinished = True
                 stream = JsonlStreamState(expected_session=resume)
                 # #346 thread the ClaudeStreamState into the generic stream
                 # so the wedge detector in runner_bridge can duck-type against

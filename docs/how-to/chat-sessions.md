@@ -94,7 +94,7 @@ Codex on the app-server transport, and Antigravity with `[antigravity] live_sess
 
 ## After a cancel
 
-`/cancel` keeps the conversation: your next message goes on in it. If Claude hadn't answered the cancelled message yet, or background work was still running, Untether tells Claude with that next message not to carry out what you cancelled ([#1930](https://github.com/littlebearapps/untether/issues/1930)). If you want it after all, ask again, or say *continue*.
+`/cancel` keeps the conversation: your next message goes on in it. If Claude hadn't finished the cancelled message yet, or background work was still running, Untether tells Claude with that next message not to carry out what you cancelled ([#1930](https://github.com/littlebearapps/untether/issues/1930)). If you want it after all, ask again, or say *continue*.
 
 ## Sending several messages quickly
 
