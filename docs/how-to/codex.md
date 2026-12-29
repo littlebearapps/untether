@@ -182,9 +182,9 @@ asks anyway, or asks in a cron or webhook run, it's told that nobody can answer:
 and says in its answer what it asked and assumed ([#1882](https://github.com/littlebearapps/untether/issues/1882)).
 
 On the exec transport, Codex can't be answered while it works. A run that has a question ends with it, and your reply is
-the next message. Untether turns off Codex's `sleep_tool` feature for that. If you turn it back on in `extra_args`, or your
-Codex version can't say whether it has it, a run can still wait: `/cancel` ends it, and `max_elapsed_s` limits a scheduled
-one.
+the next message. Untether turns off Codex's `sleep_tool` feature for that. If Codex waits for the answer in another way,
+Untether ends the run after about 15 seconds of waiting, or after two minutes if Codex worked on something else since it asked. A command
+or sub-agent that's still running is left to finish ([#1933](https://github.com/littlebearapps/untether/issues/1933)).
 
 ## Steer and live sessions
 
