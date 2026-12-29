@@ -30,6 +30,7 @@ from typing import Any, Literal, Protocol
 import anyio
 import msgspec
 
+from .. import arrival_mode
 from ..arrival_mode import plan_auto_overruled
 from ..backends import EngineBackend, EngineConfig
 from ..background_status import CONTINUED_SUFFIX, escape_markdown, format_tokens
@@ -13793,12 +13794,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if refusal is not None:
             yield refusal
             return
-
-        state = self.new_state(prompt, resume)
-        self.start_run(prompt, resume, state=state)
-
-        tag = self.tag()
-        run_logger = self.get_logger()
         if self._effective_permission_mode() is not None:
             # #812: warm the cached `--help` probe off the event loop so the
             # (synchronous) build_args below only reads the cache.
@@ -13806,6 +13801,14 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 await anyio.to_thread.run_sync(
                     cli_supports_hook_events, self.claude_cmd
                 )
+        # #1915: no await from here to the spawn.
+        await arrival_mode.check_start(self.engine)
+
+        state = self.new_state(prompt, resume)
+        self.start_run(prompt, resume, state=state)
+
+        tag = self.tag()
+        run_logger = self.get_logger()
         cmd = [self.command(), *self.build_args(prompt, resume, state=state)]
         payload = self.stdin_payload(prompt, resume, state=state)
         env = apply_run_env(self.env(state=state), get_run_context())  # #1120

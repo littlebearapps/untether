@@ -18,6 +18,7 @@ from weakref import WeakValueDictionary
 
 import anyio
 
+from . import arrival_mode
 from .live_sessions import idle_live_session_counts
 from .logging import get_logger, log_pipeline
 from .model import (
@@ -2145,6 +2146,7 @@ class JsonlSubprocessRunner(BaseRunner):
             yield refusal
             return
 
+        await arrival_mode.check_start(self.engine)  # #1915
         # No await from here to the spawn: nothing can come in between.
         refusal = self._plan_not_approved_refusal(resume)
         if refusal is not None:
