@@ -9,7 +9,8 @@ These files live beside ``chat_prefs.json`` (the config file's directory):
   sign-in (OAuth) ToS notice.
 
 - ``antigravity_cancelled.json`` — conversations whose last prompt was stopped
-  before the model answered it (#1841).
+  before the model answered it (#1841). Claude has its own
+  (``claude_cancelled.json``, #1930), through the same ``CancelledStore``.
 - ``antigravity_folders.json`` — the folder each conversation started in, which
   agy never leaves (#1864). Losing it only means an old resume line isn't
   checked.

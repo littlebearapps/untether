@@ -136,6 +136,7 @@ from ..schemas import claude as claude_schema
 from ..session_quarantine import get_quarantine_store
 from ..settings import _resolve_config_path, load_settings_if_exists
 from ..utils import engine_argv
+from ..utils.antigravity_state import CancelledStore
 from ..utils.codex_plugin_jobs import session_plugin_job_labels, session_plugin_jobs
 from ..utils.env_audit import audit_proc_env
 from ..utils.env_policy import apply_run_env
@@ -536,6 +537,10 @@ async def write_user_message(session_id: str, text: str, *, command_uuid: str) -
         # Record before writing: command_lifecycle can race the send.
         state.injected_commands[command_uuid] = time.monotonic()
         state.awaiting_injected[command_uuid] = time.monotonic()
+        before = state.unanswered, state.cancel_noted
+        state.unanswered = True
+        if not state.turn_open:
+            text = _with_cancelled_note(text, session_id, state)
     payload = {
         "type": "user",
         "uuid": command_uuid,
@@ -549,6 +554,7 @@ async def write_user_message(session_id: str, text: str, *, command_uuid: str) -
         if state is not None:
             state.injected_commands.pop(command_uuid, None)
             state.awaiting_injected.pop(command_uuid, None)
+            state.unanswered, state.cancel_noted = before
         logger.warning(
             "claude.live_session.write_failed",
             session_id=session_id,
@@ -1038,6 +1044,8 @@ async def close_live_session(
         _expire_session_wakeups(session_id)
     tasks = live_task_descriptions(live.state)
     live.close_tasks = list(tasks)
+    if tasks and reason in _CANCEL_REASONS:
+        live.state.unanswered = True  # #1930: what was to follow them
     logger.info(
         "claude.live_session.stdin_closed",
         session_id=session_id,
@@ -1103,6 +1111,19 @@ async def close_live_session(
 _USER_CLOSE_REASONS = frozenset(
     {"cancel", "new", "drain", "options_changed", "continue"}
 )
+# #1930: closes that cancel what Claude hadn't done yet.
+_CANCEL_REASONS = frozenset({"cancel", "new", "max_elapsed"})
+# Claude Code saves a prompt before the model sees it, and carries it out with
+# the next one although the run was stopped; the same goes for what it meant to
+# do once background work had ended (2.1.358).
+CANCELLED_PROMPT_NOTE = (
+    "[From Untether: the user cancelled your work before this message. Drop"
+    " every earlier request in this conversation that you haven't answered, and"
+    " anything you still meant to do once background work finished or stopped."
+    " Do any of it only if the user asks for it again after this note, for"
+    " example by saying to continue. Don't mention this note.]"
+)
+_CANCELLED_FILE = "claude_cancelled.json"
 # #1877: closes after which no tool call and no turn may start: the user said
 # stop, or the process still has the old settings, or its budget or time is up.
 _STOP_NOW_REASONS = frozenset(
@@ -2616,6 +2637,11 @@ class ClaudeStreamState:
     # (None: Claude picks it).
     continued: bool = False
     continue_target: str | None = None
+    # #1930: a prompt was written and Claude hasn't said or done anything on it
+    # (or work it was waiting for was cancelled). Still True when the run is
+    # stopped: the next prompt gets a note. ``cancel_noted``: this one did.
+    unanswered: bool = False
+    cancel_noted: bool = False
     # #1467: the runner's ``_spawn_settings`` at spawn (None: not live).
     spawn_settings: tuple[Any, ...] | None = None
     # #776: a ScheduleWakeup the CLI will fire itself while stdin stays open
@@ -5606,6 +5632,46 @@ def _context_pct(used: int, window: int) -> int:
 
 def _positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _cancelled_prompts() -> CancelledStore:
+    """#1930: conversations whose next prompt gets ``CANCELLED_PROMPT_NOTE``."""
+    return CancelledStore(_resolve_config_path(None).with_name(_CANCELLED_FILE))
+
+
+def _with_cancelled_note(
+    prompt: str, session_id: str | None, state: ClaudeStreamState
+) -> str:
+    """#1930. A bare slash command goes out as it is and leaves the mark."""
+    if (
+        not session_id
+        or state.cancel_noted
+        or prompt.startswith("/")
+        or session_id not in _cancelled_prompts()
+    ):
+        return prompt
+    state.cancel_noted = True
+    logger.info("claude.cancelled_prompt.noted", session_id=session_id)
+    return f"{CANCELLED_PROMPT_NOTE}\n\n{prompt}"
+
+
+def _answers(event: claude_schema.StreamJsonMessage, state: ClaudeStreamState) -> bool:
+    """The model has started on the prompt (thinking alone does nothing yet),
+    or its turn has ended with nobody stopping it."""
+    if isinstance(event, claude_schema.StreamResultMessage):
+        return (
+            not state.turn_open
+            and event.terminal_reason
+            not in claude_schema.CLAUDE_ABORTED_TERMINAL_REASONS
+        )
+    return (
+        isinstance(event, claude_schema.StreamAssistantMessage)
+        and event.parent_tool_use_id is None
+        and any(
+            not isinstance(block, claude_schema.StreamThinkingBlock)
+            for block in event.message.content
+        )
+    )
 
 
 def _context_windows_path() -> Path:
@@ -9338,6 +9404,8 @@ def translate_claude_event(
         # session for it, and keep its anchor so the "not run" notice is true.
         state.awaiting_injected.pop(event.command_uuid, None)
         state.unplanned_commands.pop(event.command_uuid, None)
+        if not state.turn_open:
+            state.unanswered = state.cancel_noted = False
         logger.info(
             "claude.live_session.injected_not_run",
             session_id=factory.resume.value if factory.resume else None,
@@ -13700,6 +13768,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # #1884: before anything is registered for it.
                 state.continue_clash = sid
                 return []
+        turn = state.turn
         events = translate_claude_event(
             data,
             title=self.session_title,
@@ -13725,6 +13794,17 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # after events are yielded (see _drain_auto_approve)
 
         if state.turns_over_at is None:
+            if state.turn != turn:
+                state.unanswered = True  # a wake turn has no prompt of ours
+            if (
+                state.unanswered
+                and not state.awaiting_injected
+                and _answers(data, state)
+            ):
+                state.unanswered = False
+                if state.cancel_noted and state.factory.resume is not None:
+                    state.cancel_noted = False
+                    _cancelled_prompts().set(state.factory.resume.value, False)
             return events
         return _without_late_turn(
             state,
@@ -13732,6 +13812,24 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             closed_at=state.turns_over_at,
             written_at=getattr(data, "written_at", None),
         )
+
+    def _note_cancelled_prompt(
+        self, state: ClaudeStreamState, session_id: str | None, *, cut_off: bool
+    ) -> None:
+        """#1930, as a run ends. ``cut_off``: it was cancelled, which a restart
+        does too, but then nobody took the prompt back."""
+        from ..shutdown import is_shutting_down
+
+        cut_off = cut_off and not is_shutting_down()
+        if not session_id or not (
+            cut_off or state.live_close_reason in _CANCEL_REASONS
+        ):
+            return
+        if state.unanswered or (cut_off and _live_native_tasks(state)):
+            saved = _cancelled_prompts().set(session_id, True)
+            logger.info(
+                "claude.cancelled_prompt.marked", session_id=session_id, saved=saved
+            )
 
     def _session_held(self, session_id: str, state: ClaudeStreamState) -> bool:
         """Another run of ours has this session (its registries or its lock)."""
@@ -13861,6 +13959,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         state.continued = resume is not None and resume.is_continue
         state.continue_target = continue_target
         self.start_run(prompt, resume, state=state)
+        prompt = _with_cancelled_note(
+            prompt, continue_target or (resume.value if resume else None), state
+        )
 
         tag = self.tag()
         run_logger = self.get_logger()
@@ -13919,6 +14020,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         pty_master_fd: int | None = None
         pty_slave_fd: int | None = None
         this_proc_stdin: Any = None
+        cut_off = False
 
         try:
             if use_control_channel:
@@ -13999,6 +14101,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     await proc.stdin.send(payload)
                     await proc.stdin.aclose()
 
+                state.unanswered = True
                 stream = JsonlStreamState(expected_session=resume)
                 # #346 thread the ClaudeStreamState into the generic stream
                 # so the wedge detector in runner_bridge can duck-type against
@@ -14237,6 +14340,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         )
                     yield evt
 
+        except BaseException as exc:
+            cut_off = not isinstance(exc, Exception)  # cancelled, or closed
+            raise
         finally:
             # #667: stream.proc_returncode is assigned only on the happy path
             # (after `rc = await proc.wait()` in the try body). Cancellation
@@ -14278,6 +14384,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         _sid = stream.found_session.value
                 except (NameError, AttributeError):
                     pass
+            self._note_cancelled_prompt(
+                state, _sid or state.continue_target, cut_off=cut_off
+            )
             if _sid:
                 try:
                     _cleanup_session_registries(_sid, owner_state=state)
