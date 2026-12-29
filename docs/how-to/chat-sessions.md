@@ -92,10 +92,6 @@ With Claude Code, a session usually stays open after its answer while background
 
 Codex on the app-server transport, and Antigravity with `[antigravity] live_sessions = true`, also keep their session open for about a minute after an answer, so a quick follow-up goes into the same process; after that the next message resumes the same conversation in a new one.
 
-## After a cancel
-
-`/cancel` keeps the conversation: your next message goes on in it. If Claude hadn't finished the cancelled message yet, or background work was still running, Untether tells Claude with that next message not to carry out what you cancelled ([#1930](https://github.com/littlebearapps/untether/issues/1930)). If you want it after all, ask again, or say *continue*.
-
 ## Sending several messages quickly
 
 Messages you send within about a second of each other (`forward_coalesce_s`, default 1 s) are merged, in order, into one prompt, so a thought split across a few quick messages runs once ([#794](https://github.com/littlebearapps/untether/issues/794)). Messages that can't share a run — a reply to a different message, a voice note next to text, a directive, or a context change — run separately. So does `/compact` ([#1895](https://github.com/littlebearapps/untether/issues/1895)).

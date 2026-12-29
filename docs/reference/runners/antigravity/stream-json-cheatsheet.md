@@ -226,8 +226,7 @@ Cancelled (SIGINT or SIGTERM): the open step never closes, and the result is
 ```
 
 The prompt stays in the conversation. If no `agent_response` or `tool` step came after its `user_input`, the next turn
-carries it out ([#1841](https://github.com/littlebearapps/untether/issues/1841)). It can also carry out what was left to do once a
-still running background command ends ([#1926](https://github.com/littlebearapps/untether/issues/1926)).
+carries it out ([#1841](https://github.com/littlebearapps/untether/issues/1841)).
 
 Cancelled while agy holds its answer for a background command ([#1061](https://github.com/littlebearapps/untether/issues/1061), agy 1.3.3): nothing was printed
 after the command's `ACTIVE` step, and `response` is still `""` although `usage` counts the model call that wrote

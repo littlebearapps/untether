@@ -4,7 +4,7 @@ Resume a coding session you started in your terminal — from Telegram, while aw
 
 ## How it works
 
-Each engine CLI stores sessions per directory. Untether projects map to directories. `/continue` tells the engine to resume the most recent session in the project directory, regardless of whether it was started from Untether or directly in the CLI. Most recent means the one with the latest message, so another chat on the same project can hold it.
+Each engine CLI stores sessions per directory. Untether projects map to directories. `/continue` tells the engine to resume the most recent session in the project directory, regardless of whether it was started from Untether or directly in the CLI.
 
 ## Prerequisites
 
@@ -34,18 +34,18 @@ Each engine CLI stores sessions per directory. Untether projects map to director
     !!! user "You"
         /continue now add tests for the refactored code
 
-4. Untether finds the most recent Claude session in `~/myproject` and resumes it with your new prompt.
+4. Untether passes `--continue` to Claude Code, which finds the most recent session in `~/myproject` and resumes it with your new prompt.
 
 ## Engine support
 
 | Engine | Supported | CLI flag used | Notes |
 |--------|:---------:|---------------|-------|
-| Claude Code | ✅ | `--resume=<id>` | Untether looks up the session with the latest message in this directory. Claude's own `--continue` takes the one that was closed last, which can be another chat's older one ([#1936](https://github.com/littlebearapps/untether/issues/1936)) |
+| Claude Code | ✅ | `--continue` | Tested, works reliably |
 | Codex CLI | ✅ | `resume --last` | Tested, works reliably |
 | Gemini CLI | ⚠️ | `--resume latest` | Deprecated; individual Google accounts can no longer sign in |
 | OpenCode | ✅ | `--continue` | Tested via dev bot; requires latest OpenCode version |
 | Pi | ✅ | `--continue` | Requires `provider` config for OAuth subscriptions (see below) |
-| Antigravity CLI | ✅ | `--conversation=<id>` | Untether looks up the last conversation run from this exact project directory and resumes it by id. agy's own `--continue` isn't used, because it can also pick a conversation from a parent or child directory ([#1039](https://github.com/littlebearapps/untether/issues/1039)). With no conversation for this directory, nothing is started. agy records a terminal session as it starts and exits, not per message, so exit it before you send `/continue`. With live sessions on, a terminal run within about a minute of an answer in Telegram can still be skipped: agy records the Telegram conversation again when its session closes. `/continue` then goes on in the latest Telegram conversation of the project; to pick the terminal's, send its resume line (`agy --conversation <id>`) ([#1936](https://github.com/littlebearapps/untether/issues/1936)) |
+| Antigravity CLI | ✅ | `--conversation=<id>` | Untether looks up the last conversation run from this exact project directory and resumes it by id. agy's own `--continue` isn't used, because it can also pick a conversation from a parent or child directory ([#1039](https://github.com/littlebearapps/untether/issues/1039)). With no conversation for this directory, nothing is started |
 | Amp | — | N/A | Deprecated; requires explicit thread ID, no "most recent" mode |
 
 ### Pi provider configuration
@@ -95,7 +95,6 @@ This works because resume tokens are stored per-directory, not per-transport. Bo
 - Codex reports token usage as a running total for the thread. When you `/continue` a thread that Untether hasn't seen before, the footer can't tell how much of that was this run, so it is labelled `· thread total` ([#419](https://github.com/littlebearapps/untether/issues/419)).
 
 - Use `/new` first if you want to clear any stored Untether session before continuing a CLI session.
-- With Codex, OpenCode and Pi, send it when no run is active in the project. While one is, in this chat or another, `/continue` is refused with `⏳ Another run is still active in this project…` and nothing is sent: the most recent session is the one being worked on, and two runs on one session lose a turn ([#1931](https://github.com/littlebearapps/untether/issues/1931)). If that run, or the open Codex session it's in, was itself started with `/continue`, yours isn't refused: it shows as queued, from any chat, and starts once that session has finished its turn and closed. One in another project waits then too. A normal message in that session goes before a waiting `/continue`, also when you sent it later; the `/continue` is then refused as above, so send it again afterwards. Claude and Antigravity refuse it only while that session itself is in use. A normal message waits its turn instead. Right behind a `/continue` that hasn't said after 30 seconds which session it opened, it's refused with the same text, as it may be for that session.
 - If the most recent session in the directory was an Untether session (not a CLI one), `/continue` will resume that instead. To target a specific older session, use [reply-to-continue](../explanation/routing-and-sessions.md) instead.
 
 ## Related
