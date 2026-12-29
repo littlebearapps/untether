@@ -36,6 +36,7 @@ from ...logging import get_logger
 from ...model import ResumeToken
 from ...runner import review_card_ref
 from ...runners.run_options import held_mode
+from ...scheduler import ThreadJob
 from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 from ...utils import antigravity_plan
 from .. import arrival_order
@@ -88,6 +89,10 @@ _STRICTER_TEXT = (
 _NOT_WHOLE_TEXT = (
     "⚠️ This plan wasn't shown in full, so it can't be approved. Send a message "
     "asking for a shorter plan, or to see it again."
+)
+_MOVED_ON_TEXT = (
+    "⚠️ Your answer wasn't sent: Codex is already on something newer. Send it as a"
+    " message if it still matters."
 )
 _ALREADY_TEXT = f"ℹ️ {_ALREADY_ANSWERED_TOAST}"
 _UNAVAILABLE_TEXT = "⚠️ Untether couldn't start the approved run here — try again."
@@ -304,11 +309,16 @@ class AntigravityPlanCommand:
             prompt = antigravity_plan.approve_prompt(plan.engine)
             if index is not None:
                 prompt = plan.extra["answer"] = options[index]  # type: ignore[index]
-                if command := arrival_order.answer_dropped():  # #1922
+                command = arrival_order.answer_dropped()  # #1922
+                if command or antigravity_plan.answer_overtaken(plan):
                     antigravity_plan.release(owner)
                     for card in antigravity_plan.retire([request_id], "closed"):
                         await self._edit_text(ctx, card_ref, card["text"])
-                    text = arrival_order.answer_dropped_notice(command)
+                    text = (
+                        arrival_order.answer_dropped_notice(command)
+                        if command
+                        else _MOVED_ON_TEXT
+                    )
                     return CommandResult(text=text, notify=True)
             antigravity_plan.resolve(request_id, decision)
             # #388: the run replies to the card, a bot message: it's the tapper's.
@@ -413,6 +423,31 @@ class AntigravityPlanCommand:
             logger.debug("antigravity.plan.card_edit_failed", exc_info=True)
             return False
         return edited is not None
+
+
+async def close_dropped_answer(
+    transport: Transport, job: ThreadJob, command: str
+) -> None:
+    """#1922: *command* took a tapped answer out of the queue: a message says so,
+    and its card no longer says it was sent."""
+    ref = job.answers
+    assert ref is not None
+    text = antigravity_plan.close_question(job.chat_id, ref.message_id)
+    if text is not None:
+        with contextlib.suppress(Exception):  # the message below says it too
+            await transport.edit(
+                ref=ref,
+                message=RenderedMessage(
+                    text=text,
+                    extra={"entities": [], "reply_markup": {"inline_keyboard": []}},
+                ),
+                wait=False,
+            )
+    await transport.send(
+        channel_id=job.chat_id,
+        message=RenderedMessage(text=arrival_order.answer_dropped_notice(command)),
+        options=SendOptions(reply_to=ref, thread_id=job.thread_id),
+    )
 
 
 async def hold_for_message(transport: Transport, request_id: str) -> None:

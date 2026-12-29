@@ -579,6 +579,27 @@ def get_ask_question_flow_by_id(request_id: str) -> AskQuestionState | None:
     return _ASK_QUESTION_FLOWS.get(request_id)
 
 
+# #1922: (request id, question index) -> the tap that answers it, from before
+# Telegram's reply to that tap until the tap is over.
+_TAP_CLAIMS: dict[tuple[str, int], str] = {}
+
+
+def tap_holding(flow: AskQuestionState) -> str | None:
+    """The tap that is answering *flow*'s current question: the first one counts,
+    and no typed answer comes before it."""
+    return _TAP_CLAIMS.get((flow.request_id, flow.current_index))
+
+
+def claim_question(flow: AskQuestionState, owner: str) -> bool:
+    question = (flow.request_id, flow.current_index)
+    return _TAP_CLAIMS.setdefault(question, owner) == owner
+
+
+def release_question(owner: str) -> None:
+    for question in [q for q, tap in _TAP_CLAIMS.items() if tap == owner]:
+        del _TAP_CLAIMS[question]
+
+
 def note_answer_tap(
     command_id: str, args_text: str, channel_id: int, at: float
 ) -> None:

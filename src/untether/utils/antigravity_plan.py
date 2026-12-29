@@ -587,6 +587,8 @@ _STARTING: list[tuple[str, str, int | None]] = []
 # #1822: whether a message that arrived in the card's chat, or is queued for
 # its conversation, hasn't started yet (installed by the Telegram loop).
 _MESSAGE_WAITING: Callable[[PendingPlan], bool] | None = None
+# #1922: whether one has its place in the conversation's queue already.
+_QUEUED: Callable[[ResumeToken], bool] | None = None
 
 
 def _now() -> float:
@@ -703,19 +705,47 @@ def run_starting(token: ResumeToken, channel_id: int | None) -> Iterator[None]:
             _STARTING.remove(entry)
 
 
-def install_message_waiting(fn: Callable[[PendingPlan], bool] | None) -> None:
-    global _MESSAGE_WAITING
-    _MESSAGE_WAITING = fn
+def install_message_waiting(
+    fn: Callable[[PendingPlan], bool] | None,
+    queued: Callable[[ResumeToken], bool] | None = None,
+) -> None:
+    global _MESSAGE_WAITING, _QUEUED
+    _MESSAGE_WAITING, _QUEUED = fn, queued
+
+
+def _starting_locked(plan: PendingPlan) -> bool:
+    return any(
+        engine == plan.engine
+        and (cid == plan.conversation_id if cid else channel_id == plan.channel_id)
+        for engine, cid, channel_id in _STARTING
+    )
+
+
+def answer_overtaken(plan: PendingPlan) -> bool:
+    """#1922: since this question's answer was tapped, a turn began or is
+    starting on the conversation, or a message was queued for it: the answer
+    would run behind it."""
+    from ..model import ResumeToken
+
+    token = ResumeToken(engine=plan.engine, value=plan.conversation_id)
+    with _LOCK:
+        return (
+            "outdated" in plan.extra
+            or _starting_locked(plan)
+            or (_QUEUED is not None and _QUEUED(token))
+        )
+
+
+def card_is_over(request_id: str, channel_id: int | None) -> bool:
+    """No tap on it can do anything any more."""
+    plan = peek(request_id, channel_id)
+    return plan is None or plan.status not in ("pending", "discuss", "claimed")
 
 
 def _on_hold_locked(plan: PendingPlan) -> bool:
     return (
         plan.conversation_id in _PLANNING
-        or any(
-            engine == plan.engine
-            and (cid == plan.conversation_id if cid else channel_id == plan.channel_id)
-            for engine, cid, channel_id in _STARTING
-        )
+        or _starting_locked(plan)
         or (_MESSAGE_WAITING is not None and _MESSAGE_WAITING(plan))
     )
 
@@ -1088,6 +1118,20 @@ def note_card_message(request_id: str, message_id: int) -> None:
         plan = _PENDING.get(request_id)
         if plan is not None:
             plan.extra["message_id"] = message_id
+
+
+def close_question(channel_id: Any, message_id: Any) -> str | None:
+    """#1922: the answer tapped on this card was cancelled before it ran.
+    Returns the card's text now."""
+    with _LOCK:
+        for plan in _PENDING.values():
+            if (plan.channel_id, plan.extra.get("message_id")) == (
+                channel_id,
+                message_id,
+            ):
+                plan.status, plan.extra["retired"] = "superseded", "closed"
+                return plan_card_text(plan, "closed")
+    return None
 
 
 def note_incomplete(request_id: str) -> str | None:

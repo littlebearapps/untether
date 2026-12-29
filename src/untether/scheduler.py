@@ -46,6 +46,14 @@ class ThreadJob:
     fresh: FreshStart | None = field(default=None, compare=False)
     # False: one message to another conversation than the topic's own (#1829).
     save_topic: bool = field(default=True, compare=False)
+    # #1922: the card of a tapped answer. The answer has no queued card, so
+    # /cancel finds it there.
+    answers: MessageRef | None = field(default=None, compare=False)
+
+    @property
+    def listed_as(self) -> MessageRef | None:
+        """The card it can be cancelled from while it waits."""
+        return self.progress_ref or self.answers
 
 
 @dataclass(slots=True)
@@ -192,8 +200,8 @@ class ThreadScheduler:
                 queue = deque()
                 self._pending_by_thread[key] = queue
             queue.append(job)
-            if job.progress_ref is not None:
-                progress_key = (job.chat_id, job.progress_ref.message_id)
+            if job.listed_as is not None:
+                progress_key = (job.chat_id, job.listed_as.message_id)
                 self._queued_by_progress[progress_key] = job
             if key in self._active_threads:
                 return
@@ -214,6 +222,7 @@ class ThreadScheduler:
         received_at: float | None = None,
         fresh: FreshStart | None = None,
         save_topic: bool = True,
+        answers: MessageRef | None = None,
     ) -> None:
         """``superseded`` (#1717): the :meth:`reset_guard` taken when the
         message arrived; ``received_at``: when that was. Default: now."""
@@ -231,6 +240,7 @@ class ThreadScheduler:
                 received_at=time.monotonic() if received_at is None else received_at,
                 fresh=fresh,
                 save_topic=save_topic,
+                answers=answers,
             )
         )
 
@@ -271,8 +281,8 @@ class ThreadScheduler:
         self._last_reset[scope] = (self._resets, thread_filter)
         dropped: list[ThreadJob] = []
         for job in self.queued_for_chat(chat_id, thread_filter=thread_filter):
-            assert job.progress_ref is not None
-            if self._drop_listed((chat_id, job.progress_ref.message_id)) is not None:
+            assert job.listed_as is not None
+            if self._drop_listed((chat_id, job.listed_as.message_id)) is not None:
                 dropped.append(job)
         # Jobs with no queued card (its send failed, or an approved plan).
         for queue in self._pending_by_thread.values():
@@ -299,7 +309,7 @@ class ThreadScheduler:
             job
             for job in self._queued_by_progress.values()
             if job.chat_id == chat_id
-            and job.progress_ref is not None
+            and job.listed_as is not None
             and (thread_filter is None or thread_filter(job.thread_id))
         ]
 
@@ -413,8 +423,8 @@ class ThreadScheduler:
         """#935: under ``_lock``, as the job leaves its queue — it stays
         listed for /cancel until the injector claims it."""
         token = InjectCancel()
-        if job.progress_ref is not None:
-            self._injecting[(job.chat_id, job.progress_ref.message_id)] = token
+        if job.listed_as is not None:
+            self._injecting[(job.chat_id, job.listed_as.message_id)] = token
         return token
 
     async def _offer(
@@ -438,8 +448,8 @@ class ThreadScheduler:
             logger.warning("scheduler.inject_failed", key=key, exc_info=True)
             injected = False
         finally:
-            if job.progress_ref is not None:
-                progress_key = (job.chat_id, job.progress_ref.message_id)
+            if job.listed_as is not None:
+                progress_key = (job.chat_id, job.listed_as.message_id)
                 with anyio.CancelScope(shield=True):
                     async with self._lock:
                         self._injecting.pop(progress_key, None)
@@ -452,8 +462,8 @@ class ThreadScheduler:
         logger.info(
             "scheduler.injecting_job_dropped",
             chat_id=job.chat_id,
-            progress_message_id=job.progress_ref.message_id
-            if job.progress_ref is not None
+            progress_message_id=job.listed_as.message_id
+            if job.listed_as is not None
             else None,
         )
         return None
@@ -461,16 +471,16 @@ class ThreadScheduler:
     def _unhold(self, job: ThreadJob) -> bool:
         """Under ``_lock``: take ``job`` out of the held set (#1082). False =
         cancelled from its queued card meanwhile; it must not run."""
-        if job.progress_ref is None:
+        if job.listed_as is None:
             return True
-        progress_key = (job.chat_id, job.progress_ref.message_id)
+        progress_key = (job.chat_id, job.listed_as.message_id)
         if progress_key in self._held:
             self._held.discard(progress_key)
             return True
         logger.info(
             "scheduler.held_job_dropped",
             chat_id=job.chat_id,
-            progress_message_id=job.progress_ref.message_id,
+            progress_message_id=job.listed_as.message_id,
         )
         return False
 
@@ -532,9 +542,9 @@ class ThreadScheduler:
             ):
                 if hold is not None and not superseded():
                     hold.acknowledge()
-                if job.progress_ref is not None:
+                if job.listed_as is not None:
                     self._queued_by_progress.pop(
-                        (job.chat_id, job.progress_ref.message_id), None
+                        (job.chat_id, job.listed_as.message_id), None
                     )
                 return False
             queue.appendleft(job)
@@ -556,9 +566,9 @@ class ThreadScheduler:
                 if waiting in queue:
                     listed = replace(waiting, progress_ref=card)
                     queue[queue.index(waiting)] = listed
-                    if waiting.progress_ref is not None:  # couldn't be edited
+                    if waiting.listed_as is not None:  # couldn't be edited
                         self._queued_by_progress.pop(
-                            (waiting.chat_id, waiting.progress_ref.message_id), None
+                            (waiting.chat_id, waiting.listed_as.message_id), None
                         )
                     self._queued_by_progress[(waiting.chat_id, card.message_id)] = (
                         listed
@@ -598,8 +608,8 @@ class ThreadScheduler:
                         self._go_ahead.pop(key, None)
                         return
                     job = queue.popleft()
-                    if job.progress_ref is not None:
-                        self._held.add((job.chat_id, job.progress_ref.message_id))
+                    if job.listed_as is not None:
+                        self._held.add((job.chat_id, job.listed_as.message_id))
                     self._mark_unstarted(key, 1)
 
                 run = False

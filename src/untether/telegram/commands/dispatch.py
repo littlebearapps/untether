@@ -20,7 +20,7 @@ from ...runner_bridge import RunningTasks, _utf16_len, register_ephemeral_messag
 from ...runners.run_options import EngineRunOptions
 from ...scheduler import ThreadScheduler
 from ...transport import MessageRef, RenderedMessage, SendOptions
-from ...utils.antigravity_plan import answer_index
+from ...utils.antigravity_plan import answer_index, card_is_over
 from ...utils.error_display import user_safe_error
 from .. import arrival_order, settings_barrier
 from ..bridge import send_plain
@@ -791,7 +791,12 @@ async def _dispatch_callback(
 
         if waited and command_id == "aq":  # its run can stop at any time
             toast = _early_answer_toast(backend, args_text, chat_id)
-        if toast is not None and toast not in getattr(backend, "accepted_toasts", ()):
+        if (
+            toast is not None
+            and toast not in getattr(backend, "accepted_toasts", ())
+            # Its handler takes the buttons off, and the card says why.
+            and not (starts_run and card_is_over(args_text.partition(":")[2], chat_id))
+        ):
             # #1924: this toast would say why, but the tap had its reply.
             why = f"{toast[:1].lower()}{toast[1:]}"
             await send_plain(
