@@ -29,13 +29,13 @@ from dataclasses import replace
 
 import anyio
 
-from ...arrival_mode import stricter_than_turn
+from ... import arrival_mode
 from ...commands import CommandBackend, CommandContext, CommandResult
 from ...context import RunContext
 from ...logging import get_logger
 from ...model import ResumeToken
 from ...runner import review_card_ref
-from ...runners.run_options import EngineRunOptions
+from ...runners.run_options import held_mode
 from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 from ...utils import antigravity_plan
 from .ask_question import _ALREADY_ANSWERED_TOAST
@@ -151,21 +151,28 @@ def _refusal_text(reason: str, plan: antigravity_plan.PendingPlan | None) -> str
     return _ALREADY_TEXT
 
 
-def _answer_context(plan: antigravity_plan.PendingPlan) -> RunContext | None:
+def _answer_context(
+    plan: antigravity_plan.PendingPlan, chat_id: int, message_id: int
+) -> RunContext | None:
     """#1688: an answer keeps the asking run's own context (the chat's mode).
-    #1922: that of an approved plan's run has a mode of its own (Ask me), which
-    doesn't outlive a switch of the chat to a stricter one."""
-    context = plan.context
-    if context is None or context.permission_mode is None or plan.channel_id is None:
+    #1922: that of an approved plan's run has a mode of its own, Ask me, because
+    its chat is in plan mode as a rule. In a chat that isn't, Ask me is a mode
+    like any other: the strictest of it, the tap's and the chat's counts."""
+    arrival_mode.adopt_tap(chat_id, message_id)
+    if plan.context is None:
+        return None
+    # A person's answer, whatever started the run that asked (``/at``).
+    context = replace(plan.context, trigger_source=None, run_id=None)
+    tapped = arrival_mode.arrival_modes(chat_id, message_id, plan.engine)
+    if (
+        context.permission_mode is None
+        or not tapped
+        or tapped[0] in ("plan", "plan-auto")
+    ):
         return context
-    own = EngineRunOptions(
-        permission_mode=context.permission_mode,
-        trigger_permission_mode=context.permission_mode,
-    )
-    stricter = stricter_than_turn(
-        plan.channel_id, plan.thread_id, plan.engine, own, None
-    )
-    return replace(context, permission_mode=None) if stricter else context
+    mode = held_mode(plan.engine, context.permission_mode, tapped[0], None)
+    arrival_mode.hold_to(chat_id, message_id, plan.engine, mode or "")
+    return replace(context, permission_mode=None)
 
 
 class AntigravityPlanCommand:
@@ -269,7 +276,7 @@ class AntigravityPlanCommand:
             context = (
                 antigravity_plan.approve_context(plan)
                 if index is None
-                else _answer_context(plan)
+                else _answer_context(plan, channel_id, ctx.message.message_id)
             )
             if plan.cwd is not None:
                 # Never carry a plan out somewhere else than it was written

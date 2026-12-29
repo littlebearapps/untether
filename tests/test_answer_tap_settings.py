@@ -19,11 +19,19 @@ from tests.test_new_drops_queue import _msg, _wait_for
 from tests.test_plan_auto_switch import _SlowSwitch
 from tests.test_plan_card_order import CHAT, CONV, _tap
 from tests.test_telegram_bridge import make_cfg
+from untether import arrival_mode
 from untether.context import RunContext
+from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.telegram import settings_barrier
 from untether.telegram.commands import dispatch
 from untether.telegram.commands.dispatch import SETTINGS_FIRST_TOAST
 from untether.utils import antigravity_plan as plan_mod
+from untether.utils.paths import (
+    reset_run_channel_id,
+    reset_run_context,
+    set_run_channel_id,
+    set_run_context,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -134,6 +142,210 @@ async def test_1922_a_question_of_an_approved_plans_run(
 
     await codex.drive(script)
     assert codex.runner.ran == [("red", runs_in)]
+
+
+@pytest.mark.parametrize(
+    ("tapped_in", "then", "runs_in"),
+    [
+        ("plan", "safe", "safe"),
+        ("plan", "ask-writes", "plan"),  # as a typed answer sent in plan mode
+        ("plan", "plan-auto", "ask"),  # planning still: the plan is approved
+        ("plan", None, "ask"),
+        (None, "plan", "plan"),
+        (None, "safe", "safe"),
+        (None, None, "ask"),
+        ("safe", None, "safe"),
+    ],
+)
+async def test_1922_a_switch_while_a_plan_runs_answer_is_queued(
+    codex: Any, answered: Any, tapped_in: str | None, then: str | None, runs_in: str
+) -> None:
+    """The answer keeps the approved plan's Ask me only while the chat isn't
+    switched to a stricter mode, also after the tap."""
+
+    async def script() -> AsyncIterator[Any]:
+        yield _msg("plan it", 11)
+        await _wait_for(lambda: codex.runner.ran)
+        await codex.set_mode(tapped_in)
+        card = _question(RunContext(permission_mode="ask"))
+        yield _tap(card, "a0")
+        await _wait_for(lambda: card.status == plan_mod.ANSWER)
+        await codex.set_mode(then)
+        codex.runner.turn.set()
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+
+    await codex.drive(script)
+    assert codex.runner.ran[1:] == [("red", runs_in)]
+
+
+@pytest.mark.parametrize(
+    ("context", "now", "expected"),
+    [
+        (RunContext(permission_mode="ask"), "safe", "safe"),
+        (RunContext(permission_mode="ask"), "ask-writes", "plan"),  # as typed
+        (RunContext(permission_mode="ask"), "plan", None),
+        (RunContext(permission_mode="ask"), None, None),
+        (RunContext(permission_mode="ask", trigger_source="cron:c"), "safe", None),
+        (RunContext(permission_mode="ask", approved_plan="by-hand"), "safe", None),
+    ],
+)
+async def test_1922_a_switch_while_that_answer_starts(
+    codex: Any, context: RunContext, now: str | None, expected: str | None
+) -> None:
+    """The last look before the launch (#1915): not at a trigger's mode, nor at
+    a plan a person approved."""
+    seen: list[Any] = []
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode(now)
+        own = EngineRunOptions(permission_mode="ask", trigger_permission_mode="ask")
+        channel, run = set_run_channel_id(CHAT), set_run_context(context)
+        try:
+            with apply_run_options(own):
+                await arrival_mode.check_start("codex")
+        except arrival_mode.StricterMode as change:
+            seen.append(change.options)
+        finally:
+            reset_run_context(run)
+            reset_run_channel_id(channel)
+        return
+        yield
+
+    await codex.drive(script)
+    assert seen == ([EngineRunOptions(permission_mode=expected)] if expected else [])
+
+
+@pytest.mark.parametrize("second", ["same person", "not an approver"])
+@pytest.mark.parametrize("window", ["queued", "waiting"])
+async def test_1922_a_second_tap_never_loosens_the_first(
+    codex: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    answered: Any,
+    window: str,
+    second: str,
+) -> None:
+    async def script() -> AsyncIterator[Any]:
+        yield _msg("plan it", 11)
+        await _wait_for(lambda: codex.runner.ran)
+        await codex.set_mode("safe")
+        card = _question()
+        switch = _SlowSwitch(monkeypatch)
+        if window == "waiting":
+            yield _msg("/model set gpt-x", 12)
+            await switch.arrived.wait()
+        yield _tap(card, "a0")
+        await anyio.sleep(0.05)
+        await codex.set_mode("review")
+        again = _tap(card, "a1", 2)
+        yield again if second == "same person" else replace(again, sender_id=99)
+        await anyio.sleep(0.05)
+        switch.release.set()
+        await _wait_for(lambda: card.status == plan_mod.ANSWER)
+        codex.runner.turn.set()
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+
+    await codex.drive(script, approver_user_ids=(CHAT,))
+    assert codex.runner.ran[1:] == [("red", "safe")]
+    assert not [key for key in arrival_mode._RECORDS if key[1] < 0]
+
+
+async def test_1922_an_answer_to_a_scheduled_prompts_question(
+    codex: Any, answered: Any
+) -> None:
+    """``/at``: the answer is a person's, held to the mode it was tapped in."""
+
+    async def script() -> AsyncIterator[Any]:
+        yield _msg("plan it", 11)
+        await _wait_for(lambda: codex.runner.ran)
+        await codex.set_mode("safe")
+        card = _question(RunContext(trigger_source="at:t1", run_id="r"))
+        yield _tap(card, "a0")
+        await _wait_for(lambda: card.status == plan_mod.ANSWER)
+        await codex.set_mode("review")
+        codex.runner.turn.set()
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+
+    await codex.drive(script)
+    assert codex.runner.ran[1:] == [("red", "safe")]
+
+
+@pytest.mark.parametrize("modes", [("review", "safe"), ("safe", "review")])
+async def test_1922_the_tap_that_gets_the_card_counts(
+    codex: Any, monkeypatch: pytest.MonkeyPatch, modes: tuple[str, str]
+) -> None:
+    """The first tap has the card and gives it back; the second takes it."""
+    replying, go_on = [anyio.Event(), anyio.Event()], [anyio.Event(), anyio.Event()]
+
+    async def answer(_self: Any, query: str, *_: Any, **__: Any) -> bool:
+        n = int(query.removeprefix("q-")) - 1
+        replying[n].set()
+        await go_on[n].wait()
+        if n == 0:
+            raise RuntimeError("lost")
+        return True
+
+    monkeypatch.setattr(FakeBot, "answer_callback_query", answer)
+
+    async def script() -> AsyncIterator[Any]:
+        card = _question()
+        await codex.set_mode(modes[0])
+        yield _tap(card, "a0", 1)
+        await replying[0].wait()
+        await codex.set_mode(modes[1])
+        yield _tap(card, "a1", 2)
+        await replying[1].wait()
+        plan_mod.release("q-1")
+        go_on[1].set()
+        await _wait_for(lambda: codex.runner.ran)
+
+    await codex.drive(script)
+    assert codex.runner.ran == [("blue", modes[1])]
+
+
+async def test_1922_a_refused_tap_holds_no_later_one(codex: Any, answered: Any) -> None:
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("safe")
+        card = _question()
+        yield replace(_tap(card, "a0"), sender_id=99)
+        await _wait_for(lambda: answered)
+        await codex.set_mode("review")
+        yield _tap(card, "a1", 2)
+        await _wait_for(lambda: codex.runner.ran)
+
+    await codex.drive(script, approver_user_ids=(CHAT,))
+    assert codex.runner.ran == [("blue", "review")]
+
+
+async def test_1922_a_switch_in_the_same_batch_comes_after_the_tap(
+    codex: Any, answered: Any
+) -> None:
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("plan")
+        yield _tap(_question(), "a0")
+        yield _msg("/planmode off", 12)
+        await _wait_for(lambda: codex.runner.ran)
+
+    await codex.drive(script)
+    assert codex.runner.ran == [("red", "plan")]
+
+
+async def test_1922_a_switch_sent_before_the_tap_counts(
+    codex: Any, monkeypatch: pytest.MonkeyPatch, answered: Any
+) -> None:
+    """Also a looser one that lands while the tap waits for it."""
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("plan")
+        switch = _SlowSwitch(monkeypatch)
+        yield _msg("/planmode off", 11)
+        await switch.arrived.wait()
+        yield _tap(_question(), "a0")
+        await anyio.sleep(0.05)
+        switch.release.set()
+        await _wait_for(lambda: codex.runner.ran)
+
+    await codex.drive(script)
+    assert codex.runner.ran == [("red", None)]
 
 
 def test_1922_two_taps_on_one_menu_are_both_waited_for() -> None:

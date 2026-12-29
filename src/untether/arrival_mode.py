@@ -65,6 +65,9 @@ SOURCE: ContextVar[object | None] = ContextVar(
     "untether_settings_command", default=None
 )
 
+# #1922: the tap that is handled: the id of its own record, never a message's.
+TAP: ContextVar[int] = ContextVar("untether_answer_tap", default=0)
+
 # #1874: a chat's or topic's mode for an engine, if it is stricter than
 # plan-auto now (installed by the Telegram loop, which has the stores).
 _OVERRULES_PLAN_AUTO: Callable[[int, int | None, str], str | None] | None = None
@@ -215,6 +218,23 @@ def mode_changed(
         else:
             continue
         record.modes[engine] = (topic, new) if thread_id is None else (new, whole)
+
+
+def adopt_tap(chat_id: int, message_id: int) -> None:
+    """#1922: the record of the tap being handled (``TAP``) becomes its card's,
+    in place of any older one. Call it once the tap has the card: one that is
+    refused must not change what an earlier one is held to."""
+    record = _RECORDS.pop((chat_id, TAP.get()), None)
+    if record is not None:
+        record.parts = {message_id}
+        _RECORDS[chat_id, message_id] = record
+        _RECORDS.move_to_end((chat_id, message_id))
+
+
+def hold_to(chat_id: int, message_id: int, engine: str, mode: str) -> None:
+    """#1922: the message was sent in *mode*, whatever its chat's was."""
+    if (record := _RECORDS.get((chat_id, message_id))) is not None:
+        record.modes[engine] = (None, mode)
 
 
 def waiting(chat_id: int, message_id: int) -> bool:

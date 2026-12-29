@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import re
 import shlex
 import sys
@@ -371,6 +372,17 @@ def _hold_to_arrival_mode(
     wanted = replace(base, permission_mode=mode)
     # As the resolver gives it with nothing set: a live session compares them.
     return None if wanted == EngineRunOptions() else wanted
+
+
+def is_plan_answer(context: RunContext | None) -> bool:
+    """#1922: the answer to a question that an approved plan's run asked: only
+    it has a mode of its own with neither a trigger nor a plan to carry out."""
+    return (
+        context is not None
+        and context.permission_mode is not None
+        and context.trigger_source is None
+        and context.approved_plan is None
+    )
 
 
 def _unless_mode_changing(
@@ -3613,6 +3625,25 @@ async def run_main_loop(
                         return _mode_name(engine, mode)
                 return None
 
+            def own_mode_stands(
+                context: RunContext | None,
+                chat_id: int,
+                thread_id: int | None,
+                engine: EngineId,
+            ) -> RunContext | None:
+                """#1922: the answer to a question of an approved plan's run
+                loses that run's mode once the chat is switched to a stricter
+                one. A trigger's mode and an approved plan's own run keep theirs."""
+                if context is None or not is_plan_answer(context):
+                    return context
+                own = EngineRunOptions(
+                    permission_mode=context.permission_mode,
+                    trigger_permission_mode=context.permission_mode,
+                )
+                if stricter_than_turn(chat_id, thread_id, engine, own, None) is None:
+                    return context
+                return replace(context, permission_mode=None)
+
             async def mode_at_start(
                 chat_id: int,
                 thread_id: int | None,
@@ -3627,8 +3658,12 @@ async def run_main_loop(
                 was = options.permission_mode if options is not None else None
                 own = options is not None and options.trigger_permission_mode
                 run = get_run_context()
-                if own and not antigravity_plan.approved_by_itself(
-                    run.approved_plan if run is not None else None
+                answer = own and is_plan_answer(run)  # #1922
+                if own and not (
+                    answer
+                    or antigravity_plan.approved_by_itself(
+                        run.approved_plan if run is not None else None
+                    )
                 ):
                     return None  # a trigger's, or a plan's that a person approved
                 runner = _engine_runner(cfg.runtime, engine)
@@ -3637,14 +3672,26 @@ async def run_main_loop(
                 if real == strictest:
                     return None
                 settled = await settings_barrier.mode_settled(chat_id)
-                if own:
+                if own and not answer:
                     return None  # ``carry_out`` looks at the chat's mode next
+                if (
+                    answer
+                    and settled
+                    and own_mode_stands(run, chat_id, thread_id, engine) is run
+                ):
+                    return None
                 if real == "bypassPermissions" and (
                     (options and options.unattended_trigger) or ""
                 ).startswith(WEBHOOK_TRIGGER_PREFIX):
                     was = "default"  # #1142: what it runs as
                 mode = (
-                    held_mode(engine, was, mode_now(chat_id, thread_id, engine), runner)
+                    held_mode(
+                        engine,
+                        # It was tapped in plan mode (``_answer_context``).
+                        "plan" if answer else was,
+                        mode_now(chat_id, thread_id, engine),
+                        runner,
+                    )
                     if settled
                     else strictest
                 )
@@ -3661,7 +3708,11 @@ async def run_main_loop(
                     settled=settled,
                 )
                 return (
-                    replace(options or EngineRunOptions(), permission_mode=mode),
+                    replace(
+                        options or EngineRunOptions(),
+                        permission_mode=mode,
+                        trigger_permission_mode=None,
+                    ),
                     f"Runs in {_mode_name(engine, mode)}: the permission mode was"
                     " changed while it waited",
                 )
@@ -3790,6 +3841,9 @@ async def run_main_loop(
                     engine_for_overrides,
                     chat_prefs=state.chat_prefs,
                     topic_store=state.topic_store,
+                )
+                context = own_mode_stands(
+                    context, chat_id, thread_id, engine_for_overrides
                 )
                 run_options = _hold_to_arrival_mode(
                     run_options,
@@ -3981,18 +4035,24 @@ async def run_main_loop(
                     chat_prefs=state.chat_prefs,
                     topic_store=state.topic_store,
                 )
+                context = own_mode_stands(
+                    job.context,
+                    job_chat_id,
+                    cast(int | None, job.thread_id),
+                    job.resume_token.engine,
+                )
                 options = _hold_to_arrival_mode(
                     options,
                     chat_id=job_chat_id,
                     user_msg_id=cast(int, job.user_msg_id),
                     engine=job.resume_token.engine,
-                    context=job.context,
+                    context=context,
                     runtime=cfg.runtime,
                 )
                 return _unless_mode_changing(
                     job_chat_id,
                     _apply_trigger_overrides(
-                        options, job.context, engine=job.resume_token.engine, log=False
+                        options, context, engine=job.resume_token.engine, log=False
                     ),
                 )
 
@@ -6239,6 +6299,22 @@ async def run_main_loop(
             # update loop. Later messages in the same chat/topic queue behind
             # it so they keep their order; other chats and button taps don't.
             voice_tails: dict[tuple[int, int | None], anyio.Event] = {}
+            tap_ids = itertools.count(-1, -1)  # no message has one of these
+
+            async def dispatch_tap(
+                cfg: TelegramBridgeConfig,
+                tap: TelegramCallbackQuery,
+                *args: Any,
+                tap_id: int | None,
+                **kwargs: Any,
+            ) -> None:
+                if tap_id is not None:
+                    arrival_mode.TAP.set(tap_id)
+                try:
+                    await dispatch_callback(cfg, tap, *args, **kwargs)
+                finally:
+                    if tap_id is not None:  # a refused tap leaves nothing
+                        arrival_mode.started(tap.chat_id, tap_id)
 
             async def drop_in_line(msg: TelegramIncomingMessage, command: str) -> bool:
                 """#1894: ``/cancel`` or ``/new`` (*msg*) doesn't wait for its
@@ -6489,11 +6565,20 @@ async def run_main_loop(
                                 update.chat_id, cb_thread_id
                             )
                             cb_stateful_mode = cb_topic_key is not None
-                            if cb_command_id == "agy_plan":
-                                # #1922: as a typed answer; its run is the card's.
+                            tap_id: int | None = None
+                            if (
+                                cb_command_id == "agy_plan"
+                                and antigravity_plan.answer_index(
+                                    cb_args_text.partition(":")[0]
+                                )
+                                is not None
+                            ):
+                                # #1922: as a typed answer, but it only counts
+                                # once the tap has the card (``adopt_tap``).
+                                tap_id = next(tap_ids)
                                 note_arrival_mode(
                                     update.chat_id,
-                                    update.message_id,
+                                    tap_id,
                                     cb_topic_key,
                                     before=sys.maxsize,
                                 )
@@ -6519,7 +6604,8 @@ async def run_main_loop(
                                 # #997: a tap sees the context the command
                                 # that drew the button saw (/browse root).
                                 partial(
-                                    dispatch_callback,
+                                    dispatch_tap,
+                                    tap_id=tap_id,
                                     ambient_context_resolver=partial(
                                         callback_ambient_context,
                                         update.chat_id,
