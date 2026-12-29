@@ -9559,7 +9559,15 @@ async def handle_message(
         t_edits = turn.edits if turn is not None else edits
         t_progress_ref = turn.progress_ref if turn is not None else progress_ref
         t_reply_to = turn.reply_to if turn is not None else user_ref
-        t_notify = turn.notify if turn is not None else cfg.final_notify
+        # #1125: a trigger's time limit always pushes, whether the bridge's
+        # timer or the engine's own result (agy's ``--print-timeout``) says so.
+        t_notify = (
+            turn.notify
+            if turn is not None
+            else cfg.final_notify
+            or (completed.usage or {}).get("limit") == "max_elapsed"
+            or (running_task is not None and running_task.stop_reason == "max_elapsed")
+        )
         # Idempotence: the early path and the post-return path can both
         # reach here; only the first delivery wins.
         if delivery["sent"]:

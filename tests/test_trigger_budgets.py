@@ -342,6 +342,7 @@ async def _limited_run(
     *,
     limit_s: float = 0.05,
     outbox_since: float | None = None,
+    final_notify: bool = True,
 ) -> tuple[FakeTransport, list[dict], list[dict]]:
     """A cron run with a ``limit_s`` time limit: (transport, logs, journal)."""
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -350,7 +351,9 @@ async def _limited_run(
     transport = FakeTransport()
     runner = ScriptRunner(script, engine="pi", resume_value="s-1412")
     cfg = ExecBridgeConfig(
-        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+        transport=transport,
+        presenter=MarkdownPresenter(),
+        final_notify=final_notify,
     )
     ctx = RunContext(trigger_source="cron:watch", run_id="rid", max_elapsed_s=30)
     try:
@@ -455,6 +458,29 @@ async def test_time_limit_final_is_sent_not_edited(tmp_path, monkeypatch) -> Non
     assert final["options"].notify is True
     assert final["options"].replace == progress_ref
     assert not any("time limit" in c["message"].text for c in transport.edit_calls)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("limit", ["max_elapsed", None])
+async def test_engine_time_limit_result_pushes_with_final_notify_off(
+    limit: str | None, tmp_path, monkeypatch
+) -> None:
+    """#1927: the engine's own time-limit result pushes like the bridge's stop."""
+    from untether.runners.mock import ErrorReturn
+
+    done = ErrorReturn(
+        error="stopped", answer="Partial", usage={"limit": limit} if limit else {}
+    )
+    transport, _, _ = await _limited_run(
+        tmp_path, monkeypatch, [done], limit_s=30.0, final_notify=False
+    )
+    if limit is None:
+        assert not any("Partial" in c["message"].text for c in transport.send_calls)
+        assert "Partial" in transport.edit_calls[-1]["message"].text
+        return
+    final = transport.send_calls[-1]
+    assert "Partial" in final["message"].text
+    assert final["options"].notify is True
 
 
 @pytest.mark.anyio
