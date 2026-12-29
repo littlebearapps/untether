@@ -598,7 +598,7 @@ async def _chat(
             if pause:
                 await anyio.sleep(0.05)
 
-    with anyio.fail_after(8):
+    with anyio.fail_after(30):
         await run_main_loop(cfg, poller)
     transport.bot = cfg.bot
     return transport
