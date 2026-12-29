@@ -436,8 +436,15 @@ _UNTRUSTED_READ_ONLY_NOTE = (
     "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} This project isn't in Codex's"
     " trusted list, and a writable sandbox would make Codex trust it for this and"
     " future chats. Untether doesn't trust projects for you, so this run is"
-    ' read-only. To allow writes, add `[projects."<repo root>"] trust_level ='
-    ' "trusted"` to `~/.codex/config.toml`.'
+    ' read-only. To allow writes, add `trust_level = "trusted"` under'
+    ' `[projects."<repo root>"]` in `~/.codex/config.toml`.'
+)
+_UNTRUSTED_WORKTREE_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} This run is in a worktree"
+    " (`@branch`). Trust you gave the project itself doesn't count there, so this"
+    ' run is read-only. To allow writes, add `trust_level = "trusted"` under'
+    ' `[projects."<worktree folder>"]` in `~/.codex/config.toml`, or work in a'
+    " trusted project without `@branch`."
 )
 _CONFIGURED_READ_ONLY_NOTE = (
     "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Your Codex settings make this run"
@@ -2833,7 +2840,11 @@ class CodexAppServerRunner(CodexRunner):
             mode_sandbox=wanted,
         )
         if not notes:  # #1919: whatever the config says, or doesn't
-            notes["codex.untrusted_read_only"] = _UNTRUSTED_READ_ONLY_NOTE
+            notes["codex.untrusted_read_only"] = (
+                _UNTRUSTED_WORKTREE_NOTE
+                if linked_worktree_root(Path(state.cwd))
+                else _UNTRUSTED_READ_ONLY_NOTE
+            )
         if state.tier.reviewer != "user":
             # #1675: Codex's reviewer approves sandbox escalations by itself,
             # which would let a declined project be written with nobody asked.
