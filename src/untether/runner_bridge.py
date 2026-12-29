@@ -10985,6 +10985,26 @@ async def handle_message(
         await _bg_after_turn()
         await _budget_stop_close()  # #896
 
+    async def _close_cut_followup(
+        reply_to: MessageRef, card: MessageRef | None
+    ) -> None:
+        """A follow-up cancelled before its turn was opened here."""
+        try:
+            await _deliver_turn_cancelled(
+                _TurnCtx(
+                    turn=0,
+                    reason="followup",
+                    tracker=_new_turn_tracker(),
+                    reply_to=reply_to,
+                    started_at=clock(),
+                    notify=False,
+                    header=None,
+                    progress_ref=card,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("live_followup.cancel_failed", exc_info=True)
+
     async def _resolve_unrun_followups() -> None:
         """Follow-ups written into the live session whose turn never started
         (the session ended first) must not sit on "⏳ queued" forever."""
@@ -10994,21 +11014,12 @@ async def handle_message(
                 for uuid, entry in [*_FOLLOWUP_ANCHORS.items()]:
                     if entry[2] == card:
                         del _FOLLOWUP_ANCHORS[uuid]
-                try:
-                    await _deliver_turn_cancelled(
-                        _TurnCtx(
-                            turn=0,
-                            reason="followup",
-                            tracker=_new_turn_tracker(),
-                            reply_to=reply_to,
-                            started_at=clock(),
-                            notify=False,
-                            header=None,
-                            progress_ref=card,
-                        )
-                    )
-                except Exception:  # noqa: BLE001
-                    logger.debug("live_followup.cancel_failed", exc_info=True)
+                await _close_cut_followup(reply_to, card)
+        engine_state = getattr(edits.stream, "engine_state", None)
+        for uuid in getattr(engine_state, "cut_followups", ()):
+            # #1923: Claude had begun on it, so it's cancelled, not "never ran".
+            if (anchor := pop_followup_anchor(uuid)) is not None:
+                await _close_cut_followup(*anchor)
         sid = progress_tracker.resume or getattr(
             getattr(edits, "stream", None), "found_session", None
         )

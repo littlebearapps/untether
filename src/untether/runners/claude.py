@@ -149,12 +149,14 @@ from ..utils.paths import (
     get_run_thread_id,
 )
 from ..utils.proc_diag import CliScan, hook_clock
-from ..utils.streams import LongLine, drain_stderr
+from ..utils.streams import LineReader, LongLine, drain_stderr
 from ..utils.subprocess import (
     log_process_exit,
     manage_subprocess,
     redact_env_i_args,
     signal_pid_group,
+    terminate_process,
+    wait_for_process,
     wrap_with_env_i,
 )
 from .extra_args_guard import (
@@ -2642,6 +2644,9 @@ class ClaudeStreamState:
     # stopped: the next prompt gets a note. ``cancel_noted``: this one did.
     unanswered: bool = False
     cancel_noted: bool = False
+    # #1923: follow-ups a stop cut off after Claude had begun on them, whose
+    # turn was never opened here.
+    cut_followups: set[str] = field(default_factory=set)
     # #1467: the runner's ``_spawn_settings`` at spawn (None: not live).
     spawn_settings: tuple[Any, ...] | None = None
     # #776: a ScheduleWakeup the CLI will fire itself while stdin stays open
@@ -11819,7 +11824,11 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     # to 60 s, and a wake turn the CLI starts from an
                     # already-queued notification needs no stdin line.
                     await self._drain_plan_rearm_pre_yield(state, stdin=session_stdin)
+                # The watchdog leaves unread lines alone while an answer is
+                # being sent (#1923: they say what a stop has cut off).
+                stream.stdout_paused = stream.did_emit_completed
                 yield evt
+                stream.stdout_paused = False
             if state.continue_clash is not None:
                 # #1884: two processes on one conversation, and this one would
                 # wait on the session lock for good. Killed: at EOF the CLI
@@ -13831,6 +13840,28 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 "claude.cancelled_prompt.marked", session_id=session_id, saved=saved
             )
 
+    async def _note_cut_followups(
+        self, proc: Any, stdout: LineReader, state: ClaudeStreamState
+    ) -> None:
+        """#1923: a stop while the answer before a follow-up is still being sent
+        leaves the follow-up's lines unread. Which one had Claude begun on?"""
+        with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+            terminate_process(proc)  # first, or it begins after this look
+            await wait_for_process(proc, timeout=2)
+            current = state.pending_command_uuid
+            for line in (await stdout.unread()).splitlines():
+                with contextlib.suppress(ValueError, AttributeError):
+                    row = json.loads(line)
+                    if row.get("type") == "command_lifecycle":
+                        if row.get("state") == "started":
+                            current = row.get("command_uuid")
+                    elif (
+                        row.get("type") == "assistant"
+                        and not row.get("parent_tool_use_id")
+                        and current is not None
+                    ):
+                        state.cut_followups.add(current)
+
     def _session_held(self, session_id: str, state: ClaudeStreamState) -> bool:
         """Another run of ours has this session (its registries or its lock)."""
         owner = _SESSION_BG_STATE.get(session_id)
@@ -14244,16 +14275,24 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                                 abs_cap_s=live_session_max_s,
                             )
                         )
-                    async for evt in self._iter_jsonl_events(
-                        stdout=proc.stdout,
-                        stream=stream,
-                        state=state,
-                        resume=resume,
-                        logger=run_logger,
-                        pid=proc.pid,
-                        session_stdin=this_proc_stdin if use_control_channel else None,
-                    ):
-                        yield evt
+                    stdout = LineReader(proc.stdout)
+                    try:
+                        async for evt in self._iter_jsonl_events(
+                            stdout=stdout,
+                            stream=stream,
+                            state=state,
+                            resume=resume,
+                            logger=run_logger,
+                            pid=proc.pid,
+                            session_stdin=this_proc_stdin
+                            if use_control_channel
+                            else None,
+                        ):
+                            yield evt
+                    except BaseException:
+                        if state.awaiting_injected:
+                            await self._note_cut_followups(proc, stdout, state)
+                        raise
                     # #590: refresh the descendant snapshot while the
                     # subprocess is still alive — after exit, /proc children
                     # links are gone and pgroup escapees become invisible.
