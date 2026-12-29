@@ -375,13 +375,17 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   `extra_args`, so the user's own `-c` wins ([#1882](https://github.com/littlebearapps/untether/issues/1882)).
   Without the sleep tool Codex often waits with a timer in its code tool instead, or for agents it doesn't have. Once it
   has done nothing else for 15 s, the runner stops the process with
-  SIGTERM, which saves the thread, and the question is the run's normal answer (`_QuestionWait`,
-  `codex.exec.question_wait_ended`). A command, tool or sub-agent still at work, and Codex thinking, never count as
-  waiting. The limit is 75 s if Codex worked on something after asking (it may look at something once a minute), unless a
-  message for the session is queued by then (`MESSAGE_WAITING`) or it waits for agents it doesn't have. Exec shows a
-  cell as completed when it only yields, and a `wait` not before it returns. The silence after a cell that lasted 1 s or
-  more therefore counts, with the 75 s limit; after a shorter one it can't be told from Codex writing a long answer (51 s
-  seen), so a `wait` on a cell made to yield in under a second only counts once it returns. A shell `sleep` counts as work ([#1933](https://github.com/littlebearapps/untether/issues/1933)).
+  SIGTERM, which saves the thread, and the question is the run's answer, with a ⚠️ line that Untether ended the run
+  (`_QuestionWait`, `codex.exec.question_wait_ended`, `usage["session_notes"]`). A command, tool or sub-agent still at
+  work never counts as waiting. The 15 s need a timer that exec shows as open. The limit is 15 min wherever Codex may be
+  at work: a timer after it worked on or said something since it asked (it may look at that again after each timer), a
+  `wait` that returned (its cell may have ended while Codex was thinking), and any silence. Silence can't be told from
+  writing: exec shows a cell as completed when it only yields, a `wait` not before it returns, and nothing while Codex
+  thinks or writes (110 s for 21,000 characters; 15 of 7,700 steps in a week took over 75 s, the longest 223 s). `codex exec
+  resume` reports no `tool_call` items at all (0.180.0: only `thread/start` gets `experimental_raw_events`), neither the
+  question tool nor a timer. There a `final_answer` message that doesn't end the turn is taken for the question, always
+  with the long limit, and is kept in the final. After 15 s without an event the card gets a ❓ row with the question
+  (`_question_row`). A shell `sleep` counts as work ([#1933](https://github.com/littlebearapps/untether/issues/1933)).
 - **Unattended plan runs.** A cron or webhook run in `plan` posts the plan as its final with no card and a 🔒 footer
   (`permission.unattended_deny reason=plan_mode`) whose hint names `permission_mode = "auto"`.
 - **Not built.** A fresh-thread "clear context and implement" (`thread/prepareApprovedPlan`, DEC-17),
@@ -456,4 +460,4 @@ What the Codex runner builds itself, and why (native-first rule, step 4). Checke
 | `isSecret` never echoed ([#965](https://github.com/littlebearapps/untether/issues/965), D5) | custom (policy) | 0.171.0, 2026-11-28 | Codex flags the question, but the answer passes through Telegram and Untether. Untether never repeats, logs or shows it and drops it once sent; the user's own message isn't deleted |
 | Empty answers for unattended runs and Ask mode off ([#965](https://github.com/littlebearapps/untether/issues/965)) | native fallback | 0.171.0, 2026-11-28 | `{answers: {}}` is a valid `ToolRequestUserInputResponse`, and Codex's Plan template has the model carry on with its best judgement when a question comes back unanswered. Not for the async tool, which takes no such answer: see the next row. It replaces the old `-32601` refusal |
 | No waiting on an async question nobody can answer ([#1882](https://github.com/littlebearapps/untether/issues/1882)) | native `turn/steer` (app-server), native `sleep_tool` feature flag (exec); custom text | 0.180.0, 2026-12-28 | Codex has no setting that turns off `request_user_input_async` alone. A `model_catalog_json` without the tool would have to be rebuilt for each Codex version and would replace the user's own, and the model still slept with it. `sleep_tool=false` alone left an app-server turn open on 0.179.0; on exec the turn mostly ends |
-| Ending an exec run that only waits for an answer ([#1933](https://github.com/littlebearapps/untether/issues/1933)) | custom | 0.180.0, 2026-12-29 (probes, `strings`, #43821) | Still no native opt-out for the async tool. A `PreToolUse` hook can deny it, but Codex silently skips a hook the user hasn't trusted, and Untether never bypasses hook trust. `developer_instructions` would replace the user's own. Exec takes no request, so a signal is the only way to end the turn. Retire when openai/codex#43821 ships |
+| Ending an exec run that only waits for an answer ([#1933](https://github.com/littlebearapps/untether/issues/1933)) | custom | 0.180.0, 2026-12-29 (probes, `strings`, #43821) | Still no native opt-out for the async tool. A `PreToolUse` hook can deny it, but Codex silently skips a hook the user hasn't trusted, and Untether never bypasses hook trust. `developer_instructions` would replace the user's own. Exec takes no request, so a signal is the only way to end the turn. `RUST_LOG=codex_core::stream_events_utils=info` prints `ToolCall: <name>` on stderr, on resume too (seen 2026-12-29), but not when a call ends, and the format is undocumented: not used. Retire when openai/codex#43821 ships |
