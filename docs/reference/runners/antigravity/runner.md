@@ -118,7 +118,7 @@ agy --input-format stream-json --output-format stream-json --print-timeout 0 [--
   success with a partial answer, so Untether logs `antigravity.print_timeout` when it sees that line. A cron or
   webhook with `max_elapsed_s` passes `--print-timeout=<n>s` instead
   ([#1125](https://github.com/littlebearapps/untether/issues/1125)). Before accepting success, Untether waits up to
-  100 ms for stderr to finish so a timeout line just after the result also counts
+  half a second for stderr to finish, so a timeout line just after the result also counts
   ([#1927](https://github.com/littlebearapps/untether/issues/1927)). Untether reports the timeout as an error
   ("Stopped at this trigger's time limit …", with the next step and no "send again" fallback, partial answer kept, journal
   `max_elapsed`) rather than as an answer.

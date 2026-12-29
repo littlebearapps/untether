@@ -71,6 +71,7 @@ from ..model import (
     UntetherEvent,
 )
 from ..runner import (
+    _STDERR_DRAIN_GRACE_S,
     ERROR_EXPLAINED_KEY,
     PRESPAWN_BLOCKED_KEY,
     PRESPAWN_BUTTONS_KEY,
@@ -3497,8 +3498,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # diagnostic can arrive on stderr just after the stdout result.
         timeouts = {PRINT_TIMEOUT_FLAG, DEADLINE_STATUS}
         if state.stderr_flags.isdisjoint(timeouts):
-            # A child can hold the pipe open after agy exits (#502).
-            with anyio.move_on_after(0.1):
+            # A child can hold the pipe open after agy exits (#502). Half a
+            # second, as #1781: a busy event loop can eat 0.1 s on its own.
+            with anyio.move_on_after(_STDERR_DRAIN_GRACE_S):
                 await state.stderr_drained.wait()
             if state.stderr_flags.isdisjoint(timeouts):
                 return evt

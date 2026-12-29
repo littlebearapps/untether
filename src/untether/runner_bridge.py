@@ -9559,7 +9559,14 @@ async def handle_message(
         t_edits = turn.edits if turn is not None else edits
         t_progress_ref = turn.progress_ref if turn is not None else progress_ref
         t_reply_to = turn.reply_to if turn is not None else user_ref
-        t_notify = turn.notify if turn is not None else cfg.final_notify
+        # #1927: a run its engine stopped at the trigger's limit always pushes,
+        # as one the bridge stopped does (#1412).
+        t_notify = (
+            turn.notify
+            if turn is not None
+            else cfg.final_notify
+            or (completed.usage or {}).get("limit") == "max_elapsed"
+        )
         # Idempotence: the early path and the post-return path can both
         # reach here; only the first delivery wins.
         if delivery["sent"]:

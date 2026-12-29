@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -32,7 +33,7 @@ from untether.runners.claude import (
     ClaudeStreamState,
     interrupt_pending_turn,
 )
-from untether.runners.mock import ScriptRunner, Wait
+from untether.runners.mock import ErrorReturn, ScriptRunner, Wait
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.telegram.loop import _apply_trigger_overrides
 from untether.triggers import journal
@@ -342,6 +343,7 @@ async def _limited_run(
     *,
     limit_s: float = 0.05,
     outbox_since: float | None = None,
+    final_notify: bool = True,
 ) -> tuple[FakeTransport, list[dict], list[dict]]:
     """A cron run with a ``limit_s`` time limit: (transport, logs, journal)."""
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -350,7 +352,7 @@ async def _limited_run(
     transport = FakeTransport()
     runner = ScriptRunner(script, engine="pi", resume_value="s-1412")
     cfg = ExecBridgeConfig(
-        transport=transport, presenter=MarkdownPresenter(), final_notify=True
+        transport=transport, presenter=MarkdownPresenter(), final_notify=final_notify
     )
     ctx = RunContext(trigger_source="cron:watch", run_id="rid", max_elapsed_s=30)
     try:
@@ -455,6 +457,26 @@ async def test_time_limit_final_is_sent_not_edited(tmp_path, monkeypatch) -> Non
     assert final["options"].notify is True
     assert final["options"].replace == progress_ref
     assert not any("time limit" in c["message"].text for c in transport.edit_calls)
+
+
+@pytest.mark.parametrize("limit", ["max_elapsed", None])
+@pytest.mark.anyio
+async def test_engine_stopped_at_the_limit_pushes_with_final_notify_off(
+    tmp_path, monkeypatch, limit: str | None
+) -> None:
+    """#1927: agy's own ``--print-timeout`` stop comes as an error result; it
+    is a new message too. Any other final keeps to ``final_notify``."""
+    stopped = ErrorReturn("stopped here", answer="Partial", usage={"limit": limit})
+    transport, _, lines = await _limited_run(
+        tmp_path, monkeypatch, [stopped], limit_s=30, final_notify=False
+    )
+    sent = [c for c in transport.send_calls if "stopped here" in c["message"].text]
+    edited = [c for c in transport.edit_calls if "stopped here" in c["message"].text]
+    if limit is None:
+        assert not sent and edited
+        return
+    assert sent[-1]["options"].notify is True and not edited
+    assert lines[0]["outcome"] == "max_elapsed"
 
 
 @pytest.mark.anyio
@@ -634,3 +656,53 @@ async def test_agy_print_timeout_success_is_a_time_limit_stop(
     assert done.error == agy.PRINT_TIMEOUT_TEXT
     assert done.answer == "Partial"
     assert (done.usage or {}).get("limit") == "max_elapsed"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("held", [False, True], ids=["late", "pipe-held"])
+async def test_agy_late_timeout_wait_is_long_enough_and_bounded(
+    held: bool, tmp_path, monkeypatch
+) -> None:
+    """#1927: a line read 0.2 s late (a busy host) still counts; a child that
+    keeps stderr open (#502) holds the answer up for a moment only."""
+    from tests import test_antigravity_errors as agy_tests
+    from untether.runners import antigravity as agy
+    from untether.utils.paths import reset_run_base_dir, set_run_base_dir
+
+    monkeypatch.setattr(agy, "_probe_agy_version", agy._run_agy_version)
+    monkeypatch.setenv("UNTETHER_FAKE_AGY_TIME_SCALE", "1")
+    tail = "sleep:6\n" if held else "sleep:0.2\nerr:[agy] print timeout after 60s\n"
+    result = agy_tests._result("SUCCESS", response="Partial")
+    agy_tests._script(
+        tmp_path, monkeypatch, f"out:{agy_tests._INIT}\nout:{result}\n{tail}"
+    )
+    (tmp_path / "proj").mkdir()
+    token = set_run_base_dir(tmp_path / "proj")
+    try:
+        with (
+            anyio.fail_after(15),
+            apply_run_options(EngineRunOptions(max_elapsed_s=60)),
+        ):
+            runner = agy.AntigravityRunner(antigravity_cmd=str(agy_tests.FAKE_AGY))
+            async for evt in runner.run("hi", None):
+                if evt.type == "started":
+                    started = time.monotonic()
+                elif evt.type == "completed":
+                    done, waited = evt, time.monotonic() - started
+    finally:
+        reset_run_base_dir(token)
+    assert done.ok is held
+    assert waited < 4  # the pipe stays open for 6 s
+
+
+@pytest.mark.anyio
+async def test_agy_without_a_limit_never_waits_for_stderr() -> None:
+    from untether.runners.antigravity import AntigravityRunner
+
+    runner = AntigravityRunner(antigravity_cmd="agy")
+    done = _answer().event
+    with anyio.fail_after(0):  # any wait at all fails
+        assert (
+            await runner._check_trigger_timeout(done, runner.new_state("hi", None))
+            is done
+        )
