@@ -483,6 +483,51 @@ async def test_1925_a_message_between_the_approval_and_its_run(
     assert not any("wasn't carried out" in text for text in _texts(transport))
 
 
+@pytest.mark.parametrize("what", ["/continue stop", "refused by the settings"])
+async def test_1925_a_message_that_was_refused_still_counts(
+    codex: Any, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    """`/continue stop, don't` was refused as busy (#1931), and with it gone from
+    the queue the plan went ahead."""
+    at_the_gate, go_on = anyio.Event(), anyio.Event()
+    run_engine = telegram_loop.run_engine
+
+    async def gated(*args: Any, **kwargs: Any) -> Any:
+        if kwargs["text"] == APPROVE:
+            at_the_gate.set()
+            await go_on.wait()
+        elif kwargs["text"] == "stop":
+            return None  # refused before the engine
+        return await run_engine(*args, **kwargs)
+
+    monkeypatch.setattr(telegram_loop, "run_engine", gated)
+
+    async def script() -> AsyncIterator[Any]:
+        yield _msg("plan it", 10)
+        codex.runner.turn.set()
+        await at_the_gate.wait()
+        rid = codex.runner.card["id"]
+        if what == "/continue stop":
+            yield _msg(what, 11)
+        else:
+            monkeypatch.setattr(settings_barrier, "WAIT_S", 0.05)
+            switch = _SlowSwitch(monkeypatch)
+            yield _msg("/model set gpt-x", 11)
+            await switch.arrived.wait()
+            yield _msg("stop, don't", 12)
+        await anyio.sleep(0.2)
+        assert not plan_mod._MESSAGE_WAITING(plan_mod.peek(rid, CHAT))  # it's gone
+        go_on.set()
+        await _wait_for(lambda: not plan_mod.approval_stands(rid))
+        await anyio.sleep(0.05)
+        assert plan_mod.peek(rid, CHAT).status == "pending"
+        yield _tap(plan_mod.peek(rid, CHAT))  # a person's Approve stands
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+
+    await codex.drive(script)
+    assert [text for text, _ in codex.runner.ran] == ["plan it", APPROVE]
+
+
 async def test_1925_a_message_counts_from_its_arrival(
     codex: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

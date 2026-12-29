@@ -38,6 +38,7 @@ from ...runner import review_card_ref
 from ...runners.run_options import held_mode
 from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 from ...utils import antigravity_plan
+from .. import arrival_order
 from .ask_question import _ALREADY_ANSWERED_TOAST
 
 logger = get_logger(__name__)
@@ -181,6 +182,7 @@ class AntigravityPlanCommand:
     id = "agy_plan"
     description = "Answer an Antigravity plan card"
     answer_early = True
+    accepted_toasts = frozenset(_EARLY_TOASTS.values())  # #1924
     # #1068: button taps only — not in the command menu.
     callback_only = True
 
@@ -301,6 +303,12 @@ class AntigravityPlanCommand:
             prompt = antigravity_plan.approve_prompt(plan.engine)
             if index is not None:
                 prompt = plan.extra["answer"] = options[index]  # type: ignore[index]
+                if command := arrival_order.answer_dropped():  # #1922
+                    antigravity_plan.release(owner)
+                    for card in antigravity_plan.retire([request_id], "closed"):
+                        await self._edit_text(ctx, card_ref, card["text"])
+                    text = arrival_order.answer_dropped_notice(command)
+                    return CommandResult(text=text, notify=True)
             antigravity_plan.resolve(request_id, decision)
             # #1822: queued before the edit, which can wait on Telegram, so a
             # message sent meanwhile can't get ahead of it.
@@ -311,6 +319,8 @@ class AntigravityPlanCommand:
                 reply_to_message_id=ctx.message.message_id,
                 thread_id=plan.thread_id,
             )
+            if index is not None and arrival_order.answer_dropped():
+                decision = "closed"  # as it was queued: its run says so
             await self._edit_card(ctx, card_ref, plan, decision)
             logger.info(
                 "antigravity.plan.decision",

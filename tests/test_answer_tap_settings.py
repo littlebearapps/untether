@@ -4,9 +4,11 @@ too long."""
 
 from __future__ import annotations
 
+import threading
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,9 +24,12 @@ from tests.test_telegram_bridge import make_cfg
 from untether import arrival_mode
 from untether.context import RunContext
 from untether.runners.run_options import EngineRunOptions, apply_run_options
+from untether.scheduler import ThreadScheduler
 from untether.telegram import settings_barrier
 from untether.telegram.commands import dispatch
+from untether.telegram.commands.ask_question import AskQuestionCommand
 from untether.telegram.commands.dispatch import SETTINGS_FIRST_TOAST
+from untether.transport_runtime import TransportRuntime
 from untether.utils import antigravity_plan as plan_mod
 from untether.utils.paths import (
     reset_run_channel_id,
@@ -346,6 +351,136 @@ async def test_1922_a_switch_sent_before_the_tap_counts(
 
     await codex.drive(script)
     assert codex.runner.ran == [("red", None)]
+
+
+@pytest.mark.parametrize("window", ["waiting", "claimed", "queueing"])
+@pytest.mark.parametrize("stop", ["/cancel", "/cancel to the card", "/new"])
+async def test_1922_a_stop_drops_the_answer_and_says_so(
+    codex: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    answered: Any,
+    stop: str,
+    window: str,
+) -> None:
+    """`/cancel` said "nothing running", then the answer went out; `/new` between
+    the claim and the queue let it into the old conversation."""
+    cards: list[Any] = []
+
+    async def script() -> AsyncIterator[Any]:
+        card = _question()
+        cards.append(card)
+        switch = _SlowSwitch(monkeypatch)
+        looking, go_on = threading.Event(), threading.Event()
+        queueing, queue = anyio.Event(), anyio.Event()
+        enqueue = ThreadScheduler.enqueue
+
+        async def busy(self: Any, job: Any) -> None:
+            queueing.set()
+            await queue.wait()  # for the scheduler's lock
+            await enqueue(self, job)
+
+        if window == "waiting":
+            yield _msg("/model set gpt-x", 11)
+            await switch.arrived.wait()
+        elif window == "queueing":
+            monkeypatch.setattr(ThreadScheduler, "enqueue", busy)
+        else:
+            card.cwd = "/proj"
+
+            def slow(*_: Any) -> Path:
+                looking.set()
+                go_on.wait(5)
+                return Path("/proj")
+
+            monkeypatch.setattr(TransportRuntime, "resolve_run_cwd", slow)
+        yield _tap(card, "a0")
+        if window == "claimed":
+            await _wait_for(looking.is_set)
+            assert card.status == "claimed"
+        elif window == "queueing":
+            await queueing.wait()
+        else:
+            await anyio.sleep(0.05)
+        text, *to_card = stop.split(" ", 1)
+        yield replace(_msg(text, 12), reply_to_message_id=900 if to_card else None)
+        await anyio.sleep(0.1)
+        go_on.set()
+        queue.set()
+        switch.release.set()
+        await anyio.sleep(0.3)
+
+    transport = await codex.drive(script)
+    texts = [c["message"].text for c in transport.send_calls]
+    assert codex.runner.ran == []
+    (_,) = [t for t in texts if "Dropped " in t]
+    assert not any("nothing" in t for t in texts)
+    if window == "queueing":  # it was answered; the card says it's over
+        assert "No longer current" in transport.edit_calls[-1]["message"].text
+        return
+    # After /cancel it can be tapped again; /new closed it.
+    status = plan_mod.claim(cards[0].request_id, CHAT, "later")[0]
+    assert status == ("closed" if stop == "/new" else "ok")
+
+
+@pytest.mark.parametrize("gone", ["stopping", "answered"])
+async def test_1924_a_question_that_ends_during_the_wait(
+    monkeypatch: pytest.MonkeyPatch, answered: Any, gone: str
+) -> None:
+    """The tap's toast has gone out already, so a message says it."""
+    over = False
+    flow = SimpleNamespace(steer_uuid="u", request_id="r", current_index=0)
+    monkeypatch.setattr(dispatch, "ask_flow_for_callback", lambda *_: flow)
+    monkeypatch.setattr(
+        AskQuestionCommand,
+        "early_answer_toast",
+        staticmethod(
+            lambda *_, **__: (
+                "Selected"
+                if not over
+                else "No longer needed"
+                if gone == "stopping"
+                else "Already answered"
+            )
+        ),
+    )
+    handled: list[Any] = []
+
+    async def handle(_self: Any, ctx: Any) -> None:
+        handled.append(ctx)
+
+    monkeypatch.setattr(AskQuestionCommand, "handle", handle)
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    for end in (True, False):
+        over = False
+        routed = settings_barrier.announce(CHAT, 5, "planmode", "on")
+        tap = replace(_tap(_question()), data="aq:opt:0")
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                partial(
+                    dispatch._dispatch_callback,
+                    cfg,
+                    tap,
+                    "aq",
+                    "opt:0",
+                    77,
+                    {},
+                    None,  # type: ignore[arg-type]
+                    None,
+                    True,
+                    None,
+                    "q-1",
+                )
+            )
+            await anyio.sleep(0.01)
+            over = end
+            routed()
+        if end:
+            (said,) = transport.send_calls
+            assert "Your answer wasn't sent" in said["message"].text
+            assert said["options"].thread_id == 77
+            assert handled == []
+    assert len(transport.send_calls) == 1 and len(handled) == 1
 
 
 def test_1922_two_taps_on_one_menu_are_both_waited_for() -> None:

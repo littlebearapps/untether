@@ -6250,6 +6250,7 @@ async def run_main_loop(
                     compact_command=not is_voice_transcribed
                     and _is_compact_command(text, state.reserved_commands),
                 )
+                arrival_order.note_message(chat_id, msg.thread_id)  # #1925
                 if reply_id is not None and state.running_tasks.get(
                     MessageRef(channel_id=chat_id, message_id=reply_id)
                 ):
@@ -6308,13 +6309,22 @@ async def run_main_loop(
                 tap_id: int | None,
                 **kwargs: Any,
             ) -> None:
-                if tap_id is not None:
-                    arrival_mode.TAP.set(tap_id)
+                if tap_id is None:
+                    await dispatch_callback(cfg, tap, *args, **kwargs)
+                    return
+                arrival_mode.TAP.set(tap_id)
+                thread_id = args[2]
+                answer = arrival_order.take_answer(
+                    tap.chat_id,
+                    thread_id,
+                    tap.message_id,
+                    scheduler.reset_guard(tap.chat_id, thread_id),
+                )
                 try:
                     await dispatch_callback(cfg, tap, *args, **kwargs)
-                finally:
-                    if tap_id is not None:  # a refused tap leaves nothing
-                        arrival_mode.started(tap.chat_id, tap_id)
+                finally:  # a refused tap leaves nothing
+                    arrival_order.done(answer)
+                    arrival_mode.started(tap.chat_id, tap_id)
 
             async def drop_in_line(msg: TelegramIncomingMessage, command: str) -> bool:
                 """#1894: ``/cancel`` or ``/new`` (*msg*) doesn't wait for its

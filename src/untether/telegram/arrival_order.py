@@ -40,7 +40,9 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 
+from ..live_sessions import topic_filter
 from ..logging import get_logger
+from ..utils import antigravity_plan
 
 if TYPE_CHECKING:
     from .topics import ThreadFilter
@@ -62,6 +64,8 @@ class Ticket:
     # False while the prompt may be on its way into a running turn: a drop
     # may then come too late.
     stoppable: bool = True
+    # False: the answer of a button (#1922), whose own card it mustn't hold.
+    message: bool = True
 
 
 _LINES: dict[Scope, deque[Ticket]] = {}
@@ -103,7 +107,9 @@ def message_waiting(chat_id: int, thread_filter: ThreadFilter | None) -> bool:
         *(
             (scope[0], scope[1])
             for scope, line in _LINES.items()
-            if any(t.dropped_by is None or not t.stoppable for t in line)
+            if any(
+                t.message and (t.dropped_by is None or not t.stoppable) for t in line
+            )
         ),
     ]
     return any(
@@ -112,14 +118,82 @@ def message_waiting(chat_id: int, thread_filter: ThreadFilter | None) -> bool:
     )
 
 
-def take(scope: Scope) -> Ticket:
+def note_message(chat_id: int, thread_id: int | None) -> None:
+    """#1925: a prompt was accepted, so no plan there approves itself now."""
+
+    def in_topic(plan_thread: int | None) -> bool:
+        here = topic_filter(chat_id, plan_thread)
+        return here is None or here(thread_id)
+
+    antigravity_plan.note_message(chat_id, in_topic)
+
+
+def take(scope: Scope, *, message: bool = True) -> Ticket:
     """Join ``scope``'s line. Call it before the prompt's first await."""
-    ticket = Ticket(scope=scope)
+    ticket = Ticket(scope=scope, message=message)
+    if message:
+        note_message(scope[0], scope[1])
     line = _LINES.setdefault(scope, deque())
     line.append(ticket)
     if line[0] is ticket:
         ticket.turn.set()
     return ticket
+
+
+@dataclass(slots=True)
+class _Answer:
+    ticket: Ticket
+    superseded: Callable[[], bool]
+
+
+# #1922: the tapped answer that this task is about to queue.
+_ANSWER: ContextVar[_Answer | None] = ContextVar("untether_answer", default=None)
+
+
+def take_answer(
+    chat_id: int, thread_id: int | None, card: int, superseded: Callable[[], bool]
+) -> Ticket:
+    """#1922: ``/cancel`` and ``/new`` reach an answer tapped on *card* until it
+    is queued, like a prompt that has started its turn; it holds nobody up."""
+    ticket = take((chat_id, thread_id, "answer", card, object()), message=False)
+    ticket.started = True
+    _ANSWER.set(_Answer(ticket, superseded))
+    return ticket
+
+
+def answer_dropped() -> str | None:
+    """The command that dropped the answer this task handles."""
+    answer = _ANSWER.get()
+    if answer is None:
+        return None
+    return "new" if answer.superseded() else answer.ticket.dropped_by
+
+
+def answer_superseded() -> Callable[[], bool] | None:
+    """For its job, in place of the scheduler's own ``reset_guard``: a stop
+    that comes as it is queued counts too."""
+    answer = _ANSWER.get()
+    if answer is None:
+        return None
+    return lambda: answer.superseded() or answer.ticket.dropped_by is not None
+
+
+def drop_answer(chat_id: int, card: int) -> bool:
+    """#1922: ``/cancel`` as a reply to the card whose answer is on its way."""
+    waiting = [
+        ticket
+        for scope, line in _LINES.items()
+        if scope[0] == chat_id and scope[2:4] == ("answer", card)
+        for ticket in line
+        if ticket.dropped_by is None
+    ]
+    for ticket in waiting:
+        ticket.dropped_by = "cancel"
+    return bool(waiting)
+
+
+def answer_dropped_notice(command: str) -> str:
+    return f"🗑️ Dropped the answer you tapped just before /{command}: it wasn't sent."
 
 
 async def wait_turn(ticket: Ticket | None) -> str | None:

@@ -480,6 +480,8 @@ async def handle_cancel(
         ):
             await reply(text=f"❌ cancelled {_PLANS_LABEL}.")
             return
+        if arrival_order.drop_answer(chat_id, reply_id):
+            return  # #1922: the answer tapped there says it
         await _reply_nothing_running(
             reply,
             "nothing is currently running for that message.",
