@@ -5036,6 +5036,9 @@ _PLAN_CAPTION_PROMPTING = (
 _PLAN_CAPTION_OVERRULED = (  # #1874
     " This chat is no longer in plan-auto, so the plan isn't approved by itself."
 )
+_PLAN_CAPTION_CHANGING = (  # #1916
+    " The permission mode was being changed just then, so the plan waits for you."
+)
 _PLAN_APPROVED_FEEDBACK = "✅ Plan approved — Claude will carry it out now"
 _PLAN_APPROVED_FEEDBACK_RESUMES = " · plan mode resumes when it's done"
 
@@ -5061,7 +5064,9 @@ def _plan_approve_caption(state: ClaudeStreamState) -> str | None:
         caption = _PLAN_CAPTION_CARRY_OUT
         if _plan_mode_resumes(state):
             caption += _PLAN_CAPTION_RESUMES
-        if state.plan_overruled_by is not None:
+        if state.plan_overruled_by == arrival_mode.CHANGING:
+            caption += _PLAN_CAPTION_CHANGING
+        elif state.plan_overruled_by is not None:
             caption += _PLAN_CAPTION_OVERRULED
         return caption
     if state.prompting_mode:

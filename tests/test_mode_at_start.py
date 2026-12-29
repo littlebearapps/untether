@@ -265,14 +265,39 @@ async def test_known_from_the_moment_it_arrives(start: Any) -> None:
         return await resolve(**kwargs)
 
     start.patch.setattr(telegram_loop, "resolve_engine_for_message", looked)
+    is_self = telegram_loop.reply_is_from_self
+
+    def replying(*args: Any) -> bool:
+        known.append(settings_barrier.mode_changing(CHAT))
+        return is_self(*args)
+
+    start.patch.setattr(telegram_loop, "reply_is_from_self", replying)
 
     async def script() -> AsyncIterator[Any]:
-        yield _msg("/planmode on", 10)
+        yield _msg("/planmode on", 10, reply_to_text="done")
         await _until(lambda: not settings_barrier.mode_changing(CHAT))
         yield _msg("/planmode show", 11)
 
     await start.drive(c, script)
-    assert known == [True, False]
+    assert known == [True, True, False]
+
+
+async def test_the_wait_covers_a_second_change_that_comes_meanwhile() -> None:
+    first = settings_barrier.announce(CHAT, 5, "config", "pm:on")
+    settled: list[bool] = []
+
+    async def wait() -> None:
+        settled.append(await settings_barrier.mode_settled(CHAT))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(wait)
+        await anyio.sleep(0.01)
+        second = settings_barrier.announce(CHAT, 5, "config", "pm:off")
+        first()
+        await anyio.sleep(0.01)
+        assert settled == []
+        second()
+    assert settled == [True]
 
 
 def test_a_running_process_takes_no_message_while_the_mode_changes() -> None:

@@ -128,9 +128,8 @@ async def mode_settled(chat_id: int) -> bool:
         return True
     started = anyio.current_time()
     with anyio.move_on_after(WAIT_S):
-        for done, chat in list(_MODE_CHANGES.items()):
-            if chat == chat_id:
-                await done.wait()
+        while changes := [d for d, chat in _MODE_CHANGES.items() if chat == chat_id]:
+            await changes[0].wait()  # one more may have come meanwhile
     settled = not mode_changing(chat_id)
     logger.info(
         "run.mode_wait",

@@ -33,6 +33,9 @@ from typing import Any
 Modes = tuple[str | None, str | None]
 # Its settings file has never been read: the disk failed at the start.
 UNKNOWN = "?"
+# #1916: what ``plan_auto_overruled`` answers while a change of mode has reached
+# the bot and isn't through: it may be a stricter one.
+CHANGING = "changing"
 
 
 @dataclass(slots=True)
@@ -122,8 +125,8 @@ def stricter_than_turn(
 
 def plan_auto_overruled(engine: str, *, approved: bool = False) -> str | None:
     """#1874: asked by a plan-auto run right before its plan is approved by
-    itself: the stricter mode the chat or topic was switched to meanwhile, else
-    None. A trigger's own mode stands. ``approved``: asked by the run that
+    itself: the stricter mode the chat or topic was switched to meanwhile (or
+    ``CHANGING``: the run never waits here for the command), else None. A trigger's own mode stands. ``approved``: asked by the run that
     carries the plan out, whose own mode says nothing."""
     from .runners.run_options import get_run_options
     from .utils.paths import get_run_channel_id, get_run_thread_id

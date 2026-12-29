@@ -411,6 +411,9 @@ _CODEX_STATUS_TEXT = {
 NOT_AUTO_ANY_MORE = (
     "This chat is no longer in Plan first (auto), so this plan waits for you."
 )
+MODE_BEING_CHANGED = (  # #1916
+    "The permission mode was being changed just then, so this plan waits for you."
+)
 NEWER_MESSAGE_FIRST = "You sent a newer message, so this plan waits for you."
 LAST_MESSAGE_UNREAD = (
     "Codex finished this plan without reading your last message, so it waits for you."
@@ -933,6 +936,13 @@ def approval_stands(request_id: str) -> bool:
     root = _conversation_dir(plan.conversation_id)
     raw = _read_bounded(root / plan.name, _MAX_PLAN_BYTES) if root else None
     return raw is not None and _digest(raw) == plan.digest
+
+
+def approved_by_itself(request_id: str | None) -> bool:
+    """plan-auto: nobody tapped Approve."""
+    with _LOCK:
+        plan = _PENDING.get(request_id or "")
+        return plan is not None and "auto" in plan.extra
 
 
 # #1881: the approved run reached its start, but the approval was gone.

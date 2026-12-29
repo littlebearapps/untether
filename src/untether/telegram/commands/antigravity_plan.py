@@ -76,7 +76,8 @@ _OUTDATED_NONE = " Send a message to get a new plan."
 # #1874: a stricter mode came between a plan-auto approval and its run.
 _STRICTER_TEXT = (
     "⚠️ The plan above wasn't carried out, and nothing was changed: this chat is "
-    "no longer in Plan first (auto). Send a message to go on in the new mode."
+    "no longer in Plan first (auto), or its mode is being changed right now. "
+    "Send a message to go on."
 )
 _NOT_WHOLE_TEXT = (
     "⚠️ This plan wasn't shown in full, so it can't be approved. Send a message "

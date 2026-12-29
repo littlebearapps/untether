@@ -3559,6 +3559,8 @@ async def run_main_loop(
             ) -> str | None:
                 """#1874: the mode the chat (or topic) is in now, if a plan may
                 no longer be approved by itself in it."""
+                if settings_barrier.mode_changing(chat_id):
+                    return arrival_mode.CHANGING  # #1916
                 return overrules_plan_auto(
                     engine,
                     mode_now(chat_id, thread_id, engine),
@@ -3600,16 +3602,18 @@ async def run_main_loop(
                 was = options.permission_mode if options is not None else None
                 own = options is not None and options.trigger_permission_mode
                 run = get_run_context()
-                if own and (run is None or run.approved_plan is None):
-                    return None  # a trigger's own mode
+                if own and not antigravity_plan.approved_by_itself(
+                    run.approved_plan if run is not None else None
+                ):
+                    return None  # a trigger's, or a plan's that a person approved
                 runner = _engine_runner(cfg.runtime, engine)
                 strictest = next(mode for mode, allows in known.items() if not allows)
                 real = real_permission_mode(engine, was, runner)
                 if real == strictest:
                     return None
                 settled = await settings_barrier.mode_settled(chat_id)
-                if own:  # an approved plan's: ``carry_out`` looks at the chat's
-                    return None
+                if own:
+                    return None  # ``carry_out`` looks at the chat's mode next
                 if real == "bypassPermissions" and (
                     (options and options.unattended_trigger) or ""
                 ).startswith(WEBHOOK_TRIGGER_PREFIX):
@@ -3668,8 +3672,10 @@ async def run_main_loop(
 
                 async def may_start() -> bool:
                     nonlocal started
+                    plan_id = context.approved_plan if context else None
+                    if not started and antigravity_plan.approved_by_itself(plan_id):
+                        await settings_barrier.mode_settled(chat_id)  # #1916
                     if not superseded():
-                        plan_id = context.approved_plan if context else None
                         if plan_id and not started:
                             from ..utils.antigravity_plan import approval_stands, peek
                             from .commands.antigravity_plan import refuse_outdated
@@ -6150,10 +6156,13 @@ async def run_main_loop(
                 )
 
             def announce_settings(
-                msg: TelegramIncomingMessage,
+                msg: TelegramIncomingUpdate,
             ) -> Callable[[], None] | None:
-                """#1869, #1916: known from here on, although routing it takes a
-                moment. Call the result once it is routed."""
+                """#1869, #1916: a settings command is known from here on, although
+                routing it takes a moment. Call the result once it is routed. A
+                tap is registered at once."""
+                if not isinstance(msg, TelegramIncomingMessage):
+                    return None
                 command_id, args_text = parse_slash_command(msg.text)
                 if (
                     command_id not in settings_barrier.SETTINGS_COMMANDS
@@ -6408,15 +6417,15 @@ async def run_main_loop(
                         dropped = await drop_in_line(update, command)
                         await route_message(update, dropped_in_line=dropped)
                         return
+                await route_message(update)
+
+            async for update in poller_fn(cfg):
                 routed = announce_settings(update)
                 try:
-                    await route_message(update)
+                    await route_update(update)
                 finally:
                     if routed is not None:
                         routed()
-
-            async for update in poller_fn(cfg):
-                await route_update(update)
 
             # Poller exhausted (tests / finite pollers) — yield
             # several times so pending start_soon chains (forward

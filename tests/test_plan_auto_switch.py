@@ -40,10 +40,12 @@ from untether.runners.run_options import (
     overrules_plan_auto,
 )
 from untether.settings import TelegramTopicsSettings
-from untether.telegram.chat_prefs import shared_prefs_store
+from untether.telegram import settings_barrier
+from untether.telegram.chat_prefs import ChatPrefsStore, shared_prefs_store
 from untether.telegram.commands.antigravity_plan import AntigravityPlanCommand
 from untether.telegram.engine_overrides import EngineOverrides
 from untether.telegram.topic_state import TopicStateStore, resolve_state_path
+from untether.telegram.types import TelegramCallbackQuery
 from untether.transport import MessageRef
 from untether.utils import antigravity_plan as plan_mod
 from untether.utils.paths import (
@@ -111,6 +113,8 @@ def test_the_engines_own_config_counts() -> None:
 
 class _Codex(MockRunner):
     """A plan turn that lasts until ``turn`` is set, with the real outcome."""
+
+    transport = "app-server"  # else /planmode refuses
 
     def __init__(self) -> None:
         super().__init__(engine="codex")
@@ -260,6 +264,121 @@ async def test_a_switch_before_the_queued_run_starts(
     assert "nothing was changed" in said and "Send a message to go on" in said
     # The plan stays in the chat; its card no longer claims to be carried out.
     assert not plan_mod.approval_stands(codex.runner.card["id"])
+
+
+class _SlowSwitch:
+    """A change of mode that has reached the bot: saved only once ``release`` is
+    set, or not at all (``fails``)."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, fails: bool = False):
+        self.arrived, self.release = anyio.Event(), anyio.Event()
+        original = ChatPrefsStore.get_engine_override
+
+        async def slow(store: Any, *args: Any) -> Any:
+            if isinstance(arrival_mode.SOURCE.get(), anyio.Event):
+                self.arrived.set()
+                await self.release.wait()
+                if fails:
+                    raise OSError("disk full")
+            return await original(store, *args)
+
+        monkeypatch.setattr(ChatPrefsStore, "get_engine_override", slow)
+
+
+def _config_tap(data: str) -> TelegramCallbackQuery:
+    return TelegramCallbackQuery(
+        transport="telegram",
+        chat_id=CHAT,
+        message_id=700,
+        callback_query_id="cq-config",
+        data=data,
+        sender_id=CHAT,
+        raw={"message": {"chat": {"id": CHAT, "type": "private"}}},
+    )
+
+
+@pytest.mark.parametrize("how", ["typed", "behind another", "tapped"])
+async def test_1916_a_switch_that_is_not_saved_yet(
+    codex: Any, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The report: approved, and its file written, 0.03 s before the save."""
+
+    async def script() -> AsyncIterator[Any]:
+        yield _msg("plan it", 11)
+        await _wait_for(lambda: codex.runner.ran)
+        switch = _SlowSwitch(monkeypatch)
+        if how == "behind another":
+            yield _msg("/reasoning set high", 12)
+        yield (
+            _config_tap("config:pm:plan")
+            if how == "tapped"
+            else _msg("/planmode on", 13)
+        )
+        await switch.arrived.wait()
+        codex.runner.turn.set()
+        with anyio.fail_after(3):  # the turn doesn't wait for the command
+            await _wait_for(lambda: codex.runner.card)
+        switch.release.set()
+        await _wait_for(lambda: not settings_barrier.mode_changing(CHAT))
+        await anyio.sleep(0.05)
+
+    transport = await codex.drive(script)
+    assert codex.runner.ran == [("plan it", "plan-auto")]
+    card = codex.runner.card
+    assert plan_mod.MODE_BEING_CHANGED in card["text"]
+    assert card["text"] in _posted_after_finals(transport)
+    assert "Approve" in _labels(card)[0]
+
+
+@pytest.mark.parametrize("fails", [True, False])
+async def test_1916_a_switch_between_the_approval_and_its_run(
+    codex: Any, monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    """The run waits for it; one that fails leaves everything as it was."""
+    enqueue = plan_mod.enqueue_approved
+    at_the_queue, go_on = anyio.Event(), anyio.Event()
+
+    async def later(request_id: str, *, reply_to: int) -> bool:
+        at_the_queue.set()
+        await go_on.wait()
+        return await enqueue(request_id, reply_to=reply_to)
+
+    monkeypatch.setattr(plan_mod, "enqueue_approved", later)
+
+    async def script() -> AsyncIterator[Any]:
+        yield _msg("plan it", 11)
+        codex.runner.turn.set()
+        await at_the_queue.wait()
+        switch = _SlowSwitch(monkeypatch, fails=fails)
+        yield _msg("/planmode on", 12)
+        await switch.arrived.wait()
+        go_on.set()
+        await anyio.sleep(0.1)
+        assert len(codex.runner.ran) == 1
+        switch.release.set()
+        await _wait_for(lambda: not settings_barrier.mode_changing(CHAT))
+        await anyio.sleep(0.2)
+
+    transport = await codex.drive(script)
+    assert codex.runner.ran[1:] == ([(APPROVE, "ask")] if fails else [])
+    said = [t for t in _texts(transport) if "wasn't carried out" in t]
+    assert len(said) == (0 if fails else 1)
+
+
+async def test_1916_after_a_failed_switch_plans_approve_themselves_again(
+    codex: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def script() -> AsyncIterator[Any]:
+        switch = _SlowSwitch(monkeypatch, fails=True)
+        yield _msg("/planmode on", 11)
+        await switch.arrived.wait()
+        switch.release.set()
+        yield _msg("plan it", 12)
+        codex.runner.turn.set()
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+
+    await codex.drive(script)
+    assert codex.runner.card["auto_approve"] is True
 
 
 async def test_a_newer_message_comes_first(codex: Any) -> None:
@@ -769,7 +888,7 @@ async def test_a_topics_own_mode_and_a_triggers(tmp_path: Path, codex: Any) -> N
 
 
 @pytest.mark.parametrize("unattended", [False, True])
-@pytest.mark.parametrize("now", [None, "plan", "acceptEdits"])
+@pytest.mark.parametrize("now", [None, "plan", "acceptEdits", arrival_mode.CHANGING])
 def test_claude_asks_when_the_chat_is_stricter(
     now: str | None, unattended: bool
 ) -> None:
@@ -803,7 +922,10 @@ def test_claude_asks_when_the_chat_is_stricter(
     else:
         ((card,),) = (events,)
         title = card.action.title  # type: ignore[union-attr]
-        assert "This chat is no longer in plan-auto" in title
+        assert ("This chat is no longer in plan-auto" in title) is (
+            now != arrival_mode.CHANGING
+        )
+        assert ("being changed" in title) is (now == arrival_mode.CHANGING)
         assert ("Plan mode resumes" in title) is (now == "plan")
         assert "Approve Plan" in str(card.action.detail)  # type: ignore[union-attr]
     # The rest of the turn is as before; the next plan is judged afresh.
