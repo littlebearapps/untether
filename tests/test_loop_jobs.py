@@ -24,10 +24,16 @@ from untether.runner_bridge import ExecBridgeConfig
 from untether.runners import claude as claude_runner
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import EngineRunOptions, apply_run_options
-from untether.settings import TelegramTopicsSettings
+from untether.settings import TelegramFilesSettings, TelegramTopicsSettings
+from untether.telegram.api_models import File
 from untether.telegram.bridge import CANCEL_CALLBACK_DATA, TelegramBridgeConfig
 from untether.telegram.topic_state import TopicStateStore, resolve_state_path
-from untether.telegram.types import TelegramCallbackQuery, TelegramIncomingMessage
+from untether.telegram.types import (
+    TelegramCallbackQuery,
+    TelegramDocument,
+    TelegramIncomingMessage,
+    TelegramVoice,
+)
 from untether.transport import MessageRef
 from untether.transport_runtime import TransportRuntime
 from untether.utils.paths import get_run_base_dir, get_run_thread_id
@@ -379,7 +385,10 @@ async def test_1909_the_log_context_of_the_run_that_set_it_up_ends_with_it() -> 
 # ---------------------------------------------------------------------------
 
 LOOP_STOPPED = "❌ cancelled 1 active loop."
-GOES_ON = "The loop goes on. Send /cancel (not as a reply) to stop it."
+GOES_ON = (
+    "The loop goes on. To stop it, send /cancel (not as a reply) when no other "
+    "run is working or waiting here."
+)
 
 
 async def _during_a_job(
@@ -631,3 +640,95 @@ async def test_1929_a_job_that_ends_its_own_loop_works_on(tmp_path: Path) -> Non
         await _until(lambda: len(asked) == 2)
         tg.cancel_scope.cancel()
     assert asked == [False, True]
+
+
+@pytest.mark.parametrize("how", ["reply", "button"])
+async def test_1934_the_hint_is_true_beside_another_run(
+    tmp_path: Path, how: str
+) -> None:
+    """A /cancel sent then is for that run, which may be another person's; the
+    next one stops the loop, as the hint says."""
+    runner = LoopRunner(hold=True)
+    transport = FakeTransport()
+    _save(
+        tmp_path,
+        _saved_entry(
+            kind="cron", cron_expression=RARELY, recurring=True, context_project="alpha"
+        ),
+    )
+    group = {"chat_type": "supergroup"}
+
+    def cancelled() -> int:
+        cards = [c for c in transport.edit_calls if "cancelled` ·" in c["message"].text]
+        return len({c["ref"] for c in cards})
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        await _until(lambda: runner.jobs)
+        card = transport.send_calls[1]["ref"]
+        yield _msg("Loop iteration (Bob's own run)", 10, **group)
+        await _until(lambda: len(runner.jobs) == 2)
+        reply = _msg("/cancel", 20, reply_to_message_id=int(card.message_id), **group)
+        yield _tap(card) if how == "button" else reply
+        await _until(lambda: GOES_ON in _texts(transport))
+        await _until(lambda: cancelled() == 1)
+        yield _msg("/cancel", 21, **group)
+        await _until(lambda: cancelled() == 2)
+        await anyio.sleep(0.1)
+        assert loop_scheduler.active_count() == 1  # Bob's run is what stopped
+        yield _msg("/cancel", 22, **group)
+        await _until(lambda: LOOP_STOPPED in _texts(transport))
+
+    await telegram_loop.run_main_loop(_cfg(tmp_path, runner, transport), poller)
+    assert loop_scheduler.active_count() == 0
+
+
+@pytest.mark.parametrize("dropped", ["upload", "voice"])
+async def test_1914_the_rest_of_a_cancel_is_the_same_as_for_a_voice_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dropped: str
+) -> None:
+    """#1894's rule: it drops what its sender has on the way, and also does
+    what it does anyway: stop the chat's one working run, whoever started it."""
+    downloading = anyio.Event()
+
+    class SlowBot(FakeBot):
+        async def get_file(self, file_id: str) -> File:
+            downloading.set()
+            await anyio.sleep_forever()
+            raise AssertionError
+
+    async def transcribe(**_: Any) -> None:
+        downloading.set()
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    runner = LoopRunner(hold=True)
+    transport = FakeTransport()
+    cfg = _cfg(tmp_path, runner, transport)
+    cfg.bot = SlowBot()
+    cfg.files = TelegramFilesSettings(enabled=True, auto_put_mode="prompt")
+    _save(
+        tmp_path,
+        _saved_entry(
+            kind="cron", cron_expression=RARELY, recurring=True, context_project="alpha"
+        ),
+    )
+    sent: dict[str, Any] = (
+        {"document": TelegramDocument("d", "d.txt", "text/plain", 5, {})}
+        if dropped == "upload"
+        else {"voice": TelegramVoice("v", None, None, None, {})}
+    )
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        await _until(lambda: runner.jobs)
+        yield _msg("read this" if dropped == "upload" else "", 10, **sent)
+        with anyio.fail_after(5):
+            await downloading.wait()
+        yield _msg("/cancel", 20)
+        await _until(lambda: any("cancelled` ·" in t for t in _texts(transport)))
+        await anyio.sleep(0.1)
+
+    await telegram_loop.run_main_loop(cfg, poller)
+    texts = _texts(transport)
+    assert len(runner.jobs) == 1 and loop_scheduler.active_count() == 0
+    assert texts.count(LOOP_STOPPED) == 1
+    assert sum("Dropped 1 message sent just before /cancel" in t for t in texts) == 1

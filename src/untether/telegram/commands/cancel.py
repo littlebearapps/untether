@@ -153,7 +153,11 @@ async def _cancel_plans_of(
     )
 
 
-_LOOP_GOES_ON = "The loop goes on. Send /cancel (not as a reply) to stop it."
+# Beside another run, a typed /cancel is for that one.
+_LOOP_GOES_ON = (
+    "The loop goes on. To stop it, send /cancel (not as a reply) when no other "
+    "run is working or waiting here."
+)
 
 
 def _job_token(task: RunningTask) -> str | None:
