@@ -59,21 +59,42 @@ def _cut_note(total: int, shown: int) -> str:
     )
 
 
+EMPTIES_NOTE = "⚠️ Empties this file: everything in it is deleted."
+_HUNK_RE = re.compile(r"@@ -(\d+)(?:,\d+)? \+\d+(?:,(\d+))? @@")
+
+
+def diff_empties_file(diff: str) -> bool:
+    """#1932: a unified diff after which nothing, or only blank lines, is left.
+    Codex puts a line of context around a hunk (0.180.0), so one without any
+    that starts at line 1 is the whole file."""
+    head, _, body = diff.partition("\n")
+    hunk = _HUNK_RE.match(head)
+    if hunk is None or hunk[1] != "1":
+        return False
+    lines = body.rstrip("\n").split("\n")
+    return any(line[:1] == "-" and line[1:].strip() for line in lines) and all(
+        line[:1] in ("-", "\\") or (line[:1] == "+" and not line[1:].strip())
+        for line in lines
+    )
+
+
 def format_empty_change(
     tool_name: str, tool_input: dict[str, Any], *, real_path: str | None = None
 ) -> str:
-    """#1886: a Write with no content, or an Edit with neither old nor new text:
+    """#1886: a Write with no content or only blank lines (#1932: a lone "+"
+    reads as an added line), or an Edit with neither old nor new text:
     the file and what Approve does to it, with no diff to show. Else "".
     ``real_path``: the file to look for, if ``file_path`` was made readable."""
     from ..utils.paths import get_run_base_dir, relativize_path
 
     path = str(tool_input.get("file_path") or "")
-    if tool_name == "Write" and not tool_input.get("content"):
+    content = str(tool_input.get("content") or "")
+    if tool_name == "Write" and not content.strip():
         there = os.path.join(get_run_base_dir() or os.getcwd(), real_path or path)
         note = (
-            "⚠️ Empties this file: everything in it is deleted."
+            EMPTIES_NOTE
             if path and os.path.exists(there)
-            else "Creates this file, empty."
+            else f"Creates this file, {'with only blank lines' if content else 'empty'}."
         )
     elif tool_name == "Edit" and not (
         tool_input.get("old_string") or tool_input.get("new_string")
@@ -163,8 +184,8 @@ def format_diff_preview(tool_name: str, tool_input: dict[str, Any]) -> str:
     if tool_name == "Write":
         file_path = tool_input.get("file_path", "")
         content = tool_input.get("content", "")
-        if not content:
-            return ""
+        if not content.strip():
+            return ""  # ``format_empty_change`` says what it does
         lines = []
         if file_path:
             from ..utils.paths import relativize_path
@@ -207,6 +228,7 @@ def reason_line(reason: str) -> str:
 _INPUT_PREVIEW_MAX = 600
 # Answered on a card of their own.
 _NO_INPUT_DUMP = frozenset({"ExitPlanMode", "AskUserQuestion"})
+_CHANGE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 
 
 def format_input_preview(tool_name: str, tool_input: Any) -> str:
@@ -235,5 +257,11 @@ def format_input_preview(tool_name: str, tool_input: Any) -> str:
     shown = body[:_INPUT_PREVIEW_MAX]
     cut = len(body) - len(shown)
     text = _fenced(shown.splitlines(), info="json")
-    text += f"\n…({cut} more characters not shown)" if cut else ""
+    if cut:
+        text += f"\n…({cut} more characters not shown)"
+        if tool_name in _CHANGE_TOOLS:  # #1932: as under a cut diff
+            text += (
+                f"\n⚠️ long change: {cut} characters aren't shown — "
+                "Deny unless you know what it writes"
+            )
     return text + _replace_all_note(tool_input)
