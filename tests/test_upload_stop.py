@@ -4,6 +4,7 @@ downloaded: nothing saved, nothing run, and the notice counts it."""
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,10 @@ from untether.runners.mock import MockRunner
 from untether.settings import TelegramFilesSettings, TelegramTopicsSettings
 from untether.telegram.api_models import File
 from untether.telegram.bridge import TelegramBridgeConfig
+from untether.telegram.commands.file_transfer import (
+    _discard_saved,
+    _save_document_payload,
+)
 from untether.telegram.topic_state import TopicStateStore, resolve_state_path
 from untether.telegram.types import TelegramDocument, TelegramIncomingMessage
 
@@ -108,8 +113,11 @@ async def _drive(
             yield update
         await bot.downloading.wait()
         for update in after:
-            if isinstance(update, float):
-                await anyio.sleep(update)
+            if isinstance(update, str):  # wait until the bot has said this
+                while not any(
+                    update in c["message"].text for c in transport.send_calls
+                ):
+                    await anyio.sleep(0.005)
             else:
                 yield update
         await anyio.sleep(0.05)
@@ -289,7 +297,7 @@ async def test_1914_a_file_another_upload_uses_too_stays(
         [replace(first, **GROUP), replace(slow, **GROUP)],
         [
             replace(other, sender_id=999, **GROUP),
-            0.1,
+            "saved quick11.txt",
             replace(_msg("/cancel", 21), **GROUP),
         ],
     )
@@ -323,3 +331,29 @@ async def test_1914_the_same_file_twice_in_a_dropped_album(tmp_path: Path) -> No
         [_msg("/cancel", 13)],
     )
     assert saved == [] and prompts == []
+
+
+@pytest.mark.parametrize("shared", [True, False])
+async def test_1914_a_duplicate_does_not_hide_another_uploads_use(
+    tmp_path: Path, shared: bool
+) -> None:
+    """The album finds its own file again after someone else's upload used it."""
+    cfg = _cfg(tmp_path, MockRunner(engine="claude"), FakeTransport())
+    cfg.bot = SlowBot()
+    cfg.files = TelegramFilesSettings(enabled=True)
+    upload = partial(
+        _save_document_payload,
+        cfg,
+        document=TelegramDocument("quick", "quick.txt", "text/plain", 5, {}),
+        run_root=tmp_path,
+        rel_path=None,
+        base_dir=Path("kept"),
+        force=False,
+    )
+    album = [await upload()]
+    if shared:
+        assert (await upload()).reused
+    album.append(await upload())
+    assert album[1].reused
+    _discard_saved(album)
+    assert (tmp_path / "kept" / "quick.txt").exists() is shared
