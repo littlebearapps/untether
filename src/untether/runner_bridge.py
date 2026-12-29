@@ -78,6 +78,7 @@ from .runner import (
     Runner,
     RunStreamHandle,
     _sanitise_stderr,
+    hold_over_retry,
     note_pending_retire,
     note_review_card_ref,
     pop_pending_retire,
@@ -11468,17 +11469,22 @@ async def handle_message(
                 run_since=run_outbox_since,  # #1412
                 on_spawn=on_spawn,
             )
-            outcome = await launch(prompt=runner_text)
-            while (change := outcome.stricter) is not None and not outcome.cancelled:
-                # #1915: nothing was launched. The caller resets the options.
-                from .runners.run_options import set_run_options
+            with hold_over_retry():
+                outcome = await launch(prompt=runner_text)
+                while (
+                    change := outcome.stricter
+                ) is not None and not outcome.cancelled:
+                    # #1915: nothing was launched. The caller resets the options.
+                    from .runners.run_options import set_run_options
 
-                set_run_options(change.options)
-                if label := _passed_mode(runner):
-                    meta = {**(progress_tracker.meta or {}), "permissionMode": label}
-                    progress_tracker.meta = meta
-                await edits.on_event(_mode_row(runner.engine, change.note))
-                outcome = await launch(prompt=_prepare_text())
+                    set_run_options(change.options)
+                    if label := _passed_mode(runner):
+                        progress_tracker.meta = {
+                            **(progress_tracker.meta or {}),
+                            "permissionMode": label,
+                        }
+                    await edits.on_event(_mode_row(runner.engine, change.note))
+                    outcome = await launch(prompt=_prepare_text())
             if (
                 on_spawn is not None
                 and outcome.completed is not None

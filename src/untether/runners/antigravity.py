@@ -2224,14 +2224,14 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
     async def _conversation_free(self, resume: ResumeToken) -> bool:
         """#1275: never a second ``agy`` on one conversation. The scheduler has
-        closed an idle holder; this catches one that came since (#1936). False
-        while a run is working in it."""
+        closed an idle holder; this catches one that came since (#1936). The
+        conversation is this run's from here on. False while a run is working
+        in it."""
         await agy_live.close(resume.value, "continue", only_if_idle=True)
-        lock = self.lock_for(resume)
         with anyio.move_on_after(2 * agy_live.EXIT_GRACE_S):
             while (
                 holder := agy_live.entry(resume.value)
-            ) is not None or lock.value == 0:
+            ) is not None or not self.claim_session(resume):
                 if agy_live.accepting(holder):
                     return False
                 await anyio.sleep(agy_live.INJECT_POLL_S)
