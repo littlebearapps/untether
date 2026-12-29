@@ -1987,28 +1987,27 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     if isinstance(evt, TurnEvent) and evt.phase == "started":
                         warnings = []
                         rescanned = reported = False
+                    state = warm["state"]
+                    if turn_end and state is not None and state.session_id:
+                        base = get_run_base_dir()
+                        if base is not None:  # #1936: in the order of the answers
+                            antigravity_continue.note_turn(base, state.session_id)
                     if turn_end and precheck is not None and precheck.scan is not None:
                         rows = await self._rescan(precheck, decision)
                         rescanned = True
                         for row in rows:
                             _note_warning(warnings, row)
                             yield row
-                        state = warm["state"]
                         if rows and state is not None and state.warm:
                             # R3: agy loaded its config at spawn; the next
                             # message respawns and runs every check again.
                             await self.close_warm(state, "config_changed")
-                    state = warm["state"]
                     if isinstance(evt, CompletedEvent) and evt.ok and state is not None:
                         evt = await self._check_trigger_timeout(evt, state)
                     if turn_end and state is not None and not agy_live.stopping(state):
                         # An error end was reported; nothing was cancelled.
                         state.unanswered = False
                         reported = True
-                    if turn_end and state is not None and state.session_id:
-                        base = get_run_base_dir()
-                        if base is not None:  # #1936
-                            antigravity_continue.note_turn(base, state.session_id)
                     if turn_end and state is not None and state.warm:
                         # Only now is the session between turns (#977-3).
                         await agy_live.turn_ended(state)
