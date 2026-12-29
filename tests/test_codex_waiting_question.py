@@ -813,6 +813,7 @@ async def test_a_steer_answers_only_for_who_may_answer(
 
 
 _UNREAD = "Codex stopped before it read"
+_ACCEPTED_LATE = {"steer_complete_first": True, "steer_echo_first_only": True}
 
 
 @pytest.mark.parametrize("live", [True, False], ids=["live", "per-run"])
@@ -825,6 +826,8 @@ _UNREAD = "Codex stopped before it read"
         # The final asks the question again.
         (_press("aq:opt:1"), {"steer_unread": "completed"}, "your answer"),
         (_reply("/steer Bash"), {"steer_unread": "completed"}, "this message"),
+        # #1911: Codex accepts it only once its turn is over.
+        (_reply("/steer Bash"), _ACCEPTED_LATE, "this message"),
         (_reply("/steer Bash"), {"steer_read_then": "interrupted"}, None),
         (_press("aq:opt:1"), {"steer_read_then": "interrupted"}, None),
     ],
@@ -834,6 +837,7 @@ _UNREAD = "Codex stopped before it read"
         "tap",
         "completed",
         "completed-steer",
+        "late",
         "steer-read",
         "tap-read",
     ],
@@ -876,6 +880,80 @@ async def test_1876_a_steer_the_turn_never_read_is_reported_once(
         assert names.index("codex.steer.not_run") < names.index(
             "codex.live_session.closed"
         )
+
+
+async def test_1911_an_ordinary_steer_accepted_too_late_is_reported(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With two questions open it answers neither."""
+    told: list[tuple[str, Any]] = []
+
+    async def notify(_state: Any, kind: str, payload: Any) -> None:
+        told.append((kind, payload))
+
+    monkeypatch.setattr(gate, "_notify", notify)
+    monkeypatch.setattr(gate, "_live_settings", lambda: (True, 0.5, 14400.0))
+    build = _runner
+
+    def live(fake: Fake) -> Any:
+        runner = build(fake)
+        runner.keep_live, runner.live_poll_s = True, 0.05
+        return runner
+
+    monkeypatch.setitem(globals(), "_runner", live)
+    fake = _waiting(
+        tmp_path,
+        _item("a", _QUESTIONS[0]),
+        _item("b", {"title": "Which tree?"}),
+        complete_after_steer=False,
+        **_ACCEPTED_LATE,
+    )
+
+    async def steer(_rids: list[str]) -> None:
+        await gate.STEER_BACKEND.steer(THREAD, "Use uv", command_uuid="u1")
+
+    await _drive(fake, steer, cards=2)
+    assert [p for k, p in told if k == "not_run"] == [{"command_uuids": ["u1"]}]
+
+
+async def test_1911_a_tap_accepted_too_late_is_answered_once(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gate, "_live_settings", lambda: (True, 0.5, 14400.0))
+    fake = _waiting(tmp_path, complete_after_steer=False, **_ACCEPTED_LATE)
+    transport = await _chat(
+        fake, _press("aq:opt:1"), monkeypatch=monkeypatch, live=True
+    )
+    said = [c["message"].text for c in transport.send_calls]
+    assert len([t for t in said if "send it again" in t or "Failed to send" in t]) == 1
+
+
+@pytest.mark.parametrize("read", [True, False])
+@pytest.mark.parametrize("step", [_reply("/steer Bash"), _press("aq:opt:1")])
+async def test_1911_read_while_the_run_is_cancelled(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: Callable[[str, int], Any],
+    read: bool,
+) -> None:
+    """``/cancel`` right after: Codex reads it before it ends the turn."""
+    fake = _waiting(
+        tmp_path,
+        complete_after_steer=False,
+        steer_echo_first_only=True,
+        steer_read_on_interrupt=read,
+    )
+
+    async def cancel(_rid: str, _card: int) -> Any:
+        while not _steers(fake):
+            await anyio.sleep(0.01)
+        await anyio.sleep(0.1)  # accepted
+        return _388_msg("/cancel", 1, message_id=530)
+
+    transport = await _chat(fake, step, cancel, monkeypatch=monkeypatch, live=True)
+    lost = [c for c in transport.send_calls if "send it again" in c["message"].text]
+    assert len(lost) == (0 if read else 1)
 
 
 @pytest.mark.parametrize(

@@ -859,6 +859,9 @@ class AppServerRunState(CodexRunState):
     answer_steers: dict[str, bool] = field(default_factory=dict)
     # #1876: the ``not_run`` notice for steers the turn that ended never read.
     unread_steers: dict[str, list[str]] | None = None
+    # #1911: steers Codex hadn't answered when their turn ended; it can still
+    # accept them. (Whoever answered a question's card is told by the tap.)
+    late_steers: set[str] = field(default_factory=set)
     # #1874: the turn ended before Codex read all that was sent into it.
     ended_unread: bool = False
     # #1412 item 1: thread/status/changed activeFlags per thread (sub-agent
@@ -1488,6 +1491,7 @@ class CodexAppServerRunner(CodexRunner):
                 while not ok:
                     msg = await self._read_message(state)
                     self._note_late_usage(msg, state)
+                    await self._note_late_read(msg, state)
                     # An error answer ("no active turn") is ignored; the
                     # target's turn/completed (interrupted, or a finish that
                     # won the race) ends it. Another turn's never does.
@@ -1528,6 +1532,21 @@ class CodexAppServerRunner(CodexRunner):
             with contextlib.suppress(msgspec.ValidationError):
                 params = cas.decode_notification(msg.method, msg.params)
                 self._on_token_usage(params.token_usage, state=state)
+
+    @staticmethod
+    async def _note_late_read(msg: Any, state: AppServerRunState) -> None:
+        """#1911: Codex read a steer while the run was being cancelled. No row
+        any more, but it isn't reported as unread."""
+        if not (
+            isinstance(msg, Notification)
+            and msg.method == "item/started"
+            and msg.params.get("threadId") == state.thread_id
+        ):
+            return
+        item = msg.params.get("item")
+        command_uuid = item.get("clientId") if isinstance(item, dict) else None
+        if state.steer_texts.pop(command_uuid, None) is not None:
+            await _notify(state, "read", {"command_uuid": command_uuid})
 
     @staticmethod
     async def _read_message(state: AppServerRunState) -> Any:
@@ -2700,11 +2719,16 @@ class CodexAppServerRunner(CodexRunner):
             if msg.error is not None:  # e.g. #1882's, when the turn just ended
                 logger.info("codex.app_server.steer_refused", reason=msg.error.message)
             return
+        late = wait.command_uuid in state.late_steers
+        state.late_steers.discard(wait.command_uuid)
         if msg.error is not None:
             wait.error = msg.error.message
             state.steer_texts.pop(wait.command_uuid, None)
         else:
             wait.accepted = True
+            if late and state.steer_texts.pop(wait.command_uuid, None) is not None:
+                # Accepted for a turn that was over: never read.
+                state.unread_steers = {"command_uuids": [wait.command_uuid]}
         wait.done.set()
 
     def _on_start_response(
@@ -3470,6 +3494,7 @@ class CodexAppServerRunner(CodexRunner):
             for p in (state.cards.pending.values() if state.cards else ())
             for u in p.steer_uuids
         }
+        state.late_steers = undecided.intersection(state.steer_texts)
         unread = [
             u
             for u in state.steer_texts

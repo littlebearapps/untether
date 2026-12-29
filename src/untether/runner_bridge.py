@@ -10495,6 +10495,9 @@ async def handle_message(
     live_notice_sender = {"busy": False}
 
     async def _on_live_notice(kind: str, payload: dict[str, Any]) -> None:
+        if kind == "read":  # #1911: a steer Codex read while being cancelled
+            pop_followup_anchor(payload.get("command_uuid"))
+            return
         if payload.get("reason") == "budget_stop" and not budget_stop["told"]:
             budget_stop["held"].append((kind, payload))
             return

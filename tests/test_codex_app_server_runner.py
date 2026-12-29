@@ -378,6 +378,10 @@ for line in sys.stdin:
             sys.stdout.write(SC["partial"][20:] + "\n")
         for note in SC.get("on_interrupt", []):  # #1792
             out(note)
+        for p in CUR.get("steers", []) if SC.get("steer_read_on_interrupt") else []:
+            out({"method": "item/started", "params": {"threadId": p["threadId"],
+                 "turnId": "turn-1", "item": {"type": "userMessage", "id": "um-s",
+                 "clientId": p.get("clientUserMessageId"), "content": p["input"]}}})
         if SC.get("interrupt_error"):
             out({"id": rid, "error": {"code": -32600, "message": "no active turn"}})
         else:
