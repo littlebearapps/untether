@@ -14023,13 +14023,13 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # #838 ceiling either. A busy one refuses before any spawn.
         continue_target: str | None = None
         if resume is not None and resume.is_continue:
-            continue_target = self.claimed_session()
+            busy: list[str] = []
             give_up = time.monotonic() + _CONTINUE_EXIT_WAIT_S
-            while True:
-                found, busy = await _release_live_sessions_for_continue(
+            # A retry (#1915) stays with what it claimed, not the newest by now.
+            while (continue_target := self.claimed_session()) is None:
+                continue_target, busy = await _release_live_sessions_for_continue(
                     get_run_base_dir()
                 )
-                continue_target = found or continue_target
                 if busy or continue_target is None:
                     break
                 # A run that is just starting (or exiting) isn't a live session

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from tests.test_live_session_lifecycle import (
     SID,
     _env_cleanup,  # noqa: F401
     _LiveRunner,
+    _message,
     _settings,
     _transcripts,
     quarantine,  # noqa: F401
@@ -167,6 +169,46 @@ async def test_a_run_keeps_its_turn_over_a_mode_change(
     assert sum(e["event"].endswith("cancelled_prompt.noted") for e in logs) == 1
     assert plain.value not in marks
     assert not runner_module._FOLDER_RUNS
+    assert runner.lock_for(plain).value == 1
+
+
+async def test_a_retry_stays_on_the_claimed_conversation(
+    engine: tuple[Any, ResumeToken],
+    project: Path,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1915: another conversation becomes the newest one while the /continue is
+    prepared again in a stricter mode. The process still opens the first."""
+    runner, plain = engine
+    again = ResumeToken(engine=plain.engine, value="", is_continue=True)
+    other = str(uuid.uuid4())
+    tries = 0
+
+    async def check(_engine: str) -> None:
+        nonlocal tries
+        tries += 1
+        if tries > 1:
+            return
+        if plain.engine == "claude":
+            (claimed,) = tmp_path.glob(f"config/projects/*/{SID}.jsonl")
+            _message(claimed.with_stem(other), 200, project)
+            assert claude_mod._continue_target(project) == other
+        else:
+            _last_run(project, other)
+        raise arrival_mode.StricterMode(None, "")
+
+    monkeypatch.setattr(arrival_mode, "check_start", check)
+    with structlog.testing.capture_logs() as logs, runner_module.hold_over_retry():
+        with pytest.raises(arrival_mode.StricterMode):
+            [e async for e in runner.run("go", again)]
+        with anyio.fail_after(40):
+            events = [e async for e in runner.run("go", again)]
+    assert tries == 2
+    (args,) = [e["args"] for e in logs if e["event"] == "runner.start"]
+    assert any(arg.endswith(f"={plain.value}") for arg in args)
+    assert not any(other in arg for arg in args)
+    assert events[-1].ok and events[-1].resume == plain
     assert runner.lock_for(plain).value == 1
 
 

@@ -205,6 +205,7 @@ directory and passes `--conversation=<id>`.
 - **One process per conversation** ([#1931](https://github.com/littlebearapps/untether/issues/1931)). `/continue` takes the session lock of the
   conversation it looked up before the checks and the spawn (`claim_session`), as a resume by id does, so a message or a
   second `/continue` can't start another `agy` on it. While a run has it, `/continue` is refused.
+  Prepared again in a stricter mode ([#1915](https://github.com/littlebearapps/untether/issues/1915)), it stays with the conversation it took.
 - **No entry, no run.** Untether replies `No Antigravity conversation for this project yet — send a normal message
   to start one.` and agy isn't started.
 - **A conversation listed under two directories isn't resumed.** After a cross-directory resume agy writes the
