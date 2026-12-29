@@ -74,6 +74,15 @@ def note_prompt(cwd: Path, conversation_id: str) -> None:
     _PROMPTED[os.path.realpath(cwd)] = conversation_id
 
 
+def note_end(cwd: Path, conversation_id: str) -> None:
+    """Its open session is gone. A follow-up it never answered no longer
+    counts, and what was used before that isn't known: agy's entry stands."""
+    folder = os.path.realpath(cwd)
+    if _PROMPTED.get(folder) == conversation_id:
+        del _PROMPTED[folder]
+        _SEEN.pop(folder, None)
+
+
 def note_turn(cwd: Path, conversation_id: str) -> None:
     folder = os.path.realpath(cwd)
     _LAST_TURN[folder] = conversation_id

@@ -879,6 +879,36 @@ async def test_1936_a_warm_follow_up_is_the_newest_turn(
 
 
 @pytest.mark.anyio
+async def test_1936_a_stopped_follow_up_is_not_the_newest_turn(
+    project: Path,  # noqa: F811
+    warm: Path,
+) -> None:
+    """Chats A and B both got a follow-up, A's last. A is stopped without a
+    result and agy writes nothing: B's conversation, before and after its
+    answer, and once its session has closed."""
+    other = "90ca6744-e8d4-46d4-b5fc-64a30ae2fa6d"
+    look = antigravity_continue.lookup_conversation
+
+    async def body(run: WarmRun) -> None:
+        _last_run(project, other)  # B's process started last
+        antigravity_continue.note_turn(project, other)
+        antigravity_continue.note_turn(project, CID)
+        antigravity_continue.note_prompt(project, other)
+        assert await BACKEND.inject_when_idle(CID, "TWO", command_uuid="f")
+        assert look(project).conversation_id == CID
+        run.scope.cancel()
+
+    run = await _drive(_runner(), body)
+    assert not any(_turn("completed", 2)(e) for e in run.events)
+    assert look(project).conversation_id == other  # B still works
+    antigravity_continue.note_turn(project, other)
+    assert look(project).conversation_id == other
+    _last_run(project, other)
+    antigravity_continue.note_idle_exit(project, other)
+    assert look(project).conversation_id == other
+
+
+@pytest.mark.anyio
 async def test_1936_a_one_shot_exit_is_known_too(
     project: Path,  # noqa: F811
     warm: Path,
