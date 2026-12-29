@@ -1071,6 +1071,40 @@ async def test_a_continue_holds_the_chats_cards_until_its_conversation_is_known(
         assert not plan_mod.on_hold(old)
 
 
+async def test_1925_a_continue_in_another_topic_holds_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It took back the plan that had just approved itself in this one."""
+    held, go_on = anyio.Event(), anyio.Event()
+
+    async def gated(*_: Any, **__: Any) -> None:
+        held.set()
+        await go_on.wait()
+
+    monkeypatch.setattr(telegram_loop, "run_engine", gated)
+    seen: list[list[bool]] = []
+
+    async def script(_runner: PlanRunner, _transport: FakeTransport):
+        here, there = _card("codex"), _card("codex")
+        here.thread_id, there.thread_id = 7, 8
+        topic = {"thread_id": 8, "is_topic_message": True, "is_forum": True}
+
+        def look() -> None:
+            seen.append([plan_mod.on_hold(plan) for plan in (here, there)])
+
+        yield replace(_msg("/continue go", 11), chat_type="supergroup", **topic)
+        await held.wait()  # it is starting
+        look()
+        plan_mod._STARTING.clear()
+        yield replace(_msg("/continue go", 12), chat_type="supergroup", **topic)
+        await anyio.sleep(0.2)  # it is queued behind the first
+        look()
+        go_on.set()
+
+    await _drive(tmp_path, "codex", script)
+    assert seen == [[False, True], [False, True]]
+
+
 async def test_the_approved_run_is_queued_before_the_card_is_edited() -> None:
     """An edit can wait seconds on Telegram; a message sent meanwhile would
     otherwise get in front of the approved run."""

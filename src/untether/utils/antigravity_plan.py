@@ -40,7 +40,7 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -582,8 +582,9 @@ _APPROVED: dict[str, PendingPlan] = {}
 # and then carry out whatever plan it wrote.
 _PLANNING: set[str] = set()
 # #1822: queued messages whose run is starting (pre-launch checks), as
-# ``(engine, conversation id, channel id)``; the id is "" for a ``/continue``.
-_STARTING: list[tuple[str, str, int | None]] = []
+# ``(engine, conversation id, channel id, topic)``; the id is "" for a
+# ``/continue``, which holds its own topic only.
+_STARTING: list[tuple[str, str, int | None, int | None]] = []
 # #1822: whether a message that arrived in the card's chat, or is queued for
 # its conversation, hasn't started yet (installed by the Telegram loop).
 _MESSAGE_WAITING: Callable[[PendingPlan], bool] | None = None
@@ -668,14 +669,15 @@ def turn_started(conversation_id: str, *, hold: bool = False) -> list[str]:
     cards can't be approved any more (their ids are returned), and an approval
     whose run hasn't started doesn't stand. ``hold`` (#1299, an Antigravity
     plan turn): the open cards are only held, see :func:`plan_turn_ended`."""
-    from .paths import get_run_channel_id
+    from .paths import get_run_channel_id, get_run_thread_id
 
-    channel_id = get_run_channel_id()
+    channel_id, thread_id = get_run_channel_id(), get_run_thread_id()
     with _LOCK:
         _STARTING[:] = [
             s
             for s in _STARTING
-            if s[1] != conversation_id and (s[1] or s[2] != channel_id)
+            if s[1] != conversation_id
+            and (s[1] or not _same_topic(s[2:], channel_id, thread_id))
         ]
         _APPROVED.pop(conversation_id, None)
         for plan in _PENDING.values():
@@ -692,10 +694,13 @@ def turn_started(conversation_id: str, *, hold: bool = False) -> list[str]:
 
 
 @contextlib.contextmanager
-def run_starting(token: ResumeToken, channel_id: int | None) -> Iterator[None]:
+def run_starting(
+    token: ResumeToken, channel_id: int | None, thread_id: int | None = None
+) -> Iterator[None]:
     """#1822: hold the conversation's cards from here until the run's turn
     starts (:func:`turn_started`), or it ends without one (refused)."""
-    entry = (token.engine, "" if token.is_continue else token.value, channel_id)
+    conversation_id = "" if token.is_continue else token.value
+    entry = (token.engine, conversation_id, channel_id, thread_id)
     with _LOCK:
         _STARTING.append(entry)
     try:
@@ -716,9 +721,24 @@ def install_message_waiting(
 def _starting_locked(plan: PendingPlan) -> bool:
     return any(
         engine == plan.engine
-        and (cid == plan.conversation_id if cid else channel_id == plan.channel_id)
-        for engine, cid, channel_id in _STARTING
+        and (
+            cid == plan.conversation_id
+            if cid
+            else _same_topic(where, plan.channel_id, plan.thread_id)
+        )
+        for engine, cid, *where in _STARTING
     )
+
+
+def _same_topic(
+    where: Sequence[int | None], channel_id: int | None, thread_id: int | None
+) -> bool:
+    from ..live_sessions import topic_filter
+
+    if channel_id is None or where[0] != channel_id:
+        return where[0] == channel_id
+    in_topic = topic_filter(channel_id, thread_id)
+    return in_topic is None or in_topic(where[1])
 
 
 def answer_overtaken(plan: PendingPlan) -> bool:
