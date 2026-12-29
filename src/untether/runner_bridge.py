@@ -2655,7 +2655,10 @@ async def _retire_review_cards(
 
 
 async def _queue_auto_approved(
-    usage: Mapping[str, Any] | None, *, reply_to: MessageRef | None
+    transport: Transport,
+    usage: Mapping[str, Any] | None,
+    *,
+    reply_to: MessageRef | None,
 ) -> None:
     """#965 plan-auto: the card went out already approved; queue the
     approved run in the chat, the same follow-up an Approve tap queues."""
@@ -2674,6 +2677,10 @@ async def _queue_auto_approved(
         return
     if queued:
         logger.info("codex.plan.auto_enqueued", card_id=card_id)
+    elif queued is None:
+        from .telegram.commands.antigravity_plan import hold_for_message
+
+        await hold_for_message(transport, card_id)
     else:
         logger.warning("codex.plan.auto_enqueue_unavailable", card_id=card_id)
 
@@ -6541,6 +6548,7 @@ async def send_initial_progress(
         elapsed_s=0.0,
         label=label,
     )
+    kind = "progress" if progress_ref is None else "starting_card"  # #1921
     unconfirmed = False
     # #1029: a send whose response was lost may or may not have been posted,
     # and its message id is gone either way. Send once more so the run has a
@@ -6548,7 +6556,7 @@ async def send_initial_progress(
     # lost response ends it there, so copies never pile up. A send that
     # certainly failed is not repeated.
     for attempt in range(2):
-        with message_kind("followup_progress" if followup_progress else "progress"):
+        with message_kind("followup_progress" if followup_progress else kind):
             sent_ref, _ = await _send_or_edit_message(
                 cfg.transport,
                 channel_id=channel_id,
@@ -6605,6 +6613,8 @@ class RunOutcome:
     # consumed. The engine state's copy is rewritten by every later result,
     # so a live session's wake turn would otherwise mask the run's own.
     stream_idle_class: str | None = None
+    # #1915: the engine wasn't launched; prepare the run again in this mode.
+    stricter: arrival_mode.StricterMode | None = None
 
 
 #: #614/#618: the bound on the shielded early final delivery (#591). 60 s,
@@ -6994,6 +7004,8 @@ async def run_runner_with_cancel(
                         # A3: Record events for /export
                         _record_export_event(evt, outcome.resume, channel_id=channel_id)
                         await edits.on_event(evt)
+                except arrival_mode.StricterMode as change:
+                    outcome.stricter = change
                 finally:
                     # #614: close the runner generator in THIS task. When the
                     # async-for is abandoned mid-body (e.g. a cancel lands
@@ -7189,6 +7201,9 @@ async def run_runner_with_cancel(
         RUN_STOP.reset(stop_token)
         for started in export_running:
             _note_export_running(started, False, channel_id)
+
+    if outcome.stricter is not None and not outcome.cancelled:
+        return outcome  # #1915: no session to sum up
 
     if outcome.cancelled:
         _record_cancelled_tokens(
@@ -7632,14 +7647,16 @@ def _note_held_mode(
     it, its card says so."""
     note = arrival_mode.started(cast(int, channel_id), cast(int, message_id))
     if note is not None:
-        tracker.note_event(
-            EventFactory(tracker.engine).action_completed(
-                action_id="untether.arrival_mode",
-                kind="note",
-                title=f"\N{INFORMATION SOURCE}\N{VARIATION SELECTOR-16} {note}",
-                ok=True,
-            )
-        )
+        tracker.note_event(_mode_row(tracker.engine, note))
+
+
+def _mode_row(engine: str, note: str) -> ActionEvent:
+    return EventFactory(engine).action_completed(
+        action_id="untether.arrival_mode",
+        kind="note",
+        title=f"\N{INFORMATION SOURCE}\N{VARIATION SELECTOR-16} {note}",
+        ok=True,
+    )
 
 
 def task_behind_card(
@@ -9080,21 +9097,28 @@ async def handle_message(
     started_at = clock()
     is_resume_line = runner.is_resume_line
     resume_strip = strip_resume_line or is_resume_line
-    runner_text = _strip_resume_lines(incoming.text, is_resume_line=resume_strip)
+    bare_text = _strip_resume_lines(incoming.text, is_resume_line=resume_strip)
     _preamble_oc = _load_outbox_settings(cfg)
     _outbox_base = _preamble_oc.outbox_dir if _preamble_oc else DEFAULT_OUTBOX_DIR
     _run_folder = _join_outbox(_outbox_base, outbox_subdir)
-    runner_text, _folder_named = _apply_preamble_named(
-        runner_text,
-        runner.engine,
-        transport=getattr(runner, "transport", None),
-        outbox_dir=_run_folder,
-        outbox_base=_outbox_base,
-    )
-    if not _folder_named:
-        # #1594 (a): not told its folder (preamble off, or a turn that skips
-        # it): the flat outbox as before, with no isolation between runs.
-        outbox_subdir = ""
+
+    def _prepare_text() -> str:
+        """The preamble goes by the run's mode, too."""
+        nonlocal outbox_subdir
+        text, folder_named = _apply_preamble_named(
+            bare_text,
+            runner.engine,
+            transport=getattr(runner, "transport", None),
+            outbox_dir=_run_folder,
+            outbox_base=_outbox_base,
+        )
+        if not folder_named:
+            # #1594 (a): not told its folder (preamble off, or a turn that skips
+            # it): the flat outbox as before, with no isolation between runs.
+            outbox_subdir = ""
+        return text
+
+    runner_text = _prepare_text()
 
     progress_tracker = ProgressTracker(engine=runner.engine, clock=clock)
     # rc4 (#271): seed trigger source into meta so the footer renders it.
@@ -10292,7 +10316,7 @@ async def handle_message(
                 status=status,
             )
         await _retire_review_cards(cfg.transport, completed.usage)
-        await _queue_auto_approved(completed.usage, reply_to=t_reply_to)
+        await _queue_auto_approved(cfg.transport, completed.usage, reply_to=t_reply_to)
         if (
             capped_head is not None
             and final_ref is not None
@@ -11428,9 +11452,9 @@ async def handle_message(
                 incoming=incoming,
                 user_ref=user_ref,
             )
-            outcome = await run_runner_with_cancel(
+            launch = functools.partial(
+                run_runner_with_cancel,
                 runner,
-                prompt=runner_text,
                 resume_token=resume_token,
                 edits=edits,
                 running_task=running_task,
@@ -11444,6 +11468,17 @@ async def handle_message(
                 run_since=run_outbox_since,  # #1412
                 on_spawn=on_spawn,
             )
+            outcome = await launch(prompt=runner_text)
+            while (change := outcome.stricter) is not None and not outcome.cancelled:
+                # #1915: nothing was launched. The caller resets the options.
+                from .runners.run_options import set_run_options
+
+                set_run_options(change.options)
+                if label := _passed_mode(runner):
+                    meta = {**(progress_tracker.meta or {}), "permissionMode": label}
+                    progress_tracker.meta = meta
+                await edits.on_event(_mode_row(runner.engine, change.note))
+                outcome = await launch(prompt=_prepare_text())
             if (
                 on_spawn is not None
                 and outcome.completed is not None

@@ -31,7 +31,7 @@ from typing import Any
 import anyio
 import msgspec
 
-from .. import __version__
+from .. import __version__, arrival_mode
 from ..arrival_mode import plan_auto_overruled
 from ..events import EventFactory
 from ..interactive.questions import (
@@ -2520,7 +2520,12 @@ class CodexAppServerRunner(CodexRunner):
                     )
                     card |= {"buttons": [], "decided": True}
                 elif stricter is not None:
-                    card["text"] += f"\n\n{antigravity_plan.NOT_AUTO_ANY_MORE}"
+                    why = (
+                        antigravity_plan.MODE_BEING_CHANGED
+                        if stricter == arrival_mode.CHANGING
+                        else antigravity_plan.NOT_AUTO_ANY_MORE
+                    )
+                    card["text"] += f"\n\n{why}"
                 elif state.plan_auto and antigravity_plan.on_hold(pending):  # #1822
                     card["text"] += f"\n\n{antigravity_plan.NEWER_MESSAGE_FIRST}"
                 elif state.plan_auto and state.ended_unread:

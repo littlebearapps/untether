@@ -30,6 +30,7 @@ from typing import Any, Literal, Protocol
 import anyio
 import msgspec
 
+from .. import arrival_mode
 from ..arrival_mode import plan_auto_overruled
 from ..backends import EngineBackend, EngineConfig
 from ..background_status import CONTINUED_SUFFIX, escape_markdown, format_tokens
@@ -5126,6 +5127,9 @@ _PLAN_CAPTION_PROMPTING = (
 _PLAN_CAPTION_OVERRULED = (  # #1874
     " This chat is no longer in plan-auto, so the plan isn't approved by itself."
 )
+_PLAN_CAPTION_CHANGING = (  # #1916
+    " The permission mode was being changed just then, so the plan waits for you."
+)
 _PLAN_APPROVED_FEEDBACK = "✅ Plan approved — Claude will carry it out now"
 _PLAN_APPROVED_FEEDBACK_RESUMES = " · plan mode resumes when it's done"
 
@@ -5151,7 +5155,9 @@ def _plan_approve_caption(state: ClaudeStreamState) -> str | None:
         caption = _PLAN_CAPTION_CARRY_OUT
         if _plan_mode_resumes(state):
             caption += _PLAN_CAPTION_RESUMES
-        if state.plan_overruled_by is not None:
+        if state.plan_overruled_by == arrival_mode.CHANGING:
+            caption += _PLAN_CAPTION_CHANGING
+        elif state.plan_overruled_by is not None:
             caption += _PLAN_CAPTION_OVERRULED
         return caption
     if state.prompting_mode:
@@ -14014,6 +14020,15 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if refusal is not None:
             yield refusal
             return
+        if self._effective_permission_mode() is not None:
+            # #812: warm the cached `--help` probe off the event loop so the
+            # (synchronous) build_args below only reads the cache.
+            with contextlib.suppress(Exception):
+                await anyio.to_thread.run_sync(
+                    cli_supports_hook_events, self.claude_cmd
+                )
+        # #1915: no await from here to the spawn.
+        await arrival_mode.check_start(self.engine)
 
         state = self.new_state(prompt, resume)
         state.continued = resume is not None and resume.is_continue
@@ -14025,13 +14040,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
         tag = self.tag()
         run_logger = self.get_logger()
-        if self._effective_permission_mode() is not None:
-            # #812: warm the cached `--help` probe off the event loop so the
-            # (synchronous) build_args below only reads the cache.
-            with contextlib.suppress(Exception):
-                await anyio.to_thread.run_sync(
-                    cli_supports_hook_events, self.claude_cmd
-                )
         cmd = [self.command(), *self.build_args(prompt, resume, state=state)]
         payload = self.stdin_payload(prompt, resume, state=state)
         env = apply_run_env(self.env(state=state), get_run_context())  # #1120

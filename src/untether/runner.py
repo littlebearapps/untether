@@ -19,6 +19,7 @@ from weakref import WeakValueDictionary
 
 import anyio
 
+from . import arrival_mode
 from .live_sessions import idle_live_session_counts
 from .logging import get_logger, log_pipeline
 from .model import (
@@ -1774,8 +1775,12 @@ class JsonlSubprocessRunner(BaseRunner):
         plan_id = context.approved_plan if context is not None else None
         if plan_id is None or antigravity_plan.carry_out(plan_id):
             return None
+        overtaken = antigravity_plan.overtaken(plan_id)  # #1925
         self.get_logger().info(
-            "runner.plan_not_approved", engine=self.engine, request_id=plan_id
+            "runner.plan_not_approved",
+            engine=self.engine,
+            request_id=plan_id,
+            overtaken=overtaken,
         )
         antigravity_plan.drop_approval(plan_id)
         return CompletedEvent(
@@ -1783,7 +1788,9 @@ class JsonlSubprocessRunner(BaseRunner):
             ok=False,
             answer="",
             resume=resume,
-            error=antigravity_plan.WITHDRAWN_TEXT,
+            error=antigravity_plan.OVERTAKEN_TEXT
+            if overtaken
+            else antigravity_plan.WITHDRAWN_TEXT,
             usage={
                 PRESPAWN_BLOCKED_KEY: antigravity_plan.WITHDRAWN_BLOCK,
                 RETIRED_CARDS_KEY: antigravity_plan.retire([plan_id]),
@@ -2230,6 +2237,7 @@ class JsonlSubprocessRunner(BaseRunner):
             yield refusal
             return
 
+        await arrival_mode.check_start(self.engine)  # #1915
         # No await from here to the spawn: nothing can come in between.
         refusal = self._plan_not_approved_refusal(resume)
         if refusal is not None:

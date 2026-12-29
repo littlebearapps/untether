@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import re
 import shlex
+import sys
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -53,6 +54,7 @@ from ..runners.run_options import (
     claude_tap_waits_for,
     held_mode,
     overrules_plan_auto,
+    real_permission_mode,
     stricter_than,
 )
 from ..scheduler import FreshStart, ThreadJob, ThreadScheduler
@@ -369,6 +371,18 @@ def _hold_to_arrival_mode(
     wanted = replace(base, permission_mode=mode)
     # As the resolver gives it with nothing set: a live session compares them.
     return None if wanted == EngineRunOptions() else wanted
+
+
+def _unless_mode_changing(
+    chat_id: int, options: EngineRunOptions | None
+) -> EngineRunOptions | None:
+    """#1915: for a message on its way into a running process. While the chat's
+    mode is being changed they match none, so the message gets a run of its own,
+    which waits for the change (``mode_at_start``)."""
+    if not settings_barrier.mode_changing(chat_id):
+        return options
+    base = options if options is not None else EngineRunOptions()
+    return replace(base, permission_mode=arrival_mode.UNKNOWN)
 
 
 def _mode_name(engine: EngineId, mode: str | None) -> str:
@@ -3570,6 +3584,8 @@ async def run_main_loop(
             ) -> str | None:
                 """#1874: the mode the chat (or topic) is in now, if a plan may
                 no longer be approved by itself in it."""
+                if settings_barrier.mode_changing(chat_id):
+                    return arrival_mode.CHANGING  # #1916
                 return overrules_plan_auto(
                     engine,
                     mode_now(chat_id, thread_id, engine),
@@ -3597,8 +3613,61 @@ async def run_main_loop(
                         return _mode_name(engine, mode)
                 return None
 
+            async def mode_at_start(
+                chat_id: int,
+                thread_id: int | None,
+                engine: EngineId,
+                options: EngineRunOptions | None,
+            ) -> tuple[EngineRunOptions, str] | None:
+                """#1915: see ``arrival_mode.check_start``. As for a message that
+                waited (#1869): the stricter of the two modes, or plan mode."""
+                known = PERMISSION_MODE_ALLOWS.get(engine)
+                if known is None:
+                    return None
+                was = options.permission_mode if options is not None else None
+                own = options is not None and options.trigger_permission_mode
+                run = get_run_context()
+                if own and not antigravity_plan.approved_by_itself(
+                    run.approved_plan if run is not None else None
+                ):
+                    return None  # a trigger's, or a plan's that a person approved
+                runner = _engine_runner(cfg.runtime, engine)
+                strictest = next(mode for mode, allows in known.items() if not allows)
+                real = real_permission_mode(engine, was, runner)
+                if real == strictest:
+                    return None
+                settled = await settings_barrier.mode_settled(chat_id)
+                if own:
+                    return None  # ``carry_out`` looks at the chat's mode next
+                if real == "bypassPermissions" and (
+                    (options and options.unattended_trigger) or ""
+                ).startswith(WEBHOOK_TRIGGER_PREFIX):
+                    was = "default"  # #1142: what it runs as
+                mode = (
+                    held_mode(engine, was, mode_now(chat_id, thread_id, engine), runner)
+                    if settled
+                    else strictest
+                )
+                if real_permission_mode(engine, mode, runner) == real_permission_mode(
+                    engine, was, runner
+                ):
+                    return None
+                logger.info(
+                    "run.stricter_mode",
+                    chat_id=chat_id,
+                    engine=engine,
+                    was=was,
+                    mode=mode,
+                    settled=settled,
+                )
+                return (
+                    replace(options or EngineRunOptions(), permission_mode=mode),
+                    f"Runs in {_mode_name(engine, mode)}: the permission mode was"
+                    " changed while it waited",
+                )
+
             arrival_mode.install_plan_auto_check(
-                stricter_than_plan_auto, stricter_than_turn
+                stricter_than_plan_auto, stricter_than_turn, mode_at_start
             )
 
             async def run_job(
@@ -3630,13 +3699,18 @@ async def run_main_loop(
 
                 async def may_start() -> bool:
                     nonlocal started
+                    plan_id = context.approved_plan if context else None
+                    if not started and antigravity_plan.approved_by_itself(plan_id):
+                        await settings_barrier.mode_settled(chat_id)  # #1916
                     if stopped is not None and stopped():
                         return False
                     if not superseded():
-                        plan_id = context.approved_plan if context else None
                         if plan_id and not started:
                             from ..utils.antigravity_plan import approval_stands, peek
-                            from .commands.antigravity_plan import refuse_outdated
+                            from .commands.antigravity_plan import (
+                                hold_for_message,
+                                refuse_outdated,
+                            )
 
                             plan = peek(plan_id, chat_id)
                             if plan is not None and "cancelled" in plan.extra:
@@ -3659,6 +3733,9 @@ async def run_main_loop(
                                     thread_id=thread_id,
                                     stricter=stricter and stands,
                                 )
+                                return False
+                            if antigravity_plan.overtaken(plan_id):  # #1925
+                                await hold_for_message(cfg.exec_cfg.transport, plan_id)
                                 return False
                         started = True
                         return True
@@ -3912,8 +3989,11 @@ async def run_main_loop(
                     context=job.context,
                     runtime=cfg.runtime,
                 )
-                return _apply_trigger_overrides(
-                    options, job.context, engine=job.resume_token.engine, log=False
+                return _unless_mode_changing(
+                    job_chat_id,
+                    _apply_trigger_overrides(
+                        options, job.context, engine=job.resume_token.engine, log=False
+                    ),
                 )
 
             async def _job_run_cwd(job: ThreadJob) -> Path | None:
@@ -4780,8 +4860,11 @@ async def run_main_loop(
                         context=resolved.context,
                         runtime=cfg.runtime,
                     )
-                    return _apply_trigger_overrides(
-                        options, resolved.context, engine=target.engine, log=False
+                    return _unless_mode_changing(
+                        msg.chat_id,
+                        _apply_trigger_overrides(
+                            options, resolved.context, engine=target.engine, log=False
+                        ),
                     )
 
                 async def run_cwd_for() -> Path | None:
@@ -5689,6 +5772,7 @@ async def run_main_loop(
                                 msg.message_id,
                                 wait=True,
                                 command=command_id,
+                                args=args_text,
                             )
                             if command_id in settings_barrier.SETTINGS_COMMANDS
                             else tg
@@ -6214,23 +6298,31 @@ async def run_main_loop(
                     | state.reserved_chat_commands
                 )
 
+            def announce_settings(
+                msg: TelegramIncomingUpdate,
+            ) -> Callable[[], None] | None:
+                """#1869, #1916: a settings command is known from here on, although
+                routing it takes a moment. Call the result once it is routed. A
+                tap is registered at once."""
+                if not isinstance(msg, TelegramIncomingMessage):
+                    return None
+                command_id, args_text = parse_slash_command(msg.text)
+                if (
+                    command_id not in settings_barrier.SETTINGS_COMMANDS
+                    or split_followup_command(command_id, args_text) is not None
+                ):
+                    return None
+                return settings_barrier.announce(
+                    msg.chat_id, msg.message_id, command_id, args_text
+                )
+
             def route_in_line(msg: TelegramIncomingMessage) -> None:
                 scope = (msg.chat_id, msg.thread_id)
                 prev = voice_tails.get(scope)
                 done = anyio.Event()
                 voice_tails[scope] = done
                 placed = arrival_order.arrive(*scope)  # #1822
-                command_id, args_text = parse_slash_command(msg.text)
-                routed: Callable[[], None] | None = None
-                if (
-                    command_id in settings_barrier.SETTINGS_COMMANDS
-                    and split_followup_command(command_id, args_text) is None
-                ):
-                    # #1869: the messages after it must know of it already.
-                    routed = settings_barrier.announce(
-                        msg.chat_id, msg.message_id, command_id
-                    )
-
+                routed = announce_settings(msg)
                 waiting = _InLine(msg)
                 in_line.append(waiting)
 
@@ -6252,11 +6344,17 @@ async def run_main_loop(
 
                 tg.start_soon(run)
 
-            def note_arrival_mode(msg: TelegramIncomingMessage) -> None:
+            def note_arrival_mode(
+                chat_id: int,
+                message_id: int,
+                topic_key: tuple[int, int] | None,
+                *,
+                before: int,
+            ) -> None:
                 """#1869: the modes this message is sent in, in the order of the
-                updates. From memory, so a slow disk never holds the loop."""
-                topic_key = resolve_topic_key(msg)
-                now = partial(modes_now, msg.chat_id, topic_key)
+                updates. From memory, so a slow disk never holds the loop.
+                ``before``: settings commands older than this message id count."""
+                now = partial(modes_now, chat_id, topic_key)
                 chat, topics = state.chat_prefs, state.topic_store
                 known = (
                     topic_key is None or topics is None or topics.known,
@@ -6271,13 +6369,11 @@ async def run_main_loop(
                     )
 
                 arrival_mode.note_arrival(
-                    msg.chat_id,
-                    msg.message_id,
+                    chat_id,
+                    message_id,
                     {engine: modes(engine) for engine in PERMISSION_MODE_ALLOWS},
                     thread_id=topic_key[1] if topic_key is not None else None,
-                    awaiting=settings_barrier.commands_before(
-                        msg.chat_id, msg.message_id
-                    ),
+                    awaiting=settings_barrier.commands_before(chat_id, before),
                     now=now,
                 )
 
@@ -6339,7 +6435,12 @@ async def run_main_loop(
                     )
                     return
                 if isinstance(update, TelegramIncomingMessage):
-                    note_arrival_mode(update)  # #1869: before any await
+                    note_arrival_mode(  # #1869: before any await
+                        update.chat_id,
+                        update.message_id,
+                        resolve_topic_key(update),
+                        before=update.message_id,
+                    )
                     # #388: remember who sent it, so a run it starts knows
                     # its originator (approval_originator_only).
                     note_message_sender(
@@ -6388,6 +6489,14 @@ async def run_main_loop(
                                 update.chat_id, cb_thread_id
                             )
                             cb_stateful_mode = cb_topic_key is not None
+                            if cb_command_id == "agy_plan":
+                                # #1922: as a typed answer; its run is the card's.
+                                note_arrival_mode(
+                                    update.chat_id,
+                                    update.message_id,
+                                    cb_topic_key,
+                                    before=sys.maxsize,
+                                )
                             note_answer_tap(
                                 cb_command_id,
                                 cb_args_text,
@@ -6402,6 +6511,7 @@ async def run_main_loop(
                                     update.chat_id,
                                     update.message_id,
                                     command=cb_command_id,
+                                    args=cb_args_text,
                                 )
                                 if cb_command_id in settings_barrier.SETTINGS_COMMANDS
                                 else tg
@@ -6471,7 +6581,18 @@ async def run_main_loop(
                 await route_message(update)
 
             async for update in poller_fn(cfg):
-                await route_update(update)
+                routed = announce_settings(update)
+                placed: Callable[[], None] | None = None
+                if isinstance(update, TelegramIncomingMessage) and is_prompt(update):
+                    # #1925: waits from here on, not only once it is routed.
+                    placed = arrival_order.arrive(update.chat_id, update.thread_id)
+                try:
+                    await route_update(update)
+                finally:
+                    if placed is not None:
+                        placed()
+                    if routed is not None:
+                        routed()
 
             # Poller exhausted (tests / finite pollers) — yield
             # several times so pending start_soon chains (forward
