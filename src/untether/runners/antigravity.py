@@ -1852,6 +1852,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     config_path: Path | None = None
     logger = logger
     _EXPOSE_ENGINE_STATE = True
+    _OWN_CONTINUE_CHECK = True  # #1936
     _seen_store: SeenConfigStore | None = field(default=None, init=False, repr=False)
     _notice_store: NoticeStore | None = field(default=None, init=False, repr=False)
     _trust_store: TrustStore | None = field(default=None, init=False, repr=False)

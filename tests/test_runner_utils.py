@@ -1189,13 +1189,10 @@ async def test_1931_continue_is_refused_while_a_run_works_in_the_folder(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "engine", ["pi", "opencode", "codex", "codex-app-server", "antigravity"]
-)
+@pytest.mark.parametrize("engine", ["pi", "opencode", "codex", "codex-app-server"])
 async def test_1931_every_engine_goes_through_the_check(engine, monkeypatch) -> None:
     import anyio
 
-    from untether.runners.antigravity import AntigravityRunner
     from untether.runners.codex import CodexRunner
     from untether.runners.codex_app_server import CodexAppServerRunner
     from untether.runners.opencode import OpenCodeRunner
@@ -1208,7 +1205,6 @@ async def test_1931_every_engine_goes_through_the_check(engine, monkeypatch) -> 
         "codex-app-server": lambda: CodexAppServerRunner(
             codex_cmd="codex", extra_args=[]
         ),
-        "antigravity": lambda: AntigravityRunner(antigravity_cmd="agy"),
     }[engine]()
     gate = anyio.Event()
     started: list[str] = []
@@ -1260,11 +1256,15 @@ async def test_1931_continue_waits_for_an_answered_run_to_exit(monkeypatch) -> N
 
 
 @pytest.mark.anyio
-async def test_1931_message_right_after_continue_waits_for_its_session() -> None:
+@pytest.mark.parametrize("own_check", [False, True])
+async def test_1931_message_right_after_continue_waits_for_its_session(
+    own_check: bool, monkeypatch
+) -> None:
     """The mirror image: the chat's saved session may be the very one the
-    /continue is about to open."""
+    /continue is about to open. For Claude and Antigravity too."""
     import anyio
 
+    monkeypatch.setattr(_BusyFolderRunner, "_OWN_CONTINUE_CHECK", own_check)
     runner = _BusyFolderRunner()
     runner.gate, runner.named = anyio.Event(), anyio.Event()
     async with anyio.create_task_group() as tg:

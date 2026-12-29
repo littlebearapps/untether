@@ -654,14 +654,13 @@ _FOLDER_RUNS: dict[tuple[str, str], list[_FolderRun]] = {}
 
 class BaseRunner(SessionLockMixin):
     engine: EngineId
-    # Claude has a check of its own, over its live sessions (#1275).
+    # Claude and Antigravity look up the conversation a /continue resumes, and
+    # refuse only while that one is in use (#1275, #1936).
     _OWN_CONTINUE_CHECK = False
 
     def run(
         self, prompt: str, resume: ResumeToken | None
     ) -> AsyncIterator[UntetherEvent]:
-        if self._OWN_CONTINUE_CHECK:
-            return self.run_locked(prompt, resume)
         return self._run_in_folder(prompt, resume)
 
     async def _run_in_folder(
@@ -675,7 +674,7 @@ class BaseRunner(SessionLockMixin):
         folder = os.path.realpath(get_run_base_dir() or os.getcwd())
         key = (str(self.engine), folder)
         continuing = resume is not None and resume.is_continue
-        if continuing:
+        if continuing and not self._OWN_CONTINUE_CHECK:
             with anyio.move_on_after(_CONTINUE_EXIT_WAIT_S):
                 while (runs := _FOLDER_RUNS.get(key)) and all(
                     run.answered for run in runs

@@ -10919,7 +10919,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     use_api_billing: bool = False
     session_title: str = "claude"
     logger = logger
-    _OWN_CONTINUE_CHECK = True  # #1275
+    _OWN_CONTINUE_CHECK = True  # #1275, #1936
 
     # Phase 2: Control channel support
     supports_control_channel: bool = True
