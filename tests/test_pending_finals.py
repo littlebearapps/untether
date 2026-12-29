@@ -10,6 +10,7 @@ import json
 from typing import Any
 
 import anyio
+import anyio.abc
 import httpx
 import pytest
 from structlog.testing import capture_logs
@@ -153,6 +154,36 @@ async def test_send_outcome_classification(respond, outcome: str) -> None:
         is None
     )
     assert seen == [outcome]
+
+
+@pytest.mark.allow_network  # only to the proxy on this host
+@pytest.mark.parametrize("status", [b"503 Busy", b"407 Proxy Authentication Required"])
+async def test_1910_a_proxy_that_refuses_the_connection_sent_nothing(
+    status: bytes,
+) -> None:
+    """The proxy answers ``CONNECT`` itself: the message never left."""
+    asked: list[bytes] = []
+
+    async def proxy(stream: anyio.abc.SocketStream) -> None:
+        async with stream:
+            asked.append((await stream.receive()).splitlines()[0])
+            await stream.send(b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\n\r\n")
+
+    seen: list[str] = []
+    async with (
+        await anyio.create_tcp_listener(local_host="127.0.0.1") as listener,
+        anyio.create_task_group() as tg,
+    ):
+        tg.start_soon(listener.serve, proxy)
+        port = listener.extra(anyio.abc.SocketAttribute.local_port)
+        async with httpx.AsyncClient(
+            proxy=f"http://127.0.0.1:{port}", trust_env=False
+        ) as http:
+            client = HttpBotClient("123:abcDEF_ghij", http_client=http)
+            await client.send_message(chat_id=CHAT, text="x", on_failure=seen.append)
+        tg.cancel_scope.cancel()
+    assert seen == ["resendable"]
+    assert asked == [b"CONNECT api.telegram.org:443 HTTP/1.1"] * 2  # one retry
 
 
 async def test_a_good_send_reports_nothing() -> None:

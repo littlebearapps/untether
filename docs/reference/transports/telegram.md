@@ -65,7 +65,7 @@ Only a run's progress message acts on it
   running for that message.`
 
 A final whose `sendMessage` **certainly failed in a way worth repeating** — it
-never left (connect error, after the one retry) or Telegram answered 5xx — is
+never left (connect or proxy error, after the one retry) or Telegram answered 5xx — is
 kept by `TelegramTransport.pending_finals` with the chunks still owed
 ([#1207](https://github.com/littlebearapps/untether/issues/1207)). A rare
 duplicate after a 5xx is accepted over a lost answer; an unknown outcome or a 4xx
