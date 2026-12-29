@@ -40,7 +40,7 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -728,7 +728,7 @@ def plan_turn_ended(conversation_id: str) -> None:
         _PLANNING.discard(conversation_id)
         for plan in _PENDING.values():
             if plan.conversation_id == conversation_id and plan.status == "superseded":
-                plan.extra.setdefault("retired", "closed")
+                plan.extra["moved_on"] = True
 
 
 def on_hold(plan: PendingPlan) -> bool:
@@ -819,6 +819,20 @@ def retire(
             shown = "outdated" if plan.status == "outdated" else decision
             out.append({"id": rid, "text": plan_card_text(plan, shown)})
     return out
+
+
+def dead_cards(conversations: Iterable[str | None]) -> list[str]:
+    """#1925: cards that can't be approved any more and still show their buttons.
+    A finished run hands its own out (:func:`retire`); a cancelled one doesn't."""
+    wanted = {*conversations} - {None, ""}
+    with _LOCK:
+        return [
+            plan.request_id
+            for plan in _PENDING.values()
+            if plan.conversation_id in wanted
+            and plan.status == "superseded"
+            and not plan.extra.get("retired")
+        ]
 
 
 def superseded_reason(plan: PendingPlan) -> str:

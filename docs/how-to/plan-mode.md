@@ -223,7 +223,8 @@ to the chat's usual policy, `/planmode show` names the current mode and a bare `
   that moment: after a switch to **Plan first** or **Ask before writes** you get the usual buttons, and in **Safe**
   nothing is carried out. A message you send before Codex has started on the plan comes first too: the approval is taken
   back, and the card gets its buttons again and says so, or, in the last seconds before the start, the run says that
-  nothing was carried out ([#1925](https://github.com/littlebearapps/untether/issues/1925)). If you switch in the few seconds before Codex
+  nothing was carried out. Once your message's run has begun, the plan is over, also if you then `/cancel` that run: the
+  card closes ([#1925](https://github.com/littlebearapps/untether/issues/1925)). If you switch in the few seconds before Codex
   starts on the plan, a message says that nothing was carried out; send one to go on ([#1874](https://github.com/littlebearapps/untether/issues/1874)).
 - Questions Codex asks while planning come as option buttons; see
   [Answering questions](interactive-approval.md#answering-questions).

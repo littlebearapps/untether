@@ -355,7 +355,8 @@ Good to know:
   get a fresh plan.
 - As soon as you send a new message, the earlier plan's card is on hold ([#1822](https://github.com/littlebearapps/untether/issues/1822)). If that message is cancelled,
   fails or brings no new plan, you can still approve the earlier one, unless Antigravity had already started
-  rewriting the plan. A message sent after leaving Plan first closes the card once it starts.
+  rewriting the plan. A message sent after leaving Plan first closes the card once it starts. In a Codex chat every
+  message does, also if you cancel it after that.
 - Approve carries out the plan on that card or nothing. If the plan changed before Antigravity could start, you get
   `⚠️ The plan you approved wasn't carried out` and nothing is changed.
 - If Antigravity answers without writing a plan, the answer ends with a note saying so. Reply to keep planning.

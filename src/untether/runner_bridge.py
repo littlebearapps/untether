@@ -75,6 +75,7 @@ from .runner import (
     _APPROVAL_PENDING_REFIRE_S,
     ERROR_EXPLAINED_KEY,
     PRESPAWN_BUTTONS_KEY,
+    RETIRED_CARDS_KEY,
     Runner,
     RunStreamHandle,
     _sanitise_stderr,
@@ -2653,6 +2654,17 @@ async def _retire_review_cards(
             note_pending_retire(card_id, text)
             continue
         await _edit_retired_card(transport, card_id, ref, text)
+
+
+async def _close_dead_cards(transport: Transport, *tokens: ResumeToken | None) -> None:
+    """#1925: a run that is over retired its conversation's open plan cards as it
+    began. Cancelled, it had no final to say so, and they kept their buttons."""
+    from .utils import antigravity_plan
+
+    dead = antigravity_plan.dead_cards(t.value for t in tokens if t is not None)
+    if dead:
+        retired = antigravity_plan.retire(dead, "closed")
+        await _retire_review_cards(transport, {RETIRED_CARDS_KEY: retired})
 
 
 async def _queue_auto_approved(
@@ -11523,6 +11535,7 @@ async def handle_message(
             await edits.drop_starting_card()
             edits_scope.cancel()
     turn_task_group["tg"] = None  # it takes no more tasks
+    await _close_dead_cards(cfg.transport, resume_token, outcome.resume)
 
     # #810 (D-9): one release for every way out of the run below — final,
     # error, cancel, and the auto-resend / auto-continue / stream-idle retry
