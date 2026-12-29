@@ -24,7 +24,13 @@ from structlog.testing import capture_logs
 
 from tests import test_codex_app_server_runner as _rt
 from tests.telegram_fakes import FakeTransport
-from tests.test_codex_app_server_runner import THREAD, Fake, _completed, _runner
+from tests.test_codex_app_server_runner import (
+    THREAD,
+    Fake,
+    _completed,
+    _known,
+    _runner,
+)
 from tests.test_codex_async_questions import _QUESTIONS, _TITLE, _async_item
 from tests.test_codex_plan_mode import _plan_item_frame
 from tests.test_codex_questions import _cards, _closed, _labels, _tap
@@ -384,7 +390,7 @@ async def test_1882_nobody_to_ask_ends_the_wait(
     tmp_path: Path, project: Path, options: EngineRunOptions, row: str
 ) -> None:
     """The turn is held until a steer comes: it used to wait for 12 hours."""
-    fake = _waiting(tmp_path)
+    fake = _waiting(tmp_path, config=_known(project))
     events = await _drive(fake, options=options)
     assert _steers(fake) == [gate._NOBODY_ANSWERS]
     # One quiet row, no card, and no "steer received" for a text nobody sent.

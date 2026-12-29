@@ -439,6 +439,11 @@ _UNTRUSTED_READ_ONLY_NOTE = (
     ' read-only. To allow writes, add `[projects."<repo root>"] trust_level ='
     ' "trusted"` to `~/.codex/config.toml`.'
 )
+_CONFIGURED_READ_ONLY_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Your Codex settings make this run"
+    " read-only (`sandbox_mode`). To allow writes here, change it in"
+    " `~/.codex/config.toml`."
+)
 # Its own row: progress rows are cut at 300 characters (#1675).
 _UNTRUSTED_REVIEWER_NOTE = (
     "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Codex's reviewer isn't used in a"
@@ -2757,6 +2762,10 @@ class CodexAppServerRunner(CodexRunner):
         saves the project as trusted, and ``untrusted`` stays read-only."""
         config = result.get("config") if isinstance(result, dict) else None
         config = config if isinstance(config, dict) else {}
+        sandbox_mode = config.get("sandbox_mode")
+        notes = {}
+        if state.sandbox is None and sandbox_mode == "read-only":
+            notes["codex.configured_read_only"] = _CONFIGURED_READ_ONLY_NOTE
         # Resolved here, right before the sandbox goes out, to keep the
         # window before Codex's own lookup small (#1408).
         state.repo_root = git_repo_root(Path(state.cwd))
@@ -2771,9 +2780,9 @@ class CodexAppServerRunner(CodexRunner):
                 # saved one (a plan, Safe or Ask before writes turn's
                 # read-only), so Full auto resumes name Codex's own default:
                 # the config's, else a trusted project's.
-                state.sandbox = config.get("sandbox_mode") or "workspace-write"
+                state.sandbox = sandbox_mode or "workspace-write"
+            self._read_only_rows(state, notes, resume=resume)
             return
-        sandbox_mode = config.get("sandbox_mode")
         wanted = state.sandbox or sandbox_mode
         state.sandbox = "read-only"
         logger.info(
@@ -2783,14 +2792,23 @@ class CodexAppServerRunner(CodexRunner):
             sandbox_mode=sandbox_mode,
             mode_sandbox=wanted,
         )
-        notes = {}
-        if wanted in _WRITABLE_SANDBOX_MODES:
+        if not notes:  # #1919: whatever the config says, or doesn't
             notes["codex.untrusted_read_only"] = _UNTRUSTED_READ_ONLY_NOTE
         if state.tier.reviewer != "user":
             # #1675: Codex's reviewer approves sandbox escalations by itself,
             # which would let a declined project be written with nobody asked.
             state.tier = replace(state.tier, reviewer="user")
             notes["codex.untrusted_reviewer"] = _UNTRUSTED_REVIEWER_NOTE
+        self._read_only_rows(state, notes, resume=resume)
+
+    @staticmethod
+    def _read_only_rows(
+        state: AppServerRunState, notes: dict[str, str], *, resume: bool
+    ) -> None:
+        """⚠️ rows. Where Codex can't ask either, a new session's final repeats
+        them (#1919)."""
+        if state.tier.approval_policy == "never" and not resume:
+            state.session_notes.extend(notes.values())
         for action_id, title in notes.items():
             state.pending_rows.append(
                 state.factory.action_completed(
