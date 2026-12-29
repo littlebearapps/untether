@@ -144,7 +144,7 @@ Each request can be answered once. A second tap (yours or someone else's in a gr
 
 - **Already answered — approved** (or `denied`, …) — the toast says what the first tap did; nothing is posted in the chat ([#945](https://github.com/littlebearapps/untether/issues/945))
 - **No longer needed** — the engine withdrew the request, for example because the turn ended; its buttons are removed
-- **This request has expired** — a newer request replaced it, or Untether no longer knows about it (for example after a restart)
+- **This request has expired** — a newer request replaced it, or Untether no longer knows about it (for example after a restart). The card keeps its text and loses its buttons ([#1935](https://github.com/littlebearapps/untether/issues/1935))
 
 Once you answer, the message can shrink to just its **cancel** button, right where Approve was. So for 2 seconds after you tap an approval, question or plan button, and again for 2 seconds once those buttons have gone, a tap on cancel on that same message doesn't stop the run; a popup says so. In a busy group the buttons can take a few seconds to go. The same goes for the run's progress message when you tap a button under its plan outline. Tap cancel again if you meant it. A typed `/cancel` always works at once ([#1738](https://github.com/littlebearapps/untether/issues/1738)).
 

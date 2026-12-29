@@ -99,6 +99,8 @@ class CommandContext:
     ambient_context: RunContext | None = None
     # #1818: when a button tap arrived (monotonic); ``None`` for text commands.
     received_at: float | None = None
+    # #1935: the message a tapped button is on, as Telegram has it.
+    card: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

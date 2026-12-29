@@ -39,7 +39,7 @@ from ...runners.claude import (
     plan_approved_feedback,
     synthetic_session,
 )
-from ...transport import MessageRef
+from ...transport import MessageRef, RenderedMessage
 from .ask_question import _ALREADY_ANSWERED_TOAST
 
 logger = get_logger(__name__)
@@ -116,6 +116,9 @@ _EXPIRED_TOAST = "This request has expired"
 _NOT_FOUND_TEXT = (
     "⚠️ Control request not found or session ended \N{EM DASH} send a message"
     " to carry on"
+)
+_SESSION_ENDED_TEXT = (
+    "⚠️ Session has ended — start a new run or resume with /claude continue"
 )
 _CANCELLED_TEXT = "⏹️ {name} withdrew this request — nothing to answer."
 
@@ -223,6 +226,34 @@ def _not_found_result(
         **fields,
     )
     return CommandResult(text=_NOT_FOUND_TEXT, notify=True)
+
+
+async def _take_buttons_off(ctx: CommandContext) -> None:
+    """#1935: a card nobody can answer any more keeps its text, not its
+    buttons. Only if the message still has them (it can be the run's answer by
+    now), and none of another request."""
+    card = ctx.card or {}
+    _, _, request = ctx.args_text.partition(":")
+    rows = (card.get("reply_markup") or {}).get("inline_keyboard") or []
+    data = [str(button.get("callback_data")) for row in rows for button in row]
+    if (
+        not card.get("text")
+        or ctx.text not in data
+        or not all(
+            one.endswith(f":{request}") or one == "untether:cancel" for one in data
+        )
+    ):
+        return
+    extra = {
+        "entities": card.get("entities") or [],
+        "reply_markup": {"inline_keyboard": []},
+    }
+    try:
+        await ctx.executor.edit(
+            ctx.message, RenderedMessage(text=card["text"], extra=extra)
+        )
+    except Exception:  # noqa: BLE001 — the tap has its answer either way
+        logger.debug("claude_control.buttons_not_removed", exc_info=True)
 
 
 def _unsent_result(
@@ -348,6 +379,15 @@ class ClaudeControlCommand:
         release_control_claims(owner)
 
     async def handle(self, ctx: CommandContext) -> CommandResult | None:
+        result = await self._handle(ctx)
+        if result is not None and (
+            result.text.startswith((_NOT_FOUND_TEXT, _SESSION_ENDED_TEXT))
+            or _EXPIRED_TOAST in result.text
+        ):
+            await _take_buttons_off(ctx)
+        return result
+
+    async def _handle(self, ctx: CommandContext) -> CommandResult | None:
         """Handle callback from approve/deny/discuss/chat buttons.
 
         Args:
@@ -452,10 +492,7 @@ class ClaudeControlCommand:
                 )
                 _DISCUSS_FEEDBACK_REFS.pop(session_id, None)
                 return CommandResult(
-                    text=(
-                        "⚠️ Session has ended — start a new run"
-                        " or resume with /claude continue"
-                    ),
+                    text=_SESSION_ENDED_TEXT,
                     notify=True,
                 )
 
@@ -601,10 +638,7 @@ class ClaudeControlCommand:
                 )
                 _DISCUSS_FEEDBACK_REFS.pop(session_id, None)
                 return CommandResult(
-                    text=(
-                        "⚠️ Session has ended — start a new run"
-                        " or resume with /claude continue"
-                    ),
+                    text=_SESSION_ENDED_TEXT,
                     notify=True,
                 )
 
@@ -742,12 +776,12 @@ class IaControlCommand(ClaudeControlCommand):
             args_text, _IA_TOASTS, channel_id=channel_id, claim_owner=claim_owner
         )
 
-    async def handle(self, ctx: CommandContext) -> CommandResult | None:
+    async def _handle(self, ctx: CommandContext) -> CommandResult | None:
         action, _, request_id = ctx.args_text.partition(":")
         action = action.lower()
         extra = _IA_EXTRA_ACTIONS.get(action)
         if extra is None or not request_id:
-            return await super().handle(ctx)
+            return await super()._handle(ctx)
         approved, texts = extra
         responder = responder_for(request_id)
         engine = responder.engine if responder is not None else ""
