@@ -392,6 +392,25 @@ async def test_1933_a_resumed_run_ends_with_the_question(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_1933_a_question_without_a_question_mark_is_on_the_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resumed: bool
+) -> None:
+    """If Codex asked with its tool. In a resumed run it's only a guess."""
+    monkeypatch.setattr(CodexRunner, "_QUESTION_WAIT_S", 0.2)
+    text = "Choose a colour:\n- Red\n- Blue"
+    asked = _msg(text)
+    asked["item"]["phase"] = "final_answer"
+    asks = [asked] if resumed else [asked, _item_event(*ASK)]
+    codex = _codex(tmp_path, STARTED, TURN, *asks, COMMAND, 1.5, _done(5, 1))
+    resume = ResumeToken(engine="codex", value=THREAD) if resumed else None
+    rows = [e.action.title for e in await _events(codex, resume) if _is_question_row(e)]
+    assert [row.partition("): ")[2] for row in rows] == (
+        [] if resumed else ["Choose a colour: - Red - Blue"]
+    )
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("text", ["Done.", QUESTION_TEXT])
 async def test_1933_a_slow_end_of_a_turn_is_not_a_question(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
