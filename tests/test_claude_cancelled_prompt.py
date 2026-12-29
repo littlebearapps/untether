@@ -48,6 +48,15 @@ for line in sys.stdin:
         says({{"type": "thinking", "thinking": "hm", "signature": "s"}}); continue
     says({{"type": "text", "text": "on it"}})
     if word == "WORK": continue
+    if word in ("STEERED", "ABORTED"):  # a second line joins this turn
+        late = json.loads(sys.stdin.readline())["uuid"]
+        aborted = word == "ABORTED"
+        emit(type="result", subtype="success", is_error=False, duration_ms=9,
+             duration_api_ms=9, num_turns=1, result="ok", total_cost_usd=0.1,
+             **({{"terminal_reason": "aborted_streaming"}} if aborted else {{}}))
+        emit(type="command_lifecycle", command_uuid=late,
+             state="cancelled" if aborted else "completed")
+        continue
     if word == "BACKGROUND":
         task = {{"task_id": "t1", "tool_use_id": "u1"}}
         says({{"type": "tool_use", "id": "u1", "name": "Bash",
@@ -89,12 +98,15 @@ class Chat:
         runner._live_poll_s = 0.05
         runner._live_close_grace_s = runner._live_close_sigint_grace_s = 0.2
         word = prompt.split()[-1]
-        waits = word in ("HANG", "THINK", "WORK", "WAKE")
+        waits = word in ("HANG", "THINK", "WORK", "WAKE", "STEERED", "ABORTED")
 
         async def watch() -> None:
             while (live := claude_mod.get_live_session(SID)) is None or (
                 (live.state.turn_open and not waits)
-                or (word == "WORK" and not live.state.saw_assistant_output)
+                or (
+                    word in ("WORK", "STEERED", "ABORTED")
+                    and not live.state.saw_assistant_output
+                )
                 or (word == "WAKE" and live.state.turn < 2)
             ):
                 await anyio.sleep(0.01)
@@ -189,6 +201,22 @@ async def test_a_prompt_claude_was_working_on_is_covered_too(chat: Chat) -> None
     await chat.send("two")
     noted = [p.startswith(CANCELLED_PROMPT_NOTE) for p in chat.prompts]
     assert noted == [False, True, True, False]
+
+
+@pytest.mark.parametrize("word", ["STEERED", "ABORTED"])
+async def test_a_steer_reported_after_the_result(chat: Chat, word: str) -> None:
+    """The CLI says what became of it only then. A finished turn stays finished,
+    an interrupted one doesn't become so."""
+
+    async def steer() -> None:
+        assert await claude_mod.steer_into_session(SID, "also", command_uuid="s") == (
+            "steered"
+        )
+        await anyio.sleep(0.3)
+
+    await chat.send("please HANG", resume=None, stop="cut")
+    await chat.send(f"then {word}", stop="cancel", then=steer)
+    assert chat.marked == (word == "ABORTED")
 
 
 async def test_continue_gets_the_note_too(

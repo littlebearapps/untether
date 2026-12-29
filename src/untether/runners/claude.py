@@ -2651,6 +2651,8 @@ class ClaudeStreamState:
     # stopped: the next prompt gets a note. ``cancel_noted``: this one did.
     unfinished: bool = False
     cancel_noted: bool = False
+    # The last turn's result has come and nobody had stopped it.
+    turn_answered: bool = False
     # #1923: follow-ups a stop cut off after Claude had begun on them, whose
     # turn was never opened here.
     cut_followups: set[str] = field(default_factory=set)
@@ -9480,7 +9482,8 @@ def translate_claude_event(
         state.awaiting_injected.pop(event.command_uuid, None)
         state.unplanned_commands.pop(event.command_uuid, None)
         if not state.turn_open:
-            state.unfinished = state.cancel_noted = False
+            state.unfinished = not state.turn_answered
+            state.cancel_noted = False
         logger.info(
             "claude.live_session.injected_not_run",
             session_id=factory.resume.value if factory.resume else None,
@@ -13855,7 +13858,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # #1884: before anything is registered for it.
                 state.continue_clash = sid
                 return []
-        turn = state.turn
+        turn, waiting = state.turn, bool(state.awaiting_injected)
         events = translate_claude_event(
             data,
             title=self.session_title,
@@ -13883,8 +13886,19 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if state.turns_over_at is None:
             if state.turn != turn:
                 state.unfinished = True  # a wake turn has no prompt of ours
-            if not state.awaiting_injected and _answers(data, state):
-                if isinstance(data, claude_schema.StreamResultMessage):
+                state.turn_answered = False
+            answers = _answers(data, state)
+            if isinstance(data, claude_schema.StreamResultMessage):
+                state.turn_answered = answers
+            elif (
+                isinstance(data, claude_schema.StreamCommandLifecycleMessage)
+                and data.state == "completed"
+                and waiting
+                and not state.turn_open
+            ):  # a line folded into a turn, reported after its result
+                answers = state.turn_answered
+            if not state.awaiting_injected and answers:
+                if not isinstance(data, claude_schema.StreamAssistantMessage):
                     state.unfinished = False
                 if state.cancel_noted and state.factory.resume is not None:
                     state.cancel_noted = False
