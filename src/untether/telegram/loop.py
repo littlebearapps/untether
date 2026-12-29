@@ -4117,9 +4117,6 @@ async def run_main_loop(
             antigravity_plan.install_message_waiting(
                 message_waiting, scheduler.has_unstarted
             )
-            from ..runners import codex as codex_runner
-
-            codex_runner.MESSAGE_WAITING = scheduler.has_unstarted  # #1933
 
             # --- /at one-shot delayed runs (#288) ---
             from . import at_scheduler

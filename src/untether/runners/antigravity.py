@@ -1899,7 +1899,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             yield refusal
             return
         from_continue = resume is not None and resume.is_continue
-        if from_continue:
+        if from_continue and (claimed := self.claimed_session()) is not None:
+            # A retry (#1915) stays with what it claimed, not the newest by now.
+            resume = ResumeToken(engine=ENGINE, value=claimed)
+        elif from_continue:
             # #1039: from here on the run is an ordinary resume by id.
             resume, continue_block = await self._resolve_continue()
             if resume is not None and not await self._conversation_free(resume):
@@ -2034,6 +2037,13 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # The process has exited: the conversation is free (#977-3).
                 with anyio.CancelScope(shield=True), anyio.move_on_after(5):
                     await agy_live.ended(state, died=state.warm_exit_idle)
+            elif state is not None and state.session_id:
+                base = get_run_base_dir()
+                if base is not None:  # #1936
+                    note = antigravity_continue.note_file
+                    if not reported:
+                        note = antigravity_continue.note_end
+                    note(base, state.session_id)
             if (
                 not rescanned
                 and precheck is not None

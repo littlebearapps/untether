@@ -644,9 +644,14 @@ CONTINUE_BUSY_TEXT = (
     "⏳ Another run is still active in this project. Let it finish (or"
     " /cancel it), then send /continue again."
 )
+RESUME_BUSY_TEXT = (
+    "⏳ Another run is still active in this project. Let it finish (or"
+    " /cancel it), then send your message again."
+)
 # How long a /continue waits for a run that has answered to exit.
 _CONTINUE_EXIT_WAIT_S = 5.0
-# How long a resume by id waits for a starting /continue to name its session.
+# How long a resume by id waits for a starting /continue to name its session,
+# which may be the same one; then it's refused.
 _CONTINUE_NAME_WAIT_S = 30.0
 
 
@@ -768,10 +773,21 @@ class BaseRunner(SessionLockMixin):
         key, mine = hold.place
         try:
             if first and resume is not None and not continuing:
-                with anyio.move_on_after(_CONTINUE_NAME_WAIT_S):
+                with anyio.move_on_after(_CONTINUE_NAME_WAIT_S) as wait:
                     for other in [*_FOLDER_RUNS[key]]:
                         if other.named is not None:
                             await other.named.wait()
+                if wait.cancelled_caught:
+                    _lock_logger.info("runner.resume_refused_busy", engine=key[0])
+                    yield CompletedEvent(
+                        engine=self.engine,
+                        ok=False,
+                        answer="",
+                        resume=resume,
+                        error=RESUME_BUSY_TEXT,
+                        usage={PRESPAWN_BLOCKED_KEY: CONTINUE_BUSY_BLOCK},
+                    )
+                    return
             # ``aclosing``: see ``run_with_resume_lock``.
             async with contextlib.aclosing(self.run_locked(prompt, resume)) as events:
                 async for evt in events:
@@ -845,6 +861,8 @@ class BaseRunner(SessionLockMixin):
         hold.free_locks()  # one of the attempt before that isn't the one now
         hold.locks.append(lock)
         hold.claimed = token.value
+        if hold.place is not None and (named := hold.place[1].named) is not None:
+            named.set()  # a message for another session needn't wait
         return True
 
     def claimed_session(self) -> str | None:

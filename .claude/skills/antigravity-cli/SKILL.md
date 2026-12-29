@@ -154,7 +154,8 @@ Every line has `event`: `init`, `step_update`, `result`, `command_result`. There
   agy 1.5.25 to 1.6.4 have no headless `/compact` (only the TUI has it, #1690), so expect the refusal.
 - `/continue` never uses agy's `--continue` (it also matches parent/child dirs): it reads
   `~/.gemini/antigravity-cli/cache/last_conversations.json` for the exact realpath of the run directory, refuses an id
-  listed under two paths, and never clears the chat's saved session on failure.
+  listed under two paths, and never clears the chat's saved session on failure. agy 1.6.5 writes that entry as a process
+  starts and exits, not as a turn ends; Untether corrects it from its own turns where that is safe (#1936).
 
 ## Errors and redaction
 

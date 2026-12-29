@@ -281,9 +281,11 @@ async def ended(state: Any, *, died: bool) -> None:
         return
     with contextlib.suppress(ValueError):
         _ENTRIES.remove(e)
-    if e.spawn_cwd is not None and e.session_id and is_idle(state):
-        # #1936: agy named this conversation as the folder's last once more.
-        antigravity_continue.note_idle_exit(e.spawn_cwd, e.session_id)
+    if e.spawn_cwd is not None and e.session_id:  # #1936
+        antigravity_continue.note_end(e.spawn_cwd, e.session_id)
+        if is_idle(state):
+            # agy names this conversation as the folder's last as it exits.
+            antigravity_continue.note_idle_exit(e.spawn_cwd, e.session_id)
     reason = state.warm_closing
     if reason is not None:
         logger.info(
@@ -438,6 +440,8 @@ async def inject_when_idle(
                     )
                     if outcome == "written":
                         e.idle_since = None
+                        if e.spawn_cwd is not None:  # #1936
+                            antigravity_continue.note_prompt(e.spawn_cwd, session_id)
                         return True
                     break
         await anyio.sleep(INJECT_POLL_S if poll_s is None else poll_s)

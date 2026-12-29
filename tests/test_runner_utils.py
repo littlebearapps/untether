@@ -16,6 +16,7 @@ from untether.runner import (
     _FOLDER_RUNS,
     CONTINUE_BUSY_TEXT,
     PRESPAWN_BLOCKED_KEY,
+    RESUME_BUSY_TEXT,
     BaseRunner,
     JsonlRunState,
     JsonlSubprocessRunner,
@@ -1284,20 +1285,63 @@ async def test_1931_message_right_after_continue_waits_for_its_session(
 
 
 @pytest.mark.anyio
-async def test_1931_a_stuck_continue_holds_nobody_up_for_long(monkeypatch) -> None:
+async def test_1931_message_is_refused_while_a_continue_is_stuck(monkeypatch) -> None:
+    """The /continue has its prompt but hasn't named its session for long: it may
+    be this very one, so a second process never starts on it."""
     import anyio
 
     monkeypatch.setattr("untether.runner._CONTINUE_NAME_WAIT_S", 0.1)
     runner = _BusyFolderRunner()
     runner.gate, runner.named = anyio.Event(), anyio.Event()
     runner.gate.set()
+    same = ResumeToken(engine="dummy", value="sess-a")
     async with anyio.create_task_group() as tg:
         tg.start_soon(_drain, runner, "stuck", _CONTINUE)
         await _until(lambda: runner.started == ["stuck"])
+        event = await _refused(runner, same)
+        assert event.error == RESUME_BUSY_TEXT and event.ok is False
+        assert event.usage == {PRESPAWN_BLOCKED_KEY: "continue_busy"}
+        assert event.resume == same  # the chat keeps its session
         with anyio.fail_after(2):
-            await _drain(runner, "other", ResumeToken(engine="dummy", value="b"))
-        assert runner.started == ["stuck", "other"]
+            await _drain(runner, "new", None)  # no saved session, no clash
+        assert runner.started == ["stuck", "new"]
         runner.named.set()
+    await _drain(runner, "again", same)
+    assert runner.started[-1] == "again"
+    assert not _FOLDER_RUNS
+
+
+@pytest.mark.anyio
+async def test_1931_a_continue_that_knows_its_session_holds_no_other_up() -> None:
+    """Claude and Antigravity lock the session before the spawn, so only a
+    message for that one waits, however long the start takes."""
+    import anyio
+
+    class _Claims(_BusyFolderRunner):
+        _OWN_CONTINUE_CHECK = True
+
+        async def run_impl(
+            self, prompt: str, resume: ResumeToken | None
+        ) -> AsyncIterator[StartedEvent | CompletedEvent]:
+            if resume is not None and resume.is_continue:
+                assert self.claim_session(ResumeToken(engine="dummy", value="sess-a"))
+            async for event in super().run_impl(prompt, resume):
+                yield event
+
+    runner = _Claims()
+    runner.gate, runner.named = anyio.Event(), anyio.Event()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_drain, runner, "continue", _CONTINUE)
+        await _until(lambda: runner.started == ["continue"])
+        for value in ("sess-a", "b"):
+            token = ResumeToken(engine="dummy", value=value)
+            tg.start_soon(_drain, runner, value, token)
+        await _until(lambda: runner.started == ["continue", "b"])
+        await anyio.sleep(0.1)
+        assert "sess-a" not in runner.started
+        runner.named.set()
+        runner.gate.set()
+    assert runner.started[-1] == "sess-a"
 
 
 @pytest.mark.anyio
