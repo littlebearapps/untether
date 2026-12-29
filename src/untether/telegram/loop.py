@@ -3999,7 +3999,11 @@ async def run_main_loop(
             async def start_thread_job(job: ThreadJob) -> None:
                 from ..utils.antigravity_plan import run_starting
 
-                with run_starting(job.resume_token, cast(int, job.chat_id)):
+                with run_starting(
+                    job.resume_token,
+                    cast(int, job.chat_id),
+                    cast(int | None, job.thread_id),
+                ):
                     await run_job(
                         cast(int, job.chat_id),
                         cast(int, job.user_msg_id),
@@ -4112,7 +4116,9 @@ async def run_main_loop(
                     or any(
                         job.resume_token.is_continue
                         and job.resume_token.engine == plan.engine
-                        for job in scheduler.queued_for_chat(chat_id)
+                        for job in scheduler.queued_for_chat(
+                            chat_id, thread_filter=in_topic
+                        )
                     )
                 )
 
