@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
@@ -212,6 +213,75 @@ async def test_1888_cancel_is_for_the_run_that_still_works(
     assert texts == ([] if other == "working" else ["already stopping it."])
     if other is not None:
         assert new.cancel_requested.is_set() is (other == "working")
+
+
+@pytest.mark.parametrize("how", ["typed", "reply", "button"])
+async def test_1935_second_cancel_leaves_another_idle_session_alone(
+    monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Antigravity's run is gone within 0.1 s, so the second /cancel found only
+    another project's idle session and closed that."""
+    from tests.test_telegram_bridge import make_cfg
+    from untether.telegram.commands import cancel
+    from untether.telegram.types import TelegramCallbackQuery, TelegramIncomingMessage
+
+    transport = FakeTransport()
+    working, idle = _task(live=True, idle=False), _task(live=True, idle=True)
+    elsewhere = _task(live=True, idle=True)
+    card = MessageRef(channel_id=123, message_id=1)
+    running = {
+        card: working,
+        MessageRef(channel_id=123, message_id=5): idle,
+        MessageRef(channel_id=9, message_id=5): elsewhere,
+    }
+    msg = TelegramIncomingMessage(
+        transport="telegram",
+        chat_id=123,
+        message_id=10,
+        text="/cancel",
+        reply_to_message_id=None,
+        reply_to_text=None,
+        sender_id=123,
+    )
+    if how == "button":
+        query = TelegramCallbackQuery(
+            transport="telegram",
+            chat_id=123,
+            message_id=1,
+            callback_query_id="q",
+            data="untether:cancel",
+            sender_id=123,
+        )
+        await cancel.handle_callback_cancel(make_cfg(transport), query, running)
+    else:
+        first = replace(msg, reply_to_message_id=1) if how == "reply" else msg
+        await cancel.handle_cancel(make_cfg(transport), first, running)
+    assert working.cancel_requested.is_set()
+    del running[card]  # gone already
+
+    await cancel.handle_cancel(make_cfg(transport), msg, running)
+    assert not idle.cancel_requested.is_set()
+    texts = [c["message"].text for c in transport.send_calls]
+    assert texts == ["already stopping it."]
+
+    # A message still queued is cancelled as before.
+    scheduler = SimpleNamespace(
+        queued_for_chat=lambda *_a, **_k: [
+            SimpleNamespace(progress_ref=card, listed_as=card, context=None)
+        ],
+        cancel_queued=AsyncMock(return_value=object()),
+    )
+    monkeypatch.setattr(cancel, "_edit_cancelled_message", AsyncMock())
+    await cancel.handle_cancel(make_cfg(transport), msg, running, scheduler)  # type: ignore[arg-type]
+    assert scheduler.cancel_queued.await_count == 1
+    assert len(transport.send_calls) == 1 and not idle.cancel_requested.is_set()
+
+    await cancel.handle_cancel(make_cfg(transport), replace(msg, chat_id=9), running)
+    assert elsewhere.cancel_requested.is_set()  # another chat's own /cancel
+
+    monkeypatch.setattr(cancel, "_SECOND_CANCEL_S", 0.0)  # later
+    await cancel.handle_cancel(make_cfg(transport), msg, running)
+    assert idle.cancel_requested.is_set()  # meant for it by now
 
 
 async def test_1887_cancel_beside_a_stopping_run_drops_the_waiting_message() -> None:

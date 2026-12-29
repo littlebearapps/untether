@@ -65,7 +65,7 @@ Only a run's progress message acts on it
   running for that message.`
 
 A final whose `sendMessage` **certainly failed in a way worth repeating** — it
-never left (connect error, after the one retry) or Telegram answered 5xx — is
+never left (connect or proxy error, after the one retry) or Telegram answered 5xx — is
 kept by `TelegramTransport.pending_finals` with the chunks still owed
 ([#1207](https://github.com/littlebearapps/untether/issues/1207)). A rare
 duplicate after a 5xx is accepted over a lost answer; an unknown outcome or a 4xx
@@ -114,6 +114,8 @@ the chat or topic the voice note came from: later messages there wait their turn
 other chats and button taps carry on ([#1285](https://github.com/littlebearapps/untether/issues/1285)).
 `/cancel` and `/new` don't wait either: they act at once and drop the sender's voice notes and
 prompts still in that line, with one 🗑️ notice. A `/cancel` in reply to a card drops none ([#1894](https://github.com/littlebearapps/untether/issues/1894)).
+The same goes for a file or album that is still being downloaded, `/file put` included: nothing is saved and nothing runs ([#1914](https://github.com/littlebearapps/untether/issues/1914)).
+Either way the command also does what it does without them: `/cancel` still stops the run that is working in the chat or topic, whoever started it.
 
 Configuration (under `[transports.telegram]`):
 
@@ -614,7 +616,11 @@ Keys (include `chat_id` to avoid cross-chat collisions):
 Scheduling:
 
 - Ordered by `(priority, queued_at)`.
-- Priorities: keyboard edit=-1, send=0, delete=1, edit=2. A progress edit that
+- Priorities: keyboard edit=-1, send=0, starting card=1, delete=2, edit=3. The
+  starting card is the first edit of a "queued" card, as its run or follow-up turn
+  begins: the card's later edits wait for it, those with approval buttons too, so
+  it goes before the clean-up of short-lived messages
+  ([#1921](https://github.com/littlebearapps/untether/issues/1921)). A progress edit that
   changes the approval buttons is sent as `message_kind("keyboard")`, so the
   swap after a tap goes before the tap's feedback send and the push delete
   ([#1411](https://github.com/littlebearapps/untether/issues/1411)).
@@ -658,7 +664,8 @@ card, #981) tap from anyone but the run's originator, **before** the early answe
 `callback.not_originator` (`chat_id`, `request_id`, `sender_id`,
 `originator_id`). The originator comes from the triggering message: the loop
 notes `(chat_id, message_id) → sender_id` for every allowed message
-(`telegram/approval_originator.py`, bounded), `_run_engine` sets the run's
+(`telegram/approval_originator.py`, bounded), and an accepted tap that starts a run (**Approve Plan**, an option
+on Codex's own question card) notes its card for the person who tapped; `_run_engine` sets the run's
 sender contextvar (`utils/paths.py` `get_run_sender_id`) from it, and the
 approval registry records it per request in `_REQUEST_TO_ORIGINATOR` (`interactive/registry.py`; an
 Antigravity plan card records its plan run's originator in `utils/antigravity_plan.py`). Cron, webhook, `/at`
@@ -670,7 +677,8 @@ With `approver_user_ids` set (opt-in, hot-reloads, [#1133](https://github.com/li
 the same callback families (`APPROVER_COMMAND_IDS` in `telegram/approval_originator.py`) are refused, also before the
 early answer, from anyone not on that list, including on runs with no originator: toast `Only approvers can answer
 this.`, WARNING `callback.not_approver`; a typed AskUserQuestion answer logs `ask_user_question.not_approver`. Both
-checks apply when both settings are on. `admin_user_ids` ([#1589](https://github.com/littlebearapps/untether/issues/1589))
+checks apply when both settings are on. A tap that waited for a settings command (#1924) is checked against the
+approver list once more when the wait ends, as the config may have been reloaded. `admin_user_ids` ([#1589](https://github.com/littlebearapps/untether/issues/1589))
 gates the host-wide commands (`/restart`, `/auth codex`, pausing every trigger) in the command dispatch instead
 (`AdminGate.host_wide`, WARNING `command.admin_required reason=not_host_admin`).
 

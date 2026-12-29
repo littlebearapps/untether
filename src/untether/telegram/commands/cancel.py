@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, cast
 
+from ... import loop_scheduler
 from ...logging import get_logger
 from ...progress import ProgressTracker
 from ...runner_bridge import (
@@ -16,6 +17,7 @@ from ...runner_bridge import (
 from ...scheduler import ThreadJob, ThreadScheduler
 from ...transport import MessageRef, message_kind
 from .. import arrival_order, first_start
+from ..bridge import send_plain
 from ..context import queued_context_line
 from ..tap_guard import just_tapped
 from ..topics import _norm_thread, thread_filter_for, thread_scope_label
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
 
     from ...utils.antigravity_plan import PendingPlan
     from ..bridge import TelegramBridgeConfig
+    from ..topics import ThreadFilter
 
 logger = get_logger(__name__)
 
@@ -64,6 +67,20 @@ def _claim_cancel(chat_id: int, message_id: int) -> bool:
 
 
 _ALREADY_STOPPING = "already stopping it."
+# #1935: when a working run was last stopped, by chat and thread. Its process
+# can be gone within 0.1 s; a second /cancel this soon is still for that run.
+_SECOND_CANCEL_S = 2.0
+_LAST_STOP: dict[tuple[int, object], float] = {}
+
+
+def _just_stopped(chat_id: int, thread_filter: ThreadFilter | None) -> bool:
+    since = time.monotonic() - _SECOND_CANCEL_S
+    return any(
+        chat == chat_id and at > since and (thread_filter is None or thread_filter(t))
+        for (chat, t), at in _LAST_STOP.items()
+    )
+
+
 _PLANS_LABEL = "the approved plan before it started"
 JUST_TAPPED_TOAST = (
     "not cancelled: another button was just tapped, or the buttons just changed."
@@ -134,6 +151,70 @@ async def _cancel_plans_of(
     return await _cancel_approved_plans(
         cfg, chat_id, lambda plan: plan.conversation_id == session
     )
+
+
+# Beside another run, a typed /cancel is for that one.
+_LOOP_GOES_ON = (
+    "The loop goes on. To stop it, send /cancel (not as a reply) when no other "
+    "run is working or waiting here."
+)
+
+
+def _job_token(task: RunningTask) -> str | None:
+    """The loop whose job *task* is."""
+    source = (task.context.trigger_source if task.context else None) or ""
+    return source.removeprefix("loop:") if source.startswith("loop:") else None
+
+
+def _loop_goes_on(chat_id: int, tf: ThreadFilter | None, task: RunningTask) -> bool:
+    """#1934: once *task* is stopped, its loop starts another job. Also a
+    session that paces itself: its next wake-up would start it again."""
+    token = _job_token(task)
+    session = task.resume.value if task.resume else None
+    return any(
+        entry.recurring and entry.iteration_count + 1 < entry.max_iterations
+        if entry.token == token
+        else entry.resume_token == session
+        and (entry.kind == "wakeup" or entry.upstream_cron_id is not None)
+        for entry in loop_scheduler.pending_for_chat(chat_id)
+        if tf is None or tf(entry.thread_id)
+    )
+
+
+def _loops_label(count: int) -> list[str]:
+    return [f"{count} active loop{'s' if count != 1 else ''}"] if count > 0 else []
+
+
+def _drop_loops_of(
+    chat_id: int, tf: ThreadFilter | None, stopped: list[RunningTask]
+) -> list[str]:
+    """#1934: a typed /cancel of a loop's job is for the loop too: drops the
+    chat's (or topic's) loops, and returns what the reply says. A one-off job
+    is no loop to the reader: its card says it was cancelled."""
+    tokens = {token for task in stopped if (token := _job_token(task))}
+    if not tokens and not any(_loop_goes_on(chat_id, tf, task) for task in stopped):
+        return []
+    one_off = sum(
+        entry.token in tokens and not entry.recurring
+        for entry in loop_scheduler.pending_for_chat(chat_id)
+        if tf is None or tf(entry.thread_id)
+    )
+    count = loop_scheduler.cancel_pending_for_chat(chat_id, thread_filter=tf)
+    return _loops_label(count - one_off)
+
+
+async def _say_loop_goes_on(
+    cfg: TelegramBridgeConfig, chat_id: int, reply_to: int, task: RunningTask
+) -> None:
+    # Unless a typed /cancel has stopped it in the meantime.
+    if loop_scheduler.pending_for_chat(chat_id):
+        await send_plain(
+            cfg.exec_cfg.transport,
+            chat_id=chat_id,
+            user_msg_id=reply_to,
+            thread_id=cast("int | None", task.thread_id),
+            text=_LOOP_GOES_ON,
+        )
 
 
 async def handle_cancel(
@@ -213,9 +294,26 @@ async def handle_cancel(
             waiting = arrival_order.drop_waiting(
                 chat_id, thread_filter=tf, command="cancel", in_flight=True
             )
-            if plans:
-                await reply(text=_cancelled_text([_PLANS_LABEL, *_waiting(waiting)]))
-            elif not waiting:
+            loops = _drop_loops_of(
+                chat_id, tf, [t for _ref, t in matches if t.cancel_requested.is_set()]
+            )
+            # #1922: so is an answer in the queue, whose card has no cancel button.
+            answers = False
+            for queued_job in (
+                scheduler.queued_for_chat(chat_id, thread_filter=tf)
+                if scheduler is not None
+                else ()
+            ):
+                card = queued_job.answers
+                if card is not None and (
+                    job := await scheduler.cancel_queued(chat_id, card.message_id)
+                ):
+                    await _edit_cancelled_message(cfg, card, job)
+                    answers = True
+            if plans or loops:
+                told = [_PLANS_LABEL, *_waiting(waiting)] if plans else []
+                await reply(text=_cancelled_text([*told, *loops]))
+            elif not waiting and not answers:
                 # #1877: not a double tap: a typed command always gets an answer.
                 await reply(text=_ALREADY_STOPPING)
             return
@@ -226,9 +324,12 @@ async def handle_cancel(
         # always reply. With real work in scope they are left alone and don't
         # count towards it (#1767).
         idle_closed = 0
+        second = False
         working = [m for m in matches if not running_task_is_idle_after_result(m[1])]
         if working:
             matches = working
+        elif matches and _just_stopped(chat_id, tf):
+            second, matches = True, []  # for the run just stopped, not for these
         elif matches:
             claimed = [
                 (ref, t) for ref, t in matches if _claim_cancel(chat_id, ref.message_id)
@@ -268,10 +369,14 @@ async def handle_cancel(
                 thread_id=msg.thread_id,
                 progress_message_id=ref.message_id,
             )
+            _LAST_STOP[chat_id, task.thread_id] = time.monotonic()
             task.cancel_reply_due = True
             task.cancel_requested.set()
+            loops = _drop_loops_of(chat_id, tf, [task])
             _drop_first_start_waiters(chat_id, task)
             await _cancel_plans_of(cfg, chat_id, task)
+            if loops:
+                await reply(text=_cancelled_text(loops))
             return
         if len(matches) > 1:
             logger.debug("cancel.ambiguous", chat_id=chat_id, active_runs=len(matches))
@@ -296,11 +401,10 @@ async def handle_cancel(
                         await _edit_cancelled_message(cfg, own.progress_ref, job)
                         own_card = True
             if len(queued) == 1:
-                job = await scheduler.cancel_queued(
-                    chat_id, queued[0].progress_ref.message_id
-                )
+                card = queued[0].listed_as
+                job = await scheduler.cancel_queued(chat_id, card.message_id)
                 if job:
-                    await _edit_cancelled_message(cfg, queued[0].progress_ref, job)
+                    await _edit_cancelled_message(cfg, card, job)
                     if plans:
                         text = _cancelled_text([_PLANS_LABEL, "your queued message"])
                         await reply(text=text)
@@ -330,8 +434,6 @@ async def handle_cancel(
         # may still live in the JSONL transcript can never be re-fired by
         # us if the user later resumes the session manually.  #902: always
         # checked \u2014 a pending /at no longer hides the loops from /cancel.
-        from ... import loop_scheduler
-
         pending_loops = loop_scheduler.cancel_pending_for_chat(
             chat_id, thread_filter=tf
         )
@@ -340,10 +442,7 @@ async def handle_cancel(
             dropped.append(
                 f"{pending_at} pending /at run{'s' if pending_at != 1 else ''}"
             )
-        if pending_loops:
-            dropped.append(
-                f"{pending_loops} active loop{'s' if pending_loops != 1 else ''}"
-            )
+        dropped += _loops_label(pending_loops)
         if dropped:
             # The idle-session close (#902) is incidental \u2014 not mentioned.
             await reply(text=_cancelled_text(dropped))
@@ -354,6 +453,9 @@ async def handle_cancel(
             thread_id=msg.thread_id,
             idle_closed=idle_closed,
         )
+        if second:
+            await reply(text=_ALREADY_STOPPING)
+            return
         if idle_closed:
             # #902: closing an idle session is news the 🗑️ notice doesn't
             # carry, so this reply is always sent.
@@ -389,11 +491,15 @@ async def handle_cancel(
                 return
         running_task = task_behind_card(running_tasks, progress_ref)
     if running_task is None:
+        if scheduler is not None:  # #1922: an answer being written to its session
+            scheduler.drop_if_unwritten(chat_id, reply_id)
         if await _cancel_approved_plans(
             cfg, chat_id, lambda plan: plan.extra.get("message_id") == reply_id
         ):
             await reply(text=f"❌ cancelled {_PLANS_LABEL}.")
             return
+        if arrival_order.drop_answer(chat_id, reply_id):
+            return  # #1922: the answer tapped there says it
         await _reply_nothing_running(
             reply,
             "nothing is currently running for that message.",
@@ -422,6 +528,7 @@ async def handle_cancel(
             idle=1,
             progress_message_ids=[reply_id],
         )
+        goes_on = _loop_goes_on(chat_id, None, running_task)
         running_task.cancel_requested.set()
         plans = await _cancel_plans_of(cfg, chat_id, running_task)
         await reply(
@@ -430,6 +537,8 @@ async def handle_cancel(
             else "nothing is currently running for that message — "
             f"{_idle_closed_label(1)}."
         )
+        if goes_on:
+            await _say_loop_goes_on(cfg, chat_id, msg.message_id, running_task)
         return
     logger.info(
         "cancel.requested",
@@ -439,10 +548,14 @@ async def handle_cancel(
     note_card_cancelled(running_task, progress_ref)
     if scheduler is not None:
         scheduler.drop_if_unwritten(progress_ref.channel_id, progress_ref.message_id)
+    _LAST_STOP[chat_id, running_task.thread_id] = time.monotonic()
     running_task.cancel_reply_due = True
+    goes_on = _loop_goes_on(chat_id, None, running_task)
     running_task.cancel_requested.set()
     _drop_first_start_waiters(chat_id, running_task)
     await _cancel_plans_of(cfg, chat_id, running_task)
+    if goes_on:
+        await _say_loop_goes_on(cfg, chat_id, msg.message_id, running_task)
 
 
 async def _reply_nothing_running(
@@ -551,6 +664,9 @@ async def handle_callback_cancel(
     note_card_cancelled(running_task, progress_ref)
     if scheduler is not None:
         scheduler.drop_if_unwritten(progress_ref.channel_id, progress_ref.message_id)
+    goes_on = _loop_goes_on(query.chat_id, None, running_task)
+    if not idle:
+        _LAST_STOP[query.chat_id, running_task.thread_id] = time.monotonic()
     running_task.cancel_requested.set()
     _drop_first_start_waiters(query.chat_id, running_task)
     await _cancel_plans_of(cfg, query.chat_id, running_task)
@@ -558,6 +674,8 @@ async def handle_callback_cancel(
         callback_query_id=query.callback_query_id,
         text=f"{_idle_closed_label(1)}." if idle else "cancelling...",
     )
+    if goes_on:
+        await _say_loop_goes_on(cfg, query.chat_id, query.message_id, running_task)
 
 
 async def _remove_unconfirmed_progress(
@@ -606,6 +724,11 @@ async def _edit_cancelled_message(
     progress_ref: MessageRef,
     job: ThreadJob,
 ) -> None:
+    if job.answers is not None:
+        from .antigravity_plan import close_dropped_answer
+
+        await close_dropped_answer(cfg.exec_cfg.transport, job, "cancel")
+        return
     if job.context is not None and job.context.approved_plan:
         await _cancel_approved_plans(
             cfg, cast(int, job.chat_id), lambda _: False, job.context.approved_plan

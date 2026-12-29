@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .live_sessions import (
+    LiveSessionBackend,
     live_backend,
     session_owned_elsewhere,
     wait_closing_exited,
@@ -37,6 +38,107 @@ OptionsFor = Callable[[ThreadJob], Awaitable[Any]]
 # project/branch cwd; None = Untether's own cwd). Raises when it can't be
 # resolved (unknown project, worktree error).
 CwdFor = Callable[[ThreadJob], Awaitable[Path | None]]
+
+
+async def _close_if_outdated(
+    job: ThreadJob,
+    backend: LiveSessionBackend,
+    options_for: OptionsFor | None,
+    cwd_for: CwdFor | None,
+) -> tuple[bool, Any]:
+    """Whether ``job`` can't go into the live process, because its settings or
+    folder are others by now (closed then, once idle), and the options it wants."""
+    session_id = job.resume_token.value
+    ns = f"{backend.log_ns}.live_session"
+    wanted: Any = None
+    if options_for is not None:
+        # Both read before the await, off the same process: its spawn
+        # options never change, and a process that replaces it meanwhile
+        # must not be compared against.
+        live = backend.get(session_id)
+        spawn_options = backend.spawn_options(session_id) if live is not None else None
+        try:
+            wanted = await options_for(job)
+        except Exception:  # noqa: BLE001 — unknown options: don't inject
+            logger.warning(f"{ns}.options_resolve_failed", exc_info=True)
+            return True, None
+        if live is not None and wanted != spawn_options:
+            # The chat's settings changed since this process started
+            # (/planmode, /model, reasoning, /config toggles): a follow-up
+            # written into it would run with the old ones. Close it (once
+            # idle) so the message resumes a fresh process instead.
+            if backend.get(session_id) is not live:
+                return True, None  # another process by now: all checks again
+            closed = await backend.close(
+                session_id, "options_changed", notice=True, only_if_idle=True
+            )
+            # Mid-turn the close is refused and the pump retries every tick
+            # (as context_changed below): only the close is worth INFO.
+            log = logger.info if closed else logger.debug
+            log(
+                f"{ns}.options_changed",
+                session_id=session_id,
+                closed=closed,
+            )
+            return True, None
+    if cwd_for is not None:
+        live = backend.get(session_id)
+        spawn_cwd = backend.spawn_cwd(session_id) if live is not None else None
+        resolve_error: str | None = None
+        try:
+            wanted_cwd: Path | None = await cwd_for(job)
+        except Exception as exc:  # noqa: BLE001 — unresolvable: don't inject
+            wanted_cwd = None
+            resolve_error = exc.__class__.__name__
+        if live is not None and (resolve_error is not None or wanted_cwd != spawn_cwd):
+            # #996: the chat's project/branch changed since this process
+            # started (/ctx set, /ctx clear, a topic rebind): a follow-up
+            # written into it would run in the old directory — possibly the
+            # wrong repo. Close it (once idle, like options_changed) so the
+            # message resumes the session in the new directory. A context
+            # that no longer resolves takes the same path, so the resume
+            # reports the error instead of writing into the old cwd.
+            if backend.get(session_id) is not live:
+                return True, None  # another process by now: all checks again
+            closed = await backend.close(
+                session_id, "options_changed", notice=True, only_if_idle=True
+            )
+            # Mid-turn the close is refused and the pump retries every tick:
+            # only the close itself is worth an INFO line.
+            log = logger.info if closed else logger.debug
+            log(
+                f"{ns}.context_changed",
+                session_id=session_id,
+                chat_id=job.chat_id,
+                source="scheduler",
+                spawn_cwd=None if spawn_cwd is None else str(spawn_cwd),
+                cwd=None if wanted_cwd is None else str(wanted_cwd),
+                resolve_error=resolve_error,
+                closed=closed,
+            )
+            return True, None
+    return False, wanted
+
+
+async def close_outdated_session(
+    job: ThreadJob, *, options_for: OptionsFor, cwd_for: CwdFor
+) -> None:
+    """#1918: as soon as ``job`` is taken, not once its queued card is out (a
+    busy group paces those): what still works in its idle session under the old
+    settings stops now. The queue decides everything else later."""
+    token = job.resume_token
+    backend = live_backend(token.engine)
+    if (
+        backend is None
+        or not backend.enabled()
+        or token.is_continue
+        or session_owned_elsewhere(
+            token.engine, token.value, int(job.chat_id), job.thread_id
+        )
+        or not backend.is_accepting(token.value)
+    ):
+        return
+    await _close_if_outdated(job, backend, options_for, cwd_for)
 
 
 async def inject_live_followup(
@@ -125,69 +227,9 @@ async def inject_live_followup(
             closed=closed,
         )
         return False
-    wanted: Any = None
-    if options_for is not None:
-        # Both read before the await, off the same process: its spawn
-        # options never change, and a process that replaces it meanwhile
-        # must not be compared against.
-        live = backend.get(session_id)
-        spawn_options = backend.spawn_options(session_id) if live is not None else None
-        try:
-            wanted = await options_for(job)
-        except Exception:  # noqa: BLE001 — unknown options: don't inject
-            logger.warning(f"{ns}.options_resolve_failed", exc_info=True)
-            return False
-        if live is not None and wanted != spawn_options:
-            # The chat's settings changed since this process started
-            # (/planmode, /model, reasoning, /config toggles): a follow-up
-            # written into it would run with the old ones. Close it (once
-            # idle) so the message resumes a fresh process instead.
-            closed = await backend.close(
-                session_id, "options_changed", notice=True, only_if_idle=True
-            )
-            # Mid-turn the close is refused and the pump retries every tick
-            # (as context_changed below): only the close is worth INFO.
-            log = logger.info if closed else logger.debug
-            log(
-                f"{ns}.options_changed",
-                session_id=session_id,
-                closed=closed,
-            )
-            return False
-    if cwd_for is not None:
-        live = backend.get(session_id)
-        spawn_cwd = backend.spawn_cwd(session_id) if live is not None else None
-        resolve_error: str | None = None
-        try:
-            wanted_cwd: Path | None = await cwd_for(job)
-        except Exception as exc:  # noqa: BLE001 — unresolvable: don't inject
-            wanted_cwd = None
-            resolve_error = exc.__class__.__name__
-        if live is not None and (resolve_error is not None or wanted_cwd != spawn_cwd):
-            # #996: the chat's project/branch changed since this process
-            # started (/ctx set, /ctx clear, a topic rebind): a follow-up
-            # written into it would run in the old directory — possibly the
-            # wrong repo. Close it (once idle, like options_changed) so the
-            # message resumes the session in the new directory. A context
-            # that no longer resolves takes the same path, so the resume
-            # reports the error instead of writing into the old cwd.
-            closed = await backend.close(
-                session_id, "options_changed", notice=True, only_if_idle=True
-            )
-            # Mid-turn the close is refused and the pump retries every tick:
-            # only the close itself is worth an INFO line.
-            log = logger.info if closed else logger.debug
-            log(
-                f"{ns}.context_changed",
-                session_id=session_id,
-                chat_id=job.chat_id,
-                source="scheduler",
-                spawn_cwd=None if spawn_cwd is None else str(spawn_cwd),
-                cwd=None if wanted_cwd is None else str(wanted_cwd),
-                resolve_error=resolve_error,
-                closed=closed,
-            )
-            return False
+    outdated, wanted = await _close_if_outdated(job, backend, options_for, cwd_for)
+    if outdated:
+        return False
     from .budget_gate import BUDGET_STOP_REASON, daily_gate
 
     if daily_gate(wanted) is not None:

@@ -40,7 +40,7 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -411,6 +411,9 @@ _CODEX_STATUS_TEXT = {
 NOT_AUTO_ANY_MORE = (
     "This chat is no longer in Plan first (auto), so this plan waits for you."
 )
+MODE_BEING_CHANGED = (  # #1916
+    "The permission mode was being changed just then, so this plan waits for you."
+)
 NEWER_MESSAGE_FIRST = "You sent a newer message, so this plan waits for you."
 LAST_MESSAGE_UNREAD = (
     "Codex finished this plan without reading your last message, so it waits for you."
@@ -579,11 +582,14 @@ _APPROVED: dict[str, PendingPlan] = {}
 # and then carry out whatever plan it wrote.
 _PLANNING: set[str] = set()
 # #1822: queued messages whose run is starting (pre-launch checks), as
-# ``(engine, conversation id, channel id)``; the id is "" for a ``/continue``.
-_STARTING: list[tuple[str, str, int | None]] = []
+# ``(engine, conversation id, channel id, topic)``; the id is "" for a
+# ``/continue``, which holds its own topic only.
+_STARTING: list[tuple[str, str, int | None, int | None]] = []
 # #1822: whether a message that arrived in the card's chat, or is queued for
 # its conversation, hasn't started yet (installed by the Telegram loop).
 _MESSAGE_WAITING: Callable[[PendingPlan], bool] | None = None
+# #1922: whether one has its place in the conversation's queue already.
+_QUEUED: Callable[[ResumeToken], bool] | None = None
 
 
 def _now() -> float:
@@ -663,14 +669,15 @@ def turn_started(conversation_id: str, *, hold: bool = False) -> list[str]:
     cards can't be approved any more (their ids are returned), and an approval
     whose run hasn't started doesn't stand. ``hold`` (#1299, an Antigravity
     plan turn): the open cards are only held, see :func:`plan_turn_ended`."""
-    from .paths import get_run_channel_id
+    from .paths import get_run_channel_id, get_run_thread_id
 
-    channel_id = get_run_channel_id()
+    channel_id, thread_id = get_run_channel_id(), get_run_thread_id()
     with _LOCK:
         _STARTING[:] = [
             s
             for s in _STARTING
-            if s[1] != conversation_id and (s[1] or s[2] != channel_id)
+            if s[1] != conversation_id
+            and (s[1] or not _same_topic(s[2:], channel_id, thread_id))
         ]
         _APPROVED.pop(conversation_id, None)
         for plan in _PENDING.values():
@@ -687,10 +694,13 @@ def turn_started(conversation_id: str, *, hold: bool = False) -> list[str]:
 
 
 @contextlib.contextmanager
-def run_starting(token: ResumeToken, channel_id: int | None) -> Iterator[None]:
+def run_starting(
+    token: ResumeToken, channel_id: int | None, thread_id: int | None = None
+) -> Iterator[None]:
     """#1822: hold the conversation's cards from here until the run's turn
     starts (:func:`turn_started`), or it ends without one (refused)."""
-    entry = (token.engine, "" if token.is_continue else token.value, channel_id)
+    conversation_id = "" if token.is_continue else token.value
+    entry = (token.engine, conversation_id, channel_id, thread_id)
     with _LOCK:
         _STARTING.append(entry)
     try:
@@ -700,19 +710,62 @@ def run_starting(token: ResumeToken, channel_id: int | None) -> Iterator[None]:
             _STARTING.remove(entry)
 
 
-def install_message_waiting(fn: Callable[[PendingPlan], bool] | None) -> None:
-    global _MESSAGE_WAITING
-    _MESSAGE_WAITING = fn
+def install_message_waiting(
+    fn: Callable[[PendingPlan], bool] | None,
+    queued: Callable[[ResumeToken], bool] | None = None,
+) -> None:
+    global _MESSAGE_WAITING, _QUEUED
+    _MESSAGE_WAITING, _QUEUED = fn, queued
+
+
+def _starting_locked(plan: PendingPlan) -> bool:
+    return any(
+        engine == plan.engine
+        and (
+            cid == plan.conversation_id
+            if cid
+            else _same_topic(where, plan.channel_id, plan.thread_id)
+        )
+        for engine, cid, *where in _STARTING
+    )
+
+
+def _same_topic(
+    where: Sequence[int | None], channel_id: int | None, thread_id: int | None
+) -> bool:
+    from ..live_sessions import topic_filter
+
+    if channel_id is None or where[0] != channel_id:
+        return where[0] == channel_id
+    in_topic = topic_filter(channel_id, thread_id)
+    return in_topic is None or in_topic(where[1])
+
+
+def answer_overtaken(plan: PendingPlan) -> bool:
+    """#1922: since this question's answer was tapped, a turn began or is
+    starting on the conversation, or a message was queued for it: the answer
+    would run behind it."""
+    from ..model import ResumeToken
+
+    token = ResumeToken(engine=plan.engine, value=plan.conversation_id)
+    with _LOCK:
+        return (
+            "outdated" in plan.extra
+            or _starting_locked(plan)
+            or (_QUEUED is not None and _QUEUED(token))
+        )
+
+
+def card_is_over(request_id: str, channel_id: int | None) -> bool:
+    """No tap on it can do anything any more."""
+    plan = peek(request_id, channel_id)
+    return plan is None or plan.status not in ("pending", "discuss", "claimed")
 
 
 def _on_hold_locked(plan: PendingPlan) -> bool:
     return (
         plan.conversation_id in _PLANNING
-        or any(
-            engine == plan.engine
-            and (cid == plan.conversation_id if cid else channel_id == plan.channel_id)
-            for engine, cid, channel_id in _STARTING
-        )
+        or _starting_locked(plan)
         or (_MESSAGE_WAITING is not None and _MESSAGE_WAITING(plan))
     )
 
@@ -725,7 +778,7 @@ def plan_turn_ended(conversation_id: str) -> None:
         _PLANNING.discard(conversation_id)
         for plan in _PENDING.values():
             if plan.conversation_id == conversation_id and plan.status == "superseded":
-                plan.extra.setdefault("retired", "closed")
+                plan.extra["moved_on"] = True
 
 
 def on_hold(plan: PendingPlan) -> bool:
@@ -816,6 +869,20 @@ def retire(
             shown = "outdated" if plan.status == "outdated" else decision
             out.append({"id": rid, "text": plan_card_text(plan, shown)})
     return out
+
+
+def dead_cards(conversations: Iterable[str | None]) -> list[str]:
+    """#1925: cards that can't be approved any more and still show their buttons.
+    A finished run hands its own out (:func:`retire`); a cancelled one doesn't."""
+    wanted = {*conversations} - {None, ""}
+    with _LOCK:
+        return [
+            plan.request_id
+            for plan in _PENDING.values()
+            if plan.conversation_id in wanted
+            and plan.status == "superseded"
+            and not plan.extra.get("retired")
+        ]
 
 
 def superseded_reason(plan: PendingPlan) -> str:
@@ -935,11 +1002,61 @@ def approval_stands(request_id: str) -> bool:
     return raw is not None and _digest(raw) == plan.digest
 
 
+def approved_by_itself(request_id: str | None) -> bool:
+    """plan-auto: nobody tapped Approve."""
+    with _LOCK:
+        plan = _PENDING.get(request_id or "")
+        return plan is not None and "auto" in plan.extra
+
+
+def note_message(chat_id: int, in_topic: Callable[[int | None], bool]) -> None:
+    """#1925: a message is in line. Whatever becomes of it (it may be refused:
+    a busy ``/continue``), a plan that approved itself waits for a person now."""
+    with _LOCK:
+        for plan in _APPROVED.values():
+            if plan.channel_id == chat_id and in_topic(plan.thread_id):
+                plan.extra["newer_message"] = True
+
+
+def _overtaken_locked(plan: PendingPlan) -> bool:
+    """#1925: a plan that approved itself, and a message sent since."""
+    return "auto" in plan.extra and (
+        "newer_message" in plan.extra
+        or (_MESSAGE_WAITING is not None and _MESSAGE_WAITING(plan))
+    )
+
+
+def overtaken(request_id: str) -> bool:
+    """#1925: asked as the approved run starts. Its own job, which
+    :func:`on_hold` would find, is no message."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        return plan is not None and _overtaken_locked(plan)
+
+
+def take_back(request_id: str) -> PendingPlan | None:
+    """#1925: the plan's card can be answered again; None if it isn't approved
+    any more."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is None or _APPROVED.get(plan.conversation_id) is not plan:
+            return None
+        _APPROVED.pop(plan.conversation_id)
+        plan.status = "pending"
+        plan.extra.pop("auto", None)
+        plan.extra.pop("newer_message", None)
+        return plan
+
+
 # #1881: the approved run reached its start, but the approval was gone.
 WITHDRAWN_BLOCK = "plan_withdrawn"
 WITHDRAWN_TEXT = (
     "⚠️ The plan wasn't carried out, and nothing was changed: its approval was "
     "withdrawn, or this chat is in a stricter mode now. Send a message to go on."
+)
+OVERTAKEN_TEXT = (  # #1925
+    "⚠️ The plan wasn't carried out, and nothing was changed: you sent a newer "
+    "message, which comes first."
 )
 
 
@@ -954,9 +1071,13 @@ def carry_out(request_id: str) -> bool:
         return False
     if "started" in plan.extra:
         return True
-    if not approval_stands(request_id) or (
-        "auto" in plan.extra
-        and plan_auto_overruled(plan.engine, approved=True) is not None
+    if (
+        not approval_stands(request_id)
+        or overtaken(request_id)
+        or (
+            "auto" in plan.extra
+            and plan_auto_overruled(plan.engine, approved=True) is not None
+        )
     ):
         return False
     plan.extra["started"] = True
@@ -1017,6 +1138,20 @@ def note_card_message(request_id: str, message_id: int) -> None:
         plan = _PENDING.get(request_id)
         if plan is not None:
             plan.extra["message_id"] = message_id
+
+
+def close_question(channel_id: Any, message_id: Any) -> str | None:
+    """#1922: the answer tapped on this card was cancelled before it ran.
+    Returns the card's text now."""
+    with _LOCK:
+        for plan in _PENDING.values():
+            if (plan.channel_id, plan.extra.get("message_id")) == (
+                channel_id,
+                message_id,
+            ):
+                plan.status, plan.extra["retired"] = "superseded", "closed"
+                return plan_card_text(plan, "closed")
+    return None
 
 
 def note_incomplete(request_id: str) -> str | None:
@@ -1125,9 +1260,10 @@ def install_enqueue(
     _ENQUEUE, _RESOLVE_CWD = fn, resolve_cwd
 
 
-async def enqueue_approved(request_id: str, *, reply_to: int) -> bool:
+async def enqueue_approved(request_id: str, *, reply_to: int) -> bool | None:
     """Queue an auto-approved plan's run in its chat, the same follow-up an
-    Approve tap queues. False when there is no plan or no scheduler."""
+    Approve tap queues. False when there is no plan or no scheduler. None: a
+    message sent since comes first (#1925), so take the approval back."""
     from ..model import ResumeToken
 
     with _LOCK:
@@ -1154,6 +1290,10 @@ async def enqueue_approved(request_id: str, *, reply_to: int) -> bool:
                 path="auto",
             )
             return False
+    if on_hold(plan) or overtaken(
+        request_id
+    ):  # no await from here to its place in the queue
+        return None
     await _ENQUEUE(
         plan.channel_id,
         reply_to,

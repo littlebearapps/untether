@@ -13,15 +13,18 @@ A settings command sent just before the message may still be on its way (#1265).
 The record names those commands, and what they change, and nothing else, still
 changes it.
 
+The run's start can take a while too (its card, memory, the engine's own checks),
+so the runner compares the mode once more right before it launches the engine
+(:func:`check_start`, #1915).
+
 Not covered: the default mode in ``untether.toml`` changed (hot reload) while a
-message waits with no mode set in its chat, and a mode changed in the instant
-between the last look at it and the engine's start.
+message waits with no mode set in its chat.
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
@@ -30,6 +33,9 @@ from typing import Any
 Modes = tuple[str | None, str | None]
 # Its settings file has never been read: the disk failed at the start.
 UNKNOWN = "?"
+# #1916: what ``plan_auto_overruled`` answers while a change of mode has reached
+# the bot and isn't through: it may be a stricter one.
+CHANGING = "changing"
 
 
 @dataclass(slots=True)
@@ -59,6 +65,13 @@ SOURCE: ContextVar[object | None] = ContextVar(
     "untether_settings_command", default=None
 )
 
+# #1922: the tap that is handled: the id of its own record, never a message's.
+TAP: ContextVar[int] = ContextVar("untether_answer_tap", default=0)
+
+# #1915: the runner this run launches with. A config reload replaces the
+# router's, whose own default mode may be another one.
+RUNNER: ContextVar[Any] = ContextVar("untether_launching_runner", default=None)
+
 # #1874: a chat's or topic's mode for an engine, if it is stricter than
 # plan-auto now (installed by the Telegram loop, which has the stores).
 _OVERRULES_PLAN_AUTO: Callable[[int, int | None, str], str | None] | None = None
@@ -67,14 +80,42 @@ _OVERRULES_PLAN_AUTO: Callable[[int, int | None, str], str | None] | None = None
 # stricter than the turn's.
 type _Stricter = Callable[[int, int | None, str, Any, int | None], str | None]
 _STRICTER_THAN_TURN: _Stricter | None = None
+# #1915: ``(chat, topic, engine, the options a run was prepared with)`` -> the
+# options and the line for its card if it has to start in a stricter mode.
+type _AtStart = Callable[[int, int | None, str, Any], Awaitable[tuple[Any, str] | None]]
+_AT_START: _AtStart | None = None
 
 
 def install_plan_auto_check(
     fn: Callable[[int, int | None, str], str | None] | None,
     than_turn: _Stricter | None = None,
+    at_start: _AtStart | None = None,
 ) -> None:
-    global _OVERRULES_PLAN_AUTO, _STRICTER_THAN_TURN
-    _OVERRULES_PLAN_AUTO, _STRICTER_THAN_TURN = fn, than_turn
+    global _OVERRULES_PLAN_AUTO, _STRICTER_THAN_TURN, _AT_START
+    _OVERRULES_PLAN_AUTO, _STRICTER_THAN_TURN, _AT_START = fn, than_turn, at_start
+
+
+class StricterMode(Exception):
+    """#1915: the engine wasn't launched, because the chat has a stricter mode
+    by now. Prepare the run again with ``options``."""
+
+    def __init__(self, options: Any, note: str) -> None:
+        super().__init__(note)
+        self.options, self.note = options, note
+
+
+async def check_start(engine: str) -> None:
+    """#1915: a runner asks this right before it launches the engine, with no
+    await in between, and lets :class:`StricterMode` through to the bridge."""
+    from .runners.run_options import get_run_options
+    from .utils.paths import get_run_channel_id, get_run_thread_id
+
+    chat_id = get_run_channel_id()
+    if _AT_START is None or chat_id is None:
+        return
+    change = await _AT_START(chat_id, get_run_thread_id(), engine, get_run_options())
+    if change is not None:
+        raise StricterMode(*change)
 
 
 def stricter_than_turn(
@@ -91,8 +132,8 @@ def stricter_than_turn(
 
 def plan_auto_overruled(engine: str, *, approved: bool = False) -> str | None:
     """#1874: asked by a plan-auto run right before its plan is approved by
-    itself: the stricter mode the chat or topic was switched to meanwhile, else
-    None. A trigger's own mode stands. ``approved``: asked by the run that
+    itself: the stricter mode the chat or topic was switched to meanwhile (or
+    ``CHANGING``: the run never waits here for the command), else None. A trigger's own mode stands. ``approved``: asked by the run that
     carries the plan out, whose own mode says nothing."""
     from .runners.run_options import get_run_options
     from .utils.paths import get_run_channel_id, get_run_thread_id
@@ -181,6 +222,23 @@ def mode_changed(
         else:
             continue
         record.modes[engine] = (topic, new) if thread_id is None else (new, whole)
+
+
+def adopt_tap(chat_id: int, message_id: int) -> None:
+    """#1922: the record of the tap being handled (``TAP``) becomes its card's,
+    in place of any older one. Call it once the tap has the card: one that is
+    refused must not change what an earlier one is held to."""
+    record = _RECORDS.pop((chat_id, TAP.get()), None)
+    if record is not None:
+        record.parts = {message_id}
+        _RECORDS[chat_id, message_id] = record
+        _RECORDS.move_to_end((chat_id, message_id))
+
+
+def hold_to(chat_id: int, message_id: int, engine: str, mode: str) -> None:
+    """#1922: the message was sent in *mode*, whatever its chat's was."""
+    if (record := _RECORDS.get((chat_id, message_id))) is not None:
+        record.modes[engine] = (None, mode)
 
 
 def waiting(chat_id: int, message_id: int) -> bool:

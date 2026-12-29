@@ -413,6 +413,9 @@ def test_1886_claude_card_says_what_an_empty_write_does(
 
     emptied = card("Write", old, content="")
     assert str(old) in emptied and "Empties this file" in emptied
+    assert "Empties this file" in card("Write", old, content="\n")  # #1932
+    blank = card("Write", tmp_path / "new.txt", content="\n")
+    assert "Creates this file, with only blank lines." in blank
     created = card("Write", tmp_path / "new.txt", content="")
     assert "new.txt" in created and "Creates this file, empty." in created
     nothing = card("Edit", old, old_string="", new_string="")
@@ -421,6 +424,42 @@ def test_1886_claude_card_says_what_an_empty_write_does(
     # The card of a request that got none in its turn.
     rescued = _rescue_input_details("Write", {"file_path": str(old), "content": ""})
     assert "Empties this file" in rescued
+
+
+def test_1932_a_cut_change_warns_with_diff_preview_off_too() -> None:
+    from untether.interactive.preview import format_input_preview
+
+    def shown(tool: str, **text: str) -> str:
+        return format_input_preview(tool, {"file_path": "a.txt", **text})
+
+    warning = "characters aren't shown — Deny unless you know what it writes"
+    long = shown("Write", content="x" * 1000)
+    assert "more characters not shown)\n⚠️ long change: 4" in long
+    assert long.endswith(warning)
+    assert warning in shown("Edit", old_string="a" * 700, new_string="b")
+    assert "⚠️" not in shown("Write", content="x")
+    assert "long change" not in shown("WebFetch", prompt="x" * 1000)
+
+
+@pytest.mark.parametrize(
+    ("diff", "empties"),
+    [
+        ("@@ -1,2 +0,0 @@\n-old 1\n-old 2\n", True),
+        ("@@ -1 +0,0 @@\n-old\n\\ No newline at end of file\n", True),
+        ("@@ -1,2 +1 @@\n-old 1\n-old 2\n+\n", True),  # a blank line is left
+        ("@@ -1,2 +1 @@\n-old 1\n-old 2\n+new\n", False),
+        ("@@ -1,2 +1 @@\n-old 1\n old 2\n", False),
+        ("@@ -1,3 +1,2 @@\n-old 1\n+\n \n", False),  # blank context
+        ("@@ -1,2 +1 @@\n-old 1\n x\n@@ -9,2 +8 @@\n-old 9\n x\n", False),
+        ("@@ -5,2 +4,0 @@\n-old 5\n-old 6\n", False),  # no context: not line 1
+        ("@@ -1 +0,0 @@\n-\n", False),  # it was blank already
+        ("", False),
+    ],
+)
+def test_1932_a_diff_that_leaves_nothing(diff: str, empties: bool) -> None:
+    from untether.interactive.preview import diff_empties_file
+
+    assert diff_empties_file(diff) is empties
 
 
 def test_1886_a_cut_change_says_so_like_a_cut_command() -> None:

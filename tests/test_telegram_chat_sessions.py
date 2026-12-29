@@ -198,6 +198,50 @@ async def test_1864_agy_starts_afresh_once_after_the_update(
     assert set(entry["sessions"]) == {"antigravity@mine", "antigravity@other@dev"}
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("topic", [False, True])
+async def test_1935_two_projects_starting_at_once_are_told_once(
+    tmp_path: Path, topic: bool
+) -> None:
+    """Both asked before either had saved its session over the old entry."""
+    from untether.telegram.loop import ResumeResolver
+
+    config = tmp_path / "untether.toml"
+    path = (resolve_state_path if topic else resolve_sessions_path)(config)
+    make: Any = TopicStateStore if topic else ChatSessionStore
+    store = make(path)
+    keys = [(123, 77), (123, 78)] if topic else [(123, None), (124, None)]
+    for key in keys:
+        await store.set_session_resume(
+            *key, ResumeToken(engine="antigravity", value="s0"), context=HERE
+        )
+    state = json.loads(path.read_text())
+    for entry in state["threads" if topic else "chats"].values():
+        entry["sessions"] = {"antigravity": {"resume": "old"}}
+    path.write_text(json.dumps(state))
+    store = make(path)  # a restart: nothing read before
+
+    async with anyio.create_task_group() as tg:
+        resolver = ResumeResolver(
+            cfg=make_cfg(FakeTransport()),
+            task_group=tg,
+            running_tasks={},
+            enqueue_resume=None,  # type: ignore[arg-type]
+            topic_store=store if topic else None,
+            chat_session_store=None if topic else store,
+        )
+        notes = []
+        for key, context in [(k, c) for k in keys for c in (HERE, ELSEWHERE)]:
+            note = await resolver.new_session_note(
+                chat_session_key=None if topic else key,
+                topic_key=key if topic else None,
+                engine_for_session="antigravity",
+                context=context,
+            )
+            notes.append(bool(note and note.startswith(UPDATED)))
+    assert notes == [True, False, True, False]  # once in each chat (or topic)
+
+
 class _SessionPerRun(ScriptRunner):
     async def run(self, prompt, resume):
         self._resume_value = f"s{len(self.calls) + 1}"
@@ -344,3 +388,20 @@ async def test_1843_a_refused_line_does_not_forget_the_other_projects_session(
     (card,) = [text for text in sent if "belongs to another project" in text]
     assert "cleared" not in card and "starts a new session" not in card
     assert [r.value if r else None for _, r in runner.calls] == [None, "s1", "s1"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", BOUND)
+@pytest.mark.parametrize("topic", [False, True])
+async def test_1935_the_project_used_last_is_the_one_to_switch_back_to(
+    tmp_path: Path, engine: str, topic: bool
+) -> None:
+    """A message into a project's warm process saves no session."""
+    path = tmp_path / "state.json"
+    store = TopicStateStore(path) if topic else ChatSessionStore(path)
+    for n, place in enumerate((HERE, ELSEWHERE)):
+        token = ResumeToken(engine=engine, value=f"s{n}")
+        await store.set_session_resume(1, 7, token, context=place)
+    await store.get_session_resume(1, 7, engine, context=HERE)  # that message
+    third = RunContext(project="third")
+    assert await store.session_kept_elsewhere(1, 7, engine, third) == HERE

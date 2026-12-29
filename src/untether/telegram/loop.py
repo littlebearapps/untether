@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import re
 import shlex
+import sys
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -35,7 +37,7 @@ from ..directives import (
     strip_context_lines,
 )
 from ..ids import RESERVED_CHAT_COMMANDS, RESERVED_COMMAND_IDS
-from ..interactive.questions import note_answer_tap
+from ..interactive.questions import note_answer_tap, tap_holding
 from ..live_sessions import (
     live_backend,
     note_thread_scoped_chat,
@@ -53,6 +55,7 @@ from ..runners.run_options import (
     claude_tap_waits_for,
     held_mode,
     overrules_plan_auto,
+    real_permission_mode,
     stricter_than,
 )
 from ..scheduler import FreshStart, ThreadJob, ThreadScheduler
@@ -179,6 +182,7 @@ _OTHER_QUESTION_TEXT = (
     "The open one is: {}\nSend your answer to that."
 )
 _NEW_QUESTION_TEXT = "That's a new question: check it, then send your answer again."
+_TAPPED_TEXT = "The answer you just tapped counts, so this message wasn't sent."
 
 
 def _format_answered_echo(
@@ -369,6 +373,29 @@ def _hold_to_arrival_mode(
     wanted = replace(base, permission_mode=mode)
     # As the resolver gives it with nothing set: a live session compares them.
     return None if wanted == EngineRunOptions() else wanted
+
+
+def is_plan_answer(context: RunContext | None) -> bool:
+    """#1922: the answer to a question that an approved plan's run asked: only
+    it has a mode of its own with neither a trigger nor a plan to carry out."""
+    return (
+        context is not None
+        and context.permission_mode is not None
+        and context.trigger_source is None
+        and context.approved_plan is None
+    )
+
+
+def _unless_mode_changing(
+    chat_id: int, options: EngineRunOptions | None
+) -> EngineRunOptions | None:
+    """#1915: for a message on its way into a running process. While the chat's
+    mode is being changed they match none, so the message gets a run of its own,
+    which waits for the change (``mode_at_start``)."""
+    if not settings_barrier.mode_changing(chat_id):
+        return options
+    base = options if options is not None else EngineRunOptions()
+    return replace(base, permission_mode=arrival_mode.UNKNOWN)
 
 
 def _mode_name(engine: EngineId, mode: str | None) -> str:
@@ -1876,12 +1903,15 @@ def _apply_command_barrier(
 
 @dataclass(slots=True, eq=False)
 class _InLine:
-    """A message in a chat's voice line (#1285): transcribing, or behind one."""
+    """A message in a chat's voice line (#1285): transcribing, or behind one.
+    #1914: or an upload (an album: its first caption) that isn't saved yet."""
 
     msg: TelegramIncomingMessage
     scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
     # Past the wait for a ``/listen``: a later stage drops or runs it.
     routing: bool = False
+    # #1914: its files are being saved.
+    upload: bool = False
 
 
 def _dropped_prompt_notice(pending: _PendingPrompt, *, command: str) -> str:
@@ -2175,6 +2205,9 @@ class ResumeResolver:
         self._enqueue_resume = enqueue_resume
         self._topic_store = topic_store
         self._chat_session_store = chat_session_store
+        # #1935: chats (or topics) told about the update; two projects can
+        # start before either has saved its session.
+        self._told_update: set[tuple[int, int | None]] = set()
 
     async def resolve(
         self,
@@ -2293,8 +2326,11 @@ class ResumeResolver:
             there = await self._chat_session_store.session_kept_elsewhere(
                 *chat_session_key, engine_for_session, context
             )
-        if there is None:
+        told = topic_key or chat_session_key
+        if there is None or (there is BEFORE_SLOTS and told in self._told_update):
             return None
+        if there is BEFORE_SLOTS and told is not None:
+            self._told_update.add(told)
         logger.info(
             "session.kept_elsewhere",
             engine=engine_for_session,
@@ -2338,9 +2374,14 @@ class MediaGroupBuffer:
         settled_in_line: Callable[
             [TelegramIncomingMessage], Awaitable[tuple[bool, Any]]
         ],
+        track_upload: Callable[
+            [TelegramIncomingMessage, Callable[[], None]],
+            tuple[anyio.CancelScope, Callable[[], None]],
+        ],
     ) -> None:
         self._task_group = task_group
         self._settled_in_line = settled_in_line
+        self._track_upload = track_upload
         self._debounce_s = debounce_s
         self._sleep = sleep
         self._cfg = cfg
@@ -2389,6 +2430,11 @@ class MediaGroupBuffer:
                 state.placed()
                 dropped.append(state)
 
+    def drop_late_parts(self, msg: TelegramIncomingMessage) -> None:
+        """#1914: *msg*'s album was dropped while it was being downloaded."""
+        if msg.media_group_id is not None:
+            self._dropped.append((msg.chat_id, msg.media_group_id))
+
     async def dropped_by(self, msg: TelegramIncomingMessage) -> bool:
         """Whether *msg* dropped an album that was meant for the bot."""
         dropped = self._stopped_by.pop((msg.chat_id, msg.message_id), [])
@@ -2425,7 +2471,7 @@ class MediaGroupBuffer:
         self, key: tuple[int, str], placed: Callable[[], None]
     ) -> None:
         async def run_prompt(*args: Any) -> None:
-            placed()  # it joins the line now: the run may last for hours
+            joined()  # the line, now: the run may last for hours
             await self._run_prompt_from_upload(*args)
 
         while True:
@@ -2454,6 +2500,7 @@ class MediaGroupBuffer:
             if not meant:
                 return
             arrival_mode.join(key[0], [msg.message_id for msg in messages])
+            captioned = [m for m in messages if m.text.strip()] or messages
             if state.dropped_by is not None:
                 logger.info(
                     "media_group.dropped",
@@ -2462,21 +2509,23 @@ class MediaGroupBuffer:
                     command=state.dropped_by,
                     message_count=len(messages),
                 )
-                captioned = [m for m in messages if m.text.strip()] or messages
                 await make_reply(self._cfg, captioned[0])(
                     text=dropped_notice(1, command=state.dropped_by)
                 )
                 return
+            scope, joined = self._track_upload(captioned[0], placed)
+            arrival_order.UPLOADED.set(joined)
             try:
-                await handle_media_group(
-                    self._cfg,
-                    messages,
-                    self._topic_store,
-                    run_prompt,
-                    self._resolve_prompt_message,
-                    chat_prefs=self._chat_prefs,
-                    settled_in_line=self._settled_in_line,
-                )
+                with scope:
+                    await handle_media_group(
+                        self._cfg,
+                        messages,
+                        self._topic_store,
+                        run_prompt,
+                        self._resolve_prompt_message,
+                        chat_prefs=self._chat_prefs,
+                        settled_in_line=self._settled_in_line,
+                    )
                 logger.debug(
                     "media_group.flush.ok",
                     chat_id=key[0],
@@ -2499,6 +2548,8 @@ class MediaGroupBuffer:
                     )
                 except Exception:  # noqa: BLE001
                     logger.debug("media_group.flush.notify_failed")
+            finally:
+                joined()
             return
 
 
@@ -3546,6 +3597,8 @@ async def run_main_loop(
             ) -> str | None:
                 """#1874: the mode the chat (or topic) is in now, if a plan may
                 no longer be approved by itself in it."""
+                if settings_barrier.mode_changing(chat_id):
+                    return arrival_mode.CHANGING  # #1916
                 return overrules_plan_auto(
                     engine,
                     mode_now(chat_id, thread_id, engine),
@@ -3573,8 +3626,102 @@ async def run_main_loop(
                         return _mode_name(engine, mode)
                 return None
 
+            def own_mode_stands(
+                context: RunContext | None,
+                chat_id: int,
+                thread_id: int | None,
+                engine: EngineId,
+            ) -> RunContext | None:
+                """#1922: the answer to a question of an approved plan's run
+                loses that run's mode once the chat is switched to a stricter
+                one. A trigger's mode and an approved plan's own run keep theirs."""
+                if context is None or not is_plan_answer(context):
+                    return context
+                own = EngineRunOptions(
+                    permission_mode=context.permission_mode,
+                    trigger_permission_mode=context.permission_mode,
+                )
+                if stricter_than_turn(chat_id, thread_id, engine, own, None) is None:
+                    return context
+                return replace(context, permission_mode=None)
+
+            async def mode_at_start(
+                chat_id: int,
+                thread_id: int | None,
+                engine: EngineId,
+                options: EngineRunOptions | None,
+            ) -> tuple[EngineRunOptions, str] | None:
+                """#1915: see ``arrival_mode.check_start``. As for a message that
+                waited (#1869): the stricter of the two modes, or plan mode."""
+                known = PERMISSION_MODE_ALLOWS.get(engine)
+                if known is None:
+                    return None
+                was = options.permission_mode if options is not None else None
+                own = options is not None and options.trigger_permission_mode
+                run = get_run_context()
+                answer = own and is_plan_answer(run)  # #1922
+                if own and not (
+                    answer
+                    or antigravity_plan.approved_by_itself(
+                        run.approved_plan if run is not None else None
+                    )
+                ):
+                    return None  # a trigger's, or a plan's that a person approved
+                runner = arrival_mode.RUNNER.get()
+                if runner is None:
+                    runner = _engine_runner(cfg.runtime, engine)
+                strictest = next(mode for mode, allows in known.items() if not allows)
+                real = real_permission_mode(engine, was, runner)
+                if real == strictest:
+                    return None
+                settled = await settings_barrier.mode_settled(chat_id)
+                if own and not answer:
+                    return None  # ``carry_out`` looks at the chat's mode next
+                if (
+                    answer
+                    and settled
+                    and own_mode_stands(run, chat_id, thread_id, engine) is run
+                ):
+                    return None
+                if real == "bypassPermissions" and (
+                    (options and options.unattended_trigger) or ""
+                ).startswith(WEBHOOK_TRIGGER_PREFIX):
+                    was = "default"  # #1142: what it runs as
+                mode = (
+                    held_mode(
+                        engine,
+                        # It was tapped in plan mode (``_answer_context``).
+                        "plan" if answer else was,
+                        mode_now(chat_id, thread_id, engine),
+                        runner,
+                    )
+                    if settled
+                    else strictest
+                )
+                if real_permission_mode(engine, mode, runner) == real_permission_mode(
+                    engine, was, runner
+                ):
+                    return None
+                logger.info(
+                    "run.stricter_mode",
+                    chat_id=chat_id,
+                    engine=engine,
+                    was=was,
+                    mode=mode,
+                    settled=settled,
+                )
+                return (
+                    replace(
+                        options or EngineRunOptions(),
+                        permission_mode=mode,
+                        trigger_permission_mode=None,
+                    ),
+                    f"Runs in {_mode_name(engine, mode)}: the permission mode was"
+                    " changed while it waited",
+                )
+
             arrival_mode.install_plan_auto_check(
-                stricter_than_plan_auto, stricter_than_turn
+                stricter_than_plan_auto, stricter_than_turn, mode_at_start
             )
 
             async def run_job(
@@ -3594,8 +3741,10 @@ async def run_main_loop(
                 superseded: Callable[[], bool] | None = None,
                 on_spawn: Callable[[bool], None] | None = None,
                 save_topic: bool = True,
+                stopped: Callable[[], bool] | None = None,
             ) -> None:
-                """``on_spawn`` (#1568): see ``handle_message``."""
+                """``on_spawn`` (#1568): see ``handle_message``. ``stopped``
+                (#1929): what the run belongs to is over; that was said."""
                 # #1717: ``superseded`` — a /new has reached this chat/thread
                 # since the message arrived (default: since now).
                 if superseded is None:
@@ -3604,11 +3753,18 @@ async def run_main_loop(
 
                 async def may_start() -> bool:
                     nonlocal started
+                    plan_id = context.approved_plan if context else None
+                    if not started and antigravity_plan.approved_by_itself(plan_id):
+                        await settings_barrier.mode_settled(chat_id)  # #1916
+                    if stopped is not None and stopped():
+                        return False
                     if not superseded():
-                        plan_id = context.approved_plan if context else None
                         if plan_id and not started:
                             from ..utils.antigravity_plan import approval_stands, peek
-                            from .commands.antigravity_plan import refuse_outdated
+                            from .commands.antigravity_plan import (
+                                hold_for_message,
+                                refuse_outdated,
+                            )
 
                             plan = peek(plan_id, chat_id)
                             if plan is not None and "cancelled" in plan.extra:
@@ -3631,6 +3787,9 @@ async def run_main_loop(
                                     thread_id=thread_id,
                                     stricter=stricter and stands,
                                 )
+                                return False
+                            if antigravity_plan.overtaken(plan_id):  # #1925
+                                await hold_for_message(cfg.exec_cfg.transport, plan_id)
                                 return False
                         started = True
                         return True
@@ -3685,6 +3844,9 @@ async def run_main_loop(
                     engine_for_overrides,
                     chat_prefs=state.chat_prefs,
                     topic_store=state.topic_store,
+                )
+                context = own_mode_stands(
+                    context, chat_id, thread_id, engine_for_overrides
                 )
                 run_options = _hold_to_arrival_mode(
                     run_options,
@@ -3837,7 +3999,11 @@ async def run_main_loop(
             async def start_thread_job(job: ThreadJob) -> None:
                 from ..utils.antigravity_plan import run_starting
 
-                with run_starting(job.resume_token, cast(int, job.chat_id)):
+                with run_starting(
+                    job.resume_token,
+                    cast(int, job.chat_id),
+                    cast(int | None, job.thread_id),
+                ):
                     await run_job(
                         cast(int, job.chat_id),
                         cast(int, job.user_msg_id),
@@ -3854,7 +4020,7 @@ async def run_main_loop(
                         save_topic=job.save_topic,
                     )
 
-            from ..live_followup import inject_live_followup
+            from ..live_followup import close_outdated_session, inject_live_followup
 
             async def _job_run_options(job: ThreadJob) -> object:
                 # Same resolution as run_job (#776): a live process only
@@ -3876,16 +4042,25 @@ async def run_main_loop(
                     chat_prefs=state.chat_prefs,
                     topic_store=state.topic_store,
                 )
+                context = own_mode_stands(
+                    job.context,
+                    job_chat_id,
+                    cast(int | None, job.thread_id),
+                    job.resume_token.engine,
+                )
                 options = _hold_to_arrival_mode(
                     options,
                     chat_id=job_chat_id,
                     user_msg_id=cast(int, job.user_msg_id),
                     engine=job.resume_token.engine,
-                    context=job.context,
+                    context=context,
                     runtime=cfg.runtime,
                 )
-                return _apply_trigger_overrides(
-                    options, job.context, engine=job.resume_token.engine, log=False
+                return _unless_mode_changing(
+                    job_chat_id,
+                    _apply_trigger_overrides(
+                        options, context, engine=job.resume_token.engine, log=False
+                    ),
                 )
 
             async def _job_run_cwd(job: ThreadJob) -> Path | None:
@@ -3941,11 +4116,15 @@ async def run_main_loop(
                     or any(
                         job.resume_token.is_continue
                         and job.resume_token.engine == plan.engine
-                        for job in scheduler.queued_for_chat(chat_id)
+                        for job in scheduler.queued_for_chat(
+                            chat_id, thread_filter=in_topic
+                        )
                     )
                 )
 
-            antigravity_plan.install_message_waiting(message_waiting)
+            antigravity_plan.install_message_waiting(
+                message_waiting, scheduler.has_unstarted
+            )
 
             # --- /at one-shot delayed runs (#288) ---
             from . import at_scheduler
@@ -3980,6 +4159,20 @@ async def run_main_loop(
                         return True
                 return False
 
+            async def _loop_context(
+                chat_id: int, thread_id: int | None
+            ) -> RunContext | None:
+                """#1909: where a plain message there would run."""
+                _, ambient_context = await resolve_ambient_context(
+                    chat_id, callback_topic_key(chat_id, thread_id)
+                )
+                return cfg.runtime.resolve_message(
+                    text="",
+                    reply_text=None,
+                    ambient_context=ambient_context,
+                    chat_id=chat_id,
+                ).context
+
             trigger_manager: TriggerManager | None = None
             loop_scheduler.install(
                 tg,
@@ -3991,6 +4184,7 @@ async def run_main_loop(
                 default_timezone=lambda: trigger_manager.default_timezone
                 if trigger_manager
                 else None,
+                resolve_context=_loop_context,
             )
 
             # #1219: a readable config holding a secret, or a readable backup.
@@ -4409,6 +4603,15 @@ async def run_main_loop(
                     topic_key=topic_key,
                 )
                 engine_override = engine_resolution.engine
+                tg.start_soon(
+                    stop_outdated_work,
+                    msg,
+                    resolved,
+                    engine_override,
+                    topic_key,
+                    chat_session_key,
+                    reply_id,
+                )
                 if steerable and await _try_steer(
                     msg=msg,
                     prompt_text=append_reply_context(
@@ -4637,6 +4840,48 @@ async def run_main_loop(
                 )
                 arrival_order.done(ticket)
 
+            async def stop_outdated_work(
+                msg: TelegramIncomingMessage,
+                resolved: ResolvedMessage,
+                engine: EngineId,
+                topic_key: tuple[int, int] | None,
+                chat_session_key: tuple[int, int | None] | None,
+                reply_id: int | None,
+            ) -> None:
+                """#1918: beside the prompt's own way to the queue, which can
+                wait for its Telegram messages."""
+                context, token = resolved.context, resolved.resume_token
+                if token is None and reply_id is not None:
+                    ref = MessageRef(channel_id=msg.chat_id, message_id=reply_id)
+                    if (running := state.running_tasks.get(ref)) is not None:
+                        if running.resume is None:
+                            return  # still starting: nothing old in it
+                        token, context = running.resume, running.context
+                if token is None:
+                    token = await resume_resolver.stored_token(
+                        chat_session_key=chat_session_key,
+                        topic_key=topic_key,
+                        engine_for_session=engine,
+                        context=context,
+                    )
+                # One already in line runs first, under what it was sent with.
+                if token is None or scheduler.has_unstarted(token):
+                    return
+                job = ThreadJob(
+                    chat_id=msg.chat_id,
+                    user_msg_id=msg.message_id,
+                    text="",
+                    resume_token=token,
+                    context=attended_context(context),
+                    thread_id=msg.thread_id,
+                )
+                try:
+                    await close_outdated_session(
+                        job, options_for=_job_run_options, cwd_for=_job_run_cwd
+                    )
+                except Exception:  # noqa: BLE001 — the queue closes it later
+                    logger.warning("prompt.stop_outdated_failed", exc_info=True)
+
             async def _try_steer(
                 *,
                 msg: TelegramIncomingMessage,
@@ -4686,8 +4931,11 @@ async def run_main_loop(
                         context=resolved.context,
                         runtime=cfg.runtime,
                     )
-                    return _apply_trigger_overrides(
-                        options, resolved.context, engine=target.engine, log=False
+                    return _unless_mode_changing(
+                        msg.chat_id,
+                        _apply_trigger_overrides(
+                            options, resolved.context, engine=target.engine, log=False
+                        ),
                     )
 
                 async def run_cwd_for() -> Path | None:
@@ -5000,6 +5248,23 @@ async def run_main_loop(
             # in a worker thread), so a finite poller waits for them as it
             # does for voice notes, not on a checkpoint count.
             uploads_in_flight: set[anyio.Event] = set()
+            in_line: list[_InLine] = []
+
+            def track_upload(
+                msg: TelegramIncomingMessage, placed: Callable[[], None]
+            ) -> tuple[anyio.CancelScope, Callable[[], None]]:
+                """#1914: ``/cancel`` and ``/new`` stop the upload through the
+                scope, until the returned function is called: it has its place
+                in the arrival line, its files are saved, or it is over."""
+                upload = _InLine(msg, upload=True)
+                in_line.append(upload)
+
+                def joined() -> None:
+                    placed()
+                    if upload in in_line:
+                        in_line.remove(upload)
+
+                return upload.scope, joined
 
             def start_upload(
                 msg: TelegramIncomingMessage,
@@ -5012,18 +5277,23 @@ async def run_main_loop(
                 # Registered before the task starts, so the wait can't miss it.
                 done = anyio.Event()
                 uploads_in_flight.add(done)
-                placed = arrival_order.arrive(msg.chat_id, msg.thread_id)  # #1822
+                scope, placed = track_upload(
+                    msg,
+                    arrival_order.arrive(msg.chat_id, msg.thread_id),  # #1822
+                )
                 if handler is handle_prompt_upload:
                     args = (*args, placed)
 
                 async def _run() -> None:
+                    arrival_order.UPLOADED.set(placed)
                     try:
-                        context = ambient_context
-                        if settings_pending:
-                            dropped, context = await settled_in_line(msg)
-                            if dropped:
-                                return
-                        await handler(*args, context, state.topic_store)
+                        with scope:
+                            context = ambient_context
+                            if settings_pending:
+                                dropped, context = await settled_in_line(msg)
+                                if dropped:
+                                    return
+                            await handler(*args, context, state.topic_store)
                     except Exception as exc:  # noqa: BLE001
                         # #1578: one upload must never cancel the main task
                         # group (and with it every run in every chat).
@@ -5086,6 +5356,7 @@ async def run_main_loop(
                 run_prompt_from_upload=run_prompt_from_upload,
                 resolve_prompt_message=resolve_prompt_message,
                 settled_in_line=lambda msg: settled_in_line(msg),
+                track_upload=track_upload,
             )
 
             async def resolve_ambient_context(
@@ -5392,6 +5663,21 @@ async def run_main_loop(
                         ),
                     )
                     return
+                if (
+                    command_id == "file"
+                    and msg.document is not None
+                    and cfg.files.enabled
+                ):
+                    start_upload(
+                        msg,
+                        ambient_context,
+                        settings_pending,
+                        handle_file_command,
+                        cfg,
+                        msg,
+                        args_text,
+                    )
+                    return
                 if command_id is not None and _dispatch_builtin_command(
                     ctx=TelegramCommandContext(
                         cfg=cfg,
@@ -5557,6 +5843,7 @@ async def run_main_loop(
                                 msg.message_id,
                                 wait=True,
                                 command=command_id,
+                                args=args_text,
                             )
                             if command_id in settings_barrier.SETTINGS_COMMANDS
                             else tg
@@ -5784,6 +6071,9 @@ async def run_main_loop(
                                 asks=asked_by(ask_req_id),
                             )
                             return
+                        if flow is not None and tap_holding(flow):  # #1922
+                            say(_TAPPED_TEXT, asks=asked_by(ask_req_id))
+                            return
                         # A reply to the question's own message has read it,
                         # unless that message only just moved on to it.
                         read = (
@@ -5839,10 +6129,19 @@ async def run_main_loop(
                                     landed = await settings_barrier.wait_before(
                                         chat_id, msg.message_id, waiter="answer"
                                     )
-                                    refusal = settings_refusal(landed) or mode_refusal(
-                                        flow.request_id,
-                                        chat_id=chat_id,
-                                        message_id=msg.message_id,
+                                    refusal = (
+                                        settings_refusal(landed)
+                                        or answer_refusal(  # #1133: as it is now
+                                            cfg,
+                                            flow.request_id,
+                                            chat_id=msg.chat_id,
+                                            sender_id=msg.sender_id,
+                                        )
+                                        or mode_refusal(
+                                            flow.request_id,
+                                            chat_id=chat_id,
+                                            message_id=msg.message_id,
+                                        )
                                     )
                                     if refusal is not None:
                                         say(refusal)
@@ -5852,6 +6151,9 @@ async def run_main_loop(
                                     ) or request_stopping(flow.request_id):
                                         # Gone, or its run was cancelled meanwhile.
                                         say(ANSWERS_NOT_SENT, asks=asked_here)
+                                        return
+                                    if tap_holding(flow):  # #1922
+                                        say(_TAPPED_TEXT, asks=asked_here)
                                         return
                                     if flow.current_index != asked:
                                         # An earlier message answered it.
@@ -5974,6 +6276,7 @@ async def run_main_loop(
                     compact_command=not is_voice_transcribed
                     and _is_compact_command(text, state.reserved_commands),
                 )
+                arrival_order.note_message(chat_id, msg.thread_id)  # #1925
                 if reply_id is not None and state.running_tasks.get(
                     MessageRef(channel_id=chat_id, message_id=reply_id)
                 ):
@@ -6023,13 +6326,37 @@ async def run_main_loop(
             # update loop. Later messages in the same chat/topic queue behind
             # it so they keep their order; other chats and button taps don't.
             voice_tails: dict[tuple[int, int | None], anyio.Event] = {}
-            in_line: list[_InLine] = []
+            tap_ids = itertools.count(-1, -1)  # no message has one of these
+
+            async def dispatch_tap(
+                cfg: TelegramBridgeConfig,
+                tap: TelegramCallbackQuery,
+                *args: Any,
+                tap_id: int | None,
+                **kwargs: Any,
+            ) -> None:
+                if tap_id is None:
+                    await dispatch_callback(cfg, tap, *args, **kwargs)
+                    return
+                arrival_mode.TAP.set(tap_id)
+                thread_id = args[2]
+                answer = arrival_order.take_answer(
+                    tap.chat_id,
+                    thread_id,
+                    tap.message_id,
+                    scheduler.reset_guard(tap.chat_id, thread_id),
+                )
+                try:
+                    await dispatch_callback(cfg, tap, *args, **kwargs)
+                finally:  # a refused tap leaves nothing
+                    arrival_order.done(answer)
+                    arrival_mode.started(tap.chat_id, tap_id)
 
             async def drop_in_line(msg: TelegramIncomingMessage, command: str) -> bool:
                 """#1894: ``/cancel`` or ``/new`` (*msg*) doesn't wait for its
                 sender's voice notes: they go, with the prompts and files behind
-                them. Commands stay, and so does what others sent. Whether one
-                was meant for the bot."""
+                them, and #1914 the uploads being saved. Commands stay, and so
+                does what others sent. Whether one was meant for the bot."""
                 in_topic = thread_filter_for(msg)
                 dropped = [
                     waiting
@@ -6039,17 +6366,21 @@ async def run_main_loop(
                     and (in_topic is None or in_topic(waiting.msg.thread_id))
                     and not waiting.scope.cancel_called
                     and (
-                        waiting.msg.voice is not None
+                        waiting.upload
+                        or waiting.msg.voice is not None
                         or (not waiting.routing and is_prompt(waiting.msg))
                     )
                 ]
                 for waiting in dropped:
                     waiting.scope.cancel()
+                    if waiting.upload:
+                        media_group_buffer.drop_late_parts(waiting.msg)
                 meant = [
                     w.msg
                     for w in dropped
                     # A /listen on its way: most likely the one that lets it in.
-                    if settings_barrier.pending_before(
+                    if w.upload
+                    or settings_barrier.pending_before(
                         w.msg.chat_id, w.msg.message_id, listen=True
                     )
                     or await media_group_buffer.meant([w.msg])
@@ -6069,6 +6400,7 @@ async def run_main_loop(
                 command_id, args_text = parse_slash_command(msg.text)
                 return (
                     command_id is None
+                    or msg.document is not None  # ``/file put``
                     or command_id in ("continue", "at")
                     or split_followup_command(command_id, args_text) is not None
                     or _is_prompt_directive(command_id, state.reserved_commands)
@@ -6078,23 +6410,31 @@ async def run_main_loop(
                     | state.reserved_chat_commands
                 )
 
+            def announce_settings(
+                msg: TelegramIncomingUpdate,
+            ) -> Callable[[], None] | None:
+                """#1869, #1916: a settings command is known from here on, although
+                routing it takes a moment. Call the result once it is routed. A
+                tap is registered at once."""
+                if not isinstance(msg, TelegramIncomingMessage):
+                    return None
+                command_id, args_text = parse_slash_command(msg.text)
+                if (
+                    command_id not in settings_barrier.SETTINGS_COMMANDS
+                    or split_followup_command(command_id, args_text) is not None
+                ):
+                    return None
+                return settings_barrier.announce(
+                    msg.chat_id, msg.message_id, command_id, args_text
+                )
+
             def route_in_line(msg: TelegramIncomingMessage) -> None:
                 scope = (msg.chat_id, msg.thread_id)
                 prev = voice_tails.get(scope)
                 done = anyio.Event()
                 voice_tails[scope] = done
                 placed = arrival_order.arrive(*scope)  # #1822
-                command_id, args_text = parse_slash_command(msg.text)
-                routed: Callable[[], None] | None = None
-                if (
-                    command_id in settings_barrier.SETTINGS_COMMANDS
-                    and split_followup_command(command_id, args_text) is None
-                ):
-                    # #1869: the messages after it must know of it already.
-                    routed = settings_barrier.announce(
-                        msg.chat_id, msg.message_id, command_id
-                    )
-
+                routed = announce_settings(msg)
                 waiting = _InLine(msg)
                 in_line.append(waiting)
 
@@ -6116,11 +6456,17 @@ async def run_main_loop(
 
                 tg.start_soon(run)
 
-            def note_arrival_mode(msg: TelegramIncomingMessage) -> None:
+            def note_arrival_mode(
+                chat_id: int,
+                message_id: int,
+                topic_key: tuple[int, int] | None,
+                *,
+                before: int,
+            ) -> None:
                 """#1869: the modes this message is sent in, in the order of the
-                updates. From memory, so a slow disk never holds the loop."""
-                topic_key = resolve_topic_key(msg)
-                now = partial(modes_now, msg.chat_id, topic_key)
+                updates. From memory, so a slow disk never holds the loop.
+                ``before``: settings commands older than this message id count."""
+                now = partial(modes_now, chat_id, topic_key)
                 chat, topics = state.chat_prefs, state.topic_store
                 known = (
                     topic_key is None or topics is None or topics.known,
@@ -6135,13 +6481,11 @@ async def run_main_loop(
                     )
 
                 arrival_mode.note_arrival(
-                    msg.chat_id,
-                    msg.message_id,
+                    chat_id,
+                    message_id,
                     {engine: modes(engine) for engine in PERMISSION_MODE_ALLOWS},
                     thread_id=topic_key[1] if topic_key is not None else None,
-                    awaiting=settings_barrier.commands_before(
-                        msg.chat_id, msg.message_id
-                    ),
+                    awaiting=settings_barrier.commands_before(chat_id, before),
                     now=now,
                 )
 
@@ -6203,7 +6547,12 @@ async def run_main_loop(
                     )
                     return
                 if isinstance(update, TelegramIncomingMessage):
-                    note_arrival_mode(update)  # #1869: before any await
+                    note_arrival_mode(  # #1869: before any await
+                        update.chat_id,
+                        update.message_id,
+                        resolve_topic_key(update),
+                        before=update.message_id,
+                    )
                     # #388: remember who sent it, so a run it starts knows
                     # its originator (approval_originator_only).
                     note_message_sender(
@@ -6252,6 +6601,23 @@ async def run_main_loop(
                                 update.chat_id, cb_thread_id
                             )
                             cb_stateful_mode = cb_topic_key is not None
+                            tap_id: int | None = None
+                            if (
+                                cb_command_id == "agy_plan"
+                                and antigravity_plan.answer_index(
+                                    cb_args_text.partition(":")[0]
+                                )
+                                is not None
+                            ):
+                                # #1922: as a typed answer, but it only counts
+                                # once the tap has the card (``adopt_tap``).
+                                tap_id = next(tap_ids)
+                                note_arrival_mode(
+                                    update.chat_id,
+                                    tap_id,
+                                    cb_topic_key,
+                                    before=sys.maxsize,
+                                )
                             note_answer_tap(
                                 cb_command_id,
                                 cb_args_text,
@@ -6266,6 +6632,7 @@ async def run_main_loop(
                                     update.chat_id,
                                     update.message_id,
                                     command=cb_command_id,
+                                    args=cb_args_text,
                                 )
                                 if cb_command_id in settings_barrier.SETTINGS_COMMANDS
                                 else tg
@@ -6273,7 +6640,8 @@ async def run_main_loop(
                                 # #997: a tap sees the context the command
                                 # that drew the button saw (/browse root).
                                 partial(
-                                    dispatch_callback,
+                                    dispatch_tap,
+                                    tap_id=tap_id,
                                     ambient_context_resolver=partial(
                                         callback_ambient_context,
                                         update.chat_id,
@@ -6319,6 +6687,7 @@ async def run_main_loop(
                         )
                         and not is_for_bot(update)
                     )
+                    or (in_line and stop_command(update) is not None)  # #1914
                 ):
                     # #1872: an album from before the voice note doesn't wait.
                     drop_albums(update)
@@ -6334,7 +6703,18 @@ async def run_main_loop(
                 await route_message(update)
 
             async for update in poller_fn(cfg):
-                await route_update(update)
+                routed = announce_settings(update)
+                placed: Callable[[], None] | None = None
+                if isinstance(update, TelegramIncomingMessage) and is_prompt(update):
+                    # #1925: waits from here on, not only once it is routed.
+                    placed = arrival_order.arrive(update.chat_id, update.thread_id)
+                try:
+                    await route_update(update)
+                finally:
+                    if placed is not None:
+                        placed()
+                    if routed is not None:
+                        routed()
 
             # Poller exhausted (tests / finite pollers) — yield
             # several times so pending start_soon chains (forward

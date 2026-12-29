@@ -17881,6 +17881,43 @@ async def test_1594_untold_run_delivers_flat_outbox(tmp_path) -> None:
 
 
 @pytest.mark.anyio
+async def test_1915_a_retry_that_names_the_run_folder_delivers_it(
+    tmp_path, monkeypatch
+) -> None:
+    """The first attempt, in Codex's plan mode, isn't told its folder; the one
+    in the stricter mode is."""
+    from unittest.mock import AsyncMock
+
+    from untether.arrival_mode import StricterMode
+    from untether.runners.run_options import EngineRunOptions, apply_run_options
+    from untether.telegram import outbox_delivery
+
+    monkeypatch.setattr(outbox_delivery, "run_outbox_subdir", _real_run_outbox_subdir)
+
+    class Retried(_PreambleOutboxRunner):
+        transport = "app-server"
+        attempts = 0
+
+        async def run(self, prompt, resume):
+            self.attempts += 1
+            if self.attempts == 1:
+                assert ".untether-outbox" not in prompt
+                raise StricterMode(EngineRunOptions(permission_mode="ask-writes"), "")
+            async for evt in super().run(prompt, resume):
+                yield evt
+
+    send_file = AsyncMock()
+    with apply_run_options(EngineRunOptions(permission_mode="plan-auto")):
+        await _run_writing(
+            tmp_path,
+            Retried(tmp_path, "report.md"),
+            _outbox_cfg(FakeTransport(), send_file),
+            since=time.time(),
+        )
+    assert [c.args[2] for c in send_file.call_args_list] == ["report.md"]
+
+
+@pytest.mark.anyio
 async def test_1594_files_outside_run_folder_counted_not_sent(tmp_path) -> None:
     """#1594 (c, d): a told run never sends a fresh top-level outbox file (it
     could be another chat's), counts it in the notice without its name, and

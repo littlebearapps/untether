@@ -1,4 +1,5 @@
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -7,6 +8,7 @@ from structlog.testing import capture_logs
 
 from tests.telegram_fakes import (
     DEFAULT_ENGINE_ID,
+    FakeBot,
     FakeTransport,
     _make_router,
     make_cfg,
@@ -1208,3 +1210,66 @@ async def test_1588_directive_topic_binding_helper_needs_admin(
             "ran in Alpha @x; this topic's project is unchanged (admins only)."
         ]
         assert transport.send_calls[-1]["options"].reply_to.message_id == 1
+
+
+@pytest.mark.anyio
+async def test_1935_two_ctx_set_are_confirmed_in_order(tmp_path: Path) -> None:
+    """The first one's rename used to hold its reply back past the second's."""
+    from untether.telegram import settings_barrier
+
+    second_said = anyio.Event()
+
+    class Transport(FakeTransport):
+        async def send(self, **kwargs):
+            ref = await super().send(**kwargs)
+            if "@two" in kwargs["message"].text:
+                second_said.set()
+            return ref
+
+    transport = Transport()
+    runtime, _ = _runtime(tmp_path)
+    store = TopicStateStore(tmp_path / "topics.json")
+    names: list[str] = []
+
+    class SlowBot(FakeBot):
+        async def edit_forum_topic(self, *_, name: str, **__) -> bool:
+            names.append(name)
+            if len(names) == 1:
+                with anyio.fail_after(5):
+                    await second_said.wait()
+            return True
+
+    cfg = replace(_topic_cfg(transport), runtime=runtime, bot=SlowBot())
+    _member_cfg(cfg, "administrator")
+    async with anyio.create_task_group() as tg:
+        for n, project in enumerate(("alpha @one", "alpha @two"), start=10):
+            msg = _msg(
+                f"/ctx set {project}",
+                chat_id=_GROUP,
+                message_id=n,
+                thread_id=5,
+                chat_type="supergroup",
+                is_forum=True,
+                is_topic_message=True,
+            )
+            settings_barrier.start_soon(
+                tg,
+                msg.chat_id,
+                n,
+                partial(
+                    _handle_ctx_command,
+                    cfg,
+                    msg,
+                    f"set {project}",
+                    store,
+                    resolved_scope="all",
+                    scope_chat_ids=frozenset({_GROUP}),
+                ),
+                wait=True,
+                command="ctx",
+            )
+    said = [c["message"].text for c in transport.send_calls]
+    assert [text.split("@")[-1].strip("`") for text in said] == ["one", "two"]
+    snapshot = await store.get_thread(_GROUP, 5)
+    assert snapshot is not None and snapshot.topic_title == names[-1]
+    assert names[-1].endswith("@two")

@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
+import anyio
+
 from ...context import RunContext
 from ...directives import DirectiveError
 from ...transport_runtime import ResolvedMessage
@@ -16,6 +18,7 @@ from ..types import TelegramIncomingMessage
 from .file_transfer import (
     FILE_PUT_USAGE,
     PROMPT_NOT_SENT,
+    _discard_saved,
     _format_file_put_failures,
     _handle_file_put_group,
     _save_file_put_group,
@@ -149,7 +152,13 @@ async def _handle_media_group(
             if saved_group.failed:
                 failure_text = _format_file_put_failures(saved_group.failed)
                 if failure_text is not None:
-                    await reply(text=f"some files failed to upload.\n\n{failure_text}")
+                    try:
+                        await reply(
+                            text=f"some files failed to upload.\n\n{failure_text}"
+                        )
+                    except anyio.get_cancelled_exc_class():
+                        _discard_saved(saved_group.saved)
+                        raise
             if run_prompt is None:
                 await reply(text=FILE_PUT_USAGE)
                 return

@@ -214,7 +214,8 @@ async def _run_delayed(token: str) -> None:
         notify_ref = await _TRANSPORT.send(
             channel_id=_as_channel_id(entry.chat_id),
             message=RenderedMessage(text=label),
-            options=SendOptions(notify=False),
+            # #1920: the run replies to it, in the topic it was sent from.
+            options=SendOptions(notify=False, thread_id=entry.thread_id),
         )
     except Exception as exc:  # noqa: BLE001
         logger.error(

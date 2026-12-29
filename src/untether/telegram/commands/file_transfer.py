@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 import anyio
+import anyio.lowlevel
 
 from ...config import ConfigError
 from ...context import RunContext
@@ -15,6 +18,7 @@ from ...directives import DirectiveError
 from ...logging import get_logger
 from ...transport_runtime import ResolvedMessage
 from ...utils.error_display import DIRECTIVE_NEXT_STEP, RUN_CWD_NEXT_STEP, error_reply
+from .. import arrival_order
 from ..context import _format_context
 from ..files import (
     PathAccess,
@@ -58,7 +62,7 @@ class _FilePutPlan:
     force: bool
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, weakref_slot=True)
 class _FilePutResult:
     name: str
     rel_path: Path | None
@@ -67,6 +71,15 @@ class _FilePutResult:
     # True when an identical file was already there and nothing was written
     # (#1031); ``rel_path`` is then that existing file.
     reused: bool = False
+    # The new file (None: written over another, ``--force``) as it was written.
+    created: Path | None = None
+    stamp: tuple[int, int] | None = None
+    # The uploads that reused it since.
+    reuses: list[_FilePutResult] = field(default_factory=list)
+
+
+# #1914: the last upload that wrote a file, while it matters.
+_OWNER: WeakValueDictionary[Path, _FilePutResult] = WeakValueDictionary()
 
 
 @dataclass(slots=True)
@@ -385,7 +398,9 @@ async def _save_document_payload(
             return find_identical_file(candidates, payload)
 
         identical = await anyio.to_thread.run_sync(_find_identical)
-        if identical is not None:
+        await anyio.lowlevel.checkpoint_if_cancelled()  # #1914
+        # Not one that a dropped album has just taken back (``_discard_saved``).
+        if identical is not None and os.path.exists(identical):
             reused_path = identical.relative_to(root)
             logger.info(
                 "file_transfer.reused",
@@ -393,13 +408,19 @@ async def _save_document_payload(
                 path=str(reused_path),
                 size=len(payload),
             )
-            return _FilePutResult(
+            result = _FilePutResult(
                 name=identical.name,
                 rel_path=reused_path,
                 size=len(payload),
                 error=None,
                 reused=True,
             )
+            if (owner := _OWNER.get(identical)) is not None:
+                owner.reuses.append(result)
+            return result
+    # #1914: a /cancel or /new that came as the download ended.
+    await anyio.lowlevel.checkpoint_if_cancelled()
+    created = None if os.path.exists(target) else target
     try:
         write_bytes_atomic(target, payload)
     except OSError as exc:
@@ -415,12 +436,38 @@ async def _save_document_payload(
         path=str(resolved_path),
         size=len(payload),
     )
-    return _FilePutResult(
+    result = _FilePutResult(
         name=name,
         rel_path=resolved_path,
         size=len(payload),
         error=None,
+        created=created,
+        stamp=_stamp(target),
     )
+    _OWNER[target] = result
+    return result
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns
+
+
+def _discard_saved(saved: Sequence[_FilePutResult]) -> None:
+    """#1914: a dropped album leaves no half behind. Not a file that it wrote
+    over another, that changed since, or that another upload uses too."""
+    for item in saved:
+        if (
+            item.created is not None
+            and _OWNER.get(item.created) is item
+            and all(any(use is own for own in saved) for use in item.reuses)
+            and item.stamp == _stamp(item.created)
+        ):
+            with suppress(OSError):
+                item.created.unlink()
 
 
 async def _handle_file_command(
@@ -518,6 +565,7 @@ async def _handle_file_put(
     )
     if saved is None:
         return
+    arrival_order.uploaded()
     context_label = _format_context(cfg.runtime, saved.context)
     if saved.reused:
         await reply(
@@ -554,6 +602,7 @@ async def _handle_file_put_group(
     )
     if saved_group is None:
         return
+    arrival_order.uploaded()
     context_label = _format_context(cfg.runtime, saved_group.context)
     # #1031: files that were already there (identical) are reported apart
     # from the newly written ones and don't count towards the size.
@@ -622,19 +671,23 @@ async def _save_file_put_group(
         return None
     saved: list[_FilePutResult] = []
     failed: list[_FilePutResult] = []
-    for document in documents:
-        result = await _save_document_payload(
-            cfg,
-            document=document,
-            run_root=plan.run_root,
-            rel_path=None,
-            base_dir=base_dir,
-            force=plan.force,
-        )
-        if result.error is None:
-            saved.append(result)
-        else:
-            failed.append(result)
+    try:
+        for document in documents:
+            result = await _save_document_payload(
+                cfg,
+                document=document,
+                run_root=plan.run_root,
+                rel_path=None,
+                base_dir=base_dir,
+                force=plan.force,
+            )
+            if result.error is None:
+                saved.append(result)
+            else:
+                failed.append(result)
+    except anyio.get_cancelled_exc_class():
+        _discard_saved(saved)
+        raise
     return _SavedFilePutGroup(
         context=plan.resolved.context,
         base_dir=base_dir,

@@ -25,15 +25,22 @@ approved run's mode (Ask me); "Let's discuss" reads "Keep planning".
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 
 import anyio
 
+from ... import arrival_mode
 from ...commands import CommandBackend, CommandContext, CommandResult
+from ...context import RunContext
 from ...logging import get_logger
 from ...model import ResumeToken
 from ...runner import review_card_ref
+from ...runners.run_options import held_mode
+from ...scheduler import ThreadJob
 from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 from ...utils import antigravity_plan
+from .. import arrival_order
+from ..approval_originator import note_message_sender
 from .ask_question import _ALREADY_ANSWERED_TOAST
 
 logger = get_logger(__name__)
@@ -76,11 +83,16 @@ _OUTDATED_NONE = " Send a message to get a new plan."
 # #1874: a stricter mode came between a plan-auto approval and its run.
 _STRICTER_TEXT = (
     "⚠️ The plan above wasn't carried out, and nothing was changed: this chat is "
-    "no longer in Plan first (auto). Send a message to go on in the new mode."
+    "no longer in Plan first (auto), or its mode is being changed right now. "
+    "Send a message to go on."
 )
 _NOT_WHOLE_TEXT = (
     "⚠️ This plan wasn't shown in full, so it can't be approved. Send a message "
     "asking for a shorter plan, or to see it again."
+)
+_MOVED_ON_TEXT = (
+    "⚠️ Your answer wasn't sent: Codex is already on something newer. Send it as a"
+    " message if it still matters."
 )
 _ALREADY_TEXT = f"ℹ️ {_ALREADY_ANSWERED_TOAST}"
 _UNAVAILABLE_TEXT = "⚠️ Untether couldn't start the approved run here — try again."
@@ -146,12 +158,37 @@ def _refusal_text(reason: str, plan: antigravity_plan.PendingPlan | None) -> str
     return _ALREADY_TEXT
 
 
+def _answer_context(
+    plan: antigravity_plan.PendingPlan, chat_id: int, message_id: int
+) -> RunContext | None:
+    """#1688: an answer keeps the asking run's own context (the chat's mode).
+    #1922: that of an approved plan's run has a mode of its own, Ask me, because
+    its chat is in plan mode as a rule. In a chat that isn't, Ask me is a mode
+    like any other: the strictest of it, the tap's and the chat's counts."""
+    arrival_mode.adopt_tap(chat_id, message_id)
+    if plan.context is None:
+        return None
+    # A person's answer, whatever started the run that asked (``/at``).
+    context = replace(plan.context, trigger_source=None, run_id=None)
+    tapped = arrival_mode.arrival_modes(chat_id, message_id, plan.engine)
+    if (
+        context.permission_mode is None
+        or not tapped
+        or tapped[0] in ("plan", "plan-auto")
+    ):
+        return context
+    mode = held_mode(plan.engine, context.permission_mode, tapped[0], None)
+    arrival_mode.hold_to(chat_id, message_id, plan.engine, mode or "")
+    return replace(context, permission_mode=None)
+
+
 class AntigravityPlanCommand:
     """Callback backend for the Antigravity plan card."""
 
     id = "agy_plan"
     description = "Answer an Antigravity plan card"
     answer_early = True
+    accepted_toasts = frozenset(_EARLY_TOASTS.values())  # #1924
     # #1068: button taps only — not in the command menu.
     callback_only = True
 
@@ -244,11 +281,10 @@ class AntigravityPlanCommand:
                     "antigravity.plan.approve_unavailable", request_id=request_id
                 )
                 return CommandResult(text=_UNAVAILABLE_TEXT, notify=True)
-            # #1688: an answer keeps the run's own context (the chat's mode).
             context = (
                 antigravity_plan.approve_context(plan)
                 if index is None
-                else plan.context
+                else _answer_context(plan, channel_id, ctx.message.message_id)
             )
             if plan.cwd is not None:
                 # Never carry a plan out somewhere else than it was written
@@ -273,7 +309,22 @@ class AntigravityPlanCommand:
             prompt = antigravity_plan.approve_prompt(plan.engine)
             if index is not None:
                 prompt = plan.extra["answer"] = options[index]  # type: ignore[index]
+                command = arrival_order.answer_dropped()  # #1922
+                if command or antigravity_plan.answer_overtaken(plan):
+                    antigravity_plan.release(owner)
+                    for card in antigravity_plan.retire([request_id], "closed"):
+                        await self._edit_text(ctx, card_ref, card["text"])
+                    text = (
+                        arrival_order.answer_dropped_notice(command)
+                        if command
+                        else _MOVED_ON_TEXT
+                    )
+                    return CommandResult(text=text, notify=True)
             antigravity_plan.resolve(request_id, decision)
+            # #388: the run replies to the card, a bot message: it's the tapper's.
+            note_message_sender(
+                channel_id, ctx.message.message_id, ctx.message.sender_id
+            )
             # #1822: queued before the edit, which can wait on Telegram, so a
             # message sent meanwhile can't get ahead of it.
             await enqueue(
@@ -283,6 +334,8 @@ class AntigravityPlanCommand:
                 reply_to_message_id=ctx.message.message_id,
                 thread_id=plan.thread_id,
             )
+            if index is not None and arrival_order.answer_dropped():
+                decision = "closed"  # as it was queued: its run says so
             await self._edit_card(ctx, card_ref, plan, decision)
             logger.info(
                 "antigravity.plan.decision",
@@ -370,6 +423,59 @@ class AntigravityPlanCommand:
             logger.debug("antigravity.plan.card_edit_failed", exc_info=True)
             return False
         return edited is not None
+
+
+async def close_dropped_answer(
+    transport: Transport, job: ThreadJob, command: str
+) -> None:
+    """#1922: *command* took a tapped answer out of the queue: a message says so,
+    and its card no longer says it was sent."""
+    ref = job.answers
+    assert ref is not None
+    text = antigravity_plan.close_question(job.chat_id, ref.message_id)
+    if text is not None:
+        with contextlib.suppress(Exception):  # the message below says it too
+            await transport.edit(
+                ref=ref,
+                message=RenderedMessage(
+                    text=text,
+                    extra={"entities": [], "reply_markup": {"inline_keyboard": []}},
+                ),
+                wait=False,
+            )
+    await transport.send(
+        channel_id=job.chat_id,
+        message=RenderedMessage(text=arrival_order.answer_dropped_notice(command)),
+        options=SendOptions(reply_to=ref, thread_id=job.thread_id),
+    )
+
+
+async def hold_for_message(transport: Transport, request_id: str) -> None:
+    """#1925: a message came between a plan that approved itself and its run.
+    The message goes first, and the card gets its buttons back."""
+    plan = antigravity_plan.take_back(request_id)
+    if plan is None:
+        return
+    logger.info(
+        "antigravity.plan.held_for_message",
+        request_id=request_id,
+        session_id=plan.conversation_id,
+        engine=plan.engine,
+    )
+    ref = review_card_ref(request_id)
+    if ref is None or plan.extra.get("cut"):  # no Approve under part of a plan
+        return
+    text = antigravity_plan.plan_card_text(plan)
+    keyboard = antigravity_plan.keyboard(request_id, engine=plan.engine)
+    with contextlib.suppress(Exception):  # the message runs either way
+        await transport.edit(
+            ref=ref,
+            message=RenderedMessage(
+                text=f"{text}\n\n{antigravity_plan.NEWER_MESSAGE_FIRST}",
+                extra={"entities": [], "reply_markup": {"inline_keyboard": keyboard}},
+            ),
+            wait=False,
+        )
 
 
 async def refuse_outdated(

@@ -705,6 +705,7 @@
   {
    "logs": [
     "debug session_lock.released engine=\"claude\" +[logger_name]",
+    "info claude.cancelled_prompt.marked session_id=\"golden-session-1\" +[logger_name,saved]",
     "info claude.live_session.closed close_reason=\"cancel\" quarantined=false session_id=\"golden-session-1\" +[logger_name,tasks]",
     "info claude.live_session.exited_after_sigint close_reason=\"cancel\" quarantined=false session_id=\"golden-session-1\" +[logger_name,pid,stopped_clean]",
     "info claude.live_session.lifecycle_exited close_reason=\"cancel\" reason=\"sigint\" session_id=\"golden-session-1\" +[logger_name]",

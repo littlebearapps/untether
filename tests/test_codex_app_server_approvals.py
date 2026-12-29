@@ -821,6 +821,62 @@ def _file_card(changes: list[dict]) -> approvals.Card:
         reset_run_base_dir(token)
 
 
+@pytest.mark.parametrize("diff", [True, False])
+def test_1932_a_card_says_that_a_file_is_emptied(tmp_path: Path, diff: bool) -> None:
+    there = tmp_path / "there.txt"
+    there.write_text("keep me")
+    says = "⚠️ Empties this file: everything in it is deleted."
+
+    def card(kind: str, text: str, path: Path = there, move: str | None = None) -> str:
+        change = {"path": str(path), "kind": {"type": kind}, "diff": text}
+        if move:
+            change["kind"]["move_path"] = move  # type: ignore[index]
+        params = _file_request(1, "f")["params"]
+        token = set_run_base_dir(tmp_path)
+        try:
+            return _card(
+                approvals.FILE_APPROVAL,
+                params,
+                file_changes=[change],
+                diff_preview=diff,
+            ).title
+        finally:
+            reset_run_base_dir(token)
+
+    nothing = "@@ -1,2 +0,0 @@\n-old 1\n-old 2\n"
+    emptied = card("update", nothing)
+    assert "there.txt" in emptied and emptied.count(says) == 1
+    assert ("-old 1" in emptied) is diff
+    assert says in card("update", f"{nothing}\n\nMoved to: /b.txt", move="/b.txt")
+    assert says in card("add", "\n")  # Codex's "new" file can replace one
+    assert says not in card("add", "\n", tmp_path / "new.txt")
+    assert says not in card("add", "text")
+    assert says not in card("update", "@@ -1,2 +1 @@\n-old 1\n old 2\n")
+
+    # Only a blank line of context is left: the file tells whether it goes on.
+    blank = "@@ -1,2 +1 @@\n-keep me\n \n"
+    there.write_text("keep me\n\n")
+    assert says in card("update", blank)
+    assert says in card("update", f"{blank}\n\nMoved to: /b.txt", move="/b.txt")
+    there.write_text("keep me\n\nand me\n")
+    assert says not in card("update", blank)
+    there.write_text("keep me\n" + "\n" * 9000 + "and me\n")
+    assert says not in card("update", blank)
+    assert says not in card("update", blank, tmp_path / "gone.txt")
+    there.write_text("one\n\n\n\ntwo\n")
+    two = "@@ -1,2 +1 @@\n-one\n \n@@ -4,2 +3 @@\n \n-two\n"
+    assert says in card("update", two)
+
+    # Nothing outside the project is read, also not through a link.
+    there.write_text("keep me\n\n")
+    (tmp_path / "in").mkdir()
+    link = tmp_path / "in" / "link.txt"
+    link.symlink_to(there)
+    tmp_path = tmp_path / "in"
+    assert says not in card("update", blank)
+    assert says not in card("update", blank, link)
+
+
 def test_1819_a_rename_is_shown_once() -> None:
     def move(diff: str) -> dict:
         return {

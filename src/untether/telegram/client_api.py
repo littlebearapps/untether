@@ -57,6 +57,9 @@ _UNSENT_ERRORS: tuple[type[httpx.HTTPError], ...] = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
     httpx.PoolTimeout,
+    # #1910: only raised while the proxy sets up the connection (its answer to
+    # CONNECT, or the SOCKS handshake), before the request is written.
+    httpx.ProxyError,
 )
 # May have reached Telegram: repeat only where a duplicate is harmless.
 _IDEMPOTENT_METHODS = frozenset(
@@ -405,7 +408,7 @@ class HttpBotClient:
         if (
             transient
             and method == "editMessageText"
-            and current_message_kind() == "progress"
+            and current_message_kind() in ("progress", "starting_card")
         ):
             # #1832: the message's next edit replaces the lost one. Edits that
             # change approval buttons are kind "keyboard", so they stay ERROR.

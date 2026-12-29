@@ -31,7 +31,7 @@ from typing import Any
 import anyio
 import msgspec
 
-from .. import __version__
+from .. import __version__, arrival_mode
 from ..arrival_mode import plan_auto_overruled
 from ..events import EventFactory
 from ..interactive.questions import (
@@ -41,7 +41,7 @@ from ..interactive.questions import (
     format_question_message,
     get_question_option_buttons,
 )
-from ..interactive.registry import drop_session, register, withdraw
+from ..interactive.registry import drop_session, register, snapshot, withdraw
 from ..logging import get_logger
 from ..markdown import format_duration
 from ..model import (
@@ -436,8 +436,20 @@ _UNTRUSTED_READ_ONLY_NOTE = (
     "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} This project isn't in Codex's"
     " trusted list, and a writable sandbox would make Codex trust it for this and"
     " future chats. Untether doesn't trust projects for you, so this run is"
-    ' read-only. To allow writes, add `[projects."<repo root>"] trust_level ='
-    ' "trusted"` to `~/.codex/config.toml`.'
+    ' read-only. To allow writes, add `trust_level = "trusted"` under'
+    ' `[projects."<repo root>"]` in `~/.codex/config.toml`.'
+)
+_UNTRUSTED_WORKTREE_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} This run is in a worktree"
+    " (`@branch`). Trust you gave the project itself doesn't count there, so this"
+    ' run is read-only. To allow writes, add `trust_level = "trusted"` under'
+    ' `[projects."<worktree folder>"]` in `~/.codex/config.toml`, or work in a'
+    " trusted project without `@branch`."
+)
+_CONFIGURED_READ_ONLY_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Your Codex settings make this run"
+    " read-only (`sandbox_mode`). To allow writes here, change it in"
+    " `~/.codex/config.toml`."
 )
 # Its own row: progress rows are cut at 300 characters (#1675).
 _UNTRUSTED_REVIEWER_NOTE = (
@@ -854,6 +866,9 @@ class AppServerRunState(CodexRunState):
     answer_steers: dict[str, bool] = field(default_factory=dict)
     # #1876: the ``not_run`` notice for steers the turn that ended never read.
     unread_steers: dict[str, list[str]] | None = None
+    # #1911: steers Codex hadn't answered when their turn ended; it can still
+    # accept them. (Whoever answered a question's card is told by the tap.)
+    late_steers: set[str] = field(default_factory=set)
     # #1874: the turn ended before Codex read all that was sent into it.
     ended_unread: bool = False
     # #1412 item 1: thread/status/changed activeFlags per thread (sub-agent
@@ -925,11 +940,21 @@ class AppServerRunState(CodexRunState):
     approved_plan: str | None = None
     superseded_cards: list[str] = field(default_factory=list)
     plan_hint: str | None = None
+    # #1912: this run marked its thread as planning; Codex hasn't said so.
+    plan_unconfirmed: bool = False
 
     # Duck-typed by the stall watchdogs (``runner._approval_pending``, the
-    # bridge's ``_has_pending_approval``): Codex is waiting on the user.
+    # bridge's ``_has_pending_approval``): Codex is waiting on the user. It
+    # sets no flag for a question of its async tool (#1928).
     def awaiting_user_approval(self) -> bool:
-        return bool(self.waiting)
+        return bool(self.waiting) or self.oldest_question_wait() is not None
+
+    def oldest_question_wait(self) -> float | None:
+        """#1928: for the bridge's 10-minute reminder. Questions only: with
+        every request (``control_request_snapshot``) the bridge would also
+        re-post an approval whose card it can't see, without its command."""
+        open_now = snapshot(self.cards.session_key) if self.cards else []
+        return max((s.age_s for s in open_now if s.kind == "ask"), default=None)
 
     # Duck-typed by the bridge for a cancelled run (#1792).
     def unreported_usage(self) -> dict[str, int] | None:
@@ -1473,6 +1498,7 @@ class CodexAppServerRunner(CodexRunner):
                 while not ok:
                     msg = await self._read_message(state)
                     self._note_late_usage(msg, state)
+                    await self._note_late_read(msg, state)
                     # An error answer ("no active turn") is ignored; the
                     # target's turn/completed (interrupted, or a finish that
                     # won the race) ends it. Another turn's never does.
@@ -1513,6 +1539,21 @@ class CodexAppServerRunner(CodexRunner):
             with contextlib.suppress(msgspec.ValidationError):
                 params = cas.decode_notification(msg.method, msg.params)
                 self._on_token_usage(params.token_usage, state=state)
+
+    @staticmethod
+    async def _note_late_read(msg: Any, state: AppServerRunState) -> None:
+        """#1911: Codex read a steer while the run was being cancelled. No row
+        any more, but it isn't reported as unread."""
+        if not (
+            isinstance(msg, Notification)
+            and msg.method == "item/started"
+            and msg.params.get("threadId") == state.thread_id
+        ):
+            return
+        item = msg.params.get("item")
+        command_uuid = item.get("clientId") if isinstance(item, dict) else None
+        if state.steer_texts.pop(command_uuid, None) is not None:
+            await _notify(state, "read", {"command_uuid": command_uuid})
 
     @staticmethod
     async def _read_message(state: AppServerRunState) -> Any:
@@ -1638,12 +1679,10 @@ class CodexAppServerRunner(CodexRunner):
         )
         if state.superseded_cards:
             # #965: a failed replacement plan still retires the older cards
-            # (supersede() already made them unanswerable).
+            # (supersede() already made them unanswerable). No newer one came.
             from ..utils import antigravity_plan
 
-            retired = antigravity_plan.retire(
-                state.superseded_cards, "superseded" if state.plan else "closed"
-            )
+            retired = antigravity_plan.retire(state.superseded_cards, "closed")
             state.superseded_cards = []
             if retired:
                 usage = {**(usage or {}), RETIRED_CARDS_KEY: retired}
@@ -2488,7 +2527,12 @@ class CodexAppServerRunner(CodexRunner):
                     )
                     card |= {"buttons": [], "decided": True}
                 elif stricter is not None:
-                    card["text"] += f"\n\n{antigravity_plan.NOT_AUTO_ANY_MORE}"
+                    why = (
+                        antigravity_plan.MODE_BEING_CHANGED
+                        if stricter == arrival_mode.CHANGING
+                        else antigravity_plan.NOT_AUTO_ANY_MORE
+                    )
+                    card["text"] += f"\n\n{why}"
                 elif state.plan_auto and antigravity_plan.on_hold(pending):  # #1822
                     card["text"] += f"\n\n{antigravity_plan.NEWER_MESSAGE_FIRST}"
                 elif state.plan_auto and state.ended_unread:
@@ -2519,8 +2563,9 @@ class CodexAppServerRunner(CodexRunner):
             if card is not None:
                 usage[REVIEW_CARD_KEY] = card
         if state.superseded_cards:
+            newer_plan = state.plan and state.plan_text  # #1935: not a question
             retired = antigravity_plan.retire(
-                state.superseded_cards, "superseded" if state.plan else "closed"
+                state.superseded_cards, "superseded" if newer_plan else "closed"
             )
             state.superseded_cards = []
             if retired:
@@ -2617,6 +2662,8 @@ class CodexAppServerRunner(CodexRunner):
             logger.info("codex.app_server.followup_late_answer", rid=msg.id)
             return []
         if msg.error is not None:
+            if msg.method == "turn/start" and state.plan_unconfirmed:
+                _PLAN_THREADS.discard(state.thread_id or "")
             # Codex's own text: the bridge matches "no rollout found" (#952).
             return [
                 self._error(
@@ -2684,11 +2731,16 @@ class CodexAppServerRunner(CodexRunner):
             if msg.error is not None:  # e.g. #1882's, when the turn just ended
                 logger.info("codex.app_server.steer_refused", reason=msg.error.message)
             return
+        late = wait.command_uuid in state.late_steers
+        state.late_steers.discard(wait.command_uuid)
         if msg.error is not None:
             wait.error = msg.error.message
             state.steer_texts.pop(wait.command_uuid, None)
         else:
             wait.accepted = True
+            if late and state.steer_texts.pop(wait.command_uuid, None) is not None:
+                # Accepted for a turn that was over: never read.
+                state.unread_steers = {"command_uuids": [wait.command_uuid]}
         wait.done.set()
 
     def _on_start_response(
@@ -2757,6 +2809,10 @@ class CodexAppServerRunner(CodexRunner):
         saves the project as trusted, and ``untrusted`` stays read-only."""
         config = result.get("config") if isinstance(result, dict) else None
         config = config if isinstance(config, dict) else {}
+        sandbox_mode = config.get("sandbox_mode")
+        notes = {}
+        if state.sandbox is None and sandbox_mode == "read-only":
+            notes["codex.configured_read_only"] = _CONFIGURED_READ_ONLY_NOTE
         # Resolved here, right before the sandbox goes out, to keep the
         # window before Codex's own lookup small (#1408).
         state.repo_root = git_repo_root(Path(state.cwd))
@@ -2771,9 +2827,9 @@ class CodexAppServerRunner(CodexRunner):
                 # saved one (a plan, Safe or Ask before writes turn's
                 # read-only), so Full auto resumes name Codex's own default:
                 # the config's, else a trusted project's.
-                state.sandbox = config.get("sandbox_mode") or "workspace-write"
+                state.sandbox = sandbox_mode or "workspace-write"
+            self._read_only_rows(state, notes, resume=resume)
             return
-        sandbox_mode = config.get("sandbox_mode")
         wanted = state.sandbox or sandbox_mode
         state.sandbox = "read-only"
         logger.info(
@@ -2783,14 +2839,27 @@ class CodexAppServerRunner(CodexRunner):
             sandbox_mode=sandbox_mode,
             mode_sandbox=wanted,
         )
-        notes = {}
-        if wanted in _WRITABLE_SANDBOX_MODES:
-            notes["codex.untrusted_read_only"] = _UNTRUSTED_READ_ONLY_NOTE
+        if not notes:  # #1919: whatever the config says, or doesn't
+            notes["codex.untrusted_read_only"] = (
+                _UNTRUSTED_WORKTREE_NOTE
+                if linked_worktree_root(Path(state.cwd))
+                else _UNTRUSTED_READ_ONLY_NOTE
+            )
         if state.tier.reviewer != "user":
             # #1675: Codex's reviewer approves sandbox escalations by itself,
             # which would let a declined project be written with nobody asked.
             state.tier = replace(state.tier, reviewer="user")
             notes["codex.untrusted_reviewer"] = _UNTRUSTED_REVIEWER_NOTE
+        self._read_only_rows(state, notes, resume=resume)
+
+    @staticmethod
+    def _read_only_rows(
+        state: AppServerRunState, notes: dict[str, str], *, resume: bool
+    ) -> None:
+        """⚠️ rows. Where Codex can't ask either, a new session's final repeats
+        them (#1919)."""
+        if state.tier.approval_policy == "never" and not resume:
+            state.session_notes.extend(notes.values())
         for action_id, title in notes.items():
             state.pending_rows.append(
                 state.factory.action_completed(
@@ -2898,6 +2967,13 @@ class CodexAppServerRunner(CodexRunner):
             turn["effort"] = run_options.reasoning
         if state.plan:
             turn["collaborationMode"] = _collab_mode(state, "plan")
+            # Before the answer, which a /cancel or a crash can take with it.
+            # #1912: taken back if Codex refuses the turn.
+            echo = getattr(result, "collaboration_mode", None)
+            planning = isinstance(echo, dict) and echo.get("mode") == "plan"
+            state.plan_unconfirmed = (
+                not planning and result.thread.id not in _PLAN_THREADS
+            )
             _PLAN_THREADS.add(result.thread.id)
         elif state.reset:
             turn["collaborationMode"] = _collab_mode(state, "default")
@@ -3237,6 +3313,7 @@ class CodexAppServerRunner(CodexRunner):
             "codex.app_server.thread_settings", thread_id=state.thread_id, mode=mode
         )
         if mode == "plan" and state.thread_id:
+            state.plan_unconfirmed = False
             _PLAN_THREADS.add(state.thread_id)
 
     def _plan_checklist(
@@ -3433,6 +3510,7 @@ class CodexAppServerRunner(CodexRunner):
             for p in (state.cards.pending.values() if state.cards else ())
             for u in p.steer_uuids
         }
+        state.late_steers = undecided.intersection(state.steer_texts)
         unread = [
             u
             for u in state.steer_texts

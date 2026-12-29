@@ -496,7 +496,11 @@ async def test_lagging_input_approved_plan_comes_from_the_plan_file(
     assert answer.startswith(LABEL)
     assert "rc13-793b" in answer
     assert "deny-me.txt" not in answer
-    stale = [e for e in logs if e["event"] == "claude.plan.stale_input"]
+    stale = [
+        e
+        for e in logs
+        if e["event"] == "claude.plan.stale_input" and e["decision"] != "shown"
+    ]
     assert [(e["request_id"], e["decision"]) for e in stale] == [
         ("req-a", "denied"),
         ("req-b", "approved"),

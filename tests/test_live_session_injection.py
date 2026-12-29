@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import functools
+import json
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -397,6 +399,16 @@ def test_1173_line_that_never_ran_releases_the_hold_keeps_anchor(
     )
 
 
+def test_1930_a_line_that_never_ran_leaves_the_other_one_unanswered(cleanup) -> None:
+    """Cancelled now, that one still gets the note."""
+    state, factory = _fold_state("u1", "u2")
+    state.unfinished = state.turn_answered = True
+    _translate(state, factory, _lifecycle("u1", "refused"))
+    assert state.unfinished
+    _translate(state, factory, _lifecycle("u2", "refused"))
+    assert not state.unfinished
+
+
 def test_1173_single_line_turn_unchanged(cleanup) -> None:
     state, factory = _fold_state("u1")
     _translate(state, factory, _lifecycle("u1", "started"))
@@ -609,6 +621,51 @@ async def test_changed_chat_options_close_session_instead_of_injecting(
     assert pipe.sent == []
     assert closed == [True]
     assert live.state.live_close_reason == "options_changed"
+
+
+@pytest.mark.parametrize("what", ["options", "folder"])
+async def test_1918_a_process_that_took_over_is_not_closed_for_the_old_one(
+    cleanup, what: str
+) -> None:
+    """The compared process exits while the settings are read; the one that
+    resumed the session has the right ones already."""
+    from untether.runners.run_options import EngineRunOptions
+
+    wanted, folder = EngineRunOptions(permission_mode="acceptEdits"), Path("/new")
+    old, _ = _install("sid-inj", idle=True)
+    old.state.spawn_run_options, old.state.spawn_cwd = wanted, folder
+    if what == "options":
+        old.state.spawn_run_options = EngineRunOptions(permission_mode="plan")
+    else:
+        old.state.spawn_cwd = Path("/old")
+    now: list[Any] = []
+
+    def take_over() -> None:
+        if not now:
+            now.append(_install("sid-inj", idle=True))
+            state = now[0][0].state
+            state.spawn_run_options, state.spawn_cwd = wanted, folder
+
+    async def options_for(job: ThreadJob) -> EngineRunOptions:
+        if what == "options":
+            take_over()
+        return wanted
+
+    async def cwd_for(job: ThreadJob) -> Path:
+        if what == "folder":
+            take_over()
+        return folder
+
+    async def inject() -> bool:
+        return await inject_live_followup(
+            _job("sid-inj"), options_for=options_for, cwd_for=cwd_for
+        )
+
+    # Not written either: it can be another chat's. The next try checks that.
+    assert not await inject()
+    ((live, pipe),) = now
+    assert live.state.live_close_reason is None and pipe.sent == []
+    assert await inject() and len(pipe.sent) == 1
 
 
 def _retire_claude_level(monkeypatch) -> None:
@@ -1618,7 +1675,8 @@ async def test_1275_queued_continue_closes_the_idle_live_session_at_once(
     """Live QA: a /continue sent during a live /continue run's turn queues
     behind it (every /continue shares one scheduler key). Once that turn
     ends, the queued /continue closes the clean-idle session (``continue``)
-    instead of waiting ~60 s for its idle close, then runs."""
+    instead of waiting ~60 s for its idle close, then runs. #1931: from another
+    chat too, where it isn't refused, and never beside the first."""
     continue_token = ResumeToken(engine="claude", value="", is_continue=True)
     live, _pipe = _install("sid-inj", idle=False)  # A: a turn in progress
     session_closed = anyio.Event()
@@ -1640,7 +1698,10 @@ async def test_1275_queued_continue_closes_the_idle_live_session_at_once(
 
     def job(text: str, msg_id: int) -> ThreadJob:
         return ThreadJob(
-            chat_id=123, user_msg_id=msg_id, text=text, resume_token=continue_token
+            chat_id=123 if text == "first" else 456,
+            user_msg_id=msg_id,
+            text=text,
+            resume_token=continue_token,
         )
 
     async with anyio.create_task_group() as tg:
@@ -1969,3 +2030,39 @@ async def test_1591_inject_refused_for_a_session_another_chat_owns(
     assert any(
         e["event"] == "claude.live_session.inject_refused_other_chat" for e in logs
     )
+
+
+@pytest.mark.parametrize(
+    ("frames", "cut"),
+    [
+        (["a", "b", "assistant"], {"a", "b"}),  # #1173: they share a turn
+        (["a", "assistant", "result", "b"], {"a"}),
+        (["assistant", "result", "a"], set()),  # a wake turn before it
+        (["a", "agent"], set()),  # a subagent of earlier work
+    ],
+)
+async def test_1923_which_followups_claude_had_begun_on(
+    frames: list[str], cut: set[str]
+) -> None:
+    from untether.runners.claude import ClaudeRunner
+    from untether.utils.streams import LineReader
+
+    rows: dict[str, dict[str, Any]] = {
+        "assistant": {"type": "assistant"},
+        "agent": {"type": "assistant", "parent_tool_use_id": "toolu_1"},
+        "result": {"type": "result"},
+    }
+    send, receive = anyio.create_memory_object_stream[bytes](9)
+    for name in frames:
+        started = {
+            "type": "command_lifecycle",
+            "state": "started",
+            "command_uuid": name,
+        }
+        send.send_nowait(json.dumps(rows.get(name, started)).encode() + b"\n")
+    send.send_nowait(b'{"cut off')
+    send.close()
+    state = claude_mod.ClaudeStreamState()
+    async with await anyio.open_process(["true"]) as proc:
+        await ClaudeRunner()._note_cut_followups(proc, LineReader(receive), state)
+    assert state.cut_followups == cut

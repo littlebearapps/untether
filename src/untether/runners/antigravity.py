@@ -71,6 +71,7 @@ from ..model import (
     UntetherEvent,
 )
 from ..runner import (
+    _STDERR_DRAIN_GRACE_S,
     ERROR_EXPLAINED_KEY,
     PRESPAWN_BLOCKED_KEY,
     PRESPAWN_BUTTONS_KEY,
@@ -84,7 +85,12 @@ from ..runner import (
 )
 from ..schemas import antigravity as agy_schema
 from ..session_costs import RUN_TOKENS_KEY
-from ..utils import antigravity_context, antigravity_quota, antigravity_scan
+from ..utils import (
+    antigravity_context,
+    antigravity_continue,
+    antigravity_quota,
+    antigravity_scan,
+)
 from ..utils.antigravity_argv import MODEL_ID_PUNCTUATION_TEXT, native_compact_prompt
 from ..utils.antigravity_redact import redact_agy_text
 from ..utils.antigravity_state import (
@@ -226,6 +232,10 @@ CONTINUE_UNREADABLE_TEXT = (
     "Untether couldn't read Antigravity's record of recent conversations, so "
     "/continue didn't resume anything. Send a normal message instead, or "
     "reply to a resume line to carry on a particular conversation."
+)
+CONTINUE_BUSY_TEXT = (
+    "⏳ An Antigravity run is still active in this conversation. Let it finish "
+    "(or /cancel it), then send /continue again."
 )
 CONTINUE_BLOCK = "continue_unresolved"
 # #1864: agy always works in the folder a conversation started in.
@@ -1587,6 +1597,7 @@ class AntigravityStreamState:
     # P19) and the one-shot stderr notices already logged.
     agy_error: dict[str, Any] | None = None
     stderr_flags: set[str] = field(default_factory=set)
+    stderr_drained: anyio.Event = field(default_factory=anyio.Event)
     result_seen: bool = False
     # #981 Plan first: ``TargetFile`` of every finished write in a plan run
     # (the plan is the one inside ``brain/<conversation id>/``), and the
@@ -1612,8 +1623,9 @@ class AntigravityStreamState:
     approval_steps: set[int] = field(default_factory=set)
     approval_held: dict[str, float | None] = field(default_factory=dict)
     last_line_at: float = field(default_factory=time.monotonic)  # agy's stdout
-    # #1841: a prompt was written and the model hasn't started on it. Still
-    # set when the run ends: agy would carry it out on the next turn.
+    # #1841: a prompt was written and the model hasn't started on it, or
+    # (#1926) it was cut off while its work still ran. Still set when the run
+    # ends: agy would carry it out on the next turn.
     # ``cancel_noted``: this run's prompt told it not to.
     unanswered: bool = False
     cancel_noted: bool = False
@@ -1701,6 +1713,10 @@ class AntigravityStreamState:
         )
         task.background_from = float("inf")
 
+    def work_running(self) -> bool:
+        """A command, timer or subagent agy started hasn't ended."""
+        return any(task.status == "running" for task in self.tasks.values())
+
     def has_live_background_work(self) -> bool:
         """REVIEW-2 B1: answers ``runner_bridge.engine_background_busy``."""
         return bool(self.bg_steps)
@@ -1719,9 +1735,7 @@ class AntigravityStreamState:
             gate is not None
             and gate.stop_not_idle
             and not (gate.dead or gate.closed or self.result_seen)
-            and (
-                self.bg_steps or any(t.status == "running" for t in self.tasks.values())
-            )
+            and (self.bg_steps or self.work_running())
             and time.monotonic() - max(self.last_line_at, gate.last_hook_at)
             < _AGY_HOLD_SILENCE_S
         ):
@@ -1847,6 +1861,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     config_path: Path | None = None
     logger = logger
     _EXPOSE_ENGINE_STATE = True
+    _OWN_CONTINUE_CHECK = True  # #1936
     _seen_store: SeenConfigStore | None = field(default=None, init=False, repr=False)
     _notice_store: NoticeStore | None = field(default=None, init=False, repr=False)
     _trust_store: TrustStore | None = field(default=None, init=False, repr=False)
@@ -1884,9 +1899,18 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             yield refusal
             return
         from_continue = resume is not None and resume.is_continue
-        if from_continue:
+        if from_continue and (claimed := self.claimed_session()) is not None:
+            # A retry (#1915) stays with what it claimed, not the newest by now.
+            resume = ResumeToken(engine=ENGINE, value=claimed)
+        elif from_continue:
             # #1039: from here on the run is an ordinary resume by id.
             resume, continue_block = await self._resolve_continue()
+            if resume is not None and not await self._conversation_free(resume):
+                continue_block = EventFactory(ENGINE).completed_error(
+                    error=CONTINUE_BUSY_TEXT,
+                    resume=None,
+                    usage={PRESPAWN_BLOCKED_KEY: CONTINUE_BLOCK},
+                )
             if continue_block is not None:
                 yield continue_block
                 return
@@ -1950,6 +1974,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # (a warm process: for the turn's own end, #977).
         warnings: list[str] = []
         rescanned = False  # since the last turn started
+        reported = False  # the turn's own end, not a stop
         try:
             # Explicit parent ref: zero-arg super() breaks in @dataclass(slots=True).
             async with contextlib.aclosing(
@@ -1961,22 +1986,28 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     )
                     if isinstance(evt, TurnEvent) and evt.phase == "started":
                         warnings = []
-                        rescanned = False
+                        rescanned = reported = False
+                    state = warm["state"]
+                    if turn_end and state is not None and state.session_id:
+                        base = get_run_base_dir()
+                        if base is not None:  # #1936: in the order of the answers
+                            antigravity_continue.note_turn(base, state.session_id)
                     if turn_end and precheck is not None and precheck.scan is not None:
                         rows = await self._rescan(precheck, decision)
                         rescanned = True
                         for row in rows:
                             _note_warning(warnings, row)
                             yield row
-                        state = warm["state"]
                         if rows and state is not None and state.warm:
                             # R3: agy loaded its config at spawn; the next
                             # message respawns and runs every check again.
                             await self.close_warm(state, "config_changed")
-                    state = warm["state"]
+                    if isinstance(evt, CompletedEvent) and evt.ok and state is not None:
+                        evt = await self._check_trigger_timeout(evt, state)
                     if turn_end and state is not None and not agy_live.stopping(state):
                         # An error end was reported; nothing was cancelled.
                         state.unanswered = False
+                        reported = True
                     if turn_end and state is not None and state.warm:
                         # Only now is the session between turns (#977-3).
                         await agy_live.turn_ended(state)
@@ -1988,6 +2019,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         finally:
             state = warm["state"]
             if state is not None:
+                if not reported and state.work_running():
+                    state.unanswered = True  # #1926
                 self._note_cancelled_prompt(state)
             if decision.mode == "plan" and resume is not None:
                 from ..utils import antigravity_plan
@@ -2003,6 +2036,13 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # The process has exited: the conversation is free (#977-3).
                 with anyio.CancelScope(shield=True), anyio.move_on_after(5):
                     await agy_live.ended(state, died=state.warm_exit_idle)
+            elif state is not None and state.session_id:
+                base = get_run_base_dir()
+                if base is not None:  # #1936
+                    note = antigravity_continue.note_file
+                    if not reported:
+                        note = antigravity_continue.note_end
+                    note(base, state.session_id)
             if (
                 not rescanned
                 and precheck is not None
@@ -2016,7 +2056,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
     def _note_cancelled_prompt(self, state: AntigravityStreamState) -> None:
         """#1841, as a run ends: its last prompt was stopped (a cancel, a time
-        limit) before the model started on it."""
+        limit) before the model started on it, or (#1926) with a command, timer
+        or subagent still running: agy tells the model at the next start that
+        it ended, and the model goes on with "when it stops, …"."""
         conversation = state.session_id or state.expected_resume
         if not state.unanswered or conversation is None:
             return
@@ -2150,8 +2192,6 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         see the register in ``docs/reference/runners/antigravity/runner.md``).
         Never falls back to ``--continue``.
         """
-        from ..utils import antigravity_continue
-
         base = get_run_base_dir()
         reason = "no_run_dir"
         if base is not None:
@@ -2190,6 +2230,22 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             resume=None,
             usage={PRESPAWN_BLOCKED_KEY: CONTINUE_BLOCK},
         )
+
+    async def _conversation_free(self, resume: ResumeToken) -> bool:
+        """#1275: never a second ``agy`` on one conversation. The scheduler has
+        closed an idle holder; this catches one that came since (#1936). The
+        conversation is this run's from here on. False while a run is working
+        in it."""
+        await agy_live.close(resume.value, "continue", only_if_idle=True)
+        with anyio.move_on_after(2 * agy_live.EXIT_GRACE_S):
+            while (
+                holder := agy_live.entry(resume.value)
+            ) is not None or not self.claim_session(resume):
+                if agy_live.accepting(holder):
+                    return False
+                await anyio.sleep(agy_live.INJECT_POLL_S)
+            return True
+        return False
 
     def _other_folder_refusal(
         self, resume: ResumeToken | None, from_continue: bool
@@ -3469,6 +3525,47 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             state.agy_pid = pid
 
     # -- stderr (phase 03, D27) ---------------------------------------------
+
+    async def _drain_stderr_hooked(
+        self,
+        proc: Any,
+        state: AntigravityStreamState,
+        logger: Any,
+        tag: str,
+        capture: list[str],
+    ) -> None:
+        await JsonlSubprocessRunner._drain_stderr_hooked(
+            self, proc, state, logger, tag, capture
+        )
+        state.stderr_drained.set()
+
+    @staticmethod
+    async def _check_trigger_timeout(
+        evt: CompletedEvent, state: AntigravityStreamState
+    ) -> CompletedEvent:
+        options = get_run_options()
+        if options is None or options.max_elapsed_s is None:
+            return evt
+        # #1927: agy reports SUCCESS with a partial answer. Its timeout
+        # diagnostic can arrive on stderr just after the stdout result.
+        timeouts = {PRINT_TIMEOUT_FLAG, DEADLINE_STATUS}
+        if state.stderr_flags.isdisjoint(timeouts):
+            # A child can hold the pipe open after agy exits (#502). Half a
+            # second, as #1781: a busy event loop can eat 0.1 s on its own.
+            with anyio.move_on_after(_STDERR_DRAIN_GRACE_S):
+                await state.stderr_drained.wait()
+            if state.stderr_flags.isdisjoint(timeouts):
+                return evt
+        return replace(
+            evt,
+            ok=False,
+            error=PRINT_TIMEOUT_TEXT,
+            usage={
+                **(evt.usage or {}),
+                "limit": "max_elapsed",
+                ERROR_EXPLAINED_KEY: True,
+            },
+        )
 
     def on_stderr_line(self, line: str, *, state: Any, proc: Any) -> None:
         """Kill agy on the stderr lines that announce a headless hang
@@ -5038,6 +5135,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
             return out
         interrupted = status == "ERROR" and error == "interrupted"
+        if interrupted and state.work_running():
+            state.unanswered = True  # #1926: settled below; a warm /cancel
         denial_rows, denied_labels = self._resolve_denials(
             state, res.denied_actions or []
         )
@@ -5082,25 +5181,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
         usage = _with_retired_cards(usage, state)
         factory = state.factory
-        run_options = get_run_options()
-        if (
-            status == "SUCCESS"
-            and state.stderr_flags & {PRINT_TIMEOUT_FLAG, DEADLINE_STATUS}
-            and run_options is not None
-            and run_options.max_elapsed_s is not None
-        ):
-            # #1125: agy hit the trigger's `--print-timeout` and reports
-            # SUCCESS with a partial answer (REVIEW m2): a time-limit stop.
-            # Read only if agy wrote the stderr line before its result.
-            out.append(
-                factory.completed_error(
-                    error=PRINT_TIMEOUT_TEXT,
-                    answer=answer,
-                    resume=resume_token,
-                    usage={**usage, "limit": "max_elapsed", ERROR_EXPLAINED_KEY: True},
-                )
-            )
-        elif status == "SUCCESS":
+        if status == "SUCCESS":
             out.append(
                 factory.completed_ok(answer=answer, resume=resume_token, usage=usage)
             )

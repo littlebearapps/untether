@@ -212,17 +212,23 @@ class AskQuestionCommand:
     id = "aq"
     description = "Handle AskUserQuestion option buttons"
     answer_early = True
+    accepted_toasts = frozenset(_EARLY_TOASTS.values())  # #1924
     # #1068: button taps only — not in the command menu.
     callback_only = True
 
     @staticmethod
     def early_answer_toast(
-        args_text: str, *, channel_id: int | None = None
+        args_text: str,
+        *,
+        channel_id: int | None = None,
+        claim_owner: str | None = None,
     ) -> str | None:
         from ...interactive.questions import (
             ask_flow_for_callback,
             ask_tap_is_current,
+            claim_question,
             parse_ask_callback,
+            tap_holding,
         )
         from ...runners.claude import recently_resolved_ask_flow
 
@@ -242,7 +248,19 @@ class AskQuestionCommand:
                 return _resolved_toast(resolved[1])
         elif not ask_tap_is_current(tap, flow):
             return _stale_toast(tap)
+        elif claim_owner is not None and (
+            not claim_question(flow, claim_owner)
+            if tap.action == "opt"
+            else tap_holding(flow)
+        ):
+            return _ALREADY_ANSWERED_TOAST  # #1922: another tap came first
         return _EARLY_TOASTS.get(tap.action)
+
+    @staticmethod
+    def release_early_claim(owner: str) -> None:
+        from ...interactive.questions import release_question
+
+        release_question(owner)
 
     async def handle(self, ctx: CommandContext) -> CommandResult | None:
         from ...interactive.questions import (
@@ -252,6 +270,7 @@ class AskQuestionCommand:
             await_typed_answer,
             parse_ask_callback,
             record_ask_answer,
+            tap_holding,
         )
         from ...runner_bridge import (
             QUESTION_NOTED,
@@ -301,7 +320,9 @@ class AskQuestionCommand:
             logger.warning("ask_question.flow_missing", action=action)
             return CommandResult(text="No active question", notify=False)
 
-        if not ask_tap_is_current(tap, flow):
+        if not ask_tap_is_current(tap, flow) or (
+            tap_holding(flow) not in (None, ctx.callback_query_id)
+        ):
             # #1817: this question is answered; the early toast said so.
             logger.info(
                 "ask_question.stale_tap",

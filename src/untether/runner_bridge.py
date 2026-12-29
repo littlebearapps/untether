@@ -42,7 +42,7 @@ from .error_hints import codex_error_info_hint as _codex_error_info_hint
 from .error_hints import get_error_hint as _get_error_hint
 from .events import EventFactory
 from .interactive.buttons import CONTROL_CALLBACK_PREFIXES
-from .interactive.registry import _REQUEST_TO_SESSION, bind_request_stop
+from .interactive.registry import _REQUEST_TO_SESSION, RUN_STOP, bind_request_stop
 from .live_sessions import live_backend, record_session_owner, wait_closing_exited
 from .logging import bind_run_context, get_logger
 from .markdown import (
@@ -75,9 +75,11 @@ from .runner import (
     _APPROVAL_PENDING_REFIRE_S,
     ERROR_EXPLAINED_KEY,
     PRESPAWN_BUTTONS_KEY,
+    RETIRED_CARDS_KEY,
     Runner,
     RunStreamHandle,
     _sanitise_stderr,
+    hold_over_retry,
     note_pending_retire,
     note_review_card_ref,
     pop_pending_retire,
@@ -2654,8 +2656,22 @@ async def _retire_review_cards(
         await _edit_retired_card(transport, card_id, ref, text)
 
 
+async def _close_dead_cards(transport: Transport, *tokens: ResumeToken | None) -> None:
+    """#1925: a run that is over retired its conversation's open plan cards as it
+    began. Cancelled, it had no final to say so, and they kept their buttons."""
+    from .utils import antigravity_plan
+
+    dead = antigravity_plan.dead_cards(t.value for t in tokens if t is not None)
+    if dead:
+        retired = antigravity_plan.retire(dead, "closed")
+        await _retire_review_cards(transport, {RETIRED_CARDS_KEY: retired})
+
+
 async def _queue_auto_approved(
-    usage: Mapping[str, Any] | None, *, reply_to: MessageRef | None
+    transport: Transport,
+    usage: Mapping[str, Any] | None,
+    *,
+    reply_to: MessageRef | None,
 ) -> None:
     """#965 plan-auto: the card went out already approved; queue the
     approved run in the chat, the same follow-up an Approve tap queues."""
@@ -2674,6 +2690,10 @@ async def _queue_auto_approved(
         return
     if queued:
         logger.info("codex.plan.auto_enqueued", card_id=card_id)
+    elif queued is None:
+        from .telegram.commands.antigravity_plan import hold_for_message
+
+        await hold_for_message(transport, card_id)
     else:
         logger.warning("codex.plan.auto_enqueue_unavailable", card_id=card_id)
 
@@ -5083,7 +5103,11 @@ class ProgressEdits:
         """#1879: how long the oldest request that still waits here has waited;
         None when the engine has no registry of them."""
         excluded = self._surfaced_request_ids()
-        snaps = self._control_snapshots() or []
+        snaps = self._control_snapshots()
+        if snaps is None:  # #1928: Codex tells of its questions
+            es = getattr(self.stream, "engine_state", None) if self.stream else None
+            probe = getattr(es, "oldest_question_wait", None)
+            return probe() if callable(probe) else None
         return max(
             (s.age_s for s in snaps if s.request_id not in excluded), default=None
         )
@@ -6537,6 +6561,7 @@ async def send_initial_progress(
         elapsed_s=0.0,
         label=label,
     )
+    kind = "progress" if progress_ref is None else "starting_card"  # #1921
     unconfirmed = False
     # #1029: a send whose response was lost may or may not have been posted,
     # and its message id is gone either way. Send once more so the run has a
@@ -6544,7 +6569,7 @@ async def send_initial_progress(
     # lost response ends it there, so copies never pile up. A send that
     # certainly failed is not repeated.
     for attempt in range(2):
-        with message_kind("followup_progress" if followup_progress else "progress"):
+        with message_kind("followup_progress" if followup_progress else kind):
             sent_ref, _ = await _send_or_edit_message(
                 cfg.transport,
                 channel_id=channel_id,
@@ -6601,6 +6626,8 @@ class RunOutcome:
     # consumed. The engine state's copy is rewritten by every later result,
     # so a live session's wake turn would otherwise mask the run's own.
     stream_idle_class: str | None = None
+    # #1915: the engine wasn't launched; prepare the run again in this mode.
+    stricter: arrival_mode.StricterMode | None = None
 
 
 #: #614/#618: the bound on the shielded early final delivery (#591). 60 s,
@@ -6780,6 +6807,7 @@ async def run_runner_with_cancel(
     # (which iterates the generator, i.e. executes ``run_impl``) inherits it.
     stream_handle = RunStreamHandle()
     stream_token = set_run_stream_handle(stream_handle)
+    stop_token = RUN_STOP.set(running_task and running_task.cancel_requested)
     # #1789: not only ``outcome.resume``, which a later event can change.
     export_running: set[ResumeToken] = set()
 
@@ -6989,6 +7017,8 @@ async def run_runner_with_cancel(
                         # A3: Record events for /export
                         _record_export_event(evt, outcome.resume, channel_id=channel_id)
                         await edits.on_event(evt)
+                except arrival_mode.StricterMode as change:
+                    outcome.stricter = change
                 finally:
                     # #614: close the runner generator in THIS task. When the
                     # async-for is abandoned mid-body (e.g. a cancel lands
@@ -7181,8 +7211,12 @@ async def run_runner_with_cancel(
             raise non_cancelled[0] from eg
     finally:
         reset_run_stream_handle(stream_token)
+        RUN_STOP.reset(stop_token)
         for started in export_running:
             _note_export_running(started, False, channel_id)
+
+    if outcome.stricter is not None and not outcome.cancelled:
+        return outcome  # #1915: no session to sum up
 
     if outcome.cancelled:
         _record_cancelled_tokens(
@@ -7626,14 +7660,16 @@ def _note_held_mode(
     it, its card says so."""
     note = arrival_mode.started(cast(int, channel_id), cast(int, message_id))
     if note is not None:
-        tracker.note_event(
-            EventFactory(tracker.engine).action_completed(
-                action_id="untether.arrival_mode",
-                kind="note",
-                title=f"\N{INFORMATION SOURCE}\N{VARIATION SELECTOR-16} {note}",
-                ok=True,
-            )
-        )
+        tracker.note_event(_mode_row(tracker.engine, note))
+
+
+def _mode_row(engine: str, note: str) -> ActionEvent:
+    return EventFactory(engine).action_completed(
+        action_id="untether.arrival_mode",
+        kind="note",
+        title=f"\N{INFORMATION SOURCE}\N{VARIATION SELECTOR-16} {note}",
+        ok=True,
+    )
 
 
 def task_behind_card(
@@ -9074,21 +9110,28 @@ async def handle_message(
     started_at = clock()
     is_resume_line = runner.is_resume_line
     resume_strip = strip_resume_line or is_resume_line
-    runner_text = _strip_resume_lines(incoming.text, is_resume_line=resume_strip)
+    bare_text = _strip_resume_lines(incoming.text, is_resume_line=resume_strip)
     _preamble_oc = _load_outbox_settings(cfg)
     _outbox_base = _preamble_oc.outbox_dir if _preamble_oc else DEFAULT_OUTBOX_DIR
-    _run_folder = _join_outbox(_outbox_base, outbox_subdir)
-    runner_text, _folder_named = _apply_preamble_named(
-        runner_text,
-        runner.engine,
-        transport=getattr(runner, "transport", None),
-        outbox_dir=_run_folder,
-        outbox_base=_outbox_base,
-    )
-    if not _folder_named:
+    _run_subdir = outbox_subdir
+    _run_folder = _join_outbox(_outbox_base, _run_subdir)
+
+    def _prepare_text() -> str:
+        """The preamble goes by the run's mode, too."""
+        nonlocal outbox_subdir
+        text, folder_named = _apply_preamble_named(
+            bare_text,
+            runner.engine,
+            transport=getattr(runner, "transport", None),
+            outbox_dir=_run_folder,
+            outbox_base=_outbox_base,
+        )
         # #1594 (a): not told its folder (preamble off, or a turn that skips
         # it): the flat outbox as before, with no isolation between runs.
-        outbox_subdir = ""
+        outbox_subdir = _run_subdir if folder_named else ""
+        return text
+
+    runner_text = _prepare_text()
 
     progress_tracker = ProgressTracker(engine=runner.engine, clock=clock)
     # rc4 (#271): seed trigger source into meta so the footer renders it.
@@ -9559,7 +9602,14 @@ async def handle_message(
         t_edits = turn.edits if turn is not None else edits
         t_progress_ref = turn.progress_ref if turn is not None else progress_ref
         t_reply_to = turn.reply_to if turn is not None else user_ref
-        t_notify = turn.notify if turn is not None else cfg.final_notify
+        # #1927: a run its engine stopped at the trigger's limit always pushes,
+        # as one the bridge stopped does (#1412).
+        t_notify = (
+            turn.notify
+            if turn is not None
+            else cfg.final_notify
+            or (completed.usage or {}).get("limit") == "max_elapsed"
+        )
         # Idempotence: the early path and the post-return path can both
         # reach here; only the first delivery wins.
         if delivery["sent"]:
@@ -10279,7 +10329,7 @@ async def handle_message(
                 status=status,
             )
         await _retire_review_cards(cfg.transport, completed.usage)
-        await _queue_auto_approved(completed.usage, reply_to=t_reply_to)
+        await _queue_auto_approved(cfg.transport, completed.usage, reply_to=t_reply_to)
         if (
             capped_head is not None
             and final_ref is not None
@@ -10489,6 +10539,9 @@ async def handle_message(
     live_notice_sender = {"busy": False}
 
     async def _on_live_notice(kind: str, payload: dict[str, Any]) -> None:
+        if kind == "read":  # #1911: a steer Codex read while being cancelled
+            pop_followup_anchor(payload.get("command_uuid"))
+            return
         if payload.get("reason") == "budget_stop" and not budget_stop["told"]:
             budget_stop["held"].append((kind, payload))
             return
@@ -10985,6 +11038,26 @@ async def handle_message(
         await _bg_after_turn()
         await _budget_stop_close()  # #896
 
+    async def _close_cut_followup(
+        reply_to: MessageRef, card: MessageRef | None
+    ) -> None:
+        """A follow-up cancelled before its turn was opened here."""
+        try:
+            await _deliver_turn_cancelled(
+                _TurnCtx(
+                    turn=0,
+                    reason="followup",
+                    tracker=_new_turn_tracker(),
+                    reply_to=reply_to,
+                    started_at=clock(),
+                    notify=False,
+                    header=None,
+                    progress_ref=card,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("live_followup.cancel_failed", exc_info=True)
+
     async def _resolve_unrun_followups() -> None:
         """Follow-ups written into the live session whose turn never started
         (the session ended first) must not sit on "⏳ queued" forever."""
@@ -10994,21 +11067,12 @@ async def handle_message(
                 for uuid, entry in [*_FOLLOWUP_ANCHORS.items()]:
                     if entry[2] == card:
                         del _FOLLOWUP_ANCHORS[uuid]
-                try:
-                    await _deliver_turn_cancelled(
-                        _TurnCtx(
-                            turn=0,
-                            reason="followup",
-                            tracker=_new_turn_tracker(),
-                            reply_to=reply_to,
-                            started_at=clock(),
-                            notify=False,
-                            header=None,
-                            progress_ref=card,
-                        )
-                    )
-                except Exception:  # noqa: BLE001
-                    logger.debug("live_followup.cancel_failed", exc_info=True)
+                await _close_cut_followup(reply_to, card)
+        engine_state = getattr(edits.stream, "engine_state", None)
+        for uuid in getattr(engine_state, "cut_followups", ()):
+            # #1923: Claude had begun on it, so it's cancelled, not "never ran".
+            if (anchor := pop_followup_anchor(uuid)) is not None:
+                await _close_cut_followup(*anchor)
         sid = progress_tracker.resume or getattr(
             getattr(edits, "stream", None), "found_session", None
         )
@@ -11401,9 +11465,9 @@ async def handle_message(
                 incoming=incoming,
                 user_ref=user_ref,
             )
-            outcome = await run_runner_with_cancel(
+            launch = functools.partial(
+                run_runner_with_cancel,
                 runner,
-                prompt=runner_text,
                 resume_token=resume_token,
                 edits=edits,
                 running_task=running_task,
@@ -11417,6 +11481,22 @@ async def handle_message(
                 run_since=run_outbox_since,  # #1412
                 on_spawn=on_spawn,
             )
+            with hold_over_retry():
+                outcome = await launch(prompt=runner_text)
+                while (
+                    change := outcome.stricter
+                ) is not None and not outcome.cancelled:
+                    # #1915: nothing was launched. The caller resets the options.
+                    from .runners.run_options import set_run_options
+
+                    set_run_options(change.options)
+                    if label := _passed_mode(runner):
+                        progress_tracker.meta = {
+                            **(progress_tracker.meta or {}),
+                            "permissionMode": label,
+                        }
+                    await edits.on_event(_mode_row(runner.engine, change.note))
+                    outcome = await launch(prompt=_prepare_text())
             if (
                 on_spawn is not None
                 and outcome.completed is not None
@@ -11455,6 +11535,7 @@ async def handle_message(
             await edits.drop_starting_card()
             edits_scope.cancel()
     turn_task_group["tg"] = None  # it takes no more tasks
+    await _close_dead_cards(cfg.transport, resume_token, outcome.resume)
 
     # #810 (D-9): one release for every way out of the run below — final,
     # error, cancel, and the auto-resend / auto-continue / stream-idle retry

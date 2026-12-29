@@ -7,6 +7,7 @@ pre-launch checks), then the approved run's own start.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -46,7 +47,8 @@ from untether.runners import claude as claude_mod
 from untether.runners import codex_app_server as gate
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import EngineRunOptions, get_run_options
-from untether.telegram import arrival_order
+from untether.scheduler import ThreadScheduler
+from untether.telegram import approval_originator, arrival_order
 from untether.telegram.bridge import TelegramBridgeConfig
 from untether.telegram.chat_prefs import ChatPrefsStore, resolve_prefs_path
 from untether.telegram.chat_sessions import ChatSessionStore, resolve_sessions_path
@@ -60,7 +62,7 @@ from untether.telegram.types import (
 from untether.transport import MessageRef
 from untether.transport_runtime import TransportRuntime
 from untether.utils import antigravity_plan as plan_mod
-from untether.utils.paths import get_run_base_dir
+from untether.utils.paths import get_run_base_dir, get_run_sender_id
 
 pytestmark = pytest.mark.anyio
 
@@ -297,6 +299,67 @@ async def test_without_a_newer_message_the_approved_plan_runs(
     assert _refused(transport) == 0
     # Carried out once: no card of this plan is left to approve.
     assert plan_mod.claim(old.request_id, CHAT, "again")[0] == "answered"
+
+
+@pytest.mark.parametrize("path", ["direct", "queued", "run anyway"])
+@pytest.mark.parametrize(
+    ("engine", "action"),
+    [("codex", "approve"), ("codex", "a0"), ("antigravity", "approve")],
+)
+async def test_388_a_tap_that_starts_a_run_makes_its_run_the_tappers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+    action: str,
+    path: str,
+) -> None:
+    """The run replies to the bot's card, which has no sender, so with
+    ``approval_originator_only`` anyone could answer its next request."""
+    old = _card(engine)
+    old.originator = None  # an ``/at`` run's plan: anyone may answer it
+    old.extra["options"] = ["red"]
+    monkeypatch.setattr(approval_originator, "_SENDERS", OrderedDict())
+    senders: list[int | None] = []
+    real = PlanRunner.run
+
+    def run(self: PlanRunner, *args: Any) -> AsyncIterator[UntetherEvent]:
+        senders.append(get_run_sender_id())
+        return real(self, *args)
+
+    monkeypatch.setattr(PlanRunner, "run", run)
+    spent = path == "run anyway"
+    monkeypatch.setattr(
+        "untether.budget_gate.daily_gate", lambda _: (9.0, 5.0) if spent else None
+    )
+
+    done, enqueue = anyio.Event(), ThreadScheduler.enqueue
+
+    async def behind_a_run(self: ThreadScheduler, job: Any) -> None:
+        await self.note_thread_known(job.resume_token, done)
+        await enqueue(self, job)
+
+    if path == "queued":
+        monkeypatch.setattr(ThreadScheduler, "enqueue", behind_a_run)
+
+    async def script(runner: PlanRunner, transport: FakeTransport):
+        yield replace(_tap(old, action), sender_id=77)
+        if path == "queued":
+            await _wait_for(lambda: old.status != "pending")
+            await anyio.sleep(0.05)
+            assert runner.ran == []
+            done.set()
+        elif path == "run anyway":
+            await _wait_for(lambda: "Run anyway" in str(transport.send_calls))
+            button = transport.send_calls[-1]["message"].extra["reply_markup"]
+            data = button["inline_keyboard"][0][0]["callback_data"]
+            yield replace(_tap(old), data=data, sender_id=88, message_id=901)
+        await _wait_for(lambda: runner.ran)
+
+    runner, _ = await _drive(
+        tmp_path, engine, script, approval_originator_only=True, plan_mode=False
+    )
+    assert runner.ran == ["red" if action == "a0" else PROMPTS[engine]]
+    assert senders == [77]
 
 
 async def test_an_antigravity_turn_with_no_new_plan_gives_the_card_back(
@@ -1069,6 +1132,40 @@ async def test_a_continue_holds_the_chats_cards_until_its_conversation_is_known(
         assert not plan_mod.on_hold(old)
     with plan_mod.run_starting(token, CHAT + 1):
         assert not plan_mod.on_hold(old)
+
+
+async def test_1925_a_continue_in_another_topic_holds_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It took back the plan that had just approved itself in this one."""
+    held, go_on = anyio.Event(), anyio.Event()
+
+    async def gated(*_: Any, **__: Any) -> None:
+        held.set()
+        await go_on.wait()
+
+    monkeypatch.setattr(telegram_loop, "run_engine", gated)
+    seen: list[list[bool]] = []
+
+    async def script(_runner: PlanRunner, _transport: FakeTransport):
+        here, there = _card("codex"), _card("codex")
+        here.thread_id, there.thread_id = 7, 8
+        topic = {"thread_id": 8, "is_topic_message": True, "is_forum": True}
+
+        def look() -> None:
+            seen.append([plan_mod.on_hold(plan) for plan in (here, there)])
+
+        yield replace(_msg("/continue go", 11), chat_type="supergroup", **topic)
+        await held.wait()  # it is starting
+        look()
+        plan_mod._STARTING.clear()
+        yield replace(_msg("/continue go", 12), chat_type="supergroup", **topic)
+        await anyio.sleep(0.2)  # it is queued behind the first
+        look()
+        go_on.set()
+
+    await _drive(tmp_path, "codex", script)
+    assert seen == [[False, True], [False, True]]
 
 
 async def test_the_approved_run_is_queued_before_the_card_is_edited() -> None:

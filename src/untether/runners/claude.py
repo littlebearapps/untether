@@ -30,11 +30,12 @@ from typing import Any, Literal, Protocol
 import anyio
 import msgspec
 
+from .. import arrival_mode
 from ..arrival_mode import plan_auto_overruled
 from ..backends import EngineBackend, EngineConfig
 from ..background_status import CONTINUED_SUFFIX, escape_markdown, format_tokens
 from ..config import ConfigError
-from ..context import WEBHOOK_TRIGGER_PREFIX
+from ..context import WEBHOOK_TRIGGER_PREFIX, attended_context
 from ..events import EventFactory
 from ..interactive.preview import (
     format_diff_preview,
@@ -122,6 +123,7 @@ from ..model import (
     UntetherEvent,
 )
 from ..runner import (
+    _CONTINUE_EXIT_WAIT_S,
     PRESPAWN_BLOCKED_KEY,
     JsonlStreamState,
     JsonlSubprocessRunner,
@@ -136,6 +138,7 @@ from ..schemas import claude as claude_schema
 from ..session_quarantine import get_quarantine_store
 from ..settings import _resolve_config_path, load_settings_if_exists
 from ..utils import engine_argv
+from ..utils.antigravity_state import CancelledStore
 from ..utils.codex_plugin_jobs import session_plugin_job_labels, session_plugin_jobs
 from ..utils.env_audit import audit_proc_env
 from ..utils.env_policy import apply_run_env
@@ -148,12 +151,14 @@ from ..utils.paths import (
     get_run_thread_id,
 )
 from ..utils.proc_diag import CliScan, hook_clock
-from ..utils.streams import LongLine, drain_stderr
+from ..utils.streams import LineReader, LongLine, drain_stderr
 from ..utils.subprocess import (
     log_process_exit,
     manage_subprocess,
     redact_env_i_args,
     signal_pid_group,
+    terminate_process,
+    wait_for_process,
     wrap_with_env_i,
 )
 from .extra_args_guard import (
@@ -536,6 +541,10 @@ async def write_user_message(session_id: str, text: str, *, command_uuid: str) -
         # Record before writing: command_lifecycle can race the send.
         state.injected_commands[command_uuid] = time.monotonic()
         state.awaiting_injected[command_uuid] = time.monotonic()
+        before = state.unfinished, state.cancel_noted
+        state.unfinished = True
+        if not state.turn_open:
+            text = _with_cancelled_note(text, session_id, state)
     payload = {
         "type": "user",
         "uuid": command_uuid,
@@ -549,6 +558,7 @@ async def write_user_message(session_id: str, text: str, *, command_uuid: str) -
         if state is not None:
             state.injected_commands.pop(command_uuid, None)
             state.awaiting_injected.pop(command_uuid, None)
+            state.unfinished, state.cancel_noted = before
         logger.warning(
             "claude.live_session.write_failed",
             session_id=session_id,
@@ -743,43 +753,97 @@ def live_session_loop_closeable(session_id: str) -> bool:
     )
 
 
+def _started_in(path: str) -> str | None:
+    """The folder the conversation was started in."""
+    with open(path, "rb") as fh:
+        for raw in fh:
+            if b'"cwd"' in raw:
+                with contextlib.suppress(ValueError, AttributeError):
+                    if cwd := json.loads(raw).get("cwd"):
+                        return cwd
+    return None
+
+
+def _last_message_at(path: str) -> float:
+    """When the transcript's last message was written (0.0: it has none)."""
+    window = 1 << 18
+    with open(path, "rb") as fh:
+        size = fh.seek(0, os.SEEK_END)
+        while True:
+            start = max(0, size - window)
+            fh.seek(start)
+            lines = fh.read(size - start).split(b"\n")
+            for raw in reversed(lines[1:] if start else lines):
+                if b'"timestamp"' not in raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                    if row["type"] in ("user", "assistant") and not row.get(
+                        "isSidechain"
+                    ):
+                        return datetime.fromisoformat(row["timestamp"]).timestamp()
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+            if start == 0:
+                return 0.0
+            window *= 8
+
+
 def _continue_target(cwd: Path | None) -> str | None:
-    """#1884: the conversation ``claude --continue`` picks in *cwd*: the newest
-    transcript in that folder's directory (2.1.358). A conversation stays in the
-    folder it was started in, also when it's resumed from another one, so the
-    live process that holds it can have been spawned anywhere. None when it
-    can't be told; ``translate`` then catches a clash."""
+    """#1884: the conversation a ``/continue`` in *cwd* resumes: the one with the
+    newest message in that folder's directory. Not ``claude --continue``'s own
+    choice (2.1.358: the newest file), since Claude writes to the file again as
+    it exits, so any session that closes becomes the newest (#1936). A
+    conversation stays in the folder it was started in, also when it's resumed
+    from another one, so the live process that holds it can have been spawned
+    anywhere. ``a/b`` and ``a-b`` share one directory; like the CLI, only the
+    folder's own conversations count. None when it can't be told; ``translate``
+    then catches a clash."""
     home = os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
-    folder = re.sub(r"[^a-zA-Z0-9]", "-", os.path.realpath(cwd or "."))
+    here = os.path.realpath(cwd or ".")
+    folder = re.sub(r"[^a-zA-Z0-9]", "-", here)
     try:
         files = [
-            (entry.stat().st_mtime, entry.name)
+            (entry.stat().st_mtime, entry.path)
             for entry in os.scandir(Path(home, "projects", folder))
-            if entry.name.endswith(".jsonl") and not entry.name.startswith("agent-")
+            if re.fullmatch(r"\w[\w-]*\.jsonl", entry.name)
+            and not entry.name.startswith("agent-")
         ]
     except OSError:
         return None
-    return max(files)[1].removesuffix(".jsonl") if files else None
+    newest, target = 0.0, None
+    for written, path in sorted(files, reverse=True):
+        if written < newest:
+            break  # no later message in this one or any after it
+        with contextlib.suppress(OSError):
+            at = _last_message_at(path)
+            if at > newest and _started_in(path) == here:
+                newest, target = at, Path(path).stem
+    return target
 
 
-async def _continue_owners(cwd: Path | None) -> list[tuple[str, LiveSession]]:
-    """The live sessions a ``/continue`` in *cwd* can meet: spawned there, or
-    holding the conversation it picks."""
-    if not _LIVE_SESSIONS:
-        return []
+async def _continue_owners(
+    cwd: Path | None,
+) -> tuple[str | None, list[tuple[str, LiveSession]]]:
+    """The conversation a ``/continue`` in *cwd* resumes, and the live session
+    that holds it. Every one spawned there when it can't be told."""
     target = await anyio.to_thread.run_sync(_continue_target, cwd)
-    return [
+    return target, [
         (sid, live)
         for sid, live in _LIVE_SESSIONS.items()
-        if live.state.spawn_cwd == cwd or sid == target
+        if (sid == target if target else live.state.spawn_cwd == cwd)
     ]
 
 
 async def close_idle_live_sessions_for_continue(cwd: Path | None) -> int:
-    """#1275: close the clean-idle live sessions a ``/continue`` in *cwd* can
-    meet (reason ``continue``). Returns how many were closed."""
+    """#1275: close the clean-idle live session a ``/continue`` in *cwd* resumes
+    (reason ``continue``), and one an earlier ``/continue`` started: every
+    ``/continue`` waits in the same queue until that one has ended. Returns how
+    many were closed."""
     closed = 0
-    for sid, _live in await _continue_owners(cwd):
+    owners = (await _continue_owners(cwd))[1]
+    earlier = [i for i in _LIVE_SESSIONS.items() if i[1].state.continued]
+    for sid in dict([*owners, *earlier]):
         if live_session_loop_closeable(sid):
             closed += await close_live_session(sid, "continue", only_if_idle=True)
     return closed
@@ -793,19 +857,22 @@ CONTINUE_BUSY_TEXT = (
 
 async def _release_live_sessions_for_continue(
     cwd: Path | None, *, poll_s: float = 0.25
-) -> list[str]:
-    """#1275: clear the way for a ``/continue`` in *cwd*.
+) -> tuple[str | None, list[str]]:
+    """#1275: clear the way for a ``/continue`` in *cwd*, and say which
+    conversation it resumes (#1936: only the process that holds it is closed).
 
-    ``claude --continue`` resumes the newest session in its directory, which
-    is usually one a live process here still owns. A second process on that
-    session would take over its registries before it could take the session
+    The newest conversation is usually one a live process here still owns. A
+    second process on that session would take over its registries before it could take the session
     lock (held by the live run), then block with nobody reading its output.
     A clean-idle owner is closed now, like a due loop fire (#925), and waited
     for until it has exited. A busy one (turn, background work, pending
     approval) isn't waited out: its ids are returned and nothing spawns.
     """
     logged = False
-    while owners := await _continue_owners(cwd):
+    while True:
+        target, owners = await _continue_owners(cwd)
+        if not owners:
+            return target, []
         busy = [
             sid
             for sid, live in owners
@@ -813,14 +880,13 @@ async def _release_live_sessions_for_continue(
         ]
         if busy:
             logger.info("claude.live_session.continue_refused_busy", sessions=busy)
-            return busy
+            return target, busy
         if not logged:
             logged = True
             logger.info("claude.live_session.continue_wait", sessions=len(owners))
         # A follow-up landing first makes it busy: refused next pass.
         await close_idle_live_sessions_for_continue(cwd)
         await anyio.sleep(poll_s)
-    return []
 
 
 def stop_live_session_input(session_id: str) -> bool:
@@ -982,6 +1048,8 @@ async def close_live_session(
         _expire_session_wakeups(session_id)
     tasks = live_task_descriptions(live.state)
     live.close_tasks = list(tasks)
+    if tasks and reason in _CANCEL_REASONS:
+        live.state.unfinished = True  # #1930: what was to follow them
     logger.info(
         "claude.live_session.stdin_closed",
         session_id=session_id,
@@ -1047,6 +1115,20 @@ async def close_live_session(
 _USER_CLOSE_REASONS = frozenset(
     {"cancel", "new", "drain", "options_changed", "continue"}
 )
+# #1930: closes that cancel what Claude hadn't done yet.
+_CANCEL_REASONS = frozenset({"cancel", "new", "max_elapsed"})
+# Claude Code saves a prompt before the model sees it, and carries it out with
+# the next one although the run was stopped; the same goes for what it meant to
+# do once background work had ended (2.1.358).
+CANCELLED_PROMPT_NOTE = (
+    "[From Untether: the user cancelled your work before this message. Drop"
+    " every earlier request in this conversation that you haven't finished (what"
+    " you have already done stays done), and anything you still meant to do once"
+    " background work finished or stopped. Take any of it up again only if the"
+    " user asks for it or builds on it after this note, for example by saying to"
+    " continue. Don't mention this note.]"
+)
+_CANCELLED_FILE = "claude_cancelled.json"
 # #1877: closes after which no tool call and no turn may start: the user said
 # stop, or the process still has the old settings, or its budget or time is up.
 _STOP_NOW_REASONS = frozenset(
@@ -2391,11 +2473,11 @@ class ClaudeStreamState:
     # #793: the last plan file (``…/.claude/plans/*.md``) this session tried
     # to write. Only for a CLI whose request doesn't name its plan file.
     plan_file_path: str | None = None
-    # Those writes as (path, content) by tool_use id: per file the last one
-    # that went through, then the ones without a result. No content: read the
-    # file. It is the source of truth: ExitPlanMode's ``input.plan`` lags it by
-    # one write when both are issued in the same message.
-    plan_writes: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    # Those writes as (path, content, went through) by tool_use id: per file the
+    # last one that went through, then the ones without a result. No content:
+    # read the file. It is the source of truth: ExitPlanMode's ``input.plan``
+    # lags it by one write when both are issued in the same message.
+    plan_writes: dict[str, tuple[str, str | None, bool]] = field(default_factory=dict)
     # #1860: per ExitPlanMode request, its plan file and the writes before it.
     # The CLI holds a later one until the request is answered, but its call can
     # reach us before the request does: so taken at ExitPlanMode's own call.
@@ -2405,8 +2487,12 @@ class ClaudeStreamState:
     plan_bases: dict[str, tuple[str | None, frozenset[str]]] = field(
         default_factory=dict
     )
-    # #1835: the plan (None: chat text only) under each held card's Approve.
+    # #1835: the plan (None: chat text only) under each plan card's Approve. An
+    # ordinary card (not in ``outline_shown``) doesn't show it, but it's fixed too.
     outline_plans: dict[str, str | None] = field(default_factory=dict)
+    # #1913: the cards whose plan file had text when they were made (or got it
+    # from a write reported later).
+    outline_with_file: set[str] = field(default_factory=set)
     # Cumulative seconds the session spent in Anthropic-side rate-limit waits (#349).
     # #790: only *throttling* events accrue (a `rejected` snapshot, or the
     # legacy retry_after_ms/reset-ts shape) — `allowed` heartbeats never do.
@@ -2556,6 +2642,20 @@ class ClaudeStreamState:
     spawn_cwd: Path | None = None
     # #1884: a ``/continue`` run whose conversation another run of ours holds.
     continue_clash: str | None = None
+    # #1936: started by a /continue, and the conversation that one resumes
+    # (None: Claude picks it).
+    continued: bool = False
+    continue_target: str | None = None
+    # #1930: a prompt was written and Claude hasn't finished its turn (or work
+    # it was waiting for was cancelled). Still True when the run is
+    # stopped: the next prompt gets a note. ``cancel_noted``: this one did.
+    unfinished: bool = False
+    cancel_noted: bool = False
+    # The last turn's result has come and nobody had stopped it.
+    turn_answered: bool = False
+    # #1923: follow-ups a stop cut off after Claude had begun on them, whose
+    # turn was never opened here.
+    cut_followups: set[str] = field(default_factory=set)
     # #1467: the runner's ``_spawn_settings`` at spawn (None: not live).
     spawn_settings: tuple[Any, ...] | None = None
     # #776: a ScheduleWakeup the CLI will fire itself while stdin stays open
@@ -5035,6 +5135,9 @@ _PLAN_CAPTION_PROMPTING = (
 _PLAN_CAPTION_OVERRULED = (  # #1874
     " This chat is no longer in plan-auto, so the plan isn't approved by itself."
 )
+_PLAN_CAPTION_CHANGING = (  # #1916
+    " The permission mode was being changed just then, so the plan waits for you."
+)
 _PLAN_APPROVED_FEEDBACK = "✅ Plan approved — Claude will carry it out now"
 _PLAN_APPROVED_FEEDBACK_RESUMES = " · plan mode resumes when it's done"
 
@@ -5060,7 +5163,9 @@ def _plan_approve_caption(state: ClaudeStreamState) -> str | None:
         caption = _PLAN_CAPTION_CARRY_OUT
         if _plan_mode_resumes(state):
             caption += _PLAN_CAPTION_RESUMES
-        if state.plan_overruled_by is not None:
+        if state.plan_overruled_by == arrival_mode.CHANGING:
+            caption += _PLAN_CAPTION_CHANGING
+        elif state.plan_overruled_by is not None:
             caption += _PLAN_CAPTION_OVERRULED
         return caption
     if state.prompting_mode:
@@ -5546,6 +5651,46 @@ def _context_pct(used: int, window: int) -> int:
 
 def _positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _cancelled_prompts() -> CancelledStore:
+    """#1930: conversations whose next prompt gets ``CANCELLED_PROMPT_NOTE``."""
+    return CancelledStore(_resolve_config_path(None).with_name(_CANCELLED_FILE))
+
+
+def _with_cancelled_note(
+    prompt: str, session_id: str | None, state: ClaudeStreamState
+) -> str:
+    """#1930. A bare slash command goes out as it is and leaves the mark."""
+    if (
+        not session_id
+        or state.cancel_noted
+        or prompt.startswith("/")
+        or session_id not in _cancelled_prompts()
+    ):
+        return prompt
+    state.cancel_noted = True
+    logger.info("claude.cancelled_prompt.noted", session_id=session_id)
+    return f"{CANCELLED_PROMPT_NOTE}\n\n{prompt}"
+
+
+def _answers(event: claude_schema.StreamJsonMessage, state: ClaudeStreamState) -> bool:
+    """The model has started on the prompt (thinking alone does nothing yet),
+    or its turn has ended with nobody stopping it."""
+    if isinstance(event, claude_schema.StreamResultMessage):
+        return (
+            not state.turn_open
+            and event.terminal_reason
+            not in claude_schema.CLAUDE_ABORTED_TERMINAL_REASONS
+        )
+    return (
+        isinstance(event, claude_schema.StreamAssistantMessage)
+        and event.parent_tool_use_id is None
+        and any(
+            not isinstance(block, claude_schema.StreamThinkingBlock)
+            for block in event.message.content
+        )
+    )
 
 
 def _context_windows_path() -> Path:
@@ -6520,6 +6665,7 @@ def _observe_loop_tool_use(
                 chat_id=int(chat_id),
                 thread_id=thread_id,
                 fallback_first_user_message=state.first_user_message_text,
+                context=attended_context(get_run_context()),
                 **_loop_caps(),
             )
         except loop_scheduler.LoopSchedulerError as exc:
@@ -6664,6 +6810,8 @@ def _register_cron_from_input(
             # forum topic leave this loop alone.
             thread_id=get_run_thread_id(),
             fallback_first_user_message=state.first_user_message_text,
+            # #1909: the job works where this run does.
+            context=attended_context(get_run_context()),
             **_loop_caps(),
         )
     except loop_scheduler.LoopSchedulerError as exc:
@@ -7979,6 +8127,7 @@ def _observe_plan_file_write(
         file_path,
         # Line endings as when it's read back.
         content.replace("\r\n", "\n") if isinstance(content, str) else None,
+        False,
     )
     state.plan_file_path = file_path
 
@@ -7992,13 +8141,17 @@ def _note_plan_basis(
     needn't be the last one written. For an older CLI, take that one."""
     path, before = state.plan_exit_calls.pop(
         request.tool_use_id or "",
-        (state.plan_file_path, frozenset(state.plan_writes)),
+        # A sub-agent's plan isn't in the file of its parent.
+        (None, frozenset())
+        if request.agent_id
+        else (state.plan_file_path, frozenset(state.plan_writes)),
     )
     named = request.input.get("planFilePath")
     if isinstance(named, str) and named:
         path = named
     waiting = state.exitplanmode_plans.keys()
     state.plan_bases = {k: v for k, v in state.plan_bases.items() if k in waiting}
+    state.outline_plans = {k: v for k, v in state.outline_plans.items() if k in waiting}
     state.plan_bases[request_id] = path, before
 
 
@@ -8010,15 +8163,16 @@ def _plan_file_write_done(
     no longer shows the plan is taken back, and Claude asks again."""
     if tool_use_id not in state.plan_writes:
         return []
-    path, _ = state.plan_writes[tool_use_id]
+    path, content, _ = state.plan_writes[tool_use_id]
     if ok:  # it stands on its own: that file's writes before it are history
         for older in list(state.plan_writes):
             if older == tool_use_id:
                 break
             if state.plan_writes[older][0] == path:
                 del state.plan_writes[older]
-        if _read_plan_file(path):  # it's there: from now on the file decides
-            state.plan_writes[tool_use_id] = path, None
+        if _read_plan_file(path) is not None:  # from now on the file decides
+            content = None
+        state.plan_writes[tool_use_id] = path, content, True
     else:
         del state.plan_writes[tool_use_id]
     session_id = factory.resume.value if factory.resume else None
@@ -8027,10 +8181,20 @@ def _plan_file_write_done(
         if _REQUEST_TO_SESSION.get(rid) != session_id:
             del state.outline_plans[rid]  # answered
             continue
+        if rid not in state.outline_shown:  # an ordinary card: nothing to correct
+            file, before = state.plan_bases.get(rid, (None, ()))
+            # A failed write changed nothing: if the file did, someone else did it.
+            if ok and file == path and tool_use_id in before:
+                _note_card_plan(
+                    state, rid, _waiting_plan(state, rid, session_id=session_id)
+                )
+            continue
         if (
             rid in _INFLIGHT_CONTROL_RESPONSES
             or _waiting_plan(state, rid, session_id=session_id) == shown
         ):
+            if (_plan_file_text(state, rid) or "").strip():
+                state.outline_with_file.add(rid)
             continue
         del state.outline_plans[rid]
         state.pending_control_requests.pop(rid, None)
@@ -8088,16 +8252,17 @@ def _resolve_exitplanmode_plan(
         request_id, (state.plan_file_path, state.plan_writes.keys())
     )
     written = [
-        content
-        for use_id, (file, content) in state.plan_writes.items()
+        write
+        for use_id, (file, *write) in state.plan_writes.items()
         if file == path and use_id in before
     ]
-    if written and written[-1] and written[-1].strip():
-        file_body, source = written[-1], "write"
-    elif path is not None:
-        disk = _read_plan_file(path)
-        if disk is not None and disk.strip():
-            file_body, source = disk, "file"
+    content, done = written[-1] if written else (None, False)
+    disk = _read_plan_file(path) if path is not None else None
+    # A write that went through only stands in while its file can't be read.
+    if content and content.strip() and not (done and disk is not None):
+        file_body, source = content, "write"
+    elif disk is not None and disk.strip():
+        file_body, source = disk, "file"
     if file_body is None:
         return (input_body or None), "input"
     if input_body and input_body.strip() != file_body.strip():
@@ -8147,6 +8312,21 @@ def _send_plan_back(
     ]
 
 
+def _plan_file_text(state: ClaudeStreamState, request_id: str) -> str | None:
+    path, _ = state.plan_bases.get(request_id, (state.plan_file_path, None))
+    return _read_plan_file(path) if path is not None else None
+
+
+def _note_card_plan(
+    state: ClaudeStreamState, request_id: str, plan: str | None
+) -> None:
+    """The plan that this card's Approve is about; see ``_plan_changed_under_card``."""
+    state.outline_plans[request_id] = plan
+    state.outline_with_file &= state.outline_plans.keys()
+    if (_plan_file_text(state, request_id) or "").strip():
+        state.outline_with_file.add(request_id)
+
+
 def _waiting_plan(
     state: ClaudeStreamState, request_id: str, *, session_id: str | None
 ) -> str | None:
@@ -8159,6 +8339,33 @@ def _waiting_plan(
         decision="shown",
     )
     return body if body and body.strip() else None
+
+
+def _plan_changed_under_card(
+    state: ClaudeStreamState, request_id: str, *, session_id: str
+) -> bool:
+    """#1860, #1856: Approve would carry out another plan than the card is about.
+    The CLI reads the plan file at the approval (2.1.358), not at its request."""
+    shown = state.outline_plans[request_id]
+    body, source = _resolve_exitplanmode_plan(
+        state,
+        request_id,
+        state.exitplanmode_plans.get(request_id, ""),
+        session_id=session_id,
+        decision="shown",
+    )
+    if (body if body and body.strip() else None) != shown:
+        return True
+    disk = _plan_file_text(state, request_id)
+    if source == "write":
+        # #1913: what Claude wrote, but its write has no result yet. By the time
+        # of a tap it's on disk, so the file must say the same.
+        if disk is None:
+            return request_id in state.outline_with_file
+        return disk != shown
+    # The request's own plan stands in for a file without text: right for one
+    # that never had any, but not for one emptied under the card.
+    return request_id in state.outline_with_file and not (disk and disk.strip())
 
 
 def _reset_outline(state: ClaudeStreamState) -> None:
@@ -9278,6 +9485,10 @@ def translate_claude_event(
         # session for it, and keep its anchor so the "not run" notice is true.
         state.awaiting_injected.pop(event.command_uuid, None)
         state.unplanned_commands.pop(event.command_uuid, None)
+        if not state.turn_open:
+            if not state.awaiting_injected:
+                state.unfinished = not state.turn_answered
+            state.cancel_noted = False
         logger.info(
             "claude.live_session.injected_not_run",
             session_id=factory.resume.value if factory.resume else None,
@@ -10548,7 +10759,7 @@ def _translate_claude_event_base(
                                 # In the message with the buttons.
                                 outline = f"{outline}\n\n---\n\n{_UNREAD_NOTE}"
                             state.outline_shown[request_id] = outline
-                            state.outline_plans[request_id] = plan
+                            _note_card_plan(state, request_id, plan)
                             outline_detail["outline_full_text"] = outline
                             # #383: say what approving does.
                             if caption := _plan_approve_caption(state):
@@ -10666,6 +10877,12 @@ def _translate_claude_event_base(
                         tool_name=getattr(request, "tool_name", ""),
                         tool_input=getattr(request, "input", {}),
                     )
+                    if is_exit_plan_mode:  # #1913
+                        _note_card_plan(
+                            state,
+                            request_id,
+                            _waiting_plan(state, request_id, session_id=session_id),
+                        )
                     state.request_origin[request_id] = (
                         getattr(request, "agent_id", None) or None,
                         why,
@@ -10919,6 +11136,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     use_api_billing: bool = False
     session_title: str = "claude"
     logger = logger
+    _OWN_CONTINUE_CHECK = True  # #1275, #1936
 
     # Phase 2: Control channel support
     supports_control_channel: bool = True
@@ -11029,12 +11247,13 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             and plan_session is not None
             and plan_state is not None
             and request_id in plan_state.outline_plans
-            and _waiting_plan(plan_state, request_id, session_id=plan_session)
-            != plan_state.outline_plans[request_id]
+            and _plan_changed_under_card(
+                plan_state, request_id, session_id=plan_session
+            )
         ):
-            # #1860, #1856: the plan file changed under the card (a write that
-            # failed just now, a hook, a person). Same answer as without a tap,
-            # and the tap reads "withdrew", not "approved".
+            # The plan file changed under the card (a write that failed just
+            # now, a hook, a person). Same answer as without a tap, and the tap
+            # reads "withdrew", not "approved".
             approved, rejects_plan = False, False
             deny_message = _PLAN_CHANGED_DENY
             _OUTLINE_PENDING.add(plan_session)
@@ -11315,6 +11534,8 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         *,
         state: Any,
     ) -> list[str]:
+        if resume is not None and resume.is_continue and state.continue_target:
+            resume = ResumeToken(engine=ENGINE, value=state.continue_target)
         return self._build_args(prompt, resume)
 
     def stdin_payload(
@@ -11689,7 +11910,11 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     # to 60 s, and a wake turn the CLI starts from an
                     # already-queued notification needs no stdin line.
                     await self._drain_plan_rearm_pre_yield(state, stdin=session_stdin)
+                # The watchdog leaves unread lines alone while an answer is
+                # being sent (#1923: they say what a stop has cut off).
+                stream.stdout_paused = stream.did_emit_completed
                 yield evt
+                stream.stdout_paused = False
             if state.continue_clash is not None:
                 # #1884: two processes on one conversation, and this one would
                 # wait on the session lock for good. Killed: at EOF the CLI
@@ -13638,6 +13863,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # #1884: before anything is registered for it.
                 state.continue_clash = sid
                 return []
+        turn, waiting = state.turn, bool(state.awaiting_injected)
         events = translate_claude_event(
             data,
             title=self.session_title,
@@ -13663,6 +13889,25 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # after events are yielded (see _drain_auto_approve)
 
         if state.turns_over_at is None:
+            if state.turn != turn:
+                state.unfinished = True  # a wake turn has no prompt of ours
+                state.turn_answered = False
+            answers = _answers(data, state)
+            if isinstance(data, claude_schema.StreamResultMessage):
+                state.turn_answered = answers
+            elif (
+                isinstance(data, claude_schema.StreamCommandLifecycleMessage)
+                and data.state == "completed"
+                and waiting
+                and not state.turn_open
+            ):  # a line folded into a turn, reported after its result
+                answers = state.turn_answered
+            if not state.awaiting_injected and answers:
+                if not isinstance(data, claude_schema.StreamAssistantMessage):
+                    state.unfinished = False
+                if state.cancel_noted and state.factory.resume is not None:
+                    state.cancel_noted = False
+                    _cancelled_prompts().set(state.factory.resume.value, False)
             return events
         return _without_late_turn(
             state,
@@ -13671,11 +13916,56 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             written_at=getattr(data, "written_at", None),
         )
 
+    def _note_cancelled_prompt(
+        self, state: ClaudeStreamState, session_id: str | None, *, cut_off: bool
+    ) -> None:
+        """#1930, as a run ends. ``cut_off``: it was cancelled, which a restart
+        does too, but then nobody took the prompt back."""
+        from ..shutdown import is_shutting_down
+
+        cut_off = cut_off and not is_shutting_down()
+        if not session_id or not (
+            cut_off
+            or state.live_close_reason in _CANCEL_REASONS
+            or state.interrupt_reason in _CANCEL_REASONS
+        ):
+            return
+        if state.unfinished or (cut_off and _live_native_tasks(state)):
+            saved = _cancelled_prompts().set(session_id, True)
+            logger.info(
+                "claude.cancelled_prompt.marked", session_id=session_id, saved=saved
+            )
+
+    async def _note_cut_followups(
+        self, proc: Any, stdout: LineReader, state: ClaudeStreamState
+    ) -> None:
+        """#1923: a stop while the answer before a follow-up is still being sent
+        leaves the follow-up's lines unread. Which ones had Claude begun on? Two
+        that start in a row share a turn (#1173)."""
+        with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+            terminate_process(proc)  # first, or it begins after this look
+            await wait_for_process(proc, timeout=2)
+            started = {state.pending_command_uuid, *state.superseded_started} - {None}
+            for line in (await stdout.unread()).splitlines():
+                with contextlib.suppress(ValueError, AttributeError):
+                    row = json.loads(line)
+                    if row.get("type") == "command_lifecycle":
+                        if row.get("state") == "started":
+                            started.add(row.get("command_uuid"))
+                    elif row.get("type") == "result":
+                        started.clear()
+                    elif row.get("type") == "assistant" and not row.get(
+                        "parent_tool_use_id"
+                    ):
+                        state.cut_followups |= started
+
     def _session_held(self, session_id: str, state: ClaudeStreamState) -> bool:
         """Another run of ours has this session (its registries or its lock)."""
         owner = _SESSION_BG_STATE.get(session_id)
         if owner is not None and owner is not state:
             return True
+        if session_id == state.continue_target:
+            return False  # the lock is our own (``claim_session``)
         return self.lock_for(ResumeToken(engine=ENGINE, value=session_id)).value == 0
 
     def process_error_events(
@@ -13776,13 +14066,34 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # reach run_impl, so they are never checked.
         # #1275: first, so a closed idle session no longer counts toward the
         # #838 ceiling either. A busy one refuses before any spawn.
-        if (
-            resume is not None
-            and resume.is_continue
-            and await _release_live_sessions_for_continue(get_run_base_dir())
-        ):
-            yield self._continue_busy_event()
-            return
+        continue_target: str | None = None
+        if resume is not None and resume.is_continue:
+            busy: list[str] = []
+            give_up = time.monotonic() + _CONTINUE_EXIT_WAIT_S
+            # A retry (#1915) stays with what it claimed, not the newest by now.
+            while (continue_target := self.claimed_session()) is None:
+                continue_target, busy = await _release_live_sessions_for_continue(
+                    get_run_base_dir()
+                )
+                if busy or continue_target is None:
+                    break
+                # A run that is just starting (or exiting) isn't a live session
+                # yet (or any more), but has the lock.
+                if self.claim_session(
+                    ResumeToken(engine=ENGINE, value=continue_target)
+                ):
+                    break
+                if time.monotonic() >= give_up:
+                    logger.info(
+                        "claude.live_session.continue_refused_busy",
+                        sessions=[continue_target],
+                    )
+                    busy = [continue_target]
+                    break
+                await anyio.sleep(0.25)
+            if busy:
+                yield self._continue_busy_event()
+                return
         block_result = self._check_prespawn_ram_guard(resume)
         if block_result is not None:
             yield block_result
@@ -13793,12 +14104,6 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if refusal is not None:
             yield refusal
             return
-
-        state = self.new_state(prompt, resume)
-        self.start_run(prompt, resume, state=state)
-
-        tag = self.tag()
-        run_logger = self.get_logger()
         if self._effective_permission_mode() is not None:
             # #812: warm the cached `--help` probe off the event loop so the
             # (synchronous) build_args below only reads the cache.
@@ -13806,6 +14111,19 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 await anyio.to_thread.run_sync(
                     cli_supports_hook_events, self.claude_cmd
                 )
+        # #1915: no await from here to the spawn.
+        await arrival_mode.check_start(self.engine)
+
+        state = self.new_state(prompt, resume)
+        state.continued = resume is not None and resume.is_continue
+        state.continue_target = continue_target
+        self.start_run(prompt, resume, state=state)
+        prompt = _with_cancelled_note(
+            prompt, continue_target or (resume.value if resume else None), state
+        )
+
+        tag = self.tag()
+        run_logger = self.get_logger()
         cmd = [self.command(), *self.build_args(prompt, resume, state=state)]
         payload = self.stdin_payload(prompt, resume, state=state)
         env = apply_run_env(self.env(state=state), get_run_context())  # #1120
@@ -13854,6 +14172,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         pty_master_fd: int | None = None
         pty_slave_fd: int | None = None
         this_proc_stdin: Any = None
+        cut_off = False
 
         try:
             if use_control_channel:
@@ -13934,6 +14253,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     await proc.stdin.send(payload)
                     await proc.stdin.aclose()
 
+                state.unfinished = True
                 stream = JsonlStreamState(expected_session=resume)
                 # #346 thread the ClaudeStreamState into the generic stream
                 # so the wedge detector in runner_bridge can duck-type against
@@ -14076,16 +14396,24 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                                 abs_cap_s=live_session_max_s,
                             )
                         )
-                    async for evt in self._iter_jsonl_events(
-                        stdout=proc.stdout,
-                        stream=stream,
-                        state=state,
-                        resume=resume,
-                        logger=run_logger,
-                        pid=proc.pid,
-                        session_stdin=this_proc_stdin if use_control_channel else None,
-                    ):
-                        yield evt
+                    stdout = LineReader(proc.stdout)
+                    try:
+                        async for evt in self._iter_jsonl_events(
+                            stdout=stdout,
+                            stream=stream,
+                            state=state,
+                            resume=resume,
+                            logger=run_logger,
+                            pid=proc.pid,
+                            session_stdin=this_proc_stdin
+                            if use_control_channel
+                            else None,
+                        ):
+                            yield evt
+                    except BaseException:
+                        if state.awaiting_injected:
+                            await self._note_cut_followups(proc, stdout, state)
+                        raise
                     # #590: refresh the descendant snapshot while the
                     # subprocess is still alive — after exit, /proc children
                     # links are gone and pgroup escapees become invisible.
@@ -14172,6 +14500,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         )
                     yield evt
 
+        except BaseException as exc:
+            cut_off = not isinstance(exc, Exception)  # cancelled, or closed
+            raise
         finally:
             # #667: stream.proc_returncode is assigned only on the happy path
             # (after `rc = await proc.wait()` in the try body). Cancellation
@@ -14213,6 +14544,9 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                         _sid = stream.found_session.value
                 except (NameError, AttributeError):
                     pass
+            self._note_cancelled_prompt(
+                state, _sid or state.continue_target, cut_off=cut_off
+            )
             if _sid:
                 try:
                     _cleanup_session_registries(_sid, owner_state=state)

@@ -7,6 +7,7 @@ lifecycle timers shrunk to fractions of a second.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import time
@@ -1353,6 +1354,8 @@ async def test_829_b2_max_hold_close_stopped_by_sigint_is_not_quarantined(
 
     _settings(monkeypatch, post_result_bg_max_hold=0.5)
     _progress_env(eof_mode="until_sigint")
+    # A loaded host needs longer to stop the fake CLI.
+    monkeypatch.setitem(_TIMINGS, "_live_close_sigint_grace_s", 3.0)
     clock = _CloseClock()
     with capture_logs() as logs:
         runner, _ = await _run("bg_agent_silent", on_event=clock.on_event)
@@ -1379,6 +1382,8 @@ async def test_829_b2_cancel_close_stopped_by_sigint_is_not_quarantined(
 
     _settings(monkeypatch)
     _progress_env(eof_mode="until_sigint")
+    # A loaded host needs longer to stop the fake CLI.
+    monkeypatch.setitem(_TIMINGS, "_live_close_sigint_grace_s", 3.0)
     notices: list[tuple[str, dict]] = []
 
     async def cancel(evt: Any) -> None:
@@ -2605,7 +2610,7 @@ def test_1001_tasks_stopped_by_exit_window() -> None:
 
 
 async def test_1275_continue_closes_the_idle_live_session_it_resumes(
-    monkeypatch: pytest.MonkeyPatch, quarantine: QuarantineStore
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quarantine: QuarantineStore
 ) -> None:
     """#1275: a /continue while a live process still owns the cwd's newest
     session. Before the fix the second process took over the session's
@@ -2614,6 +2619,7 @@ async def test_1275_continue_closes_the_idle_live_session_it_resumes(
     closed first and the /continue starts once it has exited."""
     from untether.model import ResumeToken, StartedEvent
 
+    _transcripts(tmp_path, monkeypatch, Path.cwd(), "older", SID)
     _settings(monkeypatch, post_result_limbo_grace=30.0)  # A would stay idle
     os.environ["FAKE_CLAUDE_SCENARIO"] = "followup"
     runner = _LiveRunner(claude_cmd=str(FAKE_CLI), permission_mode="bypassPermissions")
@@ -2655,9 +2661,27 @@ def _transcripts(
     slug = re.sub(r"[^a-zA-Z0-9]", "-", str(folder.resolve()))
     files = tmp_path / "config" / "projects" / slug
     files.mkdir(parents=True)
-    for age, sid in enumerate(reversed(oldest_first)):
-        (files / f"{sid}.jsonl").touch()
-        os.utime(files / f"{sid}.jsonl", (1000 - age, 1000 - age))
+    for at, sid in enumerate(oldest_first, start=100):
+        _message(files / f"{sid}.jsonl", at, folder)
+
+
+def _message(path: Path, at: int, folder: Path) -> None:
+    """One message, *at* seconds past the epoch, and the lines Claude Code
+    2.1.358 adds to the file as it exits."""
+    stamp = f"1970-01-01T00:{at // 60:02}:{at % 60:02}.000Z"
+    rows = [
+        {
+            "type": "assistant",
+            "isSidechain": False,
+            "timestamp": stamp,
+            "cwd": str(folder.resolve()),
+        },
+        {"type": "last-prompt", "lastPrompt": "hi", "sessionId": path.stem},
+        {"type": "cost-state", "sessionId": path.stem},
+    ]
+    with path.open("a") as fh:
+        fh.writelines(json.dumps(row) + "\n" for row in rows)
+    os.utime(path, (at, at))
 
 
 async def _live_elsewhere_then_continue(
@@ -2719,12 +2743,63 @@ async def test_1884_continue_closes_the_conversation_open_in_another_project(
 ) -> None:
     """A, /ctx set B, back to A within a minute, /continue: it hung."""
     _transcripts(tmp_path, monkeypatch, tmp_path / "project_a", "older", SID)
-    old, now, events = await _live_elsewhere_then_continue(tmp_path, monkeypatch)
+    with structlog.testing.capture_logs() as logs:
+        old, now, events = await _live_elsewhere_then_continue(tmp_path, monkeypatch)
     assert old.state.spawn_cwd == tmp_path / "project_b"
+    # #1936: by id; --continue would take the file written last.
+    args = [e["args"] for e in logs if e["event"] == "runner.start"][-1]
+    assert f"--resume={SID}" in args and "--continue" not in args
     assert old.state.live_close_reason == "continue"
     (done,) = [e for e in events if isinstance(e, CompletedEvent)]
     assert done.ok and now is not None and now is not old
     assert not quarantine.is_quarantined("claude", SID)
+
+
+def test_1936_the_newest_message_decides_not_the_newest_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    here = tmp_path / "here"
+    _transcripts(tmp_path, monkeypatch, here, "old", "newest", "closed-last")
+    found = {f.stem: f for f in (tmp_path / "config").rglob("*.jsonl")}
+    old, newest, closed_last = found["old"], found["newest"], found["closed-last"]
+    _message(newest, 200, tmp_path / "elsewhere")  # resumed from there
+    _message(old.parent / "lookalike.jsonl", 300, tmp_path / "he-re")
+    for name in ("-copy", "copy\t1"):  # not ids the CLI can resume
+        _message(old.parent / f"{name}.jsonl", 300, here)
+    noise = {"timestamp": "1970-01-01T00:10:00.000Z"}
+    with newest.open("a") as fh:  # the message is far from the end of the file
+        fh.write(json.dumps({"type": "file", "content": "x" * 600_000}) + "\n")
+    with old.open("a") as fh:
+        fh.write(json.dumps({"type": "assistant", "isSidechain": True, **noise}))
+        fh.write("\n" + json.dumps({"type": "queue-operation", **noise}))
+        fh.write('\n["timestamp"]\n{"timestamp": cut')
+    (old.parent / "empty.jsonl").touch()
+    for path in (newest, old, closed_last, old.parent / "empty.jsonl"):
+        os.utime(path, (900, 900))
+    assert claude_mod._continue_target(here) == "newest"
+
+
+async def test_1936_an_earlier_continue_does_not_hold_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every /continue waits in one queue, so the one that is open and idle is
+    closed too, not only the session this one resumes."""
+    _transcripts(tmp_path, monkeypatch, tmp_path / "here", "earlier", "newest")
+    closed: list[str] = []
+
+    async def fake_close(sid: str, reason: str, **_: Any) -> bool:
+        closed.append(sid)
+        return True
+
+    monkeypatch.setattr(claude_mod, "close_live_session", fake_close)
+    for sid in ("earlier", "other", "newest"):
+        state = ClaudeStreamState()
+        state.completed_turns, state.turn_open = 1, False
+        state.continued = sid == "earlier"
+        live = LiveSession(session_id=sid, state=state, stdin=None)
+        monkeypatch.setitem(claude_mod._LIVE_SESSIONS, sid, live)
+    await claude_mod.close_idle_live_sessions_for_continue(tmp_path / "here")
+    assert sorted(closed) == ["earlier", "newest"]
 
 
 async def test_1884_a_clash_nobody_foresaw_ends_the_new_process(
@@ -2755,17 +2830,22 @@ async def test_1884_continue_refuses_while_that_conversation_is_busy(
     )
     with anyio.fail_after(3):
         busy = await claude_mod._release_live_sessions_for_continue(tmp_path / "here")
-    assert busy == ["busy"]
+    assert busy == ("busy", ["busy"])
 
 
 async def test_1884_another_chats_older_conversation_stays_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only the newest conversation of the folder is the one /continue takes."""
-    _transcripts(tmp_path, monkeypatch, tmp_path / "here", "other", "newest")
+    """Only the newest conversation of the folder is the one /continue takes.
+    #1936: also when the other one works in that folder too, and when closing
+    it earlier made its file the newest."""
+    here = tmp_path / "here"
+    _transcripts(tmp_path, monkeypatch, here, "other", "newest")
+    (other,) = (tmp_path / "config").rglob("other.jsonl")
+    os.utime(other, (500, 500))
     state = ClaudeStreamState()
-    state.spawn_cwd = Path("/elsewhere")
-    state.completed_turns = 1
+    state.spawn_cwd = here
+    state.completed_turns, state.turn_open = 1, False
     monkeypatch.setitem(
         claude_mod._LIVE_SESSIONS,
         "other",
@@ -2779,10 +2859,11 @@ async def test_1884_another_chats_older_conversation_stays_open(
 
     monkeypatch.setattr(claude_mod, "close_live_session", fake_close)
     with anyio.fail_after(3):
-        assert (
-            await claude_mod._release_live_sessions_for_continue(tmp_path / "here")
-            == []
+        assert (await claude_mod._release_live_sessions_for_continue(here)) == (
+            "newest",
+            [],
         )
+        assert await claude_mod.close_idle_live_sessions_for_continue(here) == 0
     assert closed == []
 
 
@@ -2811,7 +2892,7 @@ async def test_1275_continue_ignores_live_sessions_in_other_dirs(
 
 
 async def test_1275_continue_refuses_fast_behind_a_busy_live_session(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A live session in the /continue's directory with a turn in progress
     isn't waited out (that could take hours): the /continue refuses at once
@@ -2819,6 +2900,7 @@ async def test_1275_continue_refuses_fast_behind_a_busy_live_session(
     from untether.model import ResumeToken
     from untether.runner import PRESPAWN_BLOCKED_KEY
 
+    _transcripts(tmp_path, monkeypatch, Path.cwd())  # none: it can't be told
     state = ClaudeStreamState()  # no completed turn yet: busy, not idle
     state.spawn_cwd = None  # the run's base dir in tests
     claude_mod._LIVE_SESSIONS["busy"] = LiveSession(

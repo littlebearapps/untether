@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -1574,6 +1575,100 @@ async def test_1738_tap_under_a_plan_outline_guards_its_progress_card(
     assert await _tap_cancel(cfg, message_id=43)  # another run's card
 
 
+def _button(data: str) -> dict[str, str]:
+    return {"text": "x", "callback_data": data}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("command", "request_id"),
+    [("claude_control", "da:gone"), ("claude_control", "r-gone"), ("ia", "r-gone")],
+)
+@pytest.mark.parametrize(
+    ("shows", "taken_off"),
+    [
+        ("its own and cancel", True),
+        ("none any more", False),
+        ("another request too", False),
+    ],
+)
+async def test_1935_an_expired_card_loses_its_buttons_not_its_text(
+    control_registries, command: str, request_id: str, shows: str, taken_off: bool
+) -> None:
+    """After a restart: the toast says "expired", and the plan stays readable.
+    A message that has become the run's answer, or a live card, is left alone."""
+    from untether.telegram.api_schemas import decode_update
+    from untether.telegram.parsing import parse_incoming_update
+
+    data = f"{command}:approve:{request_id}"
+    rows = [
+        [_button(data), _button(f"{command}:deny:{request_id}")],
+        [_button("untether:cancel")],
+    ]
+    if shows == "none any more":
+        rows = []
+    elif shows == "another request too":
+        rows.append([_button(f"{command}:approve:r-other")])
+    entities = [{"type": "bold", "offset": 0, "length": 4}]
+    card = {
+        "message_id": 44,
+        "chat": {"id": 123, "type": "private"},
+        "text": "Plan: do it",
+        "entities": entities,
+        "reply_markup": {"inline_keyboard": rows},
+    }
+    query = {"id": "cb-1", "from": {"id": 1}, "data": data, "message": card}
+    update = decode_update(json.dumps({"update_id": 1, "callback_query": query}))
+    tap = parse_incoming_update(update, chat_id=123)
+    assert isinstance(tap, TelegramCallbackQuery)
+    transport = FakeTransport()
+    args = (*_parse_callback_data(data), None, {}, AsyncMock(), None, False, None)
+    cfg = make_cfg(transport)
+    await _dispatch_callback(cfg, tap, *args, tap.callback_query_id)
+
+    assert [c["text"] for c in cfg.bot.callback_calls] == ["This request has expired"]
+    edits = [c for c in transport.edit_calls if c["ref"].message_id == 44]
+    assert len(edits) == taken_off
+    if taken_off:
+        message = edits[0]["message"]
+        assert message.text == "Plan: do it"
+        assert message.extra["entities"] == entities
+        assert message.extra["reply_markup"] == {"inline_keyboard": []}
+
+
+@pytest.mark.anyio
+async def test_1935_a_message_edited_since_the_tap_keeps_its_new_text(
+    control_registries, monkeypatch
+) -> None:
+    """It became the run's answer while the tap was being answered."""
+    from untether.telegram import tap_guard
+
+    data = "claude_control:approve:r-gone"
+    markup = {"inline_keyboard": [[_button(data)]]}
+    tap_guard.note_buttons_sent(123, 44, markup)
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    answer = cfg.bot.answer_callback_query
+
+    async def answered(*args, **kwargs):
+        tap_guard.note_buttons_sent(123, 44, None, text="The answer")
+        return await answer(*args, **kwargs)
+
+    monkeypatch.setattr(cfg.bot, "answer_callback_query", answered)
+    tap = TelegramCallbackQuery(
+        transport="telegram",
+        chat_id=123,
+        message_id=44,
+        callback_query_id="cb-1",
+        data=data,
+        sender_id=1,
+        raw={"message": {"text": "Plan: do it", "reply_markup": markup}},
+    )
+    args = (*_parse_callback_data(data), None, {}, AsyncMock(), None, False, None)
+    await _dispatch_callback(cfg, tap, *args, tap.callback_query_id)
+    assert not [c for c in transport.edit_calls if c["ref"].message_id == 44]
+
+
 @pytest.mark.anyio
 async def test_1738_refused_tap_does_not_hold_up_cancel(
     monkeypatch, control_registries, clock
@@ -2204,3 +2299,32 @@ async def test_1818_the_client_passes_on_the_text_telegram_took(
     else:
         await client.edit_message_text(123, 42, text, reply_markup=markup)
     assert first_shown("req-q", 0) == clock.now
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tapped", [True, False], ids=["tapped", "withdrawn"])
+async def test_1935_a_delete_in_another_topic_holds_nothing(clock, tapped) -> None:
+    """Only a message of the same topic can move up under the finger."""
+    from untether.telegram import tap_guard
+    from untether.telegram.api_models import Chat, Message
+
+    def in_topic(message_id: int, markup, **kw) -> None:
+        message = Message(
+            message_id=message_id,
+            chat=Chat(id=123, type="supergroup"),
+            message_thread_id=7,
+            is_topic_message=True,
+        )
+        tap_guard.note_buttons_sent(123, message_id, markup, message=message, **kw)
+
+    in_topic(44, _keyboard("ia:approve:r1"))
+    if tapped:
+        tap_guard.note_card_tapped(123, 44, "ia:approve:r1")
+    in_topic(44, _CANCEL_ONLY)
+    clock.now += 20
+    tap_guard.note_buttons_sent(123, 44, None, deleted=True)
+    clock.now += 0.3
+    held = partial(tap_guard.new_request_tapped, 123, 45, "ia:approve:r2")
+    assert not held(thread_id=8)
+    assert not held(thread_id=None)  # General
+    assert held(thread_id=7)

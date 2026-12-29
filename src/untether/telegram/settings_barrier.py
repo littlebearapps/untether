@@ -63,6 +63,8 @@ _IN_FLIGHT: dict[int, dict[int, anyio.Event]] = {}
 _ANNOUNCED: set[anyio.Event] = set()
 # Chat, message and command of each one in flight.
 _COMMANDS: dict[anyio.Event, tuple[int, int, str | None]] = {}
+# Those that change the permission mode, and their chat (#1915, #1916).
+_MODE_CHANGES: dict[anyio.Event, int] = {}
 
 
 class _TaskGroup(Protocol):
@@ -71,6 +73,7 @@ class _TaskGroup(Protocol):
 
 def _landed(done: anyio.Event) -> None:
     done.set()
+    _MODE_CHANGES.pop(done, None)
     chat_id, message_id, _ = _COMMANDS.pop(done, (0, 0, None))
     chat = _IN_FLIGHT.get(chat_id)
     if chat is not None and chat.get(message_id) is done:
@@ -88,19 +91,62 @@ def written() -> None:
         _landed(done)
 
 
-def _register(chat_id: int, message_id: int, command: str | None) -> anyio.Event:
+def _changes_mode(command: str | None, args: str) -> bool:
+    """Whether it changes the chat's permission mode, once it is through."""
+    if command == "planmode":
+        return args.strip().lower() != "show"
+    if command != "config":
+        return False
+    from .commands.config import classify_config_action, parse_config_args
+
+    return (
+        parse_config_args(args)[0] == "pm"
+        and classify_config_action(args) == "mutating"
+    )
+
+
+def _register(
+    chat_id: int, message_id: int, command: str | None, args: str
+) -> anyio.Event:
     done = _IN_FLIGHT.setdefault(chat_id, {})[message_id] = anyio.Event()
     _COMMANDS[done] = (chat_id, message_id, command)
+    if _changes_mode(command, args):
+        _MODE_CHANGES[done] = chat_id
     return done
 
 
+def mode_changing(chat_id: int) -> bool:
+    """#1916: a change of the chat's permission mode has reached the bot and is
+    neither saved nor refused yet. What it will be isn't known."""
+    return chat_id in _MODE_CHANGES.values()
+
+
+async def mode_settled(chat_id: int) -> bool:
+    """#1915: wait for those changes. False when one still isn't through after
+    ``WAIT_S``. A settings command never waits for a run, so a run may wait here."""
+    if not mode_changing(chat_id):
+        return True
+    started = anyio.current_time()
+    with anyio.move_on_after(WAIT_S):
+        while changes := [d for d, chat in _MODE_CHANGES.items() if chat == chat_id]:
+            await changes[0].wait()  # one more may have come meanwhile
+    settled = not mode_changing(chat_id)
+    logger.info(
+        "run.mode_wait",
+        chat_id=chat_id,
+        waited_s=round(anyio.current_time() - started, 2),
+        settled=settled,
+    )
+    return settled
+
+
 def announce(
-    chat_id: int, message_id: int, command: str | None = None
+    chat_id: int, message_id: int, command: str | None = None, args: str = ""
 ) -> Callable[[], None]:
     """Register a settings command that can't be started yet (it waits behind a
     voice note, #1869). Call the result once the message has been routed: one
     that wasn't started after all holds nothing."""
-    done = _register(chat_id, message_id, command)
+    done = _register(chat_id, message_id, command, args)
     _ANNOUNCED.add(done)
 
     def routed() -> None:
@@ -119,6 +165,7 @@ def start_soon(
     *args: Any,
     wait: bool = False,
     command: str | None = None,
+    command_args: str = "",
 ) -> None:
     """Start a settings command, registered before this returns.
 
@@ -129,7 +176,7 @@ def start_soon(
     if done is not None and done in _ANNOUNCED:
         _ANNOUNCED.discard(done)
     else:
-        done = _register(chat_id, message_id, command)
+        done = _register(chat_id, message_id, command, command_args)
 
     async def _run() -> None:
         arrival_mode.SOURCE.set(done)  # whose writes these are (#1869)
@@ -146,7 +193,14 @@ def start_soon(
 class Guarded:
     """A task group whose ``start_soon`` goes through :func:`start_soon`."""
 
-    __slots__ = ("_chat_id", "_command", "_message_id", "_task_group", "_wait")
+    __slots__ = (
+        "_args",
+        "_chat_id",
+        "_command",
+        "_message_id",
+        "_task_group",
+        "_wait",
+    )
 
     def __init__(
         self,
@@ -156,7 +210,9 @@ class Guarded:
         *,
         wait: bool = False,
         command: str | None = None,
+        args: str = "",
     ) -> None:
+        self._args = args
         self._task_group = task_group
         self._chat_id = chat_id
         self._message_id = message_id
@@ -172,6 +228,7 @@ class Guarded:
             *args,
             wait=self._wait,
             command=self._command,
+            command_args=self._args,
         )
 
 
@@ -180,11 +237,13 @@ def commands_before(
 ) -> list[anyio.Event]:
     """The settings commands sent before *message_id* that haven't landed
     (``listen``: only those that set the listen mode)."""
-    in_flight = _IN_FLIGHT.get(chat_id, {})
+    # Not ``_IN_FLIGHT``: two taps on one /config menu share its message id.
     return [
         done
-        for mid, done in in_flight.items()
-        if mid < message_id and (not listen or _COMMANDS[done][2] in LISTEN_COMMANDS)
+        for done, (chat, mid, command) in _COMMANDS.items()
+        if chat == chat_id
+        and mid < message_id
+        and (not listen or command in LISTEN_COMMANDS)
     ]
 
 

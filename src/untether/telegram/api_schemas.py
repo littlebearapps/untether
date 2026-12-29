@@ -5,6 +5,8 @@ Derived from telegram-api.html in the repository.
 
 from __future__ import annotations
 
+from typing import Any
+
 import msgspec
 
 __all__ = [
@@ -128,6 +130,10 @@ class CallbackQueryMessage(msgspec.Struct, forbid_unknown_fields=False):
     # thread id is a reply-chain root, not a topic.
     message_thread_id: int | None = None
     is_topic_message: bool | None = None
+    # #1935: to take the buttons off a card and leave the rest as it is.
+    text: str | None = None
+    entities: list[dict[str, Any]] | None = None
+    reply_markup: dict[str, Any] | None = None
 
 
 class CallbackQuery(msgspec.Struct, forbid_unknown_fields=False):

@@ -4,6 +4,8 @@ import contextlib
 import math
 import os
 import re
+import signal
+import time
 import tomllib
 from collections.abc import AsyncIterator
 from contextvars import ContextVar
@@ -42,6 +44,7 @@ from ..utils.env_policy import (
 )
 from ..utils.error_display import redact_error_secrets
 from ..utils.paths import get_run_base_dir, relativize_command, relativize_path
+from ..utils.subprocess import _pid_alive, signal_pid_group
 from .extra_args_guard import (
     SECURITY_DOC_REF,
     BlockedArg,
@@ -1008,6 +1011,114 @@ def translate_codex_event(
             return []
 
 
+_QUESTION_WAIT_NOTE = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Codex seemed to be only waiting for"
+    " an answer, so Untether ended this run. Reply to go on."
+)
+
+
+@dataclass(slots=True)
+class _QuestionWait:
+    """#1933: is exec's Codex doing nothing but waiting for an answer?
+
+    With its sleep tool off, Codex waits with a timer in its code tool, or for
+    agents it doesn't have. Exec names the tool but not what runs in it, so a
+    timer is a code cell (``exec``, then ``wait`` while it runs on) in which
+    nothing else happens. No time counts while a command, a tool or an agent is
+    still at work.
+
+    Silence has the long limit: it can't be told from Codex thinking or writing.
+    Exec reports a cell as completed when it only yields, a ``wait`` not until
+    it returns, and nothing while Codex writes (seen: 223 s). In a resumed run
+    it reports no tools at all (0.180.0). There a final answer that doesn't end
+    the turn is the only sign of a question, so it has the long limit too.
+    shortcut: a shell ``sleep`` counts as work, until Codex waits that way
+    without being told to."""
+
+    asked: bool = False
+    shown: bool = False  # the question is on the card
+    worked: bool = False  # it may be at work on something since it asked
+    waited: float = 0.0  # seconds spent in timers since the last work
+    cell_since: float | None = None  # a timer tool is open
+    quiet_since: float = 0.0  # the last event
+    for_agents: bool = False  # the last timer waits for agents it doesn't have
+    open_work: set[str] = field(default_factory=set)
+    agents: int = 0
+
+    def turn_edge(self) -> None:
+        self.asked = self.shown = self.worked = self.for_agents = False
+        self.waited = 0.0
+        self.cell_since = None
+
+    def note(self, item: Any, *, started: bool, now: float) -> None:
+        since = self.quiet_since if self.cell_since is None else self.cell_since
+        self.quiet_since = now
+        if isinstance(
+            item,
+            codex_schema.AgentMessageItem
+            | codex_schema.ReasoningItem
+            | codex_schema.TodoListItem  # open until the turn ends
+            | codex_schema.ErrorItem,
+        ):
+            # Just after the question it's "I'll wait"; later on Codex went on.
+            # ``waited`` stays, or a word after each timer would wait for ever.
+            if self.waited or self.cell_since is not None:
+                self.worked = True
+            if getattr(item, "phase", None) == "final_answer":
+                self.shown = False
+                if not self.asked:
+                    self.turn_edge()
+                    self.asked = self.worked = True
+            return
+        self.open_work.discard(item.id)
+        tool = None
+        if isinstance(item, codex_schema.UnknownItem):
+            if item.item_type == "tool_call":
+                tool = item.payload.get("tool")
+            elif (
+                item.item_type == "sub_agent_activity"
+                and not started
+                and item.payload.get("kind") in ("completed", "interrupted")
+            ):
+                self.agents = max(0, self.agents - 1)
+        elif isinstance(item, codex_schema.CollabToolCallItem):
+            if item.tool == "wait" and not self.agents:
+                tool = "wait"
+            elif item.tool != "wait" and not started and item.status == "completed":
+                self.agents += 1  # spawned, or given more to do
+        if tool == "request_user_input_async":
+            self.turn_edge()
+            self.asked = True
+        elif tool in ("exec", "wait", "sleep"):
+            self.for_agents = isinstance(item, codex_schema.CollabToolCallItem)
+            if started:
+                self.cell_since = now
+                return
+            if tool == "wait" and self.cell_since is None:
+                # Codex's code ``wait`` has no started event: Codex may have
+                # been thinking, and the cell done long since.
+                self.worked = True
+            self.waited += now - since
+            self.cell_since = None
+        else:
+            self.worked = True
+            self.waited = 0.0
+            if self.cell_since is not None:
+                self.cell_since = now
+            if started:
+                self.open_work.add(item.id)
+
+    def left(self, now: float, *, idle_s: float, long_s: float) -> float | None:
+        """Seconds until the wait has lasted long enough; None = not waiting."""
+        if not self.asked or self.open_work or self.agents:
+            return None
+        limit = long_s if self.worked and not self.for_agents else idle_s
+        left = limit - self.waited
+        if self.cell_since is not None:
+            return left - (now - self.cell_since)
+        return left if left <= 0 else long_s - (now - self.quiet_since)
+
+
 @dataclass(slots=True)
 class CodexRunState:
     factory: EventFactory
@@ -1016,6 +1127,7 @@ class CodexRunState:
     turn_agent_messages: list[_AgentMessageSummary] = field(default_factory=list)
     # #1882: the questions among them; what Codex says next must not hide one.
     turn_questions: list[str] = field(default_factory=list)
+    question_wait: _QuestionWait = field(default_factory=_QuestionWait)  # #1933
     turn_index: int = 0
     # #987: Codex emits each config warning twice (two item ids, one message).
     seen_warnings: set[str] = field(default_factory=set)
@@ -1449,6 +1561,12 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
     # One line can be up to 10 MB (``utils.streams``).
     _READ_AHEAD_BYTES: int = 16 * 1024 * 1024
+    # #1933: how long Codex may do nothing but wait for an answer. The long one
+    # is for what may be work: silence (a 4,000-word answer: 150 s), or a timer
+    # after it worked on something since it asked (it may look at that again
+    # after each timer). Better a long wait than an answer that's cut off.
+    _QUESTION_WAIT_S: float = 15.0
+    _QUESTION_WAIT_LONG_S: float = 900.0
 
     async def _iter_jsonl_events(
         self,
@@ -1468,7 +1586,10 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         Lines are read ahead of the consumer: it pauses while an answer is
         delivered, and Codex can finish the goal and exit meanwhile, after
         which the drain closes stdout. Past ``_READ_AHEAD_BYTES`` it waits for
-        the consumer, so Codex's own writes block instead of using our memory."""
+        the consumer, so Codex's own writes block instead of using our memory.
+
+        #1933: a run that only waits for an answer nobody can give is ended,
+        with the question as its answer."""
         stream.followup_turns = stream.starts_own_turns = True
         held = 0
         room = anyio.Event()
@@ -1493,7 +1614,30 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         async with anyio.create_task_group() as tg:
             tg.start_soon(read_ahead)
             async with receive:
-                async for raw_line in receive:
+                while True:
+                    wait = state.question_wait
+                    left = self._question_wait_left(state)
+                    if left is not None:
+                        if not wait.shown:
+                            left = min(left, self._QUESTION_WAIT_S)
+                        # Lines already read come first, however long the
+                        # consumer paused.
+                        left = max(left, 1.0)
+                    try:
+                        with anyio.move_on_after(left) as quiet:
+                            raw_line = await receive.receive()
+                    except anyio.EndOfStream:
+                        break
+                    if quiet.cancelled_caught:
+                        if (self._question_wait_left(state) or 0) > 0:
+                            if not wait.shown:
+                                wait.shown = True
+                                for evt in self._question_row(state):
+                                    yield evt
+                            continue
+                        tg.start_soon(self._stop_process, pid)
+                        yield self._end_on_question(stream, state, resume, pid)
+                        continue
                     if isinstance(raw_line, Exception):
                         raise raw_line
                     held -= len(raw_line)
@@ -1518,6 +1662,79 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 ok=False,
                 error=f"{self.process_label} exited before the turn finished",
             )
+
+    async def _stop_process(self, pid: int) -> None:
+        """Exec has no request that ends a turn; on SIGTERM it saves the thread
+        and quits, as on /cancel."""
+        signal_pid_group(pid, signal.SIGTERM)
+        for _ in range(int(self._KILL_ESCALATION_S / 0.05)):
+            if not _pid_alive(pid):
+                return
+            await anyio.sleep(0.05)
+        signal_pid_group(pid, signal.SIGKILL)
+
+    def _question_wait_left(self, state: CodexRunState) -> float | None:
+        return state.question_wait.left(
+            time.monotonic(),
+            idle_s=self._QUESTION_WAIT_S,
+            long_s=self._QUESTION_WAIT_LONG_S,
+        )
+
+    @staticmethod
+    def _question_row(state: CodexRunState) -> list[UntetherEvent]:
+        """What Codex asked, on the card: it may be waiting for the answer, and
+        exec shows a question only at the end."""
+        text = (state.final_answer or "").strip()
+        question = " ".join(text.split())
+        # A resumed run shows no question tool: it may be a slow end of the turn.
+        # Codex puts the options of a question below it, one "- " line each.
+        guess = state.resumed or not state.turn_questions
+        options = any(
+            asked.rstrip().rpartition("\n")[2].startswith("- ")
+            for asked in (text, *state.turn_questions)
+        )
+        if guess and "?" not in text and not options:
+            return []
+        return [
+            state.factory.action_completed(
+                action_id="codex.question",
+                kind="note",
+                title="❓ Codex asked (reply once it ends, or after /cancel): "
+                + question,
+                ok=True,
+            )
+        ]
+
+    def _end_on_question(
+        self,
+        stream: JsonlStreamState,
+        state: CodexRunState,
+        resume: ResumeToken | None,
+        pid: int,
+    ) -> UntetherEvent:
+        """#1933: the result of a turn that only waits for an answer."""
+        logger.info(
+            "codex.exec.question_wait_ended",
+            pid=pid,
+            questions=len(state.turn_questions),
+            worked=state.question_wait.worked,
+        )
+        state.question_wait.turn_edge()
+        state.session_notes.append(_QUESTION_WAIT_NOTE)
+        usage = self._exec_usage(state, None)
+        if state.completed_turns:
+            return self._goal_turn_completed(state, ok=True, usage=usage)
+        state.completed_turns += 1
+        stream.did_emit_completed = True
+        event = state.factory.completed_ok(
+            answer=state.final_answer or "",
+            resume=stream.found_session or resume,
+            usage=usage,
+        )
+        self._log_completed_event(
+            logger=logger, pid=pid, event=event, source="question_wait"
+        )
+        return event
 
     def _goal_turn_completed(
         self,
@@ -1571,14 +1788,14 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         return None
 
     def _exec_usage(
-        self, state: CodexRunState, turn_usage: codex_schema.Usage
+        self, state: CodexRunState, turn_usage: codex_schema.Usage | None
     ) -> dict[str, Any] | None:
         # #1746: the process's first turn reports the thread's total and each
         # later one only its own use, so their sum is the total that
         # ``usage_scope`` promises.
-        for key, value in msgspec.to_builtins(turn_usage).items():
+        for key, value in (msgspec.to_builtins(turn_usage) or {}).items():
             state.usage_total[key] = state.usage_total.get(key, 0) + (value or 0)
-        usage: dict[str, Any] | None = dict(state.usage_total)
+        usage: dict[str, Any] | None = dict(state.usage_total) or None
         safe = self._permission_mode() == CODEX_SAFE_PERMISSION_MODE
         usage = self._read_only_unattended(usage, "safe" if safe else None)
         return self._untrusted_usage(state, usage)
@@ -1630,6 +1847,25 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         found_session: ResumeToken | None,
     ) -> list[UntetherEvent]:
         factory = state.factory
+        if isinstance(
+            data,
+            codex_schema.ItemStarted
+            | codex_schema.ItemUpdated
+            | codex_schema.ItemCompleted,
+        ):
+            state.question_wait.note(
+                data.item,
+                started=not isinstance(data, codex_schema.ItemCompleted),
+                now=time.monotonic(),
+            )
+        elif isinstance(
+            data,
+            codex_schema.TurnStarted
+            | codex_schema.TurnCompleted
+            | codex_schema.TurnFailed,
+        ):
+            state.question_wait.turn_edge()
+        state.question_wait.quiet_since = time.monotonic()  # also a reconnect
         if state.completed_turns:
             goal_events = self._translate_goal_turn(data, state)
             if goal_events is not None:
@@ -1695,6 +1931,13 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 state.turn_agent_messages.append(
                     _AgentMessageSummary(text=text, phase=message_phase)
                 )
+                if state.resumed:
+                    # A final answer that didn't end the turn was a question.
+                    state.turn_questions = [
+                        message.text.strip()
+                        for message in state.turn_agent_messages
+                        if message.phase == "final_answer"
+                    ][:-1]
                 selected = _select_final_answer(state.turn_agent_messages)
                 if selected is not None:
                     for question in reversed(state.turn_questions):
@@ -1710,7 +1953,12 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 )
             ) if state.turn_agent_messages:
                 # Exec prints the question as the message just before this.
-                state.turn_questions.append(state.turn_agent_messages[-1].text.strip())
+                question = state.turn_agent_messages[-1].text.strip()
+                state.turn_questions.append(question)
+                if question not in (state.final_answer or ""):  # as commentary
+                    state.final_answer = "\n\n".join(
+                        filter(None, (state.final_answer, question))
+                    )
             case codex_schema.ItemCompleted(
                 item=codex_schema.ErrorItem(message=message)
             ):

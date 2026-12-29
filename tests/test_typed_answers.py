@@ -205,6 +205,24 @@ async def test_1818_the_next_question_is_not_answered_unread(
     assert any("That's a new question" in t for t in _texts(transport))
 
 
+@pytest.mark.parametrize("other", [False, True], ids=["plain", "after-other"])
+async def test_1922_a_tap_that_is_being_handled_comes_first(
+    responder: _Responder, other: bool
+) -> None:
+    """It had said "Selected" already, but the typed text was recorded."""
+    flow = _ask(responder, "Tree", "Metal")
+    flow.awaiting_text = other
+    assert questions.claim_question(flow, "tap")
+    reply = {} if other else {"reply_to_message_id": 6}
+    _on_card(6, RID, for_s=30)
+    transport = await _drive(_runner(), _typed("oak", 1, **reply))
+    assert flow.answers == {} and flow.current_index == 0
+    assert any("you just tapped counts" in t for t in _texts(transport))
+    questions.release_question("tap")  # it failed: the question is open again
+    await _drive(_runner(), _typed("oak", 2, **reply))
+    assert flow.answers == {"Tree?": "oak"}
+
+
 async def test_1818_other_still_takes_a_quick_answer(responder: _Responder) -> None:
     """After a tap on Other the question has been read."""
     flow = _ask(responder, "Tree", "Metal")

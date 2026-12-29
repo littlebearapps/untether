@@ -378,6 +378,10 @@ for line in sys.stdin:
             sys.stdout.write(SC["partial"][20:] + "\n")
         for note in SC.get("on_interrupt", []):  # #1792
             out(note)
+        for p in CUR.get("steers", []) if SC.get("steer_read_on_interrupt") else []:
+            out({"method": "item/started", "params": {"threadId": p["threadId"],
+                 "turnId": "turn-1", "item": {"type": "userMessage", "id": "um-s",
+                 "clientId": p.get("clientUserMessageId"), "content": p["input"]}}})
         if SC.get("interrupt_error"):
             out({"id": rid, "error": {"code": -32600, "message": "no active turn"}})
         else:
@@ -470,6 +474,12 @@ for line in sys.stdin:
         out({"id": rid, "result": {"data": [thread(t) for t in SC.get("listed", [])]}})
     elif method == "turn/start":
         tid = CUR["tid"] = msg["params"]["threadId"]
+        for n in SC.get("before_turn", []):
+            out(n)
+        if SC.get("turn_start_error"):
+            out({"id": rid, "error": {"code": -32600,
+                 "message": SC["turn_start_error"]}})
+            continue
         CUR["n"] = CUR.get("n", 0) + 1
         if CUR["n"] >= 2:
             followup(rid, tid, CUR["n"])
@@ -799,13 +809,43 @@ async def test_full_auto_runs_read_only_where_codex_would_save_trust(
 
 
 @pytest.mark.anyio
-async def test_full_auto_read_only_quietly_when_codex_default_is_read_only(
-    tmp_path: Path, project: Path, gate_calls: list[str]
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize(
+    ("sandbox_mode", "trusted", "row"),
+    [
+        (None, False, "codex.untrusted_read_only"),
+        ("read-only", False, "codex.configured_read_only"),
+        ("read-only", True, "codex.configured_read_only"),
+        (None, True, None),
+    ],
+)
+async def test_1919_full_auto_says_why_it_is_read_only(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    sandbox_mode: str | None,
+    trusted: bool,
+    row: str | None,
+    resume: bool,
 ) -> None:
-    fake = Fake(tmp_path, config={})  # no projects, no sandbox_mode
-    events = await _run(_runner(fake))
-    assert fake.requests("thread/start")[0]["sandbox"] == "read-only"
-    assert not any(getattr(e, "action", None) for e in events)
+    """Also with no ``sandbox_mode`` set. Full auto can't ask, so a new session's
+    final says it too."""
+    entry = {str(project): {"trust_level": "trusted"}} if trusted else {}
+    config: dict[str, Any] = {"projects": entry}
+    if sandbox_mode:
+        config["sandbox_mode"] = sandbox_mode
+    fake = Fake(tmp_path, config=config)
+    events = await _run(
+        _runner(fake), ResumeToken(engine="codex", value=THREAD) if resume else None
+    )
+    (opened,) = fake.requests("thread/resume" if resume else "thread/start")
+    if not trusted:
+        assert opened["sandbox"] == "read-only"
+    assert _trust_rows(events) == ([row] if row else [])
+    notes = (_completed(events).usage or {}).get("session_notes", [])
+    titles = [e.action.title for e in events if isinstance(e, ActionEvent)]
+    assert notes == ([] if resume else titles)
+    assert all(len(t) <= 300 for t in titles)
 
 
 def _git(*args: str, cwd: Path) -> None:
@@ -824,6 +864,10 @@ def _cwd(path: Path):
         yield
     finally:
         reset_run_base_dir(token)
+
+
+def _known(project: Path) -> dict[str, Any]:
+    return {"projects": {str(project): {"trust_level": "trusted"}}}
 
 
 def _untrusted_rows(mode: str | None) -> list[str]:
@@ -1009,6 +1053,18 @@ async def test_linked_worktree_fails_closed(
         events = await _run(_runner(fake), options=_ASK)
     assert fake.requests("thread/start")[0]["sandbox"] == "read-only"
     assert _trust_rows(events) == ["codex.untrusted_read_only"]
+    # #1919: the project's own entry is there already and doesn't help here.
+    (row,) = [e.action.title for e in events if isinstance(e, ActionEvent)]
+    assert "<worktree folder>" in row and "<repo root>" not in row
+    assert len(row) <= 300
+    # What it advises is true.
+    trusted["projects"][str(worktree)] = {"trust_level": "trusted"}
+    (tmp_path / "advised").mkdir()
+    fake = Fake(tmp_path / "advised", config=trusted)
+    with _cwd(worktree):
+        events = await _run(_runner(fake), options=_ASK)
+    assert fake.requests("thread/start")[0]["sandbox"] == "workspace-write"
+    assert _trust_rows(events) == []
 
 
 def test_git_repo_root_mirrors_codex_head_rule(project: Path) -> None:
@@ -1441,7 +1497,7 @@ async def test_stdin_closed_after_the_final_and_exit_awaited(
 async def test_unknown_notification_is_ignored(
     tmp_path: Path, project: Path, gate_calls: list[str]
 ) -> None:
-    fake = Fake(tmp_path, unknown_notification=True)
+    fake = Fake(tmp_path, unknown_notification=True, config=_known(project))
     events = await _run(_runner(fake))
     assert _completed(events).ok
     assert not any(getattr(e, "action", None) for e in events)
@@ -1837,6 +1893,7 @@ async def test_failed_turn_closes_open_rows_and_carries_the_typed_error(
 ) -> None:
     fake = Fake(
         tmp_path,
+        config=_known(project),
         notifications=[_cmd_started()],
         status="failed",
         turn_error={
@@ -1861,6 +1918,7 @@ async def test_final_answer_is_kept_when_the_turn_then_fails(
 ) -> None:
     fake = Fake(
         tmp_path,
+        config=_known(project),
         messages=[["the answer", "final_answer"]],
         status="failed",
         turn_error={

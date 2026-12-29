@@ -815,6 +815,32 @@ async def test_1892_a_used_up_limit_is_said_in_plain_words(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_1935_a_refused_key_is_said_in_plain_words(status: int) -> None:
+    replies: list[str] = []
+
+    async def reply(**kwargs) -> None:
+        replies.append(kwargs["text"])
+
+    error = APIStatusError(
+        "Error code: 401 - {'error': {'message': 'Invalid API Key for org_01secret'}}",
+        response=httpx.Response(status, request=_REQUEST),
+        body={"code": "invalid_api_key"},
+    )
+    await transcribe_voice(
+        bot=_Bot(file_info=File(file_path="voice.ogg"), audio=b"ok"),
+        msg=_voice_message(file_size=2),
+        enabled=True,
+        model="whisper-1",
+        reply=reply,
+        transcriber=_Transcriber(error=error),
+    )
+    (text,) = replies
+    assert "refused Untether's API key" in text and "dictation" in text
+    assert "org_" not in text and "Error code" not in text
+
+
+@pytest.mark.anyio
 async def test_transcribe_voice_non_connection_openai_error_sanitised() -> None:
     # A non-connection OpenAIError still goes through user_safe_error so we
     # don't regress the #200 sanitisation path.

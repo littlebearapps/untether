@@ -9,6 +9,7 @@ from typing import cast
 
 import anyio
 
+from ... import arrival_mode
 from ...antigravity import config_hold
 from ...commands import CommandExecutor, RunMode, RunRequest, RunResult
 from ...config import ConfigError
@@ -56,7 +57,7 @@ from ...utils.paths import (
     set_run_thread_id,
     set_run_trigger_source,
 )
-from .. import settings_barrier
+from .. import arrival_order, settings_barrier
 from ..approval_originator import message_sender
 from ..bridge import send_plain
 from ..engine_overrides import (
@@ -277,7 +278,12 @@ async def _run_engine(
     from ...shutdown import is_shutting_down
 
     if is_shutting_down():
-        await reply(text="Untether is restarting — try again shortly.")
+        text = "Untether is restarting — try again shortly."
+        # #1935: on its queued card, if it has one: nothing else ever ends that.
+        if progress_ref is None or not await exec_cfg.transport.edit(
+            ref=progress_ref, message=RenderedMessage(text=text)
+        ):
+            await reply(text=text)
         return
 
     # #896: "Stop at limit" — refuse new runs once today's spend reached the
@@ -406,6 +412,7 @@ async def _run_engine(
         )
         # #981: where a decision taken later (a plan card) has to run.
         run_context_token = set_run_context(context)
+        launching_token = arrival_mode.RUNNER.set(entry.runner)
         run_hold_token = config_hold.run_started()
         try:
             run_fields = {
@@ -464,6 +471,7 @@ async def _run_engine(
             reset_run_sender_id(run_sender_token)
             reset_run_trigger_source(run_trigger_token)
             reset_run_context(run_context_token)
+            arrival_mode.RUNNER.reset(launching_token)
             config_hold.run_ended(run_hold_token)
     except Exception as exc:
         logger.exception(
@@ -621,6 +629,7 @@ class _TelegramCommandExecutor(CommandExecutor):
         same scheduler path a reply takes, so it waits for (and holds) the
         session like any other message. Not part of the ``CommandExecutor``
         protocol: built-in callback backends look it up with ``getattr``."""
+        dropped = arrival_order.answer_superseded()  # #1922
         await self._scheduler.enqueue_resume(
             self._chat_id,
             reply_to_message_id,
@@ -628,6 +637,8 @@ class _TelegramCommandExecutor(CommandExecutor):
             resume,
             context=context,
             thread_id=thread_id if thread_id is not None else self._thread_id,
+            superseded=dropped,
+            answers=self._reply_ref if dropped is not None else None,
         )
 
     async def run_one(

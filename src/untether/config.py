@@ -176,6 +176,7 @@ STATE_FILE_NAMES = frozenset(
         "antigravity_notices.json",
         "antigravity_seen_config.json",
         "antigravity_trust.json",
+        "claude_cancelled.json",
         "context_windows.json",
         "daily_cost.json",
         "last_update_id.json",

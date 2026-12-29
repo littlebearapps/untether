@@ -11,6 +11,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,17 @@ def tree(tmp_path: Path) -> dict[str, Path]:
 
 def _write(cache: Path, entries: Any) -> None:
     cache.write_text(json.dumps(entries), encoding="utf-8")
+
+
+def _agy(cache: Path, folder: Path, conversation: str) -> None:
+    """agy names *conversation* as the folder's last: a new file each time,
+    also when nothing in it changes (1.6.5)."""
+    data = json.loads(cache.read_text()) if cache.exists() else {}
+    new = cache.with_suffix(".new")
+    _write(new, {**data, str(folder): conversation})
+    # A freed inode can come back within one tick of the file clock.
+    os.utime(new, ns=(tick := time.monotonic_ns(), tick))
+    new.replace(cache)
 
 
 # -- the lookup --------------------------------------------------------------
@@ -152,6 +164,91 @@ def test_same_id_under_another_path_is_not_trusted(
         assert found.conversation_id is None
         assert found.reason == "shared_id"
     assert cont.lookup_conversation(tree["outer"]).reason == "no_entry"
+
+
+# Chat A's process is open, then chat B's starts; ``turn`` is Untether's.
+_WARM_TURN = ["agy B", "turn B", "prompt A", "turn A"]
+
+
+@pytest.mark.parametrize(
+    ("steps", "newest"),
+    [
+        # agy 1.6.5 writes as a process starts and exits, not as a turn ends.
+        (_WARM_TURN, "A"),
+        (["agy B", "turn B", "prompt A"], "A"),
+        ([*_WARM_TURN, "agy A", "exit A"], "A"),
+        ([*_WARM_TURN, "agy B", "exit B"], "A"),
+        # B exits during A's long turn, or before A is used again.
+        (["prompt A", "agy B", "turn B", "agy B", "exit B", "turn A"], "A"),
+        # B gets another prompt; A gets one while B works.
+        ([*_WARM_TURN, "prompt B"], "B"),
+        ([*_WARM_TURN, "prompt B", "prompt A", "turn A"], "A"),
+        (["agy B", "turn B", "prompt A", "prompt B", "turn A"], "B"),
+        ([*_WARM_TURN[:-1], "prompt B", "turn A", "turn B"], "B"),
+        # Both answered: the later answer, as 1.6.4 recorded it.
+        (["agy B", "turn B", "prompt A", "prompt B", "turn B", "turn A"], "A"),
+        # B exits while A works; B is stopped (agy writes); C has come since.
+        (["agy B", "turn B", "prompt A", "agy B", "exit B"], "A"),
+        ([*_WARM_TURN, "prompt B", "agy B"], "B"),
+        ([*_WARM_TURN[:-1], "agy C", "turn C"], "C"),
+        # A is stopped and agy writes that: A, until another turn has ended.
+        (["agy B", "turn B", "prompt A", "agy A", "stop A"], "A"),
+        (["agy B", "turn B", "prompt A", "agy A", "stop A", "turn B"], "B"),
+        (["agy B", "turn B", "agy A", "stop A", "prompt C", "turn B"], "C"),
+        (["agy B", "turn B", "agy A", "stop A", "agy C", "turn B"], "C"),
+        # agy 1.6.4 also writes as a turn ends.
+        ([*_WARM_TURN, "agy A"], "A"),
+        ([*_WARM_TURN, "agy A", "turn B", "agy B"], "B"),
+        # A terminal: a new conversation, B again, B open since before A's turn.
+        ([*_WARM_TURN, "agy C"], "C"),
+        ([*_WARM_TURN, "agy B"], "B"),
+        (["agy B", "turn B", "agy B", "exit B", "agy B", "prompt A", "turn A"], "B"),
+        (["turn A", "agy C", "prompt A", "turn A"], "C"),
+        (["agy B", "turn B", "prompt A", "agy B", "exit B", "agy B"], "B"),
+        # Can't be told apart from B in a terminal: agy's entry stands.
+        ([*_WARM_TURN, "agy elsewhere"], "B"),
+        (["agy B", "prompt A", "turn A"], "B"),
+        ([*_WARM_TURN, "restart"], "B"),
+        ([*_WARM_TURN, "restart", "turn A"], "B"),
+    ],
+)
+def test_1936_the_conversation_used_last(
+    cache: Path,
+    tree: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    steps: list[str],
+    newest: str,
+) -> None:
+    ids = {"A": CONV, "B": OTHER, "C": "1ebd0719-0dfc-44b4-b691-2f3314724abf"}
+    proj = tree["proj"]
+    _agy(cache, proj, CONV)
+    for step in steps:
+        what, _, who = step.partition(" ")
+        if what == "restart":
+            for name in ("_LAST_TURN", "_PROMPTED", "_REPLACED", "_SEEN", "_STOPPED"):
+                monkeypatch.setattr(cont, name, {})
+        elif who == "elsewhere":
+            _agy(cache, tree["sibling"], "39900510-0dfc-44b4-b691-2f3314724abf")
+        elif what == "agy":
+            _agy(cache, proj, ids[who])
+        elif what == "exit":
+            cont.note_idle_exit(proj, ids[who])
+        elif what == "stop":
+            cont.note_end(proj, ids[who])
+        elif what == "prompt":
+            cont.note_prompt(proj, ids[who])
+        else:
+            cont.note_turn(proj, ids[who])
+    assert cont.lookup_conversation(proj).conversation_id == ids[newest]
+
+
+def test_1936_a_file_that_cannot_be_read_is_no_answer(
+    cache: Path, tree: dict[str, Path]
+) -> None:
+    cont.note_turn(tree["proj"], CONV)  # no file: nothing raised
+    cache.write_text("not json", encoding="utf-8")
+    cont.note_turn(tree["proj"], CONV)
+    assert cont.lookup_conversation(tree["proj"]).reason == "not_json"
 
 
 def test_missing_file_and_missing_folder(cache: Path, tree: dict[str, Path]) -> None:
@@ -267,11 +364,11 @@ def record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return path
 
 
-async def _continue(base: Path) -> list[Any]:
+async def _continue(base: Path, runner: AntigravityRunner | None = None) -> list[Any]:
     """``/continue`` with *base* as the run directory (set in the test's own
     context, as the bridge does)."""
     assert os.access(FAKE_AGY, os.X_OK), f"chmod +x {FAKE_AGY}"
-    runner = AntigravityRunner(antigravity_cmd=str(FAKE_AGY))
+    runner = runner or AntigravityRunner(antigravity_cmd=str(FAKE_AGY))
     resume = ResumeToken(engine=ENGINE, value="", is_continue=True)
     token = set_run_base_dir(base)
     try:
@@ -310,6 +407,23 @@ async def test_continue_passes_this_projects_conversation(
     assert "--continue" not in rec["argv"]
     assert os.path.realpath(rec["cwd"]) == os.path.realpath(proj)
     assert [e for e in logs if e["event"] == "antigravity.continue.resolved"]
+
+
+@pytest.mark.anyio
+async def test_1936_continue_never_starts_a_second_agy_on_a_conversation(
+    cache: Path,
+    record: Path,
+    tree: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(agy.agy_live, "EXIT_GRACE_S", 0.1)
+    _write(cache, {str(tree["proj"]): CONV})
+    runner = AntigravityRunner(antigravity_cmd=str(FAKE_AGY))
+    lock = runner.lock_for(ResumeToken(engine=ENGINE, value=CONV))
+    async with lock:  # another run is working in it
+        events = await _continue(tree["proj"], runner)
+        _refused(events, agy.CONTINUE_BUSY_TEXT, record)
+    assert (await _continue(tree["proj"], runner))[-1].ok is True
 
 
 @pytest.mark.anyio

@@ -33,14 +33,17 @@ def session_slot(engine: str, context: RunContext | None) -> str:
 
 
 def saved_session(
-    sessions: Mapping[str, Any], engine: str, context: RunContext | None
+    sessions: dict[str, Any], engine: str, context: RunContext | None
 ) -> str | None:
+    """Also makes it the newest: a message that goes into a warm process saves
+    nothing, and ``session_kept_elsewhere`` names the project used last."""
     # A bare engine key of a folder-bound engine is from before the slots: its
     # folder isn't known, and the next save replaces it. agy would silently work
     # in that folder, so its entry isn't used at all (#1864).
     slot = session_slot(engine, context)
     for key in (slot,) if engine == "antigravity" else (slot, engine):
         if key in sessions and sessions[key].resume:
+            sessions[key] = sessions.pop(key)
             return sessions[key].resume
     return None
 

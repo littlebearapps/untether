@@ -24,17 +24,25 @@ from structlog.testing import capture_logs
 
 from tests import test_codex_app_server_runner as _rt
 from tests.telegram_fakes import FakeTransport
-from tests.test_codex_app_server_runner import THREAD, Fake, _completed, _runner
+from tests.test_codex_app_server_runner import (
+    THREAD,
+    Fake,
+    _completed,
+    _known,
+    _runner,
+)
 from tests.test_codex_async_questions import _QUESTIONS, _TITLE, _async_item
 from tests.test_codex_plan_mode import _plan_item_frame
 from tests.test_codex_questions import _cards, _closed, _labels, _tap
+from tests.test_exec_bridge import _KeyboardPresenter, _make_edits, action_started
 from tests.test_telegram_bridge import _388_loop_cfg, _388_msg
 from untether import arrival_mode
 from untether.events import EventFactory
 from untether.interactive import questions, registry
 from untether.interactive.questions import answer_ask_question
 from untether.model import ActionEvent
-from untether.runner import review_card
+from untether.runner import JsonlStreamState, _approval_pending, review_card
+from untether.runner_bridge import ProgressEdits
 from untether.runners import codex_app_server as gate
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import EngineRunOptions, apply_run_options
@@ -165,6 +173,45 @@ async def test_tap_reaches_the_waiting_turn(tmp_path: Path, project: Path) -> No
         e for e in logs if e["event"] == "codex.app_server.async_question.answered"
     ]
     assert log["outcome"] == "steered" and "Bash" not in str(logs)
+
+
+async def test_1928_an_open_question_is_an_open_request(
+    tmp_path: Path, project: Path
+) -> None:
+    """The bridge reminds the chat of it after 10 minutes, whatever Codex does
+    meanwhile (its newest row: "sleeping 720m"); not once it's answered."""
+    edits = _make_edits(FakeTransport(), _KeyboardPresenter())
+    seen: list[Any] = []
+
+    async def look(rids: list[str]) -> None:
+        state = gate._RUNS_BY_THREAD[THREAD]
+        edits.stream = JsonlStreamState(expected_session=None, engine_state=state)
+        meta = registry._REQUEST_META[rids[0]]
+        registry._REQUEST_META[rids[0]] = replace(
+            meta, registered_at=meta.registered_at - 610
+        )
+        await edits.on_event(shown[-1])
+        await edits.on_event(action_started("sleep", "tool", "sleeping 720m"))
+        info = edits._pending_request_info()
+        assert info is not None
+        seen.append((info.kind, info.question, info.answerable_by_text))
+        waited = edits._oldest_request_wait()
+        assert waited is not None and 610 <= waited < 640
+        assert _approval_pending(edits.stream) and edits._has_pending_approval()
+        assert await answer_ask_question(rids[0], "Bash")
+        assert not edits._has_pending_approval()
+
+    shown: list[Any] = []
+    build = gate.CodexAppServerRunner._ask_card
+
+    def ask_card(*args: Any) -> Any:
+        shown.append(build(*args))
+        return shown[-1]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(gate.CodexAppServerRunner, "_ask_card", staticmethod(ask_card))
+        await _drive(_waiting(tmp_path), look)
+    assert seen == [("question", _TITLE, True)]
 
 
 async def test_several_questions_name_what_each_answer_is_for(
@@ -383,7 +430,7 @@ async def test_1882_nobody_to_ask_ends_the_wait(
     tmp_path: Path, project: Path, options: EngineRunOptions, row: str
 ) -> None:
     """The turn is held until a steer comes: it used to wait for 12 hours."""
-    fake = _waiting(tmp_path)
+    fake = _waiting(tmp_path, config=_known(project))
     events = await _drive(fake, options=options)
     assert _steers(fake) == [gate._NOBODY_ANSWERS]
     # One quiet row, no card, and no "steer received" for a text nobody sent.
@@ -495,11 +542,22 @@ async def _chat(
     live: bool = False,
     pause: bool = True,
     state_dir: Path | None = None,
+    shown: bool = True,
     **settings: Any,
 ) -> Any:
     """``hello`` starts the run; once the question and its push are out, each
     step (request id, card's message id) makes an update. ``state_dir``: the
-    chat has a session and settings of its own, kept there."""
+    chat has a session and settings of its own, kept there. ``shown=False``:
+    the question's card never gets its turn in a busy chat (#1917)."""
+    if not shown:
+        original = ProgressEdits.on_event
+
+        async def held_up(self: ProgressEdits, evt: Any) -> None:
+            if isinstance(evt, ActionEvent) and evt.action.detail.get("ask_flow"):
+                await anyio.sleep_forever()
+            await original(self, evt)
+
+        monkeypatch.setattr(ProgressEdits, "on_event", held_up)
     monkeypatch.setattr(loop_mod, "TAP_GUARD_S", 0.0)
     runner: Any = _runner(fake)
     runner.keep_live, runner.live_poll_s = live, 0.05
@@ -515,6 +573,13 @@ async def _chat(
 
     async def poller(_cfg: Any) -> AsyncIterator[Any]:
         yield _388_msg("hello", 1, message_id=500)
+        while not shown and not (asked := questions.open_ask_requests(123)):
+            await anyio.sleep(0.01)
+        if not shown:
+            for step in steps:
+                yield step(asked[0], 0)
+                await anyio.sleep(0.05)
+            return
         while not (
             cards := [c for c in transport.edit_calls if "aq:opt" in str(c["message"])]
         ) or not any(
@@ -533,7 +598,7 @@ async def _chat(
             if pause:
                 await anyio.sleep(0.05)
 
-    with anyio.fail_after(8):
+    with anyio.fail_after(30):
         await run_main_loop(cfg, poller)
     transport.bot = cfg.bot
     return transport
@@ -748,6 +813,7 @@ async def test_a_steer_answers_only_for_who_may_answer(
 
 
 _UNREAD = "Codex stopped before it read"
+_ACCEPTED_LATE = {"steer_complete_first": True, "steer_echo_first_only": True}
 
 
 @pytest.mark.parametrize("live", [True, False], ids=["live", "per-run"])
@@ -760,6 +826,8 @@ _UNREAD = "Codex stopped before it read"
         # The final asks the question again.
         (_press("aq:opt:1"), {"steer_unread": "completed"}, "your answer"),
         (_reply("/steer Bash"), {"steer_unread": "completed"}, "this message"),
+        # #1911: Codex accepts it only once its turn is over.
+        (_reply("/steer Bash"), _ACCEPTED_LATE, "this message"),
         (_reply("/steer Bash"), {"steer_read_then": "interrupted"}, None),
         (_press("aq:opt:1"), {"steer_read_then": "interrupted"}, None),
     ],
@@ -769,6 +837,7 @@ _UNREAD = "Codex stopped before it read"
         "tap",
         "completed",
         "completed-steer",
+        "late",
         "steer-read",
         "tap-read",
     ],
@@ -811,6 +880,89 @@ async def test_1876_a_steer_the_turn_never_read_is_reported_once(
         assert names.index("codex.steer.not_run") < names.index(
             "codex.live_session.closed"
         )
+
+
+async def test_1911_an_ordinary_steer_accepted_too_late_is_reported(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With two questions open it answers neither."""
+    told: list[tuple[str, Any]] = []
+
+    async def notify(_state: Any, kind: str, payload: Any) -> None:
+        told.append((kind, payload))
+
+    monkeypatch.setattr(gate, "_notify", notify)
+    monkeypatch.setattr(gate, "_live_settings", lambda: (True, 0.5, 14400.0))
+    build = _runner
+
+    def live(fake: Fake) -> Any:
+        runner = build(fake)
+        runner.keep_live, runner.live_poll_s = True, 0.05
+        return runner
+
+    monkeypatch.setitem(globals(), "_runner", live)
+    fake = _waiting(
+        tmp_path,
+        _item("a", _QUESTIONS[0]),
+        _item("b", {"title": "Which tree?"}),
+        complete_after_steer=False,
+        **_ACCEPTED_LATE,
+    )
+
+    async def steer(_rids: list[str]) -> None:
+        await gate.STEER_BACKEND.steer(THREAD, "Use uv", command_uuid="u1")
+
+    await _drive(fake, steer, cards=2)
+    assert [p for k, p in told if k == "not_run"] == [{"command_uuids": ["u1"]}]
+
+
+async def test_1911_a_tap_accepted_too_late_is_answered_once(
+    tmp_path: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gate, "_live_settings", lambda: (True, 0.5, 14400.0))
+    fake = _waiting(tmp_path, complete_after_steer=False, **_ACCEPTED_LATE)
+    transport = await _chat(
+        fake, _press("aq:opt:1"), monkeypatch=monkeypatch, live=True
+    )
+    said = [c["message"].text for c in transport.send_calls]
+    assert len([t for t in said if "send it again" in t or "Failed to send" in t]) == 1
+
+
+@pytest.mark.parametrize("read", [True, False])
+@pytest.mark.parametrize("step", [_reply("/steer Bash"), _press("aq:opt:1")])
+async def test_1911_read_while_the_run_is_cancelled(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: Callable[[str, int], Any],
+    read: bool,
+) -> None:
+    """``/cancel`` right after: Codex reads it before it ends the turn."""
+    fake = _waiting(
+        tmp_path,
+        complete_after_steer=False,
+        steer_echo_first_only=True,
+        steer_read_on_interrupt=read,
+    )
+
+    accepted = anyio.Event()
+    answered = gate.CodexAppServerRunner._on_steer_response
+
+    def on_response(msg: Any, state: Any) -> None:
+        answered(msg, state)
+        accepted.set()
+
+    monkeypatch.setattr(
+        gate.CodexAppServerRunner, "_on_steer_response", staticmethod(on_response)
+    )
+
+    async def cancel(_rid: str, _card: int) -> Any:
+        await accepted.wait()
+        return _388_msg("/cancel", 1, message_id=530)
+
+    transport = await _chat(fake, step, cancel, monkeypatch=monkeypatch, live=True)
+    lost = [c for c in transport.send_calls if "send it again" in c["message"].text]
+    assert len(lost) == (0 if read else 1)
 
 
 @pytest.mark.parametrize(
@@ -1031,6 +1183,64 @@ async def test_1850_no_answer_while_a_settings_command_takes_too_long(
     said = [c["message"].text for c in transport.send_calls]
     said += [str(c.get("text")) for c in transport.bot.callback_calls]
     assert len([t for t in said if "still being handled" in t]) == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [_typed("Bash"), _reply("/steer Bash")],
+    ids=["typed", "steer"],
+)
+async def test_1133_an_approver_removed_while_the_answer_waits(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Callable[[str, int], Any],
+) -> None:
+    """Who may answer is looked at again once the settings command is done."""
+    release = anyio.Event()
+    original = ChatPrefsStore.set_engine_override
+
+    async def held(self: ChatPrefsStore, *args: Any, **kwargs: Any) -> None:
+        await release.wait()
+        await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatPrefsStore, "set_engine_override", held)
+    cfgs: list[Any] = []
+    main_loop = run_main_loop
+
+    async def with_cfg(cfg: Any, poller: Any) -> None:
+        cfgs.append(cfg)
+        await main_loop(cfg, poller)
+
+    monkeypatch.setitem(globals(), "run_main_loop", with_cfg)
+    fake = _waiting(tmp_path)
+
+    def answering(rid: str, card: int) -> Any:
+        return replace(answer(rid, card), message_id=520)
+
+    async def tap(rid: str, card: int) -> Any:
+        await anyio.sleep(0.2)
+        cfgs[0].approver_user_ids = (9,)
+        release.set()
+        sent = cfgs[0].exec_cfg.transport.send_calls
+        while not _steers(fake) and not any(
+            c["message"].text == NOT_APPROVER_TEXT for c in sent
+        ):
+            await anyio.sleep(0.01)  # until it was refused, or got through
+        cfgs[0].approver_user_ids = ()
+        return _press("aq:opt:0")(rid, card)  # ends the turn
+
+    transport = await _chat(
+        fake,
+        _switch("/planmode off"),
+        answering,
+        tap,
+        monkeypatch=monkeypatch,
+        state_dir=tmp_path,
+    )
+    assert _steers(fake) == ["Python"]  # only the tap
+    said = [c["message"].text for c in transport.send_calls]
+    assert said.count(NOT_APPROVER_TEXT) == 1
 
 
 @pytest.mark.parametrize(
@@ -1274,7 +1484,7 @@ async def test_1850_two_answers_behind_a_setting_never_answer_the_next_question(
 
 
 @pytest.mark.parametrize("command", ["/cancel", "/new"])
-@pytest.mark.parametrize("how", ["typed", "reply", "other", "steer"])
+@pytest.mark.parametrize("how", ["typed", "reply", "other", "steer", "unseen"])
 async def test_a_prompt_right_after_a_cancel_is_a_prompt(
     tmp_path: Path,
     project: Path,
@@ -1283,7 +1493,8 @@ async def test_a_prompt_right_after_a_cancel_is_a_prompt(
     how: str,
 ) -> None:
     """Codex takes seconds to end the turn (here it never does), and the
-    question was open till then: the prompt went to it and was lost."""
+    question was open till then: the prompt went to it and was lost. #1917:
+    also when the question hasn't been shown yet."""
     monkeypatch.setattr(gate, "_live_settings", lambda: (True, 0.3, 14400.0))
     monkeypatch.setattr(gate, "_INTERRUPT_BOUND_S", 1.0)
     fake = _waiting(tmp_path, ignore_interrupt=True)
@@ -1303,9 +1514,12 @@ async def test_a_prompt_right_after_a_cancel_is_a_prompt(
     steps = [cancel, prompt]
     if how == "other":
         steps.insert(0, _press("aq:other"))
-    transport = await _chat(fake, *steps, monkeypatch=monkeypatch, live=True)
+    transport = await _chat(
+        fake, *steps, monkeypatch=monkeypatch, live=True, shown=how != "unseen"
+    )
     texts = [c["message"].text for c in transport.send_calls]
     assert not any("Failed to send answers" in t for t in texts)
+    assert not any("That's a new question" in t for t in texts)
     assert taps == ["No longer needed"] and _steers(fake) == []
     asked = [p["input"][0]["text"] for p in fake.requests("turn/start")]
     assert len(asked) == 2 and asked[1].endswith("Name a bird")
