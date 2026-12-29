@@ -3980,6 +3980,20 @@ async def run_main_loop(
                         return True
                 return False
 
+            async def _loop_context(
+                chat_id: int, thread_id: int | None
+            ) -> RunContext | None:
+                """#1909: where a plain message there would run."""
+                _, ambient_context = await resolve_ambient_context(
+                    chat_id, callback_topic_key(chat_id, thread_id)
+                )
+                return cfg.runtime.resolve_message(
+                    text="",
+                    reply_text=None,
+                    ambient_context=ambient_context,
+                    chat_id=chat_id,
+                ).context
+
             trigger_manager: TriggerManager | None = None
             loop_scheduler.install(
                 tg,
@@ -3991,6 +4005,7 @@ async def run_main_loop(
                 default_timezone=lambda: trigger_manager.default_timezone
                 if trigger_manager
                 else None,
+                resolve_context=_loop_context,
             )
 
             # #1219: a readable config holding a secret, or a readable backup.

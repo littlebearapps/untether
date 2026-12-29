@@ -34,7 +34,7 @@ from ..arrival_mode import plan_auto_overruled
 from ..backends import EngineBackend, EngineConfig
 from ..background_status import CONTINUED_SUFFIX, escape_markdown, format_tokens
 from ..config import ConfigError
-from ..context import WEBHOOK_TRIGGER_PREFIX
+from ..context import WEBHOOK_TRIGGER_PREFIX, attended_context
 from ..events import EventFactory
 from ..interactive.preview import (
     format_diff_preview,
@@ -6520,6 +6520,7 @@ def _observe_loop_tool_use(
                 chat_id=int(chat_id),
                 thread_id=thread_id,
                 fallback_first_user_message=state.first_user_message_text,
+                context=attended_context(get_run_context()),
                 **_loop_caps(),
             )
         except loop_scheduler.LoopSchedulerError as exc:
@@ -6664,6 +6665,8 @@ def _register_cron_from_input(
             # forum topic leave this loop alone.
             thread_id=get_run_thread_id(),
             fallback_first_user_message=state.first_user_message_text,
+            # #1909: the job works where this run does.
+            context=attended_context(get_run_context()),
             **_loop_caps(),
         )
     except loop_scheduler.LoopSchedulerError as exc:

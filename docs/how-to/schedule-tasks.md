@@ -42,7 +42,7 @@ Claude Code has a built-in `/loop <interval> <prompt>` command (and a no-interva
 1. You type `/loop 5m check the deploy` in a Claude session.
 2. Claude calls `CronCreate(cron="*/5 * * * *", prompt="check the deploy", recurring=true)`.
 3. Untether declines the call before it runs (a Claude Code PreToolUse hook) and registers the loop on its own timer, with the caps below. Claude is told the loop's id and that Untether runs it, so nothing is scheduled inside Claude Code and nothing comes back when the session is resumed.
-4. Each fire interval, Untether runs `claude --resume <session_id>` with a wrapped re-issue prompt: `Loop iteration N: check the deploy. Do the task now; do not summarize old results unless necessary.` If the session is still open and idle, Untether closes it first; if it's busy (background work, an approval waiting), the iteration waits, and is skipped if the next one falls due first.
+4. Each fire interval, Untether runs `claude --resume <session_id>` with a wrapped re-issue prompt: `Loop iteration N: check the deploy. Do the task now; do not summarize old results unless necessary.` If the session is still open and idle, Untether closes it first; if it's busy (background work, an approval waiting), the iteration waits, and is skipped if the next one falls due first. An iteration works in the project, and on the `@branch`, of the message that set the loop up, also after a restart ([#1909](https://github.com/littlebearapps/untether/issues/1909)).
 5. A self-paced `ScheduleWakeup` longer than 5 minutes (`inline_threshold_seconds`) fires inside the open session. Untether fires it only if the session has closed by then.
 6. State persists to `active_loops.json` (sibling of `untether.toml`) — loops survive Untether restarts. Known limit: a one-off job stays in the file until its run's session has closed, about a minute after the answer, so a restart in that minute can run it again ([#1773](https://github.com/littlebearapps/untether/issues/1773)).
 
@@ -62,7 +62,7 @@ Every loop has caps in case it runs longer than expected (configurable under `[l
 - 4 hours (`max_total_duration_hours`) — wall-clock cap (NOT a cost cap)
 - 7 days (`expiry_days`) — auto-expire 7 days after creation (matches upstream)
 
-When a loop ends at one of these caps, Untether posts one silent line in the chat or topic, for example `⏰ Loop finished — it reached its limit of 20 runs. Send /loop again to start another.` A one-off scheduled run dropped at a cap before it ran is worded `⏰ Scheduled run cancelled — …` instead. Loops you cancel yourself end without a notice ([#1004](https://github.com/littlebearapps/untether/issues/1004)).
+When a loop ends at one of these caps, Untether posts one silent line in the chat or topic, for example `⏰ Loop finished — it reached its limit of 20 runs. Send /loop again to start another.` A one-off scheduled run dropped at a cap before it ran is worded `⏰ Scheduled run cancelled — …` instead. A loop saved by 0.36.3rc12 or earlier has no project on record: after the update it uses the chat's or topic's own, or ends with such a line if there is none. Loops you cancel yourself end without a notice ([#1004](https://github.com/littlebearapps/untether/issues/1004)).
 
 These bound loop duration regardless of cost. They are *not* a substitute for setting a budget — see "Cost considerations" below.
 
