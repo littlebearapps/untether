@@ -123,6 +123,7 @@ from ..model import (
     UntetherEvent,
 )
 from ..runner import (
+    _CONTINUE_EXIT_WAIT_S,
     PRESPAWN_BLOCKED_KEY,
     JsonlStreamState,
     JsonlSubprocessRunner,
@@ -13902,6 +13903,8 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         owner = _SESSION_BG_STATE.get(session_id)
         if owner is not None and owner is not state:
             return True
+        if session_id == state.continue_target:
+            return False  # the lock is our own (``claim_session``)
         return self.lock_for(ResumeToken(engine=ENGINE, value=session_id)).value == 0
 
     def process_error_events(
@@ -14004,9 +14007,29 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # #838 ceiling either. A busy one refuses before any spawn.
         continue_target: str | None = None
         if resume is not None and resume.is_continue:
-            continue_target, busy = await _release_live_sessions_for_continue(
-                get_run_base_dir()
-            )
+            continue_target = self.claimed_session()
+            give_up = time.monotonic() + _CONTINUE_EXIT_WAIT_S
+            while True:
+                found, busy = await _release_live_sessions_for_continue(
+                    get_run_base_dir()
+                )
+                continue_target = found or continue_target
+                if busy or continue_target is None:
+                    break
+                # A run that is just starting (or exiting) isn't a live session
+                # yet (or any more), but has the lock.
+                if self.claim_session(
+                    ResumeToken(engine=ENGINE, value=continue_target)
+                ):
+                    break
+                if time.monotonic() >= give_up:
+                    logger.info(
+                        "claude.live_session.continue_refused_busy",
+                        sessions=[continue_target],
+                    )
+                    busy = [continue_target]
+                    break
+                await anyio.sleep(0.25)
             if busy:
                 yield self._continue_busy_event()
                 return

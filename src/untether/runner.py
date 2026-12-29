@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -81,20 +82,20 @@ class ResumeTokenMixin:
         return ResumeToken(engine=self.engine, value=found)
 
 
+# Shared by every runner of an engine: a config reload puts a new one in place
+# while the old one's runs go on.
+_SESSION_LOCKS: WeakValueDictionary[str, anyio.Semaphore] = WeakValueDictionary()
+
+
 class SessionLockMixin:
     engine: EngineId
-    session_locks: WeakValueDictionary[str, anyio.Semaphore] | None = None
 
     def lock_for(self, token: ResumeToken) -> anyio.Semaphore:
-        locks = self.session_locks
-        if locks is None:
-            locks = WeakValueDictionary()
-            self.session_locks = locks
         key = f"{token.engine}:{token.value}"
-        lock = locks.get(key)
+        lock = _SESSION_LOCKS.get(key)
         if lock is None:
             lock = anyio.Semaphore(1)
-            locks[key] = lock
+            _SESSION_LOCKS[key] = lock
         return lock
 
     async def run_with_resume_lock(
@@ -120,9 +121,17 @@ class SessionLockMixin:
                     yield evt
             return
         lock = self.lock_for(resume_token)
-        async with lock, contextlib.aclosing(run_fn(prompt, resume_token)) as events:
-            async for evt in events:
-                yield evt
+        hold = _run_hold()
+        if lock not in hold.locks:  # else: kept from the attempt before
+            await lock.acquire()
+            hold.locks.append(lock)
+        try:
+            async with contextlib.aclosing(run_fn(prompt, resume_token)) as events:
+                async for evt in events:
+                    yield evt
+        finally:
+            if not hold.kept():
+                hold.free_locks()
 
 
 # #838: ``CompletedEvent.usage`` key set by the pre-spawn guard on a block
@@ -653,6 +662,62 @@ class _FolderRun:
 _FOLDER_RUNS: dict[tuple[str, str], list[_FolderRun]] = {}
 
 
+@dataclass(slots=True, eq=False)
+class _RunHold:
+    """What keeps other runs off this one's conversation: its place in the
+    folder, and its session locks. ``over_retry``: kept when the run is
+    prepared again in a stricter mode. ``claimed``: see ``claim_session``."""
+
+    over_retry: bool = False
+    claimed: str | None = None
+    place: tuple[tuple[str, str], _FolderRun] | None = None
+    locks: list[anyio.Semaphore] = field(default_factory=list)
+
+    def kept(self) -> bool:
+        return self.over_retry and isinstance(
+            sys.exception(), arrival_mode.StricterMode
+        )
+
+    def free_locks(self) -> None:
+        while self.locks:
+            self.locks.pop().release()
+
+    def free(self) -> None:
+        self.free_locks()
+        if self.place is None:
+            return
+        key, run = self.place
+        self.place = None
+        if run.named is not None:
+            run.named.set()
+        run.ended.set()
+        _FOLDER_RUNS[key].remove(run)
+        if not _FOLDER_RUNS[key]:
+            del _FOLDER_RUNS[key]
+
+
+_RUN_HOLD: ContextVar[_RunHold | None] = ContextVar("untether_run_hold", default=None)
+
+
+def _run_hold() -> _RunHold:
+    if (hold := _RUN_HOLD.get()) is None:
+        hold = _RunHold()
+        _RUN_HOLD.set(hold)
+    return hold
+
+
+@contextlib.contextmanager
+def hold_over_retry() -> Iterator[None]:
+    """#1915: round a run and its retries, so nobody gets in between."""
+    hold = _RunHold(over_retry=True)
+    token = _RUN_HOLD.set(hold)
+    try:
+        yield
+    finally:
+        hold.free()
+        _RUN_HOLD.reset(token)
+
+
 class BaseRunner(SessionLockMixin):
     engine: EngineId
     # Claude and Antigravity look up the conversation a /continue resumes, and
@@ -672,33 +737,39 @@ class BaseRunner(SessionLockMixin):
         its folder is the one a run works on there: refuse it meanwhile, in
         any chat. The other way round, a resume by id waits until a
         ``/continue`` that is starting there has locked its session."""
-        folder = os.path.realpath(get_run_base_dir() or os.getcwd())
-        key = (str(self.engine), folder)
+        hold = _RUN_HOLD.get()
+        if hold is None or not hold.over_retry:
+            hold = _RunHold()
+            _RUN_HOLD.set(hold)
         continuing = resume is not None and resume.is_continue
-        if continuing and not self._OWN_CONTINUE_CHECK:
-            with anyio.move_on_after(_CONTINUE_EXIT_WAIT_S):
-                while (runs := _FOLDER_RUNS.get(key)) and all(
-                    run.answered for run in runs
-                ):
-                    await runs[0].ended.wait()
-            if _FOLDER_RUNS.get(key):
-                _lock_logger.info("runner.continue_refused_busy", engine=key[0])
-                yield CompletedEvent(
-                    engine=self.engine,
-                    ok=False,
-                    answer="",
-                    resume=None,
-                    error=CONTINUE_BUSY_TEXT,
-                    usage={PRESPAWN_BLOCKED_KEY: CONTINUE_BUSY_BLOCK},
-                )
-                return
-        runs = _FOLDER_RUNS.setdefault(key, [])
-        mine = _FolderRun(named=anyio.Event() if continuing else None)
-        runs.append(mine)
+        if first := hold.place is None:  # else: kept from the attempt before
+            folder = os.path.realpath(get_run_base_dir() or os.getcwd())
+            key = (str(self.engine), folder)
+            if continuing and not self._OWN_CONTINUE_CHECK:
+                with anyio.move_on_after(_CONTINUE_EXIT_WAIT_S):
+                    while (runs := _FOLDER_RUNS.get(key)) and all(
+                        run.answered for run in runs
+                    ):
+                        await runs[0].ended.wait()
+                if _FOLDER_RUNS.get(key):
+                    _lock_logger.info("runner.continue_refused_busy", engine=key[0])
+                    yield CompletedEvent(
+                        engine=self.engine,
+                        ok=False,
+                        answer="",
+                        resume=None,
+                        error=CONTINUE_BUSY_TEXT,
+                        usage={PRESPAWN_BLOCKED_KEY: CONTINUE_BUSY_BLOCK},
+                    )
+                    return
+            place = _FolderRun(named=anyio.Event() if continuing else None)
+            _FOLDER_RUNS.setdefault(key, []).append(place)
+            hold.place = key, place
+        key, mine = hold.place
         try:
-            if resume is not None and not continuing:
+            if first and resume is not None and not continuing:
                 with anyio.move_on_after(_CONTINUE_NAME_WAIT_S):
-                    for other in [*runs]:
+                    for other in [*_FOLDER_RUNS[key]]:
                         if other.named is not None:
                             await other.named.wait()
             # ``aclosing``: see ``run_with_resume_lock``.
@@ -713,12 +784,8 @@ class BaseRunner(SessionLockMixin):
                         mine.answered = evt.phase == "completed"
                     yield evt
         finally:
-            if mine.named is not None:
-                mine.named.set()
-            mine.ended.set()
-            runs.remove(mine)
-            if not runs:
-                _FOLDER_RUNS.pop(key, None)
+            if not hold.kept():
+                hold.free()
 
     async def run_locked(
         self, prompt: str, resume: ResumeToken | None
@@ -740,15 +807,16 @@ class BaseRunner(SessionLockMixin):
             )
 
         lock: anyio.Semaphore | None = None
-        acquired = False
+        hold = _run_hold()
         try:
             # ``aclosing``: see ``run_with_resume_lock``.
             async with contextlib.aclosing(self.run_impl(prompt, resume)) as events:
                 async for evt in events:
                     if lock is None and isinstance(evt, StartedEvent):
                         lock = self.lock_for(evt.resume)
-                        await lock.acquire()
-                        acquired = True
+                        if lock not in hold.locks:  # else: claimed already
+                            await lock.acquire()
+                            hold.locks.append(lock)
                         _lock_logger.debug(
                             "session_lock.acquired",
                             session_id=evt.resume.value,
@@ -756,9 +824,33 @@ class BaseRunner(SessionLockMixin):
                         )
                     yield evt
         finally:
-            if acquired and lock is not None:
-                lock.release()
+            if hold.locks and not hold.kept():
+                hold.free_locks()
                 _lock_logger.debug("session_lock.released", engine=str(self.engine))
+
+    def claim_session(self, token: ResumeToken) -> bool:
+        """For a ``/continue`` whose session ``run_impl`` has looked up: take
+        its lock now, before the checks and the spawn, as a resume by id does.
+        ``run_locked`` releases it. False: another run has it."""
+        hold = _RUN_HOLD.get()
+        lock = self.lock_for(token)
+        if hold is None:  # ``run_impl`` called on its own
+            return lock.value > 0
+        if lock in hold.locks:
+            return True  # from the attempt before
+        try:
+            lock.acquire_nowait()
+        except anyio.WouldBlock:
+            return False
+        hold.free_locks()  # one of the attempt before that isn't the one now
+        hold.locks.append(lock)
+        hold.claimed = token.value
+        return True
+
+    def claimed_session(self) -> str | None:
+        """What an attempt before this one claimed and still holds."""
+        hold = _RUN_HOLD.get()
+        return hold.claimed if hold is not None and hold.locks else None
 
     async def run_impl(
         self, prompt: str, resume: ResumeToken | None
