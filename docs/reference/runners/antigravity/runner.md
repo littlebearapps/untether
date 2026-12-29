@@ -198,10 +198,15 @@ directory and passes `--conversation=<id>`.
   trailing slash) and compared with agy's entries as written. A parent, child or sibling directory never matches,
   and letter case is never folded. An entry agy recorded under a symlinked spelling of the directory doesn't match
   either; start the conversation from the real path.
-- **An exit isn't a run** ([#1936](https://github.com/littlebearapps/untether/issues/1936)). agy 1.6.4 writes the entry when a turn ends, and once more as the process exits,
-  so of two live sessions in one directory the one that closes last would win. Untether closes only the session that
-  holds the conversation, and when an idle session of its own exits after a later turn in another conversation, it
-  resumes that later one.
+- **A start or an exit isn't a turn** ([#1936](https://github.com/littlebearapps/untether/issues/1936)). agy 1.6.5 writes the entry when a process starts and again as it
+  exits, in a terminal too, but not when a turn ends (1.6.4 did that as well). So of two live sessions in one directory
+  the one opened or closed last would win, not the one used last. Untether closes only the session that holds the
+  conversation it resumes, and corrects the entry from its own turns: when an idle session of its own exits after a
+  later turn elsewhere, and when an open session gave a later answer or got a later message. The second correction
+  applies only while nothing has written the file since one of Untether's own processes did, because a turn in an open
+  terminal session leaves no trace. So after a terminal run, a restart of Untether, or an agy start or exit in any other
+  directory, `/continue` can still pick (and close, or be refused for) the session opened last. The first one doesn't
+  notice when the conversation that was closed is run again in a terminal.
 - **One process per conversation** ([#1931](https://github.com/littlebearapps/untether/issues/1931)). `/continue` takes the session lock of the
   conversation it looked up before the checks and the spawn (`claim_session`), as a resume by id does, so a message or a
   second `/continue` can't start another `agy` on it. While a run has it, `/continue` is refused.

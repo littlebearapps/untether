@@ -815,10 +815,13 @@ async def test_continue_closes_idle_warm_session_first(
 
 
 def _last_run(folder: Path, conversation: str) -> None:
-    """What agy writes when a turn ends, and again as it exits."""
+    """What agy writes as it starts and exits (1.6.4 also as a turn ends):
+    a new file each time, also when the conversation stays the same."""
     path = antigravity_continue.last_conversations_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({str(folder.resolve()): conversation}))
+    new = path.with_suffix(".new")
+    new.write_text(json.dumps({str(folder.resolve()): conversation}))
+    new.replace(path)
 
 
 @pytest.mark.anyio
@@ -844,6 +847,52 @@ async def test_1936_an_idle_exit_does_not_become_the_newest_conversation(
     antigravity_continue.note_turn(project, CID)  # B is used again
     _last_run(project, CID)
     assert look(project).conversation_id == CID
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("exit_is_written", [True, False])
+async def test_1936_a_warm_follow_up_is_the_newest_turn(
+    project: Path,  # noqa: F811
+    warm: Path,
+    exit_is_written: bool,
+) -> None:
+    """agy 1.6.5 writes nothing when a turn ends. Chat A's session, then chat
+    B's, then a follow-up in A: ``/continue`` closes A's session only and goes
+    on in A's conversation, also when agy was killed and wrote nothing."""
+    other = "90ca6744-e8d4-46d4-b5fc-64a30ae2fa6d"
+    look = antigravity_continue.lookup_conversation
+
+    async def body(run: WarmRun) -> None:
+        _last_run(project, other)  # B's process starts
+        antigravity_continue.note_turn(project, other)
+        assert look(project).conversation_id == other
+        assert await BACKEND.inject_when_idle(CID, "TWO", command_uuid="f")
+        assert look(project).conversation_id == CID  # from the prompt on
+        await run.until(_turn("completed", 2))
+        assert look(project).conversation_id == CID
+        assert await BACKEND.close_idle_for_continue(project) == 1
+        if exit_is_written:
+            _last_run(project, CID)
+
+    await _drive(_runner(), body)
+    assert look(project).conversation_id == CID  # the run looks once more
+
+
+@pytest.mark.anyio
+async def test_1936_a_one_shot_exit_is_known_too(
+    project: Path,  # noqa: F811
+    warm: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chat B's one-shot run ends, then a warm turn of chat A's does."""
+    monkeypatch.delenv("UNTETHER_FAKE_AGY_WARM")
+    later = "90ca6744-e8d4-46d4-b5fc-64a30ae2fa6d"
+    async for evt in _runner(live_sessions=False).run("ONE", None):
+        if _is_completed(evt):
+            _last_run(project, CID)  # as it exits
+    antigravity_continue.note_turn(project, later)
+    look = antigravity_continue.lookup_conversation
+    assert look(project).conversation_id == later
 
 
 @pytest.mark.anyio

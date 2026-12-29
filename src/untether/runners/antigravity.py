@@ -2034,6 +2034,10 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 # The process has exited: the conversation is free (#977-3).
                 with anyio.CancelScope(shield=True), anyio.move_on_after(5):
                     await agy_live.ended(state, died=state.warm_exit_idle)
+            elif state is not None and state.session_id and reported:
+                base = get_run_base_dir()
+                if base is not None:  # #1936
+                    antigravity_continue.note_file(base, state.session_id)
             if (
                 not rescanned
                 and precheck is not None
