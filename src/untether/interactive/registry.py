@@ -19,6 +19,7 @@ import itertools
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, NamedTuple, Protocol
@@ -114,6 +115,9 @@ _REQUEST_TO_THREAD: dict[str, int | None] = {}
 # take seconds (an interrupt). The entries above stay until then: a cancel
 # reads them to see what the turn waits for.
 _REQUEST_TO_STOP: dict[str, Any] = {}
+# #1917: the cancel event of the run this code works for, so a request belongs
+# to a stopped run from the start, not only once its card has been shown.
+RUN_STOP: ContextVar[Any] = ContextVar("untether_run_stop", default=None)
 
 
 def bind_request_stop(request_id: str, stop: Any) -> None:
@@ -336,7 +340,7 @@ def mark_request_handled(
 
 
 def bind_request_channel(request_id: str) -> None:
-    """Bind a just-registered request to the run's chat (#388).
+    """Bind a just-registered request to the run's chat (#388) and stop (#1917).
 
     Called right after every ``_REQUEST_TO_SESSION[...] =`` registration
     (pinned by a structural test). No run chat (tests, legacy) → unbound,
@@ -346,6 +350,8 @@ def bind_request_channel(request_id: str) -> None:
     _REQUEST_TO_CHANNEL.pop(request_id, None)
     _REQUEST_TO_ORIGINATOR.pop(request_id, None)
     _REQUEST_TO_THREAD.pop(request_id, None)
+    _REQUEST_TO_STOP.pop(request_id, None)
+    bind_request_stop(request_id, RUN_STOP.get())
     sender = get_run_sender_id()
     if sender is not None:
         _REQUEST_TO_ORIGINATOR[request_id] = sender

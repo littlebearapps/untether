@@ -35,6 +35,7 @@ from untether.interactive import questions, registry
 from untether.interactive.questions import answer_ask_question
 from untether.model import ActionEvent
 from untether.runner import review_card
+from untether.runner_bridge import ProgressEdits
 from untether.runners import codex_app_server as gate
 from untether.runners.mock import MockRunner
 from untether.runners.run_options import EngineRunOptions, apply_run_options
@@ -495,11 +496,22 @@ async def _chat(
     live: bool = False,
     pause: bool = True,
     state_dir: Path | None = None,
+    shown: bool = True,
     **settings: Any,
 ) -> Any:
     """``hello`` starts the run; once the question and its push are out, each
     step (request id, card's message id) makes an update. ``state_dir``: the
-    chat has a session and settings of its own, kept there."""
+    chat has a session and settings of its own, kept there. ``shown=False``:
+    the question's card never gets its turn in a busy chat (#1917)."""
+    if not shown:
+        original = ProgressEdits.on_event
+
+        async def held_up(self: ProgressEdits, evt: Any) -> None:
+            if isinstance(evt, ActionEvent) and evt.action.detail.get("ask_flow"):
+                await anyio.sleep_forever()
+            await original(self, evt)
+
+        monkeypatch.setattr(ProgressEdits, "on_event", held_up)
     monkeypatch.setattr(loop_mod, "TAP_GUARD_S", 0.0)
     runner: Any = _runner(fake)
     runner.keep_live, runner.live_poll_s = live, 0.05
@@ -515,6 +527,13 @@ async def _chat(
 
     async def poller(_cfg: Any) -> AsyncIterator[Any]:
         yield _388_msg("hello", 1, message_id=500)
+        while not shown and not (asked := questions.open_ask_requests(123)):
+            await anyio.sleep(0.01)
+        if not shown:
+            for step in steps:
+                yield step(asked[0], 0)
+                await anyio.sleep(0.05)
+            return
         while not (
             cards := [c for c in transport.edit_calls if "aq:opt" in str(c["message"])]
         ) or not any(
@@ -1274,7 +1293,7 @@ async def test_1850_two_answers_behind_a_setting_never_answer_the_next_question(
 
 
 @pytest.mark.parametrize("command", ["/cancel", "/new"])
-@pytest.mark.parametrize("how", ["typed", "reply", "other", "steer"])
+@pytest.mark.parametrize("how", ["typed", "reply", "other", "steer", "unseen"])
 async def test_a_prompt_right_after_a_cancel_is_a_prompt(
     tmp_path: Path,
     project: Path,
@@ -1283,7 +1302,8 @@ async def test_a_prompt_right_after_a_cancel_is_a_prompt(
     how: str,
 ) -> None:
     """Codex takes seconds to end the turn (here it never does), and the
-    question was open till then: the prompt went to it and was lost."""
+    question was open till then: the prompt went to it and was lost. #1917:
+    also when the question hasn't been shown yet."""
     monkeypatch.setattr(gate, "_live_settings", lambda: (True, 0.3, 14400.0))
     monkeypatch.setattr(gate, "_INTERRUPT_BOUND_S", 1.0)
     fake = _waiting(tmp_path, ignore_interrupt=True)
@@ -1303,9 +1323,12 @@ async def test_a_prompt_right_after_a_cancel_is_a_prompt(
     steps = [cancel, prompt]
     if how == "other":
         steps.insert(0, _press("aq:other"))
-    transport = await _chat(fake, *steps, monkeypatch=monkeypatch, live=True)
+    transport = await _chat(
+        fake, *steps, monkeypatch=monkeypatch, live=True, shown=how != "unseen"
+    )
     texts = [c["message"].text for c in transport.send_calls]
     assert not any("Failed to send answers" in t for t in texts)
+    assert not any("That's a new question" in t for t in texts)
     assert taps == ["No longer needed"] and _steers(fake) == []
     asked = [p["input"][0]["text"] for p in fake.requests("turn/start")]
     assert len(asked) == 2 and asked[1].endswith("Name a bird")
