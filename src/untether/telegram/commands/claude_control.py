@@ -40,6 +40,7 @@ from ...runners.claude import (
     synthetic_session,
 )
 from ...transport import MessageRef, RenderedMessage
+from ..tap_guard import buttons_replaced
 from .ask_question import _ALREADY_ANSWERED_TOAST
 
 logger = get_logger(__name__)
@@ -241,6 +242,10 @@ async def _take_buttons_off(ctx: CommandContext) -> None:
         or ctx.text not in data
         or not all(
             one.endswith(f":{request}") or one == "untether:cancel" for one in data
+        )
+        # ``card`` is from the tap: it can have become the answer since then.
+        or buttons_replaced(
+            int(ctx.message.channel_id), int(ctx.message.message_id), ctx.text
         )
     ):
         return

@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 __all__ = [
     "NEW_REQUEST_TOAST",
     "TAP_GUARD_S",
+    "buttons_replaced",
     "just_tapped",
     "new_request_tapped",
     "note_buttons_sent",
@@ -282,6 +283,13 @@ def message_about(chat_id: int, message_id: int) -> About | None:
     if card is None or card.about is None:
         return None
     return About(*card.about, changed_at=card.left_at)
+
+
+def buttons_replaced(chat_id: int, message_id: int, data: str) -> bool:
+    """The message has been sent or edited since, without the buttons of *data*.
+    False for one that isn't known (from before a restart)."""
+    card = _CARDS.get((chat_id, message_id))
+    return card is not None and card.answers != _answers(data)
 
 
 def first_shown(request_id: str, question: int) -> float | None:
