@@ -930,6 +930,8 @@ class AppServerRunState(CodexRunState):
     approved_plan: str | None = None
     superseded_cards: list[str] = field(default_factory=list)
     plan_hint: str | None = None
+    # #1912: this run marked its thread as planning; Codex hasn't said so.
+    plan_unconfirmed: bool = False
 
     # Duck-typed by the stall watchdogs (``runner._approval_pending``, the
     # bridge's ``_has_pending_approval``): Codex is waiting on the user. It
@@ -2630,6 +2632,8 @@ class CodexAppServerRunner(CodexRunner):
             logger.info("codex.app_server.followup_late_answer", rid=msg.id)
             return []
         if msg.error is not None:
+            if msg.method == "turn/start" and state.plan_unconfirmed:
+                _PLAN_THREADS.discard(state.thread_id or "")
             # Codex's own text: the bridge matches "no rollout found" (#952).
             return [
                 self._error(
@@ -2924,6 +2928,13 @@ class CodexAppServerRunner(CodexRunner):
             turn["effort"] = run_options.reasoning
         if state.plan:
             turn["collaborationMode"] = _collab_mode(state, "plan")
+            # Before the answer, which a /cancel or a crash can take with it.
+            # #1912: taken back if Codex refuses the turn.
+            echo = getattr(result, "collaboration_mode", None)
+            planning = isinstance(echo, dict) and echo.get("mode") == "plan"
+            state.plan_unconfirmed = (
+                not planning and result.thread.id not in _PLAN_THREADS
+            )
             _PLAN_THREADS.add(result.thread.id)
         elif state.reset:
             turn["collaborationMode"] = _collab_mode(state, "default")
@@ -3263,6 +3274,7 @@ class CodexAppServerRunner(CodexRunner):
             "codex.app_server.thread_settings", thread_id=state.thread_id, mode=mode
         )
         if mode == "plan" and state.thread_id:
+            state.plan_unconfirmed = False
             _PLAN_THREADS.add(state.thread_id)
 
     def _plan_checklist(

@@ -315,7 +315,8 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   `/new`. A thread this Untether process saw planning (`_PLAN_THREADS`) says so on every exec run
   (`codex.exec.plan_mode_stuck`, [#1880](https://github.com/littlebearapps/untether/issues/1880)): a ⚠️ row, and the same line under the final
   (`usage["session_notes"]`, shared with the read-only rows of #1521 and #1866, [#1551](https://github.com/littlebearapps/untether/issues/1551)).
-  After a restart, or for a thread planned in the Codex TUI, exec can't tell: its events don't name the mode.
+  After a restart, or for a thread planned in the Codex TUI, exec can't tell: its events don't name the mode. The
+  marker is set when the plan `turn/start` is sent and taken back if Codex refuses it, unless the thread was planning already ([#1912](https://github.com/littlebearapps/untether/issues/1912)).
 - **Questions.** The blocking tool is offered only in Plan mode (`item/tool/requestUserInput`; `default_mode_request_user_input` is off).
   In an attended run with Ask mode on (`/config` → **Questions**) the request goes to the shared ask
   keyboard: up to 3 questions, up to 4 option buttons each plus "Other (type reply)", titled `<header>: <question>`

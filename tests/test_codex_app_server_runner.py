@@ -470,6 +470,12 @@ for line in sys.stdin:
         out({"id": rid, "result": {"data": [thread(t) for t in SC.get("listed", [])]}})
     elif method == "turn/start":
         tid = CUR["tid"] = msg["params"]["threadId"]
+        for n in SC.get("before_turn", []):
+            out(n)
+        if SC.get("turn_start_error"):
+            out({"id": rid, "error": {"code": -32600,
+                 "message": SC["turn_start_error"]}})
+            continue
         CUR["n"] = CUR.get("n", 0) + 1
         if CUR["n"] >= 2:
             followup(rid, tid, CUR["n"])
