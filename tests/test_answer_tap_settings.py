@@ -26,7 +26,9 @@ from untether.context import RunContext
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.scheduler import ThreadScheduler
 from untether.telegram import settings_barrier
+from untether.telegram.approval_originator import NOT_APPROVER_TEXT
 from untether.telegram.commands import dispatch
+from untether.telegram.commands.antigravity_plan import AntigravityPlanCommand
 from untether.telegram.commands.ask_question import AskQuestionCommand
 from untether.telegram.commands.dispatch import SETTINGS_FIRST_TOAST
 from untether.transport_runtime import TransportRuntime
@@ -569,3 +571,53 @@ async def test_1924_a_waiting_question_in_a_topic(
     assert said["options"].thread_id == 77
     assert answered == [(SETTINGS_FIRST_TOAST, None)]
     assert not dispatch._WAITING_TAPS
+
+
+@pytest.mark.parametrize("command", ["agy_plan", "aq"])
+async def test_1133_an_approver_removed_during_the_wait(
+    monkeypatch: pytest.MonkeyPatch, answered: Any, command: str
+) -> None:
+    """Who may answer is looked at again once the settings commands are done."""
+    monkeypatch.setattr(
+        dispatch,
+        "ask_flow_for_callback",
+        lambda *_: SimpleNamespace(steer_uuid="u", request_id="r"),
+    )
+    handled: list[Any] = []
+
+    async def handle(_self: Any, ctx: Any) -> None:
+        handled.append(ctx)
+
+    monkeypatch.setattr(AskQuestionCommand, "handle", handle)
+    monkeypatch.setattr(AntigravityPlanCommand, "handle", handle)
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    cfg.approver_user_ids = (CHAT, 5)
+    routed = settings_barrier.announce(CHAT, 5, "planmode", "on")
+    card = _question()
+    tap = _tap(card, "a0")
+    args = "opt:0" if command == "aq" else f"a0:{card.request_id}"
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(
+            partial(
+                dispatch._dispatch_callback,
+                cfg,
+                tap,
+                command,
+                args,
+                77,
+                {},
+                None,  # type: ignore[arg-type]
+                None,
+                True,
+                None,
+                "q-1",
+            )
+        )
+        await anyio.sleep(0.01)
+        cfg.approver_user_ids = (5,)
+        routed()
+    assert handled == [] and card.status == "pending"
+    (said,) = transport.send_calls
+    assert said["message"].text == NOT_APPROVER_TEXT
+    assert said["options"].thread_id == 77

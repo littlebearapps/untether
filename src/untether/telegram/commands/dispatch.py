@@ -523,6 +523,7 @@ async def _dispatch_callback(
 
     from ..approval_originator import (
         APPROVER_COMMAND_IDS,
+        answer_refusal,
         mode_refusal,
         settings_refusal,
     )
@@ -634,6 +635,11 @@ async def _dispatch_callback(
                     await settings_barrier.wait_before(
                         msg.chat_id, sys.maxsize, waiter="answer"
                     )
+                ) or answer_refusal(  # #1133: the config can be another by now
+                    cfg,
+                    flow.request_id if flow else args_text.partition(":")[2],
+                    chat_id=msg.chat_id,
+                    sender_id=msg.sender_id,
                 )
             finally:
                 if not again:

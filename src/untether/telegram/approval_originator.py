@@ -9,7 +9,8 @@ originator — cron, webhook, ``/at`` and loop fires — stay answerable by any
 allowed user. Off by default: every allowed user can answer, as before.
 
 The run's originator is looked up from the triggering message: the loop notes
-``(chat_id, message_id) -> sender_id`` for every allowed incoming message and
+``(chat_id, message_id) -> sender_id`` for every allowed incoming message (a
+tap that starts a run, on a plan or Codex's own question, notes its card) and
 ``_run_engine`` sets the run's sender contextvar from it, which the Claude
 runner records against each pending request (``control_request_originator``).
 """

@@ -39,6 +39,7 @@ from ...runners.run_options import held_mode
 from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 from ...utils import antigravity_plan
 from .. import arrival_order
+from ..approval_originator import note_message_sender
 from .ask_question import _ALREADY_ANSWERED_TOAST
 
 logger = get_logger(__name__)
@@ -310,6 +311,10 @@ class AntigravityPlanCommand:
                     text = arrival_order.answer_dropped_notice(command)
                     return CommandResult(text=text, notify=True)
             antigravity_plan.resolve(request_id, decision)
+            # #388: the run replies to the card, a bot message: it's the tapper's.
+            note_message_sender(
+                channel_id, ctx.message.message_id, ctx.message.sender_id
+            )
             # #1822: queued before the edit, which can wait on Telegram, so a
             # message sent meanwhile can't get ahead of it.
             await enqueue(
