@@ -168,7 +168,7 @@ GOLDEN_SHA256: dict[str, str] = {
     "background_task_drain_notice.jsonl": "cb835f86ca19dc7d4a004c5fae1ed74ceda5ff4b3f305356e35ca686d79a6530",
     "background_task_options_changed.json": "d44e1992b433d62e310191a2a7c90669a249c5f34d43abacd8e24bc51a94ec2b",
     "background_task_options_changed.jsonl": "8c572adad4eca7a68cbb6efad966b1416de32b15d28f7a7e2033b25032ec8eb5",
-    "cancel_with_pending_approval.json": "5f951e8fd7b88b09169949091be220b0f9a05826c983d8904034008f3766646e",
+    "cancel_with_pending_approval.json": "eb559fd8f44dcdd0763b49fcd949b0e868521e578840c021cbecaaab867f1681",
     "cancel_with_pending_approval.jsonl": "f72dfa5b9cc8af2e0d4ff9ef6a41d22d856a2946c2c7a9092f5811438eb6a674",
     "idle_agent_approval.json": "b08eaf0b3fbbf8e50302fa7cb4c87b0c1447d6d5ff869a9af04d1e474032f119",
     "idle_agent_approval.jsonl": "06a22dd133572a3534b268d15cd75f444e2e37f3eaa45df3de8fc60f27a4efb8",

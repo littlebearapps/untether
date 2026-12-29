@@ -374,6 +374,7 @@
     "debug session_lock.released engine=\"claude\" +[logger_name]",
     "debug transport.edit_message +[channel_id,logger_name,message_id,rendered]",
     "info cancel.requested +[chat_id,logger_name,progress_message_id,thread_id]",
+    "info claude.cancelled_prompt.marked session_id=\"golden-session-1\" +[logger_name,saved]",
     "info claude.interrupt.sent request_id=\"ut_interrupt_golden-session-1_1\" session_id=\"golden-session-1\" +[logger_name]",
     "info claude.live_session.lifecycle_exited close_reason=null reason=\"cancelled\" session_id=\"golden-session-1\" +[logger_name]",
     "info claude.live_session.steer_window_closed reason=\"cancel\" session_id=\"golden-session-1\" +[logger_name]",
