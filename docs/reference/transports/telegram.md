@@ -664,7 +664,8 @@ card, #981) tap from anyone but the run's originator, **before** the early answe
 `callback.not_originator` (`chat_id`, `request_id`, `sender_id`,
 `originator_id`). The originator comes from the triggering message: the loop
 notes `(chat_id, message_id) → sender_id` for every allowed message
-(`telegram/approval_originator.py`, bounded), `_run_engine` sets the run's
+(`telegram/approval_originator.py`, bounded), and an accepted tap that starts a run (**Approve Plan**, an option
+on Codex's own question card) notes its card for the person who tapped; `_run_engine` sets the run's
 sender contextvar (`utils/paths.py` `get_run_sender_id`) from it, and the
 approval registry records it per request in `_REQUEST_TO_ORIGINATOR` (`interactive/registry.py`; an
 Antigravity plan card records its plan run's originator in `utils/antigravity_plan.py`). Cron, webhook, `/at`
