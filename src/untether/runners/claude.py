@@ -9486,7 +9486,8 @@ def translate_claude_event(
         state.awaiting_injected.pop(event.command_uuid, None)
         state.unplanned_commands.pop(event.command_uuid, None)
         if not state.turn_open:
-            state.unfinished = not state.turn_answered
+            if not state.awaiting_injected:
+                state.unfinished = not state.turn_answered
             state.cancel_noted = False
         logger.info(
             "claude.live_session.injected_not_run",

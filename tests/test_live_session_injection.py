@@ -6,6 +6,7 @@ import functools
 import json
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -398,6 +399,16 @@ def test_1173_line_that_never_ran_releases_the_hold_keeps_anchor(
     )
 
 
+def test_1930_a_line_that_never_ran_leaves_the_other_one_unanswered(cleanup) -> None:
+    """Cancelled now, that one still gets the note."""
+    state, factory = _fold_state("u1", "u2")
+    state.unfinished = state.turn_answered = True
+    _translate(state, factory, _lifecycle("u1", "refused"))
+    assert state.unfinished
+    _translate(state, factory, _lifecycle("u2", "refused"))
+    assert not state.unfinished
+
+
 def test_1173_single_line_turn_unchanged(cleanup) -> None:
     state, factory = _fold_state("u1")
     _translate(state, factory, _lifecycle("u1", "started"))
@@ -610,6 +621,46 @@ async def test_changed_chat_options_close_session_instead_of_injecting(
     assert pipe.sent == []
     assert closed == [True]
     assert live.state.live_close_reason == "options_changed"
+
+
+@pytest.mark.parametrize("what", ["options", "folder"])
+async def test_1918_a_process_that_took_over_is_not_closed_for_the_old_one(
+    cleanup, what: str
+) -> None:
+    """The compared process exits while the settings are read; the one that
+    resumed the session has the right ones already."""
+    from untether.runners.run_options import EngineRunOptions
+
+    wanted, folder = EngineRunOptions(permission_mode="acceptEdits"), Path("/new")
+    old, _ = _install("sid-inj", idle=True)
+    old.state.spawn_run_options, old.state.spawn_cwd = wanted, folder
+    if what == "options":
+        old.state.spawn_run_options = EngineRunOptions(permission_mode="plan")
+    else:
+        old.state.spawn_cwd = Path("/old")
+    now: list[Any] = []
+
+    def take_over() -> None:
+        if not now:
+            now.append(_install("sid-inj", idle=True))
+            state = now[0][0].state
+            state.spawn_run_options, state.spawn_cwd = wanted, folder
+
+    async def options_for(job: ThreadJob) -> EngineRunOptions:
+        if what == "options":
+            take_over()
+        return wanted
+
+    async def cwd_for(job: ThreadJob) -> Path:
+        if what == "folder":
+            take_over()
+        return folder
+
+    assert await inject_live_followup(
+        _job("sid-inj"), options_for=options_for, cwd_for=cwd_for
+    )
+    ((live, pipe),) = now
+    assert live.state.live_close_reason is None and len(pipe.sent) == 1
 
 
 def _retire_claude_level(monkeypatch) -> None:
