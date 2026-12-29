@@ -3679,7 +3679,10 @@ async def run_main_loop(
                     if not superseded():
                         if plan_id and not started:
                             from ..utils.antigravity_plan import approval_stands, peek
-                            from .commands.antigravity_plan import refuse_outdated
+                            from .commands.antigravity_plan import (
+                                hold_for_message,
+                                refuse_outdated,
+                            )
 
                             plan = peek(plan_id, chat_id)
                             if plan is not None and "cancelled" in plan.extra:
@@ -3702,6 +3705,9 @@ async def run_main_loop(
                                     thread_id=thread_id,
                                     stricter=stricter and stands,
                                 )
+                                return False
+                            if antigravity_plan.overtaken(plan_id):  # #1925
+                                await hold_for_message(cfg.exec_cfg.transport, plan_id)
                                 return False
                         started = True
                         return True
@@ -6439,9 +6445,15 @@ async def run_main_loop(
 
             async for update in poller_fn(cfg):
                 routed = announce_settings(update)
+                placed: Callable[[], None] | None = None
+                if isinstance(update, TelegramIncomingMessage) and is_prompt(update):
+                    # #1925: waits from here on, not only once it is routed.
+                    placed = arrival_order.arrive(update.chat_id, update.thread_id)
                 try:
                     await route_update(update)
                 finally:
+                    if placed is not None:
+                        placed()
                     if routed is not None:
                         routed()
 

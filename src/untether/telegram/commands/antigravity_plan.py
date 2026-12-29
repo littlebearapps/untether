@@ -393,6 +393,34 @@ class AntigravityPlanCommand:
         return edited is not None
 
 
+async def hold_for_message(transport: Transport, request_id: str) -> None:
+    """#1925: a message came between a plan that approved itself and its run.
+    The message goes first, and the card gets its buttons back."""
+    plan = antigravity_plan.take_back(request_id)
+    if plan is None:
+        return
+    logger.info(
+        "antigravity.plan.held_for_message",
+        request_id=request_id,
+        session_id=plan.conversation_id,
+        engine=plan.engine,
+    )
+    ref = review_card_ref(request_id)
+    if ref is None or plan.extra.get("cut"):  # no Approve under part of a plan
+        return
+    text = antigravity_plan.plan_card_text(plan)
+    keyboard = antigravity_plan.keyboard(request_id, engine=plan.engine)
+    with contextlib.suppress(Exception):  # the message runs either way
+        await transport.edit(
+            ref=ref,
+            message=RenderedMessage(
+                text=f"{text}\n\n{antigravity_plan.NEWER_MESSAGE_FIRST}",
+                extra={"entities": [], "reply_markup": {"inline_keyboard": keyboard}},
+            ),
+            wait=False,
+        )
+
+
 async def refuse_outdated(
     transport: Transport,
     request_id: str,

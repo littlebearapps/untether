@@ -2655,7 +2655,10 @@ async def _retire_review_cards(
 
 
 async def _queue_auto_approved(
-    usage: Mapping[str, Any] | None, *, reply_to: MessageRef | None
+    transport: Transport,
+    usage: Mapping[str, Any] | None,
+    *,
+    reply_to: MessageRef | None,
 ) -> None:
     """#965 plan-auto: the card went out already approved; queue the
     approved run in the chat, the same follow-up an Approve tap queues."""
@@ -2674,6 +2677,10 @@ async def _queue_auto_approved(
         return
     if queued:
         logger.info("codex.plan.auto_enqueued", card_id=card_id)
+    elif queued is None:
+        from .telegram.commands.antigravity_plan import hold_for_message
+
+        await hold_for_message(transport, card_id)
     else:
         logger.warning("codex.plan.auto_enqueue_unavailable", card_id=card_id)
 
@@ -10295,7 +10302,7 @@ async def handle_message(
                 status=status,
             )
         await _retire_review_cards(cfg.transport, completed.usage)
-        await _queue_auto_approved(completed.usage, reply_to=t_reply_to)
+        await _queue_auto_approved(cfg.transport, completed.usage, reply_to=t_reply_to)
         if (
             capped_head is not None
             and final_ref is not None

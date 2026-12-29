@@ -4,6 +4,7 @@ plan-auto (or looser) at that moment. #1881: /cancel before its run starts."""
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -16,7 +17,12 @@ import pytest
 import untether.telegram.loop as telegram_loop
 from tests.test_claude_control import _decode_event, _make_state_with_session
 from tests.test_codex_app_server_runner import THREAD
-from tests.test_new_drops_queue import _msg, _texts, _wait_for
+from tests.test_new_drops_queue import (
+    CardGatedTransport,
+    _msg,
+    _texts,
+    _wait_for,
+)
 from tests.test_plan_card_order import CHAT, CONV, PROMPTS, _card, _drive, _tap
 from untether import arrival_mode
 from untether.events import EventFactory
@@ -397,6 +403,110 @@ async def test_a_newer_message_comes_first(codex: Any) -> None:
     assert plan_mod.NEWER_MESSAGE_FIRST in codex.runner.card["text"]
     assert "Approve" in _labels(codex.runner.card)[0]
     assert not any("wasn't carried out" in text for text in _texts(transport))
+
+
+@pytest.mark.parametrize("then", ["it runs", "it is dropped"])
+@pytest.mark.parametrize("window", ["card being sent", "queued", "looking up"])
+async def test_1925_a_message_between_the_approval_and_its_run(
+    codex: Any, monkeypatch: pytest.MonkeyPatch, window: str, then: str
+) -> None:
+    """The report: "Stop, don't create that file" reached the bot 5 to 12 s
+    before the run that created it."""
+    at_the_gate, go_on = anyio.Event(), anyio.Event()
+
+    def gated(original: Any, only: Callable[..., bool]) -> Any:
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            if only(kwargs):
+                at_the_gate.set()
+                await go_on.wait()
+            return await original(*args, **kwargs)
+
+        return wrapper
+
+    if window == "card being sent":
+        enqueue = plan_mod.enqueue_approved
+        monkeypatch.setattr(
+            plan_mod, "enqueue_approved", gated(enqueue, lambda _: True)
+        )
+    elif window == "queued":
+        run_engine = telegram_loop.run_engine
+        monkeypatch.setattr(
+            telegram_loop,
+            "run_engine",
+            gated(run_engine, lambda k: k["text"] == APPROVE),
+        )
+
+    async def script() -> AsyncIterator[Any]:
+        if window == "looking up":
+            loop_free = threading.Event()
+
+            def slow(context: Any) -> Any:
+                anyio.from_thread.run_sync(at_the_gate.set)
+                loop_free.wait(5)
+                return Path("/proj")
+
+            monkeypatch.setattr(plan_mod, "_RESOLVE_CWD", slow)
+            monkeypatch.setattr(gate, "get_run_base_dir", lambda: Path("/proj"))
+        yield _msg("plan it", 10)
+        codex.runner.turn.set()
+        await at_the_gate.wait()
+        rid = codex.runner.card["id"]
+        assert codex.runner.card["auto_approve"] is True
+        note_review_card_ref(rid, MessageRef(channel_id=CHAT, message_id=900))
+        yield _msg("stop, don't", 11)
+        await transport.card_in_flight.wait()  # its own card takes seconds
+        go_on.set()
+        if window == "looking up":
+            loop_free.set()
+        await _wait_for(lambda: not plan_mod.approval_stands(rid))
+        await anyio.sleep(0.05)
+        assert plan_mod.peek(rid, CHAT).status == "pending"
+        if then == "it is dropped":
+            yield _msg("/cancel", 12)
+            await anyio.sleep(0.05)
+            transport.release.set()
+            await anyio.sleep(0.1)
+            plan_mod.peek(rid, CHAT).cwd = None  # "/proj" exists only above
+            yield _tap(plan_mod.peek(rid, CHAT))
+        transport.release.set()
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+
+    transport = CardGatedTransport()
+    await codex.drive(script, transport=transport)
+    ran = [text for text, _ in codex.runner.ran]
+    second = "stop, don't" if then == "it runs" else APPROVE
+    assert ran == ["plan it", second]
+    edits = [c for c in transport.edit_calls if c["ref"].message_id == 900]
+    assert plan_mod.NEWER_MESSAGE_FIRST in edits[0]["message"].text
+    buttons = edits[0]["message"].extra["reply_markup"]["inline_keyboard"]
+    assert "Approve" in buttons[0][0]["text"]
+    assert not any("wasn't carried out" in text for text in _texts(transport))
+
+
+async def test_1925_a_message_counts_from_its_arrival(
+    codex: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its routing reads the chat's settings before it is in any line."""
+    plan = _card("codex")
+    seen: list[bool] = []
+    reply_is_from_self = telegram_loop.reply_is_from_self
+
+    def routing(*args: Any) -> bool:
+        seen.append(plan_mod.on_hold(plan))
+        return reply_is_from_self(*args)
+
+    monkeypatch.setattr(telegram_loop, "reply_is_from_self", routing)
+
+    async def script() -> AsyncIterator[Any]:
+        codex.runner.turn.set()
+        yield replace(_msg("/verbose on", 9), reply_to_text="done")
+        yield replace(_msg("hello", 10), reply_to_text="done")
+        await _wait_for(lambda: codex.runner.ran)
+        await anyio.sleep(0.05)
+        seen.append(plan_mod.on_hold(plan))
+
+    await codex.drive(script)
+    assert seen == [False, True, False]
 
 
 # --- /cancel before the approved run starts (#1881) ------------------------------
@@ -811,16 +921,28 @@ def test_a_stricter_mode_at_the_start(auto: bool) -> None:
         reset_run_channel_id(token)
 
 
-@pytest.mark.parametrize("withdrawn", [True, False])
-@pytest.mark.parametrize("engine", ["codex", "antigravity"])
+@pytest.mark.parametrize(
+    ("engine", "gone"),
+    [
+        ("codex", "withdrawn"),
+        ("antigravity", "withdrawn"),
+        ("codex", "overtaken"),  # #1925
+        ("codex", ""),
+        ("antigravity", ""),
+        ("codex", "a tap, then a message"),
+    ],
+)
 async def test_the_runners_ask_before_they_spawn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: str, withdrawn: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: str, gone: str
 ) -> None:
     """The run waited for its card or for memory, and the approval went."""
     session = THREAD if engine == "codex" else CONV
-    plan = _approved(engine, session=session)
-    if withdrawn:
+    plan = _approved(engine, session=session, auto=gone == "overtaken")
+    withdrawn = gone in ("withdrawn", "overtaken")
+    if gone == "withdrawn":
         plan_mod.cancel_approved(lambda _: True)
+    elif gone:
+        plan_mod.install_message_waiting(lambda _: True)
     spawned: list[bool] = []
 
     @contextlib.asynccontextmanager
@@ -850,6 +972,7 @@ async def test_the_runners_ask_before_they_spawn(
         (done,) = events
         assert isinstance(done, CompletedEvent) and not done.ok
         assert "wasn't carried out" in str(done.error)
+        assert ("newer message" in str(done.error)) is (gone == "overtaken")
         assert prespawn_blocked_reason(done.usage) in _PLAIN_PRESPAWN_BLOCKS
 
 

@@ -945,11 +945,43 @@ def approved_by_itself(request_id: str | None) -> bool:
         return plan is not None and "auto" in plan.extra
 
 
+def _overtaken_locked(plan: PendingPlan) -> bool:
+    """#1925: a plan that approved itself, and a message sent since."""
+    return (
+        "auto" in plan.extra and _MESSAGE_WAITING is not None and _MESSAGE_WAITING(plan)
+    )
+
+
+def overtaken(request_id: str) -> bool:
+    """#1925: asked as the approved run starts. Its own job, which
+    :func:`on_hold` would find, is no message."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        return plan is not None and _overtaken_locked(plan)
+
+
+def take_back(request_id: str) -> PendingPlan | None:
+    """#1925: the plan's card can be answered again; None if it isn't approved
+    any more."""
+    with _LOCK:
+        plan = _PENDING.get(request_id)
+        if plan is None or _APPROVED.get(plan.conversation_id) is not plan:
+            return None
+        _APPROVED.pop(plan.conversation_id)
+        plan.status = "pending"
+        plan.extra.pop("auto", None)
+        return plan
+
+
 # #1881: the approved run reached its start, but the approval was gone.
 WITHDRAWN_BLOCK = "plan_withdrawn"
 WITHDRAWN_TEXT = (
     "⚠️ The plan wasn't carried out, and nothing was changed: its approval was "
     "withdrawn, or this chat is in a stricter mode now. Send a message to go on."
+)
+OVERTAKEN_TEXT = (  # #1925
+    "⚠️ The plan wasn't carried out, and nothing was changed: you sent a newer "
+    "message, which comes first."
 )
 
 
@@ -964,9 +996,13 @@ def carry_out(request_id: str) -> bool:
         return False
     if "started" in plan.extra:
         return True
-    if not approval_stands(request_id) or (
-        "auto" in plan.extra
-        and plan_auto_overruled(plan.engine, approved=True) is not None
+    if (
+        not approval_stands(request_id)
+        or overtaken(request_id)
+        or (
+            "auto" in plan.extra
+            and plan_auto_overruled(plan.engine, approved=True) is not None
+        )
     ):
         return False
     plan.extra["started"] = True
@@ -1135,9 +1171,10 @@ def install_enqueue(
     _ENQUEUE, _RESOLVE_CWD = fn, resolve_cwd
 
 
-async def enqueue_approved(request_id: str, *, reply_to: int) -> bool:
+async def enqueue_approved(request_id: str, *, reply_to: int) -> bool | None:
     """Queue an auto-approved plan's run in its chat, the same follow-up an
-    Approve tap queues. False when there is no plan or no scheduler."""
+    Approve tap queues. False when there is no plan or no scheduler. None: a
+    message sent since comes first (#1925), so take the approval back."""
     from ..model import ResumeToken
 
     with _LOCK:
@@ -1164,6 +1201,8 @@ async def enqueue_approved(request_id: str, *, reply_to: int) -> bool:
                 path="auto",
             )
             return False
+    if on_hold(plan):  # no await from here to its place in the queue
+        return None
     await _ENQUEUE(
         plan.channel_id,
         reply_to,
