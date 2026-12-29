@@ -832,9 +832,16 @@ def test_1932_a_card_says_that_a_file_is_emptied(tmp_path: Path, diff: bool) -> 
         if move:
             change["kind"]["move_path"] = move  # type: ignore[index]
         params = _file_request(1, "f")["params"]
-        return _card(
-            approvals.FILE_APPROVAL, params, file_changes=[change], diff_preview=diff
-        ).title
+        token = set_run_base_dir(tmp_path)
+        try:
+            return _card(
+                approvals.FILE_APPROVAL,
+                params,
+                file_changes=[change],
+                diff_preview=diff,
+            ).title
+        finally:
+            reset_run_base_dir(token)
 
     nothing = "@@ -1,2 +0,0 @@\n-old 1\n-old 2\n"
     emptied = card("update", nothing)
@@ -859,6 +866,15 @@ def test_1932_a_card_says_that_a_file_is_emptied(tmp_path: Path, diff: bool) -> 
     there.write_text("one\n\n\n\ntwo\n")
     two = "@@ -1,2 +1 @@\n-one\n \n@@ -4,2 +3 @@\n \n-two\n"
     assert says in card("update", two)
+
+    # Nothing outside the project is read, also not through a link.
+    there.write_text("keep me\n\n")
+    (tmp_path / "in").mkdir()
+    link = tmp_path / "in" / "link.txt"
+    link.symlink_to(there)
+    tmp_path = tmp_path / "in"
+    assert says not in card("update", blank)
+    assert says not in card("update", blank, link)
 
 
 def test_1819_a_rename_is_shown_once() -> None:

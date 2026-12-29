@@ -56,7 +56,7 @@ from ..utils.error_display import (
     redact_marked_up_secrets,
     redact_url_secrets,
 )
-from ..utils.paths import relativize_path
+from ..utils.paths import get_run_base_dir, relativize_path
 from .codex_rpc import CodexRpcClosed, CodexRpcPeer, CodexRpcWriteTimeout
 
 logger = get_logger(__name__)
@@ -309,7 +309,9 @@ def _file_change_lines(changes: list[Any], *, diff: bool) -> tuple[list[str], in
                 path = ""  # #1819: the line above names both files
                 # Codex ends a move's diff with this (0.179.0).
                 text = text.rstrip().removesuffix(f"Moved to: {move}")
-            empties = diff_empties_file(text, str(change.get("path") or ""))
+            empties = diff_empties_file(
+                text, _in_project(str(change.get("path") or ""))
+            )
             preview = format_unified_diff_preview(path, redact_url_secrets(text))
             if preview and not path:
                 preview = f"{line}\n{preview}"
@@ -328,6 +330,14 @@ def _file_change_lines(changes: list[Any], *, diff: bool) -> tuple[list[str], in
             break
         lines.append(line)
     return lines, hidden
+
+
+def _in_project(path: str) -> str:
+    """The real file at *path* if it's in the run's folder, else "": nothing
+    else is read before the approval."""
+    base = os.path.realpath(get_run_base_dir() or Path.cwd())
+    real = os.path.realpath(os.path.join(base, path))
+    return real if real.startswith(os.path.join(base, "")) else ""
 
 
 def _outside(relative: str) -> bool:

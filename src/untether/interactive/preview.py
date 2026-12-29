@@ -81,7 +81,7 @@ def diff_empties_file(diff: str, path: str = "") -> bool:
     if hunk[1] == "1" and all(line[:1] in ("-", "+", "\\") for line in lines):
         return True
     # Longer than this, there's more in it than the diff removes.
-    most = 4 * len(diff) + 4096
+    most = min(4 * len(diff) + 4096, 1_000_000)
     try:
         if not os.path.isfile(path):
             return False

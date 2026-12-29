@@ -656,11 +656,16 @@ async def test_1918_a_process_that_took_over_is_not_closed_for_the_old_one(
             take_over()
         return folder
 
-    assert await inject_live_followup(
-        _job("sid-inj"), options_for=options_for, cwd_for=cwd_for
-    )
+    async def inject() -> bool:
+        return await inject_live_followup(
+            _job("sid-inj"), options_for=options_for, cwd_for=cwd_for
+        )
+
+    # Not written either: it can be another chat's. The next try checks that.
+    assert not await inject()
     ((live, pipe),) = now
-    assert live.state.live_close_reason is None and len(pipe.sent) == 1
+    assert live.state.live_close_reason is None and pipe.sent == []
+    assert await inject() and len(pipe.sent) == 1
 
 
 def _retire_claude_level(monkeypatch) -> None:
