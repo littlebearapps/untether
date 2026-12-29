@@ -696,6 +696,29 @@ async def test_agy_late_timeout_wait_is_long_enough_and_bounded(
 
 
 @pytest.mark.anyio
+async def test_agy_late_timeout_line_is_read_during_the_wait() -> None:
+    """#1927: the line comes once the wait has begun, and the wait would have
+    lasted about half a second. No clock: a busy host can't change either."""
+    from untether.runners.antigravity import PRINT_TIMEOUT_TEXT, AntigravityRunner
+
+    runner = AntigravityRunner(antigravity_cmd="agy")
+    state = runner.new_state("hi", None)
+    allowed: list[float] = []
+
+    async def wait() -> None:
+        assert not state.stderr_flags
+        allowed.append(anyio.current_effective_deadline() - anyio.current_time())
+        line = "[agy] print timeout after 60s"
+        runner.on_stderr_line(line, state=state, proc=None)
+
+    state.stderr_drained = SimpleNamespace(wait=wait)
+    with apply_run_options(EngineRunOptions(max_elapsed_s=60)):
+        done = await runner._check_trigger_timeout(_answer().event, state)
+    assert done.error == PRINT_TIMEOUT_TEXT
+    assert len(allowed) == 1 and 0.3 < allowed[0] <= 0.5
+
+
+@pytest.mark.anyio
 async def test_agy_without_a_limit_never_waits_for_stderr() -> None:
     from untether.runners.antigravity import AntigravityRunner
 
