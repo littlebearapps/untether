@@ -114,6 +114,7 @@ the chat or topic the voice note came from: later messages there wait their turn
 other chats and button taps carry on ([#1285](https://github.com/littlebearapps/untether/issues/1285)).
 `/cancel` and `/new` don't wait either: they act at once and drop the sender's voice notes and
 prompts still in that line, with one 🗑️ notice. A `/cancel` in reply to a card drops none ([#1894](https://github.com/littlebearapps/untether/issues/1894)).
+The same goes for a file or album that is still being downloaded, `/file put` included: nothing is saved and nothing runs ([#1914](https://github.com/littlebearapps/untether/issues/1914)).
 
 Configuration (under `[transports.telegram]`):
 
