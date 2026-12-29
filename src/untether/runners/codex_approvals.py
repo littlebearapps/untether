@@ -309,7 +309,7 @@ def _file_change_lines(changes: list[Any], *, diff: bool) -> tuple[list[str], in
                 path = ""  # #1819: the line above names both files
                 # Codex ends a move's diff with this (0.179.0).
                 text = text.rstrip().removesuffix(f"Moved to: {move}")
-            empties = diff_empties_file(text)
+            empties = diff_empties_file(text, str(change.get("path") or ""))
             preview = format_unified_diff_preview(path, redact_url_secrets(text))
             if preview and not path:
                 preview = f"{line}\n{preview}"

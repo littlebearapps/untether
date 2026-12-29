@@ -63,19 +63,34 @@ EMPTIES_NOTE = "⚠️ Empties this file: everything in it is deleted."
 _HUNK_RE = re.compile(r"@@ -(\d+)(?:,\d+)? \+\d+(?:,(\d+))? @@")
 
 
-def diff_empties_file(diff: str) -> bool:
+def diff_empties_file(diff: str, path: str = "") -> bool:
     """#1932: a unified diff after which nothing, or only blank lines, is left.
     Codex puts a line of context around a hunk (0.180.0), so one without any
-    that starts at line 1 is the whole file."""
+    that starts at line 1 is the whole file. After a blank line of context the
+    file at *path* can go on: then all its text has to be in the removed lines."""
     head, _, body = diff.partition("\n")
     hunk = _HUNK_RE.match(head)
-    if hunk is None or hunk[1] != "1":
+    if hunk is None:
         return False
-    lines = body.rstrip("\n").split("\n")
-    return any(line[:1] == "-" and line[1:].strip() for line in lines) and all(
-        line[:1] in ("-", "\\") or (line[:1] == "+" and not line[1:].strip())
-        for line in lines
-    )
+    lines = [x for x in body.rstrip("\n").split("\n") if not _HUNK_RE.match(x)]
+    removed = sum(line[:1] == "-" and bool(line[1:].strip()) for line in lines)
+    if not removed or any(
+        line[:1] not in ("-", "\\") and line[1:].strip() for line in lines
+    ):
+        return False
+    if hunk[1] == "1" and all(line[:1] in ("-", "+", "\\") for line in lines):
+        return True
+    # Longer than this, there's more in it than the diff removes.
+    most = 4 * len(diff) + 4096
+    try:
+        if not os.path.isfile(path):
+            return False
+        with open(path, "rb") as file:
+            old = file.read(most + 1)
+    except OSError:
+        return False
+    kept = sum(bool(line.strip()) for line in old.split(b"\n"))
+    return len(old) <= most and kept == removed
 
 
 def format_empty_change(
