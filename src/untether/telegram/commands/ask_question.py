@@ -212,6 +212,7 @@ class AskQuestionCommand:
     id = "aq"
     description = "Handle AskUserQuestion option buttons"
     answer_early = True
+    accepted_toasts = frozenset(_EARLY_TOASTS.values())  # #1924
     # #1068: button taps only — not in the command menu.
     callback_only = True
 

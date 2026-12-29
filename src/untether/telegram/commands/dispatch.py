@@ -22,7 +22,7 @@ from ...scheduler import ThreadScheduler
 from ...transport import MessageRef, RenderedMessage, SendOptions
 from ...utils.antigravity_plan import answer_index
 from ...utils.error_display import user_safe_error
-from .. import settings_barrier
+from .. import arrival_order, settings_barrier
 from ..bridge import send_plain
 from ..chat_prefs import ChatPrefsNotSaved
 from ..files import split_command_args
@@ -640,6 +640,8 @@ async def _dispatch_callback(
                     _WAITING_TAPS.discard(card)
         if refusal is None and flow is not None:
             refusal = mode_refusal(flow.request_id, chat_id=msg.chat_id)
+        if waited and (command := arrival_order.answer_dropped()):
+            refusal = arrival_order.answer_dropped_notice(command)
         if refusal is not None:
             if waited:
                 await send_plain(
@@ -761,6 +763,7 @@ async def _dispatch_callback(
         # latency_ms (HTTP round-trip) and total_ms (time since dispatch
         # entry); the `early=True` flag lets us split the metric by branch
         # when grepping.
+        toast: str | None = None
         if (
             getattr(backend, "answer_early", False)
             and callback_query_id is not None
@@ -774,6 +777,7 @@ async def _dispatch_callback(
             # whole point. A None toast just means no toast text will appear.
             await _answer_callback(toast, early=True)
 
+        toast = toast if waited else None
         ambient_context: RunContext | None = None
         if ambient_context_resolver is not None:
             try:
@@ -785,6 +789,20 @@ async def _dispatch_callback(
                     chat_id=chat_id,
                     error_type=exc.__class__.__name__,
                 )
+
+        if waited and command_id == "aq":  # its run can stop at any time
+            toast = _early_answer_toast(backend, args_text, chat_id)
+        if toast is not None and toast not in getattr(backend, "accepted_toasts", ()):
+            # #1924: this toast would say why, but the tap had its reply.
+            why = f"{toast[:1].lower()}{toast[1:]}"
+            await send_plain(
+                cfg.exec_cfg.transport,
+                chat_id=chat_id,
+                user_msg_id=user_msg_id,
+                text=f"Your answer wasn't sent: {why}.",
+                thread_id=thread_id,
+            )
+            return
 
         # For callbacks, text is the full callback data and args come from parsing
         text = msg.data or ""

@@ -945,10 +945,20 @@ def approved_by_itself(request_id: str | None) -> bool:
         return plan is not None and "auto" in plan.extra
 
 
+def note_message(chat_id: int, in_topic: Callable[[int | None], bool]) -> None:
+    """#1925: a message is in line. Whatever becomes of it (it may be refused:
+    a busy ``/continue``), a plan that approved itself waits for a person now."""
+    with _LOCK:
+        for plan in _APPROVED.values():
+            if plan.channel_id == chat_id and in_topic(plan.thread_id):
+                plan.extra["newer_message"] = True
+
+
 def _overtaken_locked(plan: PendingPlan) -> bool:
     """#1925: a plan that approved itself, and a message sent since."""
-    return (
-        "auto" in plan.extra and _MESSAGE_WAITING is not None and _MESSAGE_WAITING(plan)
+    return "auto" in plan.extra and (
+        "newer_message" in plan.extra
+        or (_MESSAGE_WAITING is not None and _MESSAGE_WAITING(plan))
     )
 
 
@@ -970,6 +980,7 @@ def take_back(request_id: str) -> PendingPlan | None:
         _APPROVED.pop(plan.conversation_id)
         plan.status = "pending"
         plan.extra.pop("auto", None)
+        plan.extra.pop("newer_message", None)
         return plan
 
 
@@ -1201,7 +1212,9 @@ async def enqueue_approved(request_id: str, *, reply_to: int) -> bool | None:
                 path="auto",
             )
             return False
-    if on_hold(plan):  # no await from here to its place in the queue
+    if on_hold(plan) or overtaken(
+        request_id
+    ):  # no await from here to its place in the queue
         return None
     await _ENQUEUE(
         plan.channel_id,

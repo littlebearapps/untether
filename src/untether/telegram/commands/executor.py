@@ -56,7 +56,7 @@ from ...utils.paths import (
     set_run_thread_id,
     set_run_trigger_source,
 )
-from .. import settings_barrier
+from .. import arrival_order, settings_barrier
 from ..approval_originator import message_sender
 from ..bridge import send_plain
 from ..engine_overrides import (
@@ -633,6 +633,7 @@ class _TelegramCommandExecutor(CommandExecutor):
             resume,
             context=context,
             thread_id=thread_id if thread_id is not None else self._thread_id,
+            superseded=arrival_order.answer_superseded(),  # #1922
         )
 
     async def run_one(
