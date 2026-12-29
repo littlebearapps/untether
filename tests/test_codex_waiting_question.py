@@ -1178,6 +1178,60 @@ async def test_1850_no_answer_while_a_settings_command_takes_too_long(
 
 @pytest.mark.parametrize(
     "answer",
+    [_typed("Bash"), _reply("/steer Bash")],
+    ids=["typed", "steer"],
+)
+async def test_1133_an_approver_removed_while_the_answer_waits(
+    tmp_path: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Callable[[str, int], Any],
+) -> None:
+    """Who may answer is looked at again once the settings command is done."""
+    release = anyio.Event()
+    original = ChatPrefsStore.set_engine_override
+
+    async def held(self: ChatPrefsStore, *args: Any, **kwargs: Any) -> None:
+        await release.wait()
+        await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatPrefsStore, "set_engine_override", held)
+    cfgs: list[Any] = []
+    main_loop = run_main_loop
+
+    async def with_cfg(cfg: Any, poller: Any) -> None:
+        cfgs.append(cfg)
+        await main_loop(cfg, poller)
+
+    monkeypatch.setitem(globals(), "run_main_loop", with_cfg)
+    fake = _waiting(tmp_path)
+
+    def answering(rid: str, card: int) -> Any:
+        return replace(answer(rid, card), message_id=520)
+
+    async def tap(rid: str, card: int) -> Any:
+        await anyio.sleep(0.2)
+        cfgs[0].approver_user_ids = (9,)
+        release.set()
+        await anyio.sleep(0.4)
+        cfgs[0].approver_user_ids = ()
+        return _press("aq:opt:0")(rid, card)  # ends the turn
+
+    transport = await _chat(
+        fake,
+        _switch("/planmode off"),
+        answering,
+        tap,
+        monkeypatch=monkeypatch,
+        state_dir=tmp_path,
+    )
+    assert _steers(fake) == ["Python"]  # only the tap
+    said = [c["message"].text for c in transport.send_calls]
+    assert said.count(NOT_APPROVER_TEXT) == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
     [_typed("change X"), _press("aq:opt:1")],
     ids=["typed", "tap"],
 )
