@@ -350,6 +350,8 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   answer isn't passed on as a prompt (the chat may be on another run): the reply says to send it again. The wait for
   Codex's confirmation (up to 5 s) runs off the update loop; the answer is recorded and the question closed first.
   `/steer <answer>` closes the card too when one question is open; with several, it closes none.
+  Codex sets no waiting flag for this tool, so `oldest_question_wait` tells the bridge: the usual reminder after 10
+  minutes, then every 30, whatever Codex does meanwhile ([#1928](https://github.com/littlebearapps/untether/issues/1928)).
   While such a question is open, a steer (a voice note too) is refused for anyone who may not answer it
   (`approver_user_ids`, `approval_originator_only`; `approval_originator.answer_refusal`, shared with typed answers).
   From the moment a `/cancel`, `/new` or time limit is handled, the run's questions and approvals take no answer any more,

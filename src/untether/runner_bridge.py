@@ -5083,7 +5083,11 @@ class ProgressEdits:
         """#1879: how long the oldest request that still waits here has waited;
         None when the engine has no registry of them."""
         excluded = self._surfaced_request_ids()
-        snaps = self._control_snapshots() or []
+        snaps = self._control_snapshots()
+        if snaps is None:  # #1928: Codex tells of its questions
+            es = getattr(self.stream, "engine_state", None) if self.stream else None
+            probe = getattr(es, "oldest_question_wait", None)
+            return probe() if callable(probe) else None
         return max(
             (s.age_s for s in snaps if s.request_id not in excluded), default=None
         )

@@ -34,13 +34,14 @@ from tests.test_codex_app_server_runner import (
 from tests.test_codex_async_questions import _QUESTIONS, _TITLE, _async_item
 from tests.test_codex_plan_mode import _plan_item_frame
 from tests.test_codex_questions import _cards, _closed, _labels, _tap
+from tests.test_exec_bridge import _KeyboardPresenter, _make_edits, action_started
 from tests.test_telegram_bridge import _388_loop_cfg, _388_msg
 from untether import arrival_mode
 from untether.events import EventFactory
 from untether.interactive import questions, registry
 from untether.interactive.questions import answer_ask_question
 from untether.model import ActionEvent
-from untether.runner import review_card
+from untether.runner import JsonlStreamState, _approval_pending, review_card
 from untether.runner_bridge import ProgressEdits
 from untether.runners import codex_app_server as gate
 from untether.runners.mock import MockRunner
@@ -172,6 +173,45 @@ async def test_tap_reaches_the_waiting_turn(tmp_path: Path, project: Path) -> No
         e for e in logs if e["event"] == "codex.app_server.async_question.answered"
     ]
     assert log["outcome"] == "steered" and "Bash" not in str(logs)
+
+
+async def test_1928_an_open_question_is_an_open_request(
+    tmp_path: Path, project: Path
+) -> None:
+    """The bridge reminds the chat of it after 10 minutes, whatever Codex does
+    meanwhile (its newest row: "sleeping 720m"); not once it's answered."""
+    edits = _make_edits(FakeTransport(), _KeyboardPresenter())
+    seen: list[Any] = []
+
+    async def look(rids: list[str]) -> None:
+        state = gate._RUNS_BY_THREAD[THREAD]
+        edits.stream = JsonlStreamState(expected_session=None, engine_state=state)
+        meta = registry._REQUEST_META[rids[0]]
+        registry._REQUEST_META[rids[0]] = replace(
+            meta, registered_at=meta.registered_at - 610
+        )
+        await edits.on_event(shown[-1])
+        await edits.on_event(action_started("sleep", "tool", "sleeping 720m"))
+        info = edits._pending_request_info()
+        assert info is not None
+        seen.append((info.kind, info.question, info.answerable_by_text))
+        waited = edits._oldest_request_wait()
+        assert waited is not None and 610 <= waited < 640
+        assert _approval_pending(edits.stream) and edits._has_pending_approval()
+        assert await answer_ask_question(rids[0], "Bash")
+        assert not edits._has_pending_approval()
+
+    shown: list[Any] = []
+    build = gate.CodexAppServerRunner._ask_card
+
+    def ask_card(*args: Any) -> Any:
+        shown.append(build(*args))
+        return shown[-1]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(gate.CodexAppServerRunner, "_ask_card", staticmethod(ask_card))
+        await _drive(_waiting(tmp_path), look)
+    assert seen == [("question", _TITLE, True)]
 
 
 async def test_several_questions_name_what_each_answer_is_for(

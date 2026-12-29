@@ -41,7 +41,7 @@ from ..interactive.questions import (
     format_question_message,
     get_question_option_buttons,
 )
-from ..interactive.registry import drop_session, register, withdraw
+from ..interactive.registry import drop_session, register, snapshot, withdraw
 from ..logging import get_logger
 from ..markdown import format_duration
 from ..model import (
@@ -932,9 +932,17 @@ class AppServerRunState(CodexRunState):
     plan_hint: str | None = None
 
     # Duck-typed by the stall watchdogs (``runner._approval_pending``, the
-    # bridge's ``_has_pending_approval``): Codex is waiting on the user.
+    # bridge's ``_has_pending_approval``): Codex is waiting on the user. It
+    # sets no flag for a question of its async tool (#1928).
     def awaiting_user_approval(self) -> bool:
-        return bool(self.waiting)
+        return bool(self.waiting) or self.oldest_question_wait() is not None
+
+    def oldest_question_wait(self) -> float | None:
+        """#1928: for the bridge's 10-minute reminder. Questions only: with
+        every request (``control_request_snapshot``) the bridge would also
+        re-post an approval whose card it can't see, without its command."""
+        open_now = snapshot(self.cards.session_key) if self.cards else []
+        return max((s.age_s for s in open_now if s.kind == "ask"), default=None)
 
     # Duck-typed by the bridge for a cancelled run (#1792).
     def unreported_usage(self) -> dict[str, int] | None:
