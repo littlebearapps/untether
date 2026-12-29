@@ -277,7 +277,12 @@ async def _run_engine(
     from ...shutdown import is_shutting_down
 
     if is_shutting_down():
-        await reply(text="Untether is restarting — try again shortly.")
+        text = "Untether is restarting — try again shortly."
+        # #1935: on its queued card, if it has one: nothing else ever ends that.
+        if progress_ref is None or not await exec_cfg.transport.edit(
+            ref=progress_ref, message=RenderedMessage(text=text)
+        ):
+            await reply(text=text)
         return
 
     # #896: "Stop at limit" — refuse new runs once today's spend reached the

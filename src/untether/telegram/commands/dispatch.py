@@ -570,7 +570,11 @@ async def _dispatch_callback(
 
     if command_id in APPROVER_COMMAND_IDS:
         if new_request_tapped(
-            msg.chat_id, msg.message_id, msg.data, arrived=msg.received_at
+            msg.chat_id,
+            msg.message_id,
+            msg.data,
+            arrived=msg.received_at,
+            thread_id=thread_id,
         ):
             # #1833 / #1817: nobody can have read what this would answer.
             logger.info(

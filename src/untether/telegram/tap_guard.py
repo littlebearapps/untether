@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..interactive.buttons import CONTROL_CALLBACK_PREFIXES
 from ..interactive.questions import (
@@ -31,6 +31,9 @@ from ..interactive.questions import (
     open_question_text,
     questions_behind,
 )
+
+if TYPE_CHECKING:
+    from .api_models import Message
 
 __all__ = [
     "NEW_REQUEST_TOAST",
@@ -71,6 +74,8 @@ class _Card:
     left: str = ""
     left_at: float = float("-inf")
     deleted: bool = False
+    # Its forum topic: a delete moves nothing in another one (#1935).
+    thread_id: int | None = None
 
 
 _CARDS: dict[tuple[int, int], _Card] = {}
@@ -123,11 +128,17 @@ def note_buttons_sent(
     *,
     text: str = "",
     deleted: bool = False,
+    message: Message | None = None,
 ) -> None:
-    """Telegram has taken a send, an edit or a delete of this message."""
+    """Telegram has taken a send, an edit or a delete of this message (and
+    answered with *message*)."""
     rows = (reply_markup or {}).get("inline_keyboard") or []
     data = [button.get("callback_data") or "" for row in rows for button in row]
     _note_card(chat_id, message_id, data, text=text, deleted=deleted)
+    if message is not None and message.is_topic_message:
+        card = _CARDS.get((chat_id, message_id))
+        if card is not None:
+            card.thread_id = message.message_thread_id
     tap = _RECENT_TAPS.get((chat_id, message_id))
     if tap is None or tap.data in data:
         return
@@ -188,11 +199,16 @@ def _answers(data: str | None) -> str:
 
 
 def new_request_tapped(
-    chat_id: int, message_id: int, data: str | None, *, arrived: float | None = None
+    chat_id: int,
+    message_id: int,
+    data: str | None,
+    *,
+    arrived: float | None = None,
+    thread_id: int | None = None,
 ) -> bool:
-    """This tap would answer a request that only just took the place of the
-    one answered a moment ago. Refuse it, and don't note it: noting it would
-    hold the card again on every tap."""
+    """This tap (in topic *thread_id*) would answer a request that only just
+    took the place of the one answered a moment ago. Refuse it, and don't note
+    it: noting it would hold the card again on every tap."""
     now = time.monotonic()
     arrived = now if arrived is None else arrived
     held = False
@@ -202,13 +218,15 @@ def new_request_tapped(
         if tapped == message_id and not tap.gone and now - tap.held_from < _FORGET_S:
             # The new buttons beat Telegram's reply to our edit: count from now.
             tap.gone, tap.held_from = True, arrived
-        if (message_id in tap.holds or tap.deleted) and _arrived_within(
-            arrived, tap.held_from, same=tapped == message_id
-        ):
+        gone = _CARDS.get((chat, tapped))
+        elsewhere = gone is not None and gone.thread_id != thread_id
+        if (
+            message_id in tap.holds or (tap.deleted and not elsewhere)
+        ) and _arrived_within(arrived, tap.held_from, same=tapped == message_id):
             held = True
     return held or any(
         chat == chat_id
-        and (shown_on == message_id or card.deleted)
+        and (shown_on == message_id or (card.deleted and card.thread_id == thread_id))
         and card.left != _answers(data)
         and _arrived_within(arrived, card.left_at, same=shown_on == message_id)
         for (chat, shown_on), card in _CARDS.items()

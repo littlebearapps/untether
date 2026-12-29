@@ -15,7 +15,6 @@ from ...scheduler import ThreadJob, ThreadScheduler
 from ...transport import MessageRef, RenderedMessage, SendOptions
 from ...transport_runtime import TransportRuntime
 from ...utils.error_display import DIRECTIVE_NEXT_STEP, error_reply
-from .. import settings_barrier
 from ..chat_prefs import ChatPrefsStore
 from ..chat_sessions import ChatSessionStore
 from ..context import (
@@ -316,16 +315,17 @@ async def _handle_ctx_command(
             project=context.project,
             branch=context.branch,
         )
-        settings_barrier.written()  # the rename waits for Telegram
+        # Said before the rename, which waits for Telegram: the next /ctx set
+        # starts from here, and would be confirmed first (#1935).
+        await reply(
+            text=f"topic bound to `{_format_context(cfg.runtime, context)}`",
+        )
         await _maybe_rename_topic(
             cfg,
             store,
             chat_id=tkey[0],
             thread_id=tkey[1],
             context=context,
-        )
-        await reply(
-            text=f"topic bound to `{_format_context(cfg.runtime, context)}`",
         )
         return
     if action == "clear":

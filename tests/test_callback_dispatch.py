@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -2204,3 +2205,32 @@ async def test_1818_the_client_passes_on_the_text_telegram_took(
     else:
         await client.edit_message_text(123, 42, text, reply_markup=markup)
     assert first_shown("req-q", 0) == clock.now
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tapped", [True, False], ids=["tapped", "withdrawn"])
+async def test_1935_a_delete_in_another_topic_holds_nothing(clock, tapped) -> None:
+    """Only a message of the same topic can move up under the finger."""
+    from untether.telegram import tap_guard
+    from untether.telegram.api_models import Chat, Message
+
+    def in_topic(message_id: int, markup, **kw) -> None:
+        message = Message(
+            message_id=message_id,
+            chat=Chat(id=123, type="supergroup"),
+            message_thread_id=7,
+            is_topic_message=True,
+        )
+        tap_guard.note_buttons_sent(123, message_id, markup, message=message, **kw)
+
+    in_topic(44, _keyboard("ia:approve:r1"))
+    if tapped:
+        tap_guard.note_card_tapped(123, 44, "ia:approve:r1")
+    in_topic(44, _CANCEL_ONLY)
+    clock.now += 20
+    tap_guard.note_buttons_sent(123, 44, None, deleted=True)
+    clock.now += 0.3
+    held = partial(tap_guard.new_request_tapped, 123, 45, "ia:approve:r2")
+    assert not held(thread_id=8)
+    assert not held(thread_id=None)  # General
+    assert held(thread_id=7)

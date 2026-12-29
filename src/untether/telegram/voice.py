@@ -138,6 +138,14 @@ VOICE_TRANSCRIPTION_NO_KEY_HINT = (
     "`[transports.telegram]` in untether.toml."
 )
 
+# #1935: a 401 or 403. The provider's own text can name the key or the
+# organisation, and says nothing about where the key is set.
+VOICE_TRANSCRIPTION_KEY_REFUSED_HINT = (
+    "the transcription service refused Untether's API key. check "
+    "`voice_transcription_api_key` under `[transports.telegram]` in "
+    f"untether.toml. {VOICE_DICTATION_TIP}"
+)
+
 # Shown when the transcription request fails at the transport level
 # (APIConnectionError / APITimeoutError) — almost always a transient network
 # or provider-edge blip rather than a config/auth problem. Give the user an
@@ -585,6 +593,9 @@ async def transcribe_voice(
             return None
         if (limit := _limit_reply(exc)) is not None:
             await reply(text=limit)
+            return None
+        if isinstance(exc, APIStatusError) and exc.status_code in (401, 403):
+            await reply(text=VOICE_TRANSCRIPTION_KEY_REFUSED_HINT)
             return None
         if type(exc) is OpenAIError and "api_key" in str(exc):
             # The SDK's own error: it won't start without a key.
