@@ -137,7 +137,7 @@ Full detail: [Interactive approval → Codex](interactive-approval.md#codex-cli-
 
 Untether never marks a project as trusted for you. Codex decides what may write, and a writable sandbox in a project
 Codex doesn't know would make Codex save it as trusted. So on app-server, **Full auto, Ask me and Auto-review run
-read-only in a project Codex doesn't list as trusted**, and a ⚠️ row says why. That includes a project marked
+read-only in a project Codex doesn't list as trusted**, and a ⚠️ row says why (on Full auto, where Codex can't ask, a new session's answer says so too, [#1919](https://github.com/littlebearapps/untether/issues/1919)). That includes a project marked
 `trust_level = "untrusted"`, which got a writable sandbox before v0.36.3
 ([#1581](https://github.com/littlebearapps/untether/issues/1581)). There, a request from Codex to write outside the
 sandbox always comes to you as an approval card: on Auto-review, Codex's own reviewer isn't used ([#1675](https://github.com/littlebearapps/untether/issues/1675)).
@@ -152,7 +152,9 @@ trust_level = "trusted"
 ```
 
 Codex looks for an entry for the working folder, then for its git repository root. It doesn't look at parent
-folders, so a nested repo, a linked worktree or a submodule needs its own entry.
+folders, so a nested repo, a linked worktree (a run on an `@branch`) or a submodule needs its own entry.
+
+If your own Codex settings say `sandbox_mode = "read-only"`, Full auto is read-only too, and a ⚠️ row says that ([#1919](https://github.com/littlebearapps/untether/issues/1919)).
 
 ## Plan mode
 
@@ -182,9 +184,9 @@ asks anyway, or asks in a cron or webhook run, it's told that nobody can answer:
 and says in its answer what it asked and assumed ([#1882](https://github.com/littlebearapps/untether/issues/1882)).
 
 On the exec transport, Codex can't be answered while it works. A run that has a question ends with it, and your reply is
-the next message. Untether turns off Codex's `sleep_tool` feature for that. If you turn it back on in `extra_args`, or your
-Codex version can't say whether it has it, a run can still wait: `/cancel` ends it, and `max_elapsed_s` limits a scheduled
-one.
+the next message. Untether turns off Codex's `sleep_tool` feature for that. If Codex waits for the answer in another way,
+Untether ends the run after about 15 seconds of waiting, or after two minutes if Codex worked on something else since it asked. A command
+or sub-agent that's still running is left to finish ([#1933](https://github.com/littlebearapps/untether/issues/1933)).
 
 ## Steer and live sessions
 

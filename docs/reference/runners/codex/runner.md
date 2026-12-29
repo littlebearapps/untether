@@ -26,7 +26,7 @@ switch transport without losing its session.
 | Process | `codex [extra_args] exec --json … -` per message | `codex [extra_args] app-server --listen stdio://` per chat session: an attended run stays live after its answer and takes follow-ups as new turns ([#964](https://github.com/littlebearapps/untether/issues/964), [below](#live-sessions-steer-and-compact-964)); per message with `[watchdog] live_sessions = false` and for cron / webhook runs |
 | `extra_args` | the #209 guard (bypass and managed flags refused) | only `-c`, `--enable`, `--disable`, `--strict-config` (the #209 `-c` rule still applies; it also reads the key and value TOML-decoded, as Codex does, so an escaped or quoted spelling is refused too, [#1602](https://github.com/littlebearapps/untether/issues/1602)) |
 | `profile` | `--profile <name>` | refused at load (`codex app-server` has no `--profile`, DEC-19) |
-| Full auto | no sandbox flag (Codex's own setting) | `sandbox` omitted only when Codex's selected `[projects]` entry (from `config/read`: the first match for the cwd, then its git repo root, no parent walk, #1408) is `trusted`, else `read-only` with a ⚠️ row when the user sandbox is writable (P1: a writable sandbox in an unlisted project makes Codex save it as trusted; an `untrusted` entry stays read-only too, #1581) |
+| Full auto | no sandbox flag (Codex's own setting) | `sandbox` omitted only when Codex's selected `[projects]` entry (from `config/read`: the first match for the cwd, then its git repo root, no parent walk, #1408) is `trusted`, else `read-only` with a ⚠️ row, repeated in a new session's final (`session_notes`), whatever `sandbox_mode` the config names or doesn't; with `sandbox_mode = "read-only"` in the config the row names that instead ([#1919](https://github.com/littlebearapps/untether/issues/1919)) (P1: a writable sandbox in an unlisted project makes Codex save it as trusted; an `untrusted` entry stays read-only too, #1581) |
 | Safe | `--sandbox read-only` | `sandbox: "read-only"` on `thread/start` / `thread/resume` |
 | Ask me / Ask before writes / Auto-review ([#421](https://github.com/littlebearapps/untether/issues/421)) | refused before spawn (`codex_mode_needs_app_server`, session kept): exec can't ask | `on-request` with `workspace-write` (read-only + ⚠️ row unless Codex lists the project as `trusted`, D1, #1581) / `read-only` / `workspace-write` + `auto_review`; see [Approvals and tiers](#approvals-and-tiers-963-421) |
 | Approvals, diff preview ([#963](https://github.com/littlebearapps/untether/issues/963)) | none (`codex exec` rejects every approval request) | Telegram cards for command, file-change and permission requests; Diff preview applies |
@@ -250,7 +250,9 @@ App-server only; exec is unchanged. Kill switches: `[watchdog] live_sessions = f
   A steer Codex took but hadn't echoed when the turn stopped is lost ([#1876](https://github.com/littlebearapps/untether/issues/1876)): `_note_unread_steers`
   hands it to the bridge's `not_run` notice (shared with Antigravity) at the turn's end, "Codex stopped before it read
   this message — please send it again" (`codex.steer.not_run`). An answer to an async question too, from its card or by
-  `/steer`, also when the turn completed. After `/cancel`, `/new` or a time limit the session's end says it, as before.
+  `/steer`, also when the turn completed. After `/cancel`, `/new` or a time limit the session's end says it, as before,
+  but not for one that Codex echoes while the turn is being interrupted (`_note_late_read`). One that Codex accepts just after
+  its turn ended (`late_steers`) is reported when that acceptance comes ([#1911](https://github.com/littlebearapps/untether/issues/1911)).
   A steer sent but never answered is reported steered and never queued twice. When the chat's options or folder no
   longer match the ones the run started with (`steer_options_match`), nothing is sent: `options_changed`, the message
   queues ([#1824](https://github.com/littlebearapps/untether/issues/1824)).
@@ -315,7 +317,8 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   `/new`. A thread this Untether process saw planning (`_PLAN_THREADS`) says so on every exec run
   (`codex.exec.plan_mode_stuck`, [#1880](https://github.com/littlebearapps/untether/issues/1880)): a ⚠️ row, and the same line under the final
   (`usage["session_notes"]`, shared with the read-only rows of #1521 and #1866, [#1551](https://github.com/littlebearapps/untether/issues/1551)).
-  After a restart, or for a thread planned in the Codex TUI, exec can't tell: its events don't name the mode.
+  After a restart, or for a thread planned in the Codex TUI, exec can't tell: its events don't name the mode. The
+  marker is set when the plan `turn/start` is sent and taken back if Codex refuses it, unless the thread was planning already ([#1912](https://github.com/littlebearapps/untether/issues/1912)).
 - **Questions.** The blocking tool is offered only in Plan mode (`item/tool/requestUserInput`; `default_mode_request_user_input` is off).
   In an attended run with Ask mode on (`/config` → **Questions**) the request goes to the shared ask
   keyboard: up to 3 questions, up to 4 option buttons each plus "Other (type reply)", titled `<header>: <question>`
@@ -350,6 +353,8 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   answer isn't passed on as a prompt (the chat may be on another run): the reply says to send it again. The wait for
   Codex's confirmation (up to 5 s) runs off the update loop; the answer is recorded and the question closed first.
   `/steer <answer>` closes the card too when one question is open; with several, it closes none.
+  Codex sets no waiting flag for this tool, so `oldest_question_wait` tells the bridge: the usual reminder after 10
+  minutes, then every 30, whatever Codex does meanwhile ([#1928](https://github.com/littlebearapps/untether/issues/1928)).
   While such a question is open, a steer (a voice note too) is refused for anyone who may not answer it
   (`approver_user_ids`, `approval_originator_only`; `approval_originator.answer_refusal`, shared with typed answers).
   From the moment a `/cancel`, `/new` or time limit is handled, the run's questions and approvals take no answer any more,
@@ -368,6 +373,11 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   (`turn_questions`), and the user's reply resumes the thread. Codex refuses to start on a feature name it doesn't know,
   so the flag is only passed when `codex features list` names it (`knows_feature`, cached per binary). It comes before
   `extra_args`, so the user's own `-c` wins ([#1882](https://github.com/littlebearapps/untether/issues/1882)).
+  Without the sleep tool Codex often waits with a timer in its code tool instead, or for agents it doesn't have. Once it
+  has done nothing else for 15 s (2 min if it worked on something after asking), the runner stops the process with
+  SIGTERM, which saves the thread, and the question is the run's normal answer (`_QuestionWait`,
+  `codex.exec.question_wait_ended`). A command, tool or sub-agent still at work, and Codex thinking, never count as
+  waiting. A shell `sleep` counts as work ([#1933](https://github.com/littlebearapps/untether/issues/1933)).
 - **Unattended plan runs.** A cron or webhook run in `plan` posts the plan as its final with no card and a 🔒 footer
   (`permission.unattended_deny reason=plan_mode`) whose hint names `permission_mode = "auto"`.
 - **Not built.** A fresh-thread "clear context and implement" (`thread/prepareApprovedPlan`, DEC-17),
@@ -441,4 +451,5 @@ What the Codex runner builds itself, and why (native-first rule, step 4). Checke
 | Answer to an async question while the turn runs ([#1850](https://github.com/littlebearapps/untether/issues/1850)) | native `turn/steer`, shared ask keyboard | 0.179.0, 2026-12-27 (schema, tool text) | No reply channel exists that beats a steer: `AsyncUserInputQuestion` is `{title, options}` with no id to answer to, no server request comes, and the only client methods for a running turn are `turn/steer` and `turn/interrupt`. `expectedTurnId` makes Codex refuse an answer for another turn. Codex doesn't say whether it waits, so every question is shown at once. Not covered: `send_message_to_user_async`, its sibling tool for a plain message, which still shows only with the final |
 | `isSecret` never echoed ([#965](https://github.com/littlebearapps/untether/issues/965), D5) | custom (policy) | 0.171.0, 2026-11-28 | Codex flags the question, but the answer passes through Telegram and Untether. Untether never repeats, logs or shows it and drops it once sent; the user's own message isn't deleted |
 | Empty answers for unattended runs and Ask mode off ([#965](https://github.com/littlebearapps/untether/issues/965)) | native fallback | 0.171.0, 2026-11-28 | `{answers: {}}` is a valid `ToolRequestUserInputResponse`, and Codex's Plan template has the model carry on with its best judgement when a question comes back unanswered. Not for the async tool, which takes no such answer: see the next row. It replaces the old `-32601` refusal |
-| No waiting on an async question nobody can answer ([#1882](https://github.com/littlebearapps/untether/issues/1882)) | native `turn/steer` (app-server), native `sleep_tool` feature flag (exec); custom text | 0.180.0, 2026-12-28 | Codex has no setting that turns off `request_user_input_async` alone. A `model_catalog_json` without the tool would have to be rebuilt for each Codex version and would replace the user's own, and the model still slept with it. `sleep_tool=false` alone left an app-server turn open on 0.179.0; on exec the turn ends |
+| No waiting on an async question nobody can answer ([#1882](https://github.com/littlebearapps/untether/issues/1882)) | native `turn/steer` (app-server), native `sleep_tool` feature flag (exec); custom text | 0.180.0, 2026-12-28 | Codex has no setting that turns off `request_user_input_async` alone. A `model_catalog_json` without the tool would have to be rebuilt for each Codex version and would replace the user's own, and the model still slept with it. `sleep_tool=false` alone left an app-server turn open on 0.179.0; on exec the turn mostly ends |
+| Ending an exec run that only waits for an answer ([#1933](https://github.com/littlebearapps/untether/issues/1933)) | custom | 0.180.0, 2026-12-29 (probes, `strings`, #43821) | Still no native opt-out for the async tool. A `PreToolUse` hook can deny it, but Codex silently skips a hook the user hasn't trusted, and Untether never bypasses hook trust. `developer_instructions` would replace the user's own. Exec takes no request, so a signal is the only way to end the turn. Retire when openai/codex#43821 ships |

@@ -329,6 +329,34 @@ async def test_full_auto_resume_names_the_default_sandbox(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("was", ["new", "planning", "echoed", "switched", "exited"])
+async def test_1912_a_refused_plan_turn_leaves_no_marker(
+    tmp_path: Path, project: Path, gate_calls: list[str], was: str
+) -> None:
+    """Exec would say the session is still in Plan mode. Kept when the thread
+    was planning before, Codex says it switched, or no answer came (#1880)."""
+    scenario: dict[str, Any] = {"turn_start_error": "usage limit reached"}
+    if was == "planning":
+        gate._PLAN_THREADS.add(THREAD)
+    if was == "echoed":  # Untether restarted since
+        scenario["collab_echo"] = _resume_echo()
+    if was == "switched":
+        settings = {"collaborationMode": {"mode": "plan"}}
+        params = {"threadId": THREAD, "threadSettings": settings}
+        scenario["before_turn"] = [
+            {"method": "thread/settings/updated", "params": params}
+        ]
+    if was == "exited":
+        scenario = {"exit_after_turn_start": 1}
+    fake = Fake(tmp_path, **scenario)
+    options = EngineRunOptions(permission_mode="plan")
+    resume = None if was == "new" else _RESUME
+    events = await _run(_runner(fake), resume=resume, options=options)
+    assert not _completed(events).ok
+    assert (THREAD in gate._PLAN_THREADS) is (was != "new")
+
+
+@pytest.mark.anyio
 async def test_stable_resume_echo_plan_adds_row_and_marks_thread(
     tmp_path: Path, project: Path, gate_calls: list[str]
 ) -> None:

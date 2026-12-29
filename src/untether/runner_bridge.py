@@ -42,7 +42,7 @@ from .error_hints import codex_error_info_hint as _codex_error_info_hint
 from .error_hints import get_error_hint as _get_error_hint
 from .events import EventFactory
 from .interactive.buttons import CONTROL_CALLBACK_PREFIXES
-from .interactive.registry import _REQUEST_TO_SESSION, bind_request_stop
+from .interactive.registry import _REQUEST_TO_SESSION, RUN_STOP, bind_request_stop
 from .live_sessions import live_backend, record_session_owner, wait_closing_exited
 from .logging import bind_run_context, get_logger
 from .markdown import (
@@ -5083,7 +5083,11 @@ class ProgressEdits:
         """#1879: how long the oldest request that still waits here has waited;
         None when the engine has no registry of them."""
         excluded = self._surfaced_request_ids()
-        snaps = self._control_snapshots() or []
+        snaps = self._control_snapshots()
+        if snaps is None:  # #1928: Codex tells of its questions
+            es = getattr(self.stream, "engine_state", None) if self.stream else None
+            probe = getattr(es, "oldest_question_wait", None)
+            return probe() if callable(probe) else None
         return max(
             (s.age_s for s in snaps if s.request_id not in excluded), default=None
         )
@@ -6780,6 +6784,7 @@ async def run_runner_with_cancel(
     # (which iterates the generator, i.e. executes ``run_impl``) inherits it.
     stream_handle = RunStreamHandle()
     stream_token = set_run_stream_handle(stream_handle)
+    stop_token = RUN_STOP.set(running_task and running_task.cancel_requested)
     # #1789: not only ``outcome.resume``, which a later event can change.
     export_running: set[ResumeToken] = set()
 
@@ -7181,6 +7186,7 @@ async def run_runner_with_cancel(
             raise non_cancelled[0] from eg
     finally:
         reset_run_stream_handle(stream_token)
+        RUN_STOP.reset(stop_token)
         for started in export_running:
             _note_export_running(started, False, channel_id)
 
@@ -10496,6 +10502,9 @@ async def handle_message(
     live_notice_sender = {"busy": False}
 
     async def _on_live_notice(kind: str, payload: dict[str, Any]) -> None:
+        if kind == "read":  # #1911: a steer Codex read while being cancelled
+            pop_followup_anchor(payload.get("command_uuid"))
+            return
         if payload.get("reason") == "budget_stop" and not budget_stop["told"]:
             budget_stop["held"].append((kind, payload))
             return
