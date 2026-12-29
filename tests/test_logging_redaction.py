@@ -25,16 +25,17 @@ def _assert_linear(redactor: Callable[[str], str], make: Callable[[int], str]) -
 
     #1642: a ratio of this thread's CPU time, not a wall-clock limit, so a
     busy or slow host can't fail it. Noise only ever adds time, so the best
-    of up to five samples decides."""
+    of up to ten samples decides. #1935: with five of about 1 ms, one lucky
+    small sample against disturbed large ones still did."""
 
     def cost(text: str) -> float:
         start = time.thread_time()
         redactor(text)
         return time.thread_time() - start
 
-    small_text, large_text = make(1), make(4)
+    small_text, large_text = make(4), make(16)
     small = large = float("inf")
-    for _ in range(5):
+    for _ in range(10):
         small = min(small, cost(small_text))
         large = min(large, cost(large_text))
         if large < small * 9:

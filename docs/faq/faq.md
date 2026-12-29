@@ -110,7 +110,7 @@ The menu and `/planmode` / `/verbose` have required an admin since v0.36.1; befo
 
 Yes. Send `/continue` (optionally followed by a prompt) and Untether picks up the most recent session the engine CLI ran in that project's directory, including one you started in a terminal. It works with Claude Code, Codex, OpenCode, Pi and Antigravity CLI. To resume a particular session instead, reply to the message that carries its resume line.
 
-For Antigravity, `/continue` resumes only the conversation agy last ran from the project's own directory, and replies `No Antigravity conversation for this project yet` when there is none; it never picks up a conversation from a parent or child folder. On every engine, a `/continue` that fails leaves the chat's own saved session alone. Full guide: [Cross-environment resume](https://littlebearapps.com/help/untether/cross-environment-resume/).
+For Antigravity, `/continue` resumes only the conversation agy last ran from the project's own directory, and replies `No Antigravity conversation for this project yet` when there is none; it never picks up a conversation from a parent or child folder. On every engine, a `/continue` that fails leaves the chat's own saved session alone, and one sent while a run is still active in that session is refused until the run is done. Full guide: [Cross-environment resume](https://littlebearapps.com/help/untether/cross-environment-resume/).
 
 ## Why can't Antigravity run shell commands after I switched to Full access?
 

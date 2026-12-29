@@ -2178,6 +2178,9 @@ class ResumeResolver:
         self._enqueue_resume = enqueue_resume
         self._topic_store = topic_store
         self._chat_session_store = chat_session_store
+        # #1935: chats (or topics) told about the update; two projects can
+        # start before either has saved its session.
+        self._told_update: set[tuple[int, int | None]] = set()
 
     async def resolve(
         self,
@@ -2296,8 +2299,11 @@ class ResumeResolver:
             there = await self._chat_session_store.session_kept_elsewhere(
                 *chat_session_key, engine_for_session, context
             )
-        if there is None:
+        told = topic_key or chat_session_key
+        if there is None or (there is BEFORE_SLOTS and told in self._told_update):
             return None
+        if there is BEFORE_SLOTS and told is not None:
+            self._told_update.add(told)
         logger.info(
             "session.kept_elsewhere",
             engine=engine_for_session,

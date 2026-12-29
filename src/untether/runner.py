@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import os
 import re
 import signal
 import subprocess
@@ -27,6 +28,7 @@ from .model import (
     EngineId,
     ResumeToken,
     StartedEvent,
+    TurnEvent,
     UntetherEvent,
 )
 from .utils.env_policy import apply_run_env
@@ -626,13 +628,96 @@ def _session_label(
     return f"{sid} · {status}"
 
 
+# #1931: a /continue refused because its folder's newest session is in use.
+CONTINUE_BUSY_BLOCK = "continue_busy"
+CONTINUE_BUSY_TEXT = (
+    "⏳ Another run is still active in this project. Let it finish (or"
+    " /cancel it), then send /continue again."
+)
+# How long a /continue waits for a run that has answered to exit.
+_CONTINUE_EXIT_WAIT_S = 5.0
+# How long a resume by id waits for a starting /continue to name its session.
+_CONTINUE_NAME_WAIT_S = 30.0
+
+
+@dataclass(slots=True, eq=False)
+class _FolderRun:
+    ended: anyio.Event = field(default_factory=anyio.Event)
+    answered: bool = False
+    # A /continue: set once its session is known and locked.
+    named: anyio.Event | None = None
+
+
+# #1931: the runs of this process by engine and folder.
+_FOLDER_RUNS: dict[tuple[str, str], list[_FolderRun]] = {}
+
+
 class BaseRunner(SessionLockMixin):
     engine: EngineId
+    # Claude and Antigravity look up the conversation a /continue resumes, and
+    # refuse only while that one is in use (#1275, #1936).
+    _OWN_CONTINUE_CHECK = False
 
     def run(
         self, prompt: str, resume: ResumeToken | None
     ) -> AsyncIterator[UntetherEvent]:
-        return self.run_locked(prompt, resume)
+        return self._run_in_folder(prompt, resume)
+
+    async def _run_in_folder(
+        self, prompt: str, resume: ResumeToken | None
+    ) -> AsyncIterator[UntetherEvent]:
+        """#1931: a ``/continue`` names no session, so its lock comes only
+        after the prompt has gone to the new process. The newest session of
+        its folder is the one a run works on there: refuse it meanwhile, in
+        any chat. The other way round, a resume by id waits until a
+        ``/continue`` that is starting there has locked its session."""
+        folder = os.path.realpath(get_run_base_dir() or os.getcwd())
+        key = (str(self.engine), folder)
+        continuing = resume is not None and resume.is_continue
+        if continuing and not self._OWN_CONTINUE_CHECK:
+            with anyio.move_on_after(_CONTINUE_EXIT_WAIT_S):
+                while (runs := _FOLDER_RUNS.get(key)) and all(
+                    run.answered for run in runs
+                ):
+                    await runs[0].ended.wait()
+            if _FOLDER_RUNS.get(key):
+                _lock_logger.info("runner.continue_refused_busy", engine=key[0])
+                yield CompletedEvent(
+                    engine=self.engine,
+                    ok=False,
+                    answer="",
+                    resume=None,
+                    error=CONTINUE_BUSY_TEXT,
+                    usage={PRESPAWN_BLOCKED_KEY: CONTINUE_BUSY_BLOCK},
+                )
+                return
+        runs = _FOLDER_RUNS.setdefault(key, [])
+        mine = _FolderRun(named=anyio.Event() if continuing else None)
+        runs.append(mine)
+        try:
+            if resume is not None and not continuing:
+                with anyio.move_on_after(_CONTINUE_NAME_WAIT_S):
+                    for other in [*runs]:
+                        if other.named is not None:
+                            await other.named.wait()
+            # ``aclosing``: see ``run_with_resume_lock``.
+            async with contextlib.aclosing(self.run_locked(prompt, resume)) as events:
+                async for evt in events:
+                    if isinstance(evt, StartedEvent):
+                        if mine.named is not None and evt.resume.value:
+                            mine.named.set()
+                    elif isinstance(evt, CompletedEvent):
+                        mine.answered = True
+                    elif isinstance(evt, TurnEvent):
+                        mine.answered = evt.phase == "completed"
+                    yield evt
+        finally:
+            if mine.named is not None:
+                mine.named.set()
+            mine.ended.set()
+            runs.remove(mine)
+            if not runs:
+                _FOLDER_RUNS.pop(key, None)
 
     async def run_locked(
         self, prompt: str, resume: ResumeToken | None

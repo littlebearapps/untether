@@ -649,7 +649,7 @@ _PROCESS_STATE: tuple[tuple[Any, tuple[str, ...]], ...] = (
         ),
     ),
     (steer_mod, ("_NOTICED",)),
-    (cancel_mod, ("_RECENT_CANCELS",)),
+    (cancel_mod, ("_RECENT_CANCELS", "_LAST_STOP")),
     (tap_guard_mod, ("_RECENT_TAPS", "_CARDS", "_FIRST_SHOWN", "_NOTICES")),
     (export_mod, ("_SESSION_HISTORY",)),
     (background_status_mod, ("_COUNT_SOURCES",)),

@@ -27,6 +27,7 @@ Listed alphabetically by first name:
 - [Leo Liu](https://github.com/lsj5031)
 - [Lewis Freiberg](https://github.com/l3wi)
 - [Manuel Naranjo](https://github.com/manuelnaranjo)
+- [Matt Van Horn](https://github.com/mvanhorn)
 - [Mike Yerke](https://github.com/mikeyerke)
 - [mikemikimike](https://github.com/mikemikimike)
 - [Nathan Schram](https://github.com/nathanschram)

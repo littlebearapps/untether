@@ -13,6 +13,9 @@ from untether.model import (
     UntetherEvent,
 )
 from untether.runner import (
+    _FOLDER_RUNS,
+    CONTINUE_BUSY_TEXT,
+    PRESPAWN_BLOCKED_KEY,
     BaseRunner,
     JsonlRunState,
     JsonlSubprocessRunner,
@@ -21,6 +24,7 @@ from untether.runner import (
     _session_label,
     _stderr_excerpt,
 )
+from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
 
 class _DummyRunner(ResumeTokenMixin, BaseRunner):
@@ -1084,7 +1088,7 @@ async def _drain(runner: BaseRunner, prompt: str, resume: ResumeToken | None) ->
 
 
 @pytest.mark.anyio
-async def test_817_concurrent_continue_runs_do_not_share_a_lock() -> None:
+async def test_817_concurrent_continue_runs_do_not_share_a_lock(tmp_path) -> None:
     import anyio
 
     runner = _GatedContinueRunner()
@@ -1092,8 +1096,11 @@ async def test_817_concurrent_continue_runs_do_not_share_a_lock() -> None:
     runner.continue_resolves_to = ["sess-a", "sess-b"]
     cont = ResumeToken(engine=runner.engine, value="", is_continue=True)
     async with anyio.create_task_group() as tg:
-        tg.start_soon(_drain, runner, "first", cont)
-        tg.start_soon(_drain, runner, "second", cont)
+        # In two projects: in one, the second is refused (#1931).
+        for name in ("first", "second"):
+            token = set_run_base_dir(tmp_path / name)
+            tg.start_soon(_drain, runner, name, cont)
+            reset_run_base_dir(token)
         with anyio.fail_after(2):
             while len(runner.started) < 2:
                 await anyio.sleep(0.01)
@@ -1101,6 +1108,196 @@ async def test_817_concurrent_continue_runs_do_not_share_a_lock() -> None:
         assert sorted(runner.started) == ["first", "second"]
         assert runner.lock_for(ResumeToken(engine="dummy", value="")).value == 1
         runner.gate.set()
+
+
+_CONTINUE = ResumeToken(engine="dummy", value="", is_continue=True)
+
+
+class _BusyFolderRunner(_GatedContinueRunner):
+    """Holds a /continue's session name back until ``named`` is set."""
+
+    named: Any = None
+
+    async def run_impl(
+        self, prompt: str, resume: ResumeToken | None
+    ) -> AsyncIterator[StartedEvent | CompletedEvent]:
+        self.started.append(prompt)  # the process has the prompt
+        if resume is not None and resume.is_continue:
+            await self.named.wait()
+            resume = ResumeToken(engine=self.engine, value="sess-a")
+        token = resume or ResumeToken(engine=self.engine, value="fresh")
+        yield StartedEvent(engine=self.engine, resume=token, title="dummy")
+        await self.gate.wait()
+        yield CompletedEvent(engine=self.engine, ok=True, answer=prompt, resume=token)
+
+
+async def _refused(runner: BaseRunner, token: ResumeToken = _CONTINUE) -> Any:
+    import anyio
+
+    with anyio.fail_after(2):
+        (event,) = [e async for e in runner.run("again", token)]
+    return event
+
+
+async def _until(condition: Any) -> None:
+    import anyio
+
+    with anyio.fail_after(2):
+        while not condition():
+            await anyio.sleep(0.01)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "first", [None, ResumeToken(engine="dummy", value="sess-a"), _CONTINUE]
+)
+async def test_1931_continue_is_refused_while_a_run_works_in_the_folder(
+    tmp_path, first: ResumeToken | None
+) -> None:
+    """The runner is shared by all chats, so this covers a second chat or topic
+    on the same project too. Another project isn't held up."""
+    import anyio
+
+    runner = _BusyFolderRunner()
+    runner.gate, runner.named = anyio.Event(), anyio.Event()
+    runner.named.set()
+    (tmp_path / "a").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "a")
+    async with anyio.create_task_group() as tg:
+        token = set_run_base_dir(tmp_path / "a")
+        tg.start_soon(_drain, runner, "work", first)
+        reset_run_base_dir(token)
+        await _until(lambda: runner.started == ["work"])
+        for folder in ("a", "link"):
+            token = set_run_base_dir(tmp_path / folder)
+            event = await _refused(runner)
+            reset_run_base_dir(token)
+            assert isinstance(event, CompletedEvent)
+            assert event.error == CONTINUE_BUSY_TEXT and event.ok is False
+            assert event.usage == {PRESPAWN_BLOCKED_KEY: "continue_busy"}
+        token = set_run_base_dir(tmp_path / "b")
+        tg.start_soon(_drain, runner, "elsewhere", _CONTINUE)
+        reset_run_base_dir(token)
+        await _until(lambda: "elsewhere" in runner.started)
+        assert "again" not in runner.started
+        runner.gate.set()
+    token = set_run_base_dir(tmp_path / "a")
+    await _drain(runner, "after", _CONTINUE)
+    reset_run_base_dir(token)
+    assert runner.started[-1] == "after"
+    assert not _FOLDER_RUNS
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("engine", ["pi", "opencode", "codex", "codex-app-server"])
+async def test_1931_every_engine_goes_through_the_check(engine, monkeypatch) -> None:
+    import anyio
+
+    from untether.runners.codex import CodexRunner
+    from untether.runners.codex_app_server import CodexAppServerRunner
+    from untether.runners.opencode import OpenCodeRunner
+    from untether.runners.pi import PiRunner
+
+    runner: Any = {
+        "pi": lambda: PiRunner(extra_args=[], model=None, provider=None),
+        "opencode": OpenCodeRunner,
+        "codex": lambda: CodexRunner(codex_cmd="codex", extra_args=[]),
+        "codex-app-server": lambda: CodexAppServerRunner(
+            codex_cmd="codex", extra_args=[]
+        ),
+    }[engine]()
+    gate = anyio.Event()
+    started: list[str] = []
+
+    async def run_impl(self: Any, prompt: str, resume: ResumeToken | None) -> Any:
+        started.append(prompt)
+        await gate.wait()
+        yield CompletedEvent(engine=self.engine, ok=True, answer="", resume=None)
+
+    monkeypatch.setattr(type(runner), "run_impl", run_impl)
+    cont = ResumeToken(engine=runner.engine, value="", is_continue=True)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_drain, runner, "work", None)
+        await _until(lambda: started == ["work"])
+        event = await _refused(runner, cont)
+        assert event.error == CONTINUE_BUSY_TEXT
+        gate.set()
+    assert started == ["work"]
+
+
+@pytest.mark.anyio
+async def test_1931_continue_waits_for_an_answered_run_to_exit(monkeypatch) -> None:
+    import anyio
+
+    runner = _BusyFolderRunner()
+    runner.gate, runner.named = anyio.Event(), anyio.Event()
+    runner.gate.set()
+    runner.named.set()
+    events = runner.run("first", None)
+    async for event in events:
+        if isinstance(event, CompletedEvent):
+            break  # answered, its process still there
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_drain, runner, "again", _CONTINUE)
+        await anyio.sleep(0.15)
+        assert runner.started == ["first"]
+        await events.aclose()
+    assert runner.started == ["first", "again"]
+
+    # It never exits: refused, not run beside it.
+    monkeypatch.setattr("untether.runner._CONTINUE_EXIT_WAIT_S", 0.1)
+    events = runner.run("lingers", None)
+    async for event in events:
+        if isinstance(event, CompletedEvent):
+            break
+    event = await _refused(runner)
+    assert event.error == CONTINUE_BUSY_TEXT
+    await events.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("own_check", [False, True])
+async def test_1931_message_right_after_continue_waits_for_its_session(
+    own_check: bool, monkeypatch
+) -> None:
+    """The mirror image: the chat's saved session may be the very one the
+    /continue is about to open. For Claude and Antigravity too."""
+    import anyio
+
+    monkeypatch.setattr(_BusyFolderRunner, "_OWN_CONTINUE_CHECK", own_check)
+    runner = _BusyFolderRunner()
+    runner.gate, runner.named = anyio.Event(), anyio.Event()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_drain, runner, "continue", _CONTINUE)
+        await _until(lambda: runner.started == ["continue"])
+        same, other = (ResumeToken(engine="dummy", value=v) for v in ("sess-a", "b"))
+        tg.start_soon(_drain, runner, "same", same)
+        tg.start_soon(_drain, runner, "other", other)
+        tg.start_soon(_drain, runner, "new", None)
+        await _until(lambda: "new" in runner.started)
+        assert runner.started == ["continue", "new"]
+        runner.named.set()
+        await _until(lambda: "other" in runner.started)
+        assert "same" not in runner.started  # queued behind the session's lock
+        runner.gate.set()
+    assert runner.started[-1] == "same"
+
+
+@pytest.mark.anyio
+async def test_1931_a_stuck_continue_holds_nobody_up_for_long(monkeypatch) -> None:
+    import anyio
+
+    monkeypatch.setattr("untether.runner._CONTINUE_NAME_WAIT_S", 0.1)
+    runner = _BusyFolderRunner()
+    runner.gate, runner.named = anyio.Event(), anyio.Event()
+    runner.gate.set()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_drain, runner, "stuck", _CONTINUE)
+        await _until(lambda: runner.started == ["stuck"])
+        with anyio.fail_after(2):
+            await _drain(runner, "other", ResumeToken(engine="dummy", value="b"))
+        assert runner.started == ["stuck", "other"]
+        runner.named.set()
 
 
 @pytest.mark.anyio
