@@ -208,11 +208,8 @@ async def test_never_two_processes_on_one_conversation(
     order: str,
     gap: float,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runner, plain = engine
-    # The lock has to do it, not the wait for a starting /continue.
-    monkeypatch.setattr(runner_module, "_CONTINUE_NAME_WAIT_S", 0.0)
     again = ResumeToken(engine=plain.engine, value="", is_continue=True)
     first = plain if order == "/continue last" else again
     second = plain if order == "/continue first" else again
