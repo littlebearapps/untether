@@ -194,13 +194,16 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("phase", ["final_answer", "commentary"])
 @pytest.mark.parametrize("stubborn", [False, True])
 async def test_1933_the_run_ends_with_the_question(
-    tmp_path: Path, quick: None, stubborn: bool
+    tmp_path: Path, quick: None, stubborn: bool, phase: str
 ) -> None:
     """Once, with the question as its answer; Codex is gone when it's over,
     also one that closes its output on SIGTERM and stays."""
-    codex = _codex(tmp_path, STARTED, TURN, *QUESTION, TIMER, 60)
+    asked = _msg("Which gem?\n- opal\n- ruby")
+    asked["item"]["phase"] = phase
+    codex = _codex(tmp_path, STARTED, TURN, asked, QUESTION[1], TIMER, 60)
     if stubborn:
         script = Path(codex.codex_cmd)
         script.write_text(

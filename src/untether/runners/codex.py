@@ -1877,7 +1877,12 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 )
             ) if state.turn_agent_messages:
                 # Exec prints the question as the message just before this.
-                state.turn_questions.append(state.turn_agent_messages[-1].text.strip())
+                question = state.turn_agent_messages[-1].text.strip()
+                state.turn_questions.append(question)
+                if question not in (state.final_answer or ""):  # as commentary
+                    state.final_answer = "\n\n".join(
+                        filter(None, (state.final_answer, question))
+                    )
             case codex_schema.ItemCompleted(
                 item=codex_schema.ErrorItem(message=message)
             ):
