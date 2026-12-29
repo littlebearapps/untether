@@ -9113,7 +9113,8 @@ async def handle_message(
     bare_text = _strip_resume_lines(incoming.text, is_resume_line=resume_strip)
     _preamble_oc = _load_outbox_settings(cfg)
     _outbox_base = _preamble_oc.outbox_dir if _preamble_oc else DEFAULT_OUTBOX_DIR
-    _run_folder = _join_outbox(_outbox_base, outbox_subdir)
+    _run_subdir = outbox_subdir
+    _run_folder = _join_outbox(_outbox_base, _run_subdir)
 
     def _prepare_text() -> str:
         """The preamble goes by the run's mode, too."""
@@ -9125,10 +9126,9 @@ async def handle_message(
             outbox_dir=_run_folder,
             outbox_base=_outbox_base,
         )
-        if not folder_named:
-            # #1594 (a): not told its folder (preamble off, or a turn that skips
-            # it): the flat outbox as before, with no isolation between runs.
-            outbox_subdir = ""
+        # #1594 (a): not told its folder (preamble off, or a turn that skips
+        # it): the flat outbox as before, with no isolation between runs.
+        outbox_subdir = _run_subdir if folder_named else ""
         return text
 
     runner_text = _prepare_text()
