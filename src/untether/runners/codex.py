@@ -1684,10 +1684,12 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
     def _question_row(state: CodexRunState) -> list[UntetherEvent]:
         """What Codex asked, on the card: it may be waiting for the answer, and
         exec shows a question only at the end."""
-        question = " ".join((state.final_answer or "").split())
+        text = (state.final_answer or "").strip()
+        question = " ".join(text.split())
         # A resumed run shows no question tool: it may be a slow end of the turn.
+        # Codex puts the options of a question below it, one "- " line each.
         guess = state.resumed or not state.turn_questions
-        if guess and "?" not in question:
+        if guess and "?" not in text and not text.rpartition("\n")[2].startswith("- "):
             return []
         return [
             state.factory.action_completed(

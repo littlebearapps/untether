@@ -396,7 +396,7 @@ async def test_1933_a_resumed_run_ends_with_the_question(
 async def test_1933_a_question_without_a_question_mark_is_on_the_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resumed: bool
 ) -> None:
-    """If Codex asked with its tool. In a resumed run it's only a guess."""
+    """In a resumed run, which names no tool, its options show that it's one."""
     monkeypatch.setattr(CodexRunner, "_QUESTION_WAIT_S", 0.2)
     text = "Choose a colour:\n- Red\n- Blue"
     asked = _msg(text)
@@ -405,9 +405,9 @@ async def test_1933_a_question_without_a_question_mark_is_on_the_card(
     codex = _codex(tmp_path, STARTED, TURN, *asks, COMMAND, 1.5, _done(5, 1))
     resume = ResumeToken(engine="codex", value=THREAD) if resumed else None
     rows = [e.action.title for e in await _events(codex, resume) if _is_question_row(e)]
-    assert [row.partition("): ")[2] for row in rows] == (
-        [] if resumed else ["Choose a colour: - Red - Blue"]
-    )
+    assert [row.partition("): ")[2] for row in rows] == [
+        "Choose a colour: - Red - Blue"
+    ]
 
 
 @pytest.mark.anyio
