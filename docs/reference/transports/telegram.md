@@ -614,7 +614,11 @@ Keys (include `chat_id` to avoid cross-chat collisions):
 Scheduling:
 
 - Ordered by `(priority, queued_at)`.
-- Priorities: keyboard edit=-1, send=0, delete=1, edit=2. A progress edit that
+- Priorities: keyboard edit=-1, send=0, starting card=1, delete=2, edit=3. The
+  starting card is the first edit of a "queued" card, as its run or follow-up turn
+  begins: the card's later edits wait for it, those with approval buttons too, so
+  it goes before the clean-up of short-lived messages
+  ([#1921](https://github.com/littlebearapps/untether/issues/1921)). A progress edit that
   changes the approval buttons is sent as `message_kind("keyboard")`, so the
   swap after a tap goes before the tap's feedback send and the push delete
   ([#1411](https://github.com/littlebearapps/untether/issues/1411)).

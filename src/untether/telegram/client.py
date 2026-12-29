@@ -17,6 +17,7 @@ from .outbox import (
     EDIT_PRIORITY,
     KEYBOARD_PRIORITY,
     SEND_PRIORITY,
+    STARTING_PRIORITY,
     SUPERSEDED,
     OutboxOp,
     TelegramOutbox,
@@ -361,6 +362,8 @@ class TelegramClient:
             # #1512: closing a retired plan card removes its buttons too.
             priority=KEYBOARD_PRIORITY
             if current_message_kind() in ("keyboard", "review_card")
+            else STARTING_PRIORITY
+            if current_message_kind() in ("starting_card", "followup_progress")
             else EDIT_PRIORITY,
             chat_id=chat_id,
             wait=wait,

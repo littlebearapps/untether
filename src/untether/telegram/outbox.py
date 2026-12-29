@@ -17,8 +17,11 @@ logger = get_logger(__name__)
 #: goes before the tap's feedback send and the push delete.
 KEYBOARD_PRIORITY = -1
 SEND_PRIORITY = 0
-DELETE_PRIORITY = 1
-EDIT_PRIORITY = 2
+#: #1921: a "queued" card's first edit as its run or turn begins. The card's
+#: later edits wait for it, those with approval buttons too.
+STARTING_PRIORITY = 1
+DELETE_PRIORITY = 2
+EDIT_PRIORITY = 3
 
 
 class _Superseded:

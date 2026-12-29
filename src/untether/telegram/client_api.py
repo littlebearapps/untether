@@ -405,7 +405,7 @@ class HttpBotClient:
         if (
             transient
             and method == "editMessageText"
-            and current_message_kind() == "progress"
+            and current_message_kind() in ("progress", "starting_card")
         ):
             # #1832: the message's next edit replaces the lost one. Edits that
             # change approval buttons are kind "keyboard", so they stay ERROR.

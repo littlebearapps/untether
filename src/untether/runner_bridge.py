@@ -6544,6 +6544,7 @@ async def send_initial_progress(
         elapsed_s=0.0,
         label=label,
     )
+    kind = "progress" if progress_ref is None else "starting_card"  # #1921
     unconfirmed = False
     # #1029: a send whose response was lost may or may not have been posted,
     # and its message id is gone either way. Send once more so the run has a
@@ -6551,7 +6552,7 @@ async def send_initial_progress(
     # lost response ends it there, so copies never pile up. A send that
     # certainly failed is not repeated.
     for attempt in range(2):
-        with message_kind("followup_progress" if followup_progress else "progress"):
+        with message_kind("followup_progress" if followup_progress else kind):
             sent_ref, _ = await _send_or_edit_message(
                 cfg.transport,
                 channel_id=channel_id,
