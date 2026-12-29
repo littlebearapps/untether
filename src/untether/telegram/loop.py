@@ -4660,6 +4660,8 @@ async def run_main_loop(
                 if token is None and reply_id is not None:
                     ref = MessageRef(channel_id=msg.chat_id, message_id=reply_id)
                     if (running := state.running_tasks.get(ref)) is not None:
+                        if running.resume is None:
+                            return  # still starting: nothing old in it
                         token, context = running.resume, running.context
                 if token is None:
                     token = await resume_resolver.stored_token(

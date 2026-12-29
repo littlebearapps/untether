@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import os
 import time
 from typing import Any
@@ -1969,3 +1970,39 @@ async def test_1591_inject_refused_for_a_session_another_chat_owns(
     assert any(
         e["event"] == "claude.live_session.inject_refused_other_chat" for e in logs
     )
+
+
+@pytest.mark.parametrize(
+    ("frames", "cut"),
+    [
+        (["a", "b", "assistant"], {"a", "b"}),  # #1173: they share a turn
+        (["a", "assistant", "result", "b"], {"a"}),
+        (["assistant", "result", "a"], set()),  # a wake turn before it
+        (["a", "agent"], set()),  # a subagent of earlier work
+    ],
+)
+async def test_1923_which_followups_claude_had_begun_on(
+    frames: list[str], cut: set[str]
+) -> None:
+    from untether.runners.claude import ClaudeRunner
+    from untether.utils.streams import LineReader
+
+    rows: dict[str, dict[str, Any]] = {
+        "assistant": {"type": "assistant"},
+        "agent": {"type": "assistant", "parent_tool_use_id": "toolu_1"},
+        "result": {"type": "result"},
+    }
+    send, receive = anyio.create_memory_object_stream[bytes](9)
+    for name in frames:
+        started = {
+            "type": "command_lifecycle",
+            "state": "started",
+            "command_uuid": name,
+        }
+        send.send_nowait(json.dumps(rows.get(name, started)).encode() + b"\n")
+    send.send_nowait(b'{"cut off')
+    send.close()
+    state = claude_mod.ClaudeStreamState()
+    async with await anyio.open_process(["true"]) as proc:
+        await ClaudeRunner()._note_cut_followups(proc, LineReader(receive), state)
+    assert state.cut_followups == cut

@@ -972,8 +972,9 @@ async def test_1856_a_file_changed_by_something_else_is_noticed(
     assert state.last_exitplanmode_plan == _plan("hook")
 
 
+@pytest.mark.parametrize("now", [_plan("hook"), "\n"], ids=["other", "blank"])
 async def test_1913_a_change_before_the_write_has_a_result_is_noticed(
-    plan_file: Path,
+    plan_file: Path, now: str
 ) -> None:
     """The card shows what Claude wrote; something else then changed the file,
     and the result of the write isn't here yet."""
@@ -981,10 +982,11 @@ async def test_1913_a_change_before_the_write_has_a_result_is_noticed(
     _write(state, "w1", plan_file, _plan("written"))
     plan_file.write_text(_plan("written"))
     assert _shown(_exit(state, "r2", _plan("x"), plan_file)) == _plan("written")
-    plan_file.write_text(_plan("hook"))
+    plan_file.write_text(now)
     await _tap("approve", "r2")
     sent = json.loads(stdin.send.await_args.args[0])["response"]["response"]
     assert sent["behavior"] == "deny" and state.last_exitplanmode_plan is None
+    plan_file.write_text(_plan("hook"))
     _result(state, "w1", ok=True)
     assert _shown(_exit(state, "r3", _plan("x"), plan_file)) == _plan("hook")
     await _tap("approve", "r3")

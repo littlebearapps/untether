@@ -8297,13 +8297,22 @@ def _plan_changed_under_card(
 ) -> bool:
     """#1860, #1856: Approve would carry out another plan than the card shows."""
     shown = state.outline_plans[request_id]
-    if _waiting_plan(state, request_id, session_id=session_id) != shown:
+    body, source = _resolve_exitplanmode_plan(
+        state,
+        request_id,
+        state.exitplanmode_plans.get(request_id, ""),
+        session_id=session_id,
+        decision="shown",
+    )
+    if (body if body and body.strip() else None) != shown:
         return True
-    # #1913: that can be what Claude wrote, while its write has no result yet.
-    # By the time of a tap it's on disk, so the file must say the same.
+    if source != "write":
+        return False
+    # #1913: what Claude wrote, but its write has no result yet. By the time of
+    # a tap it's on disk, so the file must say the same.
     path, _ = state.plan_bases.get(request_id, (state.plan_file_path, None))
     disk = _read_plan_file(path) if path is not None else None
-    return bool(disk and disk.strip()) and disk != shown
+    return disk is not None and disk != shown
 
 
 def _reset_outline(state: ClaudeStreamState) -> None:
@@ -13859,23 +13868,24 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         self, proc: Any, stdout: LineReader, state: ClaudeStreamState
     ) -> None:
         """#1923: a stop while the answer before a follow-up is still being sent
-        leaves the follow-up's lines unread. Which one had Claude begun on?"""
+        leaves the follow-up's lines unread. Which ones had Claude begun on? Two
+        that start in a row share a turn (#1173)."""
         with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
             terminate_process(proc)  # first, or it begins after this look
             await wait_for_process(proc, timeout=2)
-            current = state.pending_command_uuid
+            started = {state.pending_command_uuid, *state.superseded_started} - {None}
             for line in (await stdout.unread()).splitlines():
                 with contextlib.suppress(ValueError, AttributeError):
                     row = json.loads(line)
                     if row.get("type") == "command_lifecycle":
                         if row.get("state") == "started":
-                            current = row.get("command_uuid")
-                    elif (
-                        row.get("type") == "assistant"
-                        and not row.get("parent_tool_use_id")
-                        and current is not None
+                            started.add(row.get("command_uuid"))
+                    elif row.get("type") == "result":
+                        started.clear()
+                    elif row.get("type") == "assistant" and not row.get(
+                        "parent_tool_use_id"
                     ):
-                        state.cut_followups.add(current)
+                        state.cut_followups |= started
 
     def _session_held(self, session_id: str, state: ClaudeStreamState) -> bool:
         """Another run of ours has this session (its registries or its lock)."""

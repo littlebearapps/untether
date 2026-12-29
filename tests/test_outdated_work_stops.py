@@ -31,7 +31,7 @@ SID = "conv-0"
 CARD = MessageRef(channel_id=CHAT, message_id=500)
 
 
-@pytest.mark.parametrize("case", ["settings", "reply", "same", "in_line"])
+@pytest.mark.parametrize("case", ["settings", "reply", "starting", "same", "in_line"])
 async def test_the_stop_does_not_wait_for_the_queued_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -87,7 +87,7 @@ async def test_the_stop_does_not_wait_for_the_queued_card(
 
     async def poller(_cfg: TelegramBridgeConfig):
         reply_to = {}
-        if case == "reply":  # to the answer of the run that is still open
+        if case in ("reply", "starting"):  # to the answer of the run that is still open
             reply_to = {"reply_to_message_id": CARD.message_id}
         yield _msg("B", 11, **reply_to)
         await anyio.sleep(0.4)
@@ -96,10 +96,11 @@ async def test_the_stop_does_not_wait_for_the_queued_card(
         await anyio.sleep(0.3)
         running.pop(CARD, None)
 
-    if case == "reply":
+    if case in ("reply", "starting"):
         task = RunningTask()
-        task.resume = ResumeToken("claude", SID)
-        task.resume_ready.set()
+        if case == "reply":  # else: another run, which has no session yet
+            task.resume = ResumeToken("claude", SID)
+            task.resume_ready.set()
         real = telegram_loop.ResumeResolver
 
         def resolver(**kw: Any) -> Any:
