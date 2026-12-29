@@ -1090,6 +1090,20 @@ def note_card_message(request_id: str, message_id: int) -> None:
             plan.extra["message_id"] = message_id
 
 
+def close_question(channel_id: Any, message_id: Any) -> str | None:
+    """#1922: the answer tapped on this card was cancelled before it ran.
+    Returns the card's text now."""
+    with _LOCK:
+        for plan in _PENDING.values():
+            if (plan.channel_id, plan.extra.get("message_id")) == (
+                channel_id,
+                message_id,
+            ):
+                plan.status, plan.extra["retired"] = "superseded", "closed"
+                return plan_card_text(plan, "closed")
+    return None
+
+
 def note_incomplete(request_id: str) -> str | None:
     """Part of the final with the plan didn't arrive: nobody could read it
     all, so it can't be approved. Its card's text then (None: not a plan)."""

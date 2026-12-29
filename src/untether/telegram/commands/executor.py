@@ -626,6 +626,7 @@ class _TelegramCommandExecutor(CommandExecutor):
         same scheduler path a reply takes, so it waits for (and holds) the
         session like any other message. Not part of the ``CommandExecutor``
         protocol: built-in callback backends look it up with ``getattr``."""
+        dropped = arrival_order.answer_superseded()  # #1922
         await self._scheduler.enqueue_resume(
             self._chat_id,
             reply_to_message_id,
@@ -633,7 +634,8 @@ class _TelegramCommandExecutor(CommandExecutor):
             resume,
             context=context,
             thread_id=thread_id if thread_id is not None else self._thread_id,
-            superseded=arrival_order.answer_superseded(),  # #1922
+            superseded=dropped,
+            answers=self._reply_ref if dropped is not None else None,
         )
 
     async def run_one(

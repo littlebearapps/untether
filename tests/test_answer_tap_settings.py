@@ -23,12 +23,16 @@ from tests.test_plan_card_order import CHAT, CONV, _tap
 from tests.test_telegram_bridge import make_cfg
 from untether import arrival_mode
 from untether.context import RunContext
+from untether.model import ResumeToken
+from untether.runner_bridge import RunningTask
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.scheduler import ThreadScheduler
 from untether.telegram import settings_barrier
 from untether.telegram.commands import dispatch
 from untether.telegram.commands.ask_question import AskQuestionCommand
+from untether.telegram.commands.cancel import handle_cancel
 from untether.telegram.commands.dispatch import SETTINGS_FIRST_TOAST
+from untether.transport import MessageRef
 from untether.transport_runtime import TransportRuntime
 from untether.utils import antigravity_plan as plan_mod
 from untether.utils.paths import (
@@ -420,6 +424,122 @@ async def test_1922_a_stop_drops_the_answer_and_says_so(
     # After /cancel it can be tapped again; /new closed it.
     status = plan_mod.claim(cards[0].request_id, CHAT, "later")[0]
     assert status == ("closed" if stop == "/new" else "ok")
+
+
+@pytest.fixture
+def busy(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The question's session works until ``over`` is set, for another chat."""
+    made: list[ThreadScheduler] = []
+    init = ThreadScheduler.__init__
+
+    def noting(self: Any, **kwargs: Any) -> None:
+        init(self, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(ThreadScheduler, "__init__", noting)
+    over = anyio.Event()
+
+    async def begin() -> None:
+        await made[0].note_thread_known(ResumeToken("codex", CONV), over)
+
+    return SimpleNamespace(begin=begin, over=over)
+
+
+@pytest.mark.parametrize("stop", [None, "/cancel", "/cancel to the card", "/new"])
+async def test_1922_a_stop_reaches_an_answer_that_is_queued(
+    codex: Any, busy: Any, answered: Any, stop: str | None
+) -> None:
+    """The tap was long over: `/cancel` said "nothing is currently running for
+    that message", and the answer ran once its session was free."""
+
+    async def script() -> AsyncIterator[Any]:
+        await busy.begin()
+        card = _question()
+        cards.append(card)
+        plan_mod.note_card_message(card.request_id, 900)
+        yield _tap(card, "a0")
+        await _wait_for(lambda: transport.edit_calls)  # "Sent to Codex"
+        await anyio.sleep(0.05)
+        if stop is not None:
+            text, *to_card = stop.split(" ", 1)
+            yield replace(_msg(text, 12), reply_to_message_id=900 if to_card else None)
+            await anyio.sleep(0.1)
+            texts.extend(c["message"].text for c in transport.send_calls)
+        busy.over.set()
+        await anyio.sleep(0.1)
+
+    transport = FakeTransport()
+    texts: list[str] = []
+    cards: list[Any] = []
+    await codex.drive(script, transport=transport)
+    if stop is None:
+        assert codex.runner.ran == [("red", "plan-auto")]
+        assert "Sent to Codex: red" in transport.edit_calls[0]["message"].text
+        return
+    assert codex.runner.ran == []
+    (_,) = [t for t in texts if "Dropped " in t]  # said at once
+    assert not any("nothing" in t for t in texts)
+    assert "No longer current" in transport.edit_calls[-1]["message"].text
+    assert plan_mod.claim(cards[0].request_id, CHAT, "late double tap")[0] == "closed"
+
+
+@pytest.mark.parametrize("to_card", [False, True])
+async def test_1922_cancel_beside_a_run_that_is_stopping(to_card: bool) -> None:
+    ran: list[Any] = []
+
+    async def run_job(job: Any) -> None:
+        ran.append(job)
+
+    async def nothing(*_: Any, **__: Any) -> None: ...
+
+    transport, over = FakeTransport(), anyio.Event()
+    stopping = RunningTask()
+    stopping.cancel_requested.set()
+    token, card = ResumeToken("codex", CONV), MessageRef(CHAT, 900)
+    async with anyio.create_task_group() as tg:
+        scheduler = ThreadScheduler(task_group=tg, run_job=run_job)
+        await scheduler.note_thread_known(token, over)
+        await scheduler.enqueue_resume(CHAT, 900, "red", token, answers=card)
+        await anyio.sleep(0.01)
+        await handle_cancel(
+            make_cfg(transport),
+            replace(_msg("/cancel", 12), reply_to_message_id=900 if to_card else None),
+            {MessageRef(CHAT, 5): stopping},
+            scheduler,
+        )
+        over.set()
+    assert ran == []
+    (said,) = transport.send_calls
+    assert "Dropped the answer" in said["message"].text
+
+
+@pytest.mark.parametrize("written", [True, False])
+async def test_1922_cancel_while_the_answer_is_written_to_its_session(
+    written: bool,
+) -> None:
+    """If the write fails, it isn't sent in a run of its own after all."""
+    ran: list[Any] = []
+    writing, go_on, offered = anyio.Event(), anyio.Event(), []
+
+    async def run_job(job: Any) -> None:
+        ran.append(job)
+
+    async def inject(job: Any, *, cancel: Any) -> bool:
+        offered.append(cancel.claim())
+        writing.set()
+        await go_on.wait()
+        return written
+
+    async with anyio.create_task_group() as tg:
+        scheduler = ThreadScheduler(task_group=tg, run_job=run_job, inject_job=inject)
+        token, card = ResumeToken("codex", CONV), MessageRef(CHAT, 900)
+        await scheduler.enqueue_resume(CHAT, 900, "red", token, answers=card)
+        await writing.wait()
+        msg = replace(_msg("/cancel", 12), reply_to_message_id=900)
+        await handle_cancel(make_cfg(FakeTransport()), msg, {}, scheduler)
+        go_on.set()
+    assert ran == [] and offered == [True]
+    assert scheduler.queued_for_chat(CHAT) == []
 
 
 @pytest.mark.parametrize("gone", ["stopping", "answered"])

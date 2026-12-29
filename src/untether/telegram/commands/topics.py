@@ -192,7 +192,12 @@ async def _close_dropped_card(
 async def _close_dropped_cards(
     cfg: TelegramBridgeConfig, cancelled: _CancelCounts
 ) -> None:
+    from .antigravity_plan import close_dropped_answer
+
     for job in cancelled.dropped:
+        if job.answers is not None:
+            await close_dropped_answer(cfg.exec_cfg.transport, job, "new")
+            continue
         await _close_dropped_card(
             cfg,
             chat_id=cast(int, job.chat_id),

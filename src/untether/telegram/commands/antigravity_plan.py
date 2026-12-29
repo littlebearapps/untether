@@ -36,6 +36,7 @@ from ...logging import get_logger
 from ...model import ResumeToken
 from ...runner import review_card_ref
 from ...runners.run_options import held_mode
+from ...scheduler import ThreadJob
 from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 from ...utils import antigravity_plan
 from .. import arrival_order
@@ -408,6 +409,31 @@ class AntigravityPlanCommand:
             logger.debug("antigravity.plan.card_edit_failed", exc_info=True)
             return False
         return edited is not None
+
+
+async def close_dropped_answer(
+    transport: Transport, job: ThreadJob, command: str
+) -> None:
+    """#1922: *command* took a tapped answer out of the queue: a message says so,
+    and its card no longer says it was sent."""
+    ref = job.answers
+    assert ref is not None
+    text = antigravity_plan.close_question(job.chat_id, ref.message_id)
+    if text is not None:
+        with contextlib.suppress(Exception):  # the message below says it too
+            await transport.edit(
+                ref=ref,
+                message=RenderedMessage(
+                    text=text,
+                    extra={"entities": [], "reply_markup": {"inline_keyboard": []}},
+                ),
+                wait=False,
+            )
+    await transport.send(
+        channel_id=job.chat_id,
+        message=RenderedMessage(text=arrival_order.answer_dropped_notice(command)),
+        options=SendOptions(reply_to=ref, thread_id=job.thread_id),
+    )
 
 
 async def hold_for_message(transport: Transport, request_id: str) -> None:

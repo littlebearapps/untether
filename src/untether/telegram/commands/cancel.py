@@ -297,10 +297,23 @@ async def handle_cancel(
             loops = _drop_loops_of(
                 chat_id, tf, [t for _ref, t in matches if t.cancel_requested.is_set()]
             )
+            # #1922: so is an answer in the queue, whose card has no cancel button.
+            answers = False
+            for queued_job in (
+                scheduler.queued_for_chat(chat_id, thread_filter=tf)
+                if scheduler is not None
+                else ()
+            ):
+                card = queued_job.answers
+                if card is not None and (
+                    job := await scheduler.cancel_queued(chat_id, card.message_id)
+                ):
+                    await _edit_cancelled_message(cfg, card, job)
+                    answers = True
             if plans or loops:
                 told = [_PLANS_LABEL, *_waiting(waiting)] if plans else []
                 await reply(text=_cancelled_text([*told, *loops]))
-            elif not waiting:
+            elif not waiting and not answers:
                 # #1877: not a double tap: a typed command always gets an answer.
                 await reply(text=_ALREADY_STOPPING)
             return
@@ -388,11 +401,10 @@ async def handle_cancel(
                         await _edit_cancelled_message(cfg, own.progress_ref, job)
                         own_card = True
             if len(queued) == 1:
-                job = await scheduler.cancel_queued(
-                    chat_id, queued[0].progress_ref.message_id
-                )
+                card = queued[0].listed_as
+                job = await scheduler.cancel_queued(chat_id, card.message_id)
                 if job:
-                    await _edit_cancelled_message(cfg, queued[0].progress_ref, job)
+                    await _edit_cancelled_message(cfg, card, job)
                     if plans:
                         text = _cancelled_text([_PLANS_LABEL, "your queued message"])
                         await reply(text=text)
@@ -479,6 +491,8 @@ async def handle_cancel(
                 return
         running_task = task_behind_card(running_tasks, progress_ref)
     if running_task is None:
+        if scheduler is not None:  # #1922: an answer being written to its session
+            scheduler.drop_if_unwritten(chat_id, reply_id)
         if await _cancel_approved_plans(
             cfg, chat_id, lambda plan: plan.extra.get("message_id") == reply_id
         ):
@@ -710,6 +724,11 @@ async def _edit_cancelled_message(
     progress_ref: MessageRef,
     job: ThreadJob,
 ) -> None:
+    if job.answers is not None:
+        from .antigravity_plan import close_dropped_answer
+
+        await close_dropped_answer(cfg.exec_cfg.transport, job, "cancel")
+        return
     if job.context is not None and job.context.approved_plan:
         await _cancel_approved_plans(
             cfg, cast(int, job.chat_id), lambda _: False, job.context.approved_plan

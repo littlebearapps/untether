@@ -267,7 +267,7 @@ async def test_1935_second_cancel_leaves_another_idle_session_alone(
     # A message still queued is cancelled as before.
     scheduler = SimpleNamespace(
         queued_for_chat=lambda *_a, **_k: [
-            SimpleNamespace(progress_ref=card, context=None)
+            SimpleNamespace(progress_ref=card, listed_as=card, context=None)
         ],
         cancel_queued=AsyncMock(return_value=object()),
     )
