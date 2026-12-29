@@ -37,7 +37,7 @@ from ..directives import (
     strip_context_lines,
 )
 from ..ids import RESERVED_CHAT_COMMANDS, RESERVED_COMMAND_IDS
-from ..interactive.questions import note_answer_tap
+from ..interactive.questions import note_answer_tap, tap_holding
 from ..live_sessions import (
     live_backend,
     note_thread_scoped_chat,
@@ -182,6 +182,7 @@ _OTHER_QUESTION_TEXT = (
     "The open one is: {}\nSend your answer to that."
 )
 _NEW_QUESTION_TEXT = "That's a new question: check it, then send your answer again."
+_TAPPED_TEXT = "The answer you just tapped counts, so this message wasn't sent."
 
 
 def _format_answered_echo(
@@ -4113,7 +4114,9 @@ async def run_main_loop(
                     )
                 )
 
-            antigravity_plan.install_message_waiting(message_waiting)
+            antigravity_plan.install_message_waiting(
+                message_waiting, scheduler.has_unstarted
+            )
             from ..runners import codex as codex_runner
 
             codex_runner.MESSAGE_WAITING = scheduler.has_unstarted  # #1933
@@ -6063,6 +6066,9 @@ async def run_main_loop(
                                 asks=asked_by(ask_req_id),
                             )
                             return
+                        if flow is not None and tap_holding(flow):  # #1922
+                            say(_TAPPED_TEXT, asks=asked_by(ask_req_id))
+                            return
                         # A reply to the question's own message has read it,
                         # unless that message only just moved on to it.
                         read = (
@@ -6131,6 +6137,9 @@ async def run_main_loop(
                                     ) or request_stopping(flow.request_id):
                                         # Gone, or its run was cancelled meanwhile.
                                         say(ANSWERS_NOT_SENT, asks=asked_here)
+                                        return
+                                    if tap_holding(flow):  # #1922
+                                        say(_TAPPED_TEXT, asks=asked_here)
                                         return
                                     if flow.current_index != asked:
                                         # An earlier message answered it.
