@@ -1614,8 +1614,9 @@ class AntigravityStreamState:
     approval_steps: set[int] = field(default_factory=set)
     approval_held: dict[str, float | None] = field(default_factory=dict)
     last_line_at: float = field(default_factory=time.monotonic)  # agy's stdout
-    # #1841: a prompt was written and the model hasn't started on it. Still
-    # set when the run ends: agy would carry it out on the next turn.
+    # #1841: a prompt was written and the model hasn't started on it, or
+    # (#1926) it was cut off while its work still ran. Still set when the run
+    # ends: agy would carry it out on the next turn.
     # ``cancel_noted``: this run's prompt told it not to.
     unanswered: bool = False
     cancel_noted: bool = False
@@ -1703,6 +1704,10 @@ class AntigravityStreamState:
         )
         task.background_from = float("inf")
 
+    def work_running(self) -> bool:
+        """A command, timer or subagent agy started hasn't ended."""
+        return any(task.status == "running" for task in self.tasks.values())
+
     def has_live_background_work(self) -> bool:
         """REVIEW-2 B1: answers ``runner_bridge.engine_background_busy``."""
         return bool(self.bg_steps)
@@ -1721,9 +1726,7 @@ class AntigravityStreamState:
             gate is not None
             and gate.stop_not_idle
             and not (gate.dead or gate.closed or self.result_seen)
-            and (
-                self.bg_steps or any(t.status == "running" for t in self.tasks.values())
-            )
+            and (self.bg_steps or self.work_running())
             and time.monotonic() - max(self.last_line_at, gate.last_hook_at)
             < _AGY_HOLD_SILENCE_S
         ):
@@ -1952,6 +1955,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         # (a warm process: for the turn's own end, #977).
         warnings: list[str] = []
         rescanned = False  # since the last turn started
+        reported = False  # the turn's own end, not a stop
         try:
             # Explicit parent ref: zero-arg super() breaks in @dataclass(slots=True).
             async with contextlib.aclosing(
@@ -1963,7 +1967,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     )
                     if isinstance(evt, TurnEvent) and evt.phase == "started":
                         warnings = []
-                        rescanned = False
+                        rescanned = reported = False
                     if turn_end and precheck is not None and precheck.scan is not None:
                         rows = await self._rescan(precheck, decision)
                         rescanned = True
@@ -1981,6 +1985,7 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     if turn_end and state is not None and not agy_live.stopping(state):
                         # An error end was reported; nothing was cancelled.
                         state.unanswered = False
+                        reported = True
                     if turn_end and state is not None and state.warm:
                         # Only now is the session between turns (#977-3).
                         await agy_live.turn_ended(state)
@@ -1992,6 +1997,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         finally:
             state = warm["state"]
             if state is not None:
+                if not reported and state.work_running():
+                    state.unanswered = True  # #1926
                 self._note_cancelled_prompt(state)
             if decision.mode == "plan" and resume is not None:
                 from ..utils import antigravity_plan
@@ -2020,7 +2027,9 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
 
     def _note_cancelled_prompt(self, state: AntigravityStreamState) -> None:
         """#1841, as a run ends: its last prompt was stopped (a cancel, a time
-        limit) before the model started on it."""
+        limit) before the model started on it, or (#1926) with a command, timer
+        or subagent still running: agy tells the model at the next start that
+        it ended, and the model goes on with "when it stops, …"."""
         conversation = state.session_id or state.expected_resume
         if not state.unanswered or conversation is None:
             return
@@ -5083,6 +5092,8 @@ class AntigravityRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
             return out
         interrupted = status == "ERROR" and error == "interrupted"
+        if interrupted and state.work_running():
+            state.unanswered = True  # #1926: settled below; a warm /cancel
         denial_rows, denied_labels = self._resolve_denials(
             state, res.denied_actions or []
         )

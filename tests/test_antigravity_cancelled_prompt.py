@@ -118,6 +118,61 @@ async def test_a_prompt_the_model_had_started_on_is_left_alone(
     assert not _marked(chat)
 
 
+@pytest.mark.parametrize("ended", [False, True], ids=["running", "ended"])
+async def test_cancel_during_background_work_is_noted(chat: Any, ended: bool) -> None:
+    """#1926: agy ends the task and tells the model so at the next start; "when
+    it stops, write x.txt" was carried out then (4 of 4 without the note, 0 of 3
+    with it, agy 1.6.4). Not when the work had ended by itself."""
+    _script(chat, stop_before='"event":"result"')
+
+    def step(state: str) -> str:
+        update = {
+            "conversation_id": CID,
+            "step_index": 90,
+            "state": state,
+            "step_type": "tool",
+            "tool_name": "run_command",
+            "tool_info": {
+                "name": "run_command",
+                "parameters": {"CommandLine": "sleep 63"},
+            },
+        }
+        line = {"event": "step_update", "step_update": update}
+        return f"out:{json.dumps(line)}\n"
+
+    path = chat.tmp_path / "agy.script"
+    steps = step("ACTIVE") + (step("DONE") if ended else "")
+    path.write_text(path.read_text().replace("wait_go:", f"{steps}wait_go:", 1))
+
+    async def script():
+        yield chat.msg("/cancel", 12)
+        await chat.until(lambda: _cancelled(chat) and _marked(chat) is not ended)
+        chat.go()
+        yield chat.msg("TWO", 13)
+        await chat.until(lambda: _last_is(chat, "TWO"))
+        assert _noted(_prompts(chat)[-1]) is not ended
+
+    await chat.drive(script, mode="full", warm=chat.warm, queue_two=False)
+
+
+def test_interrupted_result_keeps_the_cut_off_work_in_mind() -> None:
+    """A warm agy still reports its ``interrupted`` turn after a /cancel, which
+    closes the open command."""
+    from tests.test_antigravity_errors import _INIT, _replay, _result
+
+    active = {
+        "step_index": 2,
+        "state": "ACTIVE",
+        "step_type": "tool",
+        "tool_name": "run_command",
+        "tool_info": {"name": "run_command", "parameters": {"CommandLine": "sleep 9"}},
+    }
+    line = json.dumps({"event": "step_update", "step_update": active})
+    end = _result("ERROR", error="interrupted")
+    assert _replay([_INIT, line, end])[1].unanswered is True
+    assert _replay([_INIT, end])[1].unanswered is False
+
+
 async def test_new_starts_without_the_note(chat: Any) -> None:
     _script(chat, stop_before='"step_type":"agent_response"')
 
