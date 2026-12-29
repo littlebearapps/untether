@@ -677,7 +677,8 @@ With `approver_user_ids` set (opt-in, hot-reloads, [#1133](https://github.com/li
 the same callback families (`APPROVER_COMMAND_IDS` in `telegram/approval_originator.py`) are refused, also before the
 early answer, from anyone not on that list, including on runs with no originator: toast `Only approvers can answer
 this.`, WARNING `callback.not_approver`; a typed AskUserQuestion answer logs `ask_user_question.not_approver`. Both
-checks apply when both settings are on. `admin_user_ids` ([#1589](https://github.com/littlebearapps/untether/issues/1589))
+checks apply when both settings are on. A tap that waited for a settings command (#1924) is checked against the
+approver list once more when the wait ends, as the config may have been reloaded. `admin_user_ids` ([#1589](https://github.com/littlebearapps/untether/issues/1589))
 gates the host-wide commands (`/restart`, `/auth codex`, pausing every trigger) in the command dispatch instead
 (`AdminGate.host_wide`, WARNING `command.admin_required reason=not_host_admin`).
 
