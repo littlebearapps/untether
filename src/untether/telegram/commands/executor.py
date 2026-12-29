@@ -9,6 +9,7 @@ from typing import cast
 
 import anyio
 
+from ... import arrival_mode
 from ...antigravity import config_hold
 from ...commands import CommandExecutor, RunMode, RunRequest, RunResult
 from ...config import ConfigError
@@ -411,6 +412,7 @@ async def _run_engine(
         )
         # #981: where a decision taken later (a plan card) has to run.
         run_context_token = set_run_context(context)
+        launching_token = arrival_mode.RUNNER.set(entry.runner)
         run_hold_token = config_hold.run_started()
         try:
             run_fields = {
@@ -469,6 +471,7 @@ async def _run_engine(
             reset_run_sender_id(run_sender_token)
             reset_run_trigger_source(run_trigger_token)
             reset_run_context(run_context_token)
+            arrival_mode.RUNNER.reset(launching_token)
             config_hold.run_ended(run_hold_token)
     except Exception as exc:
         logger.exception(

@@ -3667,7 +3667,9 @@ async def run_main_loop(
                     )
                 ):
                     return None  # a trigger's, or a plan's that a person approved
-                runner = _engine_runner(cfg.runtime, engine)
+                runner = arrival_mode.RUNNER.get()
+                if runner is None:
+                    runner = _engine_runner(cfg.runtime, engine)
                 strictest = next(mode for mode, allows in known.items() if not allows)
                 real = real_permission_mode(engine, was, runner)
                 if real == strictest:

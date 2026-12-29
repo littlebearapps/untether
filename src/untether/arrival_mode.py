@@ -68,6 +68,10 @@ SOURCE: ContextVar[object | None] = ContextVar(
 # #1922: the tap that is handled: the id of its own record, never a message's.
 TAP: ContextVar[int] = ContextVar("untether_answer_tap", default=0)
 
+# #1915: the runner this run launches with. A config reload replaces the
+# router's, whose own default mode may be another one.
+RUNNER: ContextVar[Any] = ContextVar("untether_launching_runner", default=None)
+
 # #1874: a chat's or topic's mode for an engine, if it is stricter than
 # plan-auto now (installed by the Telegram loop, which has the stores).
 _OVERRULES_PLAN_AUTO: Callable[[int, int | None, str], str | None] | None = None
