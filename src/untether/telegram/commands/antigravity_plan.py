@@ -25,13 +25,17 @@ approved run's mode (Ask me); "Let's discuss" reads "Keep planning".
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 
 import anyio
 
+from ...arrival_mode import stricter_than_turn
 from ...commands import CommandBackend, CommandContext, CommandResult
+from ...context import RunContext
 from ...logging import get_logger
 from ...model import ResumeToken
 from ...runner import review_card_ref
+from ...runners.run_options import EngineRunOptions
 from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 from ...utils import antigravity_plan
 from .ask_question import _ALREADY_ANSWERED_TOAST
@@ -147,6 +151,23 @@ def _refusal_text(reason: str, plan: antigravity_plan.PendingPlan | None) -> str
     return _ALREADY_TEXT
 
 
+def _answer_context(plan: antigravity_plan.PendingPlan) -> RunContext | None:
+    """#1688: an answer keeps the asking run's own context (the chat's mode).
+    #1922: that of an approved plan's run has a mode of its own (Ask me), which
+    doesn't outlive a switch of the chat to a stricter one."""
+    context = plan.context
+    if context is None or context.permission_mode is None or plan.channel_id is None:
+        return context
+    own = EngineRunOptions(
+        permission_mode=context.permission_mode,
+        trigger_permission_mode=context.permission_mode,
+    )
+    stricter = stricter_than_turn(
+        plan.channel_id, plan.thread_id, plan.engine, own, None
+    )
+    return replace(context, permission_mode=None) if stricter else context
+
+
 class AntigravityPlanCommand:
     """Callback backend for the Antigravity plan card."""
 
@@ -245,11 +266,10 @@ class AntigravityPlanCommand:
                     "antigravity.plan.approve_unavailable", request_id=request_id
                 )
                 return CommandResult(text=_UNAVAILABLE_TEXT, notify=True)
-            # #1688: an answer keeps the run's own context (the chat's mode).
             context = (
                 antigravity_plan.approve_context(plan)
                 if index is None
-                else plan.context
+                else _answer_context(plan)
             )
             if plan.cwd is not None:
                 # Never carry a plan out somewhere else than it was written

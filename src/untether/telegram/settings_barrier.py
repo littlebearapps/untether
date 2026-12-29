@@ -237,11 +237,13 @@ def commands_before(
 ) -> list[anyio.Event]:
     """The settings commands sent before *message_id* that haven't landed
     (``listen``: only those that set the listen mode)."""
-    in_flight = _IN_FLIGHT.get(chat_id, {})
+    # Not ``_IN_FLIGHT``: two taps on one /config menu share its message id.
     return [
         done
-        for mid, done in in_flight.items()
-        if mid < message_id and (not listen or _COMMANDS[done][2] in LISTEN_COMMANDS)
+        for done, (chat, mid, command) in _COMMANDS.items()
+        if chat == chat_id
+        and mid < message_id
+        and (not listen or command in LISTEN_COMMANDS)
     ]
 
 

@@ -20,8 +20,10 @@ from ...runner_bridge import RunningTasks, _utf16_len, register_ephemeral_messag
 from ...runners.run_options import EngineRunOptions
 from ...scheduler import ThreadScheduler
 from ...transport import MessageRef, RenderedMessage, SendOptions
+from ...utils.antigravity_plan import answer_index
 from ...utils.error_display import user_safe_error
 from .. import settings_barrier
+from ..bridge import send_plain
 from ..chat_prefs import ChatPrefsNotSaved
 from ..files import split_command_args
 from ..tap_guard import (
@@ -43,6 +45,10 @@ CALLBACK_ONLY_TEXT = (
     "That command only works through the buttons on Untether's messages, "
     "so there's nothing to do here."
 )
+
+# #1924: the reply to an answer that waits for a settings command.
+SETTINGS_FIRST_TOAST = "Your settings change comes first, then your answer…"
+_WAITING_TAPS: set[tuple[int, int]] = set()  # (chat, card)
 
 # #418: Telegram caps a document caption at 1024 characters (UTF-16 units).
 _CAPTION_MAX = 1024
@@ -596,18 +602,50 @@ async def _dispatch_callback(
             arrived=msg.received_at,
         )
 
-    if command_id == "aq" and (flow := ask_flow_for_callback(args_text, msg.chat_id)):
+    flow = ask_flow_for_callback(args_text, msg.chat_id) if command_id == "aq" else None
+    # #1922: an answer on Codex's own question card starts a run, in the chat's mode.
+    starts_run = command_id == "agy_plan" and (
+        answer_index(args_text.partition(":")[0]) is not None
+    )
+    waited = False
+    if flow is not None or starts_run:
         refusal = None
-        if flow.steer_uuid is not None:
+        card = (msg.chat_id, msg.message_id)
+        again = card in _WAITING_TAPS
+        if (starts_run or (flow is not None and flow.steer_uuid is not None)) and (
+            again or settings_barrier.pending_before(msg.chat_id, sys.maxsize)
+        ):
             # #1850: every settings command in flight was sent before the tap.
-            refusal = settings_refusal(
-                await settings_barrier.wait_before(
-                    msg.chat_id, sys.maxsize, waiter="answer"
+            waited = True
+            _WAITING_TAPS.add(card)
+            try:
+                # #1924: now, as Telegram takes no reply to a tap after 15 s.
+                if callback_query_id is not None:
+                    await cfg.bot.answer_callback_query(
+                        callback_query_id, text=SETTINGS_FIRST_TOAST
+                    )
+                if again:
+                    return  # the first tap on this card is still waiting
+                refusal = settings_refusal(
+                    await settings_barrier.wait_before(
+                        msg.chat_id, sys.maxsize, waiter="answer"
+                    )
                 )
-            )
-        refusal = refusal or mode_refusal(flow.request_id, chat_id=msg.chat_id)
+            finally:
+                if not again:
+                    _WAITING_TAPS.discard(card)
+        if refusal is None and flow is not None:
+            refusal = mode_refusal(flow.request_id, chat_id=msg.chat_id)
         if refusal is not None:
-            if callback_query_id is not None:
+            if waited:
+                await send_plain(
+                    cfg.exec_cfg.transport,
+                    chat_id=msg.chat_id,
+                    user_msg_id=msg.message_id,
+                    text=refusal,
+                    thread_id=thread_id,
+                )
+            elif callback_query_id is not None:
                 await cfg.bot.answer_callback_query(
                     callback_query_id, text=refusal, show_alert=True
                 )
@@ -639,7 +677,7 @@ async def _dispatch_callback(
     )
     dispatch_start = time.monotonic()
     logger.info("callback.dispatch", command=command_id, chat_id=chat_id)
-    _answered = False
+    _answered = waited
     backend: object | None = None
 
     # #247: instrument the early-answer path so we can observe actual latency

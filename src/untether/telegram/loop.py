@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import re
 import shlex
+import sys
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -6201,11 +6202,17 @@ async def run_main_loop(
 
                 tg.start_soon(run)
 
-            def note_arrival_mode(msg: TelegramIncomingMessage) -> None:
+            def note_arrival_mode(
+                chat_id: int,
+                message_id: int,
+                topic_key: tuple[int, int] | None,
+                *,
+                before: int,
+            ) -> None:
                 """#1869: the modes this message is sent in, in the order of the
-                updates. From memory, so a slow disk never holds the loop."""
-                topic_key = resolve_topic_key(msg)
-                now = partial(modes_now, msg.chat_id, topic_key)
+                updates. From memory, so a slow disk never holds the loop.
+                ``before``: settings commands older than this message id count."""
+                now = partial(modes_now, chat_id, topic_key)
                 chat, topics = state.chat_prefs, state.topic_store
                 known = (
                     topic_key is None or topics is None or topics.known,
@@ -6220,13 +6227,11 @@ async def run_main_loop(
                     )
 
                 arrival_mode.note_arrival(
-                    msg.chat_id,
-                    msg.message_id,
+                    chat_id,
+                    message_id,
                     {engine: modes(engine) for engine in PERMISSION_MODE_ALLOWS},
                     thread_id=topic_key[1] if topic_key is not None else None,
-                    awaiting=settings_barrier.commands_before(
-                        msg.chat_id, msg.message_id
-                    ),
+                    awaiting=settings_barrier.commands_before(chat_id, before),
                     now=now,
                 )
 
@@ -6288,7 +6293,12 @@ async def run_main_loop(
                     )
                     return
                 if isinstance(update, TelegramIncomingMessage):
-                    note_arrival_mode(update)  # #1869: before any await
+                    note_arrival_mode(  # #1869: before any await
+                        update.chat_id,
+                        update.message_id,
+                        resolve_topic_key(update),
+                        before=update.message_id,
+                    )
                     # #388: remember who sent it, so a run it starts knows
                     # its originator (approval_originator_only).
                     note_message_sender(
@@ -6337,6 +6347,14 @@ async def run_main_loop(
                                 update.chat_id, cb_thread_id
                             )
                             cb_stateful_mode = cb_topic_key is not None
+                            if cb_command_id == "agy_plan":
+                                # #1922: as a typed answer; its run is the card's.
+                                note_arrival_mode(
+                                    update.chat_id,
+                                    update.message_id,
+                                    cb_topic_key,
+                                    before=sys.maxsize,
+                                )
                             note_answer_tap(
                                 cb_command_id,
                                 cb_args_text,
