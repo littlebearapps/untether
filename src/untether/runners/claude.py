@@ -8141,7 +8141,10 @@ def _note_plan_basis(
     needn't be the last one written. For an older CLI, take that one."""
     path, before = state.plan_exit_calls.pop(
         request.tool_use_id or "",
-        (state.plan_file_path, frozenset(state.plan_writes)),
+        # A sub-agent's plan isn't in the file of its parent.
+        (None, frozenset())
+        if request.agent_id
+        else (state.plan_file_path, frozenset(state.plan_writes)),
     )
     named = request.input.get("planFilePath")
     if isinstance(named, str) and named:
@@ -8180,7 +8183,8 @@ def _plan_file_write_done(
             continue
         if rid not in state.outline_shown:  # an ordinary card: nothing to correct
             file, before = state.plan_bases.get(rid, (None, ()))
-            if file == path and tool_use_id in before:
+            # A failed write changed nothing: if the file did, someone else did it.
+            if ok and file == path and tool_use_id in before:
                 _note_card_plan(
                     state, rid, _waiting_plan(state, rid, session_id=session_id)
                 )

@@ -1109,8 +1109,46 @@ async def test_1913_claudes_own_write_sends_no_ordinary_card_back(
         _result(state, "w1", ok=ok)
     assert claude_mod.plan_approval_pending(SID) and not state.auto_deny_queue
     await _tap("approve", "r1")
+    if tool == "Write" and ok is False:  # what it was to write isn't the plan
+        assert _verdict(stdin) == "deny"
+        _exit(state, "r2", _plan("old"), plan_file)
+        await _tap("approve", "r2")
     assert _verdict(stdin) == "allow"
     assert state.last_exitplanmode_plan == plan_file.read_text()
+
+
+async def test_1913_a_failed_edit_hides_no_change(plan_file: Path) -> None:
+    """Something else changed the file while Claude's edit was on its way."""
+    state, stdin = _epm._live_session()
+    plan_file.write_text(_plan("this"))
+    _write(state, "w1", plan_file, None, tool="Edit")
+    _exit(state, "r1", _plan("this"), plan_file)
+    plan_file.write_text(_plan("changed"))
+    _result(state, "w1", ok=False)
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "deny" and state.last_exitplanmode_plan is None
+
+
+async def test_1913_a_sub_agents_plan_is_not_the_parents_file(plan_file: Path) -> None:
+    """Its request names no plan file: the parent's isn't the one."""
+    state, stdin = _epm._live_session()
+    _write(state, "w1", plan_file, _plan("parent"))
+    plan_file.write_text(_plan("parent"))
+    _result(state, "w1", ok=True)
+    request = {
+        "subtype": "can_use_tool",
+        "tool_name": "ExitPlanMode",
+        "tool_use_id": "tu_child",
+        "agent_id": "a1",
+        "input": {"plan": _plan("child")},
+    }
+    _epm._feed(
+        state, {"type": "control_request", "request_id": "r1", "request": request}
+    )
+    plan_file.write_text(_plan("parent, later"))
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"
+    assert state.last_exitplanmode_plan == _plan("child")
 
 
 async def test_1913_another_files_write_hides_no_change(plan_file: Path) -> None:
