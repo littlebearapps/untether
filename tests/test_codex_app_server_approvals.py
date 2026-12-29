@@ -846,6 +846,20 @@ def test_1932_a_card_says_that_a_file_is_emptied(tmp_path: Path, diff: bool) -> 
     assert says not in card("add", "text")
     assert says not in card("update", "@@ -1,2 +1 @@\n-old 1\n old 2\n")
 
+    # Only a blank line of context is left: the file tells whether it goes on.
+    blank = "@@ -1,2 +1 @@\n-keep me\n \n"
+    there.write_text("keep me\n\n")
+    assert says in card("update", blank)
+    assert says in card("update", f"{blank}\n\nMoved to: /b.txt", move="/b.txt")
+    there.write_text("keep me\n\nand me\n")
+    assert says not in card("update", blank)
+    there.write_text("keep me\n" + "\n" * 9000 + "and me\n")
+    assert says not in card("update", blank)
+    assert says not in card("update", blank, tmp_path / "gone.txt")
+    there.write_text("one\n\n\n\ntwo\n")
+    two = "@@ -1,2 +1 @@\n-one\n \n@@ -4,2 +3 @@\n \n-two\n"
+    assert says in card("update", two)
+
 
 def test_1819_a_rename_is_shown_once() -> None:
     def move(diff: str) -> dict:

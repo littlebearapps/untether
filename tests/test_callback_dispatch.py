@@ -1637,6 +1637,39 @@ async def test_1935_an_expired_card_loses_its_buttons_not_its_text(
 
 
 @pytest.mark.anyio
+async def test_1935_a_message_edited_since_the_tap_keeps_its_new_text(
+    control_registries, monkeypatch
+) -> None:
+    """It became the run's answer while the tap was being answered."""
+    from untether.telegram import tap_guard
+
+    data = "claude_control:approve:r-gone"
+    markup = {"inline_keyboard": [[_button(data)]]}
+    tap_guard.note_buttons_sent(123, 44, markup)
+    transport = FakeTransport()
+    cfg = make_cfg(transport)
+    answer = cfg.bot.answer_callback_query
+
+    async def answered(*args, **kwargs):
+        tap_guard.note_buttons_sent(123, 44, None, text="The answer")
+        return await answer(*args, **kwargs)
+
+    monkeypatch.setattr(cfg.bot, "answer_callback_query", answered)
+    tap = TelegramCallbackQuery(
+        transport="telegram",
+        chat_id=123,
+        message_id=44,
+        callback_query_id="cb-1",
+        data=data,
+        sender_id=1,
+        raw={"message": {"text": "Plan: do it", "reply_markup": markup}},
+    )
+    args = (*_parse_callback_data(data), None, {}, AsyncMock(), None, False, None)
+    await _dispatch_callback(cfg, tap, *args, tap.callback_query_id)
+    assert not [c for c in transport.edit_calls if c["ref"].message_id == 44]
+
+
+@pytest.mark.anyio
 async def test_1738_refused_tap_does_not_hold_up_cancel(
     monkeypatch, control_registries, clock
 ) -> None:
