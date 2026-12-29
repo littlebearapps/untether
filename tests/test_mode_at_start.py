@@ -143,6 +143,47 @@ async def test_a_stricter_mode_while_the_run_waits_for_memory(
     )
 
 
+@pytest.mark.parametrize("name", ["claude", "antigravity"])
+async def test_the_config_is_reloaded_while_the_run_waits(
+    start: Any, name: str
+) -> None:
+    """The run keeps the runner it began with, whose default is looser than the
+    new one's: compared with the new one, plan mode changed nothing."""
+    c = start.chat(name)
+    start.ram.free = False
+    old, new = {
+        "claude": (
+            ClaudeRunner(claude_cmd="claude", permission_mode="acceptEdits"),
+            ClaudeRunner(claude_cmd="claude", permission_mode="plan"),
+        ),
+        "antigravity": (
+            AntigravityRunner(antigravity_cmd="agy", default_permission_mode="full"),
+            AntigravityRunner(antigravity_cmd="agy", default_permission_mode="plan"),
+        ),
+    }[name]
+    now = [old]
+
+    def resolve(*_: Any, **__: Any) -> Any:
+        return SimpleNamespace(
+            engine=old.engine, runner=now[0], available=True, issue=None
+        )
+
+    start.patch.setattr(TransportRuntime, "resolve_runner", resolve)
+
+    async def script() -> AsyncIterator[Any]:
+        yield _msg("create x.txt", 10)
+        await _until(lambda: any("on hold" in t for t in c.shown()))
+        now[0] = new
+        await c.set_mode("plan")
+        start.ram.free = True
+        await _until(lambda: start.launched)
+
+    await start.drive(c, script)
+    ((mode, cmd),) = start.launched
+    assert mode == "plan" and "plan" in " ".join(cmd)
+    assert "--dangerously-skip-permissions" not in cmd
+
+
 async def test_during_the_engines_own_checks(start: Any) -> None:
     """Antigravity's take seconds: they are done again for the new mode."""
     c = start.chat("antigravity")
