@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     from ...utils.antigravity_plan import PendingPlan
     from ..bridge import TelegramBridgeConfig
+    from ..topics import ThreadFilter
 
 logger = get_logger(__name__)
 
@@ -64,6 +65,20 @@ def _claim_cancel(chat_id: int, message_id: int) -> bool:
 
 
 _ALREADY_STOPPING = "already stopping it."
+# #1935: when a working run was last stopped, by chat and thread. Its process
+# can be gone within 0.1 s; a second /cancel this soon is still for that run.
+_SECOND_CANCEL_S = 2.0
+_LAST_STOP: dict[tuple[int, object], float] = {}
+
+
+def _just_stopped(chat_id: int, thread_filter: ThreadFilter | None) -> bool:
+    since = time.monotonic() - _SECOND_CANCEL_S
+    return any(
+        chat == chat_id and at > since and (thread_filter is None or thread_filter(t))
+        for (chat, t), at in _LAST_STOP.items()
+    )
+
+
 _PLANS_LABEL = "the approved plan before it started"
 JUST_TAPPED_TOAST = (
     "not cancelled: another button was just tapped, or the buttons just changed."
@@ -226,9 +241,12 @@ async def handle_cancel(
         # always reply. With real work in scope they are left alone and don't
         # count towards it (#1767).
         idle_closed = 0
+        second = False
         working = [m for m in matches if not running_task_is_idle_after_result(m[1])]
         if working:
             matches = working
+        elif matches and _just_stopped(chat_id, tf):
+            second, matches = True, []  # for the run just stopped, not for these
         elif matches:
             claimed = [
                 (ref, t) for ref, t in matches if _claim_cancel(chat_id, ref.message_id)
@@ -268,6 +286,7 @@ async def handle_cancel(
                 thread_id=msg.thread_id,
                 progress_message_id=ref.message_id,
             )
+            _LAST_STOP[chat_id, task.thread_id] = time.monotonic()
             task.cancel_reply_due = True
             task.cancel_requested.set()
             _drop_first_start_waiters(chat_id, task)
@@ -354,6 +373,9 @@ async def handle_cancel(
             thread_id=msg.thread_id,
             idle_closed=idle_closed,
         )
+        if second:
+            await reply(text=_ALREADY_STOPPING)
+            return
         if idle_closed:
             # #902: closing an idle session is news the 🗑️ notice doesn't
             # carry, so this reply is always sent.
@@ -439,6 +461,7 @@ async def handle_cancel(
     note_card_cancelled(running_task, progress_ref)
     if scheduler is not None:
         scheduler.drop_if_unwritten(progress_ref.channel_id, progress_ref.message_id)
+    _LAST_STOP[chat_id, running_task.thread_id] = time.monotonic()
     running_task.cancel_reply_due = True
     running_task.cancel_requested.set()
     _drop_first_start_waiters(chat_id, running_task)
@@ -551,6 +574,8 @@ async def handle_callback_cancel(
     note_card_cancelled(running_task, progress_ref)
     if scheduler is not None:
         scheduler.drop_if_unwritten(progress_ref.channel_id, progress_ref.message_id)
+    if not idle:
+        _LAST_STOP[query.chat_id, running_task.thread_id] = time.monotonic()
     running_task.cancel_requested.set()
     _drop_first_start_waiters(query.chat_id, running_task)
     await _cancel_plans_of(cfg, query.chat_id, running_task)

@@ -142,7 +142,7 @@ def _clear_cancel_dedup() -> None:
     from untether.arrival_mode import _AGED_OUT, _RECORDS, install_plan_auto_check
     from untether.interactive.questions import _ANSWERS, _ASKED_AT
     from untether.runner_bridge import _FOLLOWUP_ANCHORS
-    from untether.telegram.commands.cancel import _RECENT_CANCELS
+    from untether.telegram.commands.cancel import _LAST_STOP, _RECENT_CANCELS
     from untether.telegram.tap_guard import (
         _CARDS,
         _FIRST_SHOWN,
@@ -151,6 +151,7 @@ def _clear_cancel_dedup() -> None:
     )
 
     _RECENT_CANCELS.clear()
+    _LAST_STOP.clear()  # #1935
     _FOLLOWUP_ANCHORS.clear()  # #1867
     _RECENT_TAPS.clear()  # #1738
     _CARDS.clear()
