@@ -28,6 +28,12 @@ Rules:
   too large, not JSON, not an object of strings, or an id that isn't a
   conversation id: no conversation. Nothing here raises, and nothing falls
   back to ``--continue``.
+- **An exit is not a run.** agy writes the entry at the end of a turn and once
+  more as the process exits (probed on 1.6.4), so an idle live session that
+  closes takes it over from a conversation used later (#1936). Untether knows
+  its own turns and exits and puts that right.
+  shortcut: in memory only, and blind to the replaced one being run again from
+  a terminal meanwhile; read agy's own turn times once it offers them.
 """
 
 from __future__ import annotations
@@ -47,6 +53,27 @@ FOUND = "found"
 # No entry for this directory: there is nothing to continue yet.
 MISSING_REASONS = frozenset({"no_cache", "no_entry"})
 SHARED_ID = "shared_id"
+
+
+# #1936, by real folder: the conversation of Untether's latest turn there, and
+# ``(the one an idle exit left in the file, the one it replaced)``.
+_LAST_TURN: dict[str, str] = {}
+_REPLACED: dict[str, tuple[str, str]] = {}
+
+
+def note_turn(cwd: Path, conversation_id: str) -> None:
+    folder = os.path.realpath(cwd)
+    _LAST_TURN[folder] = conversation_id
+    _REPLACED.pop(folder, None)
+
+
+def note_idle_exit(cwd: Path, conversation_id: str) -> None:
+    folder = os.path.realpath(cwd)
+    last = _LAST_TURN.get(folder, conversation_id)
+    if last != conversation_id:
+        _REPLACED[folder] = (conversation_id, last)
+    else:
+        _REPLACED.pop(folder, None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +144,9 @@ def lookup_conversation(cwd: Path) -> ContinueLookup:
     conversation_id = data.get(target)
     if conversation_id is None:
         return _miss("no_entry")
+    left, replaced = _REPLACED.get(target, (None, None))
+    if conversation_id == left:
+        conversation_id = replaced
     try:
         check_conversation(conversation_id)
     except AgyArgvError:

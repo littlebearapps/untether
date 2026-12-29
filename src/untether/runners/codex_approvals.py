@@ -32,6 +32,8 @@ from typing import Any
 from .. import arrival_mode
 from ..background_status import escape_markdown
 from ..interactive.preview import (
+    EMPTIES_NOTE,
+    diff_empties_file,
     format_command_preview,
     format_diff_preview,
     format_unified_diff_preview,
@@ -289,6 +291,7 @@ def _file_change_lines(changes: list[Any], *, diff: bool) -> tuple[list[str], in
         first = kind_type == "delete" or _outside(relative)
         line = f"📝 {_code(relative, 4000)}"
         preview = ""
+        empties = False
         if kind_type == "delete":
             line = f"🗑 {_code(relative, 4000)}"
         elif kind_type == "add":
@@ -296,6 +299,7 @@ def _file_change_lines(changes: list[Any], *, diff: bool) -> tuple[list[str], in
                 "Write", {"file_path": path, "content": redact_url_secrets(text)}
             )
             line += " (new)"
+            empties = not text.strip() and os.path.exists(path)
         else:
             move = kind.get("move_path")
             if isinstance(move, str) and move:
@@ -305,10 +309,13 @@ def _file_change_lines(changes: list[Any], *, diff: bool) -> tuple[list[str], in
                 path = ""  # #1819: the line above names both files
                 # Codex ends a move's diff with this (0.179.0).
                 text = text.rstrip().removesuffix(f"Moved to: {move}")
+            empties = diff_empties_file(text)
             preview = format_unified_diff_preview(path, redact_url_secrets(text))
             if preview and not path:
                 preview = f"{line}\n{preview}"
-        entries.append((first, line, (diff and preview) or line))
+        note = f"\n{EMPTIES_NOTE}" if empties else ""  # #1932: also without diffs
+        full_entry = ((diff and preview) or line) + note
+        entries.append((first or empties, line + note, full_entry))
     full = [entry for _, _, entry in entries]
     if utf16_len("\n".join(full)) <= _FILES_UNITS:
         return full, hidden

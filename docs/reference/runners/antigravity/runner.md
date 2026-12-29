@@ -196,6 +196,10 @@ directory and passes `--conversation=<id>`.
   trailing slash) and compared with agy's entries as written. A parent, child or sibling directory never matches,
   and letter case is never folded. An entry agy recorded under a symlinked spelling of the directory doesn't match
   either; start the conversation from the real path.
+- **An exit isn't a run** ([#1936](https://github.com/littlebearapps/untether/issues/1936)). agy 1.6.4 writes the entry when a turn ends, and once more as the process exits,
+  so of two live sessions in one directory the one that closes last would win. Untether closes only the session that
+  holds the conversation, and when an idle session of its own exits after a later turn in another conversation, it
+  resumes that later one.
 - **No entry, no run.** Untether replies `No Antigravity conversation for this project yet — send a normal message
   to start one.` and agy isn't started.
 - **A conversation listed under two directories isn't resumed.** After a cross-directory resume agy writes the

@@ -63,6 +63,7 @@ This deletes:
 | `triggers_history.json`, `triggers_caps.json`, `triggers_runs.jsonl` (+ `.1`), `run_once_fired.json`, `run_once_pending.json` | Last-fired times for crons and webhooks, their daily run counts, the trigger run journal, spent `run_once` crons, `run_once` crons waiting on a send retry |
 | `last_update_id.json`, `untether.lock` | Telegram update offset and the single-instance lock |
 | `pending_finals.json` | Final answers whose send failed, waiting to be sent again |
+| `claude_cancelled.json` | Claude conversations whose last prompt was cancelled before an answer |
 | `context_windows.json` | Context window sizes learned for Claude models, behind `N% ctx` |
 | `antigravity_seen_config.json`, `antigravity_notices.json`, `antigravity_cancelled.json`, `antigravity_folders.json`, `antigravity_trust.json` | Antigravity: the agy project config each chat has seen, chats already shown the Google sign-in notice, conversations whose last prompt was cancelled before an answer, the folder each conversation started in, and configs a chat admin trusted for Ask me |
 

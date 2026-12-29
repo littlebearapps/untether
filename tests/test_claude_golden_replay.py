@@ -160,7 +160,7 @@ GOLDEN_SHA256: dict[str, str] = {
     "ask_question_flows.jsonl": "0a1100f5fa35f8b7c22b7f6b9da6690d52576d53771d6bf18632a948accf5bcb",
     "auto_handled_requests.json": "3d9e36747b96c36e77ac3e1c4b07253a1ec4662220cd345fdae1ff3858d125b9",
     "auto_handled_requests.jsonl": "33d316117774e476785d8b039c68b912cdb0467ab49ad5bdde7f600904ac6894",
-    "background_task_cancel.json": "dddac0006ce302956cdb90567f1bb3b0ffbe3c19ecfd0accde04c5c133fb4053",
+    "background_task_cancel.json": "c5b83100c9f4740de8f31a55f3469b2faac5ab7b3affe7b342ce8faad32ec08f",
     "background_task_cancel.jsonl": "1a980eb0bdd5aea0d735a7ea312c5da445f5794fc3d791a252938b0b15df3b29",
     "background_task_context_changed.json": "9c554e6b634e9beefbc083fe1da9dae26fd92155e80e5dd5458fd45d3d31812b",
     "background_task_context_changed.jsonl": "b93392756320ead42596b18404c7e042b2397c85e426da86d9d5407feff4d160",

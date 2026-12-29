@@ -37,6 +37,7 @@ from typing import Any
 import anyio
 
 from ..logging import get_logger
+from ..utils import antigravity_continue
 from ..utils.antigravity_argv import native_compact_prompt
 
 logger = get_logger(__name__)
@@ -280,6 +281,9 @@ async def ended(state: Any, *, died: bool) -> None:
         return
     with contextlib.suppress(ValueError):
         _ENTRIES.remove(e)
+    if e.spawn_cwd is not None and e.session_id and is_idle(state):
+        # #1936: agy named this conversation as the folder's last once more.
+        antigravity_continue.note_idle_exit(e.spawn_cwd, e.session_id)
     reason = state.warm_closing
     if reason is not None:
         logger.info(
@@ -442,12 +446,18 @@ async def inject_when_idle(
 
 
 async def close_idle_for_continue(cwd: Path | None) -> int:
-    """#1275 (and the fork guard, R1): close the idle warm sessions spawned
-    in ``cwd`` before a ``/continue`` there resolves its conversation."""
+    """#1275 (and the fork guard, R1): close the idle warm session a
+    ``/continue`` in ``cwd`` resumes (#1936), and one an earlier ``/continue``
+    started: every ``/continue`` waits in the same queue until it has ended."""
+    ids = {e.session_id for e in _ENTRIES if e.state.from_continue}
+    if cwd is not None:
+        found = await anyio.to_thread.run_sync(
+            antigravity_continue.lookup_conversation, cwd
+        )
+        ids.add(found.conversation_id)
     closed = 0
-    for e in [*_ENTRIES]:  # a close's exit can drop entries meanwhile
-        if e.spawn_cwd == cwd and e.session_id:
-            closed += await close(e.session_id, "continue", only_if_idle=True)
+    for sid in ids - {None}:
+        closed += await close(sid, "continue", only_if_idle=True)
     return closed
 
 

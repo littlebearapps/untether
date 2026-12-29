@@ -1392,7 +1392,10 @@ async def test_1732_new_stops_a_written_followup_that_has_not_started(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("command", ["new", "cancel", "button", "button, late"])
+@pytest.mark.parametrize(
+    "command",
+    ["new", "cancel", "button", "button, late", "cancel, late", "new, late"],
+)
 @pytest.mark.parametrize("answer", [1, 2])
 async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: int, command: str
@@ -1401,7 +1404,8 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
     is still going out when ``/new`` (#1765: or ``/cancel``) lands. The
     process must go at once, not after the send, and that answer must still
     arrive. #1867: the same for the cancel button on the follow-up's own card,
-    also when Claude has already answered the follow-up by then."""
+    also when Claude has already answered the follow-up by then. #1923: a typed
+    ``/cancel`` or ``/new`` doesn't say then that it never ran."""
     import untether.runner_bridge as rb
     from untether.live_followup import inject_live_followup
     from untether.model import ResumeToken
@@ -1410,7 +1414,7 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
 
     _watchdog(monkeypatch, post_result_limbo_grace=30.0)
     os.environ["FAKE_CLAUDE_SCENARIO"] = "followup"
-    late = command == "button, late"
+    late = "late" in command
     os.environ["FAKE_CLAUDE_START_LAG_S"] = "0" if late else "0.8"
     cli_log = tmp_path / "cli.log"
     cli_log.touch()
@@ -1452,11 +1456,11 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
         await write("TWO", card)
         pid = claude_mod._LIVE_SESSIONS[sid].pid
         assert pid is not None
-        if command == "new":
+        while late and cli_log.read_text().count(" answered") < answer:
+            await anyio.sleep(0.02)  # Claude has answered TWO as well
+        if "new" in command:
             _cancel_chat_tasks_counted(123, running)
         elif "button" in command:
-            while late and cli_log.read_text().count(" answered") < answer:
-                await anyio.sleep(0.02)  # Claude has answered TWO as well
             for _ in range(2):
                 assert await _tap_cancel(running, card.message_id) == "cancelling..."
         else:
@@ -1488,7 +1492,7 @@ async def test_1732_new_stops_the_followup_while_an_answer_is_being_sent(
     texts = [text for _, text, _ in transport.log]
     assert any(("ECHO: ONE" if answer == 2 else "FIRST") in t for t in texts), texts
     assert not any("ECHO: TWO" in t for t in texts)
-    assert sum("cancelled" in t for t in texts) == ("button" in command)
+    assert sum("cancelled" in t for t in texts) == ("button" in command or late)
     dropped = [c for c in transport.edit_calls if c["ref"] == card]
     assert {
         "new": "just before /new",

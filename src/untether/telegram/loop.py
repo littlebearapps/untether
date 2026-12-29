@@ -3876,7 +3876,7 @@ async def run_main_loop(
                         save_topic=job.save_topic,
                     )
 
-            from ..live_followup import inject_live_followup
+            from ..live_followup import close_outdated_session, inject_live_followup
 
             async def _job_run_options(job: ThreadJob) -> object:
                 # Same resolution as run_job (#776): a live process only
@@ -4446,6 +4446,15 @@ async def run_main_loop(
                     topic_key=topic_key,
                 )
                 engine_override = engine_resolution.engine
+                tg.start_soon(
+                    stop_outdated_work,
+                    msg,
+                    resolved,
+                    engine_override,
+                    topic_key,
+                    chat_session_key,
+                    reply_id,
+                )
                 if steerable and await _try_steer(
                     msg=msg,
                     prompt_text=append_reply_context(
@@ -4673,6 +4682,48 @@ async def run_main_loop(
                     save_topic=resolved.context_source != "plan_card",
                 )
                 arrival_order.done(ticket)
+
+            async def stop_outdated_work(
+                msg: TelegramIncomingMessage,
+                resolved: ResolvedMessage,
+                engine: EngineId,
+                topic_key: tuple[int, int] | None,
+                chat_session_key: tuple[int, int | None] | None,
+                reply_id: int | None,
+            ) -> None:
+                """#1918: beside the prompt's own way to the queue, which can
+                wait for its Telegram messages."""
+                context, token = resolved.context, resolved.resume_token
+                if token is None and reply_id is not None:
+                    ref = MessageRef(channel_id=msg.chat_id, message_id=reply_id)
+                    if (running := state.running_tasks.get(ref)) is not None:
+                        if running.resume is None:
+                            return  # still starting: nothing old in it
+                        token, context = running.resume, running.context
+                if token is None:
+                    token = await resume_resolver.stored_token(
+                        chat_session_key=chat_session_key,
+                        topic_key=topic_key,
+                        engine_for_session=engine,
+                        context=context,
+                    )
+                # One already in line runs first, under what it was sent with.
+                if token is None or scheduler.has_unstarted(token):
+                    return
+                job = ThreadJob(
+                    chat_id=msg.chat_id,
+                    user_msg_id=msg.message_id,
+                    text="",
+                    resume_token=token,
+                    context=attended_context(context),
+                    thread_id=msg.thread_id,
+                )
+                try:
+                    await close_outdated_session(
+                        job, options_for=_job_run_options, cwd_for=_job_run_cwd
+                    )
+                except Exception:  # noqa: BLE001 — the queue closes it later
+                    logger.warning("prompt.stop_outdated_failed", exc_info=True)
 
             async def _try_steer(
                 *,

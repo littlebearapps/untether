@@ -1575,6 +1575,67 @@ async def test_1738_tap_under_a_plan_outline_guards_its_progress_card(
     assert await _tap_cancel(cfg, message_id=43)  # another run's card
 
 
+def _button(data: str) -> dict[str, str]:
+    return {"text": "x", "callback_data": data}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("command", "request_id"),
+    [("claude_control", "da:gone"), ("claude_control", "r-gone"), ("ia", "r-gone")],
+)
+@pytest.mark.parametrize(
+    ("shows", "taken_off"),
+    [
+        ("its own and cancel", True),
+        ("none any more", False),
+        ("another request too", False),
+    ],
+)
+async def test_1935_an_expired_card_loses_its_buttons_not_its_text(
+    control_registries, command: str, request_id: str, shows: str, taken_off: bool
+) -> None:
+    """After a restart: the toast says "expired", and the plan stays readable.
+    A message that has become the run's answer, or a live card, is left alone."""
+    from untether.telegram.api_schemas import decode_update
+    from untether.telegram.parsing import parse_incoming_update
+
+    data = f"{command}:approve:{request_id}"
+    rows = [
+        [_button(data), _button(f"{command}:deny:{request_id}")],
+        [_button("untether:cancel")],
+    ]
+    if shows == "none any more":
+        rows = []
+    elif shows == "another request too":
+        rows.append([_button(f"{command}:approve:r-other")])
+    entities = [{"type": "bold", "offset": 0, "length": 4}]
+    card = {
+        "message_id": 44,
+        "chat": {"id": 123, "type": "private"},
+        "text": "Plan: do it",
+        "entities": entities,
+        "reply_markup": {"inline_keyboard": rows},
+    }
+    query = {"id": "cb-1", "from": {"id": 1}, "data": data, "message": card}
+    update = decode_update(json.dumps({"update_id": 1, "callback_query": query}))
+    tap = parse_incoming_update(update, chat_id=123)
+    assert isinstance(tap, TelegramCallbackQuery)
+    transport = FakeTransport()
+    args = (*_parse_callback_data(data), None, {}, AsyncMock(), None, False, None)
+    cfg = make_cfg(transport)
+    await _dispatch_callback(cfg, tap, *args, tap.callback_query_id)
+
+    assert [c["text"] for c in cfg.bot.callback_calls] == ["This request has expired"]
+    edits = [c for c in transport.edit_calls if c["ref"].message_id == 44]
+    assert len(edits) == taken_off
+    if taken_off:
+        message = edits[0]["message"]
+        assert message.text == "Plan: do it"
+        assert message.extra["entities"] == entities
+        assert message.extra["reply_markup"] == {"inline_keyboard": []}
+
+
 @pytest.mark.anyio
 async def test_1738_refused_tap_does_not_hold_up_cancel(
     monkeypatch, control_registries, clock

@@ -4,7 +4,7 @@ Resume a coding session you started in your terminal — from Telegram, while aw
 
 ## How it works
 
-Each engine CLI stores sessions per directory. Untether projects map to directories. `/continue` tells the engine to resume the most recent session in the project directory, regardless of whether it was started from Untether or directly in the CLI.
+Each engine CLI stores sessions per directory. Untether projects map to directories. `/continue` tells the engine to resume the most recent session in the project directory, regardless of whether it was started from Untether or directly in the CLI. Most recent means the one with the latest message, so another chat on the same project can hold it.
 
 ## Prerequisites
 
@@ -34,13 +34,13 @@ Each engine CLI stores sessions per directory. Untether projects map to director
     !!! user "You"
         /continue now add tests for the refactored code
 
-4. Untether passes `--continue` to Claude Code, which finds the most recent session in `~/myproject` and resumes it with your new prompt.
+4. Untether finds the most recent Claude session in `~/myproject` and resumes it with your new prompt.
 
 ## Engine support
 
 | Engine | Supported | CLI flag used | Notes |
 |--------|:---------:|---------------|-------|
-| Claude Code | ✅ | `--continue` | Tested, works reliably |
+| Claude Code | ✅ | `--resume=<id>` | Untether looks up the session with the latest message in this directory. Claude's own `--continue` takes the one that was closed last, which can be another chat's older one ([#1936](https://github.com/littlebearapps/untether/issues/1936)) |
 | Codex CLI | ✅ | `resume --last` | Tested, works reliably |
 | Gemini CLI | ⚠️ | `--resume latest` | Deprecated; individual Google accounts can no longer sign in |
 | OpenCode | ✅ | `--continue` | Tested via dev bot; requires latest OpenCode version |

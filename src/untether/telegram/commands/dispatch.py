@@ -768,6 +768,7 @@ async def _dispatch_callback(
             callback_query_id=callback_query_id,
             ambient_context=ambient_context,  # #997
             received_at=msg.received_at,
+            card=(msg.raw or {}).get("message"),  # #1935
         )
         try:
             result = await backend.handle(ctx)

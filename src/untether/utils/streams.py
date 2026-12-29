@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -55,9 +56,21 @@ class LineReader(BufferedByteReceiveStream):
             self._head, self._dropped = None, 0
             return long_line
 
+    async def unread(self) -> bytes:
+        """What has arrived but nobody has read, for a stream whose reader has
+        stopped for good."""
+        rest = bytearray()
+        with (
+            anyio.move_on_after(0.2),
+            contextlib.suppress(anyio.EndOfStream, anyio.ClosedResourceError),
+        ):
+            while True:
+                rest += await self.receive()
+        return bytes(rest)
+
 
 async def iter_bytes_lines(stream: ByteReceiveStream) -> AsyncIterator[bytes]:
-    reader = LineReader(stream)
+    reader = stream if isinstance(stream, LineReader) else LineReader(stream)
     while True:
         try:
             line = await reader.receive_line()
