@@ -1053,6 +1053,18 @@ async def test_linked_worktree_fails_closed(
         events = await _run(_runner(fake), options=_ASK)
     assert fake.requests("thread/start")[0]["sandbox"] == "read-only"
     assert _trust_rows(events) == ["codex.untrusted_read_only"]
+    # #1919: the project's own entry is there already and doesn't help here.
+    (row,) = [e.action.title for e in events if isinstance(e, ActionEvent)]
+    assert "<worktree folder>" in row and "<repo root>" not in row
+    assert len(row) <= 300
+    # What it advises is true.
+    trusted["projects"][str(worktree)] = {"trust_level": "trusted"}
+    (tmp_path / "advised").mkdir()
+    fake = Fake(tmp_path / "advised", config=trusted)
+    with _cwd(worktree):
+        events = await _run(_runner(fake), options=_ASK)
+    assert fake.requests("thread/start")[0]["sandbox"] == "workspace-write"
+    assert _trust_rows(events) == []
 
 
 def test_git_repo_root_mirrors_codex_head_rule(project: Path) -> None:

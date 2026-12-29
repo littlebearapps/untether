@@ -1619,7 +1619,8 @@ async def test_1275_queued_continue_closes_the_idle_live_session_at_once(
     """Live QA: a /continue sent during a live /continue run's turn queues
     behind it (every /continue shares one scheduler key). Once that turn
     ends, the queued /continue closes the clean-idle session (``continue``)
-    instead of waiting ~60 s for its idle close, then runs."""
+    instead of waiting ~60 s for its idle close, then runs. #1931: from another
+    chat too, where it isn't refused, and never beside the first."""
     continue_token = ResumeToken(engine="claude", value="", is_continue=True)
     live, _pipe = _install("sid-inj", idle=False)  # A: a turn in progress
     session_closed = anyio.Event()
@@ -1641,7 +1642,10 @@ async def test_1275_queued_continue_closes_the_idle_live_session_at_once(
 
     def job(text: str, msg_id: int) -> ThreadJob:
         return ThreadJob(
-            chat_id=123, user_msg_id=msg_id, text=text, resume_token=continue_token
+            chat_id=123 if text == "first" else 456,
+            user_msg_id=msg_id,
+            text=text,
+            resume_token=continue_token,
         )
 
     async with anyio.create_task_group() as tg:

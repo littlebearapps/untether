@@ -13,11 +13,14 @@ import time
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 from structlog.testing import capture_logs
 
 from tests.test_codex_exec_goal import (
+    COMMAND,
     STARTED,
+    THREAD,
     TURN,
     _alive,
     _codex,
@@ -26,6 +29,7 @@ from tests.test_codex_exec_goal import (
     _msg,
 )
 from untether.model import CompletedEvent, TurnEvent
+from untether.runners import codex as codex_mod
 from untether.runners.codex import CodexRunner, _QuestionWait
 from untether.schemas import codex as codex_schema
 
@@ -61,7 +65,9 @@ def _item_event(phase: str, item: dict[str, Any]) -> dict[str, Any]:
     return {"type": kind, "item": {"id": "x", **item}}
 
 
-def _ended_at(trace: list[tuple[float, Any]], until: float) -> float | None:
+def _ended_at(
+    trace: list[tuple[float, Any]], until: float, *, answered: bool = False
+) -> float | None:
     """When the run would be ended, or None if it's left alone until *until*."""
     wait = _QuestionWait()
 
@@ -69,7 +75,8 @@ def _ended_at(trace: list[tuple[float, Any]], until: float) -> float | None:
         left = wait.left(
             now,
             idle_s=CodexRunner._QUESTION_WAIT_S,
-            after_work_s=CodexRunner._QUESTION_WAIT_AFTER_WORK_S,
+            long_s=CodexRunner._QUESTION_WAIT_LONG_S,
+            answered=answered,
         )
         return None if left is None else now + max(left, 0.0)
 
@@ -125,8 +132,31 @@ def _ended_at(trace: list[tuple[float, Any]], until: float) -> float | None:
             [(5.0, ASK), (6.0, _cell("start")), (7.0, _command("start"))]
             + [(9.0, _command("done")), (10.0, _cell("done"))]
             + [(15.0, _cell("start"))],
-            134.0,
+            89.0,
             id="worked-on-first",
+        ),
+        pytest.param(
+            [(13.5, ASK), (18.8, _cell("start")), (20.4, _cell("done"))],
+            93.8,
+            id="one-long-wait-that-is-not-announced",
+        ),
+        pytest.param(
+            [(5.9, ASK), (9.5, _cell("start")), (9.9, _command("done"))]
+            + [(9.9, _cell("done")), (14.4, _cell("start")), (45.4, _cell("done"))],
+            89.4,
+            id="then-one-long-wait-after-a-command",
+        ),
+        pytest.param(
+            [(4.0, _command("start")), (5.0, ASK), (6.0, _cell("start"))]
+            + [(7.2, _cell("done")), (30.0, _command("done"))],
+            105.0,
+            id="a-command-ends-during-the-long-wait",
+        ),
+        pytest.param(
+            [(5.0, ASK), (6.0, _command("start")), (6.2, _command("done"))]
+            + [(9.0, _agent("start", "wait"))],
+            24.0,
+            id="no-agent-to-wait-for-after-a-command",
         ),
     ],
 )
@@ -142,8 +172,21 @@ def test_1933_waiting_for_the_answer_is_ended(
         pytest.param([(5.0, _cell("start"))], id="nothing-asked"),
         pytest.param([(5.0, ASK)], id="thinking"),
         pytest.param(
-            [(5.0, ASK), (6.0, _cell("start")), (7.0, _cell("done"))],
-            id="thinking-after-a-cell",
+            [(4.0, _agent("done", "spawn_agent")), (5.0, ASK)]
+            + [(6.0, _agent("start", "wait")), (30.0, AGENT_DONE)]
+            + [(30.0, _agent("done", "wait"))],
+            id="writing-after-the-agent-is-done",
+        ),
+        pytest.param(
+            [(5.0, ASK), (6.0, _cell("start")), (8.0, _cell("done"))]
+            + [(9.0, _command("start")), (9.5, _command("done"))],
+            id="writing-after-another-step",
+        ),
+        pytest.param(
+            # A 900-word answer: 51 s without an event.
+            [(10.4, ASK), (15.0, _cell("start")), (15.5, _cell("done"))]
+            + [(66.7, SAID)],
+            id="writing-after-a-cell",
         ),
         pytest.param(
             [(5.5, _command("start")), (8.6, ASK)]
@@ -174,13 +217,23 @@ def test_1933_waiting_for_the_answer_is_ended(
                     (5.0, _cell("start")),
                     (65.0, _cell("done")),
                 )
-            ],
+            ]
+            + [(642.0, _command("start"))],
             id="looks-at-something-each-minute",
         ),
     ],
 )
 def test_1933_work_is_left_alone(trace: list[tuple[float, Any]]) -> None:
     assert _ended_at(trace, 3600) is None
+
+
+def test_1933_a_queued_answer_ends_the_wait_sooner() -> None:
+    trace = [(5.0, ASK), (6.0, _command("start")), (6.2, _command("done"))]
+    trace.append((9.0, _cell("start")))
+    assert _ended_at(trace, 3600) == pytest.approx(84.0)
+    assert _ended_at(trace, 3600, answered=True) == pytest.approx(24.0)
+    trace.insert(1, (5.5, _agent("done", "spawn_agent")))
+    assert _ended_at(trace, 3600, answered=True) is None
 
 
 QUESTION = [_msg("Which gem?\n- opal\n- ruby"), _item_event(*ASK)]
@@ -226,6 +279,26 @@ async def test_1933_the_run_ends_with_the_question(
     assert not _alive(line["pid"])
     (gone,) = [x for x in logs if x["event"] == "subprocess.exit"]
     assert gone["rc"] == -(signal.SIGKILL if stubborn else signal.SIGTERM)
+
+
+@pytest.mark.anyio
+async def test_1933_an_answer_queued_during_the_wait_ends_it(
+    tmp_path: Path, quick: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex worked on something, so it had the longer limit."""
+    asked: list[str] = []
+
+    def waiting(token: Any) -> bool:
+        asked.append(token.value)
+        return len(asked) > 2
+
+    monkeypatch.setattr(codex_mod, "MESSAGE_WAITING", waiting)
+    monkeypatch.setattr(CodexRunner, "_QUESTION_WAIT_POLL_S", 0.3)
+    codex = _codex(tmp_path, STARTED, TURN, *QUESTION, COMMAND, TIMER, 60)
+    with anyio.fail_after(15):
+        final = (await _events(codex))[-1]
+    assert isinstance(final, CompletedEvent) and final.answer.startswith("Which gem?")
+    assert set(asked) == {THREAD}
 
 
 @pytest.mark.anyio

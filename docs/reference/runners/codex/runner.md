@@ -374,10 +374,14 @@ as a plain message (`codex_mode_needs_app_server`, session kept).
   so the flag is only passed when `codex features list` names it (`knows_feature`, cached per binary). It comes before
   `extra_args`, so the user's own `-c` wins ([#1882](https://github.com/littlebearapps/untether/issues/1882)).
   Without the sleep tool Codex often waits with a timer in its code tool instead, or for agents it doesn't have. Once it
-  has done nothing else for 15 s (2 min if it worked on something after asking), the runner stops the process with
+  has done nothing else for 15 s, the runner stops the process with
   SIGTERM, which saves the thread, and the question is the run's normal answer (`_QuestionWait`,
   `codex.exec.question_wait_ended`). A command, tool or sub-agent still at work, and Codex thinking, never count as
-  waiting. A shell `sleep` counts as work ([#1933](https://github.com/littlebearapps/untether/issues/1933)).
+  waiting. The limit is 75 s if Codex worked on something after asking (it may look at something once a minute), unless a
+  message for the session is queued by then (`MESSAGE_WAITING`) or it waits for agents it doesn't have. Exec shows a
+  cell as completed when it only yields, and a `wait` not before it returns. The silence after a cell that lasted 1 s or
+  more therefore counts, with the 75 s limit; after a shorter one it can't be told from Codex writing a long answer (51 s
+  seen), so a `wait` on a cell made to yield in under a second only counts once it returns. A shell `sleep` counts as work ([#1933](https://github.com/littlebearapps/untether/issues/1933)).
 - **Unattended plan runs.** A cron or webhook run in `plan` posts the plan as its final with no card and a 🔒 footer
   (`permission.unattended_deny reason=plan_mode`) whose hint names `permission_mode = "auto"`.
 - **Not built.** A fresh-thread "clear context and implement" (`thread/prepareApprovedPlan`, DEC-17),
