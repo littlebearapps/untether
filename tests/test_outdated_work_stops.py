@@ -48,7 +48,7 @@ async def test_the_stop_does_not_wait_for_the_queued_card(
         monkeypatch.setattr(ThreadScheduler, "has_unstarted", lambda *_: True)
 
     closed: list[tuple[str, dict[str, Any]]] = []
-    card_out = anyio.Event()
+    card_held, card_out = anyio.Event(), anyio.Event()
 
     async def close(_sid: str, reason: str, **kw: Any) -> bool:
         closed.append((reason, kw))
@@ -61,6 +61,7 @@ async def test_the_stop_does_not_wait_for_the_queued_card(
     class Paced(FakeTransport):
         async def send(self, **kw: Any) -> MessageRef:
             if "queued" in kw["message"].text:
+                card_held.set()
                 await card_out.wait()
             return await super().send(**kw)
 
@@ -82,6 +83,7 @@ async def test_the_stop_does_not_wait_for_the_queued_card(
         media_group_debounce_s=0.0,
         session_mode="chat",
     )
+    stops_early = case in ("settings", "reply")
     before_card: list[str] = []
     running: dict[MessageRef, RunningTask] = {}
 
@@ -90,7 +92,13 @@ async def test_the_stop_does_not_wait_for_the_queued_card(
         if case in ("reply", "starting"):  # to the answer of the run that is still open
             reply_to = {"reply_to_message_id": CARD.message_id}
         yield _msg("B", 11, **reply_to)
-        await anyio.sleep(0.4)
+        if case != "starting":  # that one waits for the other run's session
+            await card_held.wait()
+        if stops_early:
+            while not closed:
+                await anyio.sleep(0.01)
+        else:
+            await anyio.sleep(0.4)  # nothing to wait for: it is not to happen
         before_card.extend(reason for reason, _ in closed)
         card_out.set()
         await anyio.sleep(0.3)
@@ -114,8 +122,10 @@ async def test_the_stop_does_not_wait_for_the_queued_card(
     with anyio.fail_after(20):
         await telegram_loop.run_main_loop(cfg, poller)
 
-    stops_early = case in ("settings", "reply")
     assert before_card == (["options_changed"] if stops_early else [])
     if stops_early:
         # Never a turn that is working: that one is the queue's to wait for.
         assert closed[0][1]["only_if_idle"] is True
+    # In line, it is the queue that closes it, once the message's turn comes.
+    in_the_end = [] if case in ("same", "starting") else ["options_changed"]
+    assert [reason for reason, _ in closed] == in_the_end
