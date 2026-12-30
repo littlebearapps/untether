@@ -5117,10 +5117,14 @@ async def run_main_loop(
                 """#1949: its sender's /<project> on its own that waits for more
                 text in this topic is handled before /continue; what was merged
                 with it or forwarded behind it is dropped, as any prompt there.
-                #1296: before /planmode too, which drops nothing."""
+                #1296: before /planmode too, with all that waits with it."""
                 key = _forward_key(msg)
                 pending = state.pending_prompts.get(key)
                 if pending is None:
+                    return
+                if command != "continue":
+                    if _switches_topic(pending):
+                        forward_coalescer.flush(key, reason=command)
                     return
                 switch = replace(
                     pending,
@@ -5135,7 +5139,6 @@ async def run_main_loop(
                 others = len(pending.merged_message_ids) + len(pending.forwards)
                 if not others:
                     forward_coalescer.flush(key, reason=command)
-                if not others or command != "continue":
                     return
                 forward_coalescer.drop(key, reason="continue")
                 tg.start_soon(_dispatch_pending_prompt, switch)

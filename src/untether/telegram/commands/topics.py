@@ -310,7 +310,11 @@ async def _handle_ctx_command(
                 text=f"\N{CROSS MARK} {_usage_ctx_set(chat_project=chat_project)}",
             )
             return
-        await store.set_context(*tkey, context)
+        if not await store.set_context(*tkey, context):
+            await reply(
+                text="this topic's project couldn't be saved; try again in a moment.",
+            )
+            return
         logger.info(
             "ctx.set",
             chat_id=tkey[0],

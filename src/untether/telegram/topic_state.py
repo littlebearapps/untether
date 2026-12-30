@@ -160,18 +160,22 @@ class TopicStateStore(JsonStateStore[_TopicState]):
         *,
         topic_title: str | None = None,
     ) -> bool:
-        """False when it wasn't saved: the file can't be read now (#1277)."""
+        """False when it wasn't saved: the file can't be read now (#1277). What
+        isn't saved doesn't count in memory either (#1949)."""
         end_discussion(chat_id, thread_id)
         async with self._lock:
             self._reload_locked_if_needed()
+            if not self._loaded:
+                return False
             thread = self._ensure_thread_locked(chat_id, thread_id)
+            before = thread.context, thread.topic_title
             thread.context = _context_to_state(context)
             if topic_title is not None:
                 thread.topic_title = topic_title
             try:
                 self._save_locked()
             except OSError:
-                self._loaded = False  # back to what the file says (#1949)
+                thread.context, thread.topic_title = before
                 raise
             logger.debug(
                 "topic_state.context.set",
@@ -179,7 +183,7 @@ class TopicStateStore(JsonStateStore[_TopicState]):
                 thread_id=thread_id,
                 project=context.project,
             )
-            return self._loaded
+            return True
 
     async def set_topic_title(self, chat_id: int, thread_id: int, title: str) -> None:
         """The name Telegram shows now; the binding stays as it is."""

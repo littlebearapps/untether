@@ -1351,6 +1351,17 @@ async def test_1913_a_formatter_in_a_linked_config_folder(
     assert _verdict(stdin) == "allow"
 
 
+def test_1913_a_linked_plans_folder_is_still_an_escape(tmp_path: Path) -> None:
+    """Only the config folder as a whole may be a link."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "p.md").write_text("private")
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "plans").symlink_to(elsewhere)
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    assert claude_mod._read_plan_file(str(path)) is None
+
+
 async def test_1913_pause_and_outline_with_a_linked_config_folder(
     tmp_path: Path,
 ) -> None:

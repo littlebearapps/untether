@@ -8337,7 +8337,11 @@ def _read_plan_file(path_str: str) -> str | None:
     ``None`` on any problem."""
     try:
         path = Path(path_str)
-        if not _is_plan_file_path(path) or path.is_symlink():
+        if (
+            not _is_plan_file_path(path)
+            or path.is_symlink()
+            or path.parent.is_symlink()
+        ):
             path = path.resolve(strict=True)
         if not _is_plan_file_path(path) or not path.is_file():
             return None

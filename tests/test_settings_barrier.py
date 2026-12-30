@@ -1327,30 +1327,28 @@ async def test_1949_a_branch_is_switched_too(
     assert await chat.bound() == RunContext("beta", "feat/x")
 
 
-@pytest.mark.parametrize("sent", ["/beta", "/beta do this"])
+@pytest.mark.parametrize(
+    "sent", ["/beta", "/beta /codex do this", "/beta /codex|and that"]
+)
 async def test_1296_planmode_is_for_the_project_sent_just_before_it(
     tmp_path: Path, sent: str
 ) -> None:
-    """A prompt goes on waiting for more text; /planmode doesn't drop it."""
+    """What waits with it goes on its way too: /planmode drops nothing."""
     chat = TopicChat(tmp_path)
     beta = ProjectConfig(
         "beta", tmp_path / "beta", Path(".worktrees"), default_engine="claude"
     )
     chat.cfg.runtime._projects.projects["beta"] = beta
-    if sent != "/beta":
-        chat.cfg.forward_coalesce_s = 0.5
+    updates = [_in_topic(text, 10 + i) for i, text in enumerate(sent.split("|"))]
     await chat.send(
-        _in_topic(sent, 10),
-        _in_topic("/planmode on", 11),
-        _in_topic("/continue /alpha go", 12),
-        runs=0 if sent != "/beta" else 1,
+        *updates,
+        _in_topic("/planmode on", 20),
+        _in_topic("/continue /alpha go", 21),
     )
     prefs = shared_prefs_store(tmp_path / "untether.toml")
     stored = await prefs.get_engine_override(CHAT, "claude")
-    if sent == "/beta":
-        assert stored is not None and stored.permission_mode == "plan"
-    else:
-        assert stored is None
+    assert stored is not None and stored.permission_mode == "plan"
+    assert chat.dropped() == []
 
 
 async def test_1949_continue_without_a_prompt(tmp_path: Path) -> None:
@@ -1667,8 +1665,18 @@ async def test_1949_set_context_says_when_it_was_not_saved(
     other = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
     monkeypatch.setattr(Path, "read_bytes", unreadable)
     assert await other.set_context(CHAT, 7, RunContext(project="beta")) is False
+    assert await other.get_context(CHAT, 7) is None  # nor does a retry get it
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
     assert await other.get_context(CHAT, 7) == RunContext(project="alpha")
+
+    def full(*_: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(store, "_save_locked", full)
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    with pytest.raises(OSError, match="No space"):
+        await store.set_context(CHAT, 7, RunContext(project="beta"))
+    assert await store.get_context(CHAT, 7) == RunContext(project="alpha")
 
 
 @pytest.mark.parametrize("why", ["not_admin", "lookup_failed", "two projects", "slow"])
