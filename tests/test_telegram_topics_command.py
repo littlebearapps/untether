@@ -1171,6 +1171,37 @@ async def test_1588_topic_command_needs_admin(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("command", ["ctx", "topic"])
+async def test_1949_a_binding_that_is_not_saved_is_not_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    transport = FakeTransport()
+    runtime, _ = _runtime(tmp_path)
+    cfg = replace(_topic_cfg(transport), runtime=runtime)
+    _member_cfg(cfg, "creator")
+    path = tmp_path / "topics.json"
+    path.write_text("{}")
+    store = TopicStateStore(path)
+
+    def unreadable(_path: Path) -> bytes:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    handle = _handle_ctx_command if command == "ctx" else _handle_topic_command
+    thread = {"thread_id": 5, "is_forum": True, "is_topic_message": True}
+    await handle(
+        cfg,
+        _msg("/x", chat_id=_GROUP, chat_type="supergroup", **thread),
+        args_text="set alpha @feat" if command == "ctx" else "alpha @feat",
+        store=store,
+        resolved_scope="all",
+        scope_chat_ids=frozenset({_GROUP}),
+    )
+    (call,) = transport.send_calls
+    assert "couldn't be saved" in call["message"].text
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(("status", "binds"), [("member", False), ("creator", True)])
 async def test_1588_directive_topic_binding_helper_needs_admin(
     tmp_path: Path, status: str, binds: bool
