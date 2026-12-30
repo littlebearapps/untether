@@ -8333,9 +8333,12 @@ def _plan_file_write_done(
 
 def _read_plan_file(path_str: str) -> str | None:
     """Read the plan file, bounded and only if it still resolves to a plan
-    file (no symlink escape). ``None`` on any problem."""
+    file (no symlink escape; the config folder itself may be a link, #1913).
+    ``None`` on any problem."""
     try:
-        path = Path(path_str).resolve(strict=True)
+        path = Path(path_str)
+        if not _is_plan_file_path(path) or path.is_symlink():
+            path = path.resolve(strict=True)
         if not _is_plan_file_path(path) or not path.is_file():
             return None
         if path.stat().st_size > _PLAN_FILE_MAX_BYTES:

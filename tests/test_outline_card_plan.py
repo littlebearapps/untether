@@ -1323,6 +1323,34 @@ async def test_1913_an_older_plan_the_card_has_to_take_from_the_request(
     assert _verdict(stdin) == ("allow" if same else "deny")
 
 
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+async def test_1913_a_formatter_in_a_linked_config_folder(
+    tmp_path: Path, tool: str
+) -> None:
+    """Every Approve was refused, as the card went on showing the first text."""
+    real = tmp_path / "dotfiles" / "claude" / "plans"
+    real.mkdir(parents=True)
+    (tmp_path / ".claude").symlink_to(real.parent)
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    state, stdin = _epm._live_session()
+    _written(state, path, _plan("this"))
+    if tool == "Edit":
+        _write(state, "e1", path, None, tool="Edit")
+        path.write_text(_plan("more"))
+        edit = _edit(_plan("this"), _plan("this"), _plan("more"))
+        _result(state, "e1", ok=True, edit=edit)
+        _exit(state, "r1", _plan("this"), path)
+    else:
+        path.write_text(_plan("formatted"))
+        _exit(state, "r1", _plan("this"), path)
+        assert _sent_back(state, "r1")
+        state.auto_deny_queue.clear()
+        card = _exit(state, "r1", _plan("formatted"), path)
+        assert _shown(card) == _plan("formatted")
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"
+
+
 async def test_1913_pause_and_outline_with_a_linked_config_folder(
     tmp_path: Path,
 ) -> None:
