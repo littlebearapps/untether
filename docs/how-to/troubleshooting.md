@@ -822,6 +822,10 @@ Untether couldn't read one of its state files (damaged, or written by a newer ve
 
 Messages that arrive within about a second of each other are merged into one prompt. If a `/cancel`, `/new` or `/continue` lands in that window, the waiting messages are dropped rather than run in the wrong session, and Untether says so ([#807](https://github.com/littlebearapps/untether/issues/807)). Send them again if you still need them. See [Chat sessions → Sending several messages quickly](chat-sessions.md#sending-several-messages-quickly).
 
+## "/continue wasn't started: the message you sent just before it didn't change this topic's project"
+
+You sent a `/<project>` in a forum topic and `/continue` right behind it, but the topic couldn't be switched. The reply to your first message says why: only group admins can change a topic's project, or the message named two projects, for example. Nothing was run in the old project ([#1949](https://github.com/littlebearapps/untether/issues/1949)). Send `/continue` again to go on in the topic's current project, or `/continue /<project> …` to run in the other one without switching the topic.
+
 ## Claude Code plugin interference
 
 **Symptoms:** Agent completes successfully but the response is about "hooks", "context docs", or "false positive" instead of the content you actually asked for. The run shows `done` with a short answer that doesn't match your request.
