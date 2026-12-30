@@ -133,9 +133,8 @@ _RECONNECTING_RE = re.compile(
     re.IGNORECASE,
 )
 # Flags Untether manages, rejected in ``extra_args`` (#407). NB the name is
-# historical: ``--ask-for-approval`` is top-level only — ``codex exec`` never
-# reads it and forces approval=never itself (#830), so Untether no longer
-# passes it at all. #209's `find_blocked_codex_args` rejects every spelling
+# historical: ``--ask-for-approval`` is top-level only and ``codex exec`` never
+# reads it (#830), so Untether no longer passes it at all. #209's `find_blocked_codex_args` rejects every spelling
 # (`-a`, `-aVALUE`, `--ask-for-approval=…`).
 _EXEC_ONLY_FLAGS = {
     "--ask-for-approval",
@@ -153,14 +152,17 @@ _EXEC_ONLY_PREFIXES = (
 )
 
 
-# #830: Codex ``safe`` approval policy. `codex exec` hard-codes
-# approval=never and ignores the root ``-a`` (and codex-cli 0.149.0 removed
-# ``untrusted`` outright), so the only lever exec enforces is the sandbox.
+# #830: Codex ``safe`` approval policy. `codex exec` ignores the root ``-a``
+# (and codex-cli 0.149.0 removed ``untrusted`` outright).
 CODEX_SAFE_PERMISSION_MODE = "safe"
 # Exec-level (after ``exec``, before ``resume``) so it outranks any root-level
 # --sandbox / --yolo / --approve-for-me in extra_args (upstream
 # shared_options.rs inherit_exec_root_options) and config.toml sandbox_mode.
-_CODEX_SAFE_SANDBOX = "read-only"
+# The policy goes with it: exec stopped forcing ``never`` in 0.174.0, and a
+# session keeps the approval policy and reviewer it was started with (since
+# 0.180.0 Codex's own reviewer in a writable one), which may grant a command
+# that asks to leave the sandbox. ``-c`` here outranks extra_args and profiles.
+_CODEX_READ_ONLY_ARGS = ("--sandbox", "read-only", "-c", 'approval_policy="never"')
 # Values that mean "full auto" (no sandbox flag). `/config` maps its Full auto
 # button to "auto" (stored as None); engine_overrides documents it too.
 _CODEX_FULL_AUTO_MODES = frozenset({"auto"})
@@ -1343,8 +1345,8 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         web_search = run_options.web_search if run_options is not None else None
         if web_search is not None:
             args.extend(["-c", f'web_search="{"live" if web_search else "disabled"}"'])
-        # No --ask-for-approval: `codex exec` never reads the root -a and forces
-        # approval=never itself; `untrusted` is rejected from 0.149.0 (#830).
+        # No --ask-for-approval: `codex exec` never reads the root -a, and
+        # `untrusted` is rejected from 0.149.0 (#830).
         args.extend(
             [
                 "exec",
@@ -1362,7 +1364,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if mode == CODEX_SAFE_PERMISSION_MODE or (check and check[1]):
             # Must sit before `resume`: `codex exec resume` has no --sandbox.
             # #1866: also for a session moved to a folder Codex doesn't trust.
-            args.extend(["--sandbox", _CODEX_SAFE_SANDBOX])
+            args.extend(_CODEX_READ_ONLY_ARGS)
         if mode is not None and _is_unknown_permission_mode(mode):
             _warn_unknown_permission_mode(mode)
         if resume:
