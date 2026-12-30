@@ -655,6 +655,13 @@ def _result(
     return _epm._feed(state, event | {"tool_use_result": edit})
 
 
+def _written(state: Any, path: Path, text: str) -> None:
+    """Claude wrote the plan earlier in this session."""
+    _write(state, "w0", path, text)
+    path.write_text(text)
+    _result(state, "w0", ok=True)
+
+
 def _edit(before: str, old: str, new: str, *, every: bool = False) -> dict[str, Any]:
     names = ("originalFile", "oldString", "newString", "replaceAll")
     return dict(zip(names, (before, old, new, every), strict=True))
@@ -1104,7 +1111,7 @@ async def test_1913_claudes_own_write_sends_no_ordinary_card_back(
 ) -> None:
     """In one message with ExitPlanMode, its result (None: not yet) after the card."""
     state, stdin = _epm._live_session()
-    plan_file.write_text(_plan("old"))
+    _written(state, plan_file, _plan("old"))
     body = _plan("new") if tool == "Write" else None
     _write(state, "w1", plan_file, body, tool=tool)
     if ok is None:
@@ -1144,7 +1151,7 @@ async def test_1913_a_plan_changed_before_the_card_is_sent_back(
     the changed one: the next card shows it."""
     state, stdin = _epm._live_session()
     if tool == "Edit":
-        plan_file.write_text(_plan("old"))
+        _written(state, plan_file, _plan("old"))
     _write(
         state, "w1", plan_file, _plan("this") if tool == "Write" else None, tool=tool
     )
@@ -1251,6 +1258,32 @@ async def test_1913_claudes_own_plan_is_no_change_even_if_it_cannot_be_shown(
     assert not state.auto_deny_queue
     await _tap("approve", "r1")
     assert _verdict(stdin) == "allow"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_1913_a_plan_from_before_this_process_is_shown_in_full(
+    plan_file: Path, edited: bool
+) -> None:
+    """Live: changed while the session was closed, and approved unseen. Nothing
+    here knows what Claude wrote then, so the first card has the whole plan."""
+    state, stdin = _epm._live_session()
+    plan_file.write_text(_plan("changed"))
+    if edited:
+        _write(state, "e1", plan_file, None, tool="Edit")
+        edit = _edit(_plan("changed"), _plan("changed"), _plan("more"))
+        plan_file.write_text(_plan("more"))
+        _result(state, "e1", ok=True, edit=edit)
+    now = plan_file.read_text()
+    assert _shown(_exit(state, "r1", now, plan_file)) == now
+    assert not state.auto_deny_queue  # no detour through Claude
+    await _tap("deny", "r1")
+    # Seen now, so the next one is an ordinary card, and still guarded.
+    assert not [e for e in _exit(state, "r2", now, plan_file) if _is_hold(e)]
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "allow" and state.last_exitplanmode_plan == now
+    plan_file.write_text(_plan("other"))
+    _exit(state, "r3", now, plan_file)
+    assert _sent_back(state, "r3")
 
 
 async def test_1913_no_false_alarm_after_edits(plan_file: Path) -> None:
@@ -1414,14 +1447,13 @@ async def test_1913_only_what_the_outline_card_showed_counts_as_seen(
 
 async def test_1913_a_failed_edit_hides_no_change(plan_file: Path) -> None:
     """Something else changed the file while Claude's edit was on its way."""
-    state, stdin = _epm._live_session()
-    plan_file.write_text(_plan("this"))
+    state, _ = _epm._live_session()
+    _written(state, plan_file, _plan("this"))
     _write(state, "w1", plan_file, None, tool="Edit")
     _exit(state, "r1", _plan("this"), plan_file)
     plan_file.write_text(_plan("changed"))
     _result(state, "w1", ok=False)
-    await _tap("approve", "r1")
-    assert _verdict(stdin) == "deny" and state.last_exitplanmode_plan is None
+    assert _sent_back(state, "r1")
 
 
 async def test_1913_a_sub_agents_plan_is_not_the_parents_file(plan_file: Path) -> None:
@@ -1449,7 +1481,7 @@ async def test_1913_a_sub_agents_plan_is_not_the_parents_file(plan_file: Path) -
 async def test_1913_another_files_write_hides_no_change(plan_file: Path) -> None:
     state, stdin = _epm._live_session()
     other = plan_file.with_name("other.md")
-    plan_file.write_text(_plan("this"))
+    _written(state, plan_file, _plan("this"))
     _write(state, "w1", other, _plan("other"))
     _exit(state, "r1", _plan("this"), plan_file)
     plan_file.write_text(_plan("changed"))

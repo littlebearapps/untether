@@ -172,7 +172,7 @@ Only a plan you actually approved gets that header. That means you tapped Approv
 
 Claude Code keeps the plan in a plan file and also sends a copy with its plan request. When it writes the file and asks for approval in the same step, that copy can still hold the *previous* plan. Untether takes the plan from the file instead, so the plan under the header is the one you approved. If Claude Code doesn't use a plan file and the copy matches a plan you denied, Untether leaves the plan out rather than label the denied text as approved ([#793](https://github.com/littlebearapps/untether/issues/793)).
 
-If something other than Claude changes the plan file (you, a sync tool, or a hook that formats files), Approve doesn't carry the change out unseen: the plan goes back to Claude, and the next card shows the whole plan as it is now. That applies from the moment Claude has written the plan, not only while a card waits. If a formatter hook changes every plan, you see that longer card each time Claude writes one ([#1913](https://github.com/littlebearapps/untether/issues/1913)).
+If something other than Claude changes the plan file (you, a sync tool, or a hook that formats files), Approve doesn't carry the change out unseen: the plan goes back to Claude, and the next card shows the whole plan as it is now. That applies from the moment Claude has written the plan, not only while a card waits. After a session was closed, the first card for an older plan shows it in full as well. If a formatter hook changes every plan, you see that longer card each time Claude writes one ([#1913](https://github.com/littlebearapps/untether/issues/1913)).
 
 ## Per-cron override (scheduled runs) {#cron-override}
 

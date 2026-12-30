@@ -8231,6 +8231,17 @@ def _plan_is_claudes(state: ClaudeStreamState, request_id: str) -> bool:
         return False
 
 
+def _plan_from_before(state: ClaudeStreamState, request_id: str) -> bool:
+    """#1913: a plan that no full write in this process accounts for. What the
+    file held when the last process ended isn't known."""
+    path, _ = state.plan_bases.get(request_id, (None, None))
+    if path is None or path in state.plan_written:
+        return False
+    if any(file == path and text for file, text, _ in state.plan_writes.values()):
+        return False  # one without a result yet
+    return bool((_read_plan_file(path) or "").strip())
+
+
 def _plan_file_write_done(
     state: ClaudeStreamState,
     factory: EventFactory,
@@ -8251,9 +8262,10 @@ def _plan_file_write_done(
                 break
             if state.plan_writes[older][0] == path:
                 del state.plan_writes[older]
-        state.plan_written[path] = (
-            content if content is not None else _plan_after_edit(state, path, report)
-        )
+        if content is not None:
+            state.plan_written[path] = content
+        elif path in state.plan_written:  # else see ``_plan_from_before``
+            state.plan_written[path] = _plan_after_edit(state, path, report)
         if _read_plan_file(path) is not None:  # from now on the file decides
             content = None
         state.plan_writes[tool_use_id] = path, content, True
@@ -8414,12 +8426,15 @@ def _note_card_plan(
 def _note_plan_seen(state: ClaudeStreamState, request_id: str) -> None:
     """#1913: an outline card shows the file's plan, whoever wrote it."""
     path, _ = state.plan_bases.get(request_id, (None, None))
-    if path in state.plan_written:
-        disk = _read_plan_file(path) or ""
-        # Not while it shows a write that isn't on disk. For a blank file it shows
-        # the request's own plan.
-        if disk == state.outline_plans[request_id] or not disk.strip():
-            state.plan_written[path] = disk
+    if path is None:
+        return
+    disk = _read_plan_file(path) or ""
+    # Not while it shows a write that isn't on disk. For a blank file it shows the
+    # request's own plan.
+    if disk == state.outline_plans[request_id] or (
+        path in state.plan_written and not disk.strip()
+    ):
+        state.plan_written[path] = disk
 
 
 def _waiting_plan(
@@ -10795,6 +10810,8 @@ def _translate_claude_event_base(
                             deny=_PLAN_CHANGED_DENY,
                             title=_PLAN_NOT_CLAUDES_TITLE,
                         )
+                    if _plan_from_before(state, request_id):
+                        _OUTLINE_PENDING.add(session_id)  # this very card
                     text_len = state.max_text_len_since_cooldown
 
                     # #659: on plan-file CLIs (≥ ~2.1.2xx) the plan body
