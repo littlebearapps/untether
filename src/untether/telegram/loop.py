@@ -5370,6 +5370,7 @@ async def run_main_loop(
                             chat_id=msg.chat_id,
                             user_msg_id=msg.message_id,
                         )
+                        arrival_order.done(ticket)  # #1948
                         await make_reply(cfg, msg)(
                             text="/continue wasn't started: the message you sent just"
                             " before it didn't change this topic's project. Send"

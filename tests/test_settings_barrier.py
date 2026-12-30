@@ -1565,6 +1565,30 @@ async def test_1949_a_switch_that_is_not_saved(
     assert any("couldn't be saved" in text for text in chat.said)
 
 
+async def test_1949_a_refused_continue_is_nothing_that_waits(tmp_path: Path) -> None:
+    """Its reply can wait long for Telegram; a /cancel sent meanwhile isn't for it."""
+    chat = TopicChat(tmp_path)
+    waiting: list[bool] = []
+    real = chat.transport.send
+
+    async def send(**kwargs: Any) -> Any:
+        if "wasn't started" in kwargs["message"].text:
+            waiting.append(
+                bool(
+                    arrival_order.drop_waiting(
+                        CHAT, thread_filter=None, command="cancel", in_flight=True
+                    )
+                )
+            )
+        return await real(**kwargs)
+
+    chat.transport.send = send  # type: ignore[method-assign]
+    await chat.send(
+        _in_topic("/beta /alpha", 10), _in_topic("/continue go", 11), runs=0
+    )
+    assert waiting == [False]
+
+
 async def test_1949_a_slow_refusal_holds_nobody_else_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
