@@ -36,6 +36,7 @@ from collections import deque
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -66,6 +67,8 @@ class Ticket:
     stoppable: bool = True
     # False: the answer of a button (#1922), whose own card it mustn't hold.
     message: bool = True
+    # #1948: a tap that another one beat, so it's nothing that waits.
+    beaten: bool = False
 
 
 _LINES: dict[Scope, deque[Ticket]] = {}
@@ -148,6 +151,11 @@ class _Answer:
 
 # #1922: the tapped answer that this task is about to queue.
 _ANSWER: ContextVar[_Answer | None] = ContextVar("untether_answer", default=None)
+# #1948: called once the tapped answer this task handles is queued, or won't be
+# sent; in its job's own task, once that runs or won't.
+SETTLED: ContextVar[Callable[[], object] | None] = ContextVar(
+    "untether_settled", default=None
+)
 
 
 def take_answer(
@@ -158,7 +166,27 @@ def take_answer(
     ticket = take((chat_id, thread_id, "answer", card, object()), message=False)
     ticket.started = True
     _ANSWER.set(_Answer(ticket, superseded))
+    SETTLED.set(partial(done, ticket))
     return ticket
+
+
+def answer_settled() -> None:
+    """#1948: what is left to say or edit can wait long for Telegram's send
+    limit, and a ``/cancel`` sent meanwhile isn't for this answer."""
+    if (settled := SETTLED.get()) is not None:
+        settled()
+
+
+def answer_beaten() -> None:
+    """Its toast says why it isn't the answer. A stop still reaches it, in case
+    the other tap gives the card up, but it has nothing to say about that."""
+    if (answer := _ANSWER.get()) is not None:
+        answer.ticket.beaten = True
+
+
+def answer_is_beaten() -> bool:
+    answer = _ANSWER.get()
+    return answer is not None and answer.ticket.beaten
 
 
 def answer_dropped() -> str | None:
@@ -189,7 +217,7 @@ def drop_answer(chat_id: int, card: int) -> bool:
     ]
     for ticket in waiting:
         ticket.dropped_by = "cancel"
-    return bool(waiting)
+    return not all(ticket.beaten for ticket in waiting)
 
 
 def answer_dropped_notice(command: str) -> str:
@@ -261,7 +289,7 @@ def drop_waiting(
                 and ticket.dropped_by is None
             ):
                 ticket.dropped_by = command
-                dropped += 1
+                dropped += not ticket.beaten
     if dropped:
         logger.info(
             "prompt.dropped_in_line",

@@ -299,6 +299,8 @@ async def handle_cancel(
             )
             # #1922: so is an answer in the queue, whose card has no cancel button.
             answers = False
+            if scheduler is not None:
+                scheduler.drop_unwritten_answers(chat_id, thread_filter=tf)
             for queued_job in (
                 scheduler.queued_for_chat(chat_id, thread_filter=tf)
                 if scheduler is not None
@@ -353,6 +355,8 @@ async def handle_cancel(
                 progress_message_ids=[ref.message_id for ref, _t in claimed],
             )
             matches = []
+        if scheduler is not None and len(matches) < 2:
+            scheduler.drop_unwritten_answers(chat_id, thread_filter=tf)
         if len(matches) == 1:
             ref, task = matches[0]
             if not _claim_cancel(chat_id, ref.message_id):

@@ -4004,26 +4004,39 @@ async def run_main_loop(
             async def start_thread_job(job: ThreadJob) -> None:
                 from ..utils.antigravity_plan import run_starting
 
+                begun: bool | None = None
+
+                def dropped() -> bool:  # #1948
+                    nonlocal begun
+                    if begun is None:
+                        begun = scheduler.begin(job)
+                    return not begun
+
+                arrival_order.SETTLED.set(dropped)
                 with run_starting(
                     job.resume_token,
                     cast(int, job.chat_id),
                     cast(int | None, job.thread_id),
                 ):
-                    await run_job(
-                        cast(int, job.chat_id),
-                        cast(int, job.user_msg_id),
-                        job.text,
-                        job.resume_token,
-                        job.context,
-                        cast(int | None, job.thread_id),
-                        job.session_key,
-                        None,
-                        scheduler.note_thread_known,
-                        None,
-                        job.progress_ref,
-                        superseded=job.superseded,
-                        save_topic=job.save_topic,
-                    )
+                    try:
+                        await run_job(
+                            cast(int, job.chat_id),
+                            cast(int, job.user_msg_id),
+                            job.text,
+                            job.resume_token,
+                            job.context,
+                            cast(int | None, job.thread_id),
+                            job.session_key,
+                            None,
+                            scheduler.note_thread_known,
+                            None,
+                            job.progress_ref,
+                            superseded=job.superseded,
+                            save_topic=job.save_topic,
+                            stopped=dropped,
+                        )
+                    finally:
+                        dropped()  # it never began
 
             from ..live_followup import close_outdated_session, inject_live_followup
 
@@ -4633,6 +4646,7 @@ async def run_main_loop(
                     chat_session_key=chat_session_key,
                     reply_id=reply_id,
                     followup_override=followup_override,
+                    handled=partial(arrival_order.done, ticket),
                 ):
                     arrival_mode.started(chat_id, user_msg_id)
                     return
@@ -4897,6 +4911,7 @@ async def run_main_loop(
                 chat_session_key: tuple[int, int | None] | None,
                 reply_id: int | None,
                 followup_override: str | None,
+                handled: Callable[[], None],
             ) -> bool:
                 """#775: steer a plain-text/voice prompt into the chat's live
                 Claude session when the follow-up mode says so. The target is
@@ -4981,6 +4996,7 @@ async def run_main_loop(
                     sender_id=msg.sender_id,
                     may_answer=may_answer,
                     project=resolved.context.project if resolved.context else None,
+                    handled=handled,
                 )
 
             async def run_prompt_from_upload(
@@ -5077,7 +5093,13 @@ async def run_main_loop(
                 ticket: arrival_order.Ticket,
             ) -> None:
                 msg = pending.msg
-                reply = make_reply(cfg, msg)
+
+                async def reply(*, text: str) -> None:
+                    """It won't run. #1948: /cancel isn't for it any more, however
+                    long this waits for Telegram's send limit."""
+                    arrival_order.done(ticket)
+                    await make_reply(cfg, msg)(text=text)
+
                 if pending.settings_pending:
                     if await settings_late(msg, ticket):
                         return
@@ -5213,6 +5235,7 @@ async def run_main_loop(
                             chat_id=ctx.chat_id,
                         )
                     except DirectiveError as exc:
+                        arrival_order.done(ticket)  # #1948
                         await make_reply(cfg, msg)(
                             text=error_reply(exc, DIRECTIVE_NEXT_STEP)
                         )
@@ -5402,6 +5425,7 @@ async def run_main_loop(
                 landed = await settings_barrier.wait_before(msg.chat_id, msg.message_id)
                 if landed or ticket.dropped_by is not None:
                     return False
+                arrival_order.done(ticket)  # #1948: before a reply that can wait
                 await make_reply(cfg, msg)(text=settings_barrier.NOT_HANDLED)
                 return True
 

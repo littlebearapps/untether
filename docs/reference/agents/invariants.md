@@ -34,6 +34,9 @@ This is enforced both by scheduling and by per-resume-token runner locks.
   `telegram/arrival_order.py` before its first await, and a default steer never overtakes an earlier
   follow-up that is still queued (`ThreadScheduler.has_unstarted`). `/new`, and `/cancel` while the first
   run is starting, drop prompts still waiting their turn ([#1164](https://github.com/littlebearapps/untether/issues/1164)).
+  Give the ticket up (`arrival_order.done`) once the message is queued, steered in or refused, before any reply or
+  edit about it: a `/cancel` takes a held ticket for a message that still waits and leaves the rest to it
+  ([#1948](https://github.com/littlebearapps/untether/issues/1948)).
 - After `/new`, nothing sent before it runs on, or saves back, the old session: `ThreadScheduler.drop_for_new`
   empties the queue, and `reset_guard` stops whatever was on its way in or out of it
   ([#1717](https://github.com/littlebearapps/untether/issues/1717)).

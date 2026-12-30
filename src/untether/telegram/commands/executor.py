@@ -216,6 +216,7 @@ async def _send_runner_unavailable(
         status="error",
         answer=error_reply(reason, ENGINE_UNAVAILABLE_NEXT_STEP),
     )
+    arrival_order.answer_settled()
     reply_to = MessageRef(channel_id=chat_id, message_id=user_msg_id)
     await exec_cfg.transport.send(
         channel_id=chat_id,
@@ -354,6 +355,7 @@ async def _run_engine(
                     user_msg_id=user_msg_id,
                     thread_id=thread_id,
                 )
+            arrival_order.answer_settled()
             await refuse_run(
                 exec_cfg.transport,
                 chat_id=chat_id,

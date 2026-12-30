@@ -312,6 +312,8 @@ class AntigravityPlanCommand:
                 command = arrival_order.answer_dropped()  # #1922
                 if command or antigravity_plan.answer_overtaken(plan):
                     antigravity_plan.release(owner)
+                    if command and arrival_order.answer_is_beaten():
+                        return None  # #1948: the other tap says it
                     for card in antigravity_plan.retire([request_id], "closed"):
                         await self._edit_text(ctx, card_ref, card["text"])
                     text = (

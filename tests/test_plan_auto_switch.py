@@ -939,7 +939,9 @@ async def test_1889_cancelling_the_queued_card_withdraws_the_plan(
         return job
 
     scheduler: Any = SimpleNamespace(
-        cancel_queued=cancel_queued, queued_for_chat=lambda *_a, **_k: [job]
+        cancel_queued=cancel_queued,
+        queued_for_chat=lambda *_a, **_k: [job],
+        drop_unwritten_answers=lambda *_a, **_k: None,
     )
     transport = FakeTransport()
     msg = replace(_msg("/cancel", 12), reply_to_message_id=5 if reply else None)

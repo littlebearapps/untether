@@ -316,14 +316,39 @@ class ThreadScheduler:
     async def cancel_queued(
         self, chat_id: ChannelId, progress_msg_id: MessageId
     ) -> ThreadJob | None:
-        async with self._lock:
-            return self._drop_listed((chat_id, progress_msg_id))
+        key = (chat_id, progress_msg_id)
+        # #1948: at once, or the job could begin during the wait for the lock.
+        if (job := self._drop_listed(key)) is not None:
+            return job
+        async with self._lock:  # one just being queued
+            return self._drop_listed(key)
 
     def drop_if_unwritten(self, chat_id: ChannelId, progress_msg_id: MessageId) -> None:
         """#1867: the job being written is cancelled with its session; if the
         write fails, it isn't put back to run."""
         if (token := self._injecting.get((chat_id, progress_msg_id))) is not None:
             token.cancelled = True
+
+    def drop_unwritten_answers(
+        self, chat_id: ChannelId, *, thread_filter: ThreadFilter | None
+    ) -> None:
+        """#1948: the same for tapped answers being written to their session,
+        for a ``/cancel`` that isn't a reply to one."""
+        for job in self.queued_for_chat(chat_id, thread_filter=thread_filter):
+            assert job.listed_as is not None
+            token = self._injecting.get((chat_id, job.listed_as.message_id))
+            if job.answers is not None and token is not None and token.claimed:
+                token.cancelled = True
+
+    def begin(self, job: ThreadJob) -> bool:
+        """#1948: a tapped answer has no card for its run, so it stays listed for
+        /cancel and /new until that run is a running task: called in the same
+        step. False: dropped before, and said."""
+        if job.answers is None or job.listed_as is None:
+            return True
+        key = (job.chat_id, job.listed_as.message_id)
+        self._held.discard(key)
+        return self._queued_by_progress.pop(key, None) is not None
 
     def _drop_listed(
         self, progress_key: tuple[ChannelId, MessageId]
@@ -543,9 +568,11 @@ class ThreadScheduler:
                 if hold is not None and not superseded():
                     hold.acknowledge()
                 if job.listed_as is not None:
-                    self._queued_by_progress.pop(
-                        (job.chat_id, job.listed_as.message_id), None
-                    )
+                    listed = (job.chat_id, job.listed_as.message_id)
+                    if job.answers is not None:
+                        self._held.add(listed)  # until ``begin``
+                    else:
+                        self._queued_by_progress.pop(listed, None)
                 return False
             queue.appendleft(job)
             self._pending_by_thread[key] = queue
