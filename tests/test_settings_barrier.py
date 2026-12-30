@@ -1327,6 +1327,32 @@ async def test_1949_a_branch_is_switched_too(
     assert await chat.bound() == RunContext("beta", "feat/x")
 
 
+@pytest.mark.parametrize("sent", ["/beta", "/beta do this"])
+async def test_1296_planmode_is_for_the_project_sent_just_before_it(
+    tmp_path: Path, sent: str
+) -> None:
+    """A prompt goes on waiting for more text; /planmode doesn't drop it."""
+    chat = TopicChat(tmp_path)
+    beta = ProjectConfig(
+        "beta", tmp_path / "beta", Path(".worktrees"), default_engine="claude"
+    )
+    chat.cfg.runtime._projects.projects["beta"] = beta
+    if sent != "/beta":
+        chat.cfg.forward_coalesce_s = 0.5
+    await chat.send(
+        _in_topic(sent, 10),
+        _in_topic("/planmode on", 11),
+        _in_topic("/continue /alpha go", 12),
+        runs=0 if sent != "/beta" else 1,
+    )
+    prefs = shared_prefs_store(tmp_path / "untether.toml")
+    stored = await prefs.get_engine_override(CHAT, "claude")
+    if sent == "/beta":
+        assert stored is not None and stored.permission_mode == "plan"
+    else:
+        assert stored is None
+
+
 async def test_1949_continue_without_a_prompt(tmp_path: Path) -> None:
     chat = TopicChat(tmp_path)
     await chat.send(_in_topic("/beta", 10), _in_topic("/continue", 11))

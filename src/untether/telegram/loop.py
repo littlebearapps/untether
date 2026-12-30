@@ -5113,10 +5113,11 @@ async def run_main_loop(
                     not alone or _starts_nothing(pending, resolved)
                 )
 
-            def _switch_first(msg: TelegramIncomingMessage) -> None:
+            def _switch_first(msg: TelegramIncomingMessage, command: str) -> None:
                 """#1949: its sender's /<project> on its own that waits for more
                 text in this topic is handled before /continue; what was merged
-                with it or forwarded behind it is dropped, as any prompt there."""
+                with it or forwarded behind it is dropped, as any prompt there.
+                #1296: before /planmode too, which drops nothing."""
                 key = _forward_key(msg)
                 pending = state.pending_prompts.get(key)
                 if pending is None:
@@ -5133,7 +5134,8 @@ async def run_main_loop(
                     return
                 others = len(pending.merged_message_ids) + len(pending.forwards)
                 if not others:
-                    forward_coalescer.flush(key, reason="continue")
+                    forward_coalescer.flush(key, reason=command)
+                if not others or command != "continue":
                     return
                 forward_coalescer.drop(key, reason="continue")
                 tg.start_soon(_dispatch_pending_prompt, switch)
@@ -5758,8 +5760,8 @@ async def run_main_loop(
                     return
                 # #1949: before the first await: its window or the lookup of
                 # who sent it may end meanwhile.
-                if classification.command_id == "continue":
-                    _switch_first(msg)
+                if classification.command_id in ("continue", "planmode"):
+                    _switch_first(msg, classification.command_id)
                 topic_switch = topic_switches.get(forward_key)
                 settings_pending = settings_barrier.pending_before(
                     msg.chat_id, msg.message_id
