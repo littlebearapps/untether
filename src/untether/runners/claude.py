@@ -8162,6 +8162,20 @@ def _note_plan_basis(
     state.plan_bases[request_id] = path, before
 
 
+def _patched(before: str, hunks: Any) -> str | None:
+    """*before* with the CLI's ``structuredPatch``; None if it doesn't fit."""
+    lines, out, at = before.split("\n"), [], 0
+    try:
+        for hunk in hunks:
+            start = hunk["oldStart"] - 1
+            out += lines[at:start]
+            out += [line[1:] for line in hunk["lines"] if line[0] in " +"]
+            at = start + hunk["oldLines"]
+    except (KeyError, TypeError, IndexError):
+        return None
+    return "\n".join(out + lines[at:])
+
+
 def _plan_after_edit(state: ClaudeStreamState, path: str, report: Any) -> str | None:
     """#1913: the plan file as Claude's Edit left it, from what the CLI reports
     (``tool_use_result``, 2.1.358). None if that can't be told, or if something
@@ -8176,7 +8190,12 @@ def _plan_after_edit(state: ClaudeStreamState, path: str, report: Any) -> str | 
         return None
     if not new and not old.endswith("\n") and f"{old}\n" in before:
         old += "\n"  # the CLI takes the emptied line away too
-    after = before.replace(old, new, -1 if report.get("replaceAll") else 1)
+    if any(quote in old for quote in "“”‘’"):
+        # The CLI turns the new text's straight quotes into curly ones, and only
+        # its patch says so.
+        after = _patched(before, report.get("structuredPatch"))
+    else:
+        after = before.replace(old, new, -1 if report.get("replaceAll") else 1)
     # An outline card may have shown the edited file already.
     known = state.plan_written.get(path, before)
     return after if known in (before, after) else None
@@ -8445,9 +8464,14 @@ def _plan_changed_under_card(
     if (body if body and body.strip() else None) != shown:
         return True
     disk = _plan_file_text(state, request_id)
-    if disk is None and path is not None and os.path.lexists(path):
+    if (
+        disk is None
+        and path is not None
         # Too big, or a link out of the plans folder: no card can show it.
-        return not _plan_is_claudes(state, request_id)
+        and os.path.lexists(path)
+        and not _plan_is_claudes(state, request_id)
+    ):
+        return True
     if source == "write":
         # #1913: what Claude wrote, but its write has no result yet. By the time
         # of a tap it's on disk, so the file must say the same.

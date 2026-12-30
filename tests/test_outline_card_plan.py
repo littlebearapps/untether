@@ -1221,6 +1221,19 @@ async def test_1913_a_file_that_cannot_be_shown_is_not_approved(
     assert _verdict(stdin) == "deny" and state.last_exitplanmode_plan is None
 
 
+@pytest.mark.parametrize("outlined", [True, False])
+async def test_1913_an_older_plan_replaced_by_one_no_card_can_show(
+    plan_file: Path, outlined: bool
+) -> None:
+    """The file is from before this process, so there is no write to compare."""
+    state, stdin = await _outlined() if outlined else _epm._live_session()
+    plan_file.write_text(_plan("this"))
+    _exit(state, "r2", _plan("this"), plan_file)
+    plan_file.write_text(_plan("other") + "x" * claude_mod._PLAN_FILE_MAX_BYTES)
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "deny" and state.last_exitplanmode_plan is None
+
+
 @pytest.mark.parametrize("how", ["huge", "linked config folder"])
 async def test_1913_claudes_own_plan_is_no_change_even_if_it_cannot_be_shown(
     tmp_path: Path, how: str
@@ -1259,6 +1272,33 @@ async def test_1913_no_false_alarm_after_edits(plan_file: Path) -> None:
         _result(state, f"e{n}", ok=True, edit=edit)
     _write(state, "e9", plan_file, None, tool="Edit")
     _result(state, "e9", ok=False)
+    _exit(state, "r1", "x", plan_file)
+    assert not state.auto_deny_queue
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"
+
+
+@pytest.mark.parametrize("last_line", ["", "\nend", "\nend\n"])
+async def test_1913_an_edit_the_cli_gives_curly_quotes(
+    plan_file: Path, last_line: str
+) -> None:
+    """As recorded (2.1.358): Claude wrote straight quotes, the file has curly ones.
+    Only the patch in the report says what was written."""
+    state, stdin = _epm._live_session()
+    before = "# Plan\n\none “MANGO”.\ntwo “MANGO”." + last_line
+    after = before.replace("MANGO", "PEACH")
+    end = [" end"] if last_line else []
+    lines = [" # Plan", " ", "-one “MANGO”.", "-two “MANGO”.", "+one “PEACH”."]
+    patch = {"oldStart": 1, "oldLines": 4 + len(end), "newStart": 1, "newLines": 4}
+    patch["lines"] = [*lines, "+two “PEACH”.", *end]
+    if not last_line.endswith("\n"):
+        patch["lines"].append("\\ No newline at end of file")
+    _write(state, "w1", plan_file, before)
+    _result(state, "w1", ok=True)
+    _write(state, "e1", plan_file, None, tool="Edit")
+    plan_file.write_text(after)
+    report = _edit(before, "“MANGO”", '"PEACH"', every=True)
+    _result(state, "e1", ok=True, edit=report | {"structuredPatch": [patch]})
     _exit(state, "r1", "x", plan_file)
     assert not state.auto_deny_queue
     await _tap("approve", "r1")
