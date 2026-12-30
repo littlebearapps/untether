@@ -2482,9 +2482,11 @@ class ClaudeStreamState:
     # read the file. It is the source of truth: ExitPlanMode's ``input.plan``
     # lags it by one write when both are issued in the same message.
     plan_writes: dict[str, tuple[str, str | None, bool]] = field(default_factory=dict)
-    # #1913: per plan file, its text as Claude last left it, or as an outline
-    # card has shown it since. None: can't be told, so it's no longer Claude's.
+    # #1913: per plan file, its text as Claude last left it, or as approved on an
+    # outline card since. None: can't be told, so it's no longer Claude's.
     plan_written: dict[str, str | None] = field(default_factory=dict)
+    # The plan on the newest outline card for that file, approved or not.
+    plan_shown: dict[str, str | None] = field(default_factory=dict)
     # #1860: per ExitPlanMode request, its plan file and the writes before it.
     # The CLI holds a later one until the request is answered, but its call can
     # reach us before the request does: so taken at ExitPlanMode's own call.
@@ -8206,40 +8208,49 @@ def _plan_file_gone(path: str) -> bool:
     return not os.path.lexists(path) and Path(path).parent.is_dir()
 
 
+def _plan_file_holds(path: str, text: str | None) -> bool:
+    """Is this what the CLI would carry out? Not ``_read_plan_file``: a huge file,
+    or a link out of the plans folder, is no text to show, but it counts."""
+    if text is None:
+        return False
+    if not os.path.lexists(path):
+        return text == "" or not Path(path).parent.is_dir()
+    try:
+        if not Path(path).is_file():
+            return False
+        with open(path, encoding="utf-8", errors="replace") as file:
+            return file.read(len(text) + 1) == text
+    except OSError:
+        return False
+
+
 def _plan_is_claudes(state: ClaudeStreamState, request_id: str) -> bool:
-    """#1913: does the plan file hold what Claude wrote (or an outline card has
-    shown)? An ordinary card doesn't show the plan, so its Approve can't stand
-    for a change by something else. True when there is nothing to compare: no
-    write in this process, or one without a result yet."""
+    """#1913: does the plan file hold what Claude wrote (or the person approved on
+    an outline card)? An ordinary card doesn't show the plan, so its Approve can't
+    stand for a change by something else. True when there is nothing to compare:
+    no write in this process, or one without a result yet."""
     path, before = state.plan_bases.get(request_id, (None, frozenset()))
     if path not in state.plan_written or any(
         file == path and not done and use_id in before
         for use_id, (file, _, done) in state.plan_writes.items()
     ):
         return True
-    written = state.plan_written[path]
-    if not os.path.lexists(path):
-        return written == "" or not Path(path).parent.is_dir()
-    try:
-        # Not ``_read_plan_file``: a huge file, or a link out of the plans folder,
-        # is no text to show, but what the CLI would carry out. Only compared here.
-        if written is None or not Path(path).is_file():
-            return False
-        with open(path, encoding="utf-8", errors="replace") as file:
-            return file.read(len(written) + 1) == written
-    except OSError:
-        return False
+    return _plan_file_holds(path, state.plan_written[path])
 
 
 def _plan_from_before(state: ClaudeStreamState, request_id: str) -> bool:
     """#1913: a plan that no full write in this process accounts for. What the
     file held when the last process ended isn't known."""
-    path, _ = state.plan_bases.get(request_id, (None, None))
-    if path is None or path in state.plan_written:
+    path, before = state.plan_bases.get(request_id, (None, frozenset()))
+    if path is None or path in state.plan_written or not os.path.lexists(path):
         return False
-    if any(file == path and text for file, text, _ in state.plan_writes.values()):
+    if any(
+        file == path and text and use_id in before
+        for use_id, (file, text, _) in state.plan_writes.items()
+    ):
         return False  # one without a result yet
-    return bool((_read_plan_file(path) or "").strip())
+    text = _read_plan_file(path)
+    return text is None or bool(text.strip())
 
 
 def _plan_file_write_done(
@@ -8295,7 +8306,6 @@ def _plan_file_write_done(
         ):
             if (_plan_file_text(state, rid) or "").strip():
                 state.outline_with_file.add(rid)
-            _note_plan_seen(state, rid)
             continue
         del state.outline_plans[rid]
         state.pending_control_requests.pop(rid, None)
@@ -8423,18 +8433,17 @@ def _note_card_plan(
         state.outline_with_file.add(request_id)
 
 
-def _note_plan_seen(state: ClaudeStreamState, request_id: str) -> None:
-    """#1913: an outline card shows the file's plan, whoever wrote it."""
+def _note_plan_approved(state: ClaudeStreamState, request_id: str) -> None:
+    """#1913: an outline card with an Approve shows the whole plan, whoever wrote
+    it: from now on the file may hold that."""
     path, _ = state.plan_bases.get(request_id, (None, None))
-    if path is None:
+    shown = state.outline_plans.get(request_id)
+    if path is None or request_id not in state.outline_shown:
         return
-    disk = _read_plan_file(path) or ""
-    # Not while it shows a write that isn't on disk. For a blank file it shows the
-    # request's own plan.
-    if disk == state.outline_plans[request_id] or (
-        path in state.plan_written and not disk.strip()
-    ):
-        state.plan_written[path] = disk
+    if _plan_file_holds(path, shown):
+        state.plan_written[path] = shown
+    elif path in state.plan_written:  # blank or gone: the request's own plan
+        state.plan_written[path] = _read_plan_file(path) or ""
 
 
 def _waiting_plan(
@@ -8484,7 +8493,7 @@ def _plan_changed_under_card(
         and path is not None
         # Too big, or a link out of the plans folder: no card can show it.
         and os.path.lexists(path)
-        and not _plan_is_claudes(state, request_id)
+        and not _plan_file_holds(path, shown)
     ):
         return True
     if source == "write":
@@ -10793,6 +10802,14 @@ def _translate_claude_event_base(
                 tool_name = getattr(request, "tool_name", "")
                 if tool_name == "ExitPlanMode" and factory.resume:
                     session_id = factory.resume.value
+                    path = state.plan_bases.get(request_id, (None,))[0]
+                    if _plan_from_before(state, request_id) or (
+                        path in state.plan_shown
+                        and not _plan_is_claudes(state, request_id)
+                        and _plan_file_holds(path, state.plan_shown[path])
+                    ):
+                        # Shown (again) in full on this very card.
+                        _OUTLINE_PENDING.add(session_id)
                     if session_id not in _OUTLINE_PENDING and not _plan_is_claudes(
                         state, request_id
                     ):
@@ -10810,8 +10827,6 @@ def _translate_claude_event_base(
                             deny=_PLAN_CHANGED_DENY,
                             title=_PLAN_NOT_CLAUDES_TITLE,
                         )
-                    if _plan_from_before(state, request_id):
-                        _OUTLINE_PENDING.add(session_id)  # this very card
                     text_len = state.max_text_len_since_cooldown
 
                     # #659: on plan-file CLIs (≥ ~2.1.2xx) the plan body
@@ -10923,7 +10938,8 @@ def _translate_claude_event_base(
                                 outline = f"{outline}\n\n---\n\n{_UNREAD_NOTE}"
                             state.outline_shown[request_id] = outline
                             _note_card_plan(state, request_id, plan)
-                            _note_plan_seen(state, request_id)
+                            if path := state.plan_bases.get(request_id, (None,))[0]:
+                                state.plan_shown[path] = plan
                             outline_detail["outline_full_text"] = outline
                             # #383: say what approving does.
                             if caption := _plan_approve_caption(state):
@@ -11430,6 +11446,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
         if plan_state is not None:
             if approved:
+                _note_plan_approved(plan_state, request_id)
                 _approve_exitplanmode_plan(
                     plan_state, request_id, session_id=plan_session, source="telegram"
                 )

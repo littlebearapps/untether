@@ -1193,11 +1193,17 @@ async def test_1913_a_plan_changed_before_the_card_is_sent_back(
     # Claude asks again: a card with the plan as it is, approved at the first tap.
     now = plan_file.read_text()
     assert _shown(_exit(state, "r2", "x", plan_file)) == now
-    await _tap("discuss" if order == "card, result" else "approve", "r2")
-    if order != "card, result":
-        assert _verdict(stdin) == "allow" and state.last_exitplanmode_plan == now
-    # Seen once, it isn't sent back again.
-    _OUTLINE_PENDING.discard(SID)
+    if order == "card, result":  # talked about, not approved
+        await _tap("discuss", "r2")
+        _OUTLINE_PENDING.discard(SID)
+        # No detour through Claude a second time: the whole plan again.
+        assert _shown(_exit(state, "r2b", "x", plan_file)) == now
+        assert not state.auto_deny_queue
+        await _tap("approve", "r2b")
+    else:
+        await _tap("approve", "r2")
+    assert _verdict(stdin) == "allow" and state.last_exitplanmode_plan == now
+    # Approved in full once, it's a plan like any other.
     assert not [e for e in _exit(state, "r3", now, plan_file) if _is_hold(e)]
     assert not state.auto_deny_queue
     await _tap("approve", "r3")
@@ -1277,13 +1283,62 @@ async def test_1913_a_plan_from_before_this_process_is_shown_in_full(
     assert _shown(_exit(state, "r1", now, plan_file)) == now
     assert not state.auto_deny_queue  # no detour through Claude
     await _tap("deny", "r1")
-    # Seen now, so the next one is an ordinary card, and still guarded.
-    assert not [e for e in _exit(state, "r2", now, plan_file) if _is_hold(e)]
+    assert _shown(_exit(state, "r2", now, plan_file)) == now  # still not approved
     await _tap("approve", "r2")
     assert _verdict(stdin) == "allow" and state.last_exitplanmode_plan == now
+    # Approved in full, so the next one is an ordinary card, and still guarded.
+    assert not [e for e in _exit(state, "r3", now, plan_file) if _is_hold(e)]
     plan_file.write_text(_plan("other"))
-    _exit(state, "r3", now, plan_file)
-    assert _sent_back(state, "r3")
+    await _tap("approve", "r3")
+    assert _verdict(stdin) == "deny"
+
+
+async def test_1913_a_write_behind_the_request_hides_no_older_plan(
+    plan_file: Path,
+) -> None:
+    """The CLI holds that write until the card is answered."""
+    state, _ = _epm._live_session()
+    plan_file.write_text(_plan("older"))
+
+    def behind() -> None:
+        _write(state, "w1", plan_file, _plan("later"))
+
+    card = _exit(state, "r1", _plan("older"), plan_file, between=behind)
+    assert _shown(card) == _plan("older")
+
+
+@pytest.mark.parametrize("same", [True, False])
+async def test_1913_an_older_plan_the_card_has_to_take_from_the_request(
+    tmp_path: Path, same: bool
+) -> None:
+    """Too big to read (or a linked config folder): the card shows the request's
+    copy, and only that may be carried out."""
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    path.parent.mkdir(parents=True)
+    body = _plan("older") * 2000
+    path.write_text(body if same else body.replace("older", "other"))
+    state, stdin = _epm._live_session()
+    assert _shown(_exit(state, "r1", body, path)) == body
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == ("allow" if same else "deny")
+
+
+async def test_1913_pause_and_outline_with_a_linked_config_folder(
+    tmp_path: Path,
+) -> None:
+    """The plan was replaced by "" in the books, and refused for good."""
+    real = tmp_path / "dotfiles" / "claude" / "plans"
+    real.mkdir(parents=True)
+    (tmp_path / ".claude").symlink_to(real.parent)
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    state, stdin = await _outlined()
+    _written(state, path, _plan("this"))
+    assert _shown(_exit(state, "r2", "x", path)) == _plan("this")
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "allow"
+    _exit(state, "r3", "x", path)
+    await _tap("approve", "r3")
+    assert _verdict(stdin) == "allow"
 
 
 async def test_1913_no_false_alarm_after_edits(plan_file: Path) -> None:
