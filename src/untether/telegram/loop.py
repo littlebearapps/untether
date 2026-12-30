@@ -3617,9 +3617,14 @@ async def run_main_loop(
                 modes = [mode_now(chat_id, thread_id, engine)]
                 if message_id is not None:
                     modes += arrival_mode.arrival_modes(chat_id, message_id, engine)
-                if turn is not None and turn.trigger_permission_mode is not None:
-                    modes = [m for m in modes if m not in ("plan", "plan-auto")]
                 runner = _engine_runner(cfg.runtime, engine)
+                if turn is not None and turn.trigger_permission_mode is not None:
+                    modes = [
+                        mode
+                        for mode in modes  # or by ``permission_mode`` in the config
+                        if real_permission_mode(engine, mode, runner)
+                        not in ("plan", "plan-auto")
+                    ]
                 than = turn.permission_mode if turn is not None else None
                 for mode in modes:
                     if stricter_than(engine, mode, than, runner) is not None:
@@ -5810,12 +5815,18 @@ async def run_main_loop(
                             topic_store=state.topic_store,
                         )
 
-                        async def at_settled(*args: Any) -> None:
-                            """#1804: as a prompt, after the settings commands
-                            sent before it. The engine is the last but one."""
-                            dropped, context = await settled_in_line(msg)
-                            if dropped:
-                                return
+                        async def dispatch_settled(*args: Any) -> None:
+                            """After the settings commands sent before it: ``/at``
+                            as a prompt (#1804); a settings command has waited for
+                            them itself (#1296). The engine is the last but one."""
+                            if command_id == "at":
+                                dropped, context = await settled_in_line(msg)
+                                if dropped:
+                                    return
+                            else:
+                                _, context = await resolve_ambient_context(
+                                    chat_id, topic_key
+                                )
                             resolution = await resolve_engine_defaults(
                                 explicit_engine=None,
                                 context=context,
@@ -5850,8 +5861,10 @@ async def run_main_loop(
                         ).start_soon(
                             # #950: /at freezes the engine + context a plain
                             # prompt here would use (topic/chat defaults).
-                            at_settled
-                            if command_id == "at" and settings_pending
+                            dispatch_settled
+                            if settings_pending
+                            and command_id
+                            in {"at", *settings_barrier.SETTINGS_COMMANDS}
                             else partial(
                                 dispatch_command, ambient_context=ambient_context
                             ),

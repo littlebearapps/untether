@@ -857,6 +857,7 @@ async def test_1889_no_approval_outlives_its_run(
         ("codex", "ask-writes"),
         ("codex", "plan"),
         ("antigravity", "plan"),
+        ("antigravity", "plan by config"),
     ],
 )
 async def test_1889_an_approved_plan_past_the_daily_budget(
@@ -868,6 +869,10 @@ async def test_1889_an_approved_plan_past_the_daily_budget(
     plan_mod.note_card_message(plan.request_id, 900)
     note_review_card_ref(plan.request_id, MessageRef(CHAT, 900))
     stood: list[bool] = []
+    if then == "plan by config":
+        monkeypatch.setattr(
+            MockRunner, "default_permission_mode", "plan", raising=False
+        )
 
     async def script(runner: Any, transport: Any) -> AsyncIterator[Any]:
         def notice() -> Any:
@@ -900,7 +905,7 @@ async def test_1889_an_approved_plan_past_the_daily_budget(
 
     runner, transport = await _drive(tmp_path, engine, script)
     assert stood == [True]
-    assert runner.ran == ([PROMPTS[engine]] if then in ("run anyway", "plan") else [])
+    assert runner.ran == ([PROMPTS[engine]] if "plan" in then or "run" in then else [])
     if then in ("safe", "ask-writes"):
         assert "this chat is in a stricter mode now" in str(_texts(transport))
     assert plan_mod.cancel_approved(lambda _: True) == []  # nothing is left

@@ -720,6 +720,7 @@ async def _ctx_then(
     updates: list[TelegramIncomingMessage],
     *,
     coalesce_s: float = 0.0,
+    beta_engine: str | None = None,
 ) -> ProjectRecordingRunner:
     """``/ctx set`` takes 0.4 s to land, as behind other commands."""
     original = ChatPrefsStore.set_context
@@ -733,7 +734,10 @@ async def _ctx_then(
     for alias in ("alpha", "beta"):
         (tmp_path / alias).mkdir()
         projects[alias] = ProjectConfig(
-            alias=alias, path=tmp_path / alias, worktrees_dir=Path(".w")
+            alias=alias,
+            path=tmp_path / alias,
+            worktrees_dir=Path(".w"),
+            default_engine=beta_engine if alias == "beta" else None,
         )
     runner = ProjectRecordingRunner()
     cfg = TelegramBridgeConfig(
@@ -805,6 +809,35 @@ async def test_1804_a_ctx_set_sent_after_the_prompt_does_not_move_it(
         tmp_path, monkeypatch, [_msg("hello", 10), _msg("/ctx set beta", 11)]
     )
     assert runner.ran == [("hello", "alpha")]
+
+
+@pytest.mark.parametrize("first", ["/ctx set beta", "/ctx"])
+async def test_1296_planmode_after_ctx_set_is_for_the_new_projects_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """Sent at once: it waits for the project, and looks up the engine then."""
+    from untether.telegram.commands import planmode
+
+    asked: list[str] = []
+    real = planmode._handle_codex
+
+    async def codex(*args: Any) -> Any:
+        asked.append("codex")
+        return await real(*args)
+
+    monkeypatch.setattr(planmode, "_handle_codex", codex)
+    await _ctx_then(
+        tmp_path,
+        monkeypatch,
+        [_msg(first, 10), _msg("/planmode on", 11), _msg("/alpha hello", 12)],
+        beta_engine="claude",
+    )
+    prefs = shared_prefs_store(tmp_path / "untether.toml")
+    stored = await prefs.get_engine_override(CHAT, "claude")
+    if "set" in first:
+        assert stored is not None and stored.permission_mode == "plan" and not asked
+    else:
+        assert stored is None and asked == ["codex"]
 
 
 @pytest.mark.parametrize("first", ["/ctx set beta", "/ctx"])

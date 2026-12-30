@@ -63,6 +63,7 @@ def _make_ctx(
     # #271: triggers page reads `ctx.default_chat_id`; default to None so
     # crons_for_chat / webhooks_for_chat fall back consistently.
     ctx.default_chat_id = None
+    ctx.default_engine_override = ctx.ambient_context = None
     return ctx
 
 
