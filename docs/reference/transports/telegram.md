@@ -284,6 +284,14 @@ Behaviour:
     longer also answers `nothing running in this chat.` (closing an idle
     session, a pending `/at` run or a loop is still reported;
     [#1084](https://github.com/littlebearapps/untether/issues/1084)).
+  - In a forum topic a waiting `/<project>` (or `@branch`) on its own isn't
+    dropped by `/continue`: it is sent first (`forward.prompt.flushed
+    reason=continue`), and what was merged with it or forwarded behind it is
+    dropped with the usual notice. Another member's stays where it is.
+    `/continue`, and any message after it, waits until the topic is
+    bound, as for `/ctx set` (`prompt.settings_wait`). If its sender's own
+    switch isn't applied, `/continue` isn't started
+    (`continue.topic_not_switched`; [#1949](https://github.com/littlebearapps/untether/issues/1949)).
   - Every other command **flushes** the pending prompt first
     (`forward.prompt.flushed reason=command`). Ordering is best-effort: the
     prompt is dispatched before the command is handled, but its run starts

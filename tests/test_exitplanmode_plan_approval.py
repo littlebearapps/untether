@@ -468,6 +468,19 @@ PLAN_A = "# Plan: create deny-me.txt (rc13-793a)\n"
 PLAN_B = "# Plan: create approve-me.txt (rc13-793b)\n"
 
 
+def _write_result(
+    state: ClaudeStreamState, request_id: str, *, ok: bool = True, report: Any = None
+) -> None:
+    block = {
+        "type": "tool_result",
+        "tool_use_id": f"tu_w_{request_id}",
+        "content": "done",
+        "is_error": not ok,
+    }
+    message = {"role": "user", "content": [block]}
+    _feed(state, {"type": "user", "message": message, "tool_use_result": report})
+
+
 async def test_lagging_input_approved_plan_comes_from_the_plan_file(
     tmp_path: Path,
 ) -> None:
@@ -491,6 +504,7 @@ async def test_lagging_input_approved_plan_comes_from_the_plan_file(
             tool_input={"file_path": plan_file, "content": PLAN_B},
             epm_input=PLAN_A,
         )
+        Path(plan_file).write_text(PLAN_B)  # on disk by the time of a tap
         await _tap("approve", "req-b")
     answer = _final(state)
     assert answer.startswith(LABEL)
@@ -546,6 +560,13 @@ async def test_edited_plan_file_is_read_from_disk(tmp_path: Path) -> None:
             },
             epm_input=PLAN_A,
         )
+        report = {
+            "originalFile": PLAN_B.replace("rc13-793b", "rc13-793a"),
+            "oldString": "rc13-793a",
+            "newString": "rc13-793b",
+            "replaceAll": True,
+        }
+        _write_result(state, "req-e", report=report)
         await _tap("approve", "req-e")
     assert "rc13-793b" in _final(state)
     stale = [e for e in logs if e["event"] == "claude.plan.stale_input"]
@@ -563,6 +584,7 @@ async def test_matching_input_logs_nothing(tmp_path: Path) -> None:
             tool_input={"file_path": plan_file, "content": PLAN_B},
             epm_input=PLAN_B,
         )
+        Path(plan_file).write_text(PLAN_B)
         await _tap("approve", "req-ok")
     assert "rc13-793b" in _final(state)
     assert not [e for e in logs if e["event"] == "claude.plan.stale_input"]
@@ -578,6 +600,7 @@ async def test_unreadable_plan_file_falls_back_to_input(tmp_path: Path) -> None:
         tool_input={"file_path": missing, "old_string": "x", "new_string": "y"},
         epm_input=PLAN_B,
     )
+    _write_result(state, "req-m", ok=False)
     await _tap("approve", "req-m")
     assert "rc13-793b" in _final(state)
 

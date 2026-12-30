@@ -228,9 +228,12 @@ async def _maybe_update_topic_context(
     context: RunContext | None,
     context_source: str,
     ran: bool = True,
+    decided: Callable[[bool], None] | None = None,
 ) -> bool:
     """Bind the topic to a directive's project; False when it wasn't. ``ran``
-    is False for a message that starts nothing (#1810)."""
+    is False for a message that starts nothing (#1810). ``decided`` is
+    told the result before the replies and the rename, which wait for Telegram
+    (#1949)."""
     if (
         topic_store is None
         or topic_key is None
@@ -258,6 +261,8 @@ async def _maybe_update_topic_context(
             sender_id=msg.sender_id,
             reason=decision.reason,
         )
+        if decided is not None:
+            decided(False)
         # Say so, or the next plain prompt quietly goes back to the old project.
         from .commands.reply import make_reply
         from .context import _format_context
@@ -274,7 +279,20 @@ async def _maybe_update_topic_context(
             )
         )
         return False
-    await topic_store.set_context(topic_key[0], topic_key[1], context)
+    try:
+        saved = await topic_store.set_context(topic_key[0], topic_key[1], context)
+    except OSError:  # a full disk, say: it would end the Telegram loop (#1949)
+        logger.warning("topic.bind_failed", chat_id=topic_key[0], exc_info=True)
+        saved = False
+    if decided is not None:
+        decided(saved)
+    if not saved:
+        from .commands.reply import make_reply
+
+        await make_reply(cfg, msg)(
+            text="this topic's project couldn't be saved; try again in a moment."
+        )
+        return False
     await _maybe_rename_topic(
         cfg,
         topic_store,

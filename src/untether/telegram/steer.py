@@ -265,6 +265,7 @@ async def maybe_steer(
     sender_id: int | None = None,
     may_answer: bool = True,
     project: str | None = None,
+    handled: Callable[[], None] = lambda: None,
 ) -> bool:
     """Steer ``prompt_text`` into the chat's live Claude session if the
     resolved follow-up mode says so. Returns True when it was written (the
@@ -283,7 +284,10 @@ async def maybe_steer(
     ``sender_id`` (#1850): a steer that can answer the run's open question is
     refused, and handled (True), when a tap or typed answer of theirs would be.
     ``may_answer`` False (#1868): the message isn't meant for that question, so
-    only an explicit ``/steer`` goes in while it is open."""
+    only an explicit ``/steer`` goes in while it is open.
+
+    ``handled`` (#1948): called once the message is in or refused, before the
+    reply about it, which can wait long for Telegram's send limit."""
     explicit = normalize_followup_mode(override)
     mode = explicit or await resolve_followup_mode(
         chat_id=chat_id,
@@ -403,6 +407,7 @@ async def maybe_steer(
                     cfg, request_id, chat_id=chat_id, sender_id=sender_id
                 ) or mode_refusal(request_id, chat_id=chat_id, message_id=user_msg_id)
                 if refusal is not None:
+                    handled()
                     await _send(
                         cfg,
                         chat_id=chat_id,
@@ -483,6 +488,7 @@ async def maybe_steer(
                     mid_turn=mid_turn,
                     text_len=len(prompt_text),
                 )
+                handled()
                 if mid_turn:
                     # Only a line that joined a running turn was steered. Into
                     # an idle live session it is an ordinary follow-up: its own
@@ -500,6 +506,7 @@ async def maybe_steer(
             if blocked is not None:
                 # Not queued: the turn waits for an answer, not a new prompt.
                 logger.info("steer.skipped", chat_id=chat_id, reason="answer_blocked")
+                handled()
                 await _send(
                     cfg,
                     chat_id=chat_id,

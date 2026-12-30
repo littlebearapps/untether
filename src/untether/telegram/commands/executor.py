@@ -216,6 +216,7 @@ async def _send_runner_unavailable(
         status="error",
         answer=error_reply(reason, ENGINE_UNAVAILABLE_NEXT_STEP),
     )
+    arrival_order.answer_settled()
     reply_to = MessageRef(channel_id=chat_id, message_id=user_msg_id)
     await exec_cfg.transport.send(
         channel_id=chat_id,
@@ -225,9 +226,36 @@ async def _send_runner_unavailable(
 
 
 async def _carry_out_later(
-    rerun: Callable[[], Awaitable[None]], plan_id: str, transport: Transport
+    rerun: Callable[[], Awaitable[None]],
+    plan_id: str,
+    transport: Transport,
+    *,
+    chat_id: int,
+    user_msg_id: int,
+    thread_id: int | None,
 ) -> None:
-    """**Run anyway** on an approved plan: its approval ends with this run."""
+    """**Run anyway** on an approved plan: its approval ends with this run. The tap
+    is a new decision, so the chat's mode counts again, also for a plan that a
+    person approved: not carried out if that is stricter than the run's by now."""
+    plan = antigravity_plan.peek(plan_id, chat_id)
+    if plan is not None and antigravity_plan.approval_stands(plan_id):
+        own = antigravity_plan.approve_context(plan).permission_mode
+        options = EngineRunOptions(permission_mode=own, trigger_permission_mode=own)
+        settled = await settings_barrier.mode_settled(chat_id)
+        if not settled or arrival_mode.stricter_than_turn(
+            chat_id, thread_id, plan.engine, options, None
+        ):
+            from .antigravity_plan import refuse_outdated
+
+            await refuse_outdated(
+                transport,
+                plan_id,
+                chat_id=chat_id,
+                reply_to=user_msg_id,
+                thread_id=thread_id,
+                stricter=True,
+            )
+            return
     unused: list[str] = []
     try:
         await rerun()
@@ -319,8 +347,15 @@ async def _run_engine(
             if context is not None and context.approved_plan:
                 antigravity_plan.keep_for_retry(context.approved_plan)
                 rerun = partial(
-                    _carry_out_later, rerun, context.approved_plan, exec_cfg.transport
+                    _carry_out_later,
+                    rerun,
+                    context.approved_plan,
+                    exec_cfg.transport,
+                    chat_id=chat_id,
+                    user_msg_id=user_msg_id,
+                    thread_id=thread_id,
                 )
+            arrival_order.answer_settled()
             await refuse_run(
                 exec_cfg.transport,
                 chat_id=chat_id,

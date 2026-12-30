@@ -11,9 +11,13 @@ from pathlib import Path
 
 import pytest
 
+from tests.telegram_fakes import _make_router
+from untether.config import ProjectConfig, ProjectsConfig
+from untether.runners.mock import MockRunner
 from untether.telegram.commands._resolve_engine import resolve_effective_engine
 from untether.telegram.commands.planmode import PlanModeCommand
 from untether.telegram.commands.usage import UsageCommand
+from untether.transport_runtime import TransportRuntime
 
 
 @dataclass
@@ -64,6 +68,12 @@ class FakeTransportRuntime:
     def project_default_engine(self, context: FakeRunContext | None) -> str | None:
         return self._project_engine
 
+    def resolve_message(self, *, ambient_context=None, **_: object):
+        from types import SimpleNamespace
+
+        context = ambient_context or self.default_context_for_chat(None)
+        return SimpleNamespace(context=context)
+
 
 @dataclass
 class FakeCommandContext:
@@ -78,6 +88,8 @@ class FakeCommandContext:
     plugin_config: dict = None  # type: ignore[assignment]
     runtime: FakeTransportRuntime | None = None
     executor: object = None
+    default_engine_override: str | None = None
+    ambient_context: FakeRunContext | None = None
 
     def __post_init__(self):
         if self.message is None:
@@ -109,6 +121,46 @@ class TestResolveEffectiveEngine:
         )
         result = await resolve_effective_engine(ctx)  # type: ignore[arg-type]
         assert result == "codex"
+
+    @pytest.mark.anyio
+    async def test_1296_the_topics_own_engine_and_context_come_first(
+        self, tmp_path: Path
+    ):
+        """``/agent set`` in a topic, and ``/ctx set`` in a topic or a chat, decide
+        what the next prompt runs with; so also what /planmode changes."""
+
+        class Runtime(FakeTransportRuntime):
+            def project_default_engine(self, context):
+                return {"test": "claude", "bound": "codex"}.get(context.project)
+
+        async def engine(**kwargs):
+            ctx = FakeCommandContext(runtime=Runtime(), **kwargs)
+            return await resolve_effective_engine(ctx)  # type: ignore[arg-type]
+
+        bound = FakeRunContext("bound")
+        assert await engine() == "claude"
+        assert await engine(ambient_context=bound) == "codex"
+        assert await engine(ambient_context=FakeRunContext("other")) == "claude"
+        assert await engine(default_engine_override="pi", ambient_context=bound) == "pi"
+
+        # A chat of no project runs in ``default_project``, and so on its engine.
+        ctx = FakeCommandContext(config_path=tmp_path / "untether.toml")
+        project = ProjectConfig("p", tmp_path, Path(".w"), default_engine="codex")
+        ctx.runtime = TransportRuntime(  # type: ignore[assignment]
+            router=_make_router(MockRunner(engine="claude")),
+            projects=ProjectsConfig({"p": project}, "p"),
+        )
+        assert await resolve_effective_engine(ctx) == "codex"  # type: ignore[arg-type]
+        for args, project in (("on", "bound"), ("off", "test")):
+            ctx = FakeCommandContext(
+                runtime=Runtime(),
+                args_text=args,
+                config_path=tmp_path / "untether.toml",
+                default_engine_override="antigravity",
+                ambient_context=FakeRunContext(project),
+            )
+            result = await PlanModeCommand().handle(ctx)  # type: ignore[arg-type]
+            assert result is not None and "--permission-mode" not in result.text
 
 
 # ---------------------------------------------------------------------------

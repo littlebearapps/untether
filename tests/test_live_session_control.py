@@ -270,6 +270,7 @@ async def test_1935_second_cancel_leaves_another_idle_session_alone(
             SimpleNamespace(progress_ref=card, listed_as=card, context=None)
         ],
         cancel_queued=AsyncMock(return_value=object()),
+        drop_unwritten_answers=lambda *_a, **_k: None,
     )
     monkeypatch.setattr(cancel, "_edit_cancelled_message", AsyncMock())
     await cancel.handle_cancel(make_cfg(transport), msg, running, scheduler)  # type: ignore[arg-type]

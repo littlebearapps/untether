@@ -310,7 +310,11 @@ async def _handle_ctx_command(
                 text=f"\N{CROSS MARK} {_usage_ctx_set(chat_project=chat_project)}",
             )
             return
-        await store.set_context(*tkey, context)
+        if not await store.set_context(*tkey, context):
+            await reply(
+                text="this topic's project couldn't be saved; try again in a moment.",
+            )
+            return
         logger.info(
             "ctx.set",
             chat_id=tkey[0],
@@ -641,12 +645,17 @@ async def _handle_topic_command(
     thread_id = created.message_thread_id
     if stale_thread_id is not None:
         await store.delete_thread(msg.chat_id, stale_thread_id)
-    await store.set_context(
+    if not await store.set_context(
         msg.chat_id,
         thread_id,
         context,
         topic_title=title,
-    )
+    ):
+        await reply(
+            text=f"created topic `{title}`, but its project couldn't be saved;"
+            " try /ctx set in it in a moment.",
+        )
+        return
     logger.info(
         "topic.created",
         chat_id=msg.chat_id,

@@ -641,16 +641,30 @@ def _write(
     _epm._feed(state, {"type": "assistant", "message": message | {"content": [use]}})
 
 
-def _result(state: Any, use_id: str, *, ok: bool) -> list[Any]:
+def _result(
+    state: Any, use_id: str, *, ok: bool, edit: dict[str, Any] | None = None
+) -> list[Any]:
+    """``edit``: what the CLI reports about an Edit that went through."""
     block = {
         "type": "tool_result",
         "tool_use_id": use_id,
         "content": "done" if ok else "File has not been read yet.",
         "is_error": not ok,
     }
-    return _epm._feed(
-        state, {"type": "user", "message": {"role": "user", "content": [block]}}
-    )
+    event = {"type": "user", "message": {"role": "user", "content": [block]}}
+    return _epm._feed(state, event | {"tool_use_result": edit})
+
+
+def _written(state: Any, path: Path, text: str) -> None:
+    """Claude wrote the plan earlier in this session."""
+    _write(state, "w0", path, text)
+    path.write_text(text)
+    _result(state, "w0", ok=True)
+
+
+def _edit(before: str, old: str, new: str, *, every: bool = False) -> dict[str, Any]:
+    names = ("originalFile", "oldString", "newString", "replaceAll")
+    return dict(zip(names, (before, old, new, every), strict=True))
 
 
 @pytest.fixture
@@ -1097,19 +1111,22 @@ async def test_1913_claudes_own_write_sends_no_ordinary_card_back(
 ) -> None:
     """In one message with ExitPlanMode, its result (None: not yet) after the card."""
     state, stdin = _epm._live_session()
-    plan_file.write_text(_plan("old"))
+    _written(state, plan_file, _plan("old"))
     body = _plan("new") if tool == "Write" else None
     _write(state, "w1", plan_file, body, tool=tool)
     if ok is None:
         plan_file.write_text(_plan("new"))
     _exit(state, "r1", _plan("old"), plan_file)
     if ok:
-        plan_file.write_text(_plan("new") + "\n<!-- by a formatter hook -->")
+        plan_file.write_text(_plan("new"))
     if ok is not None:
-        _result(state, "w1", ok=ok)
+        edit = _edit(_plan("old"), _plan("old"), _plan("new"))
+        _result(state, "w1", ok=ok, edit=edit)
     assert claude_mod.plan_approval_pending(SID) and not state.auto_deny_queue
     await _tap("approve", "r1")
-    if tool == "Write" and ok is False:  # what it was to write isn't the plan
+    # What a failed Write was to write isn't the plan, and an Edit without a result
+    # could be someone else's change (live the result is there within milliseconds).
+    if (tool, ok) in (("Write", False), ("Edit", None)):
         assert _verdict(stdin) == "deny"
         _exit(state, "r2", _plan("old"), plan_file)
         await _tap("approve", "r2")
@@ -1117,16 +1134,420 @@ async def test_1913_claudes_own_write_sends_no_ordinary_card_back(
     assert state.last_exitplanmode_plan == plan_file.read_text()
 
 
+def _sent_back(state: Any, rid: str) -> bool:
+    """Refused without a tap, and nothing waits on the card any more."""
+    denied = [r for r, message in state.auto_deny_queue if "plan file" in message]
+    return denied == [rid] and not claude_mod.plan_approval_pending(SID)
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+@pytest.mark.parametrize("order", ["result, card", "card, result", "result, change"])
+@pytest.mark.parametrize("how", ["changed", "a line added", "emptied", "deleted"])
+async def test_1913_a_plan_changed_before_the_card_is_sent_back(
+    plan_file: Path, how: str, order: str, tool: str
+) -> None:
+    """A formatter hook, a sync tool or a person, between Claude's write and its
+    request. The ordinary card doesn't show the plan, so Approve can't stand for
+    the changed one: the next card shows it."""
+    state, stdin = _epm._live_session()
+    if tool == "Edit":
+        _written(state, plan_file, _plan("old"))
+    _write(
+        state, "w1", plan_file, _plan("this") if tool == "Write" else None, tool=tool
+    )
+    plan_file.write_text(_plan("this"))
+    edit = _edit(_plan("old"), _plan("old"), _plan("this")) if tool == "Edit" else None
+
+    def change() -> None:
+        if how == "deleted":
+            plan_file.unlink()
+        elif how == "a line added":
+            plan_file.write_text(_plan("this") + "\n<!-- by a formatter hook -->")
+        else:
+            plan_file.write_text(_plan("other") if how == "changed" else "")
+
+    if order == "result, change":
+        _result(state, "w1", ok=True, edit=edit)
+        change()
+        events = _exit(state, "r1", _plan("other"), plan_file)
+    elif order == "result, card":
+        change()
+        _result(state, "w1", ok=True, edit=edit)
+        events = _exit(state, "r1", _plan("other"), plan_file)
+    else:
+        events = _exit(state, "r1", _plan("old"), plan_file)
+        change()
+        assert claude_mod.plan_approval_pending(SID)
+        events = _result(state, "w1", ok=True, edit=edit)
+    assert _sent_back(state, "r1")
+    assert [
+        e
+        for e in events
+        if isinstance(e, ActionEvent) and "sent back" in e.action.title
+    ]
+    assert state.last_exitplanmode_plan is None
+    assert SID not in claude_mod._PLAN_EXIT_APPROVED
+    state.auto_deny_queue.clear()
+    if how in ("emptied", "deleted"):
+        return  # what stands in for a blank file: test_1913_an_emptied_plan_file…
+    # Claude asks again: a card with the plan as it is, approved at the first tap.
+    now = plan_file.read_text()
+    assert _shown(_exit(state, "r2", "x", plan_file)) == now
+    if order == "card, result":  # talked about, not approved
+        await _tap("discuss", "r2")
+        _OUTLINE_PENDING.discard(SID)
+        # No detour through Claude a second time: the whole plan again.
+        assert _shown(_exit(state, "r2b", "x", plan_file)) == now
+        assert not state.auto_deny_queue
+        await _tap("approve", "r2b")
+    else:
+        await _tap("approve", "r2")
+    assert _verdict(stdin) == "allow" and state.last_exitplanmode_plan == now
+    # Approved in full once, it's a plan like any other.
+    assert not [e for e in _exit(state, "r3", now, plan_file) if _is_hold(e)]
+    assert not state.auto_deny_queue
+    await _tap("approve", "r3")
+    assert _verdict(stdin) == "allow" and state.last_exitplanmode_plan == now
+
+
+@pytest.mark.parametrize("how", ["huge", "link out", "link to nothing"])
+async def test_1913_a_file_that_cannot_be_shown_is_not_approved(
+    plan_file: Path, tmp_path: Path, how: str
+) -> None:
+    """The CLI would read it; no card can show it, so none approves it."""
+    state, stdin = _epm._live_session()
+    _write(state, "w1", plan_file, _plan("this"))
+    plan_file.write_text(_plan("this"))
+    _result(state, "w1", ok=True)
+    if how == "huge":
+        plan_file.write_text(_plan("this") + "x" * claude_mod._PLAN_FILE_MAX_BYTES)
+    else:
+        plan_file.unlink()
+        plan_file.symlink_to(tmp_path / "other.txt")
+        if how == "link out":
+            (tmp_path / "other.txt").write_text(_plan("other"))
+    _exit(state, "r1", "x", plan_file)
+    assert _sent_back(state, "r1")
+    state.auto_deny_queue.clear()
+    _hold_of(_exit(state, "r2", "x", plan_file))
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "deny" and state.last_exitplanmode_plan is None
+
+
+@pytest.mark.parametrize("outlined", [True, False])
+async def test_1913_an_older_plan_replaced_by_one_no_card_can_show(
+    plan_file: Path, outlined: bool
+) -> None:
+    """The file is from before this process, so there is no write to compare."""
+    state, stdin = await _outlined() if outlined else _epm._live_session()
+    plan_file.write_text(_plan("this"))
+    _exit(state, "r2", _plan("this"), plan_file)
+    plan_file.write_text(_plan("other") + "x" * claude_mod._PLAN_FILE_MAX_BYTES)
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "deny" and state.last_exitplanmode_plan is None
+
+
+@pytest.mark.parametrize("how", ["huge", "linked config folder"])
+async def test_1913_claudes_own_plan_is_no_change_even_if_it_cannot_be_shown(
+    tmp_path: Path, how: str
+) -> None:
+    real = tmp_path / "dotfiles" / "claude" / "plans"
+    real.mkdir(parents=True)
+    (tmp_path / ".claude").symlink_to(real.parent)
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    body = _plan("this") * (2000 if how == "huge" else 1)
+    state, stdin = _epm._live_session()
+    _write(state, "w1", path, body)
+    path.write_text(body)
+    _result(state, "w1", ok=True)
+    _exit(state, "r1", "x", path)
+    assert not state.auto_deny_queue
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_1913_a_plan_from_before_this_process_is_shown_in_full(
+    plan_file: Path, edited: bool
+) -> None:
+    """Live: changed while the session was closed, and approved unseen. Nothing
+    here knows what Claude wrote then, so the first card has the whole plan."""
+    state, stdin = _epm._live_session()
+    plan_file.write_text(_plan("changed"))
+    if edited:
+        _write(state, "e1", plan_file, None, tool="Edit")
+        edit = _edit(_plan("changed"), _plan("changed"), _plan("more"))
+        plan_file.write_text(_plan("more"))
+        _result(state, "e1", ok=True, edit=edit)
+    now = plan_file.read_text()
+    assert _shown(_exit(state, "r1", now, plan_file)) == now
+    assert not state.auto_deny_queue  # no detour through Claude
+    await _tap("deny", "r1")
+    assert _shown(_exit(state, "r2", now, plan_file)) == now  # still not approved
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "allow" and state.last_exitplanmode_plan == now
+    # Approved in full, so the next one is an ordinary card, and still guarded.
+    assert not [e for e in _exit(state, "r3", now, plan_file) if _is_hold(e)]
+    plan_file.write_text(_plan("other"))
+    await _tap("approve", "r3")
+    assert _verdict(stdin) == "deny"
+
+
+async def test_1913_a_write_behind_the_request_hides_no_older_plan(
+    plan_file: Path,
+) -> None:
+    """The CLI holds that write until the card is answered."""
+    state, _ = _epm._live_session()
+    plan_file.write_text(_plan("older"))
+
+    def behind() -> None:
+        _write(state, "w1", plan_file, _plan("later"))
+
+    card = _exit(state, "r1", _plan("older"), plan_file, between=behind)
+    assert _shown(card) == _plan("older")
+
+
+@pytest.mark.parametrize("same", [True, False])
+async def test_1913_an_older_plan_the_card_has_to_take_from_the_request(
+    tmp_path: Path, same: bool
+) -> None:
+    """Too big to read (or a linked config folder): the card shows the request's
+    copy, and only that may be carried out."""
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    path.parent.mkdir(parents=True)
+    body = _plan("older") * 2000
+    path.write_text(body if same else body.replace("older", "other"))
+    state, stdin = _epm._live_session()
+    assert _shown(_exit(state, "r1", body, path)) == body
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == ("allow" if same else "deny")
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+async def test_1913_a_formatter_in_a_linked_config_folder(
+    tmp_path: Path, tool: str
+) -> None:
+    """Every Approve was refused, as the card went on showing the first text."""
+    real = tmp_path / "dotfiles" / "claude" / "plans"
+    real.mkdir(parents=True)
+    (tmp_path / ".claude").symlink_to(real.parent)
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    state, stdin = _epm._live_session()
+    _written(state, path, _plan("this"))
+    if tool == "Edit":
+        _write(state, "e1", path, None, tool="Edit")
+        path.write_text(_plan("more"))
+        edit = _edit(_plan("this"), _plan("this"), _plan("more"))
+        _result(state, "e1", ok=True, edit=edit)
+        _exit(state, "r1", _plan("this"), path)
+    else:
+        path.write_text(_plan("formatted"))
+        _exit(state, "r1", _plan("this"), path)
+        assert _sent_back(state, "r1")
+        state.auto_deny_queue.clear()
+        card = _exit(state, "r1", _plan("formatted"), path)
+        assert _shown(card) == _plan("formatted")
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"
+
+
+def test_1913_a_linked_plans_folder_is_still_an_escape(tmp_path: Path) -> None:
+    """Only the config folder as a whole may be a link."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "p.md").write_text("private")
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "plans").symlink_to(elsewhere)
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    assert claude_mod._read_plan_file(str(path)) is None
+
+
+async def test_1913_pause_and_outline_with_a_linked_config_folder(
+    tmp_path: Path,
+) -> None:
+    """The plan was replaced by "" in the books, and refused for good."""
+    real = tmp_path / "dotfiles" / "claude" / "plans"
+    real.mkdir(parents=True)
+    (tmp_path / ".claude").symlink_to(real.parent)
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    state, stdin = await _outlined()
+    _written(state, path, _plan("this"))
+    assert _shown(_exit(state, "r2", "x", path)) == _plan("this")
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "allow"
+    _exit(state, "r3", "x", path)
+    await _tap("approve", "r3")
+    assert _verdict(stdin) == "allow"
+
+
+async def test_1913_no_false_alarm_after_edits(plan_file: Path) -> None:
+    """What the CLI (2.1.358) reports about an Edit gives the plan as Claude left
+    it: also when it deletes a line, and with Windows line endings."""
+    state, stdin = _epm._live_session()
+    text = "one\r\ntwo two\r\nthree\r\n"
+    _write(state, "w1", plan_file, text)
+    plan_file.write_bytes(text.encode())
+    _result(state, "w1", ok=True)
+    steps = [
+        (_edit("one\ntwo two\nthree\n", "two", "2"), "one\n2 two\nthree\n"),
+        (_edit("one\n2 two\nthree\n", "three", ""), "one\n2 two\n"),
+        (_edit("one\n2 two\n", "o", "0", every=True), "0ne\n2 tw0\n"),
+    ]
+    for n, (edit, after) in enumerate(steps):
+        _write(state, f"e{n}", plan_file, None, tool="Edit")
+        plan_file.write_text(after)
+        _result(state, f"e{n}", ok=True, edit=edit)
+    _write(state, "e9", plan_file, None, tool="Edit")
+    _result(state, "e9", ok=False)
+    _exit(state, "r1", "x", plan_file)
+    assert not state.auto_deny_queue
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"
+
+
+@pytest.mark.parametrize("last_line", ["", "\nend", "\nend\n"])
+async def test_1913_an_edit_the_cli_gives_curly_quotes(
+    plan_file: Path, last_line: str
+) -> None:
+    """As recorded (2.1.358): Claude wrote straight quotes, the file has curly ones.
+    Only the patch in the report says what was written."""
+    state, stdin = _epm._live_session()
+    before = "# Plan\n\none “MANGO”.\ntwo “MANGO”." + last_line
+    after = before.replace("MANGO", "PEACH")
+    end = [" end"] if last_line else []
+    lines = [" # Plan", " ", "-one “MANGO”.", "-two “MANGO”.", "+one “PEACH”."]
+    patch = {"oldStart": 1, "oldLines": 4 + len(end), "newStart": 1, "newLines": 4}
+    patch["lines"] = [*lines, "+two “PEACH”.", *end]
+    if not last_line.endswith("\n"):
+        patch["lines"].append("\\ No newline at end of file")
+    _write(state, "w1", plan_file, before)
+    _result(state, "w1", ok=True)
+    _write(state, "e1", plan_file, None, tool="Edit")
+    plan_file.write_text(after)
+    report = _edit(before, "“MANGO”", '"PEACH"', every=True)
+    _result(state, "e1", ok=True, edit=report | {"structuredPatch": [patch]})
+    _exit(state, "r1", "x", plan_file)
+    assert not state.auto_deny_queue
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"
+
+
+async def test_1913_two_writes_in_a_row_are_no_change(plan_file: Path) -> None:
+    """Both are on disk by the time the first one is reported."""
+    state, stdin = _epm._live_session()
+    _write(state, "w1", plan_file, _plan("first"))
+    _write(state, "w2", plan_file, None, tool="Edit")
+    plan_file.write_text(_plan("second"))
+    _exit(state, "r1", "x", plan_file)
+    _result(state, "w1", ok=True)
+    _result(
+        state, "w2", ok=True, edit=_edit(_plan("first"), "first", "second", every=True)
+    )
+    assert not state.auto_deny_queue
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"
+
+
+@pytest.mark.parametrize("report", ["other text before", "nothing"])
+async def test_1913_an_edit_on_top_of_someone_elses_change(
+    plan_file: Path, report: str
+) -> None:
+    """Claude read the change and went on from there; the person never saw it."""
+    state, _ = _epm._live_session()
+    _write(state, "w1", plan_file, _plan("this"))
+    plan_file.write_text(_plan("other"))
+    _result(state, "w1", ok=True)
+    _write(state, "w2", plan_file, None, tool="Edit")
+    plan_file.write_text(_plan("other") + "end")
+    other = _edit(_plan("other"), "x", "x")
+    _result(state, "w2", ok=True, edit=other if report != "nothing" else None)
+    _exit(state, "r1", "x", plan_file)
+    assert _sent_back(state, "r1")
+
+
+@pytest.mark.parametrize(
+    "case", ["edit pending", "edit failed", "write pending, deleted"]
+)
+async def test_1913_approve_before_the_write_is_settled(
+    plan_file: Path, case: str
+) -> None:
+    """The change came before the card, so the card itself can't tell."""
+    state, stdin = _epm._live_session()
+    _write(state, "w1", plan_file, _plan("this"))
+    plan_file.write_text(_plan("this"))
+    if case.startswith("edit"):
+        _result(state, "w1", ok=True)
+        _write(state, "w2", plan_file, None, tool="Edit")
+        plan_file.write_text(_plan("other"))
+    else:
+        plan_file.unlink()
+    _exit(state, "r1", _plan("other"), plan_file)
+    if case == "edit failed":
+        _result(state, "w2", ok=False)
+        assert _sent_back(state, "r1")
+        return
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "deny" and state.last_exitplanmode_plan is None
+
+
+async def test_1913_a_result_during_the_tap_is_no_excuse(plan_file: Path) -> None:
+    from untether.telegram.commands.claude_control import ClaudeControlCommand
+
+    state, stdin = _epm._live_session()
+    _write(state, "w1", plan_file, _plan("this"))
+    plan_file.write_text(_plan("this"))
+    _exit(state, "r1", "x", plan_file)
+    plan_file.write_text(_plan("other"))
+    ClaudeControlCommand.early_answer_toast(
+        "approve:r1", channel_id=1, claim_owner="q1"
+    )
+    _result(state, "w1", ok=True)
+    assert not state.auto_deny_queue  # the tap has the request
+    await _tap("approve", "r1", query="q1")
+    assert _verdict(stdin) == "deny" and state.last_exitplanmode_plan is None
+
+
+@pytest.mark.parametrize("landed", [True, False])
+async def test_1913_only_what_the_outline_card_showed_counts_as_seen(
+    plan_file: Path, landed: bool
+) -> None:
+    """The card shows Claude's write while something else is on disk; or it shows
+    an Edit's text before the CLI has reported the Edit."""
+    state, stdin = await _outlined()
+    _write(state, "w1", plan_file, _plan("this"))
+    plan_file.write_text(_plan("this"))
+    _result(state, "w1", ok=True)
+    if landed:
+        _write(state, "w2", plan_file, None, tool="Edit")
+        plan_file.write_text(_plan("edited"))
+    else:
+        _write(state, "w2", plan_file, _plan("edited"))
+        plan_file.write_text(_plan("other"))
+    shown = _shown(_exit(state, "r2", "x", plan_file))
+    assert shown == _plan("edited")
+    await _tap("deny", "r2")
+    edit = _edit(_plan("this"), _plan("this"), _plan("edited"))
+    _result(state, "w2", ok=landed, edit=edit if landed else None)
+    state.auto_deny_queue.clear()
+    _OUTLINE_PENDING.discard(SID)
+    _exit(state, "r3", "x", plan_file)
+    if not landed:
+        assert _sent_back(state, "r3")
+        return
+    assert not state.auto_deny_queue
+    await _tap("approve", "r3")
+    assert _verdict(stdin) == "allow"
+
+
 async def test_1913_a_failed_edit_hides_no_change(plan_file: Path) -> None:
     """Something else changed the file while Claude's edit was on its way."""
-    state, stdin = _epm._live_session()
-    plan_file.write_text(_plan("this"))
+    state, _ = _epm._live_session()
+    _written(state, plan_file, _plan("this"))
     _write(state, "w1", plan_file, None, tool="Edit")
     _exit(state, "r1", _plan("this"), plan_file)
     plan_file.write_text(_plan("changed"))
     _result(state, "w1", ok=False)
-    await _tap("approve", "r1")
-    assert _verdict(stdin) == "deny" and state.last_exitplanmode_plan is None
+    assert _sent_back(state, "r1")
 
 
 async def test_1913_a_sub_agents_plan_is_not_the_parents_file(plan_file: Path) -> None:
@@ -1154,7 +1575,7 @@ async def test_1913_a_sub_agents_plan_is_not_the_parents_file(plan_file: Path) -
 async def test_1913_another_files_write_hides_no_change(plan_file: Path) -> None:
     state, stdin = _epm._live_session()
     other = plan_file.with_name("other.md")
-    plan_file.write_text(_plan("this"))
+    _written(state, plan_file, _plan("this"))
     _write(state, "w1", other, _plan("other"))
     _exit(state, "r1", _plan("this"), plan_file)
     plan_file.write_text(_plan("changed"))

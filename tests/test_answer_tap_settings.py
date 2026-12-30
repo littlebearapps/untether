@@ -15,21 +15,28 @@ from typing import Any
 import anyio
 import pytest
 
+import untether.telegram.loop as telegram_loop
 from tests import test_plan_auto_switch as _pas
 from tests.telegram_fakes import FakeBot, FakeTransport
 from tests.test_new_drops_queue import _msg, _wait_for
 from tests.test_plan_auto_switch import _SlowSwitch
 from tests.test_plan_card_order import CHAT, CONV, _tap
 from tests.test_telegram_bridge import make_cfg
-from untether import arrival_mode
+from untether import arrival_mode, loop_scheduler
+from untether.config import ConfigError
 from untether.context import RunContext
 from untether.interactive import questions
 from untether.interactive.questions import AskQuestionState
 from untether.model import ResumeToken
 from untether.runner_bridge import RunningTask
 from untether.runners.run_options import EngineRunOptions, apply_run_options
-from untether.scheduler import ThreadScheduler
-from untether.telegram import approval_originator, settings_barrier
+from untether.scheduler import ThreadJob, ThreadScheduler
+from untether.telegram import (
+    approval_originator,
+    at_scheduler,
+    settings_barrier,
+    steer,
+)
 from untether.telegram.approval_originator import (
     NOT_APPROVER_TEXT,
     NOT_ORIGINATOR_TEXT,
@@ -902,3 +909,399 @@ async def test_1133_a_sender_who_may_no_longer_answer_after_the_wait(
     (said,) = transport.send_calls
     assert said["message"].text == told
     assert said["options"].thread_id == 77
+
+
+class _SlowEdits(FakeTransport):
+    """A busy group: no message is edited until ``release``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting, self.release = anyio.Event(), anyio.Event()
+
+    async def edit(self, **kw: Any) -> Any:
+        self.waiting.set()
+        await self.release.wait()
+        return await super().edit(**kw)
+
+
+@pytest.fixture
+def scheduled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One /at run and one loop, until something stops them."""
+    for module in (at_scheduler, loop_scheduler):
+        left = [1]
+        monkeypatch.setattr(
+            module,
+            "cancel_pending_for_chat",
+            lambda *_, left=left, **__: left.pop() if left else 0,
+        )
+
+
+_ALL_STOPPED = "❌ cancelled 1 pending /at run and 1 active loop."
+
+
+@pytest.mark.parametrize("taps", ["one", "two", "refused", "moved"])
+async def test_1948_cancel_once_the_answer_has_run(
+    codex: Any, answered: Any, scheduled: None, taps: str
+) -> None:
+    """The tap's card was still to be edited: `/cancel` said nothing and left
+    the /at and the loop alone."""
+
+    async def script() -> AsyncIterator[Any]:
+        card = _question()
+        if taps == "refused":
+            plan_mod.supersede(CONV)
+        elif taps == "moved":
+            card.cwd = "/somewhere/else"
+        yield _tap(card, "a0")
+        if taps == "two":
+            yield _tap(card, "a1", n=2)
+        await transport.waiting.wait()
+        await anyio.sleep(0.1)
+        ran = [text for text, _ in codex.runner.ran]
+        assert ran == (["red"] if taps in ("one", "two") else [])
+        yield _msg("/cancel", 12)
+        await anyio.sleep(0.1)
+        texts.extend(c["message"].text for c in transport.send_calls)
+        transport.release.set()
+
+    transport = _SlowEdits()
+    texts: list[str] = []
+    await codex.drive(script, transport=transport)
+    assert texts.count(_ALL_STOPPED) == 1
+    assert not any("Dropped" in c["message"].text for c in transport.send_calls)
+
+
+async def test_1948_cancel_beside_a_run_that_is_stopping(
+    codex: Any, answered: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def beside(cfg: Any, msg: Any, _tasks: Any, *args: Any, **kw: Any) -> None:
+        stopping = RunningTask()
+        stopping.cancel_requested.set()
+        await handle_cancel(cfg, msg, {MessageRef(CHAT, 5): stopping}, *args, **kw)
+
+    async def script() -> AsyncIterator[Any]:
+        yield _tap(_question(), "a0")
+        await _wait_for(lambda: codex.runner.ran and transport.waiting.is_set())
+        await anyio.sleep(0.1)
+        yield _msg("/cancel", 12)
+        await anyio.sleep(0.1)
+        texts.extend(c["message"].text for c in transport.send_calls)
+        transport.release.set()
+
+    monkeypatch.setattr(telegram_loop, "handle_cancel", beside)
+    transport = _SlowEdits()
+    texts: list[str] = []
+    await codex.drive(script, transport=transport)
+    assert texts[-1] == "already stopping it."
+
+
+class _SlowReplies(FakeTransport):
+    """What is said about message (or card) *about* waits until ``release``."""
+
+    def __init__(self, about: int) -> None:
+        super().__init__()
+        self.about = about
+        self.waiting, self.release = anyio.Event(), anyio.Event()
+
+    async def send(self, *, options: Any = None, **kw: Any) -> Any:
+        if options and options.reply_to and options.reply_to.message_id == self.about:
+            self.waiting.set()
+            await self.release.wait()
+        return await super().send(options=options, **kw)
+
+
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        ("and this", steer.STEERED_ACK),
+        ("/codex", "Nothing was started"),
+        ("/continue @a @b", "multiple @branch"),
+        ("late", settings_barrier.NOT_HANDLED),
+        ("late tap", REFUSED),
+    ],
+)
+async def test_1948_cancel_once_a_message_was_dealt_with(
+    codex: Any,
+    answered: Any,
+    scheduled: None,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    said: str,
+) -> None:
+    """The same while the last word on a message that is no longer waiting is
+    held up: steered into a turn that is over now, or refused."""
+
+    async def steered(*_: Any, **__: Any) -> str:
+        return "steered"
+
+    live = SimpleNamespace(
+        supports_steer=True, engine="codex", get=lambda _: live, steer=steered
+    )
+    monkeypatch.setattr(steer, "steer_backend", lambda _: live)
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+
+    async def script() -> AsyncIterator[Any]:
+        switch = _SlowSwitch(monkeypatch)
+        if text.startswith("late"):
+            yield _msg("/planmode on", 11)
+            await switch.arrived.wait()
+        yield _tap(_question(), "a0") if text == "late tap" else _msg(text, 21)
+        with anyio.fail_after(5):
+            await transport.waiting.wait()
+        yield _msg("/cancel", 22)
+        await anyio.sleep(0.1)
+        texts.extend(c["message"].text for c in transport.send_calls)
+        transport.release.set()
+        switch.release.set()
+
+    transport = _SlowReplies(900 if text == "late tap" else 21)
+    texts: list[str] = []
+    await codex.drive(script, transport=transport, followup_mode="steer")
+    assert texts == [_ALL_STOPPED]
+    assert codex.runner.ran == []
+    (_,) = [c for c in transport.send_calls if said in c["message"].text]
+
+
+@pytest.mark.parametrize("card_edited", [True, False])
+@pytest.mark.parametrize("stop", ["/cancel", "/cancel to the card", "/new"])
+async def test_1948_a_stop_while_the_answers_run_is_being_prepared(
+    codex: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    answered: Any,
+    stop: str,
+    card_edited: bool,
+) -> None:
+    """Out of the queue and no running task yet."""
+    looking, go_on = threading.Event(), threading.Event()
+
+    def slow(*_: Any) -> None:
+        looking.set()
+        go_on.wait(5)
+
+    async def script() -> AsyncIterator[Any]:
+        monkeypatch.setattr(TransportRuntime, "resolve_run_cwd", slow)
+        card = _question()
+        plan_mod.note_card_message(card.request_id, 900)
+        yield _tap(card, "a0")
+        await _wait_for(lambda: looking.is_set() and transport.waiting.is_set())
+        await anyio.sleep(0.05)
+        text, *to_card = stop.split(" ", 1)
+        yield replace(_msg(text, 12), reply_to_message_id=900 if to_card else None)
+        await anyio.sleep(0.1)
+        go_on.set()
+        await anyio.sleep(0.1)
+        transport.release.set()
+
+    transport = _SlowEdits()
+    if card_edited:
+        transport.release.set()
+    await codex.drive(script, transport=transport)
+    assert codex.runner.ran == []
+    texts = [c["message"].text for c in transport.send_calls]
+    (dropped,) = [t for t in texts if "Dropped " in t]
+    command = stop.split(" ", 1)[0]
+    assert dropped.startswith(f"🗑️ Dropped the answer you tapped just before {command}:")
+    assert not any("nothing" in t for t in texts)
+    assert "No longer current" in transport.edit_calls[-1]["message"].text
+
+
+@pytest.mark.parametrize("session", ["gone", "stopping", "working", "one of two"])
+async def test_1948_cancel_while_the_write_of_the_answer_fails(session: str) -> None:
+    """Not sent in a run of its own after all, as for a reply to its card."""
+    ran: list[Any] = []
+    writing, go_on = anyio.Event(), anyio.Event()
+
+    async def run_job(job: Any) -> None:
+        ran.append(job)
+
+    async def inject(_job: Any, *, cancel: Any) -> bool:
+        assert cancel.claim()
+        writing.set()
+        await go_on.wait()
+        return False
+
+    task = RunningTask()
+    if session == "stopping":
+        task.cancel_requested.set()
+    tasks = {} if session == "gone" else {MessageRef(CHAT, 5): task}
+    if session == "one of two":  # /cancel asks which one
+        tasks[MessageRef(CHAT, 6)] = RunningTask()
+    async with anyio.create_task_group() as tg:
+        scheduler = ThreadScheduler(task_group=tg, run_job=run_job, inject_job=inject)
+        token, card = ResumeToken("codex", CONV), MessageRef(CHAT, 900)
+        await scheduler.enqueue_resume(CHAT, 900, "red", token, answers=card)
+        await writing.wait()
+        cfg = make_cfg(FakeTransport())
+        await handle_cancel(cfg, _msg("/cancel", 12), tasks, scheduler)
+        go_on.set()
+    assert [job.text for job in ran] == (["red"] if session == "one of two" else [])
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_1948_an_answer_is_listed_until_its_run_begins(cancelled: bool) -> None:
+    """Without a gap between the queue and the run."""
+    began: list[bool] = []
+
+    async def run_job(job: Any) -> None:
+        assert scheduler.queued_for_chat(CHAT) == [job]
+        if cancelled:
+            async with scheduler._lock:  # no wait: the run could begin
+                assert await scheduler.cancel_queued(CHAT, 900) is job
+        began.append(scheduler.begin(job))
+        assert scheduler.queued_for_chat(CHAT) == []
+
+    async with anyio.create_task_group() as tg:
+        scheduler = ThreadScheduler(task_group=tg, run_job=run_job)
+        token, card = ResumeToken("codex", CONV), MessageRef(CHAT, 900)
+        await scheduler.enqueue_resume(CHAT, 900, "red", token, answers=card)
+    assert began == [not cancelled]
+
+
+@pytest.mark.parametrize("refused", ["project", "engine", "budget"])
+async def test_1948_cancel_once_the_answers_run_was_refused(
+    codex: Any,
+    answered: Any,
+    scheduled: None,
+    monkeypatch: pytest.MonkeyPatch,
+    refused: str,
+) -> None:
+    def broken(*_: Any, **__: Any) -> Any:
+        raise ConfigError("no such folder")
+
+    if refused == "project":
+        monkeypatch.setattr(TransportRuntime, "resolve_run_cwd", broken)
+    elif refused == "engine":
+        entry = SimpleNamespace(runner=codex.runner, available=False, issue="gone")
+        monkeypatch.setattr(TransportRuntime, "resolve_runner", lambda *_, **__: entry)
+    else:
+        monkeypatch.setattr("untether.budget_gate.daily_gate", lambda _: (5.0, 4.0))
+
+    async def script() -> AsyncIterator[Any]:
+        yield _tap(_question(), "a0")
+        with anyio.fail_after(5):
+            await transport.waiting.wait()
+        yield _msg("/cancel", 22)
+        await anyio.sleep(0.1)
+        texts.extend(c["message"].text for c in transport.send_calls)
+        transport.release.set()
+
+    transport = _SlowReplies(900)
+    texts: list[str] = []
+    await codex.drive(script, transport=transport)
+    assert texts == [_ALL_STOPPED]
+    assert codex.runner.ran == []
+
+
+@pytest.mark.parametrize("first_ran", [False, True])
+async def test_1948_the_tap_that_came_second(
+    codex: Any, scheduled: None, monkeypatch: pytest.MonkeyPatch, first_ran: bool
+) -> None:
+    """Telegram is slow to take the replies to two fast taps."""
+    go_on = anyio.Event()
+
+    async def answer(_bot: Any, query: str, *_: Any, **__: Any) -> bool:
+        if query == "q-2" or not first_ran:
+            await go_on.wait()
+        return True
+
+    monkeypatch.setattr(FakeBot, "answer_callback_query", answer)
+
+    async def script() -> AsyncIterator[Any]:
+        card = _question()
+        yield _tap(card, "a0")
+        await anyio.sleep(0.1)
+        yield _tap(card, "a1", n=2)
+        await anyio.sleep(0.1)
+        yield _msg("/cancel", 12)
+        await anyio.sleep(0.1)
+        go_on.set()
+
+    transport = await codex.drive(script)
+    texts = [c["message"].text for c in transport.send_calls]
+    dropped = [t for t in texts if "Dropped the answer" in t]
+    assert (texts.count(_ALL_STOPPED), len(dropped)) == (
+        (1, 0) if first_ran else (0, 1)
+    )
+    assert [text for text, _ in codex.runner.ran] == (["red"] if first_ran else [])
+
+
+async def test_1948_the_second_tap_beside_a_switch(
+    codex: Any, scheduled: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first was refused, and the reply to the second one is slow."""
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+    go_on = anyio.Event()
+
+    async def answer(_bot: Any, query: str, *_: Any, **__: Any) -> bool:
+        if query == "q-2":
+            await go_on.wait()
+        return True
+
+    monkeypatch.setattr(FakeBot, "answer_callback_query", answer)
+    texts: list[str] = []
+
+    async def script() -> AsyncIterator[Any]:
+        card, switch = _question(), _SlowSwitch(monkeypatch)
+        yield _msg("/planmode on", 11)
+        await switch.arrived.wait()
+        yield _tap(card, "a0")
+        yield _tap(card, "a1", n=2)
+        await _wait_for(lambda: transport.send_calls)  # the refusal
+        yield _msg("/cancel", 12)
+        await anyio.sleep(0.1)
+        texts.extend(c["message"].text for c in transport.send_calls)
+        go_on.set()
+        switch.release.set()
+
+    transport = FakeTransport()
+    await codex.drive(script, transport=transport)
+    assert texts[1:] == [_ALL_STOPPED]
+    assert codex.runner.ran == []
+
+
+async def test_1948_cancel_beside_a_tap_that_was_refused_at_once(
+    codex: Any, scheduled: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refusing, go_on = anyio.Event(), anyio.Event()
+
+    async def answer(*_: Any, **__: Any) -> bool:
+        refusing.set()
+        await go_on.wait()
+        return True
+
+    monkeypatch.setattr(FakeBot, "answer_callback_query", answer)
+
+    async def script() -> AsyncIterator[Any]:
+        yield replace(_tap(_question(), "a0"), sender_id=99)
+        await refusing.wait()
+        yield _msg("/cancel", 12)
+        await anyio.sleep(0.1)
+        go_on.set()
+
+    transport = await codex.drive(script, approver_user_ids=(CHAT,))
+    assert [c["message"].text for c in transport.send_calls] == [_ALL_STOPPED]
+    assert codex.runner.ran == []
+
+
+async def test_1948_a_job_just_being_queued_is_still_found() -> None:
+    """`/cancel` to a card whose message holds the lock, but isn't listed yet."""
+    job = ThreadJob(
+        chat_id=CHAT,
+        user_msg_id=11,
+        text="x",
+        resume_token=ResumeToken("codex", CONV),
+        progress_ref=MessageRef(CHAT, 5),
+    )
+    ran: list[Any] = []
+
+    async def run_job(job: Any) -> None:
+        ran.append(job)
+
+    async with anyio.create_task_group() as tg:
+        scheduler = ThreadScheduler(task_group=tg, run_job=run_job)
+        tg.start_soon(scheduler.enqueue, job)
+        while not scheduler._lock.locked():
+            await anyio.lowlevel.checkpoint()
+        assert scheduler.queued_for_chat(CHAT) == []
+        assert await scheduler.cancel_queued(CHAT, 5) is job
+    assert ran == []

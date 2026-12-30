@@ -24,6 +24,7 @@ import anyio
 
 from .. import arrival_mode
 from ..logging import get_logger
+from . import arrival_order
 
 logger = get_logger(__name__)
 
@@ -85,7 +86,8 @@ def _landed(done: anyio.Event) -> None:
 def written() -> None:
     """The settings command this task runs has done its writes, which come before
     its first message: that can wait long for Telegram's send limit, and nothing
-    has to wait with it. Nothing for any other task."""
+    has to wait with it. Nothing for any other task but a tapped answer's (#1948)."""
+    arrival_order.answer_settled()
     done = arrival_mode.SOURCE.get()
     if isinstance(done, anyio.Event):
         _landed(done)

@@ -569,6 +569,7 @@ async def _dispatch_callback(
 
     # Before the early answer, which reserves a claim and toasts "Approved".
     if refused := _sender_refusal(cfg, msg, command_id, args_text):
+        arrival_order.answer_settled()  # #1948
         if callback_query_id is not None:
             await cfg.bot.answer_callback_query(callback_query_id, text=refused)
         return
@@ -588,6 +589,7 @@ async def _dispatch_callback(
                 message_id=msg.message_id,
                 command=command_id,
             )
+            arrival_order.answer_settled()  # #1948
             if callback_query_id is not None:
                 await cfg.bot.answer_callback_query(
                     callback_query_id, text=NEW_REQUEST_TOAST
@@ -620,6 +622,8 @@ async def _dispatch_callback(
         ):
             # #1850: every settings command in flight was sent before the tap.
             waited = True
+            if again:
+                arrival_order.answer_beaten()  # #1948
             _WAITING_TAPS.add(card)
             try:
                 # #1924: now, as Telegram takes no reply to a tap after 15 s.
@@ -771,6 +775,8 @@ async def _dispatch_callback(
             toast = _early_answer_toast(
                 backend, args_text, chat_id, claim_owner=callback_query_id
             )
+            if toast not in getattr(backend, "accepted_toasts", ()):
+                arrival_order.answer_beaten()  # #1948
             # Always answer early when the backend opts in, even if the toast
             # is None — clearing the spinner before backend.handle() is the
             # whole point. A None toast just means no toast text will appear.

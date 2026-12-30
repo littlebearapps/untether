@@ -23,7 +23,7 @@ from untether.runners.mock import MockRunner
 from untether.runners.run_options import get_run_options
 from untether.settings import TelegramFilesSettings, TelegramTopicsSettings
 from untether.telegram import arrival_order, settings_barrier
-from untether.telegram.api_models import File
+from untether.telegram.api_models import ChatMember, File
 from untether.telegram.bridge import TelegramBridgeConfig
 from untether.telegram.chat_prefs import ChatPrefsStore, shared_prefs_store
 from untether.telegram.topic_state import TopicStateStore, resolve_state_path
@@ -720,6 +720,7 @@ async def _ctx_then(
     updates: list[TelegramIncomingMessage],
     *,
     coalesce_s: float = 0.0,
+    beta_engine: str | None = None,
 ) -> ProjectRecordingRunner:
     """``/ctx set`` takes 0.4 s to land, as behind other commands."""
     original = ChatPrefsStore.set_context
@@ -733,7 +734,10 @@ async def _ctx_then(
     for alias in ("alpha", "beta"):
         (tmp_path / alias).mkdir()
         projects[alias] = ProjectConfig(
-            alias=alias, path=tmp_path / alias, worktrees_dir=Path(".w")
+            alias=alias,
+            path=tmp_path / alias,
+            worktrees_dir=Path(".w"),
+            default_engine=beta_engine if alias == "beta" else None,
         )
     runner = ProjectRecordingRunner()
     cfg = TelegramBridgeConfig(
@@ -805,6 +809,35 @@ async def test_1804_a_ctx_set_sent_after_the_prompt_does_not_move_it(
         tmp_path, monkeypatch, [_msg("hello", 10), _msg("/ctx set beta", 11)]
     )
     assert runner.ran == [("hello", "alpha")]
+
+
+@pytest.mark.parametrize("first", ["/ctx set beta", "/ctx"])
+async def test_1296_planmode_after_ctx_set_is_for_the_new_projects_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """Sent at once: it waits for the project, and looks up the engine then."""
+    from untether.telegram.commands import planmode
+
+    asked: list[str] = []
+    real = planmode._handle_codex
+
+    async def codex(*args: Any) -> Any:
+        asked.append("codex")
+        return await real(*args)
+
+    monkeypatch.setattr(planmode, "_handle_codex", codex)
+    await _ctx_then(
+        tmp_path,
+        monkeypatch,
+        [_msg(first, 10), _msg("/planmode on", 11), _msg("/alpha hello", 12)],
+        beta_engine="claude",
+    )
+    prefs = shared_prefs_store(tmp_path / "untether.toml")
+    stored = await prefs.get_engine_override(CHAT, "claude")
+    if "set" in first:
+        assert stored is not None and stored.permission_mode == "plan" and not asked
+    else:
+        assert stored is None and asked == ["codex"]
 
 
 @pytest.mark.parametrize("first", ["/ctx set beta", "/ctx"])
@@ -1198,6 +1231,580 @@ async def test_1887_a_command_that_changes_no_run_setting_holds_nothing_up(
     with anyio.fail_after(5):
         await telegram_loop.run_main_loop(cfg, poller)
     assert runner.modes == [None]
+
+
+# ── #1949: /<project> on its own, then /continue, in a forum topic ─────────
+
+
+class TopicChat:
+    """A forum topic on alpha; a message waits up to 30 s for more text, so only
+    what a /continue sends on its way can have been handled."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.runner, self.transport = ProjectRecordingRunner(), FakeTransport()
+        projects = {}
+        for name in ("alpha", "beta", "gamma"):
+            (tmp_path / name).mkdir()
+            projects[name] = ProjectConfig(name, tmp_path / name, Path(".worktrees"))
+        self.cfg = _cfg(
+            tmp_path,
+            self.runner,
+            self.transport,
+            ProjectsConfig(projects, "alpha"),
+        )
+        self.cfg.forward_coalesce_s = 30.0
+        self.cfg.topics = TelegramTopicsSettings(enabled=True, scope="main")
+        self.store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+
+    async def send(self, *updates: TelegramIncomingMessage, runs: int = 1) -> None:
+        await self.store.set_context(CHAT, 7, RunContext(project="alpha"))
+
+        async def poller(_cfg: TelegramBridgeConfig):
+            for update in updates:
+                yield update
+            while len(self.runner.ran) < runs:
+                await anyio.sleep(0.01)
+            await anyio.wait_all_tasks_blocked()
+
+        with anyio.fail_after(10):
+            await telegram_loop.run_main_loop(self.cfg, poller)
+
+    async def bound(self, thread_id: int = 7) -> RunContext | None:
+        return await self.store.get_context(CHAT, thread_id)
+
+    @property
+    def said(self) -> list[str]:
+        return [call["message"].text for call in self.transport.send_calls]
+
+    def dropped(self) -> list[str]:
+        return [text for text in self.said if "Dropped" in text]
+
+
+def _in_topic(text: str, message_id: int, **changes: Any) -> TelegramIncomingMessage:
+    return replace(_msg(text, message_id), thread_id=7, **changes)
+
+
+GROUP: dict[str, Any] = {"chat_type": "supergroup", "is_forum": True}
+
+
+@pytest.mark.parametrize(
+    ("before", "bound"),
+    [
+        (["/beta"], RunContext("beta")),
+        (["/beta@untether_bot"], RunContext("beta")),
+        (["/codex /beta"], RunContext("beta")),
+        (["/beta", "/beta"], RunContext("beta")),
+        (["/gamma", "/beta"], RunContext("beta")),
+        (["/ctx set gamma", "/beta"], RunContext("beta")),
+        (["/beta", "/ctx set gamma"], RunContext("gamma")),
+        (["/gamma", "/beta", "/ctx"], RunContext("beta")),
+    ],
+)
+async def test_1949_continue_runs_in_the_project_sent_just_before_it(
+    tmp_path: Path, before: list[str], bound: RunContext
+) -> None:
+    chat = TopicChat(tmp_path)
+    sent = [_in_topic(text, 10 + i) for i, text in enumerate(before)]
+    await chat.send(*sent, _in_topic("/continue go", 20))
+    assert chat.runner.ran == [("go", bound.project)]
+    assert await chat.bound() == bound
+    assert chat.dropped() == []
+
+
+async def test_1949_a_branch_is_switched_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[RunContext | None] = []
+
+    def run_cwd(_self: TransportRuntime, context: RunContext | None) -> Path:
+        seen.append(context)
+        return tmp_path / "beta"
+
+    monkeypatch.setattr(TransportRuntime, "resolve_run_cwd", run_cwd)
+    chat = TopicChat(tmp_path)
+    await chat.send(_in_topic("/beta @feat/x", 10), _in_topic("/continue go", 11))
+    assert set(seen) == {RunContext("beta", "feat/x")}
+    assert await chat.bound() == RunContext("beta", "feat/x")
+
+
+@pytest.mark.parametrize(
+    "sent", ["/beta", "/beta /codex do this", "/beta /codex|and that"]
+)
+async def test_1296_planmode_is_for_the_project_sent_just_before_it(
+    tmp_path: Path, sent: str
+) -> None:
+    """What waits with it goes on its way too: /planmode drops nothing."""
+    chat = TopicChat(tmp_path)
+    beta = ProjectConfig(
+        "beta", tmp_path / "beta", Path(".worktrees"), default_engine="claude"
+    )
+    chat.cfg.runtime._projects.projects["beta"] = beta
+    updates = [_in_topic(text, 10 + i) for i, text in enumerate(sent.split("|"))]
+    await chat.send(
+        *updates,
+        _in_topic("/planmode on", 20),
+        _in_topic("/continue /alpha go", 21),
+    )
+    prefs = shared_prefs_store(tmp_path / "untether.toml")
+    stored = await prefs.get_engine_override(CHAT, "claude")
+    assert stored is not None and stored.permission_mode == "plan"
+    assert chat.dropped() == []
+
+
+async def test_1949_continue_without_a_prompt(tmp_path: Path) -> None:
+    chat = TopicChat(tmp_path)
+    await chat.send(_in_topic("/beta", 10), _in_topic("/continue", 11))
+    ((_, folder),) = chat.runner.ran
+    assert folder == "beta"
+
+
+@pytest.mark.parametrize("window", [0.0, 0.05])
+@pytest.mark.parametrize("then", ["/continue go", "go"])
+@pytest.mark.parametrize("sent", ["/beta", "/beta do this"])
+async def test_1949_a_switch_still_on_its_way(
+    tmp_path: Path, window: float, then: str, sent: str
+) -> None:
+    """In a group the admin lookup takes a second or two: by then the switch is
+    no longer waiting for more text. Nobody waits for the prompt's own run."""
+    chat = TopicChat(tmp_path)
+    chat.cfg.forward_coalesce_s = window
+    expected = [("go", "beta")]
+    if sent != "/beta":
+        expected.insert(0, ("do this", "beta"))
+    looking = anyio.Event()
+
+    class SlowBot(FakeBot):
+        async def get_chat_member(self, chat_id: int, user_id: int) -> Any:
+            if user_id == CHAT:  # not the bot itself, at the start
+                looking.set()
+                await anyio.sleep(0.3)
+            return await super().get_chat_member(chat_id, user_id)
+
+    chat.cfg.bot = SlowBot()
+    await chat.store.set_context(CHAT, 7, RunContext(project="alpha"))
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _in_topic(sent, 10, **GROUP)
+        if window:
+            await looking.wait()
+        yield _in_topic(then, 11, **GROUP)
+        while len(chat.runner.ran) < len(expected):
+            await anyio.sleep(0.01)
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(chat.cfg, poller)
+    assert chat.runner.ran == expected
+
+
+@pytest.mark.parametrize("renaming_already", [False, True])
+async def test_1949_a_slow_rename_does_not_hold_the_continue(
+    tmp_path: Path, renaming_already: bool
+) -> None:
+    chat = TopicChat(tmp_path)
+    renaming = anyio.Event()
+
+    class RenamingBot(FakeBot):
+        async def edit_forum_topic(self, *_: Any, **__: Any) -> bool:
+            renaming.set()
+            while not chat.runner.ran:
+                await anyio.sleep(0.01)
+            return True
+
+    chat.cfg.bot = RenamingBot()
+    if renaming_already:
+        chat.cfg.forward_coalesce_s = 0.0
+    await chat.store.set_context(CHAT, 7, RunContext(project="alpha"))
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _in_topic("/beta", 10)
+        if renaming_already:
+            await renaming.wait()
+        yield _in_topic("/continue go", 11)
+        while not chat.runner.ran:
+            await anyio.sleep(0.01)
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(chat.cfg, poller)
+    assert chat.runner.ran == [("go", "beta")]
+
+
+@pytest.mark.parametrize("window", [0.0, 0.2])
+async def test_1949_a_switch_refused_as_the_continue_arrives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, window: float
+) -> None:
+    """Refused, and gone, while the /continue looks up its own chat."""
+    chat = TopicChat(tmp_path)
+    chat.cfg.forward_coalesce_s = window
+    looking, refuse = anyio.Event(), anyio.Event()
+
+    class Bot(FakeBot):
+        async def get_chat_member(self, chat_id: int, user_id: int) -> Any:
+            if user_id != CHAT:
+                return await super().get_chat_member(chat_id, user_id)
+            looking.set()
+            await refuse.wait()
+            return ChatMember(status="member")
+
+    original = ChatPrefsStore.get_context
+    arriving = [False]
+
+    async def slow_get(self: ChatPrefsStore, chat_id: int) -> Any:
+        if arriving[0] and not refuse.is_set():
+            refuse.set()
+            await anyio.sleep(0.4)
+        return await original(self, chat_id)
+
+    monkeypatch.setattr(ChatPrefsStore, "get_context", slow_get)
+    chat.cfg.bot = Bot()
+    await chat.store.set_context(CHAT, 7, RunContext(project="alpha"))
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _in_topic("/beta", 10, **GROUP)
+        if not window:
+            await looking.wait()
+        arriving[0] = True
+        yield _in_topic("/continue go", 11, **GROUP)
+        await anyio.wait_all_tasks_blocked()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(chat.cfg, poller)
+    assert chat.runner.ran == []
+    assert "/continue wasn't started" in chat.said[-1]
+
+
+async def test_1949_a_continue_held_behind_a_voice_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The switch has long been refused when its turn comes; one sent after the
+    refusal runs."""
+    chat = TopicChat(tmp_path)
+    chat.cfg.forward_coalesce_s = 0.05
+
+    class Bot(FakeBot):
+        async def get_chat_member(self, chat_id: int, user_id: int) -> Any:
+            if user_id == CHAT:
+                return ChatMember(status="member")
+            return await super().get_chat_member(chat_id, user_id)
+
+    async def transcribe(**_: Any) -> None:
+        while not any("admins only" in text for text in chat.said):
+            await anyio.sleep(0.01)
+        await anyio.sleep(0.1)
+
+    monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
+    chat.cfg.bot = Bot()
+    await chat.store.set_context(CHAT, 7, RunContext(project="alpha"))
+    voice = TelegramVoice("v", None, None, None, {})
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _in_topic("/beta", 10, **GROUP)
+        yield _in_topic("", 11, voice=voice, sender_id=5, **GROUP)
+        yield _in_topic("/continue go", 12, **GROUP)
+        while not any("/continue wasn't started" in text for text in chat.said):
+            await anyio.sleep(0.01)
+        yield _in_topic("/continue again", 13, **GROUP)
+        while not chat.runner.ran:
+            await anyio.sleep(0.01)
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(chat.cfg, poller)
+    assert chat.runner.ran == [("again", "alpha")]
+
+
+@pytest.mark.parametrize("why", ["disk full", "unreadable"])
+async def test_1949_a_switch_that_is_not_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """The /continue isn't run, the topic stays as it was and the bot goes on."""
+    from untether.telegram import state_store
+
+    chat = TopicChat(tmp_path)
+    write, read = state_store.atomic_write_json, Path.read_bytes
+    failing = [False]
+    original = TopicStateStore.set_context
+
+    async def set_context(self: TopicStateStore, *args: Any, **kwargs: Any) -> bool:
+        if args[2].project != "beta":
+            return await original(self, *args, **kwargs)
+        self._mtime_ns = None  # read it again
+        failing[0] = True
+        try:
+            return await original(self, *args, **kwargs)
+        finally:
+            failing[0] = False
+
+    def broken_write(*args: Any, **kwargs: Any) -> None:
+        if failing[0] and why == "disk full":
+            raise OSError(28, "No space left on device")
+        write(*args, **kwargs)
+
+    def broken_read(path: Path) -> bytes:
+        if failing[0] and why == "unreadable":
+            raise OSError(5, "Input/output error")
+        return read(path)
+
+    monkeypatch.setattr(TopicStateStore, "set_context", set_context)
+    monkeypatch.setattr(state_store, "atomic_write_json", broken_write)
+    monkeypatch.setattr(Path, "read_bytes", broken_read)
+    await chat.store.set_context(CHAT, 7, RunContext(project="alpha"))
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _in_topic("/beta", 10)
+        yield _in_topic("/continue go", 11)
+        while not any("/continue wasn't started" in text for text in chat.said):
+            await anyio.sleep(0.01)
+        yield _in_topic("/continue again", 12)
+        while not chat.runner.ran:
+            await anyio.sleep(0.01)
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(chat.cfg, poller)
+    assert chat.runner.ran == [("again", "alpha")]
+    assert any("couldn't be saved" in text for text in chat.said)
+
+
+async def test_1949_a_refused_continue_is_nothing_that_waits(tmp_path: Path) -> None:
+    """Its reply can wait long for Telegram; a /cancel sent meanwhile isn't for it."""
+    chat = TopicChat(tmp_path)
+    waiting: list[bool] = []
+    real = chat.transport.send
+
+    async def send(**kwargs: Any) -> Any:
+        if "wasn't started" in kwargs["message"].text:
+            waiting.append(
+                bool(
+                    arrival_order.drop_waiting(
+                        CHAT, thread_filter=None, command="cancel", in_flight=True
+                    )
+                )
+            )
+        return await real(**kwargs)
+
+    chat.transport.send = send  # type: ignore[method-assign]
+    await chat.send(
+        _in_topic("/beta /alpha", 10), _in_topic("/continue go", 11), runs=0
+    )
+    assert waiting == [False]
+
+
+async def test_1949_a_slow_refusal_holds_nobody_else_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.5)
+    chat = TopicChat(tmp_path)
+    chat.transport = _HeldReply()  # nothing answers message 10
+
+    class Bot(FakeBot):
+        async def get_chat_member(self, chat_id: int, user_id: int) -> Any:
+            if user_id == 5:
+                return ChatMember(status="member")
+            return await super().get_chat_member(chat_id, user_id)
+
+    chat.cfg.bot = Bot()
+    chat.cfg.exec_cfg = replace(chat.cfg.exec_cfg, transport=chat.transport)
+    await chat.store.set_context(CHAT, 7, RunContext(project="alpha"))
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _in_topic("/beta", 10, sender_id=5, **GROUP)
+        yield _in_topic("/continue go", 11, **GROUP)
+        while not chat.runner.ran:
+            await anyio.sleep(0.01)
+        chat.transport.release.set()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(chat.cfg, poller)
+    assert chat.runner.ran == [("go", "alpha")]
+
+
+@pytest.mark.parametrize("command", ["/new", "/cancel"])
+@pytest.mark.parametrize("sent", ["/beta", "/beta do this"])
+async def test_1949_a_dropped_switch_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, sent: str
+) -> None:
+    """Dropped while it waits for the /ctx set before it."""
+    chat = TopicChat(tmp_path)
+    chat.cfg.forward_coalesce_s = 0.0
+    await chat.store.set_context(CHAT, 7, RunContext(project="alpha"))
+    release = anyio.Event()
+    original = TopicStateStore.set_context
+
+    async def slow(self: TopicStateStore, *args: Any, **kwargs: Any) -> bool:
+        if args[2].project == "gamma":
+            await release.wait()
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(TopicStateStore, "set_context", slow)
+
+    async def poller(_cfg: TelegramBridgeConfig):
+        yield _in_topic("/ctx set gamma", 10)
+        yield _in_topic(sent, 11)
+        await anyio.wait_all_tasks_blocked()
+        yield _in_topic(command, 12)
+        await anyio.wait_all_tasks_blocked()
+        release.set()
+        await anyio.wait_all_tasks_blocked()
+
+    with anyio.fail_after(5):
+        await telegram_loop.run_main_loop(chat.cfg, poller)
+    assert await chat.bound() == RunContext("gamma")
+    assert chat.runner.ran == []
+    (notice,) = chat.dropped()
+    assert f"Dropped 1 message sent just before {command}" in notice
+
+
+async def test_1949_set_context_says_when_it_was_not_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    assert await store.set_context(CHAT, 7, RunContext(project="alpha")) is True
+    read_bytes = Path.read_bytes
+
+    def unreadable(path: Path) -> bytes:
+        raise OSError(5, "Input/output error")
+
+    other = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    assert await other.set_context(CHAT, 7, RunContext(project="beta")) is False
+    assert await other.get_context(CHAT, 7) is None  # nor does a retry get it
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert await other.get_context(CHAT, 7) == RunContext(project="alpha")
+
+    def full(*_: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(store, "_save_locked", full)
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+    with pytest.raises(OSError, match="No space"):
+        await store.set_context(CHAT, 7, RunContext(project="beta"))
+    assert await store.get_context(CHAT, 7) == RunContext(project="alpha")
+
+
+@pytest.mark.parametrize("why", ["not_admin", "lookup_failed", "two projects", "slow"])
+async def test_1949_continue_does_not_run_without_the_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    chat = TopicChat(tmp_path)
+
+    class Bot(FakeBot):
+        async def get_chat_member(self, chat_id: int, user_id: int) -> Any:
+            if user_id != CHAT:
+                return await super().get_chat_member(chat_id, user_id)
+            if why == "slow":
+                await anyio.sleep(0.5)
+            return ChatMember(status="member") if why == "not_admin" else None
+
+    chat.cfg.bot = Bot()
+    if why == "slow":
+        monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+    text = "/beta /gamma" if why == "two projects" else "/beta"
+    await chat.send(
+        _in_topic(text, 10, **GROUP), _in_topic("/continue go", 11, **GROUP), runs=0
+    )
+    assert chat.runner.ran == []
+    assert await chat.bound() == RunContext("alpha")
+    (refusal,) = [
+        call["message"].text
+        for call in chat.transport.send_calls
+        if call["options"].reply_to is not None
+        and call["options"].reply_to.message_id == 11
+    ]
+    if why == "slow":
+        assert "wasn't handled" in refusal
+    else:
+        assert refusal == (
+            "/continue wasn't started: the message you sent just before it didn't"
+            " change this topic's project. Send /continue again to go on without it."
+        )
+
+
+async def test_1949_a_project_that_cannot_be_used_is_not_replaced_by_the_old_one(
+    tmp_path: Path,
+) -> None:
+    """The topic is switched, and the run then can't start: no git repository."""
+    chat = TopicChat(tmp_path)
+    await chat.send(
+        _in_topic("/beta @feat/x", 10), _in_topic("/continue go", 11), runs=0
+    )
+    assert await chat.bound() == RunContext("beta", "feat/x")
+    assert chat.runner.ran == []
+    assert any("Check the @branch" in text for text in chat.said), chat.said
+
+
+@pytest.mark.parametrize(
+    ("waiting", "count"),
+    [
+        ([_in_topic("/beta", 10), _in_topic("do this", 11)], 1),
+        (
+            [
+                _in_topic("/beta", 10),
+                _in_topic("look", 11, raw={"forward_date": 1}),
+                _in_topic("here", 12, raw={"forward_date": 1}),
+            ],
+            2,
+        ),
+    ],
+    ids=["text", "forwards"],
+)
+async def test_1949_what_waits_with_the_switch_is_dropped(
+    tmp_path: Path, waiting: list[TelegramIncomingMessage], count: int
+) -> None:
+    chat = TopicChat(tmp_path)
+    await chat.send(*waiting, _in_topic("/continue go", 20))
+    assert chat.runner.ran == [("go", "beta")]
+    (notice,) = chat.dropped()
+    assert f"Dropped {count} message" in notice
+
+
+@pytest.mark.parametrize("text", ["/beta do this", "do this", "/codex"])
+async def test_1949_continue_still_drops_a_prompt(tmp_path: Path, text: str) -> None:
+    chat = TopicChat(tmp_path)
+    await chat.send(_in_topic(text, 10), _in_topic("/continue go", 11))
+    assert chat.runner.ran == [("go", "alpha")]
+    assert await chat.bound() == RunContext("alpha")
+    (notice,) = chat.dropped()
+    assert "Dropped 1 message sent just before /continue" in notice
+
+
+@pytest.mark.parametrize("command", ["/new", "/cancel"])
+async def test_1949_new_and_cancel_drop_the_switch(
+    tmp_path: Path, command: str
+) -> None:
+    chat = TopicChat(tmp_path)
+    await chat.send(_in_topic("/beta", 10), _in_topic(command, 11), runs=0)
+    assert await chat.bound() == RunContext("alpha")
+    (notice,) = chat.dropped()
+    assert f"Dropped 1 message sent just before {command}" in notice
+
+
+async def test_1949_an_ordinary_chat_is_as_before(tmp_path: Path) -> None:
+    chat = TopicChat(tmp_path)
+    await chat.send(_msg("/beta", 10), _msg("/continue go", 11))
+    assert chat.runner.ran == [("go", "alpha")]
+    assert len(chat.dropped()) == 1
+
+
+async def test_1949_another_member_s_switch_is_left_alone(tmp_path: Path) -> None:
+    chat = TopicChat(tmp_path)
+    await chat.send(_in_topic("/beta", 10, sender_id=5), _in_topic("/continue go", 11))
+    assert chat.runner.ran == [("go", "alpha")]
+    assert chat.dropped() == []
+
+
+async def test_1949_a_switch_in_another_topic_is_left_alone(tmp_path: Path) -> None:
+    chat = TopicChat(tmp_path)
+    await chat.send(
+        replace(_msg("/beta", 10), thread_id=8), _in_topic("/continue go", 11)
+    )
+    assert chat.runner.ran == [("go", "alpha")]
+    assert await chat.bound(8) is None  # it still waits for more text
+    assert chat.dropped() == []
+
+
+async def test_1949_ctx_shows_the_switch_sent_just_before_it(tmp_path: Path) -> None:
+    chat = TopicChat(tmp_path)
+    await chat.send(_in_topic("/beta", 10), _in_topic("/ctx", 11), runs=0)
+    (shown,) = [text for text in chat.said if "bound ctx" in text]
+    assert "beta" in shown and "alpha" not in shown
 
 
 @pytest.mark.parametrize("last", ["alpha", "beta", "gamma", None])

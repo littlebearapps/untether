@@ -129,6 +129,15 @@ def _isolated_claude_spawn_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_claude_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """#1953: ``/continue`` looks for the folder's newest conversation in Claude's
+    home; an open Claude Code session in this repo would answer for it."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path_factory.mktemp("claude-home")))
+
+
+@pytest.fixture(autouse=True)
 def _clear_cancel_dedup() -> None:
     """#525: ``_RECENT_CANCELS`` is module-level state that persists across
     tests. Without an explicit clear, two tests using the same

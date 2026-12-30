@@ -47,7 +47,7 @@ For each message, Untether:
 
 Untether allows parallel runs across **different threads**, but enforces serialisation within a thread:
 
-- Telegram side: jobs are queued FIFO per thread. Prompts sent within about a second of each other are merged into one job first, and `/cancel`, `/new` and `/continue` drop anything still waiting in that window.
+- Telegram side: jobs are queued FIFO per thread. Prompts sent within about a second of each other are merged into one job first, and `/cancel`, `/new` and `/continue` drop anything still waiting in that window (except a `/<project>` on its own before `/continue` in a forum topic: that switches the topic first).
 - A chat's first run has no resume token until its engine reports the session, so a message sent in that window waits for it and then queues behind it, resuming the same conversation instead of starting a second one; `/cancel` and `/new` drop such a waiting message and say so ([#1157](https://github.com/littlebearapps/untether/issues/1157)).
 - Runner side: runners enforce per-resume-token locks (so the same session can’t be resumed concurrently). A `/continue` run locks the real session id it resumes, not a shared placeholder ([#817](https://github.com/littlebearapps/untether/issues/817)).
 

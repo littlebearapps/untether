@@ -2141,10 +2141,14 @@ _UNREAD_NOTE = (
 )
 # #1835: the plan file turned out not to hold what the user's card shows.
 _PLAN_CHANGED_DENY = (
-    "Not approved yet: the plan file doesn't hold the plan the user was shown. "
+    "Not approved yet: the plan file doesn't hold the plan the user was asked "
+    "about. "
     "Either your write to it failed or came late, or someone changed the file. "
     "Read it now. Keep any change you didn't make: it's probably the user's. Write "
     "your plan again only if your own write is missing, then call ExitPlanMode again."
+)
+_PLAN_NOT_CLAUDES_TITLE = (
+    "↩️ Plan sent back: something else changed the plan file, so the next card shows it"
 )
 # #1822: a steered message Claude hasn't read when it asks to leave plan mode.
 _UNREAD_MESSAGE_DENY = (
@@ -2478,6 +2482,11 @@ class ClaudeStreamState:
     # read the file. It is the source of truth: ExitPlanMode's ``input.plan``
     # lags it by one write when both are issued in the same message.
     plan_writes: dict[str, tuple[str, str | None, bool]] = field(default_factory=dict)
+    # #1913: per plan file, its text as Claude last left it, or as approved on an
+    # outline card since. None: can't be told, so it's no longer Claude's.
+    plan_written: dict[str, str | None] = field(default_factory=dict)
+    # The plan on the newest outline card for that file, approved or not.
+    plan_shown: dict[str, str | None] = field(default_factory=dict)
     # #1860: per ExitPlanMode request, its plan file and the writes before it.
     # The CLI holds a later one until the request is answered, but its call can
     # reach us before the request does: so taken at ExitPlanMode's own call.
@@ -8155,8 +8164,102 @@ def _note_plan_basis(
     state.plan_bases[request_id] = path, before
 
 
+def _patched(before: str, hunks: Any) -> str | None:
+    """*before* with the CLI's ``structuredPatch``; None if it doesn't fit."""
+    lines, out, at = before.split("\n"), [], 0
+    try:
+        for hunk in hunks:
+            start = hunk["oldStart"] - 1
+            out += lines[at:start]
+            out += [line[1:] for line in hunk["lines"] if line[0] in " +"]
+            at = start + hunk["oldLines"]
+    except (KeyError, TypeError, IndexError):
+        return None
+    return "\n".join(out + lines[at:])
+
+
+def _plan_after_edit(state: ClaudeStreamState, path: str, report: Any) -> str | None:
+    """#1913: the plan file as Claude's Edit left it, from what the CLI reports
+    (``tool_use_result``, 2.1.358). None if that can't be told, or if something
+    else had changed the file before."""
+    if not isinstance(report, dict):
+        return None
+    before, old, new = (
+        text.replace("\r\n", "\n") if isinstance(text, str) else None
+        for text in map(report.get, ("originalFile", "oldString", "newString"))
+    )
+    if before is None or not old or new is None:
+        return None
+    if not new and not old.endswith("\n") and f"{old}\n" in before:
+        old += "\n"  # the CLI takes the emptied line away too
+    if any(quote in old for quote in "“”‘’"):
+        # The CLI turns the new text's straight quotes into curly ones, and only
+        # its patch says so.
+        after = _patched(before, report.get("structuredPatch"))
+    else:
+        after = before.replace(old, new, -1 if report.get("replaceAll") else 1)
+    # An outline card may have shown the edited file already.
+    known = state.plan_written.get(path, before)
+    return after if known in (before, after) else None
+
+
+def _plan_file_gone(path: str) -> bool:
+    """Deleted, as far as can be told (Claude may run with another home)."""
+    return not os.path.lexists(path) and Path(path).parent.is_dir()
+
+
+def _plan_file_holds(path: str, text: str | None) -> bool:
+    """Is this what the CLI would carry out? Not ``_read_plan_file``: a huge file,
+    or a link out of the plans folder, is no text to show, but it counts."""
+    if text is None:
+        return False
+    if not os.path.lexists(path):
+        return text == "" or not Path(path).parent.is_dir()
+    try:
+        if not Path(path).is_file():
+            return False
+        with open(path, encoding="utf-8", errors="replace") as file:
+            return file.read(len(text) + 1) == text
+    except OSError:
+        return False
+
+
+def _plan_is_claudes(state: ClaudeStreamState, request_id: str) -> bool:
+    """#1913: does the plan file hold what Claude wrote (or the person approved on
+    an outline card)? An ordinary card doesn't show the plan, so its Approve can't
+    stand for a change by something else. True when there is nothing to compare:
+    no write in this process, or one without a result yet."""
+    path, before = state.plan_bases.get(request_id, (None, frozenset()))
+    if path not in state.plan_written or any(
+        file == path and not done and use_id in before
+        for use_id, (file, _, done) in state.plan_writes.items()
+    ):
+        return True
+    return _plan_file_holds(path, state.plan_written[path])
+
+
+def _plan_from_before(state: ClaudeStreamState, request_id: str) -> bool:
+    """#1913: a plan that no full write in this process accounts for. What the
+    file held when the last process ended isn't known."""
+    path, before = state.plan_bases.get(request_id, (None, frozenset()))
+    if path is None or path in state.plan_written or not os.path.lexists(path):
+        return False
+    if any(
+        file == path and text and use_id in before
+        for use_id, (file, text, _) in state.plan_writes.items()
+    ):
+        return False  # one without a result yet
+    text = _read_plan_file(path)
+    return text is None or bool(text.strip())
+
+
 def _plan_file_write_done(
-    state: ClaudeStreamState, factory: EventFactory, tool_use_id: str, *, ok: bool
+    state: ClaudeStreamState,
+    factory: EventFactory,
+    tool_use_id: str,
+    *,
+    ok: bool,
+    report: Any = None,
 ) -> list[UntetherEvent]:
     """A plan-file write has its result. A failed one never was the plan. The
     result can come after a card for a request in the same message: one that
@@ -8170,6 +8273,10 @@ def _plan_file_write_done(
                 break
             if state.plan_writes[older][0] == path:
                 del state.plan_writes[older]
+        if content is not None:
+            state.plan_written[path] = content
+        elif path in state.plan_written:  # else see ``_plan_from_before``
+            state.plan_written[path] = _plan_after_edit(state, path, report)
         if _read_plan_file(path) is not None:  # from now on the file decides
             content = None
         state.plan_writes[tool_use_id] = path, content, True
@@ -8181,15 +8288,19 @@ def _plan_file_write_done(
         if _REQUEST_TO_SESSION.get(rid) != session_id:
             del state.outline_plans[rid]  # answered
             continue
-        if rid not in state.outline_shown:  # an ordinary card: nothing to correct
+        if ordinary := rid not in state.outline_shown:
             file, before = state.plan_bases.get(rid, (None, ()))
-            # A failed write changed nothing: if the file did, someone else did it.
-            if ok and file == path and tool_use_id in before:
-                _note_card_plan(
-                    state, rid, _waiting_plan(state, rid, session_id=session_id)
-                )
-            continue
-        if (
+            if file != path or tool_use_id not in before:
+                continue
+            # A tap that is under way does this check itself.
+            if rid in _INFLIGHT_CONTROL_RESPONSES or _plan_is_claudes(state, rid):
+                # A failed write changed nothing: if the file did, someone else did it.
+                if ok:
+                    _note_card_plan(
+                        state, rid, _waiting_plan(state, rid, session_id=session_id)
+                    )
+                continue
+        elif (
             rid in _INFLIGHT_CONTROL_RESPONSES
             or _waiting_plan(state, rid, session_id=session_id) == shown
         ):
@@ -8209,7 +8320,11 @@ def _plan_file_write_done(
             "control_request.plan_changed", request_id=rid, session_id=session_id
         )
         completed = _complete_control_action(
-            state, rid, title="↩️ Plan sent back: this card didn't show the plan file"
+            state,
+            rid,
+            title=_PLAN_NOT_CLAUDES_TITLE
+            if ordinary
+            else "↩️ Plan sent back: this card didn't show the plan file",
         )
         if completed is not None:
             events.append(completed)
@@ -8218,9 +8333,16 @@ def _plan_file_write_done(
 
 def _read_plan_file(path_str: str) -> str | None:
     """Read the plan file, bounded and only if it still resolves to a plan
-    file (no symlink escape). ``None`` on any problem."""
+    file (no symlink escape; the config folder itself may be a link, #1913).
+    ``None`` on any problem."""
     try:
-        path = Path(path_str).resolve(strict=True)
+        path = Path(path_str)
+        if (
+            not _is_plan_file_path(path)
+            or path.is_symlink()
+            or path.parent.is_symlink()
+        ):
+            path = path.resolve(strict=True)
         if not _is_plan_file_path(path) or not path.is_file():
             return None
         if path.stat().st_size > _PLAN_FILE_MAX_BYTES:
@@ -8284,28 +8406,19 @@ def _unread_steers(state: ClaudeStreamState) -> set[str]:
 
 
 def _send_plan_back(
-    state: ClaudeStreamState,
-    factory: EventFactory,
-    request_id: str,
-    unread: set[str],
+    state: ClaudeStreamState, request_id: str, *, reason: str, deny: str, title: str
 ) -> list[UntetherEvent]:
-    state.plan_sent_back |= unread
-    _drop_exitplanmode_plan(state, request_id, rejected=False, reason="unread_message")
+    """Refuse a plan request before it gets a card; Claude asks again."""
+    _drop_exitplanmode_plan(state, request_id, rejected=False, reason=reason)
     _REQUEST_TO_INPUT.pop(request_id, None)
     _REQUEST_TO_TOOL_NAME.pop(request_id, None)
-    state.auto_deny_queue.append((request_id, _UNREAD_MESSAGE_DENY))
-    logger.info(
-        "control_request.plan_sent_back",
-        request_id=request_id,
-        session_id=factory.resume.value if factory.resume else None,
-        unread=len(unread),
-    )
+    state.auto_deny_queue.append((request_id, deny))
     state.note_seq += 1
     return [
         state.factory.action_completed(
             action_id=f"claude.plan_sent_back.{state.note_seq}",
             kind="note",
-            title="↩️ Plan sent back: Claude hadn't read your last message yet",
+            title=title,
             ok=True,
             level="info",
         )
@@ -8325,6 +8438,19 @@ def _note_card_plan(
     state.outline_with_file &= state.outline_plans.keys()
     if (_plan_file_text(state, request_id) or "").strip():
         state.outline_with_file.add(request_id)
+
+
+def _note_plan_approved(state: ClaudeStreamState, request_id: str) -> None:
+    """#1913: an outline card with an Approve shows the whole plan, whoever wrote
+    it: from now on the file may hold that."""
+    path, _ = state.plan_bases.get(request_id, (None, None))
+    shown = state.outline_plans.get(request_id)
+    if path is None or request_id not in state.outline_shown:
+        return
+    if _plan_file_holds(path, shown):
+        state.plan_written[path] = shown
+    elif path in state.plan_written:  # blank or gone: the request's own plan
+        state.plan_written[path] = _read_plan_file(path) or ""
 
 
 def _waiting_plan(
@@ -8347,6 +8473,18 @@ def _plan_changed_under_card(
     """#1860, #1856: Approve would carry out another plan than the card is about.
     The CLI reads the plan file at the approval (2.1.358), not at its request."""
     shown = state.outline_plans[request_id]
+    path, before = state.plan_bases.get(request_id, (None, frozenset()))
+    if request_id not in state.outline_shown and path is not None:
+        # #1913: an ordinary card. A write without a result can't be checked yet.
+        waits = [
+            content
+            for use_id, (file, content, done) in state.plan_writes.items()
+            if file == path and use_id in before and not done
+        ]
+        if None in waits or (waits and _plan_file_gone(path)):
+            return True
+        if not _plan_is_claudes(state, request_id):
+            return True
     body, source = _resolve_exitplanmode_plan(
         state,
         request_id,
@@ -8357,6 +8495,14 @@ def _plan_changed_under_card(
     if (body if body and body.strip() else None) != shown:
         return True
     disk = _plan_file_text(state, request_id)
+    if (
+        disk is None
+        and path is not None
+        # Too big, or a link out of the plans folder: no card can show it.
+        and os.path.lexists(path)
+        and not _plan_file_holds(path, shown)
+    ):
+        return True
     if source == "write":
         # #1913: what Claude wrote, but its write has no result yet. By the time
         # of a tap it's on disk, so the file must say the same.
@@ -10087,6 +10233,7 @@ def _translate_claude_event_base(
                         factory,
                         tool_use_id,
                         ok=getattr(content, "is_error", False) is not True,
+                        report=event.tool_use_result,
                     )
                 )
                 action = state.pending_actions.pop(tool_use_id, None)
@@ -10547,7 +10694,20 @@ def _translate_claude_event_base(
                 # At most once per message, so this can't loop.
                 and (unread := _unread_steers(state) - state.plan_sent_back)
             ):
-                return _send_plan_back(state, factory, request_id, unread)
+                state.plan_sent_back |= unread
+                logger.info(
+                    "control_request.plan_sent_back",
+                    request_id=request_id,
+                    session_id=factory.resume.value if factory.resume else None,
+                    unread=len(unread),
+                )
+                return _send_plan_back(
+                    state,
+                    request_id,
+                    reason="unread_message",
+                    deny=_UNREAD_MESSAGE_DENY,
+                    title="↩️ Plan sent back: Claude hadn't read your last message yet",
+                )
 
             # Auto-approve ExitPlanMode in "auto" permission mode
             if isinstance(request, claude_schema.ControlCanUseToolRequest):
@@ -10649,6 +10809,31 @@ def _translate_claude_event_base(
                 tool_name = getattr(request, "tool_name", "")
                 if tool_name == "ExitPlanMode" and factory.resume:
                     session_id = factory.resume.value
+                    path = state.plan_bases.get(request_id, (None,))[0]
+                    if _plan_from_before(state, request_id) or (
+                        path in state.plan_shown
+                        and not _plan_is_claudes(state, request_id)
+                        and _plan_file_holds(path, state.plan_shown[path])
+                    ):
+                        # Shown (again) in full on this very card.
+                        _OUTLINE_PENDING.add(session_id)
+                    if session_id not in _OUTLINE_PENDING and not _plan_is_claudes(
+                        state, request_id
+                    ):
+                        # #1913: the next one gets a card that shows the plan.
+                        _OUTLINE_PENDING.add(session_id)
+                        logger.info(
+                            "control_request.plan_changed",
+                            request_id=request_id,
+                            session_id=session_id,
+                        )
+                        return _send_plan_back(
+                            state,
+                            request_id,
+                            reason="plan_changed",
+                            deny=_PLAN_CHANGED_DENY,
+                            title=_PLAN_NOT_CLAUDES_TITLE,
+                        )
                     text_len = state.max_text_len_since_cooldown
 
                     # #659: on plan-file CLIs (≥ ~2.1.2xx) the plan body
@@ -10760,6 +10945,8 @@ def _translate_claude_event_base(
                                 outline = f"{outline}\n\n---\n\n{_UNREAD_NOTE}"
                             state.outline_shown[request_id] = outline
                             _note_card_plan(state, request_id, plan)
+                            if path := state.plan_bases.get(request_id, (None,))[0]:
+                                state.plan_shown[path] = plan
                             outline_detail["outline_full_text"] = outline
                             # #383: say what approving does.
                             if caption := _plan_approve_caption(state):
@@ -11266,6 +11453,7 @@ class ClaudeRunner(ResumeTokenMixin, JsonlSubprocessRunner):
             )
         if plan_state is not None:
             if approved:
+                _note_plan_approved(plan_state, request_id)
                 _approve_exitplanmode_plan(
                     plan_state, request_id, session_id=plan_session, source="telegram"
                 )

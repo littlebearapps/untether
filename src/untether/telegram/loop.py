@@ -7,7 +7,14 @@ import shlex
 import sys
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from functools import partial
 from operator import eq
@@ -1579,6 +1586,21 @@ class _MediaGroupState:
     dropped_by: str | None = None
 
 
+@dataclass(slots=True, eq=False)
+class _TopicSwitch:
+    """#1949: a message with a ``/<project>`` in a topic, from the moment it no
+    longer waits for more text until the topic has that project, or won't."""
+
+    landed: Callable[[], None]
+    bound: bool = False
+    # When it was over and its sender had been told.
+    ended_at: float = float("inf")
+
+    def decide(self, bound: bool) -> None:
+        self.bound = bound
+        self.landed()
+
+
 @dataclass(slots=True)
 class _PendingPrompt:
     msg: TelegramIncomingMessage
@@ -1601,6 +1623,9 @@ class _PendingPrompt:
     settings_pending: bool = False
     # #1895: the engine's own ``/compact``.
     compact_command: bool = False
+    # #1949: the text of the first message, once others were merged into it.
+    first_text: str | None = None
+    topic_switch: _TopicSwitch | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2042,6 +2067,9 @@ class ForwardCoalescer:
             existing.cancel_scope.cancel()
         parts = [text for text in (existing.text, pending.text) if text.strip()]
         pending.text = "\n\n".join(parts)
+        pending.first_text = (
+            existing.text if existing.first_text is None else existing.first_text
+        )
         pending.forwards = [*existing.forwards, *pending.forwards]
         # #1822: the merged prompt is as old as its first part.
         pending.msg = replace(
@@ -3617,9 +3645,14 @@ async def run_main_loop(
                 modes = [mode_now(chat_id, thread_id, engine)]
                 if message_id is not None:
                     modes += arrival_mode.arrival_modes(chat_id, message_id, engine)
-                if turn is not None and turn.trigger_permission_mode is not None:
-                    modes = [m for m in modes if m not in ("plan", "plan-auto")]
                 runner = _engine_runner(cfg.runtime, engine)
+                if turn is not None and turn.trigger_permission_mode is not None:
+                    modes = [
+                        mode
+                        for mode in modes  # or by ``permission_mode`` in the config
+                        if real_permission_mode(engine, mode, runner)
+                        not in ("plan", "plan-auto")
+                    ]
                 than = turn.permission_mode if turn is not None else None
                 for mode in modes:
                     if stricter_than(engine, mode, than, runner) is not None:
@@ -3999,26 +4032,39 @@ async def run_main_loop(
             async def start_thread_job(job: ThreadJob) -> None:
                 from ..utils.antigravity_plan import run_starting
 
+                begun: bool | None = None
+
+                def dropped() -> bool:  # #1948
+                    nonlocal begun
+                    if begun is None:
+                        begun = scheduler.begin(job)
+                    return not begun
+
+                arrival_order.SETTLED.set(dropped)
                 with run_starting(
                     job.resume_token,
                     cast(int, job.chat_id),
                     cast(int | None, job.thread_id),
                 ):
-                    await run_job(
-                        cast(int, job.chat_id),
-                        cast(int, job.user_msg_id),
-                        job.text,
-                        job.resume_token,
-                        job.context,
-                        cast(int | None, job.thread_id),
-                        job.session_key,
-                        None,
-                        scheduler.note_thread_known,
-                        None,
-                        job.progress_ref,
-                        superseded=job.superseded,
-                        save_topic=job.save_topic,
-                    )
+                    try:
+                        await run_job(
+                            cast(int, job.chat_id),
+                            cast(int, job.user_msg_id),
+                            job.text,
+                            job.resume_token,
+                            job.context,
+                            cast(int | None, job.thread_id),
+                            job.session_key,
+                            None,
+                            scheduler.note_thread_known,
+                            None,
+                            job.progress_ref,
+                            superseded=job.superseded,
+                            save_topic=job.save_topic,
+                            stopped=dropped,
+                        )
+                    finally:
+                        dropped()  # it never began
 
             from ..live_followup import close_outdated_session, inject_live_followup
 
@@ -4438,6 +4484,7 @@ async def run_main_loop(
                 topic_key: tuple[int, int] | None,
                 chat_project: str | None,
                 reply: Callable[..., Awaitable[None]],
+                decided: Callable[[bool], None] | None = None,
             ) -> tuple[RunContext | None, bool]:
                 effective_context = ambient_context
                 if (
@@ -4453,6 +4500,7 @@ async def run_main_loop(
                         topic_key=topic_key,
                         context=resolved.context,
                         context_source=resolved.context_source,
+                        decided=decided,
                     )
                     effective_context = resolved.context
                 if (
@@ -4628,6 +4676,7 @@ async def run_main_loop(
                     chat_session_key=chat_session_key,
                     reply_id=reply_id,
                     followup_override=followup_override,
+                    handled=partial(arrival_order.done, ticket),
                 ):
                     arrival_mode.started(chat_id, user_msg_id)
                     return
@@ -4892,6 +4941,7 @@ async def run_main_loop(
                 chat_session_key: tuple[int, int | None] | None,
                 reply_id: int | None,
                 followup_override: str | None,
+                handled: Callable[[], None],
             ) -> bool:
                 """#775: steer a plain-text/voice prompt into the chat's live
                 Claude session when the follow-up mode says so. The target is
@@ -4976,6 +5026,7 @@ async def run_main_loop(
                     sender_id=msg.sender_id,
                     may_answer=may_answer,
                     project=resolved.context.project if resolved.context else None,
+                    handled=handled,
                 )
 
             async def run_prompt_from_upload(
@@ -5010,7 +5061,111 @@ async def run_main_loop(
                     reply_id=reply_id,
                 )
 
-            async def _dispatch_pending_prompt(pending: _PendingPrompt) -> None:
+            # #1949: each sender's last one per topic.
+            topic_switches: dict[ForwardKey, _TopicSwitch] = {}
+
+            def _end_switch(pending: _PendingPrompt) -> None:
+                if (switch := pending.topic_switch) is not None:
+                    switch.ended_at = min(switch.ended_at, time.monotonic())
+                    switch.landed()
+
+            def _starts_nothing(
+                pending: _PendingPrompt, resolved: ResolvedMessage
+            ) -> bool:
+                msg = pending.msg
+                return (
+                    not resolved.prompt.strip()
+                    and resolved.resume_token is None
+                    and not pending.forwards
+                    and (
+                        not (
+                            msg.reply_quote_text
+                            or msg.reply_reference_text
+                            or msg.reply_to_text
+                        )
+                        or _reply_targets_running_progress(
+                            state.running_tasks, msg.chat_id, msg.reply_to_message_id
+                        )
+                    )
+                )
+
+            def _switches_topic(
+                pending: _PendingPrompt, *, alone: bool = False
+            ) -> bool:
+                """#1949: it changes the topic's project (``alone``: and starts
+                nothing), or would if its directives were valid."""
+                if (
+                    state.topic_store is None
+                    or pending.topic_key is None
+                    or not pending.text.lstrip().startswith(("/", "@"))
+                ):
+                    return False
+                try:
+                    resolved = cfg.runtime.resolve_message(
+                        text=pending.text,
+                        reply_text=pending.msg.routing_reply_text,
+                        ambient_context=pending.ambient_context,
+                        chat_id=pending.msg.chat_id,
+                    )
+                except DirectiveError:
+                    return True
+                return resolved.context_source == "directives" and (
+                    not alone or _starts_nothing(pending, resolved)
+                )
+
+            def _switch_first(msg: TelegramIncomingMessage, command: str) -> None:
+                """#1949: its sender's /<project> on its own that waits for more
+                text in this topic is handled before /continue; what was merged
+                with it or forwarded behind it is dropped, as any prompt there.
+                #1296: before /planmode too, with all that waits with it."""
+                key = _forward_key(msg)
+                pending = state.pending_prompts.get(key)
+                if pending is None:
+                    return
+                if command != "continue":
+                    if _switches_topic(pending):
+                        forward_coalescer.flush(key, reason=command)
+                    return
+                switch = replace(
+                    pending,
+                    text=pending.text
+                    if pending.first_text is None
+                    else pending.first_text,
+                    forwards=[],
+                    merged_message_ids=[],
+                )
+                if not _switches_topic(switch, alone=True):
+                    return
+                others = len(pending.merged_message_ids) + len(pending.forwards)
+                if not others:
+                    forward_coalescer.flush(key, reason=command)
+                    return
+                forward_coalescer.drop(key, reason="continue")
+                tg.start_soon(_dispatch_pending_prompt, switch)
+                tg.start_soon(
+                    partial(
+                        make_reply(cfg, pending.msg),
+                        text=dropped_notice(others, command="continue"),
+                    )
+                )
+
+            def _dispatch_pending_prompt(
+                pending: _PendingPrompt,
+            ) -> Coroutine[Any, Any, None]:
+                # #1949: not in the coroutine, so that a message handled before
+                # its task starts already waits for the switch, as for /ctx set.
+                if _switches_topic(pending):
+                    msg = pending.msg
+                    pending.topic_switch = topic_switches[_forward_key(msg)] = (
+                        _TopicSwitch(
+                            settings_barrier.announce(
+                                msg.chat_id, msg.message_id, "ctx"
+                            )
+                        )
+                    )
+                return _dispatch_pending_prompt_in_line(pending)
+
+            async def _dispatch_pending_prompt_in_line(pending: _PendingPrompt) -> None:
                 # #1157: routed from the moment the coalescer hands it over;
                 # #1164: and in line, in the order the coalescer hands over.
                 route = first_start.route()
@@ -5022,6 +5177,7 @@ async def run_main_loop(
                 try:
                     await _dispatch_pending_prompt_routed(pending, route, ticket)
                 finally:
+                    _end_switch(pending)
                     arrival_order.done(ticket)
                     first_start.close_route(route)
 
@@ -5072,9 +5228,21 @@ async def run_main_loop(
                 ticket: arrival_order.Ticket,
             ) -> None:
                 msg = pending.msg
-                reply = make_reply(cfg, msg)
-                if pending.settings_pending:
+
+                async def reply(*, text: str) -> None:
+                    """It won't run. #1948: /cancel isn't for it any more, however
+                    long this waits for Telegram's send limit."""
+                    arrival_order.done(ticket)
+                    await make_reply(cfg, msg)(text=text)
+
+                switch = pending.topic_switch
+                decided = switch.decide if switch is not None else None
+                if pending.settings_pending or switch is not None:
                     if await settings_late(msg, ticket):
+                        return
+                    if ticket.dropped_by is not None:
+                        # #1949: before it changes the topic's project.
+                        await reply(text=dropped_notice(1, command=ticket.dropped_by))
                         return
                     (
                         pending.chat_project,
@@ -5088,23 +5256,11 @@ async def run_main_loop(
                         chat_id=msg.chat_id,
                     )
                 except DirectiveError as exc:
+                    if decided is not None:
+                        decided(False)
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
                     return
-                if (
-                    not resolved.prompt.strip()
-                    and resolved.resume_token is None
-                    and not pending.forwards
-                    and (
-                        not (
-                            msg.reply_quote_text
-                            or msg.reply_reference_text
-                            or msg.reply_to_text
-                        )
-                        or _reply_targets_running_progress(
-                            state.running_tasks, msg.chat_id, msg.reply_to_message_id
-                        )
-                    )
-                ):
+                if _starts_nothing(pending, resolved):
                     # #1810: one tap in the command menu sends a bare
                     # `/<project>`; it used to run with the prompt "continue".
                     logger.info(
@@ -5112,6 +5268,9 @@ async def run_main_loop(
                         chat_id=msg.chat_id,
                         user_msg_id=msg.message_id,
                     )
+                    # #1949: it needs no place, and what comes next shouldn't
+                    # wait for the topic's new name or the reply.
+                    arrival_order.done(ticket)
                     text = pending.text.strip()
                     if not text:  # a voice note without speech
                         await reply(
@@ -5127,6 +5286,7 @@ async def run_main_loop(
                         context=resolved.context,
                         context_source=resolved.context_source,
                         ran=False,
+                        decided=decided,
                     )
                     project = _format_context(cfg.runtime, resolved.context)
                     await reply(
@@ -5164,7 +5324,9 @@ async def run_main_loop(
                     topic_key=pending.topic_key,
                     chat_project=pending.chat_project,
                     reply=reply,
+                    decided=decided,
                 )
+                _end_switch(pending)  # not when its run is over
                 if not ok:
                     return
                 await dispatch_prompt_run(
@@ -5187,19 +5349,37 @@ async def run_main_loop(
                 msg: TelegramIncomingMessage,
                 prompt_text: str,
                 ctx: TelegramMsgContext,
-                settings_pending: bool,
+                switch: _TopicSwitch | None,
                 ticket: arrival_order.Ticket,
             ) -> None:
                 """#1887: ``/continue`` waits for the settings commands sent
-                before it, as a prompt does: mode, engine and project."""
+                before it, as a prompt does: mode, engine and project.
+                *switch* (#1949): its sender's last ``/<project>`` message."""
                 try:
-                    ambient_context = ctx.ambient_context
-                    if settings_pending:
-                        if await settings_late(msg, ticket):
-                            return
-                        _, ambient_context = await resolve_ambient_context(
-                            ctx.chat_id, ctx.topic_key
+                    if await settings_late(msg, ticket):
+                        return
+                    _, ambient_context = await resolve_ambient_context(
+                        ctx.chat_id, ctx.topic_key
+                    )
+                    if (
+                        switch is not None
+                        and not switch.bound
+                        # It may have waited behind a voice note since.
+                        and switch.ended_at >= msg.received_at
+                        and ticket.dropped_by is None
+                    ):
+                        logger.info(
+                            "continue.topic_not_switched",
+                            chat_id=msg.chat_id,
+                            user_msg_id=msg.message_id,
                         )
+                        arrival_order.done(ticket)  # #1948
+                        await make_reply(cfg, msg)(
+                            text="/continue wasn't started: the message you sent just"
+                            " before it didn't change this topic's project. Send"
+                            " /continue again to go on without it."
+                        )
+                        return
                     try:
                         resolved = cfg.runtime.resolve_message(
                             text=prompt_text,
@@ -5208,6 +5388,7 @@ async def run_main_loop(
                             chat_id=ctx.chat_id,
                         )
                     except DirectiveError as exc:
+                        arrival_order.done(ticket)  # #1948
                         await make_reply(cfg, msg)(
                             text=error_reply(exc, DIRECTIVE_NEXT_STEP)
                         )
@@ -5397,6 +5578,7 @@ async def run_main_loop(
                 landed = await settings_barrier.wait_before(msg.chat_id, msg.message_id)
                 if landed or ticket.dropped_by is not None:
                     return False
+                arrival_order.done(ticket)  # #1948: before a reply that can wait
                 await make_reply(cfg, msg)(text=settings_barrier.NOT_HANDLED)
                 return True
 
@@ -5580,6 +5762,11 @@ async def run_main_loop(
                 if classification.is_media_group_document:
                     media_group_buffer.add(msg)
                     return
+                # #1949: before the first await: its window or the lookup of
+                # who sent it may end meanwhile.
+                if classification.command_id in ("continue", "planmode"):
+                    _switch_first(msg, classification.command_id)
+                topic_switch = topic_switches.get(forward_key)
                 settings_pending = settings_barrier.pending_before(
                     msg.chat_id, msg.message_id
                 )
@@ -5657,7 +5844,7 @@ async def run_main_loop(
                         msg,
                         args_text.strip(),
                         ctx,
-                        settings_pending,
+                        topic_switch,
                         arrival_order.take(
                             _arrival_scope(msg, chat_session_key, topic_key)
                         ),
@@ -5810,12 +5997,18 @@ async def run_main_loop(
                             topic_store=state.topic_store,
                         )
 
-                        async def at_settled(*args: Any) -> None:
-                            """#1804: as a prompt, after the settings commands
-                            sent before it. The engine is the last but one."""
-                            dropped, context = await settled_in_line(msg)
-                            if dropped:
-                                return
+                        async def dispatch_settled(*args: Any) -> None:
+                            """After the settings commands sent before it: ``/at``
+                            as a prompt (#1804); a settings command has waited for
+                            them itself (#1296). The engine is the last but one."""
+                            if command_id == "at":
+                                dropped, context = await settled_in_line(msg)
+                                if dropped:
+                                    return
+                            else:
+                                _, context = await resolve_ambient_context(
+                                    chat_id, topic_key
+                                )
                             resolution = await resolve_engine_defaults(
                                 explicit_engine=None,
                                 context=context,
@@ -5850,8 +6043,10 @@ async def run_main_loop(
                         ).start_soon(
                             # #950: /at freezes the engine + context a plain
                             # prompt here would use (topic/chat defaults).
-                            at_settled
-                            if command_id == "at" and settings_pending
+                            dispatch_settled
+                            if settings_pending
+                            and command_id
+                            in {"at", *settings_barrier.SETTINGS_COMMANDS}
                             else partial(
                                 dispatch_command, ambient_context=ambient_context
                             ),
