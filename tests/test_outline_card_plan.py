@@ -1197,6 +1197,49 @@ async def test_1913_a_plan_changed_before_the_card_is_sent_back(
     assert _verdict(stdin) == "allow" and state.last_exitplanmode_plan == now
 
 
+@pytest.mark.parametrize("how", ["huge", "link out", "link to nothing"])
+async def test_1913_a_file_that_cannot_be_shown_is_not_approved(
+    plan_file: Path, tmp_path: Path, how: str
+) -> None:
+    """The CLI would read it; no card can show it, so none approves it."""
+    state, stdin = _epm._live_session()
+    _write(state, "w1", plan_file, _plan("this"))
+    plan_file.write_text(_plan("this"))
+    _result(state, "w1", ok=True)
+    if how == "huge":
+        plan_file.write_text(_plan("this") + "x" * claude_mod._PLAN_FILE_MAX_BYTES)
+    else:
+        plan_file.unlink()
+        plan_file.symlink_to(tmp_path / "other.txt")
+        if how == "link out":
+            (tmp_path / "other.txt").write_text(_plan("other"))
+    _exit(state, "r1", "x", plan_file)
+    assert _sent_back(state, "r1")
+    state.auto_deny_queue.clear()
+    _hold_of(_exit(state, "r2", "x", plan_file))
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "deny" and state.last_exitplanmode_plan is None
+
+
+@pytest.mark.parametrize("how", ["huge", "linked config folder"])
+async def test_1913_claudes_own_plan_is_no_change_even_if_it_cannot_be_shown(
+    tmp_path: Path, how: str
+) -> None:
+    real = tmp_path / "dotfiles" / "claude" / "plans"
+    real.mkdir(parents=True)
+    (tmp_path / ".claude").symlink_to(real.parent)
+    path = tmp_path / ".claude" / "plans" / "p.md"
+    body = _plan("this") * (2000 if how == "huge" else 1)
+    state, stdin = _epm._live_session()
+    _write(state, "w1", path, body)
+    path.write_text(body)
+    _result(state, "w1", ok=True)
+    _exit(state, "r1", "x", path)
+    assert not state.auto_deny_queue
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"
+
+
 async def test_1913_no_false_alarm_after_edits(plan_file: Path) -> None:
     """What the CLI (2.1.358) reports about an Edit gives the plan as Claude left
     it: also when it deletes a line, and with Windows line endings."""

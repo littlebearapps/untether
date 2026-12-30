@@ -8191,17 +8191,25 @@ def _plan_is_claudes(state: ClaudeStreamState, request_id: str) -> bool:
     """#1913: does the plan file hold what Claude wrote (or an outline card has
     shown)? An ordinary card doesn't show the plan, so its Approve can't stand
     for a change by something else. True when there is nothing to compare: no
-    write in this process, one without a result yet, or an unreadable file."""
+    write in this process, or one without a result yet."""
     path, before = state.plan_bases.get(request_id, (None, frozenset()))
     if path not in state.plan_written or any(
         file == path and not done and use_id in before
         for use_id, (file, _, done) in state.plan_writes.items()
     ):
         return True
-    disk = _read_plan_file(path)
-    if disk is None and not _plan_file_gone(path):
-        return True
-    return (disk or "") == state.plan_written[path]
+    written = state.plan_written[path]
+    if not os.path.lexists(path):
+        return written == "" or not Path(path).parent.is_dir()
+    try:
+        # Not ``_read_plan_file``: a huge file, or a link out of the plans folder,
+        # is no text to show, but what the CLI would carry out. Only compared here.
+        if written is None or not Path(path).is_file():
+            return False
+        with open(path, encoding="utf-8", errors="replace") as file:
+            return file.read(len(written) + 1) == written
+    except OSError:
+        return False
 
 
 def _plan_file_write_done(
@@ -8437,6 +8445,9 @@ def _plan_changed_under_card(
     if (body if body and body.strip() else None) != shown:
         return True
     disk = _plan_file_text(state, request_id)
+    if disk is None and path is not None and os.path.lexists(path):
+        # Too big, or a link out of the plans folder: no card can show it.
+        return not _plan_is_claudes(state, request_id)
     if source == "write":
         # #1913: what Claude wrote, but its write has no result yet. By the time
         # of a tap it's on disk, so the file must say the same.
