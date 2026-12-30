@@ -4,6 +4,7 @@ plan-auto (or looser) at that moment. #1881: /cancel before its run starts."""
 from __future__ import annotations
 
 import contextlib
+import itertools
 import threading
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
@@ -844,8 +845,20 @@ async def test_1889_no_approval_outlives_its_run(
     assert "Approved, but not carried out — nothing was changed." in card
 
 
-@pytest.mark.parametrize("engine", ["codex", "antigravity"])
-@pytest.mark.parametrize("then", ["run anyway", "cancel", "expires"])
+@pytest.mark.parametrize(
+    ("engine", "then"),
+    [
+        *itertools.product(
+            ["codex", "antigravity"], ["run anyway", "cancel", "expires"]
+        ),
+        # A further tap: the chat's mode counts again, also for a plan that a
+        # person approved. Plan mode is where such a chat normally is.
+        ("codex", "safe"),
+        ("codex", "ask-writes"),
+        ("codex", "plan"),
+        ("antigravity", "plan"),
+    ],
+)
 async def test_1889_an_approved_plan_past_the_daily_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: str, then: str
 ) -> None:
@@ -873,16 +886,23 @@ async def test_1889_an_approved_plan_past_the_daily_budget(
             yield _msg("/cancel", 12)
             await anyio.sleep(0.1)
             return
+        if then in ("safe", "ask-writes", "plan"):
+            await shared_prefs_store(tmp_path / "untether.toml").set_engine_override(
+                CHAT, engine, EngineOverrides(permission_mode=then), sets_mode=True
+            )
         call = notice()
         ((button,),) = call["message"].extra["reply_markup"]["inline_keyboard"]
         yield replace(
             _tap(plan), message_id=call["ref"].message_id, data=button["callback_data"]
         )
-        await _wait_for(lambda: runner.ran)
+        refused = "this chat is in a stricter mode now"
+        await _wait_for(lambda: runner.ran or refused in str(_texts(transport)))
 
     runner, transport = await _drive(tmp_path, engine, script)
     assert stood == [True]
-    assert runner.ran == ([PROMPTS[engine]] if then == "run anyway" else [])
+    assert runner.ran == ([PROMPTS[engine]] if then in ("run anyway", "plan") else [])
+    if then in ("safe", "ask-writes"):
+        assert "this chat is in a stricter mode now" in str(_texts(transport))
     assert plan_mod.cancel_approved(lambda _: True) == []  # nothing is left
     assert plan_mod._APPROVED == {}
     if then == "cancel":

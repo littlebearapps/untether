@@ -82,8 +82,8 @@ _OUTDATED_NEWER = " The newer plan is on the card above: check it, then approve 
 _OUTDATED_NONE = " Send a message to get a new plan."
 # #1874: a stricter mode came between a plan-auto approval and its run.
 _STRICTER_TEXT = (
-    "⚠️ The plan above wasn't carried out, and nothing was changed: this chat is "
-    "no longer in Plan first (auto), or its mode is being changed right now. "
+    "⚠️ The plan above wasn't carried out, and nothing was changed: this chat is in "
+    "a stricter mode now, or its mode is being changed right now. "
     "Send a message to go on."
 )
 _NOT_WHOLE_TEXT = (
@@ -490,8 +490,8 @@ async def refuse_outdated(
     """#1822: the approved run was about to start, but the conversation no
     longer holds the plan that was approved. Nothing runs: the card says so,
     and a message points at the newer plan's card, if there is one.
-    ``stricter`` (#1874): it was approved by itself, and the chat's mode has
-    become stricter since."""
+    ``stricter`` (#1874): the chat's mode has become stricter since. For a plan
+    that approved itself, or one that needs a further tap (Run anyway)."""
     plan, newer = antigravity_plan.drop_approval(request_id)
     logger.warning(
         "antigravity.plan.approval_outdated",

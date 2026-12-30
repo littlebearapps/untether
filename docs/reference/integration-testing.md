@@ -2609,3 +2609,9 @@ has: `[engines.antigravity]` or `[antigravity]`. Never add the other one: with b
 | Scenario | Steps | Expected |
 |---|---|---|
 | R363-1913b a plan file changed before the card ([#1913](https://github.com/littlebearapps/untether/issues/1913)) | Claude, `/planmode on`, without Pause & Outline. A watcher waits for a new `~/.claude/plans/*.md` (not the CLI's `.md.tmp`) and once (a) replaces it, (b) adds a line, (c) empties it, a few milliseconds after it appears. *Plan creating a file `<run>`.txt with the word yes.* (d) The same about a second later, after the write's result in the log and before the request. (e) Ask Claude to change one line of the plan, and replace the file right after its Edit. (f) Ten plans without a watcher, some after an Edit, one with a formatter-free project hook that only reads | (a) to (e), 5 of 5 each for (a) and (d): *Plan sent back: something else changed the plan file*, `control_request.plan_changed`, nothing of the changed plan on disk. Claude asks again, the outline card shows the file as it is, Approve goes through at the first tap. (f) Every plan is approved at the first tap, no `plan_changed` |
+
+### Plans and modes
+
+| Scenario | Steps | Expected |
+|---|---|---|
+| R363-1889b Run anyway after a stricter mode ([#1889](https://github.com/littlebearapps/untether/issues/1889), [#1874](https://github.com/littlebearapps/untether/issues/1874)) | Codex app-server, `/planmode on`, **Stop at limit** with a daily budget that is used up after the plan. *Plan creating the file `<run>`.txt*, **Approve**: *Daily budget reached*. `/config` → Approval policy → Safe, then **Run anyway**. Then the same with Ask before writes. Control: no switch, and a chat still in Plan first | *The plan above wasn't carried out … stricter mode now*, no file, `antigravity.plan.approval_outdated stricter=True`, no `subprocess.spawn`. Controls: the plan is carried out once |
