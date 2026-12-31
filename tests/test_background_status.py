@@ -1413,6 +1413,7 @@ async def test_1950_active_panel_still_owns_batch_and_accepts_late_fold() -> Non
     store = _Store([b1])
     manager = _manager(transport, store)
     await manager.after_turn()
+    assert manager.panel is not None
     b2 = _bash("b2", "fast sibling", started=1.0, status="completed", ended=2.0)
     store.tasks.append(b2)
     assert manager.fold_target_for(task_ids=["b2"]) is manager.panel

@@ -3833,6 +3833,9 @@ class _RealTranslateBridgeRunner:
     def is_resume_line(self, line: str) -> bool:
         return False
 
+    def extract_resume(self, text: str | None) -> ResumeToken | None:
+        return None
+
     async def run(self, prompt: str, resume: ResumeToken | None):
         import json
 
