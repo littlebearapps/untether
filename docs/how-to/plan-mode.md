@@ -13,7 +13,7 @@ When you're away from the terminal, you need confidence that your agent won't go
 
 **Plan** puts one checkpoint before any change: Claude drafts a plan without editing files, and you approve it (or tap Pause & Outline Plan) before changes start. On recent Claude Code versions (2.1.285) plan mode no longer blocks a `Write` itself; since v0.36.2 such an edit shows Approve / Deny buttons in Plan, and is approved for you in Plan-auto ([#882](https://github.com/littlebearapps/untether/issues/882)).
 
-**Plan-auto** keeps the plan phase but approves the plan-to-execution transition for you, so you don't tap a button for every ExitPlanMode.
+**Plan-auto** keeps the plan phase but approves the plan-to-execution transition for you, so you don't tap a button for every ExitPlanMode. It approves only the plan that Claude wrote: if something else changed the plan file, [you're asked](#the-plan-in-the-final-message).
 
 **Auto** hands the decision to Claude Code's own classifier rather than to Untether. Routine work — local edits, installing declared dependencies, read-only requests — runs without prompting, while risky actions are blocked: sending sensitive data to external endpoints, production deploys, force pushes, `rm -rf` on unresolvable targets. There's no plan phase at all. Questions the agent asks you still arrive as option buttons, and if the classifier blocks the same action repeatedly, Claude Code falls back to prompting you in Telegram.
 
@@ -173,6 +173,8 @@ Only a plan you actually approved gets that header. That means you tapped Approv
 Claude Code keeps the plan in a plan file and also sends a copy with its plan request. When it writes the file and asks for approval in the same step, that copy can still hold the *previous* plan. Untether takes the plan from the file instead, so the plan under the header is the one you approved. If Claude Code doesn't use a plan file and the copy matches a plan you denied, Untether leaves the plan out rather than label the denied text as approved ([#793](https://github.com/littlebearapps/untether/issues/793)).
 
 If something other than Claude changes the plan file (you, a sync tool, or a hook that formats files), Approve doesn't carry the change out unseen: the plan goes back to Claude, and the next card shows the whole plan as it is now. That applies from the moment Claude has written the plan, not only while a card waits. After a session was closed, the first card for an older plan shows it in full as well. If a formatter hook changes every plan, you see that longer card each time Claude writes one ([#1913](https://github.com/littlebearapps/untether/issues/1913)).
+
+In a `plan-auto` chat such a plan isn't approved for you either. It goes back to Claude once, the chat says *Plan sent back: something else changed the plan file*, and the next plan comes as a card with buttons. After that card, plans are approved for you again. A cron or webhook run has nobody to ask, so there the plan is denied and the run ends with the reason. If a formatter hook changes every plan, those runs are denied every time: leave the plans folder out of the hook, or use another mode for them ([#1961](https://github.com/littlebearapps/untether/issues/1961)). One thing Untether can't tell is whether an older plan changed while its session was closed. In `plan` chats the first card shows it in full; in `plan-auto` it's approved.
 
 ## Per-cron override (scheduled runs) {#cron-override}
 

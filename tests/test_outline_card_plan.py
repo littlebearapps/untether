@@ -1626,3 +1626,239 @@ async def test_1860_line_endings_alone_are_no_change(plan_file: Path) -> None:
     await _tap("approve", "r2")
     sent = json.loads(stdin.send.await_args.args[0])["response"]["response"]
     assert sent["behavior"] == "allow"
+
+
+# ── #1961: plan-auto approves only the plan that Claude wrote ───────────────
+
+
+def _plan_auto(unattended: bool = False) -> tuple[Any, Any]:
+    state, stdin = _epm._live_session()
+    state.auto_approve_exit_plan_mode = state.configured_plan_mode = True
+    state.requested_permission_mode = "plan"
+    if unattended:
+        state.unattended_trigger, state.unattended_mode = "cron:x", "plan-auto"
+    return state, stdin
+
+
+def _approved(state: Any, rid: str) -> bool:
+    """By itself, for this request only, and nothing is said or refused."""
+    approved = state.auto_approve_queue == [rid] and not state.auto_deny_queue
+    state.auto_approve_queue.clear()
+    return approved and not claude_mod.plan_approval_pending(SID)
+
+
+def _change(path: Path, how: str) -> None:
+    if how == "deleted":
+        path.unlink()
+    elif how == "a line added":
+        path.write_text(path.read_text() + "\n- also delete prod")
+    else:
+        path.write_text(_plan("other") if how == "replaced" else "")
+
+
+_CHANGES = ["replaced", "a line added", "emptied", "deleted"]
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+@pytest.mark.parametrize("reported", [True, False])
+@pytest.mark.parametrize("how", _CHANGES)
+async def test_1961_plan_auto_sends_a_changed_plan_back_once(
+    plan_file: Path, how: str, reported: bool, tool: str
+) -> None:
+    state, stdin = _plan_auto()
+    if tool == "Edit":
+        _written(state, plan_file, _plan("old"))
+    body = _plan("this") if tool == "Write" else None
+    _write(state, "w1", plan_file, body, tool=tool)
+    plan_file.write_text(_plan("this"))
+    if not reported:  # changed before the write's result
+        _change(plan_file, how)
+    _result(state, "w1", ok=True, edit=_edit(_plan("old"), _plan("old"), _plan("this")))
+    if reported:
+        _change(plan_file, how)
+    events = _exit(state, "r1", "x", plan_file)
+    assert not state.auto_approve_queue and _sent_back(state, "r1")
+    assert [e for e in events if "something else changed" in e.action.title]
+    assert SID not in claude_mod._PLAN_EXIT_APPROVED
+    state.auto_deny_queue.clear()
+    # The second request always gets a card, also if Claude took the change over
+    # into its own plan: nobody but Claude has seen it.
+    if how == "replaced":
+        _write(state, "w2", plan_file, _plan("both"))
+        plan_file.write_text(_plan("both"))
+        _result(state, "w2", ok=True)
+    card = _exit(state, "r2", "x", plan_file)
+    assert not state.auto_approve_queue and not state.auto_deny_queue
+    if how in ("emptied", "deleted"):
+        assert _hold_of(card)
+        return
+    assert _shown(card) == plan_file.read_text()
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "allow"
+    # From here on plans approve themselves again.
+    _exit(state, "r3", "x", plan_file)
+    assert _approved(state, "r3")
+
+
+@pytest.mark.parametrize("unattended", [False, True])
+async def test_1961_ordinary_plans_still_approve_themselves(
+    plan_file: Path, unattended: bool
+) -> None:
+    state, _ = _plan_auto(unattended)
+    _exit(state, "r0", _plan("no file"))
+    assert _approved(state, "r0")
+    _written(state, plan_file, _plan("this"))
+    _exit(state, "r1", "x", plan_file)
+    assert _approved(state, "r1")
+    text = _plan("this")
+    for n, (old, new) in enumerate([("this", "that"), ("2. Delete", "2. Keep")]):
+        _write(state, f"e{n}", plan_file, None, tool="Edit")
+        edit = _edit(text, old, new, every=True)
+        text = text.replace(old, new)
+        plan_file.write_text(text)
+        _result(state, f"e{n}", ok=True, edit=edit)
+    _write(state, "e9", plan_file, None, tool="Edit")
+    _result(state, "e9", ok=False)
+    _exit(state, "r2", "x", plan_file)
+    assert _approved(state, "r2")
+    _next_turn(state)
+    _write(state, "w9", plan_file, _plan("next"))
+    plan_file.write_text(_plan("next"))
+    _exit(state, "r3", "x", plan_file)  # on disk, its result still to come
+    assert _approved(state, "r3")
+
+
+@pytest.mark.parametrize("unattended", [False, True])
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+@pytest.mark.parametrize("disk", ["written", "not yet", "no file", "other"])
+async def test_1961_a_write_without_a_result(
+    plan_file: Path, disk: str, tool: str, unattended: bool
+) -> None:
+    """Only what Claude wrote, or a file its write hasn't reached, passes."""
+    state, _ = _plan_auto(unattended)
+    if disk != "no file":
+        _written(state, plan_file, _plan("old"))
+    body = _plan("this") if tool == "Write" else None
+    _write(state, "w1", plan_file, body, tool=tool)
+    if disk in ("written", "other"):
+        plan_file.write_text(_plan("this" if disk == "written" else "other"))
+    _exit(state, "r1", _plan("old"), plan_file)
+    if disk == "other" or (disk, tool) == ("written", "Edit"):  # can't be told
+        assert not state.auto_approve_queue
+        assert claude_mod.plan_approval_pending(SID) is not unattended
+        assert [rid for rid, _ in state.auto_deny_queue] == ["r1"] * unattended
+        return
+    assert _approved(state, "r1")
+
+
+async def test_1961_a_plan_from_before_this_process_approves_itself(
+    plan_file: Path,
+) -> None:
+    """A resumed session: nothing says that anything else changed it."""
+    state, _ = _plan_auto()
+    plan_file.write_text(_plan("older"))
+    _exit(state, "r1", _plan("older"), plan_file)
+    assert _approved(state, "r1")
+    # Claude's Edit says what the file holds: from then on a change shows.
+    _write(state, "e1", plan_file, None, tool="Edit")
+    plan_file.write_text(_plan("newer"))
+    edit = _edit(_plan("older"), "older", "newer", every=True)
+    _result(state, "e1", ok=True, edit=edit)
+    _exit(state, "r2", "x", plan_file)
+    assert _approved(state, "r2")
+    _change(plan_file, "replaced")
+    _exit(state, "r3", "x", plan_file)
+    assert not state.auto_approve_queue and _sent_back(state, "r3")
+    state.auto_deny_queue.clear()
+    assert _shown(_exit(state, "r4", "x", plan_file)) == _plan("other")
+
+
+@pytest.mark.parametrize("how", _CHANGES)
+async def test_1961_an_unattended_run_ends_with_the_reason(
+    plan_file: Path, how: str
+) -> None:
+    from untether.runner_bridge import _unattended_footer
+
+    state, _ = _plan_auto(unattended=True)
+    _written(state, plan_file, _plan("this"))
+    _change(plan_file, how)
+    events = _exit(state, "r1", "x", plan_file)
+    ((rid, message),) = state.auto_deny_queue
+    assert rid == "r1" and "plan file" in message and "final answer" in message
+    titles = [e.action.title for e in events]
+    assert any("something else changed the plan file" in title for title in titles)
+    # However often Claude asks, and also with a plan of its own: never a card,
+    # never approved, and no edit either.
+    _write(state, "w2", plan_file, _plan("both"))
+    plan_file.write_text(_plan("both"))
+    _result(state, "w2", ok=True)
+    assert _exit(state, "r2", "x", plan_file) == []
+    request = {
+        "subtype": "can_use_tool",
+        "tool_name": "Write",
+        "input": {"file_path": "/x/a.txt", "content": "x"},
+        "decision_reason_type": "mode",
+    }
+    _epm._feed(
+        state, {"type": "control_request", "request_id": "r3", "request": request}
+    )
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r1", "r2", "r3"]
+    assert not state.auto_approve_queue and not state.pending_control_requests
+    assert not claude_mod.plan_approval_pending(SID) and SID not in _OUTLINE_PENDING
+    usage = claude_mod._unattended_usage_payload(state)
+    assert usage is not None
+    footer = _unattended_footer(usage | {"trigger": f"cron:1961-{how}"})
+    assert "something else changed the plan file" in footer
+    assert "reply here" in footer and "permission_mode" not in footer
+    # The next turn is judged afresh.
+    _next_turn(state)
+    state.auto_deny_queue.clear()
+    _exit(state, "r4", "x", plan_file)
+    assert _approved(state, "r4")
+
+
+async def test_1961_a_sub_agents_card_is_not_the_one_owed(plan_file: Path) -> None:
+    state, _ = _plan_auto()
+    _written(state, plan_file, _plan("this"))
+    _change(plan_file, "replaced")
+    _exit(state, "r1", "x", plan_file)
+    request = {
+        "subtype": "can_use_tool",
+        "tool_name": "ExitPlanMode",
+        "input": {"plan": _plan("sub")},
+        "agent_id": "a1",
+    }
+    card = _epm._feed(
+        state, {"type": "control_request", "request_id": "s1", "request": request}
+    )
+    assert _shown(card) == _plan("sub")
+    # The next turn too, and with a plan that Claude wrote again itself.
+    _next_turn(state)
+    _next_turn(state)
+    _write(state, "w2", plan_file, _plan("both"))
+    plan_file.write_text(_plan("both"))
+    _result(state, "w2", ok=True)
+    assert _shown(_exit(state, "r2", "x", plan_file)) == _plan("both")
+    assert not state.auto_approve_queue
+
+
+async def test_1961_no_edit_between_the_plan_sent_back_and_its_card(
+    plan_file: Path,
+) -> None:
+    state, _ = _plan_auto()
+    request = {
+        "subtype": "can_use_tool",
+        "tool_name": "Write",
+        "input": {"file_path": "/x/a.txt", "content": "x"},
+        "decision_reason_type": "mode",
+    }
+    for rid in ("r0", "r2"):
+        _epm._feed(
+            state, {"type": "control_request", "request_id": rid, "request": request}
+        )
+        if rid == "r0":
+            assert _approved(state, "r0")
+            _written(state, plan_file, _plan("this"))
+            _change(plan_file, "replaced")
+            _exit(state, "r1", "x", plan_file)
+    assert "r2" in state.pending_control_requests and not state.auto_approve_queue
