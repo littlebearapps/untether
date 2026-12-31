@@ -142,9 +142,10 @@ class _LoopEntry:
     # #1929: by the user, so its job must not start either. Claude's own
     # CronDelete, or a cap, lets the job at hand finish.
     stopped: bool = False
-    # #1951: when the loop's own job last started (wall clock), until the next
-    # re-arm. None: no job started, so nothing is caught up. Not saved.
-    job_started_at: float | None = None
+    # #1951: when the loop's own job last started (wall clock, monotonic),
+    # until the next re-arm. None: no job started, so nothing is caught up.
+    # Not saved.
+    job_started_at: tuple[float, float] | None = None
 
 
 # Module globals — mirror at_scheduler.py shape so install/uninstall feels
@@ -1145,7 +1146,7 @@ async def _spawn_loop_iteration(entry: _LoopEntry) -> bool:
         kind=entry.kind,
     )
     # Only from here: the notice, and closing a live session, take time too.
-    entry.job_started_at = time.time()
+    entry.job_started_at = (time.time(), time.monotonic())
     try:
         await _RUN_JOB(
             entry.chat_id,
@@ -1186,9 +1187,9 @@ def _rearm_or_expire(entry: _LoopEntry) -> None:
     #1951: ``_RUN_JOB`` returns once the job's session has closed, about a
     minute after its answer, so a cron time can pass while the loop's own job
     runs (``job_started_at``). The loop then fires at once, one time however
-    many it missed.
+    many it missed. Time the computer slept meanwhile doesn't count.
     """
-    ran_since, entry.job_started_at = entry.job_started_at, None
+    job_started, entry.job_started_at = entry.job_started_at, None
     if entry.cancelled:
         return
     if not entry.recurring:
@@ -1202,7 +1203,9 @@ def _rearm_or_expire(entry: _LoopEntry) -> None:
         if next_fire is None:
             _expire(entry, reason="cron_unparseable")
             return
-        if ran_since is not None and _cron_fell_due(entry.cron_expression, ran_since):
+        if job_started is not None and _cron_fell_due(
+            entry.cron_expression, _awake_since(*job_started)
+        ):
             next_fire = time.monotonic()
             logger.info("loop.fire_overdue", loop=entry.token, chat_id=entry.chat_id)
         entry.fire_at_monotonic = next_fire
@@ -1363,6 +1366,15 @@ def _redundancy_check_interval() -> int:
         return int(settings.loop.redundancy_check_interval)
     except Exception:  # noqa: BLE001
         return 30
+
+
+def _awake_since(wallclock: float, monotonic: float) -> float:
+    """The wall-clock start of a job, moved on by the time the computer slept.
+
+    The monotonic clock stops during a suspend. Never earlier than the real
+    start: small clock corrections must not bring back the minute it ran for.
+    """
+    return max(wallclock, time.time() - (time.monotonic() - monotonic))
 
 
 def _cron_fell_due(expression: str, since: float) -> bool:

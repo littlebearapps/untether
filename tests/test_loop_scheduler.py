@@ -2439,6 +2439,52 @@ async def test_1951_time_passed_before_the_job_started_is_not_caught_up(
             loop_scheduler.uninstall()
 
 
+@pytest.mark.parametrize(
+    ("awake_s", "wall_s", "next_in_s"),
+    [
+        # An hour's sleep during a five-second job: nothing to catch up.
+        (5, 3605, 55),
+        # Awake long enough to miss a minute as well: one run at once.
+        (70, 3670, 0),
+        # The clock was set forward or back a little meanwhile.
+        (5, 7, 53),
+        (5, 4, 56),
+    ],
+)
+async def test_1951_time_asleep_during_the_job_is_not_caught_up(
+    monkeypatch, awake_s: int, wall_s: int, next_in_s: int
+):
+    from types import SimpleNamespace
+
+    clock = {
+        "wall": datetime.datetime(2026, 6, 1, 9, 0).timestamp(),
+        "monotonic": 1000.0,
+    }
+    monkeypatch.setattr(
+        loop_scheduler,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock["wall"], monotonic=lambda: clock["monotonic"]
+        ),
+    )
+
+    async def run_job(*_args, **_kwargs):
+        clock["wall"] += wall_s
+        clock["monotonic"] += awake_s
+
+    async with anyio.create_task_group() as tg:
+        loop_scheduler.install(tg, run_job, FakeTransport(), 1)
+        try:
+            token = _register_simple_cron(cron_expression="* * * * *")
+            entry = loop_scheduler._PENDING_BY_TOKEN[token]
+            await loop_scheduler._fire(token)
+            assert entry.iteration_count == 1
+            assert entry.fire_at_wallclock - clock["wall"] == next_in_s
+        finally:
+            tg.cancel_scope.cancel()
+            loop_scheduler.uninstall()
+
+
 async def test_1951_busy_chat_still_skips_the_run(monkeypatch):
     """Another run in the chat, not the loop's own job: no catch-up."""
     async with anyio.create_task_group() as tg:
