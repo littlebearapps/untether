@@ -369,6 +369,9 @@ Behaviour:
 - After `media_group_debounce_s` seconds of quiet (no new messages in the same
   group), the buffer flushes and routes the group to `handle_media_group`.
 - Each flush resets the debounce timer if new messages arrive before it fires.
+- The project and the engine (`/agent`) are the ones the chat or topic has when
+  the first part arrives, after any settings sent before it. A switch sent
+  behind the album doesn't move it ([#1960](https://github.com/littlebearapps/untether/issues/1960)).
 
 Configuration (under `[transports.telegram]`):
 

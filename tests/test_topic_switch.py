@@ -211,7 +211,7 @@ async def test_1959_a_ctx_set_still_being_saved_counts_too(
 @pytest.mark.parametrize(
     ("name", "why"),
     [
-        *((name, "not admin") for name in ALL if name != "album"),
+        *((name, "not admin") for name in ALL),
         ("queue", "two projects"),
         ("file get", "two projects"),
     ],

@@ -1592,10 +1592,23 @@ async def poll_updates(
             offset_writer.flush()
 
 
+@dataclass(slots=True, eq=False)
+class _SentIn:
+    """#1960: the project and the ``/agent`` default of the chat or topic when
+    an upload (an album: its first part) came, after the settings sent before
+    it. Not ``known`` when those weren't saved in time."""
+
+    context: RunContext | None = None
+    engine: EngineId | None = None
+    known: bool = False
+    looked: anyio.Event = field(default_factory=anyio.Event)
+
+
 @dataclass(slots=True)
 class _MediaGroupState:
     messages: list[TelegramIncomingMessage]
     placed: Callable[[], None]
+    sent_in: _SentIn = field(default_factory=_SentIn)
     token: int = 0
     dropped_by: str | None = None
 
@@ -2423,12 +2436,9 @@ class MediaGroupBuffer:
         run_prompt_from_upload: Callable[
             [TelegramIncomingMessage, str, ResolvedMessage], Awaitable[None]
         ],
-        resolve_prompt_message: Callable[
-            [TelegramIncomingMessage, str, RunContext | None],
-            Awaitable[ResolvedMessage | None],
-        ],
+        resolve_prompt_message: Callable[..., Awaitable[ResolvedMessage | None]],
         settled_in_line: Callable[
-            [TelegramIncomingMessage], Awaitable[tuple[bool, Any]]
+            [TelegramIncomingMessage, _SentIn], Awaitable[tuple[bool, Any]]
         ],
         track_upload: Callable[
             [TelegramIncomingMessage, Callable[[], None]],
@@ -2452,13 +2462,15 @@ class MediaGroupBuffer:
         self._run_prompt_from_upload = run_prompt_from_upload
         self._resolve_prompt_message = resolve_prompt_message
 
-    def add(self, msg: TelegramIncomingMessage) -> None:
+    def add(self, msg: TelegramIncomingMessage) -> _SentIn | None:
+        """What to fill in when *msg* is the first of its album."""
         if msg.media_group_id is None:
-            return
+            return None
         key = (msg.chat_id, msg.media_group_id)
         if key in self._dropped:
-            return  # a late part
+            return None  # a late part
         state = self._groups.get(key)
+        first = state is None
         if state is None:
             placed = arrival_order.arrive(msg.chat_id, msg.thread_id)  # #1822
             state = _MediaGroupState(messages=[], placed=placed)
@@ -2466,6 +2478,7 @@ class MediaGroupBuffer:
             self._task_group.start_soon(self._flush_media_group, key, placed)
         state.messages.append(msg)
         state.token += 1
+        return state.sent_in if first else None
 
     def drop(self, msg: TelegramIncomingMessage, *, command: str) -> None:
         """#1872: ``/cancel`` or ``/new`` (*msg*) drops its sender's albums
@@ -2578,9 +2591,10 @@ class MediaGroupBuffer:
                         messages,
                         self._topic_store,
                         run_prompt,
-                        self._resolve_prompt_message,
-                        chat_prefs=self._chat_prefs,
-                        settled_in_line=self._settled_in_line,
+                        partial(self._resolve_prompt_message, sent_in=state.sent_in),
+                        settled_in_line=partial(
+                            self._settled_in_line, sent_in=state.sent_in
+                        ),
                     )
                 logger.debug(
                     "media_group.flush.ok",
@@ -4448,17 +4462,22 @@ async def run_main_loop(
                 ambient_context: RunContext | None,
                 *,
                 settings_pending: bool = False,
+                sent_in: _SentIn | None = None,
             ) -> ResolvedMessage | None:
+                """*sent_in*: an album's, whose settings are in by now."""
                 reply = make_reply(cfg, msg)
                 topic_key = resolve_topic_key(msg)
-                if settings_pending or settings_barrier.pending_before(
-                    msg.chat_id, msg.message_id
-                ):
+                if settings_pending:
                     # #1804: an upload joins the line for its run only once
                     # it's saved: /new and /cancel reach this wait too.
-                    dropped, ambient_context = await settled_in_line(msg)
+                    sent_in = _SentIn()
+                    note_sent_in_soon(msg, sent_in)
+                    dropped, ambient_context = await settled_in_line(msg, sent_in)
                     if dropped:
                         return None
+                if sent_in is None:
+                    sent_in = _SentIn(ambient_context)
+                    await note_sent_engine(msg, sent_in)
                 try:
                     resolved = cfg.runtime.resolve_message(
                         text=text,
@@ -4485,7 +4504,53 @@ async def run_main_loop(
                 )
                 if not ok:
                     return None
-                return resolved
+                # #1960: not one chosen while the files are being saved.
+                return replace(
+                    resolved,
+                    engine_override=resolved.engine_override
+                    or cfg.runtime.resolve_engine(
+                        engine_override=sent_in.engine, context=resolved.context
+                    ),
+                )
+
+            async def note_sent_engine(
+                msg: TelegramIncomingMessage, sent_in: _SentIn
+            ) -> None:
+                defaults = await resolve_engine_defaults(
+                    explicit_engine=None,
+                    context=None,
+                    chat_id=msg.chat_id,
+                    topic_key=resolve_topic_key(msg),
+                )
+                sent_in.engine = defaults.topic_default or defaults.chat_default
+
+            async def note_sent_in(
+                msg: TelegramIncomingMessage,
+                sent_in: _SentIn,
+                noted: Callable[[], None] = lambda: None,
+            ) -> None:
+                """#1960: after the settings sent before *msg*."""
+                try:
+                    if await settings_barrier.wait_before(
+                        msg.chat_id, msg.message_id, waiter="upload"
+                    ):
+                        _, sent_in.context = await resolve_ambient_context(
+                            msg.chat_id, resolve_topic_key(msg)
+                        )
+                        await note_sent_engine(msg, sent_in)
+                        sent_in.known = True
+                except Exception:  # its sender is told; it would end the loop
+                    logger.exception("upload.settings_unknown", chat_id=msg.chat_id)
+                finally:
+                    sent_in.looked.set()
+                    noted()
+
+            def note_sent_in_soon(
+                msg: TelegramIncomingMessage, sent_in: _SentIn
+            ) -> None:
+                """Off the update loop. The settings sent after *msg* wait for it."""
+                noted = settings_barrier.announce(msg.chat_id, msg.message_id)
+                tg.start_soon(note_sent_in, msg, sent_in, noted)
 
             async def resolve_engine_defaults(
                 *,
@@ -5628,7 +5693,7 @@ async def run_main_loop(
                 groups=state.media_groups,
                 run_prompt_from_upload=run_prompt_from_upload,
                 resolve_prompt_message=resolve_prompt_message,
-                settled_in_line=lambda msg: settled_in_line(msg),
+                settled_in_line=lambda msg, sent_in: settled_in_line(msg, sent_in),
                 track_upload=track_upload,
             )
 
@@ -5664,11 +5729,18 @@ async def run_main_loop(
             async def settings_late(
                 msg: TelegramIncomingMessage,
                 ticket: arrival_order.Ticket | None = None,
+                sent_in: _SentIn | None = None,
             ) -> bool:
                 """#1265: wait for the settings commands sent before *msg*. True
                 when one is still being written: *msg* never runs, and is told so,
                 rather than in the old project or mode."""
-                landed = await settings_barrier.wait_before(msg.chat_id, msg.message_id)
+                if sent_in is not None:
+                    await sent_in.looked.wait()
+                    landed = sent_in.known
+                else:
+                    landed = await settings_barrier.wait_before(
+                        msg.chat_id, msg.message_id
+                    )
                 if landed or (ticket is not None and ticket.dropped_by is not None):
                     return False
                 arrival_order.done(ticket)  # #1948: before a reply that can wait
@@ -5676,12 +5748,12 @@ async def run_main_loop(
                 return True
 
             async def settled_in_line(
-                msg: TelegramIncomingMessage,
+                msg: TelegramIncomingMessage, sent_in: _SentIn | None = None
             ) -> tuple[bool, RunContext | None]:
                 """The same with a place in the arrival order, for a message
                 that has none: True when /new or /cancel dropped it meanwhile, the
                 settings took too long or the topic wasn't switched (and it was
-                told so)."""
+                told so). *sent_in*: an upload's, which stays there (#1960)."""
                 ticket = arrival_order.take(
                     _arrival_scope(
                         msg,
@@ -5690,12 +5762,15 @@ async def run_main_loop(
                     )
                 )
                 try:
-                    if await settings_late(msg, ticket):
+                    if await settings_late(msg, ticket, sent_in):
                         return True, None
                     unbound = _unbound_switch(msg)
-                    _, context = await resolve_ambient_context(
-                        msg.chat_id, resolve_topic_key(msg)
-                    )
+                    if sent_in is not None:
+                        context = sent_in.context
+                    else:
+                        _, context = await resolve_ambient_context(
+                            msg.chat_id, resolve_topic_key(msg)
+                        )
                     if await topic_not_switched(msg, unbound, context, ticket):
                         return True, None
                 finally:
@@ -5879,7 +5954,13 @@ async def run_main_loop(
                 # who sent it may end meanwhile.
                 _switch_first(msg, classification)
                 if classification.is_media_group_document:
-                    media_group_buffer.add(msg)
+                    sent_in = media_group_buffer.add(msg)
+                    if sent_in is None:
+                        return
+                    if settings_barrier.pending_before(msg.chat_id, msg.message_id):
+                        note_sent_in_soon(msg, sent_in)
+                    else:  # before the next message, as for any other
+                        await note_sent_in(msg, sent_in)
                     return
                 settings_pending = (
                     settings_barrier.pending_before(msg.chat_id, msg.message_id)
