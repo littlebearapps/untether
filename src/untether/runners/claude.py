@@ -2594,6 +2594,16 @@ class ClaudeStreamState:
     # #825: also while a ``task_finished`` turn is open — the CLI folds a
     # second finish into that turn, so it is added to its header.
     turn_ended_tasks: list[tuple[str, str]] = field(default_factory=list)
+    # #1950: top-level background tasks that ended while Turn 1 or a non-wake
+    # turn (e.g. ``followup``) was open — checked at turn close against
+    # ``turn_model_requests`` so any task the model never saw in that turn is
+    # deferred into ``pending_late_tasks`` for the CLI's wake turn. Kept apart
+    # from ``turn_ended_tasks`` so a user reply's detail stays untouched (#825).
+    turn_bg_ended_tasks: list[tuple[str, str]] = field(default_factory=list)
+    # #1950: tasks that ended during a non-wake turn before a subsequent model
+    # request (so the turn already saw them) — kept out of bridge fallback
+    # inference without muting an explicit idle ``task_notification``.
+    turn_seen_task_ids: set[str] = field(default_factory=set)
     # #825 R17-821: model requests sent in the open turn (see
     # ``turn_request_sent``), and per task in ``turn_ended_tasks`` the count when it
     # ended. A task that ended after the turn's last request began was never
@@ -7443,19 +7453,29 @@ def _note_task_end(state: ClaudeStreamState, task: ClaudeTask) -> None:
     or an ``unknown`` turn that completed moments ago (paired: the task's own
     notification turn that follows is then flagged as already announced).
     #825: a task ending while a ``task_finished`` turn is open (one it didn't
-    open) is collected too and added to that turn's header at completion."""
-    if not state.live_mode or state.completed_turns == 0:
+    open) is collected too and added to that turn's header at completion.
+    #1950: a task ending while Turn 1 or a non-wake turn (e.g. ``followup``)
+    is open is recorded separately so tasks ending after its last request
+    carry into the CLI's wake turn."""
+    if not state.live_mode:
         return
     if not _is_top_level_background(task) or task.task_id in state.announced_task_ids:
         return
     if state.turn_open:
-        if (
-            state.turn_reason in ("unknown", "task_finished")
-            and task.task_id not in state.turn_detail.get("task_ids", [])
-            and all(task.task_id != tid for tid, _ in state.turn_ended_tasks)
+        if state.completed_turns > 0 and state.turn_reason in (
+            "unknown",
+            "task_finished",
         ):
-            state.turn_ended_tasks.append((task.task_id, _finish_label(task)))
+            if task.task_id not in state.turn_detail.get("task_ids", []) and all(
+                task.task_id != tid for tid, _ in state.turn_ended_tasks
+            ):
+                state.turn_ended_tasks.append((task.task_id, _finish_label(task)))
+                state.turn_ended_at_request[task.task_id] = state.turn_model_requests
+        elif all(task.task_id != tid for tid, _ in state.turn_bg_ended_tasks):
+            state.turn_bg_ended_tasks.append((task.task_id, _finish_label(task)))
             state.turn_ended_at_request[task.task_id] = state.turn_model_requests
+        return
+    if state.completed_turns == 0:
         return
     at = state.unattributed_turn_completed_at
     if at is None:
@@ -7512,6 +7532,47 @@ def _seen_late_tasks(
             model_requests=state.turn_model_requests,
         )
     return seen
+
+
+def _defer_unseen_turn_tasks(
+    state: ClaudeStreamState, *, session_id: str | None
+) -> None:
+    """#1950: at the close of Turn 1 or a non-wake turn, defer top-level
+    background tasks that ended after its last model request into
+    ``pending_late_tasks`` so the CLI's wake turn for them gets their real
+    header instead of ``unknown``. Tasks ended before a subsequent request
+    were already seen by the model in this turn."""
+    if not state.turn_bg_ended_tasks:
+        return
+    candidates = state.turn_bg_ended_tasks
+    state.turn_bg_ended_tasks = []
+    unseen: list[tuple[str, str]] = []
+    for tid, label in candidates:
+        if tid in state.announced_task_ids:
+            continue
+        task = state.tasks.get(tid)
+        if task is not None and task.ended_at is None:
+            continue  # revived before the turn closed (#801)
+        ended_at = state.turn_ended_at_request.get(tid)
+        if ended_at is not None and state.turn_model_requests > ended_at:
+            state.turn_seen_task_ids.add(tid)
+            continue
+        fresh_label = _finish_label(task) if task is not None else label
+        unseen.append((tid, fresh_label))
+    if unseen:
+        now = time.monotonic()
+        deferred_ids = {tid for tid, _ in unseen}
+        state.pending_late_tasks = [
+            entry for entry in state.pending_late_tasks if entry[0] not in deferred_ids
+        ]
+        state.pending_late_tasks.extend((tid, label, now) for tid, label in unseen)
+        logger.info(
+            "claude.turn.late_tasks_deferred",
+            session_id=session_id,
+            turn=state.turn,
+            task_ids=[tid for tid, _ in unseen],
+            model_requests=state.turn_model_requests,
+        )
 
 
 def _take_pending_late_tasks(state: ClaudeStreamState) -> list[tuple[str, str]]:
@@ -7609,6 +7670,7 @@ def _revive_task(
     task.origin_turn = state.turn
     # Its next end is a new finish (#785): a wake turn may announce it again.
     state.announced_task_ids.discard(task.task_id)
+    state.turn_seen_task_ids.discard(task.task_id)
     if task.holds_session:
         state.background_observed = True
     log = logger.info if task.is_backgrounded else logger.debug
@@ -9368,6 +9430,7 @@ def _open_followup_turn(
     state.turn_notifications = []
     state.turn_notification_ids = []
     state.turn_ended_tasks = []
+    state.turn_bg_ended_tasks = []
     state.turn_model_requests = 0
     state.turn_last_message_id = None
     state.turn_request_sent = False
@@ -9535,6 +9598,7 @@ def _close_no_query_turn(
     _restore_turn_hook_hints(state)
     state.turn_reason = "no_query"
     state.turn_ended_tasks = []
+    state.turn_bg_ended_tasks = []
     state.unattributed_turn_completed_at = None
     state.no_query_results += 1
     logger.info(
@@ -9594,6 +9658,39 @@ def _drop_restated(followup: str, answer: str) -> str:
         if lines and not all(line in seen for line in lines):
             kept.append(para)
     return "\n\n".join(kept)
+
+
+def _note_turn_model_request(
+    state: ClaudeStreamState, event: claude_schema.StreamJsonMessage
+) -> None:
+    """#825/#1950: count top-level model requests sent during the open turn so
+    tasks ending after the last request began can be distinguished from tasks
+    whose notification went with a subsequent request."""
+    if not state.turn_open:
+        return
+    if (
+        isinstance(event, claude_schema.StreamAssistantMessage)
+        and event.parent_tool_use_id is None
+        and (message_id := event.message.id)
+        and message_id != state.turn_last_message_id
+    ):
+        # #825: one more model request in this turn — unless it was already
+        # counted when the CLI sent it (below).
+        state.turn_last_message_id = message_id
+        if state.turn_request_sent:
+            state.turn_request_sent = False
+        else:
+            state.turn_model_requests += 1
+    elif (
+        isinstance(event, claude_schema.StreamUserMessage)
+        and event.parent_tool_use_id is None
+        and not state.turn_request_sent
+        and _is_tool_result_only(event)
+    ):
+        # #825: the CLI sends the next request with this tool result, and with
+        # it any task notification queued so far.
+        state.turn_request_sent = True
+        state.turn_model_requests += 1
 
 
 def translate_claude_event(
@@ -9666,6 +9763,8 @@ def translate_claude_event(
     if not state.live_mode or state.completed_turns == 0:
         if isinstance(event, claude_schema.StreamAssistantMessage):
             state.saw_assistant_output = True
+        if state.live_mode:
+            _note_turn_model_request(state, event)
         events = _translate_claude_event_base(
             event, title=title, state=state, factory=factory
         )
@@ -9673,6 +9772,14 @@ def translate_claude_event(
             state.completed_turns = 1
             state.turn_open = False
             if state.live_mode:
+                _defer_unseen_turn_tasks(
+                    state,
+                    session_id=(
+                        event.session_id
+                        if isinstance(event, claude_schema.StreamResultMessage)
+                        else None
+                    ),
+                )
                 # #383: whatever the outcome — a failed turn can have left
                 # plan mode too.
                 state.plan_rearm_pending = _plan_rearm_needed(state, reason="idle")
@@ -9803,6 +9910,7 @@ def translate_claude_event(
                 and state.last_assistant_text is None
                 and not state.turn_compactions
                 and not state.turn_ended_tasks
+                and not state.turn_bg_ended_tasks
             )
             base = _translate_claude_event_base(
                 event, title=title, state=state, factory=factory
@@ -9904,6 +10012,7 @@ def translate_claude_event(
                 )
             state.turn_hook_hint = None
             state.turn_ended_tasks = []
+            _defer_unseen_turn_tasks(state, session_id=event.session_id)
             state.unattributed_turn_completed_at = (
                 time.monotonic() if state.turn_reason == "unknown" else None
             )
@@ -9945,31 +10054,7 @@ def translate_claude_event(
                 return []
             if not state.turn_open and not _is_tool_result_only(event):
                 out.extend(_open_turn_events(state, factory))
-            if (
-                state.turn_open
-                and isinstance(event, claude_schema.StreamAssistantMessage)
-                and event.parent_tool_use_id is None
-                and (message_id := event.message.id)
-                and message_id != state.turn_last_message_id
-            ):
-                # #825: one more model request in this turn — unless it
-                # was already counted when the CLI sent it (below).
-                state.turn_last_message_id = message_id
-                if state.turn_request_sent:
-                    state.turn_request_sent = False
-                else:
-                    state.turn_model_requests += 1
-            elif (
-                state.turn_open
-                and isinstance(event, claude_schema.StreamUserMessage)
-                and event.parent_tool_use_id is None
-                and not state.turn_request_sent
-                and _is_tool_result_only(event)
-            ):
-                # #825: the CLI sends the next request with this tool result,
-                # and with it any task notification queued so far.
-                state.turn_request_sent = True
-                state.turn_model_requests += 1
+            _note_turn_model_request(state, event)
             out.extend(
                 evt
                 for evt in _translate_claude_event_base(

@@ -1446,3 +1446,201 @@ def test_background_usage_first_result_has_no_since() -> None:
     usage = _background_usage(state)
     assert usage is not None
     assert usage["since_s"] is None and usage["agents_ended"] == 1
+
+
+# ── #1950: rapid background completions before the main reply ends ──────────
+
+
+def test_1950_rapid_task_ending_in_followup_carries_into_next_wake_turn() -> None:
+    """#1950: after Batch 1 finishes, Turn 3 (followup) launches a rapid
+    background task that completes after Turn 3's last model request (before
+    Turn 3's result). Turn 3 stays a plain followup and Turn 4 carries the
+    task's heading, id and origin turn; a late repeat is already_announced."""
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_bash("a1", "toolu_a1", desc="batch one"))
+    _feed(state, _result("batch one started"))
+    _feed(state, _updated("a1", "completed"))
+    _feed(state, _notification("a1", "toolu_a1", "completed"))
+    _feed(state, _init())
+    _feed(state, _result("batch one done"))
+    assert "a1" in state.announced_task_ids
+
+    # Turn 3: user follow-up launches rapid b2, which finishes while Turn 3's
+    # final request is in flight (after tool_result bumped turn_model_requests).
+    state.injected_commands["cmd-3"] = time.monotonic()
+    state.pending_command_uuid = "cmd-3"
+    _feed(state, _init())
+    assert state.turn == 3 and state.turn_reason == "followup"
+    _feed(
+        state,
+        _tool_use(
+            "Bash", "toolu_b2", {"command": "pytest -q", "run_in_background": True}
+        ),
+    )
+    _feed(state, _tool_result("toolu_b2"))
+    _feed(state, _started_bash("b2", "toolu_b2", desc="Run quick tests"))
+    _feed(state, _snapshot())
+    _feed(state, _updated("b2", "completed"))
+    _feed(state, _notification("b2", "toolu_b2", "completed"))
+    assert state.turn_ended_tasks == []
+    _feed(state, _text("msg_3_final", "Started quick tests in the background."))
+    t3_events = _feed(state, _result("Started quick tests in the background."))
+    (t3_done,) = [e for e in t3_events if getattr(e, "phase", None) == "completed"]
+    assert t3_done.reason == "followup"
+    assert "tasks" not in t3_done.detail
+    assert [t[:2] for t in state.pending_late_tasks] == [("b2", "Run quick tests")]
+
+    # Turn 4: CLI opens wake turn unnamed; completion carries b2 honestly.
+    _feed(state, _init())
+    assert state.turn_reason == "unknown"
+    t4_events = _feed(state, _result("All 12 tests passed."))
+    (t4_done,) = [e for e in t4_events if getattr(e, "phase", None) == "completed"]
+    assert t4_done.reason == "task_finished"
+    assert t4_done.detail["tasks"] == ["Run quick tests"]
+    assert t4_done.detail["task_ids"] == ["b2"]
+    assert t4_done.detail["origin_turn"] == 3
+    assert t4_done.detail["retro_attributed"] is True
+    assert "b2" in state.announced_task_ids
+
+    # A late repeat notification for b2 is flagged already_announced.
+    _feed(state, _notification("b2", "toolu_b2", "completed"))
+    t5_events = _feed(state, _init())
+    (t5_start,) = [e for e in t5_events if getattr(e, "phase", None) == "started"]
+    assert t5_start.reason == "task_finished"
+    assert t5_start.detail.get("already_announced") is True
+
+
+def test_1950_rapid_task_ending_in_turn_one_carries_into_wake_turn() -> None:
+    """#1950 (no prior panel): a rapid task completing during Turn 1 after its
+    last request carries into Turn 2 so Turn 2 gets the task-finished heading."""
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(
+        state,
+        _tool_use(
+            "Agent",
+            "toolu_b1",
+            {"description": "Quick audit", "run_in_background": True},
+        ),
+    )
+    _feed(state, _tool_result("toolu_b1"))
+    _feed(state, _started_agent("b1", "toolu_b1"))
+    _feed(state, _snapshot())
+    _feed(state, _updated("b1", "completed"))
+    _feed(state, _notification("b1", "toolu_b1", "completed"))
+    _feed(state, _text("msg_1_final", "Started audit in the background."))
+    _feed(state, _result("Started audit in the background."))
+    assert state.completed_turns == 1
+    assert [t[:2] for t in state.pending_late_tasks] == [("b1", "Research the thing")]
+
+    _feed(state, _init())
+    assert state.turn_reason == "unknown"
+    t2_events = _feed(state, _result("Audit clean."))
+    (t2_done,) = [e for e in t2_events if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "task_finished"
+    assert t2_done.detail["tasks"] == ["Research the thing"]
+    assert t2_done.detail["task_ids"] == ["b1"]
+    assert t2_done.detail["origin_turn"] == 1
+    assert t2_done.detail["retro_attributed"] is True
+    assert "b1" in state.announced_task_ids
+
+
+def test_1950_rapid_task_seen_before_later_request_is_not_deferred() -> None:
+    """A task that ended before a subsequent model request in Turn 1 was
+    already seen by Turn 1 — only a sibling that ended after the last request
+    carries into Turn 2."""
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(
+        state,
+        _tool_use("Bash", "toolu_1", {"command": "lint", "run_in_background": True}),
+    )
+    _feed(state, _tool_result("toolu_1"))
+    _feed(state, _started_bash("b1", "toolu_1", desc="lint"))
+    _feed(state, _started_bash("b2", "toolu_2", desc="tests"))
+    # b1 finishes BEFORE the next tool_result sends Req 3.
+    _feed(state, _updated("b1", "completed"))
+    read_call = _tool_use("Read", "toolu_r", {"file_path": "a.py"})
+    read_call["message"]["id"] = "msg_2"
+    _feed(state, read_call)
+    _feed(state, _tool_result("toolu_r"))
+    # b2 finishes AFTER Req 3 was sent (unseen by Turn 1).
+    _feed(state, _updated("b2", "completed"))
+    _feed(state, _text("msg_final", "Lint passed; tests still running."))
+    _feed(state, _result("Lint passed; tests still running."))
+
+    assert "b1" in state.turn_seen_task_ids
+    assert "b1" not in state.announced_task_ids
+    assert [t[:2] for t in state.pending_late_tasks] == [("b2", "tests")]
+
+    _feed(state, _init())
+    t2_events = _feed(state, _result("Tests passed."))
+    (t2_done,) = [e for e in t2_events if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "task_finished"
+    assert t2_done.detail["tasks"] == ["tests"]
+    assert t2_done.detail["task_ids"] == ["b2"]
+
+
+def test_1950_idle_notification_clears_pending_rapid_task_without_duplicate() -> None:
+    """If the rapid task's notification arrives while idle after its launching
+    turn, Turn 4 opens directly as ``task_finished`` (not already_announced)
+    and a later ``unknown`` turn does not re-carry it."""
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_bash("b1", "toolu_b1", desc="quick check"))
+    _feed(state, _updated("b1", "completed"))
+    _feed(state, _result("started"))
+    assert [t[:2] for t in state.pending_late_tasks] == [("b1", "quick check")]
+
+    _feed(state, _notification("b1", "toolu_b1", "completed"))
+    t2_start_events = _feed(state, _init())
+    (t2_start,) = [e for e in t2_start_events if getattr(e, "phase", None) == "started"]
+    assert t2_start.reason == "task_finished"
+    assert "already_announced" not in t2_start.detail
+    _feed(state, _result("quick check passed"))
+
+    _feed(state, _init())
+    t3_events = _feed(state, _result("something else"))
+    (t3_done,) = [e for e in t3_events if getattr(e, "phase", None) == "completed"]
+    assert t3_done.reason == "unknown"
+    assert "tasks" not in t3_done.detail
+
+
+def test_1950_revived_task_ending_rapidly_in_followup_carries_continued_label() -> None:
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_agent("a1", "toolu_a"))
+    _feed(state, _result("started"))
+    _feed(state, _updated("a1", "completed"))
+    _feed(state, _notification("a1", "toolu_a", "completed"))
+    _feed(state, _init())
+    _feed(state, _result("first finish done"))
+    assert "a1" in state.announced_task_ids
+
+    state.injected_commands["cmd-3"] = time.monotonic()
+    state.pending_command_uuid = "cmd-3"
+    _feed(state, _init())
+    _feed(state, _started_agent("a1", "toolu_a2"))  # revival in Turn 3
+    assert "a1" not in state.announced_task_ids
+    _feed(state, _updated("a1", "completed"))
+    _feed(state, _result("rechecking"))
+
+    _feed(state, _init())
+    t4_events = _feed(state, _result("recheck done"))
+    (t4_done,) = [e for e in t4_events if getattr(e, "phase", None) == "completed"]
+    assert t4_done.reason == "task_finished"
+    assert t4_done.detail["tasks"] == ["Research the thing (continued)"]
+    assert t4_done.detail["task_ids"] == ["a1"]
+    assert t4_done.detail["origin_turn"] == 3
+
+
+def test_1950_task_revived_again_before_turn_close_is_not_deferred() -> None:
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_agent("a1", "toolu_a"))
+    _feed(state, _updated("a1", "completed"))
+    _feed(state, _started_agent("a1", "toolu_a2"))  # live again before result
+    _feed(state, _result("still working"))
+    assert state.pending_late_tasks == []
+    assert "a1" not in state.turn_seen_task_ids
