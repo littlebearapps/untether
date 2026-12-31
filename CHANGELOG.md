@@ -13,6 +13,7 @@
 
 ### fixes
 
+- **fix(telegram):** `/cancel` in the moment between a queued message leaving the queue and its run starting now drops that message, and its card says `cancelled`. So do `/cancel` as a reply to the card and the card's cancel button. The chat said "nothing running", and the message then ran [#1955](https://github.com/littlebearapps/untether/issues/1955)
 - **fix(telegram):** in a forum topic, `/<project>` followed at once by `/continue` runs in the new project. The switch was dropped, so the run worked, and wrote files, in the old one. If the topic can't be switched, `/continue` isn't started and says so [#1949](https://github.com/littlebearapps/untether/issues/1949)
 - **fix(telegram):** in a busy group, `/cancel` got no reply and left a loop or `/at` running when the card of a tapped Codex answer, or the reply to a message already steered in or refused, was still waiting to go out. A stop now also reaches a tapped answer while its run is being prepared [#1948](https://github.com/littlebearapps/untether/issues/1948)
 - **fix(telegram):** `/planmode` changes the engine your next message runs on, also after `/ctx set`, in a topic with its own `/agent`, and in a chat that uses `default_project`. It confirmed plan mode for another engine, and the next message changed files at once. `/usage` shows that engine too [#1296](https://github.com/littlebearapps/untether/issues/1296)
