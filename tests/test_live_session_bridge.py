@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import Any
 
 import anyio
@@ -3694,35 +3694,42 @@ async def test_a_followup_card_is_held_after_an_answer_tap() -> None:
 # ── #1950: rapid background completions and finalised panel identity ────────
 
 
-@dataclass
-class _BgTask1950:
-    task_id: str
-    description: str
-    task_type: str = "local_bash"
-    is_backgrounded: bool = True
-    owned_by_subagent: bool = False
-    status: str = "running"
-    started_at: float = 0.0
-    ended_at: float | None = None
-    last_usage: dict[str, Any] | None = None
-    last_step: str | None = None
-    last_tool_name: str | None = None
-    revived_count: int = 0
-    prior_active_s: float = 0.0
-    origin_turn: int | None = 1
-    owner_tool_use_id: str | None = None
+def _bg_task_1950(
+    task_id: str,
+    description: str,
+    *,
+    task_type: str = "local_bash",
+    status: str = "running",
+    started_at: float = 990.0,
+    ended_at: float | None = None,
+    origin_turn: int | None = 1,
+    revived_count: int = 0,
+) -> Any:
+    from untether.runners.claude import ClaudeTask
+
+    return ClaudeTask(
+        task_id=task_id,
+        task_type=task_type,
+        description=description,
+        is_backgrounded=True,
+        status=status,
+        started_at=started_at,
+        ended_at=ended_at,
+        origin_turn=origin_turn,
+        revived_count=revived_count,
+    )
 
 
 class _BgBridgeRunner:
-    """Offline live runner publishing a mutable ``engine_state`` with tasks."""
+    """Offline live runner publishing a real mutable ``engine_state``."""
 
-    def __init__(self, state: Any, steps: list[Any]) -> None:
-        self.engine = "claude"
+    def __init__(self, state: Any, steps: list[Any], *, engine: str = "claude") -> None:
+        self.engine = engine
         self._state = state
         self._steps = steps
 
     def format_resume(self, token: ResumeToken) -> str:
-        return f"`claude --resume {token.value}`"
+        return f"`{self.engine} --resume {token.value}`"
 
     def is_resume_line(self, line: str) -> bool:
         return False
@@ -3730,10 +3737,10 @@ class _BgBridgeRunner:
     async def run(self, prompt: str, resume: ResumeToken | None):
         from untether.runner import JsonlStreamState, publish_run_stream
 
-        token = ResumeToken(engine="claude", value="sess-1950")
+        token = ResumeToken(engine=self.engine, value="sess-1950")
         stream = JsonlStreamState(expected_session=token, engine_state=self._state)
         publish_run_stream(stream, pid=None)
-        yield StartedEvent(engine="claude", resume=token, meta={"model": "opus"})
+        yield StartedEvent(engine=self.engine, resume=token, meta={"model": "opus"})
         for step in self._steps:
             if callable(step):
                 step(self._state)
@@ -3745,19 +3752,21 @@ class _BgBridgeRunner:
 async def _run_bg_1950(
     steps: list[Any],
     *,
-    initial_tasks: dict[str, _BgTask1950] | None = None,
+    initial_tasks: dict[str, Any] | None = None,
     anchors: dict[str, MessageRef] | None = None,
+    clock: _FakeClock | None = None,
+    engine: str = "claude",
+    state: Any = None,
 ) -> tuple[FakeTransport, Any]:
-    from types import SimpleNamespace
+    if state is None:
+        from untether.runners.claude import ClaudeStreamState
 
-    state = SimpleNamespace(
-        live_mode=True,
-        completed_turns=1,
-        turn_open=False,
-        tasks=dict(initial_tasks or {}),
-        announced_task_ids=set(),
-        turn_seen_task_ids=set(),
-    )
+        state = ClaudeStreamState()
+        state.live_mode = True
+        state.completed_turns = 1
+        state.turn_open = False
+    state.tasks.update(initial_tasks or {})
+    clock = clock or _FakeClock(start=1000.0)
     transport = FakeTransport()
     for cmd_uuid, reply_to in (anchors or {}).items():
         rb.register_followup_anchor(
@@ -3771,9 +3780,10 @@ async def _run_bg_1950(
         )
         await handle_message(
             cfg,
-            runner=_BgBridgeRunner(state, steps),
+            runner=_BgBridgeRunner(state, steps, engine=engine),
             incoming=IncomingMessage(channel_id=1, message_id=10, text="go"),
             resume_token=None,
+            clock=clock,
         )
     finally:
         rb._FOLLOWUP_ANCHORS.clear()
@@ -3801,18 +3811,21 @@ async def test_1950_rapid_completion_after_prior_batch_breaks_out_not_folded() -
     short ``unknown`` wake turn must push separately with its real heading and
     never fold into Panel 1."""
     token = ResumeToken(engine="claude", value="sess-1950")
-    a1 = _BgTask1950("a1", "sweep one", task_type="local_agent", origin_turn=1)
-    b2 = _BgTask1950(
+    clock = _FakeClock(start=1000.0)
+    a1 = _bg_task_1950(
+        "a1", "sweep one", task_type="local_agent", started_at=980.0, origin_turn=1
+    )
+    b2 = _bg_task_1950(
         "b2",
         "quick tests",
         status="completed",
-        started_at=5.0,
-        ended_at=6.0,
+        started_at=998.0,
+        ended_at=999.0,
         origin_turn=3,
     )
 
     def end_a1(st: Any) -> None:
-        a1.status, a1.ended_at = "completed", 2.0
+        a1.status, a1.ended_at = "completed", 990.0
         st.announced_task_ids.add("a1")
 
     def launch_and_end_b2(st: Any) -> None:
@@ -3861,6 +3874,7 @@ async def test_1950_rapid_completion_after_prior_batch_breaks_out_not_folded() -
         ],
         initial_tasks={"a1": a1},
         anchors={"cmd-3": followup_ref},
+        clock=clock,
     )
 
     panel = _panel_text_1950(transport)
@@ -3882,13 +3896,14 @@ async def test_1950_rapid_completion_with_no_prior_panel_gets_task_heading() -> 
     completed before Turn 1 ended gets its task-finished heading rather than
     ``Claude continued``."""
     token = ResumeToken(engine="claude", value="sess-1950")
-    b1 = _BgTask1950(
+    clock = _FakeClock(start=1000.0)
+    b1 = _bg_task_1950(
         "b1",
         "quick audit",
         task_type="local_agent",
         status="completed",
-        started_at=0.0,
-        ended_at=1.0,
+        started_at=998.0,
+        ended_at=999.0,
         origin_turn=1,
     )
     transport, _ = await _run_bg_1950(
@@ -3907,6 +3922,7 @@ async def test_1950_rapid_completion_with_no_prior_panel_gets_task_heading() -> 
             ),
         ],
         initial_tasks={"b1": b1},
+        clock=clock,
     )
 
     assert not any(
@@ -3927,16 +3943,19 @@ async def test_1950_revived_task_rapid_completion_after_finalised_panel_breaks_o
     before Turn 3 ends produces a notified ``(continued)`` finish, not a fold
     into Panel 1."""
     token = ResumeToken(engine="claude", value="sess-1950")
-    a1 = _BgTask1950("a1", "sweep one", task_type="local_agent", origin_turn=1)
+    clock = _FakeClock(start=1000.0)
+    a1 = _bg_task_1950(
+        "a1", "sweep one", task_type="local_agent", started_at=980.0, origin_turn=1
+    )
 
     def end_first(st: Any) -> None:
-        a1.status, a1.ended_at = "completed", 2.0
+        a1.status, a1.ended_at = "completed", 990.0
         st.announced_task_ids.add("a1")
 
     def revive_and_end(st: Any) -> None:
         a1.revived_count = 1
         a1.origin_turn = 3
-        a1.started_at, a1.ended_at = 5.0, 6.0
+        a1.started_at, a1.ended_at = 998.0, 999.0
         a1.status = "completed"
         st.announced_task_ids.discard("a1")
 
@@ -3983,6 +4002,7 @@ async def test_1950_revived_task_rapid_completion_after_finalised_panel_breaks_o
         ],
         initial_tasks={"a1": a1},
         anchors={"cmd-3": followup_ref},
+        clock=clock,
     )
 
     assert "Recheck passed." not in _panel_text_1950(transport)
@@ -3995,32 +4015,36 @@ async def test_1950_revived_task_rapid_completion_after_finalised_panel_breaks_o
     )
 
 
-async def test_1950_multiple_ambiguous_rapid_tasks_use_honest_generic_heading() -> None:
+async def test_1950_multiple_ambiguous_rapid_tasks_use_honest_generic_heading_and_claim_all() -> (
+    None
+):
     """#1950: when several rapid tasks completed unattributed outside the old
-    panel, the bridge breaks out with the honest generic heading rather than
-    fabricating a single task's title or folding into the old panel."""
+    panel, the bridge breaks out once with the honest generic heading and
+    claims all candidates so a later ``unknown`` turn never gets a second
+    ``Background task finished`` heading and still folds under #785."""
     token = ResumeToken(engine="claude", value="sess-1950")
-    a1 = _BgTask1950("a1", "batch one", origin_turn=1)
+    clock = _FakeClock(start=1000.0)
+    a1 = _bg_task_1950("a1", "batch one", started_at=980.0, origin_turn=1)
 
     def end_a1(st: Any) -> None:
-        a1.status, a1.ended_at = "completed", 2.0
+        a1.status, a1.ended_at = "completed", 990.0
         st.announced_task_ids.add("a1")
 
     def add_two_rapid(st: Any) -> None:
-        st.tasks["b2"] = _BgTask1950(
+        st.tasks["b2"] = _bg_task_1950(
             "b2",
             "lint",
             status="completed",
-            started_at=5.0,
-            ended_at=6.0,
+            started_at=997.0,
+            ended_at=998.0,
             origin_turn=3,
         )
-        st.tasks["b3"] = _BgTask1950(
+        st.tasks["b3"] = _bg_task_1950(
             "b3",
             "typecheck",
             status="completed",
-            started_at=5.5,
-            ended_at=6.5,
+            started_at=997.5,
+            ended_at=999.0,
             origin_turn=3,
         )
 
@@ -4064,12 +4088,23 @@ async def test_1950_multiple_ambiguous_rapid_tasks_use_honest_generic_heading() 
                 answer="Quick check finished.",
                 resume=token,
             ),
+            _turn("started", turn=5, reason="unknown"),
+            _turn(
+                "completed",
+                turn=5,
+                reason="unknown",
+                ok=True,
+                answer="Nothing else to add.",
+                resume=token,
+            ),
         ],
         initial_tasks={"a1": a1},
         anchors={"cmd-3": followup_ref},
+        clock=clock,
     )
 
-    assert "Quick check finished." not in _panel_text_1950(transport)
+    panel = _panel_text_1950(transport)
+    assert "Quick check finished." not in panel
     rapid = [
         c for c in transport.send_calls if "Quick check finished." in c["message"].text
     ]
@@ -4080,29 +4115,39 @@ async def test_1950_multiple_ambiguous_rapid_tasks_use_honest_generic_heading() 
     assert "— lint" not in rapid[0]["message"].text
     assert "— typecheck" not in rapid[0]["message"].text
 
+    # Turn 5: all ambiguous candidates were claimed — no second task-finished
+    # heading, and the short no-op folds silently into Panel 1 (#785).
+    assert not any(
+        "Nothing else to add." in c["message"].text for c in transport.send_calls
+    )
+    assert "💬 Nothing else to add." in panel.splitlines()
+    pushed = [c for c in transport.send_calls if c["options"].notify]
+    assert len(pushed) == 2
+
 
 async def test_1950_no_duplicate_heading_or_push_after_rapid_completion() -> None:
     """#1950: once a rapid completion breaks out, a repeat ``already_announced``
     turn for it stays silent (never promoted by an older panel's 0 breakouts
-    and never folded into it), and a later ``unknown`` turn does not reuse its
-    heading; Batch 1's own owed quiet notice is still preserved."""
+    and never folded into it), and Batch 1's own owed quiet notice is still
+    preserved."""
     token = ResumeToken(engine="claude", value="sess-1950")
-    a1 = _BgTask1950("a1", "batch one", origin_turn=1)
-    a2 = _BgTask1950("a2", "batch one b", origin_turn=1)
+    clock = _FakeClock(start=1000.0)
+    a1 = _bg_task_1950("a1", "batch one", started_at=980.0, origin_turn=1)
+    a2 = _bg_task_1950("a2", "batch one b", started_at=981.0, origin_turn=1)
 
     def end_a1(st: Any) -> None:
-        a1.status, a1.ended_at = "completed", 2.0
+        a1.status, a1.ended_at = "completed", 990.0
 
     def end_a2(st: Any) -> None:
-        a2.status, a2.ended_at = "completed", 3.0
+        a2.status, a2.ended_at = "completed", 991.0
 
     def add_b2(st: Any) -> None:
-        st.tasks["b2"] = _BgTask1950(
+        st.tasks["b2"] = _bg_task_1950(
             "b2",
             "quick tests",
             status="completed",
-            started_at=5.0,
-            ended_at=6.0,
+            started_at=998.0,
+            ended_at=999.0,
             origin_turn=3,
         )
 
@@ -4168,17 +4213,9 @@ async def test_1950_no_duplicate_heading_or_push_after_rapid_completion() -> Non
                     "already_announced": True,
                 },
             ),
-            _turn("started", turn=6, reason="unknown"),
-            _turn(
-                "completed",
-                turn=6,
-                reason="unknown",
-                ok=True,
-                answer="Unrelated continuation.",
-                resume=token,
-            ),
         ],
         initial_tasks={"a1": a1, "a2": a2},
+        clock=clock,
     )
 
     panel = _panel_text_1950(transport)
@@ -4198,14 +4235,6 @@ async def test_1950_no_duplicate_heading_or_push_after_rapid_completion() -> Non
     assert len(repeat) == 1
     assert repeat[0]["options"].notify is False
 
-    later = [
-        c
-        for c in transport.send_calls
-        if "Unrelated continuation." in c["message"].text
-    ]
-    assert len(later) == 1
-    assert "quick tests" not in later[0]["message"].text
-
     # Batch 2's breakout did not mark Batch 1's quiet panel as pushed.
     assert any(
         c["options"].notify and c["message"].text == "✅ all 2 background tasks done"
@@ -4213,15 +4242,245 @@ async def test_1950_no_duplicate_heading_or_push_after_rapid_completion() -> Non
     )
 
 
+@pytest.mark.parametrize("path", ["inferred", "announced"])
+async def test_1950_noop_after_claimed_or_announced_outside_task_preserves_785_one_buzz(
+    path: str,
+) -> None:
+    """#1950 x #785: once an earlier outside rapid task is announced by the
+    runner or claimed by bridge inference, a subsequent short ``unknown`` no-op
+    folds silently into the finalised panel with no extra notification."""
+    token = ResumeToken(engine="claude", value="sess-1950")
+    clock = _FakeClock(start=1000.0)
+    a1 = _bg_task_1950("a1", "batch one", started_at=980.0, origin_turn=1)
+
+    def end_a1(st: Any) -> None:
+        a1.status, a1.ended_at = "completed", 990.0
+        st.announced_task_ids.add("a1")
+
+    def add_b2(st: Any) -> None:
+        st.tasks["b2"] = _bg_task_1950(
+            "b2",
+            "quick tests",
+            status="completed",
+            started_at=998.0,
+            ended_at=999.0,
+            origin_turn=3,
+        )
+        if path == "announced":
+            st.announced_task_ids.add("b2")
+
+    t4_reason = "task_finished" if path == "announced" else "unknown"
+    t4_detail = (
+        {"tasks": ["quick tests"], "task_ids": ["b2"], "origin_turn": 3}
+        if path == "announced"
+        else {}
+    )
+    transport, _ = await _run_bg_1950(
+        [
+            CompletedEvent(engine="claude", resume=token, ok=True, answer="FIRST"),
+            end_a1,
+            _turn(
+                "started",
+                turn=2,
+                reason="task_finished",
+                detail={"tasks": ["batch one"], "task_ids": ["a1"], "origin_turn": 1},
+            ),
+            _turn(
+                "completed",
+                turn=2,
+                reason="task_finished",
+                ok=True,
+                answer="REPORT: " + "batch one findings. " * 20,
+                resume=token,
+                detail={"tasks": ["batch one"], "task_ids": ["a1"], "origin_turn": 1},
+            ),
+            _turn("started", turn=3, reason="followup"),
+            add_b2,
+            _turn(
+                "completed",
+                turn=3,
+                reason="followup",
+                ok=True,
+                answer="Started quick tests.",
+                resume=token,
+            ),
+            _turn("started", turn=4, reason=t4_reason, detail=t4_detail),
+            _turn(
+                "completed",
+                turn=4,
+                reason=t4_reason,
+                ok=True,
+                answer="Quick tests passed.",
+                resume=token,
+                detail=t4_detail,
+            ),
+            _turn("started", turn=5, reason="unknown"),
+            _turn(
+                "completed",
+                turn=5,
+                reason="unknown",
+                ok=True,
+                answer="Nothing else to report.",
+                resume=token,
+            ),
+        ],
+        initial_tasks={"a1": a1},
+        clock=clock,
+    )
+
+    assert not any(
+        "Nothing else to report." in c["message"].text for c in transport.send_calls
+    )
+    assert "💬 Nothing else to report." in _panel_text_1950(transport).splitlines()
+    pushed = [c for c in transport.send_calls if c["options"].notify]
+    assert len(pushed) == 2
+    assert "REPORT:" in pushed[0]["message"].text
+    assert "Background task finished — quick tests" in pushed[1]["message"].text
+
+
+async def test_1950_stale_orphan_beyond_carry_window_is_not_inferred_and_keeps_785_fold() -> (
+    None
+):
+    """#1950: an unpanelled ended task older than ``RAPID_TASK_CARRY_S`` is
+    never inferred on a later ``unknown`` turn and never blocks #785 no-op
+    folding onto an earlier finalised panel."""
+    from untether.background_status import RAPID_TASK_CARRY_S
+
+    token = ResumeToken(engine="claude", value="sess-1950")
+    clock = _FakeClock(start=1000.0)
+    a1 = _bg_task_1950("a1", "batch one", started_at=980.0, origin_turn=1)
+
+    def end_a1(st: Any) -> None:
+        a1.status, a1.ended_at = "completed", 990.0
+        st.announced_task_ids.add("a1")
+
+    def add_stale_orphan(st: Any) -> None:
+        st.tasks["b_stale"] = _bg_task_1950(
+            "b_stale",
+            "old orphan",
+            status="completed",
+            started_at=998.0,
+            ended_at=1000.0,
+            origin_turn=3,
+        )
+        clock.set(1000.0 + RAPID_TASK_CARRY_S + 1.0)
+
+    transport, _ = await _run_bg_1950(
+        [
+            CompletedEvent(engine="claude", resume=token, ok=True, answer="FIRST"),
+            end_a1,
+            _turn(
+                "started",
+                turn=2,
+                reason="task_finished",
+                detail={"tasks": ["batch one"], "task_ids": ["a1"], "origin_turn": 1},
+            ),
+            _turn(
+                "completed",
+                turn=2,
+                reason="task_finished",
+                ok=True,
+                answer="REPORT: " + "batch one findings. " * 20,
+                resume=token,
+                detail={"tasks": ["batch one"], "task_ids": ["a1"], "origin_turn": 1},
+            ),
+            _turn("started", turn=3, reason="followup"),
+            add_stale_orphan,
+            _turn(
+                "completed",
+                turn=3,
+                reason="followup",
+                ok=True,
+                answer="Follow-up done.",
+                resume=token,
+            ),
+            _turn("started", turn=4, reason="unknown"),
+            _turn(
+                "completed",
+                turn=4,
+                reason="unknown",
+                ok=True,
+                answer="Still nothing new.",
+                resume=token,
+            ),
+        ],
+        initial_tasks={"a1": a1},
+        clock=clock,
+    )
+
+    assert not any(
+        "old orphan" in c["message"].text
+        or "Background task finished" in c["message"].text
+        and "Still nothing new." in c["message"].text
+        for c in transport.send_calls
+    )
+    assert not any(
+        "Still nothing new." in c["message"].text for c in transport.send_calls
+    )
+    assert "💬 Still nothing new." in _panel_text_1950(transport).splitlines()
+    pushed = [c for c in transport.send_calls if c["options"].notify]
+    assert len(pushed) == 1
+    assert "REPORT:" in pushed[0]["message"].text
+
+
+async def test_1950_non_claude_session_skips_rapid_wake_inference() -> None:
+    """#1950: Claude rapid-completion inference never runs for non-Claude
+    sessions (e.g. Antigravity warm sessions with ``EngineBackgroundTask``)."""
+    from untether.background_tasks import EngineBackgroundTask
+    from untether.events import EventFactory
+    from untether.runners.antigravity import AntigravityStreamState
+
+    token = ResumeToken(engine="antigravity", value="sess-1950")
+    clock = _FakeClock(start=1000.0)
+    state = AntigravityStreamState(
+        factory=EventFactory("antigravity"), warm=True, warm_turns=1
+    )
+    state.tasks["cmd:1"] = EngineBackgroundTask(
+        task_id="cmd:1",
+        task_type="local_bash",
+        description="agy quick cmd",
+        status="completed",
+        started_at=998.0,
+        ended_at=999.0,
+        origin_turn=1,
+    )
+    transport, _ = await _run_bg_1950(
+        [
+            CompletedEvent(engine="antigravity", resume=token, ok=True, answer="FIRST"),
+            TurnEvent(engine="antigravity", phase="started", turn=2, reason="unknown"),
+            TurnEvent(
+                engine="antigravity",
+                phase="completed",
+                turn=2,
+                reason="unknown",
+                ok=True,
+                answer="Warm turn answer.",
+                resume=token,
+            ),
+        ],
+        clock=clock,
+        engine="antigravity",
+        state=state,
+    )
+
+    replies = [
+        c for c in transport.send_calls if "Warm turn answer." in c["message"].text
+    ]
+    assert len(replies) == 1
+    assert "Background task finished" not in replies[0]["message"].text
+    assert "agy quick cmd" not in replies[0]["message"].text
+
+
 async def test_1950_intentional_noop_within_real_batch_still_folds() -> None:
     """#785/#1950: within one real batch (no newer tasks outside the finalised
     panel), an intentional ``unknown`` no-op turn after the report still folds
     silently into that panel — preserving the one-notification rule."""
     token = ResumeToken(engine="claude", value="sess-1950")
-    a1 = _BgTask1950("a1", "sweep one", origin_turn=1)
+    clock = _FakeClock(start=1000.0)
+    a1 = _bg_task_1950("a1", "sweep one", started_at=980.0, origin_turn=1)
 
     def end_a1(st: Any) -> None:
-        a1.status, a1.ended_at = "completed", 2.0
+        a1.status, a1.ended_at = "completed", 990.0
         st.announced_task_ids.add("a1")
 
     transport, _ = await _run_bg_1950(
@@ -4254,6 +4513,7 @@ async def test_1950_intentional_noop_within_real_batch_still_folds() -> None:
             ),
         ],
         initial_tasks={"a1": a1},
+        clock=clock,
     )
 
     assert not any("nothing new." in c["message"].text for c in transport.send_calls)
@@ -4272,20 +4532,21 @@ async def test_1950_batch_three_panel_still_folds_own_noop_after_earlier_rapid_b
     """After Batch 1 (Panel 1) and Batch 2 (rapid unpanelled), Batch 3 opens
     Panel 2 — its own post-report no-op still folds into Panel 2."""
     token = ResumeToken(engine="claude", value="sess-1950")
-    a1 = _BgTask1950("a1", "batch one", origin_turn=1)
-    c3 = _BgTask1950("c3", "batch three", started_at=10.0, origin_turn=5)
+    clock = _FakeClock(start=1000.0)
+    a1 = _bg_task_1950("a1", "batch one", started_at=970.0, origin_turn=1)
+    c3 = _bg_task_1950("c3", "batch three", started_at=995.0, origin_turn=5)
 
     def end_a1(st: Any) -> None:
-        a1.status, a1.ended_at = "completed", 2.0
+        a1.status, a1.ended_at = "completed", 975.0
         st.announced_task_ids.add("a1")
 
     def add_rapid_b2(st: Any) -> None:
-        st.tasks["b2"] = _BgTask1950(
+        st.tasks["b2"] = _bg_task_1950(
             "b2",
             "rapid two",
             status="completed",
-            started_at=5.0,
-            ended_at=6.0,
+            started_at=985.0,
+            ended_at=986.0,
             origin_turn=3,
         )
 
@@ -4293,7 +4554,7 @@ async def test_1950_batch_three_panel_still_folds_own_noop_after_earlier_rapid_b
         st.tasks["c3"] = c3
 
     def end_c3(st: Any) -> None:
-        c3.status, c3.ended_at = "completed", 15.0
+        c3.status, c3.ended_at = "completed", 999.0
         st.announced_task_ids.add("c3")
 
     transport, _ = await _run_bg_1950(
@@ -4371,6 +4632,7 @@ async def test_1950_batch_three_panel_still_folds_own_noop_after_earlier_rapid_b
             ),
         ],
         initial_tasks={"a1": a1},
+        clock=clock,
     )
 
     assert not any(

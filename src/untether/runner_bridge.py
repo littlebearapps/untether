@@ -10340,12 +10340,19 @@ async def handle_message(
             capped_wake_error.update(
                 head=capped_head, ref=final_ref, rendered=final_rendered, repeats=0
             )
-        if turn is not None and turn.notify and turn.reason in FOLDABLE_REASONS:
+        if (
+            turn is not None
+            and turn.notify
+            and turn.reason in FOLDABLE_REASONS
+            and not (turn.detail or {}).get("inferred_rapid")
+        ):
             # #785 part 2: this batch of background work has pushed once.
             turn_task_ids = [
                 t for t in (turn.detail or {}).get("task_ids", []) if isinstance(t, str)
             ]
-            bg_status.note_breakout(task_ids=turn_task_ids)
+            bg_status.note_breakout(
+                task_ids=turn_task_ids, announced_ids=_bg_excluded_task_ids()
+            )
 
         # Unregister progress persistence after the final message is sent.
         # Must happen AFTER send_result_message() so a crash between
@@ -11244,6 +11251,7 @@ async def handle_message(
         tasks_source=_bg_tasks,
         anchor_for=_bg_status_anchor,
         settings_source=_load_progress_settings,
+        clock=clock,
         persistence_path=_PROGRESS_PERSISTENCE_PATH,
         idle_source=_bg_session_idle,
     )
@@ -11286,19 +11294,40 @@ async def handle_message(
             turn_router.last_reply_to = anchor
             turn_router._turn_anchors[ctx.turn] = anchor
 
-    def _infer_rapid_background_wake(ctx: _TurnCtx, completed: CompletedEvent) -> None:
-        """#1950: when a wake turn arrives still ``unknown`` (no runner
-        attribution) after one or more top-level background tasks finished
-        rapidly outside any panel, attribute it honestly before delivery:
+    def _bg_excluded_task_ids() -> set[str]:
+        engine_state = getattr(edits.stream, "engine_state", None)
+        excluded: set[str] = set()
+        for attr in ("announced_task_ids", "turn_seen_task_ids"):
+            raw = getattr(engine_state, attr, None)
+            if isinstance(raw, (set, frozenset)):
+                excluded.update(t for t in raw if isinstance(t, str))
+        return excluded
 
-        - Exactly one unpanelled, unannounced ended task → name it in the
-          ``🔔 Background task finished — <task>`` heading, anchor to its
+    def _bg_fold_target(ctx: _TurnCtx) -> Any:
+        detail = ctx.detail or {}
+        if detail.get("inferred_rapid"):
+            return None
+        task_ids = [t for t in detail.get("task_ids", []) if isinstance(t, str)]
+        return bg_status.fold_target_for(
+            task_ids=task_ids, announced_ids=_bg_excluded_task_ids()
+        )
+
+    def _infer_rapid_background_wake(ctx: _TurnCtx, completed: CompletedEvent) -> None:
+        """#1950: when a Claude wake turn arrives still ``unknown`` (no runner
+        attribution) after one or more fresh top-level background tasks
+        finished rapidly outside any panel, attribute it honestly before
+        delivery:
+
+        - Exactly one fresh unpanelled, unannounced ended task → name it in
+          the ``🔔 Background task finished — <task>`` heading, anchor to its
           launching turn and claim it so no later turn repeats it.
-        - Several such tasks → use the generic ``🔔 Background task finished``
-          heading (never fabricate one task's name), anchoring only if they
-          share one launching turn.
+        - Several such tasks → claim all qualified instances and use the
+          generic ``🔔 Background task finished`` heading (never fabricate one
+          task's name), anchoring only if they share one launching turn.
         - Explicit ``task_ids`` already on the turn → record them as handled
           so no later unattributed turn can infer them again."""
+        if runner.engine != "claude" or completed.engine != "claude":
+            return
         detail = ctx.detail or {}
         explicit_ids = [t for t in detail.get("task_ids", []) if isinstance(t, str)]
         if explicit_ids:
@@ -11313,33 +11342,27 @@ async def handle_message(
             or live_shown(_bg_tasks())
         ):
             return
-        engine_state = getattr(edits.stream, "engine_state", None)
-        excluded: set[str] = set()
-        for attr in ("announced_task_ids", "turn_seen_task_ids"):
-            raw = getattr(engine_state, attr, None)
-            if isinstance(raw, (set, frozenset)):
-                excluded.update(t for t in raw if isinstance(t, str))
         candidates = bg_status.unpanelled_ended_tasks(
-            announced_ids=excluded, max_origin_turn=ctx.turn - 1
+            announced_ids=_bg_excluded_task_ids(), max_origin_turn=ctx.turn - 1
         )
         if not candidates:
             return
+        for task in candidates:
+            bg_status.claim_task(task)
         new_detail = dict(detail)
+        new_detail["inferred_rapid"] = True
         if len(candidates) == 1:
             task = candidates[0]
             tid = str(getattr(task, "task_id", "") or "")
             label = _inferred_task_label(task)
-            bg_status.claim_task(task)
             new_detail["tasks"] = [label]
             if tid:
                 new_detail["task_ids"] = [tid]
-            new_detail["inferred_rapid"] = True
             origin = getattr(task, "origin_turn", None)
             if isinstance(origin, int) and not isinstance(origin, bool):
                 new_detail["origin_turn"] = origin
                 _reanchor_turn(ctx, origin)
         else:
-            new_detail["inferred_rapid"] = True
             origins = {
                 origin
                 for t in candidates
@@ -11364,7 +11387,7 @@ async def handle_message(
         logger.info(
             "live_turn.rapid_task_inferred",
             turn=ctx.turn,
-            task_ids=new_detail.get("task_ids", []),
+            task_ids=[str(getattr(t, "task_id", "") or "") for t in candidates],
             candidates=len(candidates),
             header=ctx.header,
         )
@@ -11372,7 +11395,8 @@ async def handle_message(
     async def _fold_wake_turn(ctx: _TurnCtx, completed: CompletedEvent) -> bool:
         detail = ctx.detail or {}
         task_ids = [t for t in detail.get("task_ids", []) if isinstance(t, str)]
-        target = bg_status.fold_target_for(task_ids=task_ids)
+        excluded = _bg_excluded_task_ids()
+        target = _bg_fold_target(ctx)
         if target is None or not _consolidating():
             return False
         already = bool(detail.get("already_announced"))
@@ -11396,10 +11420,13 @@ async def handle_message(
             # unattributed ack (the ack turn raced the task's end): that ack
             # belongs on the task's row, whatever this turn's own outcome.
             # (A breakout's push comes from _promote_quiet_breakout.)
-            await bg_status.attribute_turn_notes(task_ids, announced_turns)
+            await bg_status.attribute_turn_notes(
+                task_ids, announced_turns, announced_ids=excluded
+            )
         folded = decision == "fold" and await bg_status.fold(
             completed.answer or "",
             task_ids=task_ids,
+            announced_ids=excluded,
             already_announced=already,
             turn=ctx.turn,
             announced_turns=announced_turns,
@@ -11474,10 +11501,7 @@ async def handle_message(
         ``already_announced`` flag (router: no push) may refer to a finish that
         was only folded silently — or was paired with an unrelated ``unknown``
         turn — so it must never leave a batch with content but no push."""
-        task_ids = [
-            t for t in (ctx.detail or {}).get("task_ids", []) if isinstance(t, str)
-        ]
-        target = bg_status.fold_target_for(task_ids=task_ids)
+        target = _bg_fold_target(ctx)
         if (
             ctx.notify
             or target is None

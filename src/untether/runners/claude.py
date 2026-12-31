@@ -33,7 +33,12 @@ import msgspec
 from .. import arrival_mode
 from ..arrival_mode import plan_auto_overruled
 from ..backends import EngineBackend, EngineConfig
-from ..background_status import CONTINUED_SUFFIX, escape_markdown, format_tokens
+from ..background_status import (
+    CONTINUED_SUFFIX,
+    RAPID_TASK_CARRY_S,
+    escape_markdown,
+    format_tokens,
+)
 from ..config import ConfigError
 from ..context import WEBHOOK_TRIGGER_PREFIX, attended_context
 from ..events import EventFactory
@@ -7426,7 +7431,7 @@ def background_task_summary(state: ClaudeStreamState) -> str | None:
 _WAKE_PAIR_WINDOW_S = 30.0
 # #825: how long a late task the model didn't see stays pending for the
 # wake turn the CLI starts for it (R17-821: 9 s, after an empty turn).
-_LATE_TASK_CARRY_S = 120.0
+_LATE_TASK_CARRY_S = RAPID_TASK_CARRY_S
 
 
 def _is_top_level_background(task: ClaudeTask) -> bool:
@@ -7668,9 +7673,21 @@ def _revive_task(
     task.revived_count += 1
     # #795: the turn that resumed it is the one its next wake turn answers.
     task.origin_turn = state.turn
-    # Its next end is a new finish (#785): a wake turn may announce it again.
+    # Its next end is a new finish (#785/#1950): clear any prior announcement
+    # and stale same-turn / deferred end markers so a revived end records a
+    # fresh request count and ``(continued)`` label.
     state.announced_task_ids.discard(task.task_id)
     state.turn_seen_task_ids.discard(task.task_id)
+    state.turn_ended_at_request.pop(task.task_id, None)
+    state.turn_bg_ended_tasks = [
+        entry for entry in state.turn_bg_ended_tasks if entry[0] != task.task_id
+    ]
+    state.turn_ended_tasks = [
+        entry for entry in state.turn_ended_tasks if entry[0] != task.task_id
+    ]
+    state.pending_late_tasks = [
+        entry for entry in state.pending_late_tasks if entry[0] != task.task_id
+    ]
     if task.holds_session:
         state.background_observed = True
     log = logger.info if task.is_backgrounded else logger.debug
@@ -9598,7 +9615,7 @@ def _close_no_query_turn(
     _restore_turn_hook_hints(state)
     state.turn_reason = "no_query"
     state.turn_ended_tasks = []
-    state.turn_bg_ended_tasks = []
+    _defer_unseen_turn_tasks(state, session_id=event.session_id)
     state.unattributed_turn_completed_at = None
     state.no_query_results += 1
     logger.info(
@@ -9910,7 +9927,6 @@ def translate_claude_event(
                 and state.last_assistant_text is None
                 and not state.turn_compactions
                 and not state.turn_ended_tasks
-                and not state.turn_bg_ended_tasks
             )
             base = _translate_claude_event_base(
                 event, title=title, state=state, factory=factory

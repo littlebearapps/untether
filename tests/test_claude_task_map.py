@@ -1644,3 +1644,144 @@ def test_1950_task_revived_again_before_turn_close_is_not_deferred() -> None:
     _feed(state, _result("still working"))
     assert state.pending_late_tasks == []
     assert "a1" not in state.turn_seen_task_ids
+
+
+def test_1950_end_revive_end_within_same_turn_clears_stale_end_marker() -> None:
+    """#1950 x #801: end -> revive -> end inside the same turn clears the
+    earlier end's request marker and label on revival so the revived end
+    records the later request count and carries as ``(continued)``."""
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(
+        state,
+        _tool_use(
+            "Agent",
+            "toolu_a1",
+            {"description": "Research the thing", "run_in_background": True},
+        ),
+    )
+    _feed(state, _tool_result("toolu_a1"))
+    _feed(state, _started_agent("a1", "toolu_a1"))
+    # First end happens at request 2.
+    _feed(state, _updated("a1", "completed"))
+    assert state.turn_ended_at_request["a1"] == 2
+
+    # Next request resumes a1 inside the same turn.
+    resume_call = _tool_use("SendMessage", "toolu_a2", {"to": "a1"})
+    resume_call["message"]["id"] = "msg_2"
+    _feed(state, resume_call)
+    _feed(state, _tool_result("toolu_a2"))
+    _feed(state, _started_agent("a1", "toolu_a2"))
+    assert "a1" not in state.turn_ended_at_request
+    assert state.turn_bg_ended_tasks == []
+
+    # Revived run ends at request 3 (after Turn 1's last request began).
+    _feed(state, _updated("a1", "completed"))
+    assert state.turn_ended_at_request["a1"] == state.turn_model_requests == 3
+    _feed(state, _text("msg_3", "Sent follow-up to agent."))
+    _feed(state, _result("Sent follow-up to agent."))
+
+    assert "a1" not in state.turn_seen_task_ids
+    assert [t[:2] for t in state.pending_late_tasks] == [
+        ("a1", "Research the thing (continued)")
+    ]
+
+    _feed(state, _init())
+    t2_events = _feed(state, _result("Resumed research finished."))
+    (t2_done,) = [e for e in t2_events if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "task_finished"
+    assert t2_done.detail["tasks"] == ["Research the thing (continued)"]
+    assert t2_done.detail["task_ids"] == ["a1"]
+    assert t2_done.detail["origin_turn"] == 1
+
+
+def test_1950_928_empty_hook_rewake_no_query_stays_quiet_and_defers_unseen_task() -> (
+    None
+):
+    """#1950 x #928: a background task ending during an empty ``hook_rewake``
+    no-query turn must NOT turn that silent close into a pushed empty hook
+    turn — it stays ``no_query``, restores the hook hint and defers the unseen
+    task for its own wake turn."""
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_bash("b1", "toolu_b1", desc="quick check"))
+    _feed(
+        state,
+        {
+            "type": "system",
+            "subtype": "hook_started",
+            "hook_id": "h-stop",
+            "hook_name": "Stop",
+            "hook_event": "Stop",
+            "uuid": "u-h-stop",
+        },
+    )
+    _feed(state, _result("started quick check"))
+    assert state.completed_turns == 1
+    _feed(
+        state,
+        {
+            "type": "system",
+            "subtype": "hook_response",
+            "hook_id": "h-stop",
+            "hook_name": "Stop",
+            "hook_event": "Stop",
+            "output": "please re-check",
+            "stdout": "",
+            "stderr": "please re-check",
+            "outcome": "error",
+            "exit_code": 2,
+            "uuid": "u-h-stop-r",
+        },
+    )
+    assert state.hook_rewake_hint is not None
+
+    # Empty no-query tail opens as hook_rewake; b1 ends while it is open.
+    open_events = _feed(state, _init())
+    (t2_start,) = [e for e in open_events if getattr(e, "phase", None) == "started"]
+    assert t2_start.reason == "hook_rewake"
+    _feed(state, _updated("b1", "completed"))
+    nq_events = _feed(
+        state,
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "duration_ms": 2,
+            "duration_api_ms": 0,
+            "num_turns": 0,
+            "result": "",
+            "total_cost_usd": 0.01,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+            "origin": {"kind": "task-notification"},
+        },
+    )
+    (t2_done,) = [e for e in nq_events if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "no_query"
+    assert t2_done.answer == ""
+    assert state.completed_turns == 1
+    assert state.no_query_results == 1
+    assert state.hook_rewake_hint is not None
+    assert [t[:2] for t in state.pending_late_tasks] == [("b1", "quick check")]
+
+    # Real hook_rewake turn still consumes the restored hint without dropping b1.
+    real_hook_open = _feed(state, _init())
+    (t3_start,) = [e for e in real_hook_open if getattr(e, "phase", None) == "started"]
+    assert t3_start.reason == "hook_rewake"
+    _feed(state, _text("msg_hook", "Hook finding."))
+    real_hook_done = _feed(
+        state,
+        {**_result("Hook finding."), "origin": {"kind": "task-notification"}},
+    )
+    (t3_done,) = [e for e in real_hook_done if getattr(e, "phase", None) == "completed"]
+    assert t3_done.reason == "hook_rewake"
+    assert [t[:2] for t in state.pending_late_tasks] == [("b1", "quick check")]
+
+    # Subsequent unknown wake turn carries the deferred rapid task cleanly.
+    _feed(state, _init())
+    t4_events = _feed(state, _result("Quick check passed."))
+    (t4_done,) = [e for e in t4_events if getattr(e, "phase", None) == "completed"]
+    assert t4_done.reason == "task_finished"
+    assert t4_done.detail["tasks"] == ["quick check"]
+    assert t4_done.detail["task_ids"] == ["b1"]
+    assert t4_done.detail["origin_turn"] == 1

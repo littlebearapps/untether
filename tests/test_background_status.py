@@ -17,6 +17,7 @@ import pytest
 
 from tests.telegram_fakes import FakeTransport
 from untether.background_status import (
+    RAPID_TASK_CARRY_S,
     BackgroundStatusManager,
     BackgroundStatusPanel,
     chat_live_background_count,
@@ -513,7 +514,11 @@ def _manager(
     *,
     settings: ProgressSettings | None = None,
     anchor: MessageRef | None = None,
+    clock: Any = None,
 ) -> BackgroundStatusManager:
+    extra: dict[str, Any] = {}
+    if clock is not None:
+        extra["clock"] = clock
     return BackgroundStatusManager(
         transport=transport,
         channel_id=123,
@@ -521,6 +526,7 @@ def _manager(
         anchor_for=lambda _live: anchor,
         settings_source=lambda: settings or ProgressSettings(),
         poll_s=0.01,
+        **extra,
     )
 
 
@@ -1324,11 +1330,12 @@ async def test_1950_finalised_panel_rejects_foreign_task_and_post_panel_unknown(
     that panel must never inherit its breakouts or fold into it, while Batch
     1's own tasks and pre-Batch-2 no-ops still target it."""
     transport = FakeTransport()
-    b1 = _bash("b1", "batch one", started=0.0)
+    clock = _Clock()
+    b1 = _bash("b1", "batch one", started=clock.t - 30.0)
     store = _Store([b1])
-    manager = _manager(transport, store)
+    manager = _manager(transport, store, clock=clock)
     await manager.after_turn()
-    b1.status, b1.ended_at = "completed", 10.0
+    b1.status, b1.ended_at = "completed", clock.t - 20.0
     await manager.poll_once()
     assert manager.panel is not None and manager.panel.finalised
     manager.note_breakout(task_ids=["b1"])
@@ -1340,7 +1347,13 @@ async def test_1950_finalised_panel_rejects_foreign_task_and_post_panel_unknown(
     assert manager.unpanelled_ended_tasks() == []
 
     # Batch 2 launches and finishes rapidly before its turn ends.
-    b2 = _bash("b2", "batch two rapid", started=20.0, status="completed", ended=21.0)
+    b2 = _bash(
+        "b2",
+        "batch two rapid",
+        started=clock.t - 2.0,
+        status="completed",
+        ended=clock.t - 1.0,
+    )
     b2.origin_turn = 3
     store.tasks.append(b2)
     edits_before = len(transport.edit_calls)
@@ -1358,15 +1371,108 @@ async def test_1950_finalised_panel_rejects_foreign_task_and_post_panel_unknown(
     assert manager.fold_target_for(task_ids=["b1"]) is manager.panel
 
 
+async def test_1950_claimed_or_announced_outside_task_restores_785_panel_folding() -> (
+    None
+):
+    """#1950 x #785: once an earlier outside rapid task has been announced or
+    claimed, unattributed no-op follow-ups target the finalised panel again so
+    the one-notification rule is preserved; explicit foreign task_ids still
+    stay off that panel."""
+    transport = FakeTransport()
+    clock = _Clock()
+    b1 = _bash("b1", "batch one", started=clock.t - 30.0)
+    store = _Store([b1])
+    manager = _manager(transport, store, clock=clock)
+    await manager.after_turn()
+    b1.status, b1.ended_at = "completed", clock.t - 20.0
+    await manager.poll_once()
+    assert manager.panel is not None and manager.panel.finalised
+    manager.note_breakout(task_ids=["b1"])
+
+    b2 = _bash(
+        "b2",
+        "outside rapid",
+        started=clock.t - 2.0,
+        status="completed",
+        ended=clock.t - 1.0,
+    )
+    store.tasks.append(b2)
+
+    assert manager.fold_target_for() is None
+    # Once announced by the runner, #785 no-ops fold again.
+    assert manager.fold_target_for(announced_ids={"b2"}) is manager.panel
+    assert await manager.fold("Already posted above.", announced_ids={"b2"}) is True
+    # Explicit foreign task_ids never target the earlier panel.
+    assert manager.fold_target_for(task_ids=["b2"], announced_ids={"b2"}) is None
+    # Once claimed by the manager, #785 no-ops also fold without announced_ids.
+    manager.claim_task(b2)
+    assert manager.fold_target_for() is manager.panel
+    assert await manager.fold("Nothing else to add.") is True
+    assert manager.fold_target_for(task_ids=["b2"]) is None
+
+
+async def test_1950_stale_or_untimestamped_orphan_is_ignored_and_preserves_785_folding() -> (
+    None
+):
+    """#1950: outside ended tasks older than ``RAPID_TASK_CARRY_S`` or lacking
+    a numeric ``ended_at`` are never returned for rapid inference and never
+    prevent #785 no-op folding onto a finalised panel."""
+    transport = FakeTransport()
+    clock = _Clock()
+    b1 = _bash("b1", "batch one", started=clock.t - 200.0)
+    store = _Store([b1])
+    manager = _manager(transport, store, clock=clock)
+    await manager.after_turn()
+    b1.status, b1.ended_at = "completed", clock.t - 190.0
+    await manager.poll_once()
+    assert manager.panel is not None and manager.panel.finalised
+    manager.note_breakout(task_ids=["b1"])
+
+    stale = _bash(
+        "b_stale",
+        "stale orphan",
+        started=clock.t - RAPID_TASK_CARRY_S - 10.0,
+        status="completed",
+        ended=clock.t - RAPID_TASK_CARRY_S - 1.0,
+    )
+    untimestamped = _bash(
+        "b_no_ts",
+        "missing ended_at",
+        started=clock.t - 5.0,
+        status="completed",
+        ended=None,
+    )
+    store.tasks.extend([stale, untimestamped])
+
+    assert manager.unpanelled_ended_tasks() == []
+    assert manager.fold_target_for() is manager.panel
+    assert await manager.fold("Nothing new after stale orphan.") is True
+
+    # Without a panel, stale/untimestamped are still skipped while a task at
+    # the exact carry boundary remains eligible.
+    boundary = _bash(
+        "b_fresh",
+        "boundary fresh",
+        started=clock.t - RAPID_TASK_CARRY_S - 5.0,
+        status="completed",
+        ended=clock.t - RAPID_TASK_CARRY_S,
+    )
+    bare = _manager(
+        FakeTransport(), _Store([stale, untimestamped, boundary]), clock=clock
+    )
+    assert bare.unpanelled_ended_tasks() == [boundary]
+
+
 async def test_1950_revived_task_outside_finalised_panel_is_new_instance() -> None:
     """#1950 x #801: a task on a finalised panel that is later revived reuses
     its ``task_id`` with a higher ``revived_count`` — a distinct run instance."""
     transport = FakeTransport()
-    a1 = _agent("a1", "sweep one", started=0.0)
+    clock = _Clock()
+    a1 = _agent("a1", "sweep one", started=clock.t - 30.0)
     store = _Store([a1])
-    manager = _manager(transport, store)
+    manager = _manager(transport, store, clock=clock)
     await manager.after_turn()
-    a1.status, a1.ended_at = "completed", 10.0
+    a1.status, a1.ended_at = "completed", clock.t - 20.0
     await manager.poll_once()
     assert manager.panel is not None and manager.panel.finalised
     assert manager.panel.owns_task("a1", a1) is True
@@ -1374,7 +1480,7 @@ async def test_1950_revived_task_outside_finalised_panel_is_new_instance() -> No
     # Revived in a later turn and finishes rapidly.
     a1.revived_count = 1
     a1.origin_turn = 3
-    a1.started_at, a1.ended_at = 20.0, 21.0
+    a1.started_at, a1.ended_at = clock.t - 2.0, clock.t - 1.0
     assert manager.panel.owns_task("a1", a1) is False
     assert manager.fold_target_for(task_ids=["a1"]) is None
     assert manager.fold_target_for() is None
@@ -1387,17 +1493,42 @@ async def test_1950_unpanelled_ended_tasks_without_prior_panel_and_claim_dedup()
 ):
     """No prior panel: rapid ended top-level tasks are surfaced once and
     deduplicated by claim, announced ids, origin turn and ownership."""
-    b1 = _bash("b1", "quick check", started=1.0, status="completed", ended=2.0)
+    clock = _Clock()
+    b1 = _bash(
+        "b1",
+        "quick check",
+        started=clock.t - 5.0,
+        status="completed",
+        ended=clock.t - 4.0,
+    )
     b1.origin_turn = 1
-    b2 = _bash("b2", "already announced", started=2.0, status="completed", ended=3.0)
+    b2 = _bash(
+        "b2",
+        "already announced",
+        started=clock.t - 4.0,
+        status="completed",
+        ended=clock.t - 3.0,
+    )
     b2.origin_turn = 1
-    b3 = _bash("b3", "future turn", started=3.0, status="completed", ended=4.0)
+    b3 = _bash(
+        "b3",
+        "future turn",
+        started=clock.t - 3.0,
+        status="completed",
+        ended=clock.t - 2.0,
+    )
     b3.origin_turn = 5
-    fg = _bash("fg1", "foreground", started=1.0, status="completed", ended=2.0)
+    fg = _bash(
+        "fg1",
+        "foreground",
+        started=clock.t - 5.0,
+        status="completed",
+        ended=clock.t - 4.0,
+    )
     fg.is_backgrounded = False
     sub = _owned_bash("sub1", "toolu_a", status="completed")
     store = _Store([b1, b2, b3, fg, sub])
-    manager = _manager(FakeTransport(), store)
+    manager = _manager(FakeTransport(), store, clock=clock)
 
     assert manager.panel is None
     assert manager.unpanelled_ended_tasks(announced_ids={"b2"}, max_origin_turn=2) == [
@@ -1408,13 +1539,16 @@ async def test_1950_unpanelled_ended_tasks_without_prior_panel_and_claim_dedup()
 
 
 async def test_1950_note_tasks_handled_claims_ended_only() -> None:
-    ended = _bash("b1", "done", started=1.0, status="completed", ended=2.0)
-    live = _bash("b2", "still running", started=2.0, status="running")
-    manager = _manager(FakeTransport(), _Store([ended, live]))
+    clock = _Clock()
+    ended = _bash(
+        "b1", "done", started=clock.t - 5.0, status="completed", ended=clock.t - 4.0
+    )
+    live = _bash("b2", "still running", started=clock.t - 3.0, status="running")
+    manager = _manager(FakeTransport(), _Store([ended, live]), clock=clock)
     manager.note_tasks_handled(["b1", "b2"])
     assert manager.unpanelled_ended_tasks() == []
     # Once b2 finishes later, it was NOT prematurely claimed while live.
-    live.status, live.ended_at = "completed", 5.0
+    live.status, live.ended_at = "completed", clock.t - 1.0
     assert manager.unpanelled_ended_tasks() == [live]
 
 
@@ -1424,14 +1558,27 @@ async def test_1950_new_panel_snapshots_prior_ended_tasks_so_batch_noops_still_f
     """Tasks ended before a later panel opened never stop that later panel
     from folding its own intentional no-op follow-ups."""
     transport = FakeTransport()
-    a1 = _bash("a1", "batch one", started=0.0, status="completed", ended=5.0)
-    b2 = _bash("b2", "rapid two", started=10.0, status="completed", ended=11.0)
-    c3 = _bash("c3", "batch three", started=20.0, status="running")
+    clock = _Clock()
+    a1 = _bash(
+        "a1",
+        "batch one",
+        started=clock.t - 40.0,
+        status="completed",
+        ended=clock.t - 35.0,
+    )
+    b2 = _bash(
+        "b2",
+        "rapid two",
+        started=clock.t - 30.0,
+        status="completed",
+        ended=clock.t - 29.0,
+    )
+    c3 = _bash("c3", "batch three", started=clock.t - 20.0, status="running")
     store = _Store([a1, b2, c3])
-    manager = _manager(transport, store)
+    manager = _manager(transport, store, clock=clock)
     await manager.after_turn()
     assert manager.panel is not None
-    c3.status, c3.ended_at = "completed", 30.0
+    c3.status, c3.ended_at = "completed", clock.t - 10.0
     await manager.poll_once()
     assert manager.panel.finalised
     manager.note_breakout(task_ids=["c3"])
@@ -1444,7 +1591,7 @@ async def test_1950_new_panel_snapshots_prior_ended_tasks_so_batch_noops_still_f
     )
     # Reviving an earlier task afterwards IS still detected as a new run.
     a1.revived_count = 1
-    a1.started_at, a1.ended_at = 40.0, 41.0
+    a1.started_at, a1.ended_at = clock.t - 2.0, clock.t - 1.0
     assert manager.fold_target_for() is None
     assert manager.unpanelled_ended_tasks() == [a1]
 
@@ -1453,15 +1600,18 @@ async def test_1950_subagent_and_foreground_tasks_never_invalidate_finalised_pan
     None
 ):
     transport = FakeTransport()
-    a1 = _agent("a1", "batch one", started=0.0)
+    clock = _Clock()
+    a1 = _agent("a1", "batch one", started=clock.t - 20.0)
     store = _Store([a1])
-    manager = _manager(transport, store)
+    manager = _manager(transport, store, clock=clock)
     await manager.after_turn()
-    a1.status, a1.ended_at = "completed", 5.0
+    a1.status, a1.ended_at = "completed", clock.t - 15.0
     await manager.poll_once()
     assert manager.panel is not None and manager.panel.finalised
 
-    fg = _bash("fg1", "fg", started=6.0, status="completed", ended=7.0)
+    fg = _bash(
+        "fg1", "fg", started=clock.t - 10.0, status="completed", ended=clock.t - 9.0
+    )
     fg.is_backgrounded = False
     sub = _owned_bash("sub1", "toolu_a", status="completed")
     store.tasks.extend([fg, sub])
@@ -1471,11 +1621,18 @@ async def test_1950_subagent_and_foreground_tasks_never_invalidate_finalised_pan
 
 async def test_1950_active_panel_still_owns_batch_and_accepts_late_fold() -> None:
     transport = FakeTransport()
-    b1 = _bash("b1", "live job", started=0.0, status="running")
+    clock = _Clock()
+    b1 = _bash("b1", "live job", started=clock.t - 10.0, status="running")
     store = _Store([b1])
-    manager = _manager(transport, store)
+    manager = _manager(transport, store, clock=clock)
     await manager.after_turn()
-    b2 = _bash("b2", "fast sibling", started=1.0, status="completed", ended=2.0)
+    b2 = _bash(
+        "b2",
+        "fast sibling",
+        started=clock.t - 5.0,
+        status="completed",
+        ended=clock.t - 4.0,
+    )
     store.tasks.append(b2)
     assert manager.unpanelled_ended_tasks() == []
     assert manager.fold_target_for(task_ids=["b2"]) is manager.panel
