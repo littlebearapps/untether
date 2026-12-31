@@ -111,14 +111,18 @@ async def _send(
     monkeypatch.setattr(telegram_loop, "transcribe_voice", transcribe)
 
     async def poller(_cfg: Any):
+        await anyio.wait_all_tasks_blocked()
+        idle = len(anyio.get_running_tasks())
         for update in updates:
             if isinstance(update, float):
                 await anyio.sleep(update)
             else:
                 yield update
-        await anyio.sleep(1.2)
+        await anyio.sleep(0.05)
+        while len(anyio.get_running_tasks()) > idle:  # albums, saves and runs
+            await anyio.sleep(0.02)
 
-    with anyio.fail_after(10):
+    with anyio.fail_after(30):
         await telegram_loop.run_main_loop(cfg, poller)
     saved = {path.relative_to(tmp_path).parts[0] for path in tmp_path.rglob("*.txt")}
     folders = {folder for runner in runners for _, folder in runner.ran}
