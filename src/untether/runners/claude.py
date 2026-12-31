@@ -7656,7 +7656,10 @@ def _take_pending_late_tasks(state: ClaudeStreamState) -> list[tuple[str, str]]:
 
 
 def _take_carried_late_tasks(
-    state: ClaudeStreamState, *, origin_kind: str | None
+    state: ClaudeStreamState,
+    *,
+    origin_kind: str | None,
+    skip_conflict_meta: Mapping[str, tuple[int | None, int]] | None = None,
 ) -> tuple[list[tuple[str, str]], dict[str, tuple[int | None, int]]]:
     """#825/#1950: collect deferred finishes answered by this ``unknown`` turn,
     together with each task's captured ``(origin_turn, generation)``.
@@ -7665,7 +7668,12 @@ def _take_carried_late_tasks(
     ``origin`` (older CLI fallback; explicit ``human`` is refused). A pending
     completion whose id was revived during this turn (parked in
     ``turn_revived_pending_tasks``) requires an explicit ``task-notification``
-    origin so human and ambiguous turns never claim it."""
+    origin so human and ambiguous turns never claim it.
+
+    When ``skip_conflict_meta`` is supplied (retro-attribution alongside
+    ``turn_ended_tasks``), any pending entry whose ``task_id`` is already in
+    ``skip_conflict_meta`` at a different revival generation stays pending
+    rather than colliding with or losing that distinct generation."""
     if origin_kind not in (None, "task-notification"):
         return [], {}
     now = time.monotonic()
@@ -7676,18 +7684,58 @@ def _take_carried_late_tasks(
         revived_entries = state.turn_revived_pending_tasks
         state.turn_revived_pending_tasks = []
         for tid, label, at, origin_turn, gen in revived_entries:
+            if (
+                skip_conflict_meta is not None
+                and tid in skip_conflict_meta
+                and skip_conflict_meta[tid][1] != gen
+            ):
+                continue
             if now - at <= _LATE_TASK_CARRY_S and tid not in seen_ids:
                 carried.append((tid, label))
                 meta[tid] = (origin_turn, gen)
                 seen_ids.add(tid)
-    pending_meta = dict(state.pending_late_task_meta)
-    for tid, label in _take_pending_late_tasks(state):
-        if tid in seen_ids:
+    if skip_conflict_meta is None:
+        pending_meta = dict(state.pending_late_task_meta)
+        for tid, label in _take_pending_late_tasks(state):
+            if tid in seen_ids:
+                continue
+            carried.append((tid, label))
+            if tid in pending_meta:
+                meta[tid] = pending_meta[tid]
+            seen_ids.add(tid)
+        return carried, meta
+
+    kept_pending: list[tuple[str, str, float]] = []
+    kept_meta: dict[str, tuple[int | None, int]] = {}
+    for tid, label, at in state.pending_late_tasks:
+        captured = state.pending_late_task_meta.get(tid)
+        task = state.tasks.get(tid)
+        entry_gen = (
+            captured[1]
+            if captured is not None
+            else (task.revived_count if task is not None else None)
+        )
+        if (
+            tid in skip_conflict_meta
+            and entry_gen is not None
+            and skip_conflict_meta[tid][1] != entry_gen
+        ):
+            if now - at <= _LATE_TASK_CARRY_S and tid not in state.announced_task_ids:
+                kept_pending.append((tid, label, at))
+                if captured is not None:
+                    kept_meta[tid] = captured
             continue
-        carried.append((tid, label))
-        if tid in pending_meta:
-            meta[tid] = pending_meta[tid]
-        seen_ids.add(tid)
+        if (
+            tid not in state.announced_task_ids
+            and now - at <= _LATE_TASK_CARRY_S
+            and tid not in seen_ids
+        ):
+            carried.append((tid, label))
+            if captured is not None:
+                meta[tid] = captured
+            seen_ids.add(tid)
+    state.pending_late_tasks = kept_pending
+    state.pending_late_task_meta = kept_meta
     return carried, meta
 
 
@@ -10111,22 +10159,52 @@ def translate_claude_event(
                 # #785: the turn opened before any task event named what it
                 # answered; the task(s) ended during it — attribute it now so
                 # its final gets the real header.
-                detail["tasks"] = [label for _, label in state.turn_ended_tasks]
-                detail["retro_attributed"] = True
-                detail.update(
-                    _task_attribution(
+                # #1950: also consume deferred late tasks answered by this
+                # non-empty wake (under the same origin, age, empty-turn and
+                # same-ID generation guards) so an earlier deferred task does
+                # not linger pending for a later unrelated turn.
+                origin_kind = _result_origin_kind(event)
+                carried: list[tuple[str, str]] = []
+                carried_meta: dict[str, tuple[int | None, int]] = {}
+                if (
+                    event.num_turns > 0
+                    and completed is not None
+                    and completed.answer.strip()
+                    and origin_kind in (None, "task-notification")
+                ):
+                    carried, carried_meta = _take_carried_late_tasks(
                         state,
-                        [tid for tid, _ in state.turn_ended_tasks],
-                        meta=state.turn_ended_meta,
+                        origin_kind=origin_kind,
+                        skip_conflict_meta=state.turn_ended_meta,
                     )
-                )
-                _mark_announced(state, (tid for tid, _ in state.turn_ended_tasks))
+                combined: list[tuple[str, str]] = []
+                combined_meta: dict[str, tuple[int | None, int]] = {}
+                seen_ids: set[str] = set()
+                for tid, label in carried:
+                    if tid in seen_ids:
+                        continue
+                    combined.append((tid, label))
+                    if tid in carried_meta:
+                        combined_meta[tid] = carried_meta[tid]
+                    seen_ids.add(tid)
+                for tid, label in state.turn_ended_tasks:
+                    if tid in seen_ids:
+                        continue
+                    combined.append((tid, label))
+                    if tid in state.turn_ended_meta:
+                        combined_meta[tid] = state.turn_ended_meta[tid]
+                    seen_ids.add(tid)
+                ids = [tid for tid, _ in combined]
+                detail["tasks"] = [label for _, label in combined]
+                detail["retro_attributed"] = True
+                detail.update(_task_attribution(state, ids, meta=combined_meta))
+                _mark_announced(state, ids)
                 state.turn_reason = "task_finished"
                 logger.info(
                     "claude.turn.retro_attributed",
                     session_id=event.session_id,
                     turn=state.turn,
-                    task_ids=[tid for tid, _ in state.turn_ended_tasks],
+                    task_ids=ids,
                 )
             elif state.turn_reason == "task_finished" and (
                 late := _seen_late_tasks(state, event, detail)

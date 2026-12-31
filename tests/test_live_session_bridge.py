@@ -4991,3 +4991,42 @@ async def test_1950_genuinely_pushed_unknown_turn_paired_with_unpanelled_task_do
     assert len(pushed) == 2
     assert "Background task finished — batch one" in pushed[0]["message"].text
     assert "full answer for task C." in pushed[1]["message"].text
+
+
+async def test_1950_snapshot_deferred_task_consumed_by_retro_wake_not_misattributed_to_later_turn() -> (
+    None
+):
+    """#1950 runner -> bridge: Turn 1 starts A and B; Turn 1's snapshot drops A
+    (deferred to ``pending_late_tasks``) while B stays live and opens Panel 1.
+    In Turn 2's ``unknown`` wake, B also finishes so retro-attribution runs and
+    consumes A alongside B, breaking out with both names. Turn 3's later
+    unrelated ``unknown`` answer must render ``Claude continued`` rather than
+    misattributing lingering task A."""
+    transport, state = await _run_bg_1950(
+        [
+            _cl_init_1950(),
+            _cl_started_1950("a1", "toolu_a1", "task A", task_type="local_bash"),
+            _cl_started_1950("b1", "toolu_b1", "task B", task_type="local_bash"),
+            _cl_snapshot_1950(("b1", "local_bash", "task B")),
+            _cl_result_1950("Started A and B."),
+            # Turn 2: unknown wake for A; B also finishes mid-turn.
+            _cl_init_1950(),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("b1"),
+            _cl_text_1950("msg_2_final", "Both task A and task B completed."),
+            {
+                **_cl_result_1950("Both task A and task B completed."),
+                "origin": {"kind": "task-notification"},
+            },
+            # Turn 3: later unrelated long unknown answer must NOT steal task A.
+            _cl_init_1950(),
+            _cl_result_1950("REPORT: " + "unrelated follow-up note. " * 25),
+        ],
+    )
+
+    assert state.pending_late_tasks == []
+    pushed = [c for c in transport.send_calls if c["options"].notify]
+    assert len(pushed) == 2
+    assert "2 background tasks finished — task A · task B" in pushed[0]["message"].text
+    assert "Claude continued" in pushed[1]["message"].text
+    assert "task A" not in pushed[1]["message"].text

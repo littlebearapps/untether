@@ -2421,3 +2421,207 @@ def test_1950_task_generations_capture_reported_generation_across_mid_turn_reviv
     (t3_c_done,) = [e for e in t3_c if getattr(e, "phase", None) == "completed"]
     assert t3_c_done.detail["task_generations"] == {"a1": 1}
     assert t3_c_done.detail["origin_turn"] == 2
+
+
+def test_1950_retro_attributed_wake_consumes_deferred_snapshot_task_preventing_later_misattribution() -> (
+    None
+):
+    """#1950: task A is deferred after a Turn 1 snapshot while B stays running;
+    in Turn 2's ``unknown`` wake, B also finishes so retro-attribution runs.
+    Turn 2 must consume and attribute A alongside B (preserving age, origin
+    and generations) so A does not linger pending and get misattributed to a
+    later unrelated ``unknown`` answer."""
+    from untether.runners.claude import _LATE_TASK_CARRY_S
+
+    # Case 1: task-notification wake consumes A alongside B; Turn 3 stays unknown.
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_bash("a1", "toolu_a1", desc="task A"))
+    _feed(state, _started_bash("b1", "toolu_b1", desc="task B"))
+    # Turn 1 snapshot drops A (unseen end) while B stays live.
+    _feed(state, _snapshot(("b1", "local_bash", "task B")))
+    _feed(state, _result("started A and B"))
+    assert [t[:2] for t in state.pending_late_tasks] == [("a1", "task A")]
+
+    # Turn 2: unknown wake for A; B also finishes mid-turn.
+    _feed(state, _init())
+    assert state.turn_reason == "unknown"
+    _feed(state, _snapshot())
+    _feed(state, _updated("b1", "completed"))
+    _feed(state, _text("msg_2", "Both A and B finished."))
+    t2_evts = _feed(
+        state,
+        {**_result("Both A and B finished."), "origin": {"kind": "task-notification"}},
+    )
+    (t2_done,) = [e for e in t2_evts if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "task_finished"
+    assert t2_done.detail["tasks"] == ["task A", "task B"]
+    assert t2_done.detail["task_ids"] == ["a1", "b1"]
+    assert t2_done.detail["origin_turn"] == 1
+    assert t2_done.detail["task_generations"] == {"a1": 0, "b1": 0}
+    assert t2_done.detail["retro_attributed"] is True
+    assert state.pending_late_tasks == []
+    assert {"a1", "b1"} <= state.announced_task_ids
+
+    # Turn 3: later unrelated unknown answer must NOT steal A.
+    _feed(state, _init())
+    t3_evts = _feed(state, _result("Unrelated later reply."))
+    (t3_done,) = [e for e in t3_evts if getattr(e, "phase", None) == "completed"]
+    assert t3_done.reason == "unknown"
+    assert "tasks" not in t3_done.detail
+
+    # Case 2: missing-origin fallback also consumes unexpired A alongside B.
+    s_none = ClaudeStreamState()
+    s_none.live_mode = True
+    _feed(s_none, _started_bash("a1", "toolu_a1", desc="task A"))
+    _feed(s_none, _started_bash("b1", "toolu_b1", desc="task B"))
+    _feed(s_none, _snapshot(("b1", "local_bash", "task B")))
+    _feed(s_none, _result("started"))
+    _feed(s_none, _init())
+    _feed(s_none, _updated("b1", "completed"))
+    t2_none = _feed(s_none, _result("A and B done."))
+    (t2_n_done,) = [e for e in t2_none if getattr(e, "phase", None) == "completed"]
+    assert t2_n_done.detail["task_ids"] == ["a1", "b1"]
+    assert s_none.pending_late_tasks == []
+
+    # Case 3: expired A (> _LATE_TASK_CARRY_S) is pruned without polluting B's heading.
+    s_exp = ClaudeStreamState()
+    s_exp.live_mode = True
+    _feed(s_exp, _started_bash("a1", "toolu_a1", desc="stale A"))
+    _feed(s_exp, _started_bash("b1", "toolu_b1", desc="task B"))
+    _feed(s_exp, _snapshot(("b1", "local_bash", "task B")))
+    _feed(s_exp, _result("started"))
+    tid, label, at = s_exp.pending_late_tasks[0]
+    s_exp.pending_late_tasks = [(tid, label, at - _LATE_TASK_CARRY_S - 1.0)]
+    _feed(s_exp, _init())
+    _feed(s_exp, _updated("b1", "completed"))
+    t2_exp = _feed(
+        s_exp,
+        {**_result("B finished."), "origin": {"kind": "task-notification"}},
+    )
+    (t2_e_done,) = [e for e in t2_exp if getattr(e, "phase", None) == "completed"]
+    assert t2_e_done.detail["task_ids"] == ["b1"]
+    assert "a1" not in s_exp.announced_task_ids
+    assert s_exp.pending_late_tasks == []
+
+
+def test_1950_retro_attributed_wake_preserves_human_empty_unrelated_and_same_id_generations() -> (
+    None
+):
+    """#1950 negatives: retro-attribution alongside ``turn_ended_tasks`` keeps
+    deferred A pending on explicit ``origin.kind == "human"`` turns, empty or
+    zero-turn results, and unrelated ``task_finished`` turns; and preserves
+    distinct same-ID generations (both real mid-turn revival and conflicting
+    pending generations)."""
+    # 1. Explicit human-origin Turn 2 (with B ending mid-turn) leaves A pending.
+    s_h = ClaudeStreamState()
+    s_h.live_mode = True
+    _feed(s_h, _started_bash("a1", "toolu_a1", desc="task A"))
+    _feed(s_h, _started_bash("b1", "toolu_b1", desc="task B"))
+    _feed(s_h, _snapshot(("b1", "local_bash", "task B")))
+    _feed(s_h, _result("started"))
+    _feed(s_h, _init())
+    _feed(s_h, _updated("b1", "completed"))
+    t2_h = _feed(s_h, {**_result("Human answer."), "origin": {"kind": "human"}})
+    (h_done,) = [e for e in t2_h if getattr(e, "phase", None) == "completed"]
+    assert h_done.detail["task_ids"] == ["b1"]
+    assert "a1" not in s_h.announced_task_ids
+    assert [t[:2] for t in s_h.pending_late_tasks] == [("a1", "task A")]
+    _feed(s_h, _init())
+    t3_h = _feed(
+        s_h,
+        {**_result("Task A finished."), "origin": {"kind": "task-notification"}},
+    )
+    (h3_done,) = [e for e in t3_h if getattr(e, "phase", None) == "completed"]
+    assert h3_done.detail["task_ids"] == ["a1"]
+
+    # 2. Empty / num_turns=0 Turn 2 (with B ending mid-turn) leaves A pending.
+    s_e = ClaudeStreamState()
+    s_e.live_mode = True
+    _feed(s_e, _started_bash("a1", "toolu_a1", desc="task A"))
+    _feed(s_e, _started_bash("b1", "toolu_b1", desc="task B"))
+    _feed(s_e, _snapshot(("b1", "local_bash", "task B")))
+    _feed(s_e, _result("started"))
+    _feed(s_e, _init())
+    _feed(s_e, _updated("b1", "completed"))
+    t2_e = _feed(
+        s_e,
+        {
+            **_result(""),
+            "num_turns": 0,
+            "origin": {"kind": "task-notification"},
+        },
+    )
+    (e_done,) = [e for e in t2_e if getattr(e, "phase", None) == "completed"]
+    assert e_done.detail["task_ids"] == ["b1"]
+    assert [t[:2] for t in s_e.pending_late_tasks] == [("a1", "task A")]
+
+    # 3. Same-ID generation: A@0 deferred, Turn 2 revives A and finishes A@1 unseen
+    # while B@0 also ends mid-turn -> Turn 2 labels [A@0, B@0], defers A@1 for Turn 3.
+    s_gen = ClaudeStreamState()
+    s_gen.live_mode = True
+    _feed(s_gen, _started_agent("a1", "toolu_a1"))
+    _feed(s_gen, _started_bash("b1", "toolu_b1", desc="task B"))
+    _feed(s_gen, _snapshot(("b1", "local_bash", "task B")))
+    _feed(s_gen, _result("started"))
+    _feed(s_gen, _init())
+    _feed(s_gen, _started_agent("a1", "toolu_a2"))  # revives A -> gen 1
+    _feed(s_gen, _updated("a1", "completed"))  # A@1 unseen -> turn_bg_ended_tasks
+    _feed(s_gen, _updated("b1", "completed"))  # B@0 -> turn_ended_tasks
+    t2_g = _feed(
+        s_gen,
+        {**_result("A gen 0 and B done."), "origin": {"kind": "task-notification"}},
+    )
+    (g2_done,) = [e for e in t2_g if getattr(e, "phase", None) == "completed"]
+    assert g2_done.detail["task_ids"] == ["a1", "b1"]
+    assert g2_done.detail["task_generations"] == {"a1": 0, "b1": 0}
+    assert g2_done.detail["origin_turn"] == 1
+    assert "a1" not in s_gen.announced_task_ids
+    assert "b1" in s_gen.announced_task_ids
+    assert [t[:2] for t in s_gen.pending_late_tasks] == [
+        ("a1", "Research the thing (continued)")
+    ]
+    _feed(s_gen, _init())
+    t3_g = _feed(
+        s_gen,
+        {**_result("A gen 1 done."), "origin": {"kind": "task-notification"}},
+    )
+    (g3_done,) = [e for e in t3_g if getattr(e, "phase", None) == "completed"]
+    assert g3_done.detail["task_ids"] == ["a1"]
+    assert g3_done.detail["task_generations"] == {"a1": 1}
+    assert g3_done.detail["origin_turn"] == 2
+
+    # 4. Unrelated task_finished turn opened by B's idle notification keeps A pending.
+    s_tf = ClaudeStreamState()
+    s_tf.live_mode = True
+    _feed(s_tf, _started_bash("a1", "toolu_a1", desc="task A"))
+    _feed(s_tf, _started_bash("b1", "toolu_b1", desc="task B"))
+    _feed(s_tf, _snapshot(("b1", "local_bash", "task B")))
+    _feed(s_tf, _result("started"))
+    _feed(s_tf, _updated("b1", "completed"))
+    _feed(s_tf, _notification("b1", "toolu_b1", "completed"))
+    _feed(s_tf, _init())
+    _feed(s_tf, {**_result("B finished."), "origin": {"kind": "task-notification"}})
+    assert [t[:2] for t in s_tf.pending_late_tasks] == [("a1", "task A")]
+
+    # 5. Conflicting same-ID generation in pending_late_tasks stays pending rather
+    # than colliding with turn_ended_tasks's distinct generation.
+    s_conf = ClaudeStreamState()
+    s_conf.live_mode = True
+    _feed(s_conf, _started_agent("a1", "toolu_a1"))
+    _feed(s_conf, _result("started"))
+    _feed(s_conf, _init())
+    _feed(s_conf, _updated("a1", "completed"))  # turn_ended_meta["a1"] = (1, 0)
+    s_conf.pending_late_tasks = [
+        ("a1", "Research the thing (continued)", time.monotonic())
+    ]
+    s_conf.pending_late_task_meta = {"a1": (2, 1)}
+    t2_conf = _feed(
+        s_conf,
+        {**_result("Gen 0 finished."), "origin": {"kind": "task-notification"}},
+    )
+    (c2_done,) = [e for e in t2_conf if getattr(e, "phase", None) == "completed"]
+    assert c2_done.detail["task_generations"] == {"a1": 0}
+    assert [t[:2] for t in s_conf.pending_late_tasks] == [
+        ("a1", "Research the thing (continued)")
+    ]
