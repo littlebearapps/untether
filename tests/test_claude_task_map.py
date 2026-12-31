@@ -1973,3 +1973,124 @@ def test_1950_revived_end_task_updated_then_task_notification_does_not_double_ca
     (t3_done,) = [e for e in t3_events if getattr(e, "phase", None) == "completed"]
     assert t3_done.reason == "unknown"
     assert "tasks" not in t3_done.detail
+
+
+@pytest.mark.parametrize(
+    "wake_origin",
+    [{"kind": "task-notification"}, None],
+    ids=["task_notification", "missing_origin"],
+)
+def test_1950_human_origin_unknown_result_does_not_steal_or_consume_pending_late_task(
+    wake_origin: dict[str, str] | None,
+) -> None:
+    """#1950 x #825: a non-empty ``unknown`` result with explicit
+    ``origin.kind == "human"`` within ``_LATE_TASK_CARRY_S`` must not steal a
+    pending late task's heading or reply anchor, mark it announced, or consume
+    ``pending_late_tasks``; the real wake turn (``task-notification`` or
+    missing-origin fallback) still carries it cleanly."""
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_bash("b1", "toolu_b1", desc="quick check"))
+    _feed(state, _updated("b1", "completed"))
+    _feed(state, _result("started"))
+    assert [t[:2] for t in state.pending_late_tasks] == [("b1", "quick check")]
+
+    _feed(state, _init())
+    _feed(state, _text("msg_human", "Direct reply to user."))
+    t2_events = _feed(
+        state,
+        {**_result("Direct reply to user."), "origin": {"kind": "human"}},
+    )
+    (t2_done,) = [e for e in t2_events if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "unknown"
+    assert t2_done.ok is True
+    assert t2_done.answer == "Direct reply to user."
+    assert "tasks" not in t2_done.detail
+    assert "task_ids" not in t2_done.detail
+    assert "origin_turn" not in t2_done.detail
+    assert "retro_attributed" not in t2_done.detail
+    assert state.completed_turns == 2
+    assert "b1" not in state.announced_task_ids
+    assert [t[:2] for t in state.pending_late_tasks] == [("b1", "quick check")]
+
+    _feed(state, _init())
+    wake_result = _result("Quick check passed.")
+    if wake_origin is not None:
+        wake_result["origin"] = wake_origin
+    t3_events = _feed(state, wake_result)
+    (t3_done,) = [e for e in t3_events if getattr(e, "phase", None) == "completed"]
+    assert t3_done.reason == "task_finished"
+    assert t3_done.detail["tasks"] == ["quick check"]
+    assert t3_done.detail["task_ids"] == ["b1"]
+    assert t3_done.detail["origin_turn"] == 1
+    assert t3_done.detail["retro_attributed"] is True
+    assert "b1" in state.announced_task_ids
+    assert state.pending_late_tasks == []
+
+
+def test_1950_human_origin_aborted_and_hook_rewake_preserve_accounting_and_pending_tasks() -> (
+    None
+):
+    """#1950 x #806 x #928: an aborted ``origin.kind == "human"`` result keeps
+    its ``terminal_reason`` and turn accounting without consuming
+    ``pending_late_tasks``; a carried ``hook_rewake`` turn still recovers via
+    ``origin.kind == "task-notification"`` without consuming pending work; and
+    the real wake turn afterwards carries the deferred task cleanly."""
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_bash("b1", "toolu_b1", desc="quick check"))
+    _feed(state, _updated("b1", "completed"))
+    _feed(state, _result("started"))
+    assert [t[:2] for t in state.pending_late_tasks] == [("b1", "quick check")]
+
+    # Aborted human-origin unknown turn keeps #806 accounting and leaves b1 pending.
+    _feed(state, _init())
+    t2_events = _feed(
+        state,
+        {
+            **_result("Partial reply."),
+            "origin": {"kind": "human"},
+            "terminal_reason": "aborted_streaming",
+        },
+    )
+    (t2_done,) = [e for e in t2_events if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "unknown"
+    assert t2_done.usage is not None
+    assert t2_done.usage["terminal_reason"] == "aborted_streaming"
+    assert state.completed_turns == 2
+    assert "b1" not in state.announced_task_ids
+    assert [t[:2] for t in state.pending_late_tasks] == [("b1", "quick check")]
+
+    # Carried stale hook_rewake hint recovers on task-notification origin without
+    # consuming b1 from pending_late_tasks.
+    state.hook_rewake_hint = ("Stop", "Stop", time.monotonic() - 30.0)
+    open_events = _feed(state, _init())
+    (t3_start,) = [e for e in open_events if getattr(e, "phase", None) == "started"]
+    assert t3_start.reason == "unknown"
+    _feed(state, _text("msg_hook", "Hook finding."))
+    t3_events = _feed(
+        state,
+        {**_result("Hook finding."), "origin": {"kind": "task-notification"}},
+    )
+    (t3_done,) = [e for e in t3_events if getattr(e, "phase", None) == "completed"]
+    assert t3_done.reason == "hook_rewake"
+    assert t3_done.detail["hook_event"] == "Stop"
+    assert t3_done.detail["retro_attributed"] is True
+    assert state.completed_turns == 3
+    assert "b1" not in state.announced_task_ids
+    assert [t[:2] for t in state.pending_late_tasks] == [("b1", "quick check")]
+
+    # Subsequent task-notification wake carries b1 cleanly.
+    _feed(state, _init())
+    t4_events = _feed(
+        state,
+        {**_result("Quick check passed."), "origin": {"kind": "task-notification"}},
+    )
+    (t4_done,) = [e for e in t4_events if getattr(e, "phase", None) == "completed"]
+    assert t4_done.reason == "task_finished"
+    assert t4_done.detail["tasks"] == ["quick check"]
+    assert t4_done.detail["task_ids"] == ["b1"]
+    assert t4_done.detail["origin_turn"] == 1
+    assert t4_done.detail["retro_attributed"] is True
+    assert "b1" in state.announced_task_ids
+    assert state.pending_late_tasks == []

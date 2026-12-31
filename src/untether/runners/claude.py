@@ -10014,11 +10014,16 @@ def translate_claude_event(
                 state.turn_reason == "unknown"
                 and event.num_turns > 0
                 and (completed is not None and completed.answer.strip())
+                and _result_origin_kind(event) in (None, "task-notification")
                 and (carried := _take_pending_late_tasks(state))
             ):
                 # #825 R17-821: the CLI's wake turn for a task that ended too
                 # late for the previous turn to see — it opened before any
                 # task event named it (the end was already consumed).
+                # #1950: an explicit non-task-notification origin (e.g.
+                # ``origin.kind == "human"``) is not a task wake and must
+                # neither steal heading/anchor nor consume ``pending_late_tasks``;
+                # missing ``origin`` keeps the fallback.
                 ids = [tid for tid, _ in carried]
                 detail["tasks"] = [label for _, label in carried]
                 detail["retro_attributed"] = True
