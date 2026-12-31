@@ -20,6 +20,7 @@ docs/research/
 .envrc
 .claude/plans/
 .untether-outbox/
+.plainspoken/
 launch/
 
 # Local test-result write-ups that quote raw log lines. These are working
