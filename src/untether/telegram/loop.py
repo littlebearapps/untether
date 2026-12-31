@@ -1610,6 +1610,7 @@ class _MediaGroupState:
     placed: Callable[[], None]
     sent_in: _SentIn = field(default_factory=_SentIn)
     token: int = 0
+    last_at: float = 0.0
     dropped_by: str | None = None
 
 
@@ -2478,6 +2479,7 @@ class MediaGroupBuffer:
             self._task_group.start_soon(self._flush_media_group, key, placed)
         state.messages.append(msg)
         state.token += 1
+        state.last_at = anyio.current_time()
         return state.sent_in if first else None
 
     def drop(self, msg: TelegramIncomingMessage, *, command: str) -> None:
@@ -2548,7 +2550,9 @@ class MediaGroupBuffer:
             if state is None:
                 return
             token = state.token
-            await self._sleep(self._debounce_s)
+            # #1960: one window after its last part, not a new one from here.
+            left = state.last_at + self._debounce_s - anyio.current_time()
+            await self._sleep(max(0.0, left))
             state = self._groups.get(key)
             if state is None:
                 return

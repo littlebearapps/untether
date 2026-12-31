@@ -274,3 +274,26 @@ async def test_1960_settings_that_cannot_be_known(
     )
     assert (saved, engines) == ([], [])
     assert len([text for text in said if "this message wasn't handled" in text]) == 1
+
+
+@pytest.mark.parametrize("parts", [2, 5])
+async def test_1960_an_album_waits_one_window_after_its_last_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parts: int
+) -> None:
+    """The look at the settings lets the window start before the second part."""
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        await anyio.sleep(seconds)
+
+    class Buffer(telegram_loop.MediaGroupBuffer):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs | {"sleep": sleep})
+
+    monkeypatch.setattr(telegram_loop, "MediaGroupBuffer", Buffer)
+    saved, _ = await _send(
+        tmp_path, monkeypatch, *(_part("a", 11 + part) for part in range(parts))
+    )
+    assert saved == ["alpha"]
+    assert 0.1 < sum(waits) < 0.3  # it's 0.2 here; it was that twice
