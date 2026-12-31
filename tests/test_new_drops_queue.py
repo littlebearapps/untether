@@ -312,11 +312,24 @@ async def test_new_drops_a_job_taken_off_the_queue_but_not_running_yet(
 
 
 @pytest.mark.parametrize("stop", ["/cancel", "/cancel to the card", "button", "/new"])
-@pytest.mark.parametrize("before_run", ["preparing", "handing over"])
+@pytest.mark.parametrize(
+    ("before_run", "refused"),
+    [
+        ("preparing", None),
+        ("preparing", "budget"),
+        ("preparing", "restart"),
+        ("handing over", None),
+    ],
+)
 async def test_1955_a_stop_before_the_followups_run_begins(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str, before_run: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+    before_run: str,
+    refused: str | None,
 ) -> None:
-    """B has left the queue and its run isn't registered yet."""
+    """B has left the queue and its run isn't registered yet. The card keeps
+    saying it was stopped when the run would have been refused anyway."""
     from untether import live_sessions
 
     waiting, release = anyio.Event(), anyio.Event()
@@ -372,6 +385,10 @@ async def test_1955_a_stop_before_the_followups_run_begins(
             reply_to = card.message_id if stop.endswith("card") else None
             yield _msg(stop.split()[0], 13, reply_to_message_id=reply_to)
         await anyio.sleep(0.1)
+        if refused == "budget":
+            monkeypatch.setattr("untether.budget_gate.daily_gate", lambda _: (9.0, 5.0))
+        elif refused == "restart":
+            monkeypatch.setattr("untether.shutdown.is_shutting_down", lambda: True)
         release.set()
 
     sent: list[int] = []
@@ -381,8 +398,9 @@ async def test_1955_a_stop_before_the_followups_run_begins(
     card = _card_for(transport, 11)
     last = [c for c in transport.edit_calls if c["ref"] == card][-1]
     assert ("cancelled" if stop != "/new" else NOTICE) in last["message"].text
+    assert card not in transport.delete_calls
     replies = [c["message"].text for c in transport.send_calls[sent[0] :]]
-    assert not any("nothing" in t for t in replies)
+    assert not any("nothing" in t or "udget" in t for t in replies)
 
 
 async def test_a_run_from_before_new_never_saves_its_session(

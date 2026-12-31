@@ -305,6 +305,8 @@ async def _run_engine(
     from ...shutdown import is_shutting_down
 
     if is_shutting_down():
+        if arrival_order.answer_settled():
+            return
         text = "Untether is restarting — try again shortly."
         # #1935: on its queued card, if it has one: nothing else ever ends that.
         if progress_ref is None or not await exec_cfg.transport.edit(
@@ -321,6 +323,8 @@ async def _run_engine(
 
         blocked = daily_gate(run_options)
         if blocked is not None:
+            if arrival_order.answer_settled():
+                return  # its card says so
             from ..budget_notice import refuse_run
 
             rerun = partial(
@@ -354,7 +358,6 @@ async def _run_engine(
                     user_msg_id=user_msg_id,
                     thread_id=thread_id,
                 )
-            arrival_order.answer_settled()
             await refuse_run(
                 exec_cfg.transport,
                 chat_id=chat_id,
