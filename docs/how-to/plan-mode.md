@@ -220,11 +220,13 @@ to the chat's usual policy, `/planmode show` names the current mode and a bare `
 - Codex plans in its own Plan mode, read-only, asking before anything more than reading. The final is the plan,
   followed by a card with **✅ Approve Plan**, **❌ Deny** and **💬 Keep planning**.
 - **Approve Plan** starts a run on the same thread in **Ask me** mode. Its answer starts `📋 Plan (approved)`.
+- After a switch to **Safe** or **Ask before writes**, an open card can't be approved any more: the tap is refused, and
+  the card says why ([#1962](https://github.com/littlebearapps/untether/issues/1962)). A plan you approved before the switch is still carried out.
 - **Deny** and **Keep planning** run nothing; reply to revise the plan and a new card replaces the old one.
 - `/cancel` right after the approval, before Codex has started on the plan, withdraws it: *cancelled the approved plan
   before it started* ([#1881](https://github.com/littlebearapps/untether/issues/1881)). The same goes for Antigravity's plans.
 - **plan-auto** posts the card already approved and Codex starts on the plan with no tap. That goes by the chat's mode at
-  that moment: after a switch to **Plan first** or **Ask before writes** you get the usual buttons, and in **Safe**
+  that moment: after a switch to **Plan first** you get the usual buttons, and in **Safe** or **Ask before writes**
   nothing is carried out. A message you send before Codex has started on the plan comes first too: the approval is taken
   back, and the card gets its buttons again and says so, or, in the last seconds before the start, the run says that
   nothing was carried out. Once your message's run has begun, the plan is over, also if you then `/cancel` that run: the

@@ -84,15 +84,22 @@ _STRICTER_THAN_TURN: _Stricter | None = None
 # options and the line for its card if it has to start in a stricter mode.
 type _AtStart = Callable[[int, int | None, str, Any], Awaitable[tuple[Any, str] | None]]
 _AT_START: _AtStart | None = None
+# #1962: ``(chat, topic, engine, the mode an approved plan runs in, tap)`` -> the
+# name of the mode the chat was in at that tap (``TAP``), or is in now, if that is
+# stricter.
+type _ThanPlan = Callable[[int, int | None, str, str, int | None], str | None]
+_STRICTER_THAN_PLAN: _ThanPlan | None = None
 
 
 def install_plan_auto_check(
     fn: Callable[[int, int | None, str], str | None] | None,
     than_turn: _Stricter | None = None,
     at_start: _AtStart | None = None,
+    than_plan: _ThanPlan | None = None,
 ) -> None:
-    global _OVERRULES_PLAN_AUTO, _STRICTER_THAN_TURN, _AT_START
+    global _OVERRULES_PLAN_AUTO, _STRICTER_THAN_TURN, _AT_START, _STRICTER_THAN_PLAN
     _OVERRULES_PLAN_AUTO, _STRICTER_THAN_TURN, _AT_START = fn, than_turn, at_start
+    _STRICTER_THAN_PLAN = than_plan
 
 
 class StricterMode(Exception):
@@ -128,6 +135,14 @@ def stricter_than_turn(
     if _STRICTER_THAN_TURN is None:
         return None
     return _STRICTER_THAN_TURN(chat_id, thread_id, engine, options, message_id)
+
+
+def stricter_than_plan(
+    chat_id: int, thread_id: int | None, engine: str, own: str, tap: int | None = None
+) -> str | None:
+    if _STRICTER_THAN_PLAN is None:
+        return None
+    return _STRICTER_THAN_PLAN(chat_id, thread_id, engine, own, tap)
 
 
 def plan_auto_overruled(engine: str, *, approved: bool = False) -> str | None:

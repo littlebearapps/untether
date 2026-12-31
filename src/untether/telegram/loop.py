@@ -3648,10 +3648,8 @@ async def run_main_loop(
                     whole.permission_mode if whole is not None else None,
                 )
 
-            def mode_now(
-                chat_id: int, thread_id: int | None, engine: EngineId
-            ) -> str | None:
-                topic_key = (
+            def topic_of(chat_id: int, thread_id: int | None) -> tuple[int, int] | None:
+                return (
                     (chat_id, thread_id)
                     if thread_id is not None
                     and _topics_chat_allowed(
@@ -3659,15 +3657,29 @@ async def run_main_loop(
                     )
                     else None
                 )
+
+            def mode_now(
+                chat_id: int, thread_id: int | None, engine: EngineId
+            ) -> str | None:
+                topic_key = topic_of(chat_id, thread_id)
                 own, whole = modes_now(chat_id, topic_key, engine)
                 return own or whole
+
+            def unread(chat_id: int, thread_id: int | None) -> bool:
+                """#1962: whether its settings couldn't be read: nobody knows
+                what they say, so no plan is approved on them."""
+                in_topic = topic_of(chat_id, thread_id) is not None
+                stores = (state.chat_prefs, state.topic_store if in_topic else None)
+                return any(store is not None and not store.loaded for store in stores)
 
             def stricter_than_plan_auto(
                 chat_id: int, thread_id: int | None, engine: EngineId
             ) -> str | None:
                 """#1874: the mode the chat (or topic) is in now, if a plan may
                 no longer be approved by itself in it."""
-                if settings_barrier.mode_changing(chat_id):
+                if settings_barrier.mode_changing(chat_id) or unread(
+                    chat_id, thread_id
+                ):
                     return arrival_mode.CHANGING  # #1916
                 return overrules_plan_auto(
                     engine,
@@ -3687,6 +3699,11 @@ async def run_main_loop(
                 modes = [mode_now(chat_id, thread_id, engine)]
                 if message_id is not None:
                     modes += arrival_mode.arrival_modes(chat_id, message_id, engine)
+                return first_stricter(modes, engine, turn)
+
+            def first_stricter(
+                modes: list[str | None], engine: EngineId, turn: EngineRunOptions | None
+            ) -> str | None:
                 runner = _engine_runner(cfg.runtime, engine)
                 if turn is not None and turn.trigger_permission_mode is not None:
                     modes = [
@@ -3700,6 +3717,26 @@ async def run_main_loop(
                     if stricter_than(engine, mode, than, runner) is not None:
                         return _mode_name(engine, mode)
                 return None
+
+            def stricter_than_plan(
+                chat_id: int,
+                thread_id: int | None,
+                engine: EngineId,
+                own: str,
+                tap: int | None,
+            ) -> str | None:
+                """#1962: *own* is the mode an approved plan runs in, whatever
+                its chat's (plan mode, as a rule). *tap*: only the mode the
+                chat was in as it arrived counts (``note_arrival_mode``)."""
+                if unread(chat_id, thread_id):
+                    return "a mode Untether can't read right now"
+                options = EngineRunOptions(
+                    permission_mode=own, trigger_permission_mode=own
+                )
+                if tap is not None and arrival_mode.waiting(chat_id, tap):
+                    modes = arrival_mode.arrival_modes(chat_id, tap, engine)
+                    return first_stricter(modes, engine, options)
+                return stricter_than_turn(chat_id, thread_id, engine, options, None)
 
             def own_mode_stands(
                 context: RunContext | None,
@@ -3796,7 +3833,10 @@ async def run_main_loop(
                 )
 
             arrival_mode.install_plan_auto_check(
-                stricter_than_plan_auto, stricter_than_turn, mode_at_start
+                stricter_than_plan_auto,
+                stricter_than_turn,
+                mode_at_start,
+                stricter_than_plan,
             )
 
             async def run_job(
@@ -6717,6 +6757,10 @@ async def run_main_loop(
             voice_tails: dict[tuple[int, int | None], anyio.Event] = {}
             tap_ids = itertools.count(-1, -1)  # no message has one of these
 
+            def is_plan_answer_tap(args_text: str) -> bool:
+                action = args_text.partition(":")[0]
+                return antigravity_plan.answer_index(action) is not None
+
             async def dispatch_tap(
                 cfg: TelegramBridgeConfig,
                 tap: TelegramCallbackQuery,
@@ -6728,17 +6772,22 @@ async def run_main_loop(
                     await dispatch_callback(cfg, tap, *args, **kwargs)
                     return
                 arrival_mode.TAP.set(tap_id)
-                thread_id = args[2]
-                answer = arrival_order.take_answer(
-                    tap.chat_id,
-                    thread_id,
-                    tap.message_id,
-                    scheduler.reset_guard(tap.chat_id, thread_id),
+                _, args_text, thread_id, *_ = args
+                answer = (
+                    arrival_order.take_answer(
+                        tap.chat_id,
+                        thread_id,
+                        tap.message_id,
+                        scheduler.reset_guard(tap.chat_id, thread_id),
+                    )
+                    if is_plan_answer_tap(args_text)
+                    else None
                 )
                 try:
                     await dispatch_callback(cfg, tap, *args, **kwargs)
                 finally:  # a refused tap leaves nothing
-                    arrival_order.done(answer)
+                    if answer is not None:
+                        arrival_order.done(answer)
                     arrival_mode.started(tap.chat_id, tap_id)
 
             async def drop_in_line(msg: TelegramIncomingMessage, command: str) -> bool:
@@ -6991,20 +7040,22 @@ async def run_main_loop(
                             )
                             cb_stateful_mode = cb_topic_key is not None
                             tap_id: int | None = None
-                            if (
-                                cb_command_id == "agy_plan"
-                                and antigravity_plan.answer_index(
-                                    cb_args_text.partition(":")[0]
-                                )
-                                is not None
-                            ):
+                            if cb_command_id == "agy_plan":
                                 # #1922: as a typed answer, but it only counts
                                 # once the tap has the card (``adopt_tap``).
+                                # #1962: Approve goes by the mode at the tap too.
+                                # Its run is in the card's topic, which Telegram
+                                # leaves out of some taps.
                                 tap_id = next(tap_ids)
+                                card = antigravity_plan.peek(
+                                    cb_args_text.partition(":")[2], update.chat_id
+                                )
                                 note_arrival_mode(
                                     update.chat_id,
                                     tap_id,
-                                    cb_topic_key,
+                                    topic_of(update.chat_id, card.thread_id)
+                                    if card is not None
+                                    else cb_topic_key,
                                     before=sys.maxsize,
                                 )
                             note_answer_tap(

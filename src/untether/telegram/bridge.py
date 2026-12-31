@@ -424,6 +424,8 @@ class TelegramTransport:
         message_thread_id: int | None,
         notify: bool,
     ) -> dict[str, Any]:
+        hook = followup.extra.get("at_send")  # #1962: what it says by now
+        followup = (hook() if callable(hook) else None) or followup
         return {
             "chat_id": chat_id,
             "text": followup.text,
