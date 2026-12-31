@@ -1070,6 +1070,39 @@ async def test_handle_file_get_send_failure(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("Request Entity Too Large", "failed to send file: Request Entity Too Large"),
+        (None, "failed to send file."),
+    ],
+)
+async def test_1969_file_get_says_why_telegram_refused(
+    tmp_path: Path, reason: str | None, expected: str
+) -> None:
+    class _RefusingBot(FakeBot):
+        async def send_document(self, *args, **kwargs):
+            _ = args, kwargs
+
+        def pop_document_error(self, chat_id: int) -> str | None:
+            return reason
+
+    transport = FakeTransport()
+    cfg = replace(make_cfg(transport), runtime=_runtime(tmp_path), bot=_RefusingBot())
+    (tmp_path / "notes.txt").write_text("data", encoding="utf-8")
+
+    await transfer._handle_file_get(
+        cfg,
+        _msg("/file get"),
+        "notes.txt",
+        ambient_context=None,
+        topic_store=None,
+    )
+
+    assert transport.send_calls[-1]["message"].text == expected
+
+
+@pytest.mark.anyio
 async def test_save_file_put_reports_invalid_path(tmp_path: Path) -> None:
     transport = FakeTransport()
     cfg = replace(
