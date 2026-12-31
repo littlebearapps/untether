@@ -5030,3 +5030,52 @@ async def test_1950_snapshot_deferred_task_consumed_by_retro_wake_not_misattribu
     assert "2 background tasks finished — task A · task B" in pushed[0]["message"].text
     assert "Claude continued" in pushed[1]["message"].text
     assert "task A" not in pushed[1]["message"].text
+
+
+async def test_1950_unpanelled_monitor_tick_stays_silent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1950: when opening a background panel fails, a live native ``Monitor``
+    tick (``reason="monitor_event"``) with no owning panel must be delivered
+    silently (``notify=False``) rather than promoted to a push by the
+    unpanelled ``task_finished`` fallback."""
+    transport = FakeTransport()
+    orig_send = transport.send
+    panel_send_attempts = 0
+
+    async def _send(*, channel_id: Any, message: Any, options: Any = None) -> Any:
+        nonlocal panel_send_attempts
+        if message.text.startswith("⏳ background"):
+            panel_send_attempts += 1
+            return None
+        return await orig_send(channel_id=channel_id, message=message, options=options)
+
+    monkeypatch.setattr(transport, "send", _send)
+
+    _, state = await _run_bg_1950(
+        [
+            _cl_init_1950(),
+            _cl_tool_use_1950(
+                "Monitor",
+                "toolu_m",
+                {"command": "tail -f x", "timeout_ms": 30000},
+                msg_id="msg_1_1",
+            ),
+            _cl_snapshot_1950(("m1", "local_bash", "tick counter")),
+            _cl_started_1950("m1", "toolu_m", "tick counter", task_type="local_bash"),
+            _cl_result_1950("Watching."),
+            _cl_init_1950(),
+            _cl_result_1950("Monitor tick event."),
+        ],
+        transport=transport,
+    )
+
+    assert panel_send_attempts >= 1
+    assert state.turn_reason == "monitor_event"
+    tick_msgs = [
+        c for c in transport.send_calls if "Monitor tick event." in c["message"].text
+    ]
+    assert len(tick_msgs) == 1
+    assert "Monitor — tick counter" in tick_msgs[0]["message"].text
+    assert tick_msgs[0]["options"].notify is False
+    assert not any(c["options"].notify for c in transport.send_calls)

@@ -11410,8 +11410,9 @@ async def handle_message(
         yet. Its ``already_announced`` flag (router: no push) may refer to a
         finish that was only folded silently — or was paired with an unrelated
         ``unknown`` turn, including when opening a new panel failed so no
-        matching fold target exists — so it must never leave a batch with
-        content but no push."""
+        matching fold target exists (``task_finished`` only, so unpanelled
+        ``monitor_event`` ticks remain silent) — so it must never leave a
+        batch with content but no push."""
         detail = ctx.detail or {}
         if ctx.notify or ctx.reason not in FOLDABLE_REASONS or not _consolidating():
             return
@@ -11423,12 +11424,14 @@ async def handle_message(
             if bg_status.is_batch_announced(target, task_ids=task_ids):
                 return
         else:
+            if ctx.reason != "task_finished" or not task_ids:
+                return
             announced_turns = [
                 t
                 for t in detail.get("announced_turns", [])
                 if isinstance(t, int) and not isinstance(t, bool)
             ]
-            if not task_ids or bg_status.is_unpanelled_announced(
+            if bg_status.is_unpanelled_announced(
                 task_ids=task_ids,
                 task_generations=task_generations,
                 announced_turns=announced_turns,
