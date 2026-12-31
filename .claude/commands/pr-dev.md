@@ -2,7 +2,7 @@
 description: Everyday finalise → ONE merge-ready PR to dev (→ TestPyPI on merge). Take a feature/fix/chore branch from "code+tests done" to a PR with docs reconciliation folded in as a completion criterion (CHANGELOG, FAQ touch-up, `docs/reference/test-catalog.md`). Green locally first, apply the batch-cohesion rule, open the table-shaped PR, hand off needs-verification. May merge to dev only (--merge + confirm). Never master/tag/release/deploy.
 argument-hint: "[] finalise current branch → dev PR | [--rc X.Y.ZrcN] | [--dry-run] | [--merge] | [--help]"
 disable-model-invocation: true
-allowed-tools: Read Glob Grep Edit Write Skill ToolSearch Bash(git status:*) Bash(git branch:*) Bash(git rev-parse:*) Bash(git symbolic-ref:*) Bash(git log:*) Bash(git diff:*) Bash(git add:*) Bash(git commit:*) Bash(git push:*) Bash(gh pr create:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(gh pr merge:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(gh issue comment:*) Bash(gh issue edit:*) Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(uv lock:*) Bash(python3 scripts/validate_release.py:*) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(ls:*) Bash(cat:*)
+allowed-tools: Read Glob Grep Edit Write Skill ToolSearch Bash(git status:*) Bash(git branch:*) Bash(git rev-parse:*) Bash(git symbolic-ref:*) Bash(git log:*) Bash(git diff:*) Bash(git add:*) Bash(git commit:*) Bash(git push:*) Bash(gh pr create:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(gh pr merge:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(gh issue comment:*) Bash(gh issue edit:*) Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(uv lock:*) Bash(python3 scripts/validate_release.py:*) Bash(python3 scripts/remove_worktree.py:*) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(ls:*) Bash(cat:*)
 ---
 
 You are handling `/pr-dev`. `/pr-dev` takes a feature/fix/chore branch from
@@ -142,6 +142,13 @@ URL and the hand-off:
   ruled out (`release-discipline.md` → "CodeRabbit before a merge to dev").
 - `/pr-main` — when `dev` is ready to cut a stable release.
 - `/handover` — if delivery is paused.
+
+**Once the PR shows as merged**, as a separate command from the main checkout, remove this
+branch's worktree (if it has one) and the ones its agents made, any nested inside
+it first: `python3 scripts/remove_worktree.py <path>...`. Not sure whose one is?
+Leave it and name it in the report. If the script refuses, report why; never
+force it. A session started inside the worktree always gets a refusal: leave that
+one for a later session.
 
 **Deploy note:** the TestPyPI publish is **automatic CI** on the `dev` merge —
 `/pr-dev` never deploys; it opens/merges the PR only.
