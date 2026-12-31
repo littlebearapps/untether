@@ -433,7 +433,47 @@ def test_refuses_commit_only_in_the_reflog(repo: Repo) -> None:
     repo.git("checkout", "-q", "--detach", cwd=wt)
     sha = repo.commit(wt)
     repo.git("checkout", "-q", "b-wt", cwd=wt)
-    repo.refuses(wt, "reflog", f"git branch <name> {sha}")
+    repo.refuses(wt, "only this worktree", f"git branch <name> {sha}")
+
+
+def test_refuses_conflict_fix_from_an_aborted_rebase(repo: Repo) -> None:
+    wt = repo.worktree()
+    (wt / "a.txt").write_text("one\n")
+    repo.git("commit", "-qam", "one", cwd=wt)
+    (wt / "a.txt").write_text("two\n")
+    repo.git("commit", "-qam", "two", cwd=wt)
+    (repo.main / "a.txt").write_text("trunk\n")
+    repo.git("commit", "-qam", "trunk moves on")
+    with pytest.raises(subprocess.CalledProcessError):
+        repo.git("rebase", "trunk", cwd=wt)
+    (wt / "a.txt").write_text("fixed by hand\n")
+    repo.git("add", "a.txt", cwd=wt)
+    with pytest.raises(subprocess.CalledProcessError):  # stops at the second one
+        repo.git("-c", "core.editor=true", "rebase", "--continue", cwd=wt)
+    repo.git("rebase", "--abort", cwd=wt)
+    repo.refuses(wt, "only this worktree", "git branch <name>")
+
+
+def test_refuses_commit_on_a_ref_of_this_worktree(repo: Repo) -> None:
+    wt = repo.worktree()
+    tree = repo.git("rev-parse", "HEAD^{tree}")
+    sha = repo.git("commit-tree", "-m", "kept aside", tree)
+    repo.git("update-ref", "refs/worktree/aside", sha, cwd=wt)
+    repo.refuses(wt, f"git branch <name> {sha}")
+
+
+def test_looks_at_the_files_last(repo: Repo) -> None:
+    """A note written while the slow GitHub check runs must still be seen."""
+    wt = repo.worktree(detach=True)
+    sha = repo.commit(wt)
+    repo.git("push", "-q", "origin", f"{sha}:refs/pull/1/head")
+    git = repo.tmp / "bin" / "git"
+    git.write_text(
+        '#!/bin/sh\n[ "$1" = ls-remote ] && mkdir -p docs/plans '
+        f'&& echo x > docs/plans/late.md\nexec {shutil.which("git")} "$@"\n'
+    )
+    git.chmod(0o755)
+    repo.refuses(wt, "docs/plans/")
 
 
 def test_refuses_detached_when_origin_cannot_be_read(repo: Repo) -> None:
@@ -501,6 +541,18 @@ def test_refuses_helper_without_state(repo: Repo, helper) -> None:
     proc = helper(wt)
     repo.refuses(wt, "no state.json")
     assert proc.poll() is None
+
+
+def test_does_not_wait_for_a_pipe_named_like_a_state_file(repo: Repo, helper) -> None:
+    """The temp folder may be shared, and reading a pipe would hang."""
+    wt = repo.worktree()
+    helper(wt)
+    root = repo.tmpdir / "codex-companion"
+    repo.codex_state(wt, root=root)
+    state = next(root.glob("*/state.json"))
+    state.unlink()
+    os.mkfifo(state)
+    repo.refuses(wt, "no state.json")
 
 
 @pytest.mark.parametrize("content", ["{", '{"jobs": [{}]}'])

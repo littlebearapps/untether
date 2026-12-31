@@ -171,10 +171,22 @@ def check_paused(wt: str) -> list[str]:
 
 
 def check_reflog(wt: str, head: str) -> list[str]:
-    """Commits made here that only this worktree's own reflog still knows."""
+    """Commits that only this worktree's own reflog or refs still know."""
     log = run("git", "log", "-g", "--format=%H%x00%gs", "HEAD", cwd=wt)
     entries = [line.partition("\0") for line in log.splitlines()]
-    made = [sha for sha, _, subject in entries if MADE_HERE.match(subject)]
+    made = run(
+        "git", "for-each-ref", "--format=%(objectname)", "refs/worktree", cwd=wt
+    ).split()
+    aborted = False
+    for sha, _, subject in entries:  # newest first, so a rebase's end comes first
+        if subject.startswith("rebase (abort)"):
+            aborted = True
+        elif "(start)" in subject or "(finish)" in subject:
+            aborted = False
+        # A conflict fixed in a rebase that was then given up is in no branch.
+        by_hand = aborted and subject.startswith("rebase (continue)")
+        if by_hand or MADE_HERE.match(subject):
+            made.append(sha)
     if not made:
         return []
     # A branch's reflog outlives the worktree; HEAD itself is up to check_commit.
@@ -193,7 +205,7 @@ def check_reflog(wt: str, head: str) -> list[str]:
     if not lost:
         return []
     fix = f"git branch <name> {lost[0]}"
-    return [f"commits only in this worktree's reflog: {some(lost)}; keep with: {fix}"]
+    return [f"commits only this worktree still knows: {some(lost)}; keep with: {fix}"]
 
 
 def check_commit(wt: str, sha: str) -> list[str]:
@@ -293,7 +305,9 @@ def check_helper_jobs(wt: str) -> list[str]:
     pattern = f"*-{hashlib.sha256(os.fsencode(wt)).hexdigest()[:16]}/state.json"
     plugin_data = Path.home() / ".claude" / "plugins" / "data"
     companion = Path(tempfile.gettempdir()) / "codex-companion"
-    states = [*plugin_data.glob(f"*/state/{pattern}"), *companion.glob(pattern)]
+    found = [*plugin_data.glob(f"*/state/{pattern}"), *companion.glob(pattern)]
+    # The temp folder may be shared: reading a pipe planted there would hang.
+    states = [path for path in found if path.is_file()]
     if not states:
         return ["a Codex helper is running but has no state.json to check"]
     reasons = []
@@ -361,7 +375,6 @@ def check(
         reasons.append("this script is running from inside it")
     nested = [path for path in paths if path != wt and is_inside(path, wt)]
     reasons += [f"contains the worktree {path}" for path in nested]
-    reasons += attempt(check_files, wt)
     reasons += attempt(check_paused, wt)
     reasons += attempt(check_reflog, wt, entry["HEAD"])
     if "detached" in entry:
@@ -370,6 +383,8 @@ def check(
     helpers = [] if isinstance(processes, CheckError) else processes.helpers(wt)
     if helpers:
         reasons += attempt(check_helper_jobs, wt)
+    # Last, so that a file written during the slower checks is still seen.
+    reasons += attempt(check_files, wt)
     return reasons, helpers
 
 
