@@ -13,6 +13,7 @@
 
 ### fixes
 
+- **fix(telegram):** `/cancel` in the moment between a queued message leaving the queue and its run starting now drops that message, and its card says `cancelled`. So do `/cancel` as a reply to the card and the card's cancel button. The chat said "nothing running", and the message then ran [#1955](https://github.com/littlebearapps/untether/issues/1955)
 - **fix(telegram):** in a forum topic, whatever you send right behind `/<project>` is now for that project: `/at`, `/queue`, `/<engine>`, `/file`, `/browse`, `/usage`, `/model`, files and voice notes worked in the old one when sent within about a second. `/file get`, `/browse` and `/model` also wait for a `/ctx set` sent just before them. If the topic isn't switched, the message isn't handled and the chat says so [#1959](https://github.com/littlebearapps/untether/issues/1959)
 - **fix(telegram):** files sent together stay in the project and engine the chat had when you sent them. A `/ctx set`, `/ctx clear` or `/agent set` right behind them moved the files and the caption along. A single file's caption keeps its engine too [#1960](https://github.com/littlebearapps/untether/issues/1960)
 - **fix(codex):** on the app-server transport, Approve on an open plan card no longer carries the plan out once you have switched the chat to Safe or Ask before writes: the card says why and nothing runs. A card that arrives after the switch has no buttons [#1962](https://github.com/littlebearapps/untether/issues/1962)
