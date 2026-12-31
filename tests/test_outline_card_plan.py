@@ -1862,3 +1862,43 @@ async def test_1961_no_edit_between_the_plan_sent_back_and_its_card(
             _change(plan_file, "replaced")
             _exit(state, "r1", "x", plan_file)
     assert "r2" in state.pending_control_requests and not state.auto_approve_queue
+
+
+_NO_NEWLINE = "\\ No newline at end of file"
+
+
+@pytest.mark.parametrize("plan_auto", [False, True])
+@pytest.mark.parametrize(
+    ("before", "old", "new", "lines", "after"),
+    [
+        ("one\n“two”", "“two”", "", [" one", "-“two”", _NO_NEWLINE], "one\n"),
+        ("“two”", "“two”", "new\n", ["-“two”", _NO_NEWLINE, "+new"], "new\n"),
+        ("“two”\n", "“two”\n", "new", ["-“two”", "+new", _NO_NEWLINE], "new"),
+    ],
+    ids=["last line deleted", "newline added", "newline removed"],
+)
+async def test_1961_a_curly_edit_that_changes_the_final_newline(
+    plan_file: Path,
+    before: str,
+    old: str,
+    new: str,
+    lines: list[str],
+    after: str,
+    plan_auto: bool,
+) -> None:
+    """As recorded (2.1.358): only that marker tells how the file ends now."""
+    state, stdin = _plan_auto() if plan_auto else _epm._live_session()
+    _written(state, plan_file, before)
+    _write(state, "e1", plan_file, None, tool="Edit")
+    plan_file.write_text(after)
+    count = sum(line[0] in " -" for line in lines)
+    patch = {"oldStart": 1, "oldLines": count, "lines": lines}
+    report = _edit(before, old, new) | {"structuredPatch": [patch]}
+    _result(state, "e1", ok=True, edit=report)
+    _exit(state, "r1", after, plan_file)
+    if plan_auto:
+        assert _approved(state, "r1")
+        return
+    assert not state.auto_deny_queue
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"

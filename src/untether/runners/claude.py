@@ -8187,16 +8187,22 @@ def _note_plan_basis(
 
 def _patched(before: str, hunks: Any) -> str | None:
     """*before* with the CLI's ``structuredPatch``; None if it doesn't fit."""
-    lines, out, at = before.split("\n"), [], 0
+    lines, out, at = re.findall(r"[^\n]*\n|[^\n]+", before), [], 0
     try:
         for hunk in hunks:
             start = hunk["oldStart"] - 1
             out += lines[at:start]
-            out += [line[1:] for line in hunk["lines"] if line[0] in " +"]
+            kept = False
+            for line in hunk["lines"]:
+                if line[0] != "\\":
+                    if kept := line[0] in " +":
+                        out.append(line[1:] + "\n")
+                elif kept:  # "\ No newline at end of file", about the line above
+                    out[-1] = out[-1][:-1]
             at = start + hunk["oldLines"]
     except (KeyError, TypeError, IndexError):
         return None
-    return "\n".join(out + lines[at:])
+    return "".join(out + lines[at:])
 
 
 def _plan_after_edit(state: ClaudeStreamState, path: str, report: Any) -> str | None:
