@@ -11383,7 +11383,7 @@ async def handle_message(
         if (
             ctx.notify
             or target is None
-            or target.breakouts > 0
+            or bg_status.is_batch_announced(target, task_ids=task_ids)
             or ctx.reason not in FOLDABLE_REASONS
             or not _consolidating()
         ):

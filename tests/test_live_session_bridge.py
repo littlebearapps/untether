@@ -4337,6 +4337,78 @@ async def test_1950_quiet_panel_rapid_push_then_unknown_noop_preserves_quiet_not
     assert pushed[2]["message"].text == "✅ all 2 background tasks done"
 
 
+async def test_1950_quiet_panel_oversized_noop_fallback_does_not_repromote_push(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1950 x #785: in the quiet-older-panel + rapid-push + short ``unknown``
+    no-op scenario, if the panel cannot fit the folded note (oversized),
+    ``_fold_wake_turn`` marks ``ctx.notify = False`` and
+    ``_promote_quiet_breakout`` must NOT re-promote it on raw
+    ``target.breakouts == 0`` — delivering the fallback silently while keeping
+    the quiet panel's owed notice and subsequent unrelated pushes intact."""
+    import untether.background_status as bg_mod
+
+    # Fits Turn 2's fold (~92 chars) so Panel 1 finalises with folds=1,
+    # breakouts=0, but refuses Turn 5's additional ~95-char no-op note.
+    monkeypatch.setattr(bg_mod, "STATUS_MAX_CHARS", 150)
+    noop_text = (
+        "Nothing else to add since the previous update — "
+        "all checks are already accounted for above."
+    )
+    transport, _ = await _run_bg_1950(
+        [
+            _cl_init_1950(),
+            _cl_started_1950("a1", "toolu_a1", "batch one"),
+            _cl_started_1950("a2", "toolu_a2", "batch one b"),
+            _cl_result_1950("FIRST"),
+            _cl_updated_1950("a1"),
+            _cl_notification_1950("a1", "toolu_a1"),
+            _cl_init_1950(),
+            _cl_result_1950("a1 done, waiting on a2."),
+            _cl_updated_1950("a2"),
+            # Turn 3: rapid b2 launches and ends; Panel 1 finalises quietly (0 breakouts).
+            *_cl_followup_open_1950("cmd-3"),
+            _cl_tool_use_1950(
+                "Bash",
+                "toolu_b2",
+                {"command": "pytest -q", "run_in_background": True},
+                msg_id="msg_3_1",
+            ),
+            _cl_tool_result_1950("toolu_b2"),
+            _cl_started_1950("b2", "toolu_b2", "quick tests"),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("b2"),
+            _cl_text_1950("msg_3_final", "Started quick tests."),
+            _cl_result_1950("Started quick tests."),
+            # Turn 4: b2 breaks out and pushes.
+            _cl_init_1950(),
+            _cl_result_1950("Quick tests passed."),
+            # Turn 5: short unknown no-op cannot fit in oversized Panel 1 -> delivered silently.
+            _cl_init_1950(),
+            _cl_result_1950(noop_text),
+            # Turn 6/7: subsequent unrelated rapid first finish b3 must still push.
+            *_cl_followup_open_1950("cmd-6"),
+            _cl_started_1950("b3", "toolu_b3", "lint check"),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("b3"),
+            _cl_result_1950("Started lint check."),
+            _cl_init_1950(),
+            _cl_result_1950("Lint check clean."),
+        ],
+    )
+
+    assert noop_text not in _panel_text_1950(transport)
+    noop_msgs = [c for c in transport.send_calls if noop_text in c["message"].text]
+    assert len(noop_msgs) == 1
+    assert noop_msgs[0]["options"].notify is False
+
+    pushed = [c for c in transport.send_calls if c["options"].notify]
+    assert len(pushed) == 3
+    assert "Background task finished — quick tests" in pushed[0]["message"].text
+    assert "Background task finished — lint check" in pushed[1]["message"].text
+    assert pushed[2]["message"].text == "✅ all 2 background tasks done"
+
+
 async def test_1950_mixed_owned_and_foreign_turn_never_folds_but_credits_quiet_panel_push() -> (
     None
 ):
