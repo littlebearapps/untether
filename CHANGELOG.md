@@ -13,6 +13,8 @@
 
 ### fixes
 
+- **fix(claude):** with Plan & auto-approve, a plan file that another program changed is no longer approved by itself. The plan goes back to Claude, the chat says why, and the next one comes as a card with buttons. A cron or webhook run ends with the reason instead [#1961](https://github.com/littlebearapps/untether/issues/1961)
+- **fix(claude):** a plan with curly quotes whose last line Claude itself changed or deleted no longer counts as changed by something else [#1965](https://github.com/littlebearapps/untether/issues/1965)
 - **fix(telegram):** in a forum topic, `/<project>` followed at once by `/continue` runs in the new project. The switch was dropped, so the run worked, and wrote files, in the old one. If the topic can't be switched, `/continue` isn't started and says so [#1949](https://github.com/littlebearapps/untether/issues/1949)
 - **fix(telegram):** in a busy group, `/cancel` got no reply and left a loop or `/at` running when the card of a tapped Codex answer, or the reply to a message already steered in or refused, was still waiting to go out. A stop now also reaches a tapped answer while its run is being prepared [#1948](https://github.com/littlebearapps/untether/issues/1948)
 - **fix(telegram):** `/planmode` changes the engine your next message runs on, also after `/ctx set`, in a topic with its own `/agent`, and in a chat that uses `default_project`. It confirmed plan mode for another engine, and the next message changed files at once. `/usage` shows that engine too [#1296](https://github.com/littlebearapps/untether/issues/1296)
