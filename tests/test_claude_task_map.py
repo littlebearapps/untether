@@ -1570,7 +1570,6 @@ def test_1950_rapid_task_seen_before_later_request_is_not_deferred() -> None:
     _feed(state, _text("msg_final", "Lint passed; tests still running."))
     _feed(state, _result("Lint passed; tests still running."))
 
-    assert "b1" in state.turn_seen_task_ids
     assert "b1" not in state.announced_task_ids
     assert [t[:2] for t in state.pending_late_tasks] == [("b2", "tests")]
 
@@ -1643,7 +1642,7 @@ def test_1950_task_revived_again_before_turn_close_is_not_deferred() -> None:
     _feed(state, _started_agent("a1", "toolu_a2"))  # live again before result
     _feed(state, _result("still working"))
     assert state.pending_late_tasks == []
-    assert "a1" not in state.turn_seen_task_ids
+    assert "a1" not in state.announced_task_ids
 
 
 def test_1950_end_revive_end_within_same_turn_clears_stale_end_marker() -> None:
@@ -1681,7 +1680,6 @@ def test_1950_end_revive_end_within_same_turn_clears_stale_end_marker() -> None:
     _feed(state, _text("msg_3", "Sent follow-up to agent."))
     _feed(state, _result("Sent follow-up to agent."))
 
-    assert "a1" not in state.turn_seen_task_ids
     assert [t[:2] for t in state.pending_late_tasks] == [
         ("a1", "Research the thing (continued)")
     ]
@@ -1839,3 +1837,42 @@ def test_1950_928_empty_hook_rewake_no_query_stays_quiet_and_defers_unseen_task(
     assert t4_done.detail["tasks"] == ["quick check"]
     assert t4_done.detail["task_ids"] == ["b1"]
     assert t4_done.detail["origin_turn"] == 1
+
+
+def test_1950_stale_deferred_rapid_task_past_carry_window_expires() -> None:
+    """#1950 x #825: a deferred rapid task older than ``_LATE_TASK_CARRY_S``
+    expires rather than attributing an unrelated later ``unknown`` turn."""
+    from untether.runners.claude import _LATE_TASK_CARRY_S
+
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_bash("b1", "toolu_b1", desc="stale check"))
+    _feed(state, _updated("b1", "completed"))
+    _feed(state, _result("started"))
+    assert [t[:2] for t in state.pending_late_tasks] == [("b1", "stale check")]
+
+    tid, label, at = state.pending_late_tasks[0]
+    state.pending_late_tasks = [(tid, label, at - _LATE_TASK_CARRY_S - 1.0)]
+    _feed(state, _init())
+    t2_events = _feed(state, _result("Unrelated later turn."))
+    (t2_done,) = [e for e in t2_events if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "unknown"
+    assert "tasks" not in t2_done.detail
+    assert "b1" not in state.announced_task_ids
+
+
+def test_1950_scheduled_wakeup_turn_does_not_capture_bg_ends() -> None:
+    """#1950: non-wake deferral stays narrowed to Turn 1, ``followup`` and
+    ``hook_rewake`` — unrelated wake turns like ``scheduled_wakeup`` are not
+    captured into ``turn_bg_ended_tasks``."""
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_bash("b1", "toolu_b1", desc="quick check"))
+    _feed(state, _result("started"))
+    state.pending_wakeup_until = time.monotonic() + 30.0
+    _feed(state, _init())
+    assert state.turn_reason == "scheduled_wakeup"
+    _feed(state, _updated("b1", "completed"))
+    assert state.turn_bg_ended_tasks == []
+    _feed(state, _result("tick"))
+    assert state.pending_late_tasks == []

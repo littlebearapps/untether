@@ -33,12 +33,7 @@ import msgspec
 from .. import arrival_mode
 from ..arrival_mode import plan_auto_overruled
 from ..backends import EngineBackend, EngineConfig
-from ..background_status import (
-    CONTINUED_SUFFIX,
-    RAPID_TASK_CARRY_S,
-    escape_markdown,
-    format_tokens,
-)
+from ..background_status import CONTINUED_SUFFIX, escape_markdown, format_tokens
 from ..config import ConfigError
 from ..context import WEBHOOK_TRIGGER_PREFIX, attended_context
 from ..events import EventFactory
@@ -2599,16 +2594,12 @@ class ClaudeStreamState:
     # #825: also while a ``task_finished`` turn is open — the CLI folds a
     # second finish into that turn, so it is added to its header.
     turn_ended_tasks: list[tuple[str, str]] = field(default_factory=list)
-    # #1950: top-level background tasks that ended while Turn 1 or a non-wake
-    # turn (e.g. ``followup``) was open — checked at turn close against
+    # #1950: top-level background tasks that ended while Turn 1, a ``followup``
+    # or a ``hook_rewake`` turn was open — checked at turn close against
     # ``turn_model_requests`` so any task the model never saw in that turn is
     # deferred into ``pending_late_tasks`` for the CLI's wake turn. Kept apart
     # from ``turn_ended_tasks`` so a user reply's detail stays untouched (#825).
     turn_bg_ended_tasks: list[tuple[str, str]] = field(default_factory=list)
-    # #1950: tasks that ended during a non-wake turn before a subsequent model
-    # request (so the turn already saw them) — kept out of bridge fallback
-    # inference without muting an explicit idle ``task_notification``.
-    turn_seen_task_ids: set[str] = field(default_factory=set)
     # #825 R17-821: model requests sent in the open turn (see
     # ``turn_request_sent``), and per task in ``turn_ended_tasks`` the count when it
     # ended. A task that ended after the turn's last request began was never
@@ -7431,7 +7422,7 @@ def background_task_summary(state: ClaudeStreamState) -> str | None:
 _WAKE_PAIR_WINDOW_S = 30.0
 # #825: how long a late task the model didn't see stays pending for the
 # wake turn the CLI starts for it (R17-821: 9 s, after an empty turn).
-_LATE_TASK_CARRY_S = RAPID_TASK_CARRY_S
+_LATE_TASK_CARRY_S = 120.0
 
 
 def _is_top_level_background(task: ClaudeTask) -> bool:
@@ -7487,7 +7478,10 @@ def _note_task_end(state: ClaudeStreamState, task: ClaudeTask) -> None:
                 # while an unseen revived end carries into the next wake turn.
                 state.turn_bg_ended_tasks.append((task.task_id, _finish_label(task)))
                 state.turn_ended_at_request[task.task_id] = state.turn_model_requests
-        elif all(task.task_id != tid for tid, _ in state.turn_bg_ended_tasks):
+        elif (
+            state.completed_turns == 0
+            or state.turn_reason in ("followup", "hook_rewake")
+        ) and all(task.task_id != tid for tid, _ in state.turn_bg_ended_tasks):
             state.turn_bg_ended_tasks.append((task.task_id, _finish_label(task)))
             state.turn_ended_at_request[task.task_id] = state.turn_model_requests
         return
@@ -7572,7 +7566,6 @@ def _defer_unseen_turn_tasks(
             continue  # revived before the turn closed (#801)
         ended_at = state.turn_ended_at_request.get(tid)
         if ended_at is not None and state.turn_model_requests > ended_at:
-            state.turn_seen_task_ids.add(tid)
             continue
         fresh_label = _finish_label(task) if task is not None else label
         unseen.append((tid, fresh_label))
@@ -7691,7 +7684,6 @@ def _revive_task(
     # ``turn_ended_tasks`` intact so an open ``unknown`` wake turn still
     # retro-attributes the finish that woke it (#801).
     state.announced_task_ids.discard(task.task_id)
-    state.turn_seen_task_ids.discard(task.task_id)
     state.turn_ended_at_request.pop(task.task_id, None)
     state.turn_bg_ended_tasks = [
         entry for entry in state.turn_bg_ended_tasks if entry[0] != task.task_id
