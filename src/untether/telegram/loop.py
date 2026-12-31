@@ -1130,7 +1130,6 @@ def _dispatch_builtin_command(
     cfg = ctx.cfg
     msg = ctx.msg
     args_text = ctx.args_text
-    ambient_context = ctx.ambient_context
     topic_store = ctx.topic_store
     chat_prefs = ctx.chat_prefs
     resolved_scope = ctx.resolved_scope
@@ -1143,6 +1142,15 @@ def _dispatch_builtin_command(
         task_group = settings_barrier.Guarded(
             task_group, msg.chat_id, msg.message_id, wait=True, command=command_id
         )
+
+    async def in_context(run: Callable[..., Awaitable[None]]) -> None:
+        context = ctx.ambient_context
+        if ctx.settled_context is not None:
+            refused, context = await ctx.settled_context()
+            if refused:
+                return
+        await run(ambient_context=context)
+
     if command_id == "file":
         if not cfg.files.enabled:
             handler = partial(
@@ -1151,12 +1159,10 @@ def _dispatch_builtin_command(
             )
         else:
             handler = partial(
-                handle_file_command,
-                cfg,
-                msg,
-                args_text,
-                ambient_context,
-                topic_store,
+                in_context,
+                partial(
+                    handle_file_command, cfg, msg, args_text, topic_store=topic_store
+                ),
             )
         task_group.start_soon(handler)
         return True
@@ -1264,45 +1270,51 @@ def _dispatch_builtin_command(
 
     if command_id == "model":
         handler = partial(
-            handle_model_command,
-            cfg,
-            msg,
-            args_text,
-            ambient_context,
-            topic_store,
-            chat_prefs,
-            resolved_scope=resolved_scope,
-            scope_chat_ids=scope_chat_ids,
+            in_context,
+            partial(
+                handle_model_command,
+                cfg,
+                msg,
+                args_text,
+                topic_store=topic_store,
+                chat_prefs=chat_prefs,
+                resolved_scope=resolved_scope,
+                scope_chat_ids=scope_chat_ids,
+            ),
         )
         task_group.start_soon(handler)
         return True
 
     if command_id == "agent":
         handler = partial(
-            handle_agent_command,
-            cfg,
-            msg,
-            args_text,
-            ambient_context,
-            topic_store,
-            chat_prefs,
-            resolved_scope=resolved_scope,
-            scope_chat_ids=scope_chat_ids,
+            in_context,
+            partial(
+                handle_agent_command,
+                cfg,
+                msg,
+                args_text,
+                topic_store=topic_store,
+                chat_prefs=chat_prefs,
+                resolved_scope=resolved_scope,
+                scope_chat_ids=scope_chat_ids,
+            ),
         )
         task_group.start_soon(handler)
         return True
 
     if command_id == "reasoning":
         handler = partial(
-            handle_reasoning_command,
-            cfg,
-            msg,
-            args_text,
-            ambient_context,
-            topic_store,
-            chat_prefs,
-            resolved_scope=resolved_scope,
-            scope_chat_ids=scope_chat_ids,
+            in_context,
+            partial(
+                handle_reasoning_command,
+                cfg,
+                msg,
+                args_text,
+                topic_store=topic_store,
+                chat_prefs=chat_prefs,
+                resolved_scope=resolved_scope,
+                scope_chat_ids=scope_chat_ids,
+            ),
         )
         task_group.start_soon(handler)
         return True
@@ -1313,14 +1325,16 @@ def _dispatch_builtin_command(
         from .commands.followup import handle_followup_default_command
 
         handler = partial(
-            handle_followup_default_command,
-            cfg,
-            msg,
-            command_id,
-            ambient_context,
-            topic_store,
-            chat_prefs,
-            scope_chat_ids=scope_chat_ids,
+            in_context,
+            partial(
+                handle_followup_default_command,
+                cfg,
+                msg,
+                command_id,
+                topic_store=topic_store,
+                chat_prefs=chat_prefs,
+                scope_chat_ids=scope_chat_ids,
+            ),
         )
         task_group.start_soon(handler)
         return True
@@ -1333,7 +1347,7 @@ def _dispatch_builtin_command(
             cfg,
             msg,
             args_text,
-            ambient_context,
+            ctx.ambient_context,
             topic_store,
             chat_prefs,
             resolved_scope=resolved_scope,
@@ -1591,7 +1605,10 @@ class _TopicSwitch:
     """#1949: a message with a ``/<project>`` in a topic, from the moment it no
     longer waits for more text until the topic has that project, or won't."""
 
+    message_id: int
     landed: Callable[[], None]
+    # What it was to be switched to, once known.
+    wants: RunContext | None = None
     bound: bool = False
     # When it was over and its sender had been told.
     ended_at: float = float("inf")
@@ -1667,6 +1684,11 @@ class TelegramCommandContext:
     chat_session_store: ChatSessionStore | None = None
     chat_session_key: tuple[int, int | None] | None = None
     scheduler: ThreadScheduler | None = None
+    # #1959: behind a switch, what looks up ``ambient_context`` once that is
+    # through (True: the command isn't run, and its sender was told).
+    settled_context: Callable[[], Awaitable[tuple[bool, RunContext | None]]] | None = (
+        None
+    )
 
 
 def _classify_message(
@@ -1839,6 +1861,11 @@ def _merge_block_reason(existing: _PendingPrompt, new: _PendingPrompt) -> str | 
 # notice) instead of flushing it — flushing would only start the prompt for
 # the command to kill it, or run it in the session the user is leaving.
 _SESSION_CONTROL_COMMANDS = frozenset({"cancel", "new", "continue"})
+# #1959: these don't look at the chat's or topic's project or engine, so they
+# wait for no switch. Any other command does, also a plugin's.
+_CONTEXT_FREE_COMMANDS = frozenset(
+    {"auth", "export", "health", "ping", "restart", "stats", "threads", "verbose"}
+)
 
 
 def _arrival_scope(
@@ -2071,6 +2098,7 @@ class ForwardCoalescer:
             existing.text if existing.first_text is None else existing.first_text
         )
         pending.forwards = [*existing.forwards, *pending.forwards]
+        pending.settings_pending |= existing.settings_pending  # #1959
         # #1822: the merged prompt is as old as its first part.
         pending.msg = replace(
             pending.msg,
@@ -5061,8 +5089,52 @@ async def run_main_loop(
                     reply_id=reply_id,
                 )
 
-            # #1949: each sender's last one per topic.
-            topic_switches: dict[ForwardKey, _TopicSwitch] = {}
+            # #1949: each sender's last few per topic, oldest first.
+            topic_switches: dict[ForwardKey, deque[_TopicSwitch]] = {}
+
+            def _switch_before(msg: TelegramIncomingMessage) -> _TopicSwitch | None:
+                """#1959: its sender's last ``/<project>`` message before *msg* in
+                this topic, unless that was over when *msg* came: then its sender
+                knew. By message id, as *msg* may have waited since."""
+                for switch in reversed(topic_switches.get(_forward_key(msg), ())):
+                    if switch.message_id < msg.message_id:
+                        return switch if switch.ended_at >= msg.received_at else None
+                return None
+
+            def _unbound_switch(msg: TelegramIncomingMessage) -> _TopicSwitch | None:
+                """That one, when it hasn't switched the topic. Look before the
+                topic's project is read: it may be on its way still."""
+                switch = _switch_before(msg)
+                return switch if switch is not None and not switch.bound else None
+
+            async def topic_not_switched(
+                msg: TelegramIncomingMessage,
+                switch: _TopicSwitch | None,
+                context: RunContext | None,
+                ticket: arrival_order.Ticket | None = None,
+                *,
+                text: str = "This message wasn't handled: the one you sent just before"
+                " it didn't change this topic's project. Send this one again to go on"
+                " without that.",
+            ) -> bool:
+                """#1949, #1959: True when *msg* comes right behind *switch*, which
+                didn't get the topic there: it is told so and nothing is done in
+                the old project. *context*: the topic's, read after that look."""
+                if (
+                    switch is None
+                    or (switch.wants is not None and switch.wants == context)
+                    or (ticket is not None and ticket.dropped_by is not None)
+                ):
+                    return False
+                logger.info(
+                    "message.topic_not_switched",
+                    chat_id=msg.chat_id,
+                    user_msg_id=msg.message_id,
+                )
+                arrival_order.done(ticket)  # #1948
+                settings_barrier.written()
+                await make_reply(cfg, msg)(text=text)
+                return True
 
             def _end_switch(pending: _PendingPrompt) -> None:
                 if (switch := pending.topic_switch) is not None:
@@ -5113,18 +5185,35 @@ async def run_main_loop(
                     not alone or _starts_nothing(pending, resolved)
                 )
 
-            def _switch_first(msg: TelegramIncomingMessage, command: str) -> None:
+            def _switch_first(
+                msg: TelegramIncomingMessage, classification: MessageClassification
+            ) -> None:
                 """#1949: its sender's /<project> on its own that waits for more
                 text in this topic is handled before /continue; what was merged
                 with it or forwarded behind it is dropped, as any prompt there.
-                #1296: before /planmode too, with all that waits with it."""
+                #1959: before any other message that won't join it too, with all
+                that waits with it. /cancel and /new drop it."""
                 key = _forward_key(msg)
+                command = classification.command_id
                 pending = state.pending_prompts.get(key)
-                if pending is None:
+                if pending is None or classification.is_cancel or command == "new":
                     return
                 if command != "continue":
-                    if _switches_topic(pending):
-                        forward_coalescer.flush(key, reason=command)
+                    followup, text = split_followup_command(
+                        command, classification.args_text
+                    ) or (None, msg.text)
+                    joins = msg.document is None and not _merge_block_reason(
+                        pending,
+                        replace(
+                            pending,
+                            text=text,
+                            reply_id=msg.reply_to_message_id,
+                            is_voice_transcribed=msg.voice is not None,
+                            followup_override=followup,
+                        ),
+                    )
+                    if not joins and _switches_topic(pending):
+                        forward_coalescer.flush(key, reason=command or "switch")
                     return
                 switch = replace(
                     pending,
@@ -5156,13 +5245,13 @@ async def run_main_loop(
                 # its task starts already waits for the switch, as for /ctx set.
                 if _switches_topic(pending):
                     msg = pending.msg
-                    pending.topic_switch = topic_switches[_forward_key(msg)] = (
-                        _TopicSwitch(
-                            settings_barrier.announce(
-                                msg.chat_id, msg.message_id, "ctx"
-                            )
-                        )
+                    pending.topic_switch = _TopicSwitch(
+                        msg.message_id,
+                        settings_barrier.announce(msg.chat_id, msg.message_id, "ctx"),
                     )
+                    topic_switches.setdefault(
+                        _forward_key(msg), deque(maxlen=100)
+                    ).append(pending.topic_switch)
                 return _dispatch_pending_prompt_in_line(pending)
 
             async def _dispatch_pending_prompt_in_line(pending: _PendingPrompt) -> None:
@@ -5237,6 +5326,7 @@ async def run_main_loop(
 
                 switch = pending.topic_switch
                 decided = switch.decide if switch is not None else None
+                unbound: _TopicSwitch | None = None  # the one before it
                 if pending.settings_pending or switch is not None:
                     if await settings_late(msg, ticket):
                         return
@@ -5244,6 +5334,7 @@ async def run_main_loop(
                         # #1949: before it changes the topic's project.
                         await reply(text=dropped_notice(1, command=ticket.dropped_by))
                         return
+                    unbound = _unbound_switch(msg)
                     (
                         pending.chat_project,
                         pending.ambient_context,
@@ -5259,6 +5350,17 @@ async def run_main_loop(
                     if decided is not None:
                         decided(False)
                     await reply(text=error_reply(exc, DIRECTIVE_NEXT_STEP))
+                    return
+                if switch is not None:
+                    switch.wants = resolved.context
+                here = pending.ambient_context
+                if (
+                    resolved.context_source != "reply_ctx"
+                    # Not when it names another project itself.
+                    and (resolved.context.project if resolved.context else None)
+                    == (here.project if here else None)
+                    and await topic_not_switched(msg, unbound, here, ticket)
+                ):
                     return
                 if _starts_nothing(pending, resolved):
                     # #1810: one tap in the command menu sends a bare
@@ -5349,36 +5451,26 @@ async def run_main_loop(
                 msg: TelegramIncomingMessage,
                 prompt_text: str,
                 ctx: TelegramMsgContext,
-                switch: _TopicSwitch | None,
                 ticket: arrival_order.Ticket,
             ) -> None:
                 """#1887: ``/continue`` waits for the settings commands sent
-                before it, as a prompt does: mode, engine and project.
-                *switch* (#1949): its sender's last ``/<project>`` message."""
+                before it, as a prompt does: mode, engine and project."""
                 try:
                     if await settings_late(msg, ticket):
                         return
+                    unbound = _unbound_switch(msg)
                     _, ambient_context = await resolve_ambient_context(
                         ctx.chat_id, ctx.topic_key
                     )
-                    if (
-                        switch is not None
-                        and not switch.bound
-                        # It may have waited behind a voice note since.
-                        and switch.ended_at >= msg.received_at
-                        and ticket.dropped_by is None
+                    if await topic_not_switched(
+                        msg,
+                        unbound,
+                        ambient_context,
+                        ticket,
+                        text="/continue wasn't started: the message you sent just"
+                        " before it didn't change this topic's project. Send"
+                        " /continue again to go on without it.",
                     ):
-                        logger.info(
-                            "continue.topic_not_switched",
-                            chat_id=msg.chat_id,
-                            user_msg_id=msg.message_id,
-                        )
-                        arrival_order.done(ticket)  # #1948
-                        await make_reply(cfg, msg)(
-                            text="/continue wasn't started: the message you sent just"
-                            " before it didn't change this topic's project. Send"
-                            " /continue again to go on without it."
-                        )
                         return
                     try:
                         resolved = cfg.runtime.resolve_message(
@@ -5570,13 +5662,14 @@ async def run_main_loop(
                 return chat_project, ambient_context
 
             async def settings_late(
-                msg: TelegramIncomingMessage, ticket: arrival_order.Ticket
+                msg: TelegramIncomingMessage,
+                ticket: arrival_order.Ticket | None = None,
             ) -> bool:
                 """#1265: wait for the settings commands sent before *msg*. True
                 when one is still being written: *msg* never runs, and is told so,
                 rather than in the old project or mode."""
                 landed = await settings_barrier.wait_before(msg.chat_id, msg.message_id)
-                if landed or ticket.dropped_by is not None:
+                if landed or (ticket is not None and ticket.dropped_by is not None):
                     return False
                 arrival_order.done(ticket)  # #1948: before a reply that can wait
                 await make_reply(cfg, msg)(text=settings_barrier.NOT_HANDLED)
@@ -5586,8 +5679,9 @@ async def run_main_loop(
                 msg: TelegramIncomingMessage,
             ) -> tuple[bool, RunContext | None]:
                 """The same with a place in the arrival order, for a message
-                that has none: True when /new or /cancel dropped it meanwhile, or
-                the settings took too long (and it was told so)."""
+                that has none: True when /new or /cancel dropped it meanwhile, the
+                settings took too long or the topic wasn't switched (and it was
+                told so)."""
                 ticket = arrival_order.take(
                     _arrival_scope(
                         msg,
@@ -5598,9 +5692,12 @@ async def run_main_loop(
                 try:
                     if await settings_late(msg, ticket):
                         return True, None
+                    unbound = _unbound_switch(msg)
                     _, context = await resolve_ambient_context(
                         msg.chat_id, resolve_topic_key(msg)
                     )
+                    if await topic_not_switched(msg, unbound, context, ticket):
+                        return True, None
                 finally:
                     arrival_order.done(ticket)
                 if ticket.dropped_by is None:
@@ -5609,6 +5706,25 @@ async def run_main_loop(
                     text=dropped_notice(1, command=ticket.dropped_by)
                 )
                 return True, None
+
+            async def command_context(
+                msg: TelegramIncomingMessage, command_id: str
+            ) -> tuple[bool, RunContext | None]:
+                """#1959: the same for a command. Only ``/at`` is a prompt, which
+                /new and /cancel can drop; a settings command has waited for the
+                ones before it itself (#1296)."""
+                if command_id == "at":
+                    return await settled_in_line(msg)
+                if (
+                    command_id not in settings_barrier.SETTINGS_COMMANDS
+                    and await settings_late(msg)
+                ):
+                    return True, None
+                unbound = _unbound_switch(msg)
+                _, context = await resolve_ambient_context(
+                    msg.chat_id, resolve_topic_key(msg)
+                )
+                return await topic_not_switched(msg, unbound, context), context
 
             def callback_topic_key(
                 chat_id: int, thread_id: int | None
@@ -5759,16 +5875,16 @@ async def run_main_loop(
                     forward_coalescer.attach_forward(msg)
                     return
                 forward_key = _forward_key(msg)
+                # #1949: before the first await: its window or the lookup of
+                # who sent it may end meanwhile.
+                _switch_first(msg, classification)
                 if classification.is_media_group_document:
                     media_group_buffer.add(msg)
                     return
-                # #1949: before the first await: its window or the lookup of
-                # who sent it may end meanwhile.
-                if classification.command_id in ("continue", "planmode"):
-                    _switch_first(msg, classification.command_id)
-                topic_switch = topic_switches.get(forward_key)
-                settings_pending = settings_barrier.pending_before(
-                    msg.chat_id, msg.message_id
+                settings_pending = (
+                    settings_barrier.pending_before(msg.chat_id, msg.message_id)
+                    # #1959: also one that was refused, and says so just now.
+                    or _switch_before(msg) is not None
                 )
                 ctx = await build_message_context(msg)
                 chat_id = ctx.chat_id
@@ -5844,7 +5960,6 @@ async def run_main_loop(
                         msg,
                         args_text.strip(),
                         ctx,
-                        topic_switch,
                         arrival_order.take(
                             _arrival_scope(msg, chat_session_key, topic_key)
                         ),
@@ -5881,6 +5996,9 @@ async def run_main_loop(
                         chat_session_store=state.chat_session_store,
                         chat_session_key=chat_session_key,
                         scheduler=scheduler,
+                        settled_context=partial(command_context, msg, command_id)
+                        if settings_pending
+                        else None,
                     ),
                     command_id=command_id,
                 ):
@@ -5998,17 +6116,11 @@ async def run_main_loop(
                         )
 
                         async def dispatch_settled(*args: Any) -> None:
-                            """After the settings commands sent before it: ``/at``
-                            as a prompt (#1804); a settings command has waited for
-                            them itself (#1296). The engine is the last but one."""
-                            if command_id == "at":
-                                dropped, context = await settled_in_line(msg)
-                                if dropped:
-                                    return
-                            else:
-                                _, context = await resolve_ambient_context(
-                                    chat_id, topic_key
-                                )
+                            """After the settings commands sent before it (#1804,
+                            #1959). The engine is the last but one."""
+                            refused, context = await command_context(msg, command_id)
+                            if refused:
+                                return
                             resolution = await resolve_engine_defaults(
                                 explicit_engine=None,
                                 context=context,
@@ -6045,8 +6157,7 @@ async def run_main_loop(
                             # prompt here would use (topic/chat defaults).
                             dispatch_settled
                             if settings_pending
-                            and command_id
-                            in {"at", *settings_barrier.SETTINGS_COMMANDS}
+                            and command_id not in _CONTEXT_FREE_COMMANDS
                             else partial(
                                 dispatch_command, ambient_context=ambient_context
                             ),
@@ -6467,7 +6578,9 @@ async def run_main_loop(
                     is_voice_transcribed=is_voice_transcribed,
                     forwards=[],
                     followup_override=followup_override,
-                    settings_pending=settings_pending,
+                    # #1959: a switch may have come through since that was read.
+                    settings_pending=settings_pending
+                    or _switch_before(msg) is not None,
                     compact_command=not is_voice_transcribed
                     and _is_compact_command(text, state.reserved_commands),
                 )
