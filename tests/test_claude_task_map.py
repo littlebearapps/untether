@@ -1695,6 +1695,60 @@ def test_1950_end_revive_end_within_same_turn_clears_stale_end_marker() -> None:
     assert t2_done.detail["origin_turn"] == 1
 
 
+def test_1950_end_revive_end_inside_unknown_wake_turn_retro_attributes_and_defers_revived() -> (
+    None
+):
+    """#1950 x #801: inside an ``unknown`` wake turn, the opening finish still
+    retro-attributes Turn 2 even after revival, an unseen revived end carries
+    once into Turn 3 as ``(continued)``, and Turn 4 does not repeat it."""
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_agent("a1", "toolu_a1"))
+    _feed(state, _result("agent started"))
+    assert state.completed_turns == 1
+
+    # Turn 2 opens unnamed; a1 ends inside it, then Claude revives a1 and a1
+    # ends again after Turn 2's last model request.
+    _feed(state, _init())
+    assert state.turn_reason == "unknown"
+    _feed(state, _snapshot())
+    _feed(state, _updated("a1", "completed"))
+    resume_call = _tool_use("SendMessage", "toolu_a2", {"to": "a1"})
+    resume_call["message"]["id"] = "msg_2"
+    _feed(state, resume_call)
+    _feed(state, _tool_result("toolu_a2"))
+    _feed(state, _started_agent("a1", "toolu_a2"))
+    _feed(state, _updated("a1", "completed"))
+    _feed(state, _text("msg_3", "Sent it back to recheck."))
+    t2_events = _feed(state, _result("Sent it back to recheck."))
+    (t2_done,) = [e for e in t2_events if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "task_finished"
+    assert t2_done.detail.get("retro_attributed") is True
+    assert t2_done.detail["tasks"] == ["Research the thing"]
+    assert "a1" not in state.announced_task_ids
+    assert [t[:2] for t in state.pending_late_tasks] == [
+        ("a1", "Research the thing (continued)")
+    ]
+
+    # Turn 3 carries the revived finish once; Turn 4 does not retro-attribute again.
+    _feed(state, _init())
+    t3_events = _feed(state, _result("Recheck passed."))
+    (t3_done,) = [e for e in t3_events if getattr(e, "phase", None) == "completed"]
+    assert t3_done.reason == "task_finished"
+    assert t3_done.detail.get("retro_attributed") is True
+    assert t3_done.detail["tasks"] == ["Research the thing (continued)"]
+    assert t3_done.detail["task_ids"] == ["a1"]
+    assert t3_done.detail["origin_turn"] == 2
+    assert "a1" in state.announced_task_ids
+
+    _feed(state, _init())
+    t4_events = _feed(state, _result("Nothing else."))
+    (t4_done,) = [e for e in t4_events if getattr(e, "phase", None) == "completed"]
+    assert t4_done.reason == "unknown"
+    assert "retro_attributed" not in t4_done.detail
+    assert "tasks" not in t4_done.detail
+
+
 def test_1950_928_empty_hook_rewake_no_query_stays_quiet_and_defers_unseen_task() -> (
     None
 ):

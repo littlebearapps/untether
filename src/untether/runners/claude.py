@@ -7476,6 +7476,17 @@ def _note_task_end(state: ClaudeStreamState, task: ClaudeTask) -> None:
             ):
                 state.turn_ended_tasks.append((task.task_id, _finish_label(task)))
                 state.turn_ended_at_request[task.task_id] = state.turn_model_requests
+            elif (
+                task.revived_count > 0
+                and task.origin_turn == state.turn
+                and all(task.task_id != tid for tid, _ in state.turn_bg_ended_tasks)
+            ):
+                # #1950 x #801: a task already on this wake turn was revived and
+                # finished again inside the same turn — track the revived end
+                # separately so the earlier finish still attributes this turn
+                # while an unseen revived end carries into the next wake turn.
+                state.turn_bg_ended_tasks.append((task.task_id, _finish_label(task)))
+                state.turn_ended_at_request[task.task_id] = state.turn_model_requests
         elif all(task.task_id != tid for tid, _ in state.turn_bg_ended_tasks):
             state.turn_bg_ended_tasks.append((task.task_id, _finish_label(task)))
             state.turn_ended_at_request[task.task_id] = state.turn_model_requests
@@ -7520,8 +7531,9 @@ def _seen_late_tasks(
     ]
     seen: list[tuple[str, str]] = []
     unseen: list[tuple[str, str]] = []
+    bg_ids = {tid for tid, _ in state.turn_bg_ended_tasks}
     for tid, label in late:
-        ended_at = state.turn_ended_at_request.get(tid)
+        ended_at = None if tid in bg_ids else state.turn_ended_at_request.get(tid)
         if ended_at is None or state.turn_model_requests > ended_at:
             seen.append((tid, label))
         else:
@@ -7674,16 +7686,15 @@ def _revive_task(
     # #795: the turn that resumed it is the one its next wake turn answers.
     task.origin_turn = state.turn
     # Its next end is a new finish (#785/#1950): clear any prior announcement
-    # and stale same-turn / deferred end markers so a revived end records a
-    # fresh request count and ``(continued)`` label.
+    # and stale non-wake / deferred end markers so a revived end records a
+    # fresh request count and ``(continued)`` label, while keeping
+    # ``turn_ended_tasks`` intact so an open ``unknown`` wake turn still
+    # retro-attributes the finish that woke it (#801).
     state.announced_task_ids.discard(task.task_id)
     state.turn_seen_task_ids.discard(task.task_id)
     state.turn_ended_at_request.pop(task.task_id, None)
     state.turn_bg_ended_tasks = [
         entry for entry in state.turn_bg_ended_tasks if entry[0] != task.task_id
-    ]
-    state.turn_ended_tasks = [
-        entry for entry in state.turn_ended_tasks if entry[0] != task.task_id
     ]
     state.pending_late_tasks = [
         entry for entry in state.pending_late_tasks if entry[0] != task.task_id
@@ -7731,10 +7742,12 @@ def _mark_backgrounded(state: ClaudeStreamState, task: ClaudeTask, source: str) 
 
 def _mark_announced(state: ClaudeStreamState, task_ids: Iterable[str]) -> None:
     """#785: record finishes a wake turn delivered — except a task that has
-    been revived since (#801): its next end is news, not the same finish."""
+    been revived since (#801), including one whose revived run also ended
+    inside this turn (#1950): its new finish is news, not the same one."""
+    bg_ids = {tid for tid, _ in state.turn_bg_ended_tasks}
     for task_id in task_ids:
         task = state.tasks.get(task_id)
-        if task is not None and task.ended_at is None:
+        if task is not None and (task.ended_at is None or task_id in bg_ids):
             continue
         state.announced_task_ids.add(task_id)
 
