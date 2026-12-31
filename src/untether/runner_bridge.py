@@ -8381,6 +8381,13 @@ class FollowupTurnRouter:
                 turn=ctx.turn,
                 header=ctx.header,
             )
+        elif (
+            ctx.reason == "task_finished"
+            and evt.reason == "task_finished"
+            and "task_generations" not in ctx.detail
+            and isinstance(raw_gens := (evt.detail or {}).get("task_generations"), dict)
+        ):
+            ctx.detail["task_generations"] = dict(raw_gens)
         ctx.delivery["ended"] = True  # #1815: /export has this turn's ending
         if self._on_turn_ended is not None:
             self._on_turn_ended(ctx)
@@ -10342,10 +10349,11 @@ async def handle_message(
             )
         if turn is not None and turn.notify and turn.reason in FOLDABLE_REASONS:
             # #785 part 2: this batch of background work has pushed once.
-            turn_task_ids = [
-                t for t in (turn.detail or {}).get("task_ids", []) if isinstance(t, str)
-            ]
-            bg_status.note_breakout(task_ids=turn_task_ids)
+            turn_task_ids, turn_task_generations = _turn_task_descriptors(turn.detail)
+            bg_status.note_breakout(
+                task_ids=turn_task_ids,
+                task_generations=turn_task_generations,
+            )
 
         # Unregister progress persistence after the final message is sent.
         # Must happen AFTER send_result_message() so a crash between
@@ -11270,10 +11278,30 @@ async def handle_message(
         # nor a few read-only result-collection calls (#813).
         return count_substantive_actions(a.action for a in tracker.snapshot().actions)
 
+    def _turn_task_descriptors(
+        detail: dict[str, Any] | None,
+    ) -> tuple[list[str], dict[str, int]]:
+        if not isinstance(detail, dict):
+            return [], {}
+        task_ids = [t for t in detail.get("task_ids", []) if isinstance(t, str)]
+        raw_gens = detail.get("task_generations")
+        task_generations = (
+            {
+                k: v
+                for k, v in raw_gens.items()
+                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+            }
+            if isinstance(raw_gens, dict)
+            else {}
+        )
+        return task_ids, task_generations
+
     async def _fold_wake_turn(ctx: _TurnCtx, completed: CompletedEvent) -> bool:
         detail = ctx.detail or {}
-        task_ids = [t for t in detail.get("task_ids", []) if isinstance(t, str)]
-        target = bg_status.fold_target_for(task_ids=task_ids)
+        task_ids, task_generations = _turn_task_descriptors(detail)
+        target = bg_status.fold_target_for(
+            task_ids=task_ids, task_generations=task_generations
+        )
         if target is None or not _consolidating():
             return False
         already = bool(detail.get("already_announced"))
@@ -11298,13 +11326,18 @@ async def handle_message(
             # unattributed ack (the ack turn raced the task's end): that ack
             # belongs on the task's row, whatever this turn's own outcome.
             # (A breakout's push comes from _promote_quiet_breakout.)
-            await bg_status.attribute_turn_notes(task_ids, announced_turns)
+            await bg_status.attribute_turn_notes(
+                task_ids,
+                announced_turns,
+                task_generations=task_generations,
+            )
         folded = decision == "fold" and await bg_status.fold(
             completed.answer or "",
             task_ids=task_ids,
             already_announced=already,
             turn=ctx.turn,
             announced_turns=announced_turns,
+            task_generations=task_generations,
         )
         if decision == "fold" and not folded and batch_announced:
             # An ack the status message couldn't take, after the batch has
@@ -11376,10 +11409,10 @@ async def handle_message(
         ``already_announced`` flag (router: no push) may refer to a finish that
         was only folded silently — or was paired with an unrelated ``unknown``
         turn — so it must never leave a batch with content but no push."""
-        task_ids = [
-            t for t in (ctx.detail or {}).get("task_ids", []) if isinstance(t, str)
-        ]
-        target = bg_status.fold_target_for(task_ids=task_ids)
+        task_ids, task_generations = _turn_task_descriptors(ctx.detail)
+        target = bg_status.fold_target_for(
+            task_ids=task_ids, task_generations=task_generations
+        )
         if (
             ctx.notify
             or target is None

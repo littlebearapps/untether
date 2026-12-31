@@ -1493,3 +1493,92 @@ async def test_1950_quiet_panel_after_unpanelled_breakout_folds_unknown_noop_wit
     await manager.poll_once()
     assert manager.panel.finalised
     assert manager.is_batch_announced(manager.panel, task_ids=[]) is False
+
+
+async def test_1950_reported_generation_matches_and_credits_finalised_panel_after_revival() -> (
+    None
+):
+    """#1950 (b): after a two-task gen-0 panel finalises quietly (0 breakouts)
+    and one task revives and finishes gen 1, ``fold_target_for`` and
+    ``note_breakout`` match and credit only the reported generation — a gen-1
+    report never folds into or credits the gen-0 panel, a gen-0 report still
+    matches and discharges the gen-0 panel's quiet notice, and a mixed
+    gen-0/gen-1 turn refuses to fold while crediting the gen-0 panel and
+    marking the unpanelled gen-1 breakout."""
+    transport = FakeTransport()
+    a1 = _agent("a1", "batch one", started=0.0)
+    a2 = _agent("a2", "batch one b", started=0.0)
+    store = _Store([a1, a2])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    a1.status, a1.ended_at = "completed", 5.0
+    assert await manager.fold("a1 done, waiting on a2.", task_ids=["a1"]) is True
+    a2.status, a2.ended_at = "completed", 8.0
+    await manager.poll_once()
+    assert manager.panel is not None and manager.panel.finalised
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+
+    # a2 revives and finishes gen 1 while the gen-0 panel is already finalised.
+    a2.revived_count = 1
+    a2.started_at, a2.ended_at = 9.0, 10.0
+
+    # True gen-1 report cannot fold into or credit the gen-0 panel.
+    assert manager.fold_target_for(task_ids=["a2"], task_generations={"a2": 1}) is None
+    assert (
+        await manager.fold("gen 1 finish", task_ids=["a2"], task_generations={"a2": 1})
+        is False
+    )
+    manager.note_breakout(task_ids=["a2"], task_generations={"a2": 1})
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+    assert manager.is_batch_announced(manager.panel, task_ids=[]) is True
+    assert manager.is_batch_announced(manager.panel, task_ids=["a2"]) is False
+
+    # Mixed [a1@0, a2@1] refuses to fold, yet credits gen-0 panel via a1@0.
+    assert (
+        manager.fold_target_for(
+            task_ids=["a1", "a2"], task_generations={"a1": 0, "a2": 1}
+        )
+        is None
+    )
+
+    # Gen-0 report for a2 STILL matches the gen-0 panel and discharges its notice.
+    assert (
+        manager.fold_target_for(task_ids=["a2"], task_generations={"a2": 0})
+        is manager.panel
+    )
+    manager.note_breakout(task_ids=["a2"], task_generations={"a2": 0})
+    assert manager.panel.breakouts == 1
+    assert manager.panel.owes_quiet_notice is False
+
+    # Older callers omitting task_generations keep live-generation fallback.
+    assert manager.fold_target_for(task_ids=["a2"]) is None
+
+
+async def test_1950_rapid_revival_before_finalise_keeps_gen_zero_panel_ownership() -> (
+    None
+):
+    """#1950 (b): if an active gen-0 panel has not yet polled when a task ends
+    gen 0, revives and finishes gen 1 rapidly without ever being seen live at
+    gen 1, finalising the panel still snapshots gen 0 so a gen-1 report never
+    folds into it."""
+    transport = FakeTransport()
+    a1 = _agent("a1", "batch one", started=0.0)
+    a2 = _agent("a2", "batch one b", started=0.0)
+    store = _Store([a1, a2])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    assert manager.panel is not None
+    a1.status, a1.ended_at = "completed", 5.0
+    a2.status, a2.ended_at = "completed", 6.0
+    # a2 revives and completes gen 1 rapidly before poll_once/after_turn runs.
+    a2.revived_count = 1
+    a2.started_at, a2.ended_at = 7.0, 8.0
+    await manager.after_turn()
+    assert manager.panel.finalised
+    assert (
+        manager.fold_target_for(task_ids=["a2"], task_generations={"a2": 0})
+        is manager.panel
+    )
+    assert manager.fold_target_for(task_ids=["a2"], task_generations={"a2": 1}) is None

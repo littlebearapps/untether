@@ -2586,6 +2586,11 @@ class ClaudeStreamState:
     # #785: task ids behind ``turn_notifications`` (a notification for a task
     # the map doesn't know contributes a label but no id).
     turn_notification_ids: list[str] = field(default_factory=list)
+    # #1950: per-task ``(origin_turn, generation)`` captured when an idle
+    # notification arrives, before the wake turn can revive the same task id.
+    turn_notification_meta: dict[str, tuple[int | None, int]] = field(
+        default_factory=dict
+    )
     # #785: the open turn's TurnEvent detail, re-sent on its completion.
     turn_detail: dict[str, Any] = field(default_factory=dict)
     # #785: top-level background tasks that ended while an ``unknown`` turn
@@ -2594,12 +2599,16 @@ class ClaudeStreamState:
     # #825: also while a ``task_finished`` turn is open — the CLI folds a
     # second finish into that turn, so it is added to its header.
     turn_ended_tasks: list[tuple[str, str]] = field(default_factory=list)
+    # #1950: per-task ``(origin_turn, generation)`` captured at the moment each
+    # task in ``turn_ended_tasks`` ended, preserved across mid-turn revival.
+    turn_ended_meta: dict[str, tuple[int | None, int]] = field(default_factory=dict)
     # #1950: top-level background tasks that ended while Turn 1, a ``followup``
     # or a ``hook_rewake`` turn was open — checked at turn close against
     # ``turn_model_requests`` so any task the model never saw in that turn is
     # deferred into ``pending_late_tasks`` for the CLI's wake turn. Kept apart
     # from ``turn_ended_tasks`` so a user reply's detail stays untouched (#825).
     turn_bg_ended_tasks: list[tuple[str, str]] = field(default_factory=list)
+    turn_bg_ended_meta: dict[str, tuple[int | None, int]] = field(default_factory=dict)
     # #825 R17-821: model requests sent in the open turn (see
     # ``turn_request_sent``), and per task in ``turn_ended_tasks`` the count when it
     # ended. A task that ended after the turn's last request began was never
@@ -7481,6 +7490,10 @@ def _note_task_end(state: ClaudeStreamState, task: ClaudeTask) -> None:
                 and all(task.task_id != tid for tid, _ in state.turn_ended_tasks)
             ):
                 state.turn_ended_tasks.append((task.task_id, _finish_label(task)))
+                state.turn_ended_meta[task.task_id] = (
+                    task.origin_turn,
+                    task.revived_count,
+                )
                 state.turn_ended_at_request[task.task_id] = state.turn_model_requests
             elif (
                 task.revived_count > 0
@@ -7492,12 +7505,20 @@ def _note_task_end(state: ClaudeStreamState, task: ClaudeTask) -> None:
                 # separately so the earlier finish still attributes this turn
                 # while an unseen revived end carries into the next wake turn.
                 state.turn_bg_ended_tasks.append((task.task_id, _finish_label(task)))
+                state.turn_bg_ended_meta[task.task_id] = (
+                    task.origin_turn,
+                    task.revived_count,
+                )
                 state.turn_ended_at_request[task.task_id] = state.turn_model_requests
         elif (
             state.completed_turns == 0
             or state.turn_reason in ("followup", "hook_rewake")
         ) and all(task.task_id != tid for tid, _ in state.turn_bg_ended_tasks):
             state.turn_bg_ended_tasks.append((task.task_id, _finish_label(task)))
+            state.turn_bg_ended_meta[task.task_id] = (
+                task.origin_turn,
+                task.revived_count,
+            )
             state.turn_ended_at_request[task.task_id] = state.turn_model_requests
         return
     if state.completed_turns == 0:
@@ -7551,7 +7572,9 @@ def _seen_late_tasks(
         now = time.monotonic()
         state.pending_late_tasks.extend((tid, label, now) for tid, label in unseen)
         for tid, _ in unseen:
-            if (task := state.tasks.get(tid)) is not None:
+            if tid in state.turn_ended_meta:
+                state.pending_late_task_meta[tid] = state.turn_ended_meta[tid]
+            elif (task := state.tasks.get(tid)) is not None:
                 state.pending_late_task_meta[tid] = (
                     task.origin_turn,
                     task.revived_count,
@@ -7575,9 +7598,12 @@ def _defer_unseen_turn_tasks(
     header instead of ``unknown``. Tasks ended before a subsequent request
     were already seen by the model in this turn."""
     if not state.turn_bg_ended_tasks:
+        state.turn_bg_ended_meta.clear()
         return
     candidates = state.turn_bg_ended_tasks
     state.turn_bg_ended_tasks = []
+    bg_meta = state.turn_bg_ended_meta
+    state.turn_bg_ended_meta = {}
     unseen: list[tuple[str, str]] = []
     for tid, label in candidates:
         if tid in state.announced_task_ids:
@@ -7598,7 +7624,9 @@ def _defer_unseen_turn_tasks(
         ]
         state.pending_late_tasks.extend((tid, label, now) for tid, label in unseen)
         for tid, _ in unseen:
-            if (task := state.tasks.get(tid)) is not None:
+            if tid in bg_meta:
+                state.pending_late_task_meta[tid] = bg_meta[tid]
+            elif (task := state.tasks.get(tid)) is not None:
                 state.pending_late_task_meta[tid] = (
                     task.origin_turn,
                     task.revived_count,
@@ -7755,6 +7783,7 @@ def _revive_task(
     state.turn_bg_ended_tasks = [
         entry for entry in state.turn_bg_ended_tasks if entry[0] != task.task_id
     ]
+    state.turn_bg_ended_meta.pop(task.task_id, None)
     pending_meta = state.pending_late_task_meta.pop(
         task.task_id, (prior_origin_turn, prior_generation)
     )
@@ -7913,20 +7942,30 @@ def _task_attribution(
     *,
     meta: Mapping[str, tuple[int | None, int]] | None = None,
 ) -> dict[str, Any]:
-    """#795/#785: TurnEvent detail naming the tasks a wake turn answers and
-    the turn that launched them (the bridge replies to that turn's message)."""
+    """#795/#785/#1950: TurnEvent detail naming the tasks a wake turn answers,
+    the turn that launched them (the bridge replies to that turn's message),
+    and each task's reported revival generation so finalised panels match and
+    credit only the reported instance."""
     detail: dict[str, Any] = {"task_ids": list(task_ids)}
+    generations: dict[str, int] = {}
+    origin_turn: int | None = None
     for tid in task_ids:
         captured = meta.get(tid) if meta is not None else None
         if captured is not None:
-            if captured[0] is not None:
-                detail["origin_turn"] = captured[0]
-                break
+            cap_origin, cap_gen = captured
+            if origin_turn is None and cap_origin is not None:
+                origin_turn = cap_origin
+            generations[tid] = cap_gen
             continue
         task = state.tasks.get(tid)
-        if task is not None and task.origin_turn is not None:
-            detail["origin_turn"] = task.origin_turn
-            break
+        if task is not None:
+            if origin_turn is None and task.origin_turn is not None:
+                origin_turn = task.origin_turn
+            generations[tid] = task.revived_count
+    if origin_turn is not None:
+        detail["origin_turn"] = origin_turn
+    if generations:
+        detail["task_generations"] = generations
     return detail
 
 
@@ -9471,7 +9510,7 @@ def _open_followup_turn(
         reason = "task_finished"
         detail["tasks"] = list(state.turn_notifications)
         ids = list(state.turn_notification_ids)
-        detail.update(_task_attribution(state, ids))
+        detail.update(_task_attribution(state, ids, meta=state.turn_notification_meta))
         if ids and all(tid in state.announced_task_ids for tid in ids):
             # #785: the second wake turn for one finish (the first opened as
             # ``unknown`` and was attributed to it) — the bridge won't push.
@@ -9558,8 +9597,11 @@ def _open_followup_turn(
     state.pending_turn_since = None
     state.turn_notifications = []
     state.turn_notification_ids = []
+    state.turn_notification_meta = {}
     state.turn_ended_tasks = []
+    state.turn_ended_meta = {}
     state.turn_bg_ended_tasks = []
+    state.turn_bg_ended_meta = {}
     state.turn_revived_pending_tasks = []
     state.turn_model_requests = 0
     state.turn_last_message_id = None
@@ -9728,6 +9770,7 @@ def _close_no_query_turn(
     _restore_turn_hook_hints(state)
     state.turn_reason = "no_query"
     state.turn_ended_tasks = []
+    state.turn_ended_meta = {}
     state.turn_revived_pending_tasks = []
     _defer_unseen_turn_tasks(state, session_id=event.session_id)
     state.unattributed_turn_completed_at = None
@@ -9971,6 +10014,10 @@ def translate_claude_event(
                     state.turn_notifications.append(label)
                     if task is not None:
                         state.turn_notification_ids.append(task.task_id)
+                        state.turn_notification_meta[task.task_id] = (
+                            task.origin_turn,
+                            task.revived_count,
+                        )
                 else:
                     logger.info(
                         "claude.turn.notification_ignored",
@@ -10066,7 +10113,11 @@ def translate_claude_event(
                 detail["tasks"] = [label for _, label in state.turn_ended_tasks]
                 detail["retro_attributed"] = True
                 detail.update(
-                    _task_attribution(state, [tid for tid, _ in state.turn_ended_tasks])
+                    _task_attribution(
+                        state,
+                        [tid for tid, _ in state.turn_ended_tasks],
+                        meta=state.turn_ended_meta,
+                    )
                 )
                 _mark_announced(state, (tid for tid, _ in state.turn_ended_tasks))
                 state.turn_reason = "task_finished"
@@ -10089,6 +10140,14 @@ def translate_claude_event(
                     *detail.get("task_ids", []),
                     *(tid for tid, _ in late),
                 ]
+                gens = dict(detail.get("task_generations") or {})
+                for tid, _ in late:
+                    if tid in state.turn_ended_meta:
+                        gens[tid] = state.turn_ended_meta[tid][1]
+                    elif (task := state.tasks.get(tid)) is not None:
+                        gens[tid] = task.revived_count
+                if gens:
+                    detail["task_generations"] = gens
                 detail["late_tasks"] = [label for _, label in late]
                 detail.pop("already_announced", None)  # a new finish is news
                 _mark_announced(state, (tid for tid, _ in late))
@@ -10153,6 +10212,7 @@ def translate_claude_event(
                 )
             state.turn_hook_hint = None
             state.turn_ended_tasks = []
+            state.turn_ended_meta = {}
             state.turn_revived_pending_tasks = []
             _defer_unseen_turn_tasks(state, session_id=event.session_id)
             state.unattributed_turn_completed_at = (

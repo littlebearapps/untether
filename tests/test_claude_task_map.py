@@ -2332,3 +2332,92 @@ def test_1950_unknown_wake_reviving_pending_task_keeps_new_finish_independent() 
     assert t3_h_done.detail["tasks"] == ["Research the thing (continued)"]
     assert t3_h_done.detail["task_ids"] == ["a1"]
     assert t3_h_done.detail["origin_turn"] == 2
+
+
+def test_1950_task_generations_capture_reported_generation_across_mid_turn_revival() -> (
+    None
+):
+    """#1950 (b): ``TurnEvent.detail["task_generations"]`` records the reported
+    generation for idle-notification, mid-turn retro-attributed, and carried
+    wake turns even when the task revives and finishes gen 1 during that wake,
+    while the next wake reports gen 1 with the reviving turn's origin."""
+    # Path 1: idle task_notification opens Turn 2 at gen 0; Turn 2 revives and
+    # finishes a1 gen 1 -> Turn 2 still reports gen 0, Turn 3 reports gen 1.
+    s1 = ClaudeStreamState()
+    s1.live_mode = True
+    _feed(s1, _started_agent("a1", "toolu_a1"))
+    _feed(s1, _result("started"))
+    _feed(s1, _updated("a1", "completed"))
+    _feed(s1, _notification("a1", "toolu_a1", "completed"))
+    t2_open = _feed(s1, _init())
+    (t2_start,) = [e for e in t2_open if getattr(e, "phase", None) == "started"]
+    assert t2_start.detail["task_generations"] == {"a1": 0}
+    _feed(s1, _started_agent("a1", "toolu_a2"))
+    _feed(s1, _updated("a1", "completed"))
+    t2_done_evts = _feed(
+        s1,
+        {**_result("Gen 0 report."), "origin": {"kind": "task-notification"}},
+    )
+    (t2_done,) = [e for e in t2_done_evts if getattr(e, "phase", None) == "completed"]
+    assert t2_done.detail["task_generations"] == {"a1": 0}
+    assert t2_done.detail["origin_turn"] == 1
+    _feed(s1, _init())
+    t3_done_evts = _feed(
+        s1,
+        {**_result("Gen 1 report."), "origin": {"kind": "task-notification"}},
+    )
+    (t3_done,) = [e for e in t3_done_evts if getattr(e, "phase", None) == "completed"]
+    assert t3_done.detail["task_generations"] == {"a1": 1}
+    assert t3_done.detail["origin_turn"] == 2
+
+    # Path 2: unknown wake retro-attributes mid-turn gen-0 end, then revives and
+    # finishes gen 1 -> Turn 2 still reports gen 0 and origin_turn 1.
+    s2 = ClaudeStreamState()
+    s2.live_mode = True
+    _feed(s2, _started_agent("a1", "toolu_a1"))
+    _feed(s2, _result("started"))
+    _feed(s2, _init())
+    _feed(s2, _updated("a1", "completed"))
+    _feed(s2, _started_agent("a1", "toolu_a2"))
+    _feed(s2, _updated("a1", "completed"))
+    t2_u = _feed(
+        s2,
+        {**_result("Gen 0 report."), "origin": {"kind": "task-notification"}},
+    )
+    (t2_u_done,) = [e for e in t2_u if getattr(e, "phase", None) == "completed"]
+    assert t2_u_done.detail["task_generations"] == {"a1": 0}
+    assert t2_u_done.detail["origin_turn"] == 1
+    _feed(s2, _init())
+    t3_u = _feed(
+        s2,
+        {**_result("Gen 1 report."), "origin": {"kind": "task-notification"}},
+    )
+    (t3_u_done,) = [e for e in t3_u if getattr(e, "phase", None) == "completed"]
+    assert t3_u_done.detail["task_generations"] == {"a1": 1}
+    assert t3_u_done.detail["origin_turn"] == 2
+
+    # Path 3: deferred gen-0 finish carried when unknown wake revives a1 ->
+    # Turn 2 reports gen 0 and origin_turn 1; Turn 3 reports gen 1.
+    s3 = ClaudeStreamState()
+    s3.live_mode = True
+    _feed(s3, _started_agent("a1", "toolu_a1"))
+    _feed(s3, _updated("a1", "completed"))
+    _feed(s3, _result("started"))
+    _feed(s3, _init())
+    _feed(s3, _started_agent("a1", "toolu_a2"))
+    _feed(s3, _updated("a1", "completed"))
+    t2_c = _feed(
+        s3,
+        {**_result("Gen 0 report."), "origin": {"kind": "task-notification"}},
+    )
+    (t2_c_done,) = [e for e in t2_c if getattr(e, "phase", None) == "completed"]
+    assert t2_c_done.detail["task_generations"] == {"a1": 0}
+    assert t2_c_done.detail["origin_turn"] == 1
+    _feed(s3, _init())
+    t3_c = _feed(
+        s3,
+        {**_result("Gen 1 report."), "origin": {"kind": "task-notification"}},
+    )
+    (t3_c_done,) = [e for e in t3_c if getattr(e, "phase", None) == "completed"]
+    assert t3_c_done.detail["task_generations"] == {"a1": 1}
+    assert t3_c_done.detail["origin_turn"] == 2
