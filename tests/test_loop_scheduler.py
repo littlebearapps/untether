@@ -2392,6 +2392,53 @@ async def test_1951_loop_runs_at_once_after_a_time_missed_during_its_own_job(
             loop_scheduler.uninstall()
 
 
+@pytest.mark.parametrize("live_session", [False, True])
+@pytest.mark.parametrize("notice_sent", [True, False])
+async def test_1951_time_passed_before_the_job_started_is_not_caught_up(
+    monkeypatch, live_session: bool, notice_sent: bool
+):
+    """A slow notice, or closing the live session, isn't the job's own time."""
+    from types import SimpleNamespace
+
+    clock = {"now": datetime.datetime(2026, 6, 1, 9, 0, 58).timestamp()}
+    offset = clock["now"] - 1000
+    monkeypatch.setattr(
+        loop_scheduler,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock["now"], monotonic=lambda: clock["now"] - offset
+        ),
+    )
+
+    class SlowTransport(FakeTransport):
+        async def send(self, **kwargs):
+            clock["now"] += 2  # 09:01:01, or 09:01:00 without a close
+            return await super().send(**kwargs) if notice_sent else None
+
+    async def run_job(*_args, **_kwargs):
+        clock["now"] += 5
+
+    if live_session:
+
+        def close(_sid):
+            clock["now"] += 1
+            return True
+
+        _patch_live(monkeypatch, closeable=lambda _sid: True, close_result=close)
+    async with anyio.create_task_group() as tg:
+        loop_scheduler.install(tg, run_job, SlowTransport(), 1)
+        try:
+            token = _register_simple_cron(cron_expression="* * * * *")
+            entry = loop_scheduler._PENDING_BY_TOKEN[token]
+            await loop_scheduler._fire(token)
+            assert entry.iteration_count == int(notice_sent)
+            at = datetime.datetime.fromtimestamp(entry.fire_at_wallclock)
+            assert (at.hour, at.minute, at.second) == (9, 2, 0)
+        finally:
+            tg.cancel_scope.cancel()
+            loop_scheduler.uninstall()
+
+
 async def test_1951_busy_chat_still_skips_the_run(monkeypatch):
     """Another run in the chat, not the loop's own job: no catch-up."""
     async with anyio.create_task_group() as tg:

@@ -142,6 +142,9 @@ class _LoopEntry:
     # #1929: by the user, so its job must not start either. Claude's own
     # CronDelete, or a cap, lets the job at hand finish.
     stopped: bool = False
+    # #1951: when the loop's own job last started (wall clock), until the next
+    # re-arm. None: no job started, so nothing is caught up. Not saved.
+    job_started_at: float | None = None
 
 
 # Module globals — mirror at_scheduler.py shape so install/uninstall feels
@@ -965,9 +968,8 @@ async def _fire(token: str) -> None:
     if _is_session_alive_safe(entry.resume_token):
         await _fire_past_live_session(entry)
         return
-    started = time.time()
     await _spawn_loop_iteration(entry)
-    _rearm_or_expire(entry, ran_since=started)
+    _rearm_or_expire(entry)
 
 
 def _expire_if_over_caps(entry: _LoopEntry) -> bool:
@@ -1034,12 +1036,11 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
         if _expire_if_over_caps(entry):
             return
         chat_busy = _IS_CHAT_BUSY is not None and _IS_CHAT_BUSY(entry.chat_id)
-        started = time.time()
         if not _is_session_alive_safe(session_id):
             if not chat_busy and (
                 await _spawn_loop_iteration(entry) or entry.recurring
             ):
-                _rearm_or_expire(entry, ran_since=started)
+                _rearm_or_expire(entry)
                 return
         elif entry.kind == "wakeup":
             if _is_session_accepting_safe(session_id):
@@ -1070,7 +1071,7 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
                 iteration=entry.iteration_count + 1,
             )
             if await _spawn_loop_iteration(entry) or entry.recurring:
-                _rearm_or_expire(entry, ran_since=started)
+                _rearm_or_expire(entry)
                 return
         if deadline is not None and time.monotonic() + interval >= deadline:
             logger.info(
@@ -1143,6 +1144,8 @@ async def _spawn_loop_iteration(entry: _LoopEntry) -> bool:
         session=entry.resume_token,
         kind=entry.kind,
     )
+    # Only from here: the notice, and closing a live session, take time too.
+    entry.job_started_at = time.time()
     try:
         await _RUN_JOB(
             entry.chat_id,
@@ -1177,14 +1180,15 @@ async def _spawn_loop_iteration(entry: _LoopEntry) -> bool:
     return True
 
 
-def _rearm_or_expire(entry: _LoopEntry, *, ran_since: float | None = None) -> None:
+def _rearm_or_expire(entry: _LoopEntry) -> None:
     """After a fire (or busy-skip), re-arm the timer or expire the loop.
 
-    ``ran_since``: when the loop's own job, which has just ended, started.
     #1951: ``_RUN_JOB`` returns once the job's session has closed, about a
-    minute after its answer, so a cron time can pass meanwhile. The loop then
-    fires at once, one time however many it missed.
+    minute after its answer, so a cron time can pass while the loop's own job
+    runs (``job_started_at``). The loop then fires at once, one time however
+    many it missed.
     """
+    ran_since, entry.job_started_at = entry.job_started_at, None
     if entry.cancelled:
         return
     if not entry.recurring:
