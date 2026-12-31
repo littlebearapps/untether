@@ -1904,3 +1904,72 @@ def test_1950_scheduled_wakeup_turn_does_not_capture_bg_ends() -> None:
     assert "tasks" not in t2_done.detail
     assert state.pending_late_tasks == []
     assert "b1" not in state.announced_task_ids
+
+
+def test_1950_revived_end_task_updated_then_task_notification_does_not_double_carry() -> (
+    None
+):
+    """#1950 x #801: ``_end_task`` guards duplicate end events for the same
+    revived completion (``task_updated`` followed by ``task_notification`` both
+    mid-turn and idle post-turn), so a revived task never double-carries."""
+    # Case 1: revived -> task_updated -> task_notification inside the same turn.
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_agent("a1", "toolu_a1"))
+    _feed(state, _result("started"))
+    _feed(state, _updated("a1", "completed"))
+    _feed(state, _notification("a1", "toolu_a1", "completed"))
+    _feed(state, _init())
+    _feed(state, _result("first finish done"))
+
+    state.injected_commands["cmd-3"] = time.monotonic()
+    state.pending_command_uuid = "cmd-3"
+    _feed(state, _init())
+    _feed(state, _started_agent("a1", "toolu_a2"))  # revival
+    _feed(state, _updated("a1", "completed"))
+    _feed(state, _notification("a1", "toolu_a2", "completed"))  # duplicate end
+    assert state.turn_bg_ended_tasks == [("a1", "Research the thing (continued)")]
+    _feed(state, _result("rechecking"))
+    assert [t[:2] for t in state.pending_late_tasks] == [
+        ("a1", "Research the thing (continued)")
+    ]
+
+    _feed(state, _init())
+    t4_events = _feed(state, _result("recheck done"))
+    (t4_done,) = [e for e in t4_events if getattr(e, "phase", None) == "completed"]
+    assert t4_done.reason == "task_finished"
+    assert t4_done.detail["tasks"] == ["Research the thing (continued)"]
+    assert t4_done.detail["task_ids"] == ["a1"]
+    assert "a1" in state.announced_task_ids
+
+    _feed(state, _init())
+    t5_events = _feed(state, _result("nothing else"))
+    (t5_done,) = [e for e in t5_events if getattr(e, "phase", None) == "completed"]
+    assert t5_done.reason == "unknown"
+    assert "tasks" not in t5_done.detail
+
+    # Case 2: revived -> task_updated mid-turn -> result -> idle task_notification.
+    state2 = ClaudeStreamState()
+    state2.live_mode = True
+    _feed(state2, _started_agent("a1", "toolu_a1"))
+    _feed(state2, _updated("a1", "completed"))
+    _feed(state2, _started_agent("a1", "toolu_a2"))  # revival in Turn 1
+    _feed(state2, _updated("a1", "completed"))
+    _feed(state2, _result("rechecking"))
+    assert [t[:2] for t in state2.pending_late_tasks] == [
+        ("a1", "Research the thing (continued)")
+    ]
+
+    _feed(state2, _notification("a1", "toolu_a2", "completed"))
+    t2_open = _feed(state2, _init())
+    (t2_start,) = [e for e in t2_open if getattr(e, "phase", None) == "started"]
+    assert t2_start.reason == "task_finished"
+    assert t2_start.detail["tasks"] == ["Research the thing (continued)"]
+    assert "already_announced" not in t2_start.detail
+    _feed(state2, _result("recheck done"))
+
+    _feed(state2, _init())
+    t3_events = _feed(state2, _result("nothing else"))
+    (t3_done,) = [e for e in t3_events if getattr(e, "phase", None) == "completed"]
+    assert t3_done.reason == "unknown"
+    assert "tasks" not in t3_done.detail

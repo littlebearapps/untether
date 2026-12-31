@@ -907,6 +907,11 @@ class BackgroundStatusManager:
         self._sleep = sleep
         self.panel: BackgroundStatusPanel | None = None
         self.panels_opened = 0
+        # #1950: an unpanelled rapid task pushed since the latest panel
+        # opened/finalised — lets a later unattributed short ``unknown`` no-op
+        # fold without pushing a second buzz or cancelling an older quiet
+        # panel's owed completion notice.
+        self._unpanelled_announced = False
         self._lock = anyio.Lock()
         # The poll loop sleeps until a status message exists (most runs
         # never open one).
@@ -964,6 +969,7 @@ class BackgroundStatusManager:
             if await panel.open(self._anchor_for(live)):
                 self.panel = panel
                 self.panels_opened += 1
+                self._unpanelled_announced = False
                 self._opened.set()
 
     async def poll_once(self) -> None:
@@ -1046,9 +1052,44 @@ class BackgroundStatusManager:
             panel if all(panel.owns_task(tid, by_id.get(tid)) for tid in ids) else None
         )
 
+    def is_batch_announced(
+        self, panel: BackgroundStatusPanel, *, task_ids: Iterable[str] = ()
+    ) -> bool:
+        """True if the batch this wake turn follows has already pushed (#785/#1950).
+
+        After an unpanelled rapid task pushes while an older finalised panel
+        still has 0 breakouts, an unattributed turn (empty ``task_ids``) sees
+        ``True`` so a short ``unknown`` no-op folds without a second push or
+        suppressing the older quiet panel's owed completion notice."""
+        if panel.breakouts > 0:
+            return True
+        return (
+            getattr(panel, "finalised", False)
+            and not any(True for _ in task_ids)
+            and self._unpanelled_announced
+        )
+
     def note_breakout(self, *, task_ids: Iterable[str] = ()) -> None:
-        if (panel := self.fold_target_for(task_ids=task_ids)) is not None:
+        panel = self.fold_target
+        ids = [str(t) for t in task_ids]
+        if panel is None:
+            if ids:
+                self._unpanelled_announced = True
+            return
+        if not getattr(panel, "finalised", False):
             panel.breakouts += 1
+            return
+        if not ids:
+            if not self._unpanelled_announced:
+                panel.breakouts += 1
+            return
+        source = self._tasks()
+        by_id = {_task_id(t): t for t in source}
+        owned = [tid for tid in ids if panel.owns_task(tid, by_id.get(tid))]
+        if owned:
+            panel.breakouts += 1
+        if len(owned) < len(ids):
+            self._unpanelled_announced = True
 
     async def attribute_turn_notes(
         self, task_ids: Iterable[str], announced_turns: Iterable[int]

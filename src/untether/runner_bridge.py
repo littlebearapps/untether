@@ -11277,6 +11277,7 @@ async def handle_message(
         if target is None or not _consolidating():
             return False
         already = bool(detail.get("already_announced"))
+        batch_announced = bg_status.is_batch_announced(target, task_ids=task_ids)
         decision = wake_fold_decision(
             reason=ctx.reason,
             ok=completed.ok and not completed.error,
@@ -11284,7 +11285,7 @@ async def handle_message(
             substantive_actions=_substantive_actions(ctx.tracker),
             already_announced=already,
             live_tasks_remaining=len(live_shown(_bg_tasks())),
-            batch_announced=target.breakouts > 0,
+            batch_announced=batch_announced,
         )
         # #813: the wake turn(s) the runner paired this task's end with.
         announced_turns = [
@@ -11305,7 +11306,7 @@ async def handle_message(
             turn=ctx.turn,
             announced_turns=announced_turns,
         )
-        if decision == "fold" and not folded and target.breakouts > 0:
+        if decision == "fold" and not folded and batch_announced:
             # An ack the status message couldn't take, after the batch has
             # pushed: deliver it, but never as a second push for a no-op.
             ctx.notify = False

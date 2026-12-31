@@ -4273,3 +4273,129 @@ async def test_1950_batch_three_panel_still_folds_own_noop_after_earlier_rapid_b
         "💬 Nothing new for batch three."
         in _panel_text_1950(transport, index=1).splitlines()
     )
+
+
+async def test_1950_quiet_panel_rapid_push_then_unknown_noop_preserves_quiet_notice_and_next_finish() -> (
+    None
+):
+    """#1950 x #785: quiet older finalised panel (0 breakouts, owes completion
+    notice), then a rapid unpanelled task pushes, then a short unattributed
+    ``unknown`` no-op arrives — must NOT push a second notification or cancel
+    the old quiet panel's owed notice, and must NOT suppress a subsequent
+    unrelated rapid first finish."""
+    transport, _ = await _run_bg_1950(
+        [
+            _cl_init_1950(),
+            _cl_started_1950("a1", "toolu_a1", "batch one"),
+            _cl_started_1950("a2", "toolu_a2", "batch one b"),
+            _cl_result_1950("FIRST"),
+            _cl_updated_1950("a1"),
+            _cl_notification_1950("a1", "toolu_a1"),
+            _cl_init_1950(),
+            _cl_result_1950("a1 done, waiting on a2."),
+            _cl_updated_1950("a2"),
+            # Turn 3: rapid b2 launches and ends; Panel 1 finalises quietly (0 breakouts).
+            *_cl_followup_open_1950("cmd-3"),
+            _cl_tool_use_1950(
+                "Bash",
+                "toolu_b2",
+                {"command": "pytest -q", "run_in_background": True},
+                msg_id="msg_3_1",
+            ),
+            _cl_tool_result_1950("toolu_b2"),
+            _cl_started_1950("b2", "toolu_b2", "quick tests"),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("b2"),
+            _cl_text_1950("msg_3_final", "Started quick tests."),
+            _cl_result_1950("Started quick tests."),
+            # Turn 4: b2 breaks out and pushes.
+            _cl_init_1950(),
+            _cl_result_1950("Quick tests passed."),
+            # Turn 5: unattributed short unknown no-op — must not buzz or cancel Panel 1 notice.
+            _cl_init_1950(),
+            _cl_result_1950("Nothing else to add."),
+            # Turn 6/7: subsequent unrelated rapid first finish b3 must still push.
+            *_cl_followup_open_1950("cmd-6"),
+            _cl_started_1950("b3", "toolu_b3", "lint check"),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("b3"),
+            _cl_result_1950("Started lint check."),
+            _cl_init_1950(),
+            _cl_result_1950("Lint check clean."),
+        ],
+    )
+
+    assert not any(
+        "Nothing else to add." in c["message"].text for c in transport.send_calls
+    )
+    assert "💬 Nothing else to add." in _panel_text_1950(transport).splitlines()
+
+    pushed = [c for c in transport.send_calls if c["options"].notify]
+    assert len(pushed) == 3
+    assert "Background task finished — quick tests" in pushed[0]["message"].text
+    assert "Background task finished — lint check" in pushed[1]["message"].text
+    assert pushed[2]["message"].text == "✅ all 2 background tasks done"
+
+
+async def test_1950_mixed_owned_and_foreign_turn_never_folds_but_credits_quiet_panel_push() -> (
+    None
+):
+    """#1950 x #825: a mixed wake turn naming both an owned task from an older
+    quiet finalised panel (a2) and a new rapid task outside it (b2) never folds
+    onto Panel 1, breaks out notified, credits Panel 1 so no duplicate quiet
+    done notice fires, and still lets a subsequent unrelated finish (b3) push."""
+    transport, _ = await _run_bg_1950(
+        [
+            _cl_init_1950(),
+            _cl_started_1950("a1", "toolu_a1", "batch one"),
+            _cl_started_1950("a2", "toolu_a2", "batch one b"),
+            _cl_result_1950("FIRST"),
+            _cl_updated_1950("a1"),
+            _cl_notification_1950("a1", "toolu_a1"),
+            _cl_init_1950(),
+            _cl_result_1950("a1 done, waiting on a2."),
+            # Turn 3: both owned a2 and foreign rapid b2 finish after last request;
+            # Panel 1 finalises with folds=1, breakouts=0; both carry into Turn 4.
+            *_cl_followup_open_1950("cmd-3"),
+            _cl_tool_use_1950(
+                "Bash",
+                "toolu_b2",
+                {"command": "pytest -q", "run_in_background": True},
+                msg_id="msg_3_1",
+            ),
+            _cl_tool_result_1950("toolu_b2"),
+            _cl_started_1950("b2", "toolu_b2", "quick tests"),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("a2"),
+            _cl_updated_1950("b2"),
+            _cl_text_1950("msg_3_final", "Started quick tests."),
+            _cl_result_1950("Started quick tests."),
+            # Turn 4: mixed [a2, b2] short wake turn — must break out and credit Panel 1.
+            _cl_init_1950(),
+            _cl_result_1950("Both batch one b and quick tests finished."),
+            # Turn 5/6: subsequent unrelated rapid first finish b3 must still push.
+            *_cl_followup_open_1950("cmd-5"),
+            _cl_started_1950("b3", "toolu_b3", "lint check"),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("b3"),
+            _cl_result_1950("Started lint check."),
+            _cl_init_1950(),
+            _cl_result_1950("Lint check clean."),
+        ],
+    )
+
+    panel = _panel_text_1950(transport)
+    assert "quick tests" not in panel
+    assert "Both batch one b" not in panel
+
+    pushed = [c for c in transport.send_calls if c["options"].notify]
+    assert len(pushed) == 2
+    assert (
+        "2 background tasks finished — batch one b · quick tests"
+        in pushed[0]["message"].text
+    )
+    assert "Background task finished — lint check" in pushed[1]["message"].text
+    assert not any(
+        c["message"].text == "✅ all 2 background tasks done"
+        for c in transport.send_calls
+    )

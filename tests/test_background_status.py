@@ -1423,15 +1423,72 @@ async def test_1950_active_panel_still_owns_batch_and_accepts_late_fold() -> Non
 async def test_1950_mixed_owned_and_foreign_task_ids_never_fold_onto_finalised_panel() -> (
     None
 ):
+    """#1950: a mixed turn naming both an owned task and a foreign task never
+    folds onto the earlier finalised panel, yet still credits the matching
+    panel's real push via ``note_breakout``."""
     transport = FakeTransport()
     b1 = _bash("b1", "batch one", started=0.0)
     store = _Store([b1])
     manager = _manager(transport, store)
     await manager.after_turn()
+    assert await manager.fold("b1 ack", task_ids=["b1"]) is True
     b1.status, b1.ended_at = "completed", 5.0
     await manager.poll_once()
     assert manager.panel is not None and manager.panel.finalised
+    assert manager.panel.owes_quiet_notice is True
+
     b2 = _bash("b2", "batch two", started=6.0, status="completed", ended=7.0)
     store.tasks.append(b2)
     assert manager.fold_target_for(task_ids=["b1", "b2"]) is None
     assert await manager.fold("mixed finish", task_ids=["b1", "b2"]) is False
+    manager.note_breakout(task_ids=["b1", "b2"])
+    assert manager.panel.breakouts == 1
+    assert manager.panel.owes_quiet_notice is False
+
+
+async def test_1950_quiet_panel_after_unpanelled_breakout_folds_unknown_noop_without_cancelling_quiet_notice() -> (
+    None
+):
+    """#1950 x #785: when an older finalised panel has 0 breakouts (owes a
+    quiet notice) and an unpanelled rapid task pushes, a subsequent unattributed
+    turn sees ``is_batch_announced(...) is True`` without incrementing the old
+    panel's breakouts — while Batch 1's own ids and later unrelated rapid tasks
+    keep their distinct semantics, and opening a new panel resets the flag."""
+    transport = FakeTransport()
+    a1 = _bash("a1", "batch one", started=0.0)
+    store = _Store([a1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    assert await manager.fold("a1 ack", task_ids=["a1"]) is True
+    a1.status, a1.ended_at = "completed", 5.0
+    await manager.poll_once()
+    assert manager.panel is not None and manager.panel.finalised
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+    assert manager.is_batch_announced(manager.panel, task_ids=[]) is False
+
+    # Unpanelled rapid task b2 pushes: leaves Panel 1 quiet (breakouts=0)
+    # while marking the unpanelled batch announced for unattributed no-ops.
+    b2 = _bash("b2", "rapid two", started=6.0, status="completed", ended=7.0)
+    store.tasks.append(b2)
+    manager.note_breakout(task_ids=["b2"])
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+    assert manager.is_batch_announced(manager.panel, task_ids=[]) is True
+    assert manager.is_batch_announced(manager.panel, task_ids=["a1"]) is False
+    assert manager.fold_target_for(task_ids=["b3"]) is None
+
+    # Even an unattributed breakout afterwards must not steal Panel 1's quiet notice.
+    manager.note_breakout(task_ids=[])
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+
+    # Opening a new panel resets the unpanelled-announced latch for the new batch.
+    c3 = _bash("c3", "batch three", started=10.0, status="running")
+    store.tasks.append(c3)
+    await manager.after_turn()
+    assert manager.panel is not None and not manager.panel.finalised
+    c3.status, c3.ended_at = "completed", 15.0
+    await manager.poll_once()
+    assert manager.panel.finalised
+    assert manager.is_batch_announced(manager.panel, task_ids=[]) is False
