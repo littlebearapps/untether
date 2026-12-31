@@ -1863,16 +1863,44 @@ def test_1950_stale_deferred_rapid_task_past_carry_window_expires() -> None:
 
 def test_1950_scheduled_wakeup_turn_does_not_capture_bg_ends() -> None:
     """#1950: non-wake deferral stays narrowed to Turn 1, ``followup`` and
-    ``hook_rewake`` — unrelated wake turns like ``scheduled_wakeup`` are not
-    captured into ``turn_bg_ended_tasks``."""
+    ``hook_rewake`` — a real ``scheduled_wakeup`` wake turn does not capture
+    background ends into ``turn_bg_ended_tasks`` and leaves the task unclaimed."""
     state = ClaudeStreamState()
     state.live_mode = True
     _feed(state, _started_bash("b1", "toolu_b1", desc="quick check"))
+    _feed(
+        state,
+        _tool_use("ScheduleWakeup", "toolu_wk", {"delaySeconds": 60, "prompt": "WAKE"}),
+    )
+    _feed(state, _tool_result("toolu_wk"))
     _feed(state, _result("started"))
-    state.pending_wakeup_until = time.monotonic() + 30.0
-    _feed(state, _init())
+    assert state.schedule_wakeup_seen is True
+
+    # Real scheduled_wakeup wire pattern (fake_claude_live.scenario_scheduled_wakeup):
+    # CLI emits command_lifecycle(started) with an uninjected command_uuid before init.
+    _feed(
+        state,
+        {
+            "type": "command_lifecycle",
+            "command_uuid": "wake-cmd-1",
+            "state": "started",
+        },
+    )
+    open_events = _feed(state, _init())
+    (t2_start,) = [e for e in open_events if getattr(e, "phase", None) == "started"]
+    assert t2_start.reason == "scheduled_wakeup"
+    assert "source" not in t2_start.detail
     assert state.turn_reason == "scheduled_wakeup"
+    assert state.wake_chain_turns == 1
+
     _feed(state, _updated("b1", "completed"))
     assert state.turn_bg_ended_tasks == []
-    _feed(state, _result("tick"))
+    assert state.turn_ended_tasks == []
+    assert "b1" not in state.announced_task_ids
+
+    t2_events = _feed(state, _result("tick"))
+    (t2_done,) = [e for e in t2_events if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "scheduled_wakeup"
+    assert "tasks" not in t2_done.detail
     assert state.pending_late_tasks == []
+    assert "b1" not in state.announced_task_ids
