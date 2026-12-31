@@ -965,8 +965,9 @@ async def _fire(token: str) -> None:
     if _is_session_alive_safe(entry.resume_token):
         await _fire_past_live_session(entry)
         return
+    started = time.time()
     await _spawn_loop_iteration(entry)
-    _rearm_or_expire(entry)
+    _rearm_or_expire(entry, ran_since=started)
 
 
 def _expire_if_over_caps(entry: _LoopEntry) -> bool:
@@ -1033,11 +1034,12 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
         if _expire_if_over_caps(entry):
             return
         chat_busy = _IS_CHAT_BUSY is not None and _IS_CHAT_BUSY(entry.chat_id)
+        started = time.time()
         if not _is_session_alive_safe(session_id):
             if not chat_busy and (
                 await _spawn_loop_iteration(entry) or entry.recurring
             ):
-                _rearm_or_expire(entry)
+                _rearm_or_expire(entry, ran_since=started)
                 return
         elif entry.kind == "wakeup":
             if _is_session_accepting_safe(session_id):
@@ -1068,7 +1070,7 @@ async def _fire_past_live_session(entry: _LoopEntry) -> None:
                 iteration=entry.iteration_count + 1,
             )
             if await _spawn_loop_iteration(entry) or entry.recurring:
-                _rearm_or_expire(entry)
+                _rearm_or_expire(entry, ran_since=started)
                 return
         if deadline is not None and time.monotonic() + interval >= deadline:
             logger.info(
@@ -1175,8 +1177,14 @@ async def _spawn_loop_iteration(entry: _LoopEntry) -> bool:
     return True
 
 
-def _rearm_or_expire(entry: _LoopEntry) -> None:
-    """After a fire (or busy-skip), re-arm the timer or expire the loop."""
+def _rearm_or_expire(entry: _LoopEntry, *, ran_since: float | None = None) -> None:
+    """After a fire (or busy-skip), re-arm the timer or expire the loop.
+
+    ``ran_since``: when the loop's own job, which has just ended, started.
+    #1951: ``_RUN_JOB`` returns once the job's session has closed, about a
+    minute after its answer, so a cron time can pass meanwhile. The loop then
+    fires at once, one time however many it missed.
+    """
     if entry.cancelled:
         return
     if not entry.recurring:
@@ -1190,6 +1198,9 @@ def _rearm_or_expire(entry: _LoopEntry) -> None:
         if next_fire is None:
             _expire(entry, reason="cron_unparseable")
             return
+        if ran_since is not None and _cron_fell_due(entry.cron_expression, ran_since):
+            next_fire = time.monotonic()
+            logger.info("loop.fire_overdue", loop=entry.token, chat_id=entry.chat_id)
         entry.fire_at_monotonic = next_fire
         entry.fire_at_wallclock = time.time() + (next_fire - time.monotonic())
     elif entry.delay_seconds is not None:
@@ -1350,12 +1361,21 @@ def _redundancy_check_interval() -> int:
         return 30
 
 
-def _next_cron_fire(expression: str, *, recurring: bool = True) -> float | None:
+def _cron_fell_due(expression: str, since: float) -> bool:
+    """#1951: a time of ``expression`` came after ``since`` (wall clock)."""
+    due = _next_cron_fire(expression, since=since)
+    return due is not None and due <= time.monotonic()
+
+
+def _next_cron_fire(
+    expression: str, *, recurring: bool = True, since: float | None = None
+) -> float | None:
     """Compute the next monotonic-clock instant matching ``expression``.
 
-    Looks from ``now + 60s`` (to avoid double-firing the current minute) up
-    to a 366-day horizon.  Returns ``None`` if the expression never matches
-    in that window (almost certainly malformed).
+    Looks from the minute after ``since`` (wall clock, default now, to avoid
+    double-firing the current minute) up to a 366-day horizon.  Returns
+    ``None`` if the expression never matches in that window (almost certainly
+    malformed).
     """
     # #1144: reject a malformed expression up front with the matcher's own
     # grammar, rather than walking a year of minutes that can never match.
@@ -1363,12 +1383,14 @@ def _next_cron_fire(expression: str, *, recurring: bool = True) -> float | None:
         minutes, hours, *_ = parse_cron_expression(expression)
     except CronExpressionError:
         return None
+    now = time.time()
     now_monotonic = time.monotonic()
+    if since is not None:
+        now, now_monotonic = since, now_monotonic - (now - since)
     # Claude pins a one-shot ("in 10 minutes") from the host's clock, so only
     # recurring loops follow [triggers] default_timezone.
     zone = _DEFAULT_TIMEZONE() if _DEFAULT_TIMEZONE and recurring else None
     tz = ZoneInfo(zone) if zone else None
-    now = time.time()
     local = datetime.datetime.fromtimestamp(now, tz)
     start = local.replace(tzinfo=None, second=0, microsecond=0) + datetime.timedelta(
         minutes=1

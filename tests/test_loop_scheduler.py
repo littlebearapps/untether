@@ -2339,3 +2339,73 @@ async def test_loop_cron_overdue_after_suspend(monkeypatch):
         finally:
             tg.cancel_scope.cancel()
             loop_scheduler.uninstall()
+
+
+@pytest.mark.parametrize("live_session", [False, True])
+@pytest.mark.parametrize(
+    ("expression", "job_s", "next_in_s"),
+    [
+        # Done within the minute: the next minute, as before.
+        ("* * * * *", 50, 10),
+        # A minute passed while the job's session was open: at once.
+        ("* * * * *", 70, 0),
+        # Several passed: still one run, not one per missed minute.
+        ("* * * * *", 250, 0),
+        # Nothing was due meanwhile.
+        ("*/5 * * * *", 70, 230),
+        ("*/5 * * * *", 310, 0),
+    ],
+)
+async def test_1951_loop_runs_at_once_after_a_time_missed_during_its_own_job(
+    monkeypatch, live_session: bool, expression: str, job_s: int, next_in_s: int
+):
+    from types import SimpleNamespace
+
+    clock = {"now": datetime.datetime(2026, 6, 1, 9, 0).timestamp()}
+    offset = clock["now"] - 1000
+    monkeypatch.setattr(
+        loop_scheduler,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock["now"], monotonic=lambda: clock["now"] - offset
+        ),
+    )
+
+    async def run_job(*_args, **_kwargs):
+        clock["now"] += job_s
+
+    if live_session:
+        _patch_live(monkeypatch, closeable=lambda _sid: True)
+    async with anyio.create_task_group() as tg:
+        loop_scheduler.install(tg, run_job, FakeTransport(), 1)
+        try:
+            token = _register_simple_cron(cron_expression=expression)
+            entry = loop_scheduler._PENDING_BY_TOKEN[token]
+            # The computer slept through the hours before this run: they
+            # aren't caught up.
+            entry.fire_at_wallclock = clock["now"] - 3 * 3600
+            await loop_scheduler._fire(token)
+            assert entry.iteration_count == 1
+            assert entry.fire_at_wallclock - clock["now"] == next_in_s
+        finally:
+            tg.cancel_scope.cancel()
+            loop_scheduler.uninstall()
+
+
+async def test_1951_busy_chat_still_skips_the_run(monkeypatch):
+    """Another run in the chat, not the loop's own job: no catch-up."""
+    async with anyio.create_task_group() as tg:
+        recorder = RunJobRecorder()
+        loop_scheduler.install(
+            tg, recorder, FakeTransport(), 1, is_chat_busy=lambda _chat: True
+        )
+        try:
+            token = _register_simple_cron(cron_expression="* * * * *")
+            entry = loop_scheduler._PENDING_BY_TOKEN[token]
+            entry.fire_at_wallclock = time.time() - 600
+            await loop_scheduler._fire(token)
+            assert recorder.calls == []
+            assert entry.fire_at_wallclock > time.time()
+        finally:
+            tg.cancel_scope.cancel()
+            loop_scheduler.uninstall()

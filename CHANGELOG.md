@@ -13,6 +13,7 @@
 
 ### fixes
 
+- **fix(claude):** in Loop mode, an "every minute" loop no longer runs only every second minute. The next run was worked out once the job's session had closed, about a minute after its answer, so the minute in between was left out without a word. If a time passes while the loop's own job is still open, the next run now starts as soon as it closes: once, however many were missed. A loop still skips a run while something else is working in the chat [#1951](https://github.com/littlebearapps/untether/issues/1951)
 - **fix(telegram):** in a forum topic, `/<project>` followed at once by `/continue` runs in the new project. The switch was dropped, so the run worked, and wrote files, in the old one. If the topic can't be switched, `/continue` isn't started and says so [#1949](https://github.com/littlebearapps/untether/issues/1949)
 - **fix(telegram):** in a busy group, `/cancel` got no reply and left a loop or `/at` running when the card of a tapped Codex answer, or the reply to a message already steered in or refused, was still waiting to go out. A stop now also reaches a tapped answer while its run is being prepared [#1948](https://github.com/littlebearapps/untether/issues/1948)
 - **fix(telegram):** `/planmode` changes the engine your next message runs on, also after `/ctx set`, in a topic with its own `/agent`, and in a chat that uses `default_project`. It confirmed plan mode for another engine, and the next message changed files at once. `/usage` shows that engine too [#1296](https://github.com/littlebearapps/untether/issues/1296)
