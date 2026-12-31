@@ -1882,6 +1882,15 @@ _CONTEXT_FREE_COMMANDS = frozenset(
 )
 
 
+def _names_its_project(resolved: ResolvedMessage, here: RunContext | None) -> bool:
+    """#1959: whether a message names another project than the topic's (*here*)
+    itself, or replies to one that does."""
+    named = resolved.context.project if resolved.context else None
+    return resolved.context_source == "reply_ctx" or named != (
+        here.project if here else None
+    )
+
+
 def _arrival_scope(
     msg: TelegramIncomingMessage,
     chat_session_key: tuple[int, int | None] | None,
@@ -4581,8 +4590,9 @@ async def run_main_loop(
                         _, sent_in.context = await resolve_ambient_context(
                             msg.chat_id, resolve_topic_key(msg)
                         )
+                        read = not unread(msg.chat_id, msg.thread_id)
                         await note_sent_engine(msg, sent_in)
-                        sent_in.known = True
+                        sent_in.known = read and not unread(msg.chat_id, msg.thread_id)
                 except Exception:  # its sender is told; it would end the loop
                     logger.exception("upload.settings_unknown", chat_id=msg.chat_id)
                 finally:
@@ -5463,12 +5473,8 @@ async def run_main_loop(
                 if switch is not None:
                     switch.wants = resolved.context
                 here = pending.ambient_context
-                if (
-                    resolved.context_source != "reply_ctx"
-                    # Not when it names another project itself.
-                    and (resolved.context.project if resolved.context else None)
-                    == (here.project if here else None)
-                    and await topic_not_switched(msg, unbound, here, ticket)
+                if not _names_its_project(resolved, here) and await topic_not_switched(
+                    msg, unbound, here, ticket
                 ):
                     return
                 if _starts_nothing(pending, resolved):
@@ -5815,6 +5821,24 @@ async def run_main_loop(
                         _, context = await resolve_ambient_context(
                             msg.chat_id, resolve_topic_key(msg)
                         )
+                    if (
+                        unbound is not None
+                        and sent_in is not None
+                        # Else the caption's project isn't looked at.
+                        and cfg.files.auto_put_mode == "prompt"
+                        and msg.text.strip()
+                        and parse_slash_command(msg.text)[0] != "file"
+                    ):
+                        # A wrong caption is reported where it's used.
+                        with contextlib.suppress(DirectiveError):
+                            resolved = cfg.runtime.resolve_message(
+                                text=msg.text,
+                                reply_text=msg.routing_reply_text,
+                                ambient_context=context,
+                                chat_id=msg.chat_id,
+                            )
+                            if _names_its_project(resolved, context):
+                                unbound = None
                     if await topic_not_switched(msg, unbound, context, ticket):
                         return True, None
                 finally:

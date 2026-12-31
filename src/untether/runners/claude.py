@@ -10763,6 +10763,7 @@ def _translate_claude_event_base(
                     title="↩️ Plan sent back: Claude hadn't read your last message yet",
                 )
 
+            plan_not_claudes = False  # #1961
             # Auto-approve ExitPlanMode in "auto" permission mode
             if isinstance(request, claude_schema.ControlCanUseToolRequest):
                 tool_name = getattr(request, "tool_name", "")
@@ -10783,6 +10784,7 @@ def _translate_claude_event_base(
                     elif not _plan_auto_may_approve(state, request_id):
                         # #1961: sent back below, and the next one gets a card.
                         auto, state.plan_auto_held = False, True
+                        plan_not_claudes = True
                         if state.unattended_trigger is not None:
                             return _unattended_deny(
                                 state,
@@ -10890,8 +10892,8 @@ def _translate_claude_event_base(
                     ):
                         # Shown (again) in full on this very card.
                         _OUTLINE_PENDING.add(session_id)
-                    if session_id not in _OUTLINE_PENDING and not _plan_is_claudes(
-                        state, request_id
+                    if session_id not in _OUTLINE_PENDING and (
+                        plan_not_claudes or not _plan_is_claudes(state, request_id)
                     ):
                         # #1913: the next one gets a card that shows the plan.
                         _OUTLINE_PENDING.add(session_id)

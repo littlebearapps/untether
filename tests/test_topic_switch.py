@@ -237,16 +237,37 @@ async def test_1959_nothing_is_done_when_the_topic_was_not_switched(
     assert len([text for text in chat.said if NOT_SWITCHED in text]) == 1, chat.said
 
 
+@pytest.mark.parametrize(
+    "fields", [{}, {"document": DOC}, {"document": DOC, "media_group_id": "a"}]
+)
 async def test_1959_a_message_with_a_project_of_its_own_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any]
 ) -> None:
     chat = Topic(tmp_path, monkeypatch)
     await chat.updates(
         _in_topic("/beta /gamma", 10),
-        _in_topic("/gamma go", 11),
+        _in_topic("/gamma go", 11, **fields),
         _in_topic("/ping", 12),
+        settle_s=0.1,
     )
-    assert chat.runner.ran == [("go", "gamma")]
+    assert [folder for _, folder in chat.runner.ran] == ["gamma"]
+
+
+@pytest.mark.parametrize("text", ["/gamma go", "/file put incoming/"])
+@pytest.mark.parametrize("group", ["a", None])
+async def test_1959_a_caption_that_decides_nothing_is_no_way_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, group: str | None
+) -> None:
+    """Without prompt mode a caption's project isn't looked at."""
+    chat = Topic(tmp_path, monkeypatch)
+    chat.cfg.files = TelegramFilesSettings(enabled=True, auto_put_mode="upload")
+    await chat.updates(
+        _in_topic("/beta /gamma", 10),
+        _in_topic(text, 11, document=DOC, media_group_id=group),
+        settle_s=0.1,
+    )
+    assert not list(tmp_path.rglob("hello*.txt"))
+    assert len([text for text in chat.said if NOT_SWITCHED in text]) == 1
 
 
 async def test_1959_a_topic_already_on_that_project_goes_on(

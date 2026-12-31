@@ -189,9 +189,11 @@ async def _refused_by_mode(plan: antigravity_plan.PendingPlan) -> str | None:
     itself doesn't ask again: a switch after the tap doesn't take it back."""
     if plan.engine != "codex":
         return None
-    if not await settings_barrier.mode_settled(plan.channel_id or 0):
+    chat_id, tap = plan.channel_id or 0, arrival_mode.TAP.get()
+    sent_before = arrival_mode.awaited(chat_id, tap)
+    if not await settings_barrier.mode_settled(chat_id, sent_before):
         return antigravity_plan.MODE_NOT_SETTLED
-    mode = antigravity_plan.stricter_mode(plan, arrival_mode.TAP.get())
+    mode = antigravity_plan.stricter_mode(plan, tap)
     return antigravity_plan.STRICTER_MODE.format(mode) if mode is not None else None
 
 

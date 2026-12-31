@@ -490,6 +490,28 @@ async def test_1962_safe_right_after_the_tap(codex: Any, bot: FakeBot) -> None:
     assert codex.runner.ran[1:] == [(APPROVE, "ask")]
 
 
+async def test_1962_a_switch_that_hangs_after_the_tap(
+    codex: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tap waits only for what was sent before it."""
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("plan")
+        yield _msg("plan it", 11)
+        codex.runner.turn.set()
+        plan = await _open_card(codex)
+        switch = _SlowSwitch(monkeypatch)
+        yield _tap(plan)
+        yield _config_tap("config:pm:safe")
+        await switch.arrived.wait()
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+        switch.release.set()
+
+    await codex.drive(script)
+    assert codex.runner.ran[1:] == [(APPROVE, "ask")]
+
+
 @pytest.mark.parametrize("read", [True, False])
 async def test_1962_plan_auto_with_settings_that_cannot_be_read(
     tmp_path: Path, codex: Any, read: bool

@@ -1745,8 +1745,12 @@ async def test_1961_a_write_without_a_result(
     _exit(state, "r1", _plan("old"), plan_file)
     if disk == "other" or (disk, tool) == ("written", "Edit"):  # can't be told
         assert not state.auto_approve_queue
-        assert claude_mod.plan_approval_pending(SID) is not unattended
-        assert [rid for rid, _ in state.auto_deny_queue] == ["r1"] * unattended
+        assert [rid for rid, _ in state.auto_deny_queue] == ["r1"]
+        if not unattended:  # never an ordinary card, which doesn't show the plan
+            state.auto_deny_queue.clear()
+            _result(state, "w1", ok=True)
+            card = _exit(state, "r2", "x", plan_file)
+            assert _shown(card) == plan_file.read_text()
         return
     assert _approved(state, "r1")
 

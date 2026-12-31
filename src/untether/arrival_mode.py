@@ -256,6 +256,12 @@ def hold_to(chat_id: int, message_id: int, engine: str, mode: str) -> None:
         record.modes[engine] = (None, mode)
 
 
+def awaited(chat_id: int, message_id: int) -> frozenset[object] | None:
+    """The settings commands sent before it that hadn't landed; None: not known."""
+    record = _RECORDS.get((chat_id, message_id))
+    return record.awaiting if record is not None else None
+
+
 def waiting(chat_id: int, message_id: int) -> bool:
     return (chat_id, message_id) in _RECORDS
 

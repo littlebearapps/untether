@@ -244,7 +244,7 @@ async def test_1960_the_engine_set_after_an_upload_that_waits(
     assert engines == ["codex"]
 
 
-@pytest.mark.parametrize("why", ["too late", "unreadable"])
+@pytest.mark.parametrize("why", ["too late", "unreadable", "not read", "read later"])
 async def test_1960_settings_that_cannot_be_known(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str
 ) -> None:
@@ -264,6 +264,21 @@ async def test_1960_settings_that_cannot_be_known(
             raise OSError(5, "Input/output error")
 
         monkeypatch.setattr(ChatPrefsStore, "get_default_engine", broken)
+    if why == "not read":  # the store answers from memory then
+
+        async def from_memory(self: Any, *_: Any) -> None:
+            self._loaded = False
+
+        monkeypatch.setattr(ChatPrefsStore, "get_default_engine", from_memory)
+    if why == "read later":  # only the project came from memory
+        project = ChatPrefsStore.get_context
+
+        async def not_read(self: Any, *args: Any) -> Any:
+            found = await project(self, *args)
+            self._loaded = False
+            return found
+
+        monkeypatch.setattr(ChatPrefsStore, "get_context", not_read)
     saved, engines = await _send(
         tmp_path,
         monkeypatch,
