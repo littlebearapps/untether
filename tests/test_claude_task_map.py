@@ -2094,3 +2094,241 @@ def test_1950_human_origin_aborted_and_hook_rewake_preserve_accounting_and_pendi
     assert t4_done.detail["retro_attributed"] is True
     assert "b1" in state.announced_task_ids
     assert state.pending_late_tasks == []
+
+
+def test_1950_unknown_wake_reviving_pending_task_retains_heading_while_running() -> (
+    None
+):
+    """#1950 (a): when a task ends after the last model request (deferred into
+    ``pending_late_tasks``) and its own ``unknown`` wake turn revives the same
+    id before a non-empty ``task-notification`` reply while the revived task
+    stays running, the wake retains the old completion's ``task_finished``
+    heading and original ``origin_turn``, keeps ``pending_late_tasks`` pruned,
+    and leaves the revived run unannounced for its own later completion."""
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_agent("a1", "toolu_a1"))
+    _feed(state, _updated("a1", "completed"))
+    _feed(state, _result("started"))
+    assert [t[:2] for t in state.pending_late_tasks] == [("a1", "Research the thing")]
+
+    _feed(state, _init())
+    assert state.turn_reason == "unknown"
+    _feed(state, _started_agent("a1", "toolu_a2"))  # revives a1; stays running
+    assert state.pending_late_tasks == []
+    assert has_live_background_work(state) is True
+
+    _feed(state, _text("msg_2", "Initial findings in; resumed agent for follow-up."))
+    t2_events = _feed(
+        state,
+        {
+            **_result("Initial findings in; resumed agent for follow-up."),
+            "origin": {"kind": "task-notification"},
+        },
+    )
+    (t2_done,) = [e for e in t2_events if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "task_finished"
+    assert t2_done.detail["tasks"] == ["Research the thing"]
+    assert t2_done.detail["task_ids"] == ["a1"]
+    assert t2_done.detail["origin_turn"] == 1
+    assert t2_done.detail["retro_attributed"] is True
+    assert "a1" not in state.announced_task_ids
+    assert state.pending_late_tasks == []
+    assert state.turn_revived_pending_tasks == []
+    assert has_live_background_work(state) is True
+
+    # Revived gen-1 run finishes later while idle and announces as (continued).
+    _feed(state, _updated("a1", "completed"))
+    _feed(state, _notification("a1", "toolu_a2", "completed"))
+    t3_open = _feed(state, _init())
+    (t3_start,) = [e for e in t3_open if getattr(e, "phase", None) == "started"]
+    assert t3_start.reason == "task_finished"
+    assert t3_start.detail["tasks"] == ["Research the thing (continued)"]
+    assert t3_start.detail["task_ids"] == ["a1"]
+    assert t3_start.detail["origin_turn"] == 2
+    assert "already_announced" not in t3_start.detail
+
+
+def test_1950_revived_pending_task_guards_human_ambiguous_expired_and_followup() -> (
+    None
+):
+    """#1950 (a) negatives: reviving a pending task inside an ``unknown`` turn
+    prunes ``pending_late_tasks`` membership and refuses attribution on explicit
+    ``origin.kind == "human"``, ambiguous missing-origin, expired (>120 s)
+    timestamps, empty replies, or revival inside a ``followup`` turn — while
+    leaving un-revived sibling pending entries intact on human turns."""
+    from untether.runners.claude import _LATE_TASK_CARRY_S
+
+    # 1. Explicit human-origin unknown turn revives a1 (b1 remains pending).
+    s_human = ClaudeStreamState()
+    s_human.live_mode = True
+    _feed(s_human, _started_agent("a1", "toolu_a1"))
+    _feed(s_human, _started_bash("b1", "toolu_b1", desc="sibling check"))
+    _feed(s_human, _updated("a1", "completed"))
+    _feed(s_human, _updated("b1", "completed"))
+    _feed(s_human, _result("started both"))
+    assert [t[:2] for t in s_human.pending_late_tasks] == [
+        ("a1", "Research the thing"),
+        ("b1", "sibling check"),
+    ]
+    _feed(s_human, _init())
+    _feed(s_human, _started_agent("a1", "toolu_a2"))
+    assert [t[:2] for t in s_human.pending_late_tasks] == [("b1", "sibling check")]
+    t2_human = _feed(
+        s_human,
+        {**_result("Resumed per your request."), "origin": {"kind": "human"}},
+    )
+    (h_done,) = [e for e in t2_human if getattr(e, "phase", None) == "completed"]
+    assert h_done.reason == "unknown"
+    assert "tasks" not in h_done.detail
+    assert s_human.turn_revived_pending_tasks == []
+    assert [t[:2] for t in s_human.pending_late_tasks] == [("b1", "sibling check")]
+    # Next task-notification wake carries only un-revived b1, never pruned a1.
+    _feed(s_human, _init())
+    t3_human = _feed(
+        s_human,
+        {**_result("Sibling finished."), "origin": {"kind": "task-notification"}},
+    )
+    (h3_done,) = [e for e in t3_human if getattr(e, "phase", None) == "completed"]
+    assert h3_done.reason == "task_finished"
+    assert h3_done.detail["task_ids"] == ["b1"]
+
+    # 2. Ambiguous missing-origin unknown turn revives a1 -> stays unknown, pruned.
+    s_ambig = ClaudeStreamState()
+    s_ambig.live_mode = True
+    _feed(s_ambig, _started_agent("a1", "toolu_a1"))
+    _feed(s_ambig, _updated("a1", "completed"))
+    _feed(s_ambig, _result("started"))
+    _feed(s_ambig, _init())
+    _feed(s_ambig, _started_agent("a1", "toolu_a2"))
+    t2_ambig = _feed(s_ambig, _result("Resumed without origin."))
+    (a_done,) = [e for e in t2_ambig if getattr(e, "phase", None) == "completed"]
+    assert a_done.reason == "unknown"
+    assert "tasks" not in a_done.detail
+    assert s_ambig.pending_late_tasks == []
+    assert s_ambig.turn_revived_pending_tasks == []
+
+    # 3. Expired pending entry (> _LATE_TASK_CARRY_S) is pruned even on task-notification.
+    s_exp = ClaudeStreamState()
+    s_exp.live_mode = True
+    _feed(s_exp, _started_agent("a1", "toolu_a1"))
+    _feed(s_exp, _updated("a1", "completed"))
+    _feed(s_exp, _result("started"))
+    tid, label, at = s_exp.pending_late_tasks[0]
+    s_exp.pending_late_tasks = [(tid, label, at - _LATE_TASK_CARRY_S - 1.0)]
+    _feed(s_exp, _init())
+    _feed(s_exp, _started_agent("a1", "toolu_a2"))
+    assert s_exp.turn_revived_pending_tasks == []
+    t2_exp = _feed(
+        s_exp,
+        {**_result("Late wake."), "origin": {"kind": "task-notification"}},
+    )
+    (e_done,) = [e for e in t2_exp if getattr(e, "phase", None) == "completed"]
+    assert e_done.reason == "unknown"
+    assert "tasks" not in e_done.detail
+
+    # 4. Revival during a followup turn prunes pending_late_tasks (does not park).
+    s_fup = ClaudeStreamState()
+    s_fup.live_mode = True
+    _feed(s_fup, _started_agent("a1", "toolu_a1"))
+    _feed(s_fup, _updated("a1", "completed"))
+    _feed(s_fup, _result("started"))
+    s_fup.injected_commands["cmd-2"] = time.monotonic()
+    s_fup.pending_command_uuid = "cmd-2"
+    _feed(s_fup, _init())
+    _feed(s_fup, _started_agent("a1", "toolu_a2"))
+    assert s_fup.pending_late_tasks == []
+    assert s_fup.turn_revived_pending_tasks == []
+    _feed(s_fup, _result("resumed in followup"))
+    _feed(s_fup, _init())
+    t3_fup = _feed(
+        s_fup,
+        {**_result("Later unknown turn."), "origin": {"kind": "task-notification"}},
+    )
+    (f3_done,) = [e for e in t3_fup if getattr(e, "phase", None) == "completed"]
+    assert f3_done.reason == "unknown"
+    assert "tasks" not in f3_done.detail
+
+
+def test_1950_unknown_wake_reviving_pending_task_keeps_new_finish_independent() -> None:
+    """#1950 (a): if an ``unknown`` wake revives a deferred pending task AND the
+    revived run also finishes unseen inside that same turn, the old completion
+    still labels a ``task-notification`` wake while the new gen-1 finish is
+    deferred independently into ``pending_late_tasks`` for Turn 3 — and on an
+    explicit ``origin.kind == "human"`` turn, the old completion is refused
+    without losing the independent new gen-1 finish."""
+    # Case 1: task-notification wake carries gen 0 and defers gen 1 for Turn 3.
+    state = ClaudeStreamState()
+    state.live_mode = True
+    _feed(state, _started_agent("a1", "toolu_a1"))
+    _feed(state, _updated("a1", "completed"))
+    _feed(state, _result("started"))
+
+    _feed(state, _init())
+    resume_call = _tool_use("SendMessage", "toolu_a2", {"to": "a1"})
+    resume_call["message"]["id"] = "msg_2"
+    _feed(state, resume_call)
+    _feed(state, _tool_result("toolu_a2"))
+    _feed(state, _started_agent("a1", "toolu_a2"))
+    _feed(state, _updated("a1", "completed"))
+    _feed(state, _text("msg_3", "Gen 0 done; resumed for recheck."))
+    t2_events = _feed(
+        state,
+        {
+            **_result("Gen 0 done; resumed for recheck."),
+            "origin": {"kind": "task-notification"},
+        },
+    )
+    (t2_done,) = [e for e in t2_events if getattr(e, "phase", None) == "completed"]
+    assert t2_done.reason == "task_finished"
+    assert t2_done.detail["tasks"] == ["Research the thing"]
+    assert t2_done.detail["task_ids"] == ["a1"]
+    assert t2_done.detail["origin_turn"] == 1
+    assert "a1" not in state.announced_task_ids
+    assert [t[:2] for t in state.pending_late_tasks] == [
+        ("a1", "Research the thing (continued)")
+    ]
+
+    _feed(state, _init())
+    t3_events = _feed(
+        state,
+        {**_result("Recheck passed."), "origin": {"kind": "task-notification"}},
+    )
+    (t3_done,) = [e for e in t3_events if getattr(e, "phase", None) == "completed"]
+    assert t3_done.reason == "task_finished"
+    assert t3_done.detail["tasks"] == ["Research the thing (continued)"]
+    assert t3_done.detail["task_ids"] == ["a1"]
+    assert t3_done.detail["origin_turn"] == 2
+    assert "a1" in state.announced_task_ids
+
+    # Case 2: human-origin unknown turn refuses gen 0 but still defers gen 1.
+    state2 = ClaudeStreamState()
+    state2.live_mode = True
+    _feed(state2, _started_agent("a1", "toolu_a1"))
+    _feed(state2, _updated("a1", "completed"))
+    _feed(state2, _result("started"))
+
+    _feed(state2, _init())
+    _feed(state2, _started_agent("a1", "toolu_a2"))
+    _feed(state2, _updated("a1", "completed"))
+    t2_h = _feed(
+        state2,
+        {**_result("Resumed per human prompt."), "origin": {"kind": "human"}},
+    )
+    (t2_h_done,) = [e for e in t2_h if getattr(e, "phase", None) == "completed"]
+    assert t2_h_done.reason == "unknown"
+    assert "tasks" not in t2_h_done.detail
+    assert [t[:2] for t in state2.pending_late_tasks] == [
+        ("a1", "Research the thing (continued)")
+    ]
+
+    _feed(state2, _init())
+    t3_h = _feed(
+        state2,
+        {**_result("Recheck passed."), "origin": {"kind": "task-notification"}},
+    )
+    (t3_h_done,) = [e for e in t3_h if getattr(e, "phase", None) == "completed"]
+    assert t3_h_done.reason == "task_finished"
+    assert t3_h_done.detail["tasks"] == ["Research the thing (continued)"]
+    assert t3_h_done.detail["task_ids"] == ["a1"]
+    assert t3_h_done.detail["origin_turn"] == 2

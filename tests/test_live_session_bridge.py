@@ -4474,3 +4474,80 @@ async def test_1950_mixed_owned_and_foreign_turn_never_folds_but_credits_quiet_p
         c["message"].text == "✅ all 2 background tasks done"
         for c in transport.send_calls
     )
+
+
+async def test_1950_wake_reviving_pending_task_keeps_heading_and_opens_panel_for_revived_run() -> (
+    None
+):
+    """#1950 (a) runner -> bridge: Turn 2 (followup) launches a rapid agent that
+    finishes after Turn 2's last request; Turn 3's ``unknown`` wake revives the
+    same id before replying with ``origin.kind == "task-notification"`` while
+    the revived run stays live. Turn 3 keeps the original ``task_finished``
+    heading and Turn 2's reply anchor, opens a live status panel for the
+    revived run, and Turn 4 notifies separately when the revived run ends."""
+    followup_ref = MessageRef(channel_id=1, message_id=20)
+    transport, _ = await _run_bg_1950(
+        [
+            _cl_init_1950(),
+            _cl_result_1950("FIRST"),
+            # Turn 2 (followup): launches a1 and a1 finishes rapidly before reply ends.
+            *_cl_followup_open_1950("cmd-2"),
+            _cl_tool_use_1950(
+                "Agent",
+                "toolu_a1",
+                {"description": "Research the thing", "run_in_background": True},
+                msg_id="msg_2_1",
+            ),
+            _cl_tool_result_1950("toolu_a1"),
+            _cl_started_1950(
+                "a1", "toolu_a1", "Research the thing", task_type="local_agent"
+            ),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("a1"),
+            _cl_text_1950("msg_2_final", "Started research."),
+            _cl_result_1950("Started research."),
+            # Turn 3 (unknown wake for a1 gen 0): revives a1 (stays live) and replies.
+            _cl_init_1950(),
+            _cl_tool_use_1950(
+                "SendMessage",
+                "toolu_a2",
+                {"to": "a1"},
+                msg_id="msg_3_1",
+            ),
+            _cl_tool_result_1950("toolu_a2"),
+            _cl_started_1950(
+                "a1", "toolu_a2", "Research the thing", task_type="local_agent"
+            ),
+            _cl_text_1950(
+                "msg_3_final", "Initial findings in; sent agent back for follow-up."
+            ),
+            {
+                **_cl_result_1950(
+                    "Initial findings in; sent agent back for follow-up."
+                ),
+                "origin": {"kind": "task-notification"},
+            },
+            # Revived gen-1 run finishes later while idle and wakes Turn 4.
+            _cl_updated_1950("a1"),
+            _cl_notification_1950("a1", "toolu_a2"),
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("Follow-up research complete."),
+                "origin": {"kind": "task-notification"},
+            },
+        ],
+        anchors={"cmd-2": followup_ref},
+    )
+
+    assert any(
+        c["message"].text.startswith("⏳ background") for c in transport.send_calls
+    )
+    pushed = [c for c in transport.send_calls if c["options"].notify]
+    assert len(pushed) == 2
+    assert "Background task finished — Research the thing" in pushed[0]["message"].text
+    assert "(continued)" not in pushed[0]["message"].text
+    assert pushed[0]["options"].reply_to == followup_ref
+    assert (
+        "Background task finished — Research the thing (continued)"
+        in pushed[1]["message"].text
+    )

@@ -21,7 +21,7 @@ import subprocess as subprocess_module
 import time
 import tty
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2617,6 +2617,18 @@ class ClaudeStreamState:
     # ended in — ``(task_id, label, at)``; the next non-empty ``unknown``
     # turn (the CLI's wake for them) is attributed to them at completion.
     pending_late_tasks: list[tuple[str, str, float]] = field(default_factory=list)
+    # #1950: per-task ``(origin_turn, generation)`` captured when deferred into
+    # ``pending_late_tasks`` so a later revival cannot overwrite them.
+    pending_late_task_meta: dict[str, tuple[int | None, int]] = field(
+        default_factory=dict
+    )
+    # #1950: pending completions whose id was revived during an open
+    # ``unknown`` wake turn — ``(task_id, label, at, origin_turn, generation)``.
+    # Scoped to that turn and carried only on a non-empty ``task-notification``
+    # reply so human and ambiguous turns never claim them.
+    turn_revived_pending_tasks: list[tuple[str, str, float, int | None, int]] = field(
+        default_factory=list
+    )
     # #785: tasks whose finish a wake turn already delivered; a later turn
     # opened only by their notification is the same finish, not news.
     announced_task_ids: set[str] = field(default_factory=set)
@@ -7462,8 +7474,11 @@ def _note_task_end(state: ClaudeStreamState, task: ClaudeTask) -> None:
             "unknown",
             "task_finished",
         ):
-            if task.task_id not in state.turn_detail.get("task_ids", []) and all(
-                task.task_id != tid for tid, _ in state.turn_ended_tasks
+            revived_pending_ids = {tid for tid, *_ in state.turn_revived_pending_tasks}
+            if (
+                task.task_id not in state.turn_detail.get("task_ids", [])
+                and task.task_id not in revived_pending_ids
+                and all(task.task_id != tid for tid, _ in state.turn_ended_tasks)
             ):
                 state.turn_ended_tasks.append((task.task_id, _finish_label(task)))
                 state.turn_ended_at_request[task.task_id] = state.turn_model_requests
@@ -7535,6 +7550,12 @@ def _seen_late_tasks(
     if unseen:
         now = time.monotonic()
         state.pending_late_tasks.extend((tid, label, now) for tid, label in unseen)
+        for tid, _ in unseen:
+            if (task := state.tasks.get(tid)) is not None:
+                state.pending_late_task_meta[tid] = (
+                    task.origin_turn,
+                    task.revived_count,
+                )
         logger.info(
             "claude.turn.late_tasks_deferred",
             session_id=event.session_id,
@@ -7576,6 +7597,12 @@ def _defer_unseen_turn_tasks(
             entry for entry in state.pending_late_tasks if entry[0] not in deferred_ids
         ]
         state.pending_late_tasks.extend((tid, label, now) for tid, label in unseen)
+        for tid, _ in unseen:
+            if (task := state.tasks.get(tid)) is not None:
+                state.pending_late_task_meta[tid] = (
+                    task.origin_turn,
+                    task.revived_count,
+                )
         logger.info(
             "claude.turn.late_tasks_deferred",
             session_id=session_id,
@@ -7596,7 +7623,44 @@ def _take_pending_late_tasks(state: ClaudeStreamState) -> list[tuple[str, str]]:
         if tid not in state.announced_task_ids and now - at <= _LATE_TASK_CARRY_S
     ]
     state.pending_late_tasks = []
+    state.pending_late_task_meta.clear()
     return carried
+
+
+def _take_carried_late_tasks(
+    state: ClaudeStreamState, *, origin_kind: str | None
+) -> tuple[list[tuple[str, str]], dict[str, tuple[int | None, int]]]:
+    """#825/#1950: collect deferred finishes answered by this ``unknown`` turn,
+    together with each task's captured ``(origin_turn, generation)``.
+
+    Un-revived ``pending_late_tasks`` accept ``task-notification`` or missing
+    ``origin`` (older CLI fallback; explicit ``human`` is refused). A pending
+    completion whose id was revived during this turn (parked in
+    ``turn_revived_pending_tasks``) requires an explicit ``task-notification``
+    origin so human and ambiguous turns never claim it."""
+    if origin_kind not in (None, "task-notification"):
+        return [], {}
+    now = time.monotonic()
+    carried: list[tuple[str, str]] = []
+    meta: dict[str, tuple[int | None, int]] = {}
+    seen_ids: set[str] = set()
+    if origin_kind == "task-notification" and state.turn_revived_pending_tasks:
+        revived_entries = state.turn_revived_pending_tasks
+        state.turn_revived_pending_tasks = []
+        for tid, label, at, origin_turn, gen in revived_entries:
+            if now - at <= _LATE_TASK_CARRY_S and tid not in seen_ids:
+                carried.append((tid, label))
+                meta[tid] = (origin_turn, gen)
+                seen_ids.add(tid)
+    pending_meta = dict(state.pending_late_task_meta)
+    for tid, label in _take_pending_late_tasks(state):
+        if tid in seen_ids:
+            continue
+        carried.append((tid, label))
+        if tid in pending_meta:
+            meta[tid] = pending_meta[tid]
+        seen_ids.add(tid)
+    return carried, meta
 
 
 def _notification_labels_turn(
@@ -7668,6 +7732,8 @@ def _revive_task(
     the live session closes under the resumed agent."""
     prior_status = task.status
     ended_at = task.ended_at
+    prior_origin_turn = task.origin_turn
+    prior_generation = task.revived_count
     if ended_at is not None:
         # #892: bank the run that just ended before the clock restarts.
         task.prior_active_s += max(0.0, ended_at - task.started_at)
@@ -7683,14 +7749,44 @@ def _revive_task(
     # fresh request count and ``(continued)`` label, while keeping
     # ``turn_ended_tasks`` intact so an open ``unknown`` wake turn still
     # retro-attributes the finish that woke it (#801).
+    was_announced = task.task_id in state.announced_task_ids
     state.announced_task_ids.discard(task.task_id)
     state.turn_ended_at_request.pop(task.task_id, None)
     state.turn_bg_ended_tasks = [
         entry for entry in state.turn_bg_ended_tasks if entry[0] != task.task_id
     ]
-    state.pending_late_tasks = [
-        entry for entry in state.pending_late_tasks if entry[0] != task.task_id
-    ]
+    pending_meta = state.pending_late_task_meta.pop(
+        task.task_id, (prior_origin_turn, prior_generation)
+    )
+    remaining_pending: list[tuple[str, str, float]] = []
+    revived_pending: list[tuple[str, str, float]] = []
+    for entry in state.pending_late_tasks:
+        if entry[0] == task.task_id:
+            revived_pending.append(entry)
+        else:
+            remaining_pending.append(entry)
+    state.pending_late_tasks = remaining_pending
+    if (
+        revived_pending
+        and not was_announced
+        and state.turn_open
+        and state.completed_turns > 0
+        and state.turn_reason == "unknown"
+    ):
+        # #1950: an open ``unknown`` wake turn may be reporting this task's
+        # deferred prior completion and reviving it in response. Park the
+        # unexpired entry turn-scoped (preserving its timestamp and origin) so
+        # a non-empty ``task-notification`` reply retains its heading while
+        # ``pending_late_tasks`` stays pruned for human/ambiguous turns and
+        # independent of any new finish for the same id.
+        now = time.monotonic()
+        existing_ids = {tid for tid, *_ in state.turn_revived_pending_tasks}
+        for tid, label, at in revived_pending:
+            if tid not in existing_ids and now - at <= _LATE_TASK_CARRY_S:
+                state.turn_revived_pending_tasks.append(
+                    (tid, label, at, pending_meta[0], pending_meta[1])
+                )
+                existing_ids.add(tid)
     if task.holds_session:
         state.background_observed = True
     log = logger.info if task.is_backgrounded else logger.debug
@@ -7811,11 +7907,22 @@ def _stamp_task_origin(state: ClaudeStreamState, task: ClaudeTask) -> None:
         task.origin_turn = state.turn
 
 
-def _task_attribution(state: ClaudeStreamState, task_ids: list[str]) -> dict[str, Any]:
+def _task_attribution(
+    state: ClaudeStreamState,
+    task_ids: list[str],
+    *,
+    meta: Mapping[str, tuple[int | None, int]] | None = None,
+) -> dict[str, Any]:
     """#795/#785: TurnEvent detail naming the tasks a wake turn answers and
     the turn that launched them (the bridge replies to that turn's message)."""
     detail: dict[str, Any] = {"task_ids": list(task_ids)}
     for tid in task_ids:
+        captured = meta.get(tid) if meta is not None else None
+        if captured is not None:
+            if captured[0] is not None:
+                detail["origin_turn"] = captured[0]
+                break
+            continue
         task = state.tasks.get(tid)
         if task is not None and task.origin_turn is not None:
             detail["origin_turn"] = task.origin_turn
@@ -9453,6 +9560,7 @@ def _open_followup_turn(
     state.turn_notification_ids = []
     state.turn_ended_tasks = []
     state.turn_bg_ended_tasks = []
+    state.turn_revived_pending_tasks = []
     state.turn_model_requests = 0
     state.turn_last_message_id = None
     state.turn_request_sent = False
@@ -9620,6 +9728,7 @@ def _close_no_query_turn(
     _restore_turn_hook_hints(state)
     state.turn_reason = "no_query"
     state.turn_ended_tasks = []
+    state.turn_revived_pending_tasks = []
     _defer_unseen_turn_tasks(state, session_id=event.session_id)
     state.unattributed_turn_completed_at = None
     state.no_query_results += 1
@@ -10015,7 +10124,11 @@ def translate_claude_event(
                 and event.num_turns > 0
                 and (completed is not None and completed.answer.strip())
                 and _result_origin_kind(event) in (None, "task-notification")
-                and (carried := _take_pending_late_tasks(state))
+                and (
+                    carried_pair := _take_carried_late_tasks(
+                        state, origin_kind=_result_origin_kind(event)
+                    )
+                )[0]
             ):
                 # #825 R17-821: the CLI's wake turn for a task that ended too
                 # late for the previous turn to see — it opened before any
@@ -10023,11 +10136,13 @@ def translate_claude_event(
                 # #1950: an explicit non-task-notification origin (e.g.
                 # ``origin.kind == "human"``) is not a task wake and must
                 # neither steal heading/anchor nor consume ``pending_late_tasks``;
-                # missing ``origin`` keeps the fallback.
+                # missing ``origin`` keeps the fallback for un-revived entries,
+                # while revived pending entries require ``task-notification``.
+                carried, carried_meta = carried_pair
                 ids = [tid for tid, _ in carried]
                 detail["tasks"] = [label for _, label in carried]
                 detail["retro_attributed"] = True
-                detail.update(_task_attribution(state, ids))
+                detail.update(_task_attribution(state, ids, meta=carried_meta))
                 _mark_announced(state, ids)
                 state.turn_reason = "task_finished"
                 logger.info(
@@ -10038,6 +10153,7 @@ def translate_claude_event(
                 )
             state.turn_hook_hint = None
             state.turn_ended_tasks = []
+            state.turn_revived_pending_tasks = []
             _defer_unseen_turn_tasks(state, session_id=event.session_id)
             state.unattributed_turn_completed_at = (
                 time.monotonic() if state.turn_reason == "unknown" else None
