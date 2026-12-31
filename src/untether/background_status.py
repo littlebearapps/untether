@@ -941,6 +941,13 @@ class BackgroundStatusManager:
         # fold without pushing a second buzz or cancelling an older quiet
         # panel's owed completion notice.
         self._unpanelled_announced = False
+        # #1950: genuine pushed breakouts tracked per reported
+        # ``(task_id, generation)`` and per turn number so an unpanelled task
+        # paired only with a silently folded turn (e.g. when opening its panel
+        # failed) still gets its first completion push while genuinely pushed
+        # repeats remain deduped by task/generation.
+        self._pushed_task_instances: set[tuple[str, int]] = set()
+        self._pushed_turns: set[int] = set()
         self._lock = anyio.Lock()
         # The poll loop sleeps until a status message exists (most runs
         # never open one).
@@ -1106,14 +1113,66 @@ class BackgroundStatusManager:
             and self._unpanelled_announced
         )
 
+    def _task_instance_keys(
+        self,
+        ids: list[str],
+        gens: dict[str, int],
+        tasks: Iterable[Any] | None = None,
+    ) -> list[tuple[str, int]]:
+        source = self._tasks() if tasks is None else list(tasks)
+        by_id = {_task_id(t): t for t in source}
+        keys: list[tuple[str, int]] = []
+        for tid in ids:
+            if tid in gens:
+                gen = gens[tid]
+            elif (task := by_id.get(tid)) is not None:
+                gen = _task_generation(task)
+            else:
+                gen = 0
+            keys.append((tid, gen))
+        return keys
+
+    def is_unpanelled_announced(
+        self,
+        *,
+        task_ids: Iterable[str] = (),
+        task_generations: Mapping[str, int] | None = None,
+        announced_turns: Iterable[int] = (),
+    ) -> bool:
+        """True if an unpanelled wake turn's task instance(s) already received
+        a genuine pushed notification (#1950): either directly for the same
+        reported ``(task_id, generation)`` via ``note_breakout``, or because
+        every paired turn in ``announced_turns`` actually pushed rather than
+        folding silently."""
+        ids = [str(t) for t in task_ids]
+        if not ids:
+            return self._unpanelled_announced
+        gens = _normalise_task_generations(task_generations)
+        keys = self._task_instance_keys(ids, gens)
+        if all(key in self._pushed_task_instances for key in keys):
+            return True
+        turns = {
+            t for t in announced_turns if isinstance(t, int) and not isinstance(t, bool)
+        }
+        return bool(turns) and turns <= self._pushed_turns
+
     def note_breakout(
         self,
         *,
         task_ids: Iterable[str] = (),
         task_generations: Mapping[str, int] | None = None,
+        turn: int | None = None,
     ) -> None:
+        if isinstance(turn, int) and not isinstance(turn, bool):
+            self._pushed_turns.add(turn)
         panel = self.fold_target
         ids = [str(t) for t in task_ids]
+        gens = _normalise_task_generations(task_generations)
+        source: list[Any] | None = None
+        if ids:
+            source = self._tasks()
+            for key in self._task_instance_keys(ids, gens, tasks=source):
+                self._pushed_task_instances.add(key)
         if panel is None:
             if ids:
                 self._unpanelled_announced = True
@@ -1125,9 +1184,7 @@ class BackgroundStatusManager:
             if not self._unpanelled_announced:
                 panel.breakouts += 1
             return
-        gens = _normalise_task_generations(task_generations)
-        source = self._tasks()
-        by_id = {_task_id(t): t for t in source}
+        by_id = {_task_id(t): t for t in (self._tasks() if source is None else source)}
         owned = [
             tid
             for tid in ids

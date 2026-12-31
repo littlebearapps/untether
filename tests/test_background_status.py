@@ -1582,3 +1582,75 @@ async def test_1950_rapid_revival_before_finalise_keeps_gen_zero_panel_ownership
         is manager.panel
     )
     assert manager.fold_target_for(task_ids=["a2"], task_generations={"a2": 1}) is None
+
+
+async def test_1950_unpanelled_announced_tracks_reported_generations_and_pushed_turns() -> (
+    None
+):
+    """#1950: when opening a new panel fails behind an older quiet finalised
+    panel, ``is_unpanelled_announced`` distinguishes a silently folded paired
+    turn (False -> first report promotes and pushes) from a genuinely pushed
+    task/generation or genuinely pushed paired turn (True -> deduped), while
+    leaving the older quiet panel's owed notice, newer generations and
+    unrelated tasks unaffected."""
+    transport = FakeTransport()
+    a1 = _agent("a1", "batch one", started=0.0)
+    store = _Store([a1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    a1.status, a1.ended_at = "completed", 5.0
+    assert await manager.fold("a1 ack", task_ids=["a1"]) is True
+    await manager.poll_once()
+    assert manager.panel is not None and manager.panel.finalised
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+
+    # Task c1 runs without a panel; Turn 4 folded silently (never called note_breakout).
+    c1 = _agent("c1", "task C", started=6.0, status="completed", ended=8.0)
+    store.tasks.append(c1)
+    assert manager.fold_target_for(task_ids=["c1"], task_generations={"c1": 0}) is None
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["c1"], task_generations={"c1": 0}, announced_turns=[4]
+        )
+        is False
+    )
+
+    # First meaningful completion for c1@0 pushes via note_breakout(turn=5).
+    manager.note_breakout(task_ids=["c1"], task_generations={"c1": 0}, turn=5)
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+    # Repeat for c1@0 is deduped even if it still carries announced_turns=[4].
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["c1"], task_generations={"c1": 0}, announced_turns=[4]
+        )
+        is True
+    )
+    # Revived c1@1 and unrelated d1@0 are NOT suppressed by c1@0's push.
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["c1"], task_generations={"c1": 1}, announced_turns=[6]
+        )
+        is False
+    )
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["d1"], task_generations={"d1": 0}, announced_turns=[6]
+        )
+        is False
+    )
+    # A task paired only with a genuinely pushed turn (turn 5) IS deduped,
+    # whereas mixed pushed+folded turns ([5, 6]) still promote.
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["d1"], task_generations={"d1": 0}, announced_turns=[5]
+        )
+        is True
+    )
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["d1"], task_generations={"d1": 0}, announced_turns=[5, 6]
+        )
+        is False
+    )

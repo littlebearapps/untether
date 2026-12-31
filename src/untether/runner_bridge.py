@@ -10353,6 +10353,7 @@ async def handle_message(
             bg_status.note_breakout(
                 task_ids=turn_task_ids,
                 task_generations=turn_task_generations,
+                turn=turn.turn,
             )
 
         # Unregister progress persistence after the final message is sent.
@@ -11403,30 +11404,42 @@ async def handle_message(
         return True
 
     def _promote_quiet_breakout(ctx: _TurnCtx) -> None:
-        """#785: while consolidating, a wake turn that is delivered as its own
-        message (any non-fold outcome — report, long answer, tools, approval,
-        error, a budget notice) pushes if its batch hasn't pushed yet. Its
-        ``already_announced`` flag (router: no push) may refer to a finish that
-        was only folded silently — or was paired with an unrelated ``unknown``
-        turn — so it must never leave a batch with content but no push."""
-        task_ids, task_generations = _turn_task_descriptors(ctx.detail)
+        """#785/#1950: while consolidating, a wake turn that is delivered as
+        its own message (any non-fold outcome — report, long answer, tools,
+        approval, error, a budget notice) pushes if its batch hasn't pushed
+        yet. Its ``already_announced`` flag (router: no push) may refer to a
+        finish that was only folded silently — or was paired with an unrelated
+        ``unknown`` turn, including when opening a new panel failed so no
+        matching fold target exists — so it must never leave a batch with
+        content but no push."""
+        detail = ctx.detail or {}
+        if ctx.notify or ctx.reason not in FOLDABLE_REASONS or not _consolidating():
+            return
+        task_ids, task_generations = _turn_task_descriptors(detail)
         target = bg_status.fold_target_for(
             task_ids=task_ids, task_generations=task_generations
         )
-        if (
-            ctx.notify
-            or target is None
-            or bg_status.is_batch_announced(target, task_ids=task_ids)
-            or ctx.reason not in FOLDABLE_REASONS
-            or not _consolidating()
-        ):
-            return
+        if target is not None:
+            if bg_status.is_batch_announced(target, task_ids=task_ids):
+                return
+        else:
+            announced_turns = [
+                t
+                for t in detail.get("announced_turns", [])
+                if isinstance(t, int) and not isinstance(t, bool)
+            ]
+            if not task_ids or bg_status.is_unpanelled_announced(
+                task_ids=task_ids,
+                task_generations=task_generations,
+                announced_turns=announced_turns,
+            ):
+                return
         ctx.notify = True
         logger.info(
             "live_turn.push_promoted",
             turn=ctx.turn,
             reason=ctx.reason,
-            already_announced=bool((ctx.detail or {}).get("already_announced")),
+            already_announced=bool(detail.get("already_announced")),
         )
 
     def _bg_close_reason() -> str | None:

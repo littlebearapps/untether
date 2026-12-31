@@ -7779,6 +7779,7 @@ def _revive_task(
     # retro-attributes the finish that woke it (#801).
     was_announced = task.task_id in state.announced_task_ids
     state.announced_task_ids.discard(task.task_id)
+    state.task_announced_turn.pop(task.task_id, None)
     state.turn_ended_at_request.pop(task.task_id, None)
     state.turn_bg_ended_tasks = [
         entry for entry in state.turn_bg_ended_tasks if entry[0] != task.task_id
