@@ -1654,3 +1654,137 @@ async def test_1950_unpanelled_announced_tracks_reported_generations_and_pushed_
         )
         is False
     )
+
+
+async def test_1950_folded_revival_on_active_panel_updates_generation_monotonically() -> (
+    None
+):
+    """#1950: when an active panel tracks A and B at gen 0, A completes a
+    revival (gen 1) between polls while B is still live, and the panel accepts
+    a folded report for A at gen 1, a delayed A@0 fold must not overwrite A@1
+    and finalisation must snapshot A@1 (while B stays at gen 0). Extra
+    unreferenced generation entries are ignored."""
+    transport = FakeTransport()
+    a1 = _agent("a1", "task A", started=0.0)
+    b1 = _agent("b1", "task B", started=0.0)
+    store = _Store([a1, b1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    assert manager.panel is not None and not manager.panel.finalised
+
+    # A finishes gen 0, revives and finishes gen 1 between polls while B stays live.
+    a1.status, a1.ended_at = "completed", 5.0
+    a1.revived_count = 1
+    a1.started_at, a1.ended_at = 6.0, 7.0
+
+    # Accepted fold for A@1 advances A's tracked generation (ignoring extra b1 key).
+    assert (
+        await manager.fold(
+            "A gen-1 ack.",
+            task_ids=["a1"],
+            task_generations={"a1": 1, "b1": 1},
+        )
+        is True
+    )
+    assert not manager.panel.finalised
+    assert manager.panel._tracked_generations == {"a1": 1, "b1": 0}
+
+    # Delayed A@0 fold must not regress A's tracked generation back to 0.
+    assert (
+        await manager.fold(
+            "Delayed A gen-0 ack.",
+            task_ids=["a1"],
+            task_generations={"a1": 0},
+        )
+        is True
+    )
+    assert manager.panel._tracked_generations == {"a1": 1, "b1": 0}
+
+    # B completes and the panel finalises owning A@1 and B@0.
+    b1.status, b1.ended_at = "completed", 10.0
+    await manager.poll_once()
+    assert manager.panel.finalised
+    assert (
+        manager.fold_target_for(task_ids=["a1"], task_generations={"a1": 1})
+        is manager.panel
+    )
+    assert manager.fold_target_for(task_ids=["a1"], task_generations={"a1": 0}) is None
+    assert (
+        manager.fold_target_for(task_ids=["b1"], task_generations={"b1": 0})
+        is manager.panel
+    )
+    assert manager.fold_target_for(task_ids=["b1"], task_generations={"b1": 1}) is None
+
+
+async def test_1950_folded_revival_immediate_finalisation_and_size_rejection_bounds() -> (
+    None
+):
+    """#1950: an accepted A@1 fold that triggers immediate internal
+    finalisation inside ``panel.fold`` updates tracked generation before
+    ``finalise()`` snapshots ownership; conversely, a size-rejected A@1 fold
+    leaves tracked generation (and any speculatively added ended task)
+    untouched so finalisation keeps A@0."""
+    # Immediate internal finalisation when B also ended before the A@1 fold.
+    transport_imm = FakeTransport()
+    a1 = _agent("a1", "task A", started=0.0)
+    b1 = _agent("b1", "task B", started=0.0)
+    store_imm = _Store([a1, b1])
+    mgr_imm = _manager(transport_imm, store_imm)
+    await mgr_imm.after_turn()
+    assert mgr_imm.panel is not None
+    a1.status, a1.ended_at = "completed", 5.0
+    a1.revived_count = 1
+    a1.started_at, a1.ended_at = 6.0, 7.0
+    b1.status, b1.ended_at = "completed", 8.0
+
+    assert (
+        await mgr_imm.fold(
+            "A gen-1 final ack.",
+            task_ids=["a1"],
+            task_generations={"a1": 1},
+        )
+        is True
+    )
+    assert mgr_imm.panel.finalised
+    assert (
+        mgr_imm.fold_target_for(task_ids=["a1"], task_generations={"a1": 1})
+        is mgr_imm.panel
+    )
+    assert mgr_imm.fold_target_for(task_ids=["a1"], task_generations={"a1": 0}) is None
+    assert (
+        mgr_imm.fold_target_for(task_ids=["b1"], task_generations={"b1": 0})
+        is mgr_imm.panel
+    )
+
+    # Size-rejected fold must not bump A's tracked generation or keep added ended C.
+    transport_rej = FakeTransport()
+    a2 = _agent("a2", "task A", started=0.0)
+    b2 = _agent("b2", "task B", started=0.0)
+    store_rej = _Store([a2, b2])
+    mgr_rej = _manager(transport_rej, store_rej)
+    await mgr_rej.after_turn()
+    assert mgr_rej.panel is not None
+    a2.status, a2.ended_at = "completed", 5.0
+    a2.revived_count = 1
+    a2.started_at, a2.ended_at = 6.0, 7.0
+    c2 = _agent("c2", "task C", started=6.0, status="completed", ended=7.0)
+    store_rej.tasks.append(c2)
+
+    assert (
+        await mgr_rej.fold(
+            "x" * 3500,
+            task_ids=["a2", "c2"],
+            task_generations={"a2": 1, "c2": 0},
+        )
+        is False
+    )
+    assert "c2" not in mgr_rej.panel.tasks
+    assert mgr_rej.panel._tracked_generations == {"a2": 0, "b2": 0}
+    b2.status, b2.ended_at = "completed", 10.0
+    await mgr_rej.poll_once()
+    assert mgr_rej.panel.finalised
+    assert (
+        mgr_rej.fold_target_for(task_ids=["a2"], task_generations={"a2": 0})
+        is mgr_rej.panel
+    )
+    assert mgr_rej.fold_target_for(task_ids=["a2"], task_generations={"a2": 1}) is None

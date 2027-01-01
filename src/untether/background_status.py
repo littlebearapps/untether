@@ -695,6 +695,7 @@ class BackgroundStatusPanel:
         already_announced: bool = False,
         turn: int | None = None,
         announced_turns: Iterable[int] = (),
+        task_generations: Mapping[str, int] | None = None,
     ) -> bool:
         """#785 part 2: record a short wake-turn answer on this message
         instead of a new pushed one. False (nothing changed) when it can't be
@@ -707,8 +708,9 @@ class BackgroundStatusPanel:
             dict(self._note_turns),
             set(self._interim_notes),
         )
+        ids = [str(t) for t in task_ids]
         ack = _one_line(_ack_plain(text))
-        target = next((tid for tid in task_ids if tid in self.tasks), None)
+        target = next((tid for tid in ids if tid in self.tasks), None)
         if target is not None and already_announced:
             self._claim_turn_notes(target, announced_turns)
         if ack:
@@ -727,6 +729,17 @@ class BackgroundStatusPanel:
             self.acks, self.notes, self._note_turns, self._interim_notes = saved
             return False
         self.folds += 1
+        if not self.finalised and task_generations:
+            # #1950: an active panel that accepts a folded report for a task
+            # revived between polls owns that reported generation at
+            # finalisation (monotonic — a delayed older generation never
+            # overwrites a newer one, and rejected folds never update it).
+            gens = _normalise_task_generations(task_generations)
+            for tid in ids:
+                if tid in self.tasks and tid in gens:
+                    prior = self._tracked_generations.get(tid)
+                    if prior is None or gens[tid] > prior:
+                        self._tracked_generations[tid] = gens[tid]
         if not self.finalised and not self.live():
             await self.finalise()
         else:
@@ -1230,6 +1243,7 @@ class BackgroundStatusManager:
             )
             if panel is None:
                 return False
+            added_tids: list[str] = []
             if not panel.finalised:
                 # Pick up tasks launched since the last poll first, or a fold
                 # could finalise a message while new work still runs.
@@ -1245,13 +1259,20 @@ class BackgroundStatusManager:
                         panel._tracked_generations[tid] = (
                             gens[tid] if tid in gens else _task_generation(by_id[tid])
                         )
-            return await panel.fold(
+                        added_tids.append(tid)
+            folded = await panel.fold(
                 text,
                 task_ids=ids,
                 already_announced=already_announced,
                 turn=turn,
                 announced_turns=list(announced_turns),
+                task_generations=gens,
             )
+            if not folded and added_tids:
+                for tid in added_tids:
+                    panel.tasks.pop(tid, None)
+                    panel._tracked_generations.pop(tid, None)
+            return folded
 
     async def session_died(self, task_ids: Iterable[str]) -> None:
         """#1001: the live session's process died without a close. The dying
