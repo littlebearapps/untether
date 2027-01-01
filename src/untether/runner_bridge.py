@@ -11426,7 +11426,10 @@ async def handle_message(
         ``unknown`` turn, including when opening a new panel failed so no
         matching fold target exists (``task_finished`` only, so unpanelled
         ``monitor_event`` ticks remain silent) — so it must never leave a
-        batch with content but no push."""
+        batch with content but no push. Conversely, a quiet ``task_finished``
+        repeat whose reported ``(task_id, generation)`` instances already
+        pushed stays silent even while another panel is active, so it neither
+        pushes twice nor consumes that panel's breakout."""
         detail = ctx.detail or {}
         if ctx.notify or ctx.reason not in FOLDABLE_REASONS or not _consolidating():
             return
@@ -11436,6 +11439,15 @@ async def handle_message(
         )
         if target is not None:
             if bg_status.is_batch_announced(target, task_ids=task_ids):
+                return
+            if (
+                ctx.reason == "task_finished"
+                and task_ids
+                and bg_status.is_unpanelled_announced(
+                    task_ids=task_ids,
+                    task_generations=task_generations,
+                )
+            ):
                 return
         else:
             if ctx.reason != "task_finished" or not task_ids:

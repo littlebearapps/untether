@@ -5079,3 +5079,159 @@ async def test_1950_unpanelled_monitor_tick_stays_silent(
     assert "Monitor — tick counter" in tick_msgs[0]["message"].text
     assert tick_msgs[0]["options"].notify is False
     assert not any(c["options"].notify for c in transport.send_calls)
+
+
+async def test_1950_pushed_task_long_repeat_while_new_panel_active_stays_silent_and_preserves_new_panel_push(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1950: task C finishes and pushes, then task D opens a new active panel
+    (``breakouts == 0``), and a long (>300 char) duplicate ``task_finished``
+    notification for already-pushed ``(c1, 0)`` cannot fold into Panel D. The
+    repeat must still be delivered silently (``notify=False``), must not
+    consume Panel D's breakout, and D's first meaningful report (even when
+    paired with a silently folded ``unknown`` turn so it starts
+    ``notify=False``) must push."""
+    managers = _capture_bg_manager_1950(monkeypatch)
+    transport = FakeTransport()
+
+    async def _assert_d_panel_zero_breakouts(_state: Any) -> None:
+        mgr = managers[-1]
+        assert mgr.panel is not None and not mgr.panel.finalised
+        assert "d1" in mgr.panel.tasks
+        assert mgr.panel.breakouts == 0
+
+    await _run_bg_1950(
+        [
+            # Turn 1: rapid task C finishes before Turn 1 closes.
+            _cl_init_1950(),
+            _cl_started_1950("c1", "toolu_c1", "task C", task_type="local_bash"),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("c1"),
+            _cl_result_1950("Started task C."),
+            # Turn 2: C breaks out and pushes (records (c1, 0) as pushed).
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("Task C finished cleanly."),
+                "origin": {"kind": "task-notification"},
+            },
+            # Turn 3 (followup): starts live task D -> opens active Panel D.
+            *_cl_followup_open_1950("cmd-3"),
+            _cl_started_1950("d1", "toolu_d1", "task D", task_type="local_agent"),
+            _cl_result_1950("Started task D."),
+            _assert_d_panel_zero_breakouts,
+            # Turn 4: duplicate notification for (c1, 0) with >300 char answer
+            # that cannot fold into active Panel D -> silent, no D breakout used.
+            _cl_notification_1950("c1", "toolu_c1"),
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("REPEAT: " + "duplicate task C details. " * 20),
+                "origin": {"kind": "task-notification"},
+            },
+            _assert_d_panel_zero_breakouts,
+            # Turn 5: short unknown while D is live folds silently into Panel D.
+            _cl_init_1950(),
+            _cl_result_1950("Still checking D."),
+            # D ends within pairing window -> paired with folded Turn 5.
+            _cl_updated_1950("d1"),
+            _cl_notification_1950("d1", "toolu_d1"),
+            # Turn 6: D's first meaningful report starts notify=False -> must push.
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("REPORT: " + "task D findings. " * 25),
+                "origin": {"kind": "task-notification"},
+            },
+        ],
+        transport=transport,
+    )
+
+    repeat_msgs = [
+        c
+        for c in transport.send_calls
+        if "duplicate task C details." in c["message"].text
+    ]
+    assert len(repeat_msgs) == 1
+    assert repeat_msgs[0]["options"].notify is False
+
+    pushed = [c for c in transport.send_calls if c["options"].notify]
+    assert len(pushed) == 2
+    assert "Background task finished — task C" in pushed[0]["message"].text
+    assert "Background task finished — task D" in pushed[1]["message"].text
+    assert managers[-1].panel is not None and managers[-1].panel.breakouts == 1
+    assert not any("background task done" in c["message"].text for c in pushed)
+
+
+async def test_1950_mixed_and_revived_quiet_task_finished_still_push_on_active_panel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1950: on an active panel with zero breakouts, the active-panel
+    deduplication guard only suppresses a quiet ``task_finished`` turn when
+    every reported ``(task_id, generation)`` has already pushed. A mixed turn
+    naming already-pushed ``(c1, 0)`` plus fresh paired ``(d1, 0)`` must still
+    promote and push, and a revived ``(c1, 1)`` paired with a folded turn on a
+    later active panel must likewise promote and push."""
+    managers = _capture_bg_manager_1950(monkeypatch)
+    transport = FakeTransport()
+
+    async def _assert_e_panel_zero_breakouts(_state: Any) -> None:
+        mgr = managers[-1]
+        assert mgr.panel is not None and not mgr.panel.finalised
+        assert "e1" in mgr.panel.tasks
+        assert mgr.panel.breakouts == 0
+
+    await _run_bg_1950(
+        [
+            # Turn 1/2: task C gen 0 pushes once.
+            _cl_init_1950(),
+            _cl_started_1950("c1", "toolu_c1", "task C", task_type="local_bash"),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("c1"),
+            _cl_result_1950("Started task C."),
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("Task C finished cleanly."),
+                "origin": {"kind": "task-notification"},
+            },
+            # Turn 3/4: task D opens active Panel D; short unknown folds silently;
+            # D ends within pairing window so both c1 and d1 are announced.
+            *_cl_followup_open_1950("cmd-3"),
+            _cl_started_1950("d1", "toolu_d1", "task D", task_type="local_agent"),
+            _cl_result_1950("Started task D."),
+            _cl_init_1950(),
+            _cl_result_1950("Still checking D."),
+            _cl_updated_1950("d1"),
+            _cl_notification_1950("c1", "toolu_c1"),
+            _cl_notification_1950("d1", "toolu_d1"),
+            # Turn 5: mixed quiet turn [(c1, 0), (d1, 0)] -> (d1, 0) is fresh, must push!
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("REPORT: " + "task D and task C summary. " * 25),
+                "origin": {"kind": "task-notification"},
+            },
+            # Turn 6/7: Panel D finalised; new active Panel E starts with e1 and
+            # revived c1 (gen 1); short unknown folds; c1@1 pairs with Turn 7.
+            *_cl_followup_open_1950("cmd-6"),
+            _cl_started_1950("e1", "toolu_e1", "task E", task_type="local_agent"),
+            _cl_started_1950("c1", "toolu_c2", "task C", task_type="local_bash"),
+            _cl_result_1950("Started task E and resumed task C."),
+            _assert_e_panel_zero_breakouts,
+            _cl_init_1950(),
+            _cl_result_1950("Checking C recheck and E."),
+            _cl_updated_1950("c1"),
+            _cl_notification_1950("c1", "toolu_c2"),
+            # Turn 8: quiet turn for revived (c1, 1) on active Panel E -> must push!
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("REPORT: " + "revived task C findings. " * 25),
+                "origin": {"kind": "task-notification"},
+            },
+        ],
+        transport=transport,
+    )
+
+    pushed = [c for c in transport.send_calls if c["options"].notify]
+    assert len(pushed) == 3
+    assert "Background task finished — task C" in pushed[0]["message"].text
+    assert "(continued)" not in pushed[0]["message"].text
+    assert "2 background tasks finished — task C · task D" in pushed[1]["message"].text
+    assert "Background task finished — task C (continued)" in pushed[2]["message"].text
+    assert managers[-1].panel is not None and managers[-1].panel.breakouts == 1
