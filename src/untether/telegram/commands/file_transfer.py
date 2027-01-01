@@ -811,7 +811,14 @@ async def _handle_file_get(
         message_thread_id=msg.thread_id,
     )
     if sent is None:
-        await reply(text="failed to send file.")
+        # #1969: say why, when Telegram (or the network) gave a reason.
+        pop = getattr(cfg.bot, "pop_document_error", None)
+        reason = pop(msg.chat_id) if callable(pop) else None
+        await reply(
+            text=f"failed to send file: {neutralise_controls(reason)}"
+            if reason
+            else "failed to send file."
+        )
         return
     logger.info(
         "file_transfer.sent",
