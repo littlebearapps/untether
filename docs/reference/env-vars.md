@@ -177,7 +177,7 @@ env_vars = ["BWS_ACCESS_TOKEN"]   # forward by name; don't paste the secret into
 !!! note "Untether's environment is not your shell's"
     The variable has to be in **Untether's** process environment, not just your interactive shell. Under systemd that means the unit's `EnvironmentFile=` — `contrib/untether.service` reads `%h/.untether/.env` — not `~/.bashrc` or a direnv `.envrc`. After adding a variable there, restart the service. OpenCode's `"environment": {"X": "{env:X}"}` substitutes an **empty string** when `X` is unset, so the variable arrives set-but-empty rather than missing.
 
-See the [Codex MCP docs](https://developers.openai.com/codex/mcp) and [OpenCode MCP servers](https://opencode.ai/docs/mcp-servers/) for the full config schema.
+See the [Codex MCP docs](https://learn.chatgpt.com/docs/extend/mcp) and [OpenCode MCP servers](https://opencode.ai/docs/mcp-servers/) for the full config schema.
 
 ## MCP wrapper scripts under `set -u` { #mcp-wrapper-set-u }
 

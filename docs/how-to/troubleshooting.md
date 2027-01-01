@@ -386,7 +386,7 @@ Since codex-cli 0.169.0, Codex loads a project's `.codex/` folder (project confi
 trust_level = "trusted"
 ```
 
-or by running `codex` in that folder once and accepting its "Trust this folder?" prompt. Codex keys trust on the project root (the nearest `.git`), not the subfolder. Untether never trusts a project for you: it doesn't pass `--trust`, and refuses it in `[engines.codex] extra_args` ([#1040](https://github.com/littlebearapps/untether/issues/1040)). See the official [project config](https://developers.openai.com/codex/config-advanced) and [`projects.<path>.trust_level`](https://developers.openai.com/codex/config-reference) docs.
+or by running `codex` in that folder once and accepting its "Trust this folder?" prompt. Codex keys trust on the project root (the nearest `.git`), not the subfolder. Untether never trusts a project for you: it doesn't pass `--trust`, and refuses it in `[engines.codex] extra_args` ([#1040](https://github.com/littlebearapps/untether/issues/1040)). See the official [project config](https://learn.chatgpt.com/docs/config-file/config-advanced) and [`projects.<path>.trust_level`](https://learn.chatgpt.com/docs/config-file/config-reference) docs.
 
 ### Codex: "… mode needs the app-server transport"
 
@@ -519,7 +519,7 @@ The error message is classified inline ([#438](https://github.com/littlebearapps
   claude_stream_idle_timeout_ms = 600000   # 10 min (default 300000 / 5 min; max 1800000 / 30 min)
   ```
   Shell-set `CLAUDE_STREAM_IDLE_TIMEOUT_MS` still wins.
-* **Type-B (cold-start zero-byte stall)** — `num_turns ≤ 1 && duration_api_ms == 0`. The connection opened and went silent before Anthropic produced any tokens. This is an upstream API outage, **not** a watchdog miscalibration — raising the timeout will not help. Wait it out, retry, or check the [Anthropic status page](https://status.anthropic.com).
+* **Type-B (cold-start zero-byte stall)** — `num_turns ≤ 1 && duration_api_ms == 0`. The connection opened and went silent before Anthropic produced any tokens. This is an upstream API outage, **not** a watchdog miscalibration — raising the timeout will not help. Wait it out, retry, or check the [Anthropic status page](https://status.claude.com/).
 
 **Auto-retry (opt-in, since v0.35.4):** a Type-A stall can now auto-resume the session instead of surfacing a terminal error ([#572](https://github.com/littlebearapps/untether/issues/572)). It's off by default:
 

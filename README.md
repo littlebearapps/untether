@@ -25,7 +25,7 @@
 
 ---
 
-Your AI coding agents need a terminal, but you don't need to sit at one. Untether runs on your machine (or server) and connects [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), [OpenCode](https://opencode.ai), [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) and [Antigravity CLI](https://antigravity.google) to a Telegram bot. Send a task from your phone, watch the agent work in real time, tap a button when it needs permission, and read the result when it's done — no desk, no SSH, no screen sharing. The agent keeps running if you close Telegram or lose signal.
+Your AI coding agents need a terminal, but you don't need to sit at one. Untether runs on your machine (or server) and connects [Claude Code](https://code.claude.com/docs/en/overview), [Codex](https://github.com/openai/codex), [OpenCode](https://opencode.ai), [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) and [Antigravity CLI](https://antigravity.google) to a Telegram bot. Send a task from your phone, watch the agent work in real time, tap a button when it needs permission, and read the result when it's done — no desk, no SSH, no screen sharing. The agent keeps running if you close Telegram or lose signal.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/littlebearapps/untether/master/docs/assets/screenshots/hero-collage.jpg" alt="Send tasks by voice, approve plans remotely, and get reports back from background agents and CI" width="100%" />
@@ -76,7 +76,7 @@ Every command is listed in the [commands reference](https://littlebearapps.com/h
 
 | Engine | Install | Good at |
 |--------|---------|---------|
-| [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | `npm i -g @anthropic-ai/claude-code` | Complex refactors, architecture, long context — and the fullest set of interactive features |
+| [Claude Code](https://code.claude.com/docs/en/overview) | `npm i -g @anthropic-ai/claude-code` | Complex refactors, architecture, long context — and the fullest set of interactive features |
 | [Codex](https://github.com/openai/codex) | `npm i -g @openai/codex` | Fast edits, shell commands, quick fixes; approval cards, plan mode and live sessions on the opt-in app-server transport³ |
 | [OpenCode](https://opencode.ai) | `npm i -g opencode-ai@1` | 75+ providers via Models.dev, local models (**1.x only** — 2.x is refused before it starts) |
 | [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) | `npm i -g @earendil-works/pi-coding-agent` | Multi-provider auth, conversational |
