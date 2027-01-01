@@ -724,3 +724,14 @@ async def test_a_cut_short_delivery_still_marks_a_plan_with_a_part_missing(
             notify=True,
         )
     assert marked == ["card"]
+
+
+async def test_1962_a_card_refused_as_it_was_sent_is_kept_as_refused() -> None:
+    bot = _ScriptedBot(["ok", "resend"])
+    transport = TelegramTransport(bot)
+    final = _final("the plan", "Approve?")
+    refused = RenderedMessage(text="Not carried out")
+    final.extra["followups"][0].extra["at_send"] = lambda: refused
+    await _send_final(transport, final)
+    await transport.pending_finals.redeliver(bot)
+    assert _texts(bot) == ["the plan", "Not carried out"]

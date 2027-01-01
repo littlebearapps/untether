@@ -167,6 +167,9 @@ mode: read-only, asking before anything more, and the plan is the answer. A plan
 - **💬 Keep planning** (or any reply) plans again. A newer plan replaces the older card. From the moment you send a
   message the older card can't be approved, unless that message never runs ([#1822](https://github.com/littlebearapps/untether/issues/1822)).
 
+After a switch to Safe or Ask before writes, Approve on an open card is refused and nothing is carried out
+([#1962](https://github.com/littlebearapps/untether/issues/1962)).
+
 `/planmode plan-auto` approves the plan for you and starts on it straight away, unless the chat is in a stricter mode by
 then ([#1874](https://github.com/littlebearapps/untether/issues/1874)). `/planmode off` leaves Plan mode; the
 next message switches the thread back to Codex's default mode. On exec, `/planmode on` says plan mode needs the

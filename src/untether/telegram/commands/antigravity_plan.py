@@ -39,7 +39,7 @@ from ...runners.run_options import held_mode
 from ...scheduler import ThreadJob
 from ...transport import MessageRef, RenderedMessage, SendOptions, Transport
 from ...utils import antigravity_plan
-from .. import arrival_order
+from .. import arrival_order, settings_barrier
 from ..approval_originator import note_message_sender
 from .ask_question import _ALREADY_ANSWERED_TOAST
 
@@ -52,6 +52,7 @@ _EARLY_TOASTS = {
     antigravity_plan.ANSWER: "Sending your answer…",
 }
 _EXPIRED_TOAST = "This plan has expired"
+_SETTINGS_FIRST_TOAST = "Your settings change comes first…"  # #1962
 _SUPERSEDED_TOAST = "A newer plan replaced this one"
 _CLOSED_TOAST = "This plan is no longer current"
 # #1299, #1822: a newer message comes first (arrived, queued, or being planned).
@@ -182,6 +183,20 @@ def _answer_context(
     return replace(context, permission_mode=None)
 
 
+async def _refused_by_mode(plan: antigravity_plan.PendingPlan) -> str | None:
+    """#1962: why this Approve carries nothing out, if the chat was in a stricter
+    mode when it was tapped. A change sent before the tap is waited for. The run
+    itself doesn't ask again: a switch after the tap doesn't take it back."""
+    if plan.engine != "codex":
+        return None
+    chat_id, tap = plan.channel_id or 0, arrival_mode.TAP.get()
+    sent_before = arrival_mode.awaited(chat_id, tap)
+    if not await settings_barrier.mode_settled(chat_id, sent_before):
+        return antigravity_plan.MODE_NOT_SETTLED
+    mode = antigravity_plan.stricter_mode(plan, tap)
+    return antigravity_plan.STRICTER_MODE.format(mode) if mode is not None else None
+
+
 class AntigravityPlanCommand:
     """Callback backend for the Antigravity plan card."""
 
@@ -221,6 +236,14 @@ class AntigravityPlanCommand:
                     plan,
                 )
             reason, plan = antigravity_plan.claim(request_id, channel_id, claim_owner)
+            if reason == "ok" and plan is not None and action == "approve":
+                if plan.engine == "codex" and settings_barrier.mode_changing(
+                    plan.channel_id or 0
+                ):
+                    return _SETTINGS_FIRST_TOAST
+                mode = antigravity_plan.stricter_mode(plan, arrival_mode.TAP.get())
+                if mode is not None:  # #1962: ``handle`` refuses it
+                    return antigravity_plan.STRICTER_TOAST.format(mode)
         except Exception:  # noqa: BLE001 — a toast must never take out the tap
             logger.debug("antigravity.plan.early_toast_failed", exc_info=True)
             return _EARLY_TOASTS[_toast_key(action)]
@@ -322,6 +345,18 @@ class AntigravityPlanCommand:
                         else _MOVED_ON_TEXT
                     )
                     return CommandResult(text=text, notify=True)
+            elif (refused := await _refused_by_mode(plan)) is not None:
+                logger.info(
+                    "antigravity.plan.tap_refused",
+                    request_id=request_id,
+                    action=action,
+                    reason="stricter_mode",
+                    channel_id=channel_id,
+                )
+                text = antigravity_plan.refuse(plan, refused)
+                if await self._edit_text(ctx, card_ref, text):
+                    return None  # #1074: the card says it
+                return CommandResult(text=refused, notify=True)
             antigravity_plan.resolve(request_id, decision)
             # #388: the run replies to the card, a bot message: it's the tapper's.
             note_message_sender(
@@ -467,13 +502,19 @@ async def hold_for_message(transport: Transport, request_id: str) -> None:
     ref = review_card_ref(request_id)
     if ref is None or plan.extra.get("cut"):  # no Approve under part of a plan
         return
-    text = antigravity_plan.plan_card_text(plan)
-    keyboard = antigravity_plan.keyboard(request_id, engine=plan.engine)
+    text = antigravity_plan.refuse_if_stricter(request_id)
+    keyboard = []
+    if text is None:
+        text = (
+            f"{antigravity_plan.plan_card_text(plan)}\n\n"
+            f"{antigravity_plan.NEWER_MESSAGE_FIRST}"
+        )
+        keyboard = antigravity_plan.keyboard(request_id, engine=plan.engine)
     with contextlib.suppress(Exception):  # the message runs either way
         await transport.edit(
             ref=ref,
             message=RenderedMessage(
-                text=f"{text}\n\n{antigravity_plan.NEWER_MESSAGE_FIRST}",
+                text=text,
                 extra={"entities": [], "reply_markup": {"inline_keyboard": keyboard}},
             ),
             wait=False,

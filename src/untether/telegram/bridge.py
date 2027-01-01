@@ -454,6 +454,12 @@ class TelegramTransport:
         hook = chunk.extra.get("on_incomplete")
         return hook() if callable(hook) else chunk
 
+    @staticmethod
+    def _as_it_goes_out(chunk: RenderedMessage) -> RenderedMessage:
+        """#1962: what *chunk* says by now; kept like that if its send fails."""
+        hook = chunk.extra.get("at_send")
+        return (hook() if callable(hook) else None) or chunk
+
     async def _send_followups(
         self,
         *,
@@ -470,7 +476,9 @@ class TelegramTransport:
             "notify": notify,
         }
         lost = False
+        followups = list(followups)
         for index, followup in enumerate(followups):
+            followup = followups[index] = self._as_it_goes_out(followup)
             if lost:
                 followup = self._if_incomplete(followup)
             # #1207: a failed chunk keeps itself and the rest (sent in order
@@ -565,6 +573,7 @@ class TelegramTransport:
         )
         with anyio.CancelScope(shield=True):
             for index, followup in enumerate(followups):
+                followup = self._as_it_goes_out(followup)
                 keep = self._final_keeper(
                     chat_id=chat_id,
                     chunks=lambda f=followup: [f],

@@ -159,4 +159,8 @@ issue chains or open security gaps — working notes go in the tracking issue or
 - Python 3.12+, anyio (async), msgspec (JSONL), structlog (logging), ruff, pytest + coverage
 - Runner backends registered via entry points in `pyproject.toml`
 - Australian English in user-facing text; conventional commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`)
+- **Whoever makes a git worktree removes it once it's no longer needed**, their agents' ones too. Check at the end of
+  each round, green or not. From the main checkout: `python3 scripts/remove_worktree.py <path>`. It keeps the branch and
+  refuses if anything would be lost.
+  Never run `git worktree remove` by hand: it silently deletes gitignored files, such as notes in `docs/plans/`.
 - Every new feature bullet → `docs/reference/feature-catalog.md`; every new/changed test file → `docs/reference/test-catalog.md`
