@@ -16,6 +16,7 @@ import anyio
 import pytest
 
 import untether.telegram.loop as telegram_loop
+from tests.telegram_fakes import FakeBot
 from tests.test_claude_control import _decode_event, _make_state_with_session
 from tests.test_codex_app_server_runner import THREAD
 from tests.test_new_drops_queue import (
@@ -65,6 +66,7 @@ from untether.utils.paths import (
 pytestmark = pytest.mark.anyio
 
 APPROVE = PROMPTS["codex"]
+LABELS = {"safe": "Safe", "ask-writes": "Ask before writes"}
 
 
 @pytest.fixture(autouse=True)
@@ -193,11 +195,24 @@ def _labels(card: dict[str, Any]) -> list[str]:
     return [b["text"] for row in card["buttons"] for b in row]
 
 
-@pytest.mark.parametrize("mode", ["plan", "ask-writes", "safe"])
-async def test_a_stricter_mode_while_codex_plans(codex: Any, mode: str) -> None:
+@pytest.mark.parametrize(
+    ("was", "mode"),
+    [
+        ("plan-auto", "plan"),
+        ("plan-auto", "ask-writes"),
+        ("plan-auto", "safe"),
+        ("plan", "ask-writes"),  # #1962: a plan that waits for a tap, too
+        ("plan", "safe"),
+        ("plan", "something-new"),  # runs as Safe
+    ],
+)
+async def test_a_stricter_mode_while_codex_plans(
+    codex: Any, was: str, mode: str
+) -> None:
     """The report: kiwi and lime were written after the switch."""
 
     async def script() -> AsyncIterator[Any]:
+        await codex.set_mode(was)
         yield _msg("plan it", 11)
         await _wait_for(lambda: codex.runner.ran)
         await codex.set_mode(mode)
@@ -205,12 +220,12 @@ async def test_a_stricter_mode_while_codex_plans(codex: Any, mode: str) -> None:
         await _wait_for(lambda: codex.runner.card)
 
     transport = await codex.drive(script)
-    assert codex.runner.ran == [("plan it", "plan-auto")]  # nothing carried out
+    assert codex.runner.ran == [("plan it", was)]  # nothing carried out
     card = codex.runner.card
     assert card["text"] in _posted_after_finals(transport)
-    if mode == "safe":
+    if mode != "plan":
         assert _labels(card) == []
-        assert "Not carried out" in card["text"] and "Safe" in card["text"]
+        assert plan_mod.STRICTER_MODE.format(LABELS.get(mode, mode)) in card["text"]
         assert not plan_mod.approval_stands(card["id"])
     else:
         assert _labels(card) == ["✅ Approve Plan", "❌ Deny", "💬 Keep planning"]
@@ -273,6 +288,414 @@ async def test_a_switch_before_the_queued_run_starts(
     assert "nothing was changed" in said and "Send a message to go on" in said
     # The plan stays in the chat; its card no longer claims to be carried out.
     assert not plan_mod.approval_stands(codex.runner.card["id"])
+
+
+# --- a plan that a person approves (#1962) ----------------------------------------
+
+
+@pytest.fixture
+def bot(monkeypatch: pytest.MonkeyPatch) -> FakeBot:
+    bot = FakeBot()
+    monkeypatch.setattr("tests.test_plan_card_order.FakeBot", lambda: bot)
+    return bot
+
+
+async def _open_card(codex: Any) -> Any:
+    """The card of a finished plan that waits for a tap."""
+    await _wait_for(lambda: codex.runner.card)
+    await anyio.sleep(0.05)
+    plan = plan_mod.peek(codex.runner.card["id"], CHAT)
+    assert plan is not None and plan.status == "pending"
+    note_review_card_ref(plan.request_id, MessageRef(CHAT, 900))
+    return plan
+
+
+def _card_edits(transport: Any) -> list[tuple[str, Any]]:
+    return [
+        (call["message"].text, call["message"].extra.get("reply_markup"))
+        for call in transport.edit_calls
+        if call["ref"].message_id == 900
+    ]
+
+
+@pytest.mark.parametrize("mode", ["safe", "ask-writes", "something-new"])
+@pytest.mark.parametrize("was", ["plan", "plan-auto"])
+async def test_1962_approve_after_a_stricter_mode(
+    codex: Any, bot: FakeBot, was: str, mode: str
+) -> None:
+    """The report: approved after the switch, and its file written, 7 of 7."""
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode(was)
+        yield _msg("plan it", 11)
+        await _wait_for(lambda: codex.runner.ran)
+        await codex.set_mode("plan")
+        codex.runner.turn.set()
+        plan = await _open_card(codex)
+        await codex.set_mode(mode)
+        yield _tap(plan)
+        await _wait_for(lambda: bot.callback_calls)
+        yield _tap(plan, n=2)
+
+    transport = await codex.drive(script)
+    assert codex.runner.ran == [("plan it", was)]
+    label = LABELS.get(mode, mode)
+    # Every edit of the card gives the reason, and none has a button.
+    edits = _card_edits(transport)
+    assert edits
+    for text, markup in edits:
+        assert text.endswith(plan_mod.STRICTER_MODE.format(label))
+        assert markup == {"inline_keyboard": []}
+    assert bot.callback_calls[0]["text"] == plan_mod.STRICTER_TOAST.format(label)
+    assert plan_mod._APPROVED == {}
+
+
+@pytest.mark.parametrize("mode", ["plan", "plan-auto", "ask", "review", "auto", None])
+async def test_1962_approve_after_any_other_mode(
+    codex: Any, bot: FakeBot, mode: str | None
+) -> None:
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("plan")
+        yield _msg("plan it", 11)
+        codex.runner.turn.set()
+        plan = await _open_card(codex)
+        await codex.set_mode(mode)
+        yield _tap(plan)
+        yield _tap(plan, n=2)
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+
+    transport = await codex.drive(script)
+    assert codex.runner.ran == [("plan it", "plan"), (APPROVE, "ask")]  # once
+    assert "Codex is carrying it out (Ask me)" in _card_edits(transport)[0][0]
+    assert bot.callback_calls[0]["text"] == "Approved"
+
+
+@pytest.mark.parametrize("ends", ["saved", "refused", "stuck"])
+@pytest.mark.parametrize("how", ["typed", "tapped"])
+async def test_1962_approve_while_the_switch_is_being_saved(
+    codex: Any, bot: FakeBot, monkeypatch: pytest.MonkeyPatch, how: str, ends: str
+) -> None:
+    """The tap waits for it. One that fails leaves the plan as it was; one that
+    is stuck counts as stricter."""
+    if ends == "stuck":
+        monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("plan")
+        yield _msg("plan it", 11)
+        codex.runner.turn.set()
+        plan = await _open_card(codex)
+        switch = _SlowSwitch(monkeypatch, fails=ends == "refused")
+        yield (
+            _config_tap("config:pm:safe")
+            if how == "tapped"
+            else _msg("/config pm:safe", 13)
+        )
+        await switch.arrived.wait()
+        yield _tap(plan)
+        await anyio.sleep(0.2)
+        assert len(codex.runner.ran) == 1
+        switch.release.set()
+        await _wait_for(lambda: not settings_barrier.mode_changing(CHAT))
+
+    transport = await codex.drive(script)
+    assert codex.runner.ran[1:] == ([(APPROVE, "ask")] if ends == "refused" else [])
+    said = {
+        "saved": plan_mod.STRICTER_MODE.format("Safe"),
+        "stuck": plan_mod.MODE_NOT_SETTLED,
+        "refused": "Codex is carrying it out (Ask me).",
+    }[ends]
+    assert _card_edits(transport)[0][0].endswith(said)
+    assert "Your settings change comes first…" in [
+        call["text"] for call in bot.callback_calls
+    ]
+
+
+async def test_1962_a_switch_after_the_tap(
+    codex: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nathan, 30 December: approved by hand and carried out without a further
+    tap is unchanged, also when the chat is made stricter before the engine
+    starts. Neither the check at the start (#1915) nor the approval's stops it."""
+    checked: list[bool] = []
+    real = _Codex.run
+
+    async def run(self: Any, prompt: str, resume: Any) -> AsyncIterator[Any]:
+        if prompt.endswith(APPROVE):
+            await codex.set_mode("safe")
+            await arrival_mode.check_start("codex")
+            checked.append(plan_mod.carry_out(self.card["id"]))
+        async for event in real(self, prompt, resume):
+            yield event
+
+    monkeypatch.setattr(_Codex, "run", run)
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("plan")
+        yield _msg("plan it", 11)
+        codex.runner.turn.set()
+        yield _tap(await _open_card(codex))
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+
+    await codex.drive(script)
+    assert checked == [True]
+    assert codex.runner.ran[1:] == [(APPROVE, "ask")]
+
+
+@pytest.mark.parametrize("then", ["ask", "fa"])
+@pytest.mark.parametrize("safe", ["saved", "being saved"])
+async def test_1962_a_looser_mode_right_after_the_tap(
+    codex: Any, bot: FakeBot, monkeypatch: pytest.MonkeyPatch, safe: str, then: str
+) -> None:
+    """Updates count in the order they arrive, also from one poll."""
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("plan")
+        yield _msg("plan it", 11)
+        codex.runner.turn.set()
+        plan = await _open_card(codex)
+        if safe == "saved":
+            await codex.set_mode("safe")
+            switch = None
+        else:
+            switch = _SlowSwitch(monkeypatch)
+            yield _config_tap("config:pm:safe")
+            await switch.arrived.wait()
+        yield _tap(plan)
+        yield replace(_config_tap(f"config:pm:{then}"), callback_query_id="cq-2")
+        if switch is not None:
+            await anyio.sleep(0.05)
+            switch.release.set()
+        await _wait_for(lambda: not settings_barrier.mode_changing(CHAT))
+
+    transport = await codex.drive(script)
+    assert codex.runner.ran == [("plan it", "plan")]
+    said = plan_mod.STRICTER_MODE.format("Safe")
+    assert _card_edits(transport)[0][0].endswith(said)
+
+
+async def test_1962_safe_right_after_the_tap(codex: Any, bot: FakeBot) -> None:
+    """From the same poll: the tap came first, so the plan is carried out."""
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("plan")
+        yield _msg("plan it", 11)
+        codex.runner.turn.set()
+        plan = await _open_card(codex)
+        yield _tap(plan)
+        yield _config_tap("config:pm:safe")
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+
+    await codex.drive(script)
+    assert codex.runner.ran[1:] == [(APPROVE, "ask")]
+
+
+async def test_1962_a_switch_that_hangs_after_the_tap(
+    codex: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tap waits only for what was sent before it."""
+    monkeypatch.setattr(settings_barrier, "WAIT_S", 0.1)
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("plan")
+        yield _msg("plan it", 11)
+        codex.runner.turn.set()
+        plan = await _open_card(codex)
+        switch = _SlowSwitch(monkeypatch)
+        yield _tap(plan)
+        yield _config_tap("config:pm:safe")
+        await switch.arrived.wait()
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+        switch.release.set()
+
+    await codex.drive(script)
+    assert codex.runner.ran[1:] == [(APPROVE, "ask")]
+
+
+@pytest.mark.parametrize("read", [True, False])
+async def test_1962_plan_auto_with_settings_that_cannot_be_read(
+    tmp_path: Path, codex: Any, read: bool
+) -> None:
+    """Approved by itself, then the file can't be read as its run starts."""
+    checked: list[bool] = []
+
+    async def script() -> AsyncIterator[Any]:
+        yield _msg("plan it", 11)
+        codex.runner.turn.set()
+        await _wait_for(lambda: codex.runner.card)
+        await _wait_for(lambda: len(codex.runner.ran) == 2)
+        plan = _approved(auto=True)
+        shared_prefs_store(tmp_path / "untether.toml")._loaded = read
+        token = set_run_channel_id(CHAT)
+        checked.append(plan_mod.carry_out(plan.request_id))
+        reset_run_channel_id(token)
+
+    await codex.drive(script)
+    assert checked == [read]
+
+
+@pytest.mark.parametrize(("before", "after"), [("safe", "ask"), ("ask", "safe")])
+async def test_1962_a_switch_while_telegram_takes_the_toast(
+    codex: Any, bot: FakeBot, before: str, after: str
+) -> None:
+    """The mode at the tap counts, as the toast says it."""
+    answer = bot.answer_callback_query
+
+    async def slow(*args: Any, **kwargs: Any) -> Any:
+        await codex.set_mode(after)
+        return await answer(*args, **kwargs)
+
+    bot.answer_callback_query = slow  # type: ignore[method-assign]
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("plan")
+        yield _msg("plan it", 11)
+        codex.runner.turn.set()
+        plan = await _open_card(codex)
+        await codex.set_mode(before)
+        yield _tap(plan)
+        await _wait_for(lambda: bot.callback_calls)
+
+    transport = await codex.drive(script)
+    approved = before == "ask"
+    assert codex.runner.ran[1:] == ([(APPROVE, "ask")] if approved else [])
+    said = bot.callback_calls[0]["text"]
+    assert said == ("Approved" if approved else plan_mod.STRICTER_TOAST.format("Safe"))
+    assert ("Not carried out" in _card_edits(transport)[0][0]) is not approved
+
+
+@pytest.mark.parametrize("mode", ["plan", "workspace", "ask", "full", None])
+async def test_1962_antigravitys_plans_keep_what_their_card_promises(
+    tmp_path: Path, mode: str | None
+) -> None:
+    plan = _card("antigravity")
+
+    async def script(runner: Any, _transport: Any) -> AsyncIterator[Any]:
+        await shared_prefs_store(tmp_path / "untether.toml").set_engine_override(
+            CHAT, "antigravity", EngineOverrides(permission_mode=mode), sets_mode=True
+        )
+        yield _tap(plan)
+        await _wait_for(lambda: runner.ran)
+
+    runner, transport = await _drive(tmp_path, "antigravity", script)
+    assert (runner.ran, runner.modes) == ([PROMPTS["antigravity"]], ["workspace"])
+    assert "carrying it out (Workspace)" in _card_edits(transport)[0][0]
+
+
+async def test_1962_a_card_that_arrives_after_the_switch() -> None:
+    """It waits behind the plan's own messages, then for Telegram."""
+    from untether.runner_bridge import _append_review_card
+    from untether.telegram.bridge import TelegramTransport
+    from untether.transport import RenderedMessage
+
+    now: list[str | None] = [None]
+    arrival_mode.install_plan_auto_check(None, than_plan=lambda *_: now[0])
+    for switch in ("behind the plan", "on its way", "never"):
+        now[0] = None
+        plan = _card("codex")
+        card = {
+            "id": plan.request_id,
+            "text": plan_mod.plan_card_text(plan),
+            "buttons": plan_mod.keyboard(plan.request_id, engine="codex"),
+        }
+        bot = FakeBot()
+        send = bot.send_message
+
+        async def send_message(*args: Any, _switch: str = switch, **kw: Any) -> Any:
+            last = kw["text"] == "the plan" if "behind" in _switch else True
+            if last and _switch != "never":
+                now[0] = "Safe"
+            return await send(*args, **kw)  # noqa: B023
+
+        bot.send_message = send_message  # type: ignore[method-assign]
+        transport = TelegramTransport(bot)
+        final = _append_review_card(
+            RenderedMessage(text="the plan"), {REVIEW_CARD_KEY: card}, transport
+        )
+        if switch == "on its way":  # only once the card itself is being sent
+            (card_part,) = final.extra["followups"]
+            await transport._send_followups(
+                chat_id=CHAT,
+                followups=[card_part],
+                reply_to_message_id=None,
+                message_thread_id=None,
+                notify=True,
+            )
+        else:
+            await transport.send(channel_id=CHAT, message=final)
+        shown = [*bot.send_calls, *bot.edit_calls][-1]
+        buttons = str(shown["reply_markup"])
+        assert ("agy_plan:approve" in buttons) is (switch == "never"), switch
+        assert ("Not carried out" in shown["text"]) is (switch != "never"), switch
+        assert (plan.status == "pending") is (switch == "never")
+
+
+async def test_1962_an_approval_taken_back_in_a_stricter_mode() -> None:
+    """A plan that approved itself, then a newer message (#1925): its card gets
+    its buttons back, but not in a chat that is stricter by now."""
+    from tests.telegram_fakes import FakeTransport
+    from untether.telegram.commands.antigravity_plan import hold_for_message
+
+    for mode in (None, "Safe"):
+        plan = _approved(auto=True)
+        note_review_card_ref(plan.request_id, MessageRef(CHAT, 900))
+        arrival_mode.install_plan_auto_check(None, than_plan=lambda *_, m=mode: m)
+        transport = FakeTransport()
+        await hold_for_message(transport, plan.request_id)
+        ((text, markup),) = _card_edits(transport)
+        assert ("agy_plan:approve" in str(markup)) is (mode is None)
+        assert (plan_mod.NEWER_MESSAGE_FIRST in text) is (mode is None)
+        assert ("Not carried out" in text) is (mode is not None)
+
+
+@pytest.mark.parametrize("mode", ["safe", None])
+async def test_1962_a_card_in_a_topic(
+    tmp_path: Path, codex: Any, monkeypatch: pytest.MonkeyPatch, mode: str | None
+) -> None:
+    """The card's own topic counts, also for a tap that doesn't name it."""
+    topics = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    monkeypatch.setattr(telegram_loop, "TopicStateStore", lambda _path: topics)
+    plan = _card("codex")
+    plan.thread_id = 7
+
+    async def script() -> AsyncIterator[Any]:
+        await codex.set_mode("plan")
+        await topics.set_engine_override(
+            CHAT, 7, "codex", EngineOverrides(permission_mode=mode) if mode else None
+        )
+        yield _tap(plan)
+        await _wait_for(lambda: codex.runner.ran or plan.status == "outdated")
+
+    await codex.drive(script, topics=TelegramTopicsSettings(enabled=True, scope="main"))
+    assert codex.runner.ran == ([] if mode else [(APPROVE, "ask")])
+
+
+async def test_1962_the_topics_mode_and_unread_settings(
+    tmp_path: Path, codex: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    topics = TopicStateStore(resolve_state_path(tmp_path / "untether.toml"))
+    await topics.set_engine_override(
+        CHAT, 7, "codex", EngineOverrides(permission_mode="safe")
+    )
+    monkeypatch.setattr(telegram_loop, "TopicStateStore", lambda _path: topics)
+    seen: list[str | None] = []
+
+    async def script() -> AsyncIterator[Any]:
+        def check(thread_id: int | None) -> str | None:
+            return arrival_mode.stricter_than_plan(CHAT, thread_id, "codex", "ask")
+
+        await codex.set_mode("plan")
+        seen.extend([check(7), check(8), check(None)])
+        topics._loaded = False  # its file couldn't be read
+        seen.extend([check(8), check(None)])
+        shared_prefs_store(tmp_path / "untether.toml")._loaded = False
+        seen.append(check(None))
+        return
+        yield
+
+    await codex.drive(script, topics=TelegramTopicsSettings(enabled=True, scope="main"))
+    unread = "a mode Untether can't read right now"
+    assert seen == ["Safe", None, None, unread, None, unread]
 
 
 class _SlowSwitch:

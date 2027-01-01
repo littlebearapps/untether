@@ -11,6 +11,13 @@ from __future__ import annotations
 def unattended_deny_message(trigger: str, tool: str, reason: str) -> str:
     kind = "webhook" if trigger.startswith("webhook:") else "scheduled"
     head = f"Untether: this is an unattended {kind} run ({trigger}) — "
+    if tool == "ExitPlanMode" and reason == "plan_changed":  # #1961
+        return (
+            head + "the plan file no longer holds the plan you wrote: something else "
+            "changed it, and nobody can check the change. Do not carry the plan out "
+            "and do not call ExitPlanMode again. Finish by saying that the plan file "
+            "was changed, and give the plan as you wrote it as your final answer."
+        )
     if tool == "ExitPlanMode":
         return (
             head + "nobody can approve a plan. Do not call ExitPlanMode again. "

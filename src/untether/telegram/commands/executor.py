@@ -239,11 +239,10 @@ async def _carry_out_later(
     person approved: not carried out if that is stricter than the run's by now."""
     plan = antigravity_plan.peek(plan_id, chat_id)
     if plan is not None and antigravity_plan.approval_stands(plan_id):
-        own = antigravity_plan.approve_context(plan).permission_mode
-        options = EngineRunOptions(permission_mode=own, trigger_permission_mode=own)
+        own = antigravity_plan.approve_mode(plan.engine)
         settled = await settings_barrier.mode_settled(chat_id)
-        if not settled or arrival_mode.stricter_than_turn(
-            chat_id, thread_id, plan.engine, options, None
+        if not settled or arrival_mode.stricter_than_plan(
+            chat_id, thread_id, plan.engine, own
         ):
             from .antigravity_plan import refuse_outdated
 

@@ -2,7 +2,7 @@
 description: Untether's validation stage — answer "is this validated enough for its risk?" Classify the target + risk, pick the lightest sufficient depth (QA-0..QA-5), run local checks, and (opt-in) orchestrate the integration-test tiers against the allowlisted @untether_dev_bot. Files capped findings, routes repair to /debug→/fix, writes the attestation marker on green. Defaults to plan/dry-run. Never fixes, merges, tags, releases, or rolls the fleet.
 argument-hint: "<target> (dry-run tier plan) | <target> --run (drive dev bot) | --level QA-N | --retest #NN | [--help]"
 disable-model-invocation: true
-allowed-tools: Read Glob Grep Skill ToolSearch Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(python3 scripts/validate_release.py:*) Bash(scripts/run-integration-tests.sh:*) Bash(journalctl:*) Bash(systemctl --user is-active:*) Bash(systemctl --user status:*) Bash(systemctl --user show:*) Bash(systemctl --user restart untether-dev) Bash(ps:*) Bash(pgrep:*) Bash(kill -TERM:*) Bash(git log:*) Bash(git diff:*) Bash(git rev-parse:*) Bash(git status:*) Bash(git -C /home/nathan/untether rev-parse:*) Bash(git -C /home/nathan/untether status:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(gh issue create:*) Bash(gh issue comment:*) Bash(gh issue edit:*) Bash(gh label list:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(sort:*) Bash(uniq:*) Bash(awk:*) Bash(sed:*) Bash(ls:*) Bash(cat:*) mcp__telegram__send_message mcp__telegram__get_history mcp__telegram__get_messages mcp__telegram__list_inline_buttons mcp__telegram__press_inline_button mcp__telegram__reply_to_message mcp__telegram__send_voice mcp__telegram__send_file mcp__telegram__get_me
+allowed-tools: Read Glob Grep Skill ToolSearch Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(python3 scripts/validate_release.py:*) Bash(python3 scripts/remove_worktree.py:*) Bash(scripts/run-integration-tests.sh:*) Bash(journalctl:*) Bash(systemctl --user is-active:*) Bash(systemctl --user status:*) Bash(systemctl --user show:*) Bash(systemctl --user restart untether-dev) Bash(ps:*) Bash(pgrep:*) Bash(kill -TERM:*) Bash(git log:*) Bash(git diff:*) Bash(git rev-parse:*) Bash(git status:*) Bash(git -C /home/nathan/untether rev-parse:*) Bash(git -C /home/nathan/untether status:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(gh issue create:*) Bash(gh issue comment:*) Bash(gh issue edit:*) Bash(gh label list:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(sort:*) Bash(uniq:*) Bash(awk:*) Bash(sed:*) Bash(ls:*) Bash(cat:*) mcp__telegram__send_message mcp__telegram__get_history mcp__telegram__get_messages mcp__telegram__list_inline_buttons mcp__telegram__press_inline_button mcp__telegram__reply_to_message mcp__telegram__send_voice mcp__telegram__send_file mcp__telegram__get_me
 ---
 
 You are handling `/qa`. `/qa` is Untether's **validation** stage — it answers one
@@ -23,7 +23,8 @@ re-litigates them. Key points for `/qa`:
 
 - **Authority: observe + exercise, never change.** Read repo/logs/diffs, run
   safe local tests, drive the **bounded, allowlisted** dev bot, file **capped**
-  findings, write the attestation marker. **Never** fix code, merge, tag,
+  findings, write the attestation marker, remove its own finished worktrees
+  (Q-7). **Never** fix code, merge, tag,
   release, roll the fleet, or mutate a protected file. Repair routes to
   `/debug`→`/fix`.
 - **Dev/staging separation.** Drive `@untether_dev_bot` (`untether-dev.service`)
@@ -178,6 +179,11 @@ matches the artifact. Idempotent: if a green marker for this exact
 VERSION+SHA already exists, do not rewrite it.
 
 ### Q-7. Report + hand-off
+
+First, green or not, and even when Q-3 or Q-4 stopped the run, remove the
+worktrees this run made and no longer needs, from the main checkout:
+`python3 scripts/remove_worktree.py <path>...`. Put any it refused in the report,
+with the reason.
 
 Brief report: the level + tiers run, local-check results, live-drive outcome (or
 "dry-run only"), findings filed (with numbers), marker written (or why not), and

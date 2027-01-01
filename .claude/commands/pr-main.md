@@ -2,7 +2,7 @@
 description: Release-prep for a stable version — confirm dev is green + ahead of master, bump pyproject.toml to X.Y.Z + uv lock, collapse the rc CHANGELOG sections into one dated release entry, run validate_release.py clean, final FAQ pass, confirm the attestation marker exists, then open ONE dev→master PR and STOP. `--merge` (only after Nathan explicitly approves the release) merges it through the ask-gated guard (→ auto-tag → PyPI) and verifies the publish. Never tags or creates releases by hand.
 argument-hint: "<X.Y.Z> (prepare + open dev→master PR) | <X.Y.Z> --merge (after Nathan's go) | <X.Y.Z> --dry-run | --rc-summary | [--help]"
 disable-model-invocation: true
-allowed-tools: Read Glob Grep Edit Write Skill ToolSearch Bash(git status:*) Bash(git branch:*) Bash(git rev-parse:*) Bash(git symbolic-ref:*) Bash(git log:*) Bash(git diff:*) Bash(git fetch:*) Bash(git checkout:*) Bash(git merge-base:*) Bash(git merge -s ours origin/master:*) Bash(git add:*) Bash(git commit:*) Bash(git push:*) Bash(gh pr create:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(gh pr checks:*) Bash(gh run list:*) Bash(gh run view:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(uv lock:*) Bash(python3 scripts/validate_release.py:*) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(ls:*) Bash(cat:*)
+allowed-tools: Read Glob Grep Edit Write Skill ToolSearch Bash(git status:*) Bash(git branch:*) Bash(git rev-parse:*) Bash(git symbolic-ref:*) Bash(git log:*) Bash(git diff:*) Bash(git fetch:*) Bash(git checkout:*) Bash(git merge-base:*) Bash(git merge -s ours origin/master:*) Bash(git add:*) Bash(git commit:*) Bash(git push:*) Bash(gh pr create:*) Bash(gh pr view:*) Bash(gh pr list:*) Bash(gh pr checks:*) Bash(gh run list:*) Bash(gh run view:*) Bash(gh issue list:*) Bash(gh issue view:*) Bash(uv run pytest:*) Bash(uv run ruff:*) Bash(uv lock:*) Bash(python3 scripts/validate_release.py:*) Bash(python3 scripts/remove_worktree.py) Bash(grep:*) Bash(rg:*) Bash(jq:*) Bash(date:*) Bash(wc:*) Bash(head:*) Bash(tail:*) Bash(ls:*) Bash(cat:*)
 ---
 
 You are handling `/pr-main`. `/pr-main` prepares a **stable release** and opens
@@ -55,6 +55,9 @@ release). Key points:
 
 ### M-1. Confirm the release is cuttable
 
+- List leftover worktrees: `python3 scripts/remove_worktree.py` (no path = list
+  only) and put them in the M-7 report. Remove nothing here: `clear` means nothing
+  would be lost, not that the work is finished.
 - `git fetch` and confirm **`dev` is green + ahead of `master`** (CI on `dev` is
   the last TestPyPI publish).
 - Confirm the intended stable `X.Y.Z` is decided and is a proper stable version
@@ -188,7 +191,7 @@ body and open nothing.
 ### M-7. Report + hand-off
 
 Brief report: version prepared, changelog collapsed + validated, FAQ pass,
-marker status, PR URL (or "dry-run"), and the explicit next step: **Nathan
+marker status, leftover worktrees (M-1), PR URL (or "dry-run"), and the explicit next step: **Nathan
 approves the release** (or merges it himself) → auto-tag → PyPI →
 `scripts/fleet-rollout.sh X.Y.Z`. `/pr-main X.Y.Z` is done at the open PR.
 
