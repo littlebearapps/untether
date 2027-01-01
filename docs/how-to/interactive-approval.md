@@ -251,6 +251,10 @@ Good to know:
 
 - `/planmode plan-auto` approves the plan for you: the card arrives already approved (`plan first (auto)` in the
   footer) and Codex starts carrying it out with no tap.
+- If you switch the chat to **Safe** or **Ask before writes** while a plan card is open, that mode wins: **Approve Plan**
+  carries nothing out, and the card says *Not carried out — this chat is now in …* and loses its buttons. A card that
+  arrives after the switch has none. To go ahead, pick another mode and send a message ([#1962](https://github.com/littlebearapps/untether/issues/1962)).
+  A plan you approved before the switch is still carried out; `/cancel` stops it.
 - A newer plan replaces the older card, which loses its buttons. If Codex answers without a plan, there's no card.
 - A card you leave unanswered also loses its buttons when you send a message after `/planmode off`, or send `/new`.
   It then says `No longer current — it can't be approved any more.`
