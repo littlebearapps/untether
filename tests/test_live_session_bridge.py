@@ -5333,6 +5333,21 @@ async def test_1950_failed_first_push_allows_retry_unless_send_unconfirmed(
                 **_cl_result_1950("REPEAT: " + "duplicate task C details. " * 20),
                 "origin": {"kind": "task-notification"},
             },
+            # Whether C's duplicate pushed (unconfirmed=False) or stayed silent
+            # (unconfirmed=True), active Panel D must keep breakouts == 0.
+            _assert_d_panel_zero_breakouts,
+            # Turn 5: short unknown while D is live folds silently into Panel D.
+            _cl_init_1950(),
+            _cl_result_1950("Still checking D."),
+            # D ends within pairing window -> paired with folded Turn 5.
+            _cl_updated_1950("d1"),
+            _cl_notification_1950("d1", "toolu_d1"),
+            # Turn 6: D's first meaningful report starts notify=False -> must push!
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("REPORT: " + "task D findings. " * 25),
+                "origin": {"kind": "task-notification"},
+            },
         ],
         transport=transport,
     )
@@ -5352,8 +5367,110 @@ async def test_1950_failed_first_push_allows_retry_unless_send_unconfirmed(
     ]
     assert len(repeat_msgs) == 1
     assert "Background task finished — task C" in repeat_msgs[0]["message"].text
+    assert repeat_msgs[0]["options"].notify is (not unconfirmed)
+
+    d_msgs = [
+        c for c in transport.send_calls if "task D findings." in c["message"].text
+    ]
+    assert len(d_msgs) == 1
+    assert "Background task finished — task D" in d_msgs[0]["message"].text
+    assert d_msgs[0]["options"].notify is True
+
+    pushed = [c for c in transport.send_calls if c["options"].notify]
     if unconfirmed:
-        assert repeat_msgs[0]["options"].notify is False
-        assert managers[-1].panel is not None and managers[-1].panel.breakouts == 0
+        assert pushed == d_msgs
     else:
-        assert repeat_msgs[0]["options"].notify is True
+        assert pushed == [repeat_msgs[0], d_msgs[0]]
+    assert managers[-1].panel is not None and managers[-1].panel.breakouts == 1
+    assert not any("background task done" in c["message"].text for c in pushed)
+
+
+async def test_1950_failed_first_push_recovers_even_after_active_panel_already_pushed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1950: when rapid task C's first pushed turn definitively fails, then a
+    two-task Panel D opens and task D1 pushes (so active Panel D already has
+    ``breakouts == 1`` while D2 is still live), a long duplicate for foreign
+    ``(c1, 0)`` still recovers its first push rather than being suppressed by
+    Panel D's breakout — and a subsequent duplicate for ``(c1, 0)`` stays
+    silent."""
+    managers = _capture_bg_manager_1950(monkeypatch)
+    transport = FakeTransport()
+    orig_send = transport.send
+    c_first_send_failed = False
+
+    async def _send(*, channel_id: Any, message: Any, options: Any = None) -> Any:
+        nonlocal c_first_send_failed
+        if (
+            not c_first_send_failed
+            and options is not None
+            and options.notify
+            and "Task C finished cleanly." in message.text
+        ):
+            c_first_send_failed = True
+            return None
+        return await orig_send(channel_id=channel_id, message=message, options=options)
+
+    monkeypatch.setattr(transport, "send", _send)
+
+    async def _assert_d_panel_already_pushed(_state: Any) -> None:
+        mgr = managers[-1]
+        assert mgr.panel is not None and not mgr.panel.finalised
+        assert mgr.panel.breakouts == 1
+
+    await _run_bg_1950(
+        [
+            # Turn 1/2: rapid C's first push definitively fails.
+            _cl_init_1950(),
+            _cl_started_1950("c1", "toolu_c1", "task C", task_type="local_bash"),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("c1"),
+            _cl_result_1950("Started task C."),
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("Task C finished cleanly."),
+                "origin": {"kind": "task-notification"},
+            },
+            # Turn 3: Panel D opens with D1 and D2.
+            *_cl_followup_open_1950("cmd-3"),
+            _cl_started_1950("d1", "toolu_d1", "task D1", task_type="local_agent"),
+            _cl_started_1950("d2", "toolu_d2", "task D2", task_type="local_agent"),
+            _cl_result_1950("Started D1 and D2."),
+            # Turn 4: D1 finishes and pushes (Panel D active, breakouts == 1).
+            _cl_updated_1950("d1"),
+            _cl_notification_1950("d1", "toolu_d1"),
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("REPORT: " + "task D1 findings. " * 25),
+                "origin": {"kind": "task-notification"},
+            },
+            _assert_d_panel_already_pushed,
+            # Turn 5: long duplicate for foreign (c1, 0) must still recover its push!
+            _cl_notification_1950("c1", "toolu_c1"),
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("REPEAT: " + "duplicate task C details. " * 20),
+                "origin": {"kind": "task-notification"},
+            },
+            # Turn 6: a further duplicate for (c1, 0) is now deduped and silent.
+            _cl_notification_1950("c1", "toolu_c1"),
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("REPEAT2: " + "second duplicate C. " * 20),
+                "origin": {"kind": "task-notification"},
+            },
+        ],
+        transport=transport,
+    )
+
+    assert c_first_send_failed is True
+    pushed = [c for c in transport.send_calls if c["options"].notify]
+    assert len(pushed) == 2
+    assert "Background task finished — task D1" in pushed[0]["message"].text
+    assert "Background task finished — task C" in pushed[1]["message"].text
+    assert "duplicate task C details." in pushed[1]["message"].text
+    second_dup = [
+        c for c in transport.send_calls if "second duplicate C." in c["message"].text
+    ]
+    assert len(second_dup) == 1 and second_dup[0]["options"].notify is False
+    assert managers[-1].panel is not None and managers[-1].panel.breakouts == 1

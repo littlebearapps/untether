@@ -1788,3 +1788,106 @@ async def test_1950_folded_revival_immediate_finalisation_and_size_rejection_bou
         is mgr_rej.panel
     )
     assert mgr_rej.fold_target_for(task_ids=["a2"], task_generations={"a2": 1}) is None
+
+
+async def test_1950_foreign_active_recovery_preserves_active_panel_credit_and_sibling_semantics() -> (
+    None
+):
+    """#1950: a recovered ``already_announced`` ``task_finished`` push naming
+    only task IDs foreign to a currently active panel records its pushed
+    ``(task_id, generation)`` and turn without incrementing the active panel's
+    breakouts, while fresh active siblings, mixed owned+foreign turns,
+    unattributed turns, own generations, and finalised panels keep existing
+    semantics."""
+    transport = FakeTransport()
+    d1 = _agent("d1", "task D", started=10.0)
+    c1 = _bash("c1", "task C", started=0.0, status="completed", ended=2.0)
+    store = _Store([c1, d1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    assert manager.panel is not None and not manager.panel.finalised
+    assert list(manager.panel.tasks) == ["d1"]
+
+    # Recovered already_announced foreign task_finished skips active panel credit.
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=["c1"],
+            reason="task_finished",
+            already_announced=True,
+        )
+        is True
+    )
+    manager.note_breakout(
+        task_ids=["c1"],
+        task_generations={"c1": 0},
+        turn=4,
+        already_announced=True,
+        reason="task_finished",
+    )
+    assert manager.panel.breakouts == 0
+    assert (
+        manager.is_unpanelled_announced(task_ids=["c1"], task_generations={"c1": 0})
+        is True
+    )
+    assert manager.is_unpanelled_announced(task_ids=["x1"], announced_turns=[4]) is True
+
+    # Non-recovery / non-foreign shapes still credit the active panel.
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=["d2"],
+            reason="task_finished",
+            already_announced=False,
+        )
+        is False
+    )
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=["c1", "d1"],
+            reason="task_finished",
+            already_announced=True,
+        )
+        is False
+    )
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=[],
+            reason="unknown",
+            already_announced=True,
+        )
+        is False
+    )
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=["d1"],
+            reason="task_finished",
+            already_announced=True,
+        )
+        is False
+    )
+    manager.note_breakout(
+        task_ids=["c1", "d1"],
+        task_generations={"c1": 0, "d1": 0},
+        turn=5,
+        already_announced=True,
+        reason="task_finished",
+    )
+    assert manager.panel.breakouts == 1
+
+    # Finalised panels are never classified as foreign active recoveries.
+    d1.status, d1.ended_at = "completed", 15.0
+    await manager.poll_once()
+    assert manager.panel.finalised
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=["c1"],
+            reason="task_finished",
+            already_announced=True,
+        )
+        is False
+    )

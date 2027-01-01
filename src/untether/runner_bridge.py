@@ -10382,6 +10382,8 @@ async def handle_message(
                 task_ids=turn_task_ids,
                 task_generations=turn_task_generations,
                 turn=turn.turn,
+                already_announced=bool((turn.detail or {}).get("already_announced")),
+                reason=turn.reason,
             )
 
         # Unregister progress persistence after the final message is sent.
@@ -11451,7 +11453,12 @@ async def handle_message(
         target = bg_status.fold_target_for(
             task_ids=task_ids, task_generations=task_generations
         )
-        if target is not None:
+        if target is not None and not bg_status.is_foreign_active_recovery(
+            target,
+            task_ids=task_ids,
+            reason=ctx.reason,
+            already_announced=bool(detail.get("already_announced")),
+        ):
             if bg_status.is_batch_announced(target, task_ids=task_ids):
                 return
             if (

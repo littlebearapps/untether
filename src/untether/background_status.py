@@ -1169,12 +1169,36 @@ class BackgroundStatusManager:
         }
         return bool(turns) and turns <= self._pushed_turns
 
+    def is_foreign_active_recovery(
+        self,
+        panel: BackgroundStatusPanel,
+        *,
+        task_ids: Iterable[str] = (),
+        reason: str | None = None,
+        already_announced: bool = False,
+    ) -> bool:
+        """#1950: True when an ``already_announced`` ``task_finished`` turn
+        names only task IDs foreign to a currently active panel (e.g. a
+        recovered late report of an earlier task whose first push failed
+        before this panel opened). Such a turn must neither be suppressed by
+        the active panel's own pushes nor consume its breakout credit."""
+        if (
+            getattr(panel, "finalised", False)
+            or reason != "task_finished"
+            or not already_announced
+        ):
+            return False
+        ids = [str(t) for t in task_ids]
+        return bool(ids) and not any(tid in panel.tasks for tid in ids)
+
     def note_breakout(
         self,
         *,
         task_ids: Iterable[str] = (),
         task_generations: Mapping[str, int] | None = None,
         turn: int | None = None,
+        already_announced: bool = False,
+        reason: str | None = None,
     ) -> None:
         if isinstance(turn, int) and not isinstance(turn, bool):
             self._pushed_turns.add(turn)
@@ -1191,6 +1215,13 @@ class BackgroundStatusManager:
                 self._unpanelled_announced = True
             return
         if not getattr(panel, "finalised", False):
+            if self.is_foreign_active_recovery(
+                panel,
+                task_ids=ids,
+                reason=reason,
+                already_announced=already_announced,
+            ):
+                return
             panel.breakouts += 1
             return
         if not ids:
