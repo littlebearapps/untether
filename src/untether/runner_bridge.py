@@ -7423,6 +7423,7 @@ async def finalise_progress_after_lost_final(
     state: ProgressState,
     elapsed_s: float,
     status: str,
+    unconfirmed: bool | None = None,
 ) -> bool:
     """#1166: finish the progress card in place when the final's send
     returned nothing, so a finished run never keeps a live cancel button.
@@ -7435,7 +7436,8 @@ async def finalise_progress_after_lost_final(
     one-line notice instead of the answer, and no keyboard — an idempotent
     edit. Returns whether the edit landed.
     """
-    unconfirmed = _pop_unconfirmed_send(cfg.transport, channel_id)
+    if unconfirmed is None:
+        unconfirmed = _pop_unconfirmed_send(cfg.transport, channel_id)
     rendered = presenter.render_final(
         state,
         elapsed_s=elapsed_s,
@@ -10333,6 +10335,9 @@ async def handle_message(
         except Exception:
             delivery["sent"] = False
             raise
+        final_unconfirmed = final_ref is None and _pop_unconfirmed_send(
+            cfg.transport, incoming.channel_id
+        )
         if final_ref is not None:
             if not getattr(cfg.transport, "private", False):  # a captured run
                 config_hold.final_out()
@@ -10348,6 +10353,7 @@ async def handle_message(
                 state=state,
                 elapsed_s=elapsed_final,
                 status=status,
+                unconfirmed=final_unconfirmed,
             )
         await _retire_review_cards(cfg.transport, completed.usage)
         await _queue_auto_approved(cfg.transport, completed.usage, reply_to=t_reply_to)
@@ -10361,8 +10367,16 @@ async def handle_message(
             capped_wake_error.update(
                 head=capped_head, ref=final_ref, rendered=final_rendered, repeats=0
             )
-        if turn is not None and turn.notify and turn.reason in FOLDABLE_REASONS:
-            # #785 part 2: this batch of background work has pushed once.
+        if (
+            turn is not None
+            and turn.notify
+            and turn.reason in FOLDABLE_REASONS
+            and (final_ref is not None or final_unconfirmed)
+        ):
+            # #785 part 2 / #1950: this batch of background work has pushed
+            # (or may have pushed on an unconfirmed send); a definitive send
+            # failure must not record pushed task/turn state or consume a
+            # panel breakout.
             turn_task_ids, turn_task_generations = _turn_task_descriptors(turn.detail)
             bg_status.note_breakout(
                 task_ids=turn_task_ids,

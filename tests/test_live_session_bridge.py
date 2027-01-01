@@ -5235,3 +5235,125 @@ async def test_1950_mixed_and_revived_quiet_task_finished_still_push_on_active_p
     assert "2 background tasks finished — task C · task D" in pushed[1]["message"].text
     assert "Background task finished — task C (continued)" in pushed[2]["message"].text
     assert managers[-1].panel is not None and managers[-1].panel.breakouts == 1
+
+
+@pytest.mark.parametrize("unconfirmed", [False, True])
+@pytest.mark.parametrize("with_progress", [False, True])
+async def test_1950_failed_first_push_allows_retry_unless_send_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch,
+    unconfirmed: bool,
+    with_progress: bool,
+) -> None:
+    """#1950: when rapid task C's first pushed wake turn returns ``None`` from
+    ``send_result_message``, a definitive failure (``pop_unconfirmed_send`` is
+    ``False``) must not record ``(c1, 0)`` as pushed, so a subsequent long
+    duplicate for C while active Panel D is live still gets its first push.
+    When the lost send is ambiguous (``pop_unconfirmed_send`` is ``True``),
+    push bookkeeping stays conservative so C's duplicate stays silent without
+    consuming Panel D's breakout. Ambiguity is popped once (never double-popped
+    even when a progress card triggers ``#1166`` lost-final editing)."""
+    managers = _capture_bg_manager_1950(monkeypatch)
+    transport = FakeTransport()
+    orig_send = transport.send
+    c_first_send_failed = False
+    unconfirmed_pending = False
+    pop_calls = 0
+
+    async def _send(*, channel_id: Any, message: Any, options: Any = None) -> Any:
+        nonlocal c_first_send_failed, unconfirmed_pending
+        if (
+            not c_first_send_failed
+            and options is not None
+            and options.notify
+            and "Task C finished cleanly." in message.text
+        ):
+            c_first_send_failed = True
+            unconfirmed_pending = unconfirmed
+            return None
+        return await orig_send(channel_id=channel_id, message=message, options=options)
+
+    def _pop_unconfirmed(_channel_id: Any) -> bool:
+        nonlocal unconfirmed_pending, pop_calls
+        pop_calls += 1
+        found = unconfirmed_pending
+        unconfirmed_pending = False
+        return found
+
+    monkeypatch.setattr(transport, "send", _send)
+    monkeypatch.setattr(
+        transport, "pop_unconfirmed_send", _pop_unconfirmed, raising=False
+    )
+
+    async def _assert_d_panel_zero_breakouts(_state: Any) -> None:
+        mgr = managers[-1]
+        assert mgr.panel is not None and not mgr.panel.finalised
+        assert "d1" in mgr.panel.tasks
+        assert mgr.panel.breakouts == 0
+
+    turn2_frames: list[Any] = [_cl_init_1950()]
+    if with_progress:
+        turn2_frames.extend(
+            [
+                _cl_tool_use_1950(
+                    "Bash",
+                    "toolu_b2",
+                    {"command": "echo check"},
+                    msg_id="msg_2_1",
+                ),
+                _cl_tool_result_1950("toolu_b2"),
+                _cl_text_1950("msg_2_final", "Task C finished cleanly."),
+            ]
+        )
+    turn2_frames.append(
+        {
+            **_cl_result_1950("Task C finished cleanly."),
+            "origin": {"kind": "task-notification"},
+        }
+    )
+
+    await _run_bg_1950(
+        [
+            # Turn 1: rapid task C ends unseen before Turn 1 closes.
+            _cl_init_1950(),
+            _cl_started_1950("c1", "toolu_c1", "task C", task_type="local_bash"),
+            _cl_snapshot_1950(),
+            _cl_updated_1950("c1"),
+            _cl_result_1950("Started task C."),
+            # Turn 2: C's first pushed wake turn returns None from transport.send.
+            *turn2_frames,
+            # Turn 3 (followup): task D opens active Panel D (breakouts=0).
+            *_cl_followup_open_1950("cmd-3"),
+            _cl_started_1950("d1", "toolu_d1", "task D", task_type="local_agent"),
+            _cl_result_1950("Started task D."),
+            _assert_d_panel_zero_breakouts,
+            # Turn 4: long (>300 char) duplicate notification for (c1, 0) while D is active.
+            _cl_notification_1950("c1", "toolu_c1"),
+            _cl_init_1950(),
+            {
+                **_cl_result_1950("REPEAT: " + "duplicate task C details. " * 20),
+                "origin": {"kind": "task-notification"},
+            },
+        ],
+        transport=transport,
+    )
+
+    assert c_first_send_failed is True
+    assert pop_calls == 1
+    if with_progress:
+        expected_notice = (
+            rb._FINAL_UNCONFIRMED_NOTICE if unconfirmed else rb._FINAL_FAILED_NOTICE
+        )
+        assert any(expected_notice in c["message"].text for c in transport.edit_calls)
+
+    repeat_msgs = [
+        c
+        for c in transport.send_calls
+        if "duplicate task C details." in c["message"].text
+    ]
+    assert len(repeat_msgs) == 1
+    assert "Background task finished — task C" in repeat_msgs[0]["message"].text
+    if unconfirmed:
+        assert repeat_msgs[0]["options"].notify is False
+        assert managers[-1].panel is not None and managers[-1].panel.breakouts == 0
+    else:
+        assert repeat_msgs[0]["options"].notify is True
