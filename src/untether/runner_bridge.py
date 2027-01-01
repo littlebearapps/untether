@@ -2585,6 +2585,7 @@ def _append_review_card(
     if isinstance(card_id, str) and card_id:
         # #1074: remember where it landed, so a newer card can retire it.
         extra["on_sent"] = functools.partial(_note_review_card_sent, transport, card_id)
+        extra["at_send"] = functools.partial(_review_card_at_send, card_id, extra)
         # No Approve under a plan of which a part didn't arrive.
         extra["on_incomplete"] = functools.partial(
             _incomplete_review_card, card_id, card["text"], extra
@@ -2592,6 +2593,18 @@ def _append_review_card(
     chunk = RenderedMessage(text=card["text"], extra=extra)
     return RenderedMessage(
         text=msg.text, extra={**msg.extra, "followups": [*existing, chunk]}
+    )
+
+
+def _review_card_at_send(card_id: str, extra: dict[str, Any]) -> RenderedMessage | None:
+    """#1962: the card goes out behind the plan, which can take a while."""
+    from .utils.antigravity_plan import refuse_if_stricter
+
+    text = refuse_if_stricter(card_id)
+    if text is None:
+        return None
+    return RenderedMessage(
+        text=text, extra={**extra, "reply_markup": {"inline_keyboard": []}}
     )
 
 
@@ -2611,11 +2624,12 @@ async def _note_review_card_sent(
     transport: Transport, card_id: str, ref: MessageRef
 ) -> None:
     """#1074: remember where a card landed. #1506: a card retired while it
-    was still queued (``/new`` before the outbox posted it) is closed now."""
-    from .utils.antigravity_plan import note_card_message
+    was still queued (``/new`` before the outbox posted it) is closed now, and
+    so is one whose chat became stricter in that time (#1962)."""
+    from .utils.antigravity_plan import note_card_message, refuse_if_stricter
 
     note_card_message(card_id, int(ref.message_id))
-    text = pop_pending_retire(card_id)
+    text = pop_pending_retire(card_id) or refuse_if_stricter(card_id)
     if text is None:
         note_review_card_ref(card_id, ref)
     else:

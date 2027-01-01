@@ -2520,12 +2520,9 @@ class CodexAppServerRunner(CodexRunner):
                     ),
                 }
                 stricter = plan_auto_overruled(ENGINE) if state.plan_auto else None
-                if stricter == "safe":  # #1874: read-only, so nothing to approve
-                    antigravity_plan.drop_approval(pending.request_id)
-                    card["text"] = antigravity_plan.card_text(
-                        name, "safe", engine=ENGINE
-                    )
-                    card |= {"buttons": [], "decided": True}
+                refused = antigravity_plan.refuse_if_stricter(pending.request_id)
+                if refused is not None:  # #1874, #1962: nothing to approve
+                    card |= {"text": refused, "buttons": [], "decided": True}
                 elif stricter is not None:
                     why = (
                         antigravity_plan.MODE_BEING_CHANGED
@@ -2556,6 +2553,7 @@ class CodexAppServerRunner(CodexRunner):
                     request_id=pending.request_id,
                     auto="auto_approve" in card,
                     stricter=stricter,
+                    refused=refused is not None,
                 )
                 usage[REVIEW_CARD_KEY] = card
         if REVIEW_CARD_KEY not in usage:

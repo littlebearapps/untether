@@ -17,7 +17,7 @@ don't wait.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from typing import Any, Protocol
 
 import anyio
@@ -123,16 +123,25 @@ def mode_changing(chat_id: int) -> bool:
     return chat_id in _MODE_CHANGES.values()
 
 
-async def mode_settled(chat_id: int) -> bool:
-    """#1915: wait for those changes. False when one still isn't through after
-    ``WAIT_S``. A settings command never waits for a run, so a run may wait here."""
-    if not mode_changing(chat_id):
+async def mode_settled(chat_id: int, only: Collection[object] | None = None) -> bool:
+    """#1915: wait for those changes (``only``: for these of them). False when one
+    still isn't through after ``WAIT_S``. A settings command never waits for a run,
+    so a run may wait here."""
+
+    def changes() -> list[anyio.Event]:
+        return [
+            done
+            for done, chat in _MODE_CHANGES.items()
+            if chat == chat_id and (only is None or done in only)
+        ]
+
+    if not changes():
         return True
     started = anyio.current_time()
     with anyio.move_on_after(WAIT_S):
-        while changes := [d for d, chat in _MODE_CHANGES.items() if chat == chat_id]:
-            await changes[0].wait()  # one more may have come meanwhile
-    settled = not mode_changing(chat_id)
+        while waits := changes():
+            await waits[0].wait()  # one more may have come meanwhile
+    settled = not changes()
     logger.info(
         "run.mode_wait",
         chat_id=chat_id,

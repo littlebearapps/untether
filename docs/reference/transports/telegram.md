@@ -291,7 +291,16 @@ Behaviour:
     `/continue`, and any message after it, waits until the topic is
     bound, as for `/ctx set` (`prompt.settings_wait`). If its sender's own
     switch isn't applied, `/continue` isn't started
-    (`continue.topic_not_switched`; [#1949](https://github.com/littlebearapps/untether/issues/1949)).
+    (`message.topic_not_switched`; [#1949](https://github.com/littlebearapps/untether/issues/1949)).
+  - Any other message of that sender that won't be merged with a waiting
+    `/<project>` sends it on its way first too, with all that waits with it: a
+    command, `/<engine> …`, `/queue …`, a file or album, a voice note, a
+    reply ([#1959](https://github.com/littlebearapps/untether/issues/1959)). A
+    message, and a command that looks at the topic's project or engine
+    (`/at`, `/file`, `/browse`, `/usage`, `/model`, `/agent`, `/planmode` …),
+    then waits for the switch and is for the new project. If the topic isn't
+    switched it is told so and nothing is done, unless it names another
+    project itself. A tap on a button doesn't wait.
   - Every other command **flushes** the pending prompt first
     (`forward.prompt.flushed reason=command`). Ordering is best-effort: the
     prompt is dispatched before the command is handled, but its run starts
@@ -360,6 +369,9 @@ Behaviour:
 - After `media_group_debounce_s` seconds of quiet (no new messages in the same
   group), the buffer flushes and routes the group to `handle_media_group`.
 - Each flush resets the debounce timer if new messages arrive before it fires.
+- The project and the engine (`/agent`) are the ones the chat or topic has when
+  the first part arrives, after any settings sent before it. A switch sent
+  behind the album doesn't move it ([#1960](https://github.com/littlebearapps/untether/issues/1960)).
 
 Configuration (under `[transports.telegram]`):
 

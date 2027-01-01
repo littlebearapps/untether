@@ -393,11 +393,6 @@ _CODEX_STATUS_TEXT = {
     "approve": "✅ Plan approved — Codex is carrying it out (Ask me).",
     # plan-auto: posted already approved, the implement run queued.
     "approve_auto": "✅ Plan approved (auto) — Codex is carrying it out (Ask me).",
-    # #1874: plan-auto, but the chat is read-only by now.
-    "safe": (
-        "⏸️ Not carried out — this chat is now in Safe (read-only). To go ahead, "
-        "pick another mode in /config, then send a message."
-    ),
     "deny": _STATUS_TEXT["deny"],
     "discuss": (
         "💬 Keep planning — reply with what to change and Codex will revise the plan."
@@ -406,6 +401,18 @@ _CODEX_STATUS_TEXT = {
     "closed": _STATUS_TEXT["closed"],
     "outdated": _STATUS_TEXT["outdated"],
 }
+
+# #1874, #1962: the chat is in a stricter mode by now than the plan would run in.
+STRICTER_MODE = (
+    "⏸️ Not carried out — this chat is now in {}. To go ahead, pick another mode in "
+    "/config, then send a message."
+)
+STRICTER_TOAST = "Not carried out: this chat is now in {}"
+# The change was still being saved when the wait for it ran out.
+MODE_NOT_SETTLED = (
+    "⏸️ Not carried out — this chat's mode is being changed right now. Send a message "
+    "to go on."
+)
 
 # #1874: the line on the card of a plan-auto plan that wasn't approved by itself.
 NOT_AUTO_ANY_MORE = (
@@ -462,6 +469,10 @@ def _text(engine: str) -> _EngineText:
 
 def approve_prompt(engine: str) -> str:
     return _text(engine).approve_prompt
+
+
+def approve_mode(engine: str) -> str:
+    return _text(engine).approve_mode
 
 
 def engine_name(engine: str) -> str:
@@ -537,6 +548,8 @@ def plan_card_text(plan: PendingPlan, decision: str | None = None) -> str:
     """A card's text: a question card's (#1688) or ``card_text``."""
     options = plan.extra.get("options")
     if options is None:
+        if decision == "outdated":
+            decision = plan.extra.get("refused", decision)  # #1962
         return card_text(plan.name, decision, engine=plan.engine)
     head = f"❓ Codex asked — {plan.name[:_QUESTION_TITLE_CHARS]}"
     if decision is None:
@@ -1132,6 +1145,37 @@ def drop_approval(request_id: str) -> tuple[PendingPlan | None, PendingPlan | No
         return plan, newer
 
 
+def stricter_mode(plan: PendingPlan, tap: int | None = None) -> str | None:
+    """#1962: the name of the mode the chat (or topic) is in now, or was in at
+    this *tap*, if that is stricter than Codex's for an approved plan. Not asked for
+    Antigravity: its approved run has no shell and edits in the project only,
+    as its card says, whatever the chat's mode."""
+    from ..arrival_mode import stricter_than_plan
+
+    if plan.engine != "codex" or "options" in plan.extra or plan.channel_id is None:
+        return None
+    return stricter_than_plan(
+        plan.channel_id, plan.thread_id, plan.engine, approve_mode(plan.engine), tap
+    )
+
+
+def refuse(plan: PendingPlan, why: str) -> str:
+    """#1962: nobody can approve this plan any more. Its card's text, for good."""
+    plan.extra["refused"] = why
+    drop_approval(plan.request_id)
+    return plan_card_text(plan, "outdated")
+
+
+def refuse_if_stricter(request_id: str) -> str | None:
+    """#1962: asked as an open card goes out: its text without buttons if the
+    chat has become stricter since the plan was ready."""
+    plan = peek(request_id, None)
+    if plan is None or plan.status != "pending":
+        return None
+    mode = stricter_mode(plan)
+    return refuse(plan, STRICTER_MODE.format(mode)) if mode is not None else None
+
+
 def note_card_message(request_id: str, message_id: int) -> None:
     """Where the card was posted, for a reply to it (#1829)."""
     with _LOCK:
@@ -1236,7 +1280,7 @@ def approve_context(plan: PendingPlan) -> RunContext:
     # is a person's decision.
     return replace(
         base,
-        permission_mode=_text(plan.engine).approve_mode,
+        permission_mode=approve_mode(plan.engine),
         trigger_source=None,
         run_id=None,  # #1120
         strict_webhook=False,  # #1118

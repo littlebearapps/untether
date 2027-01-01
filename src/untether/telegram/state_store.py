@@ -123,6 +123,12 @@ class JsonStateStore[T: _VersionedState]:
         # transport can tell the admins their saved settings were reset.
         self.on_quarantine: Callable[[Path, Path], None] | None = None
 
+    @property
+    def loaded(self) -> bool:
+        """Whether the last read of the file worked (#1962). One that failed after
+        an earlier one means that something else wrote to it since."""
+        return self._loaded
+
     def _stat_mtime_ns(self) -> int | None:
         try:
             return self._path.stat().st_mtime_ns
