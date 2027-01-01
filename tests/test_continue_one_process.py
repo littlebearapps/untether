@@ -141,17 +141,27 @@ async def test_a_run_keeps_its_turn_over_a_mode_change(
     async def one(chat_id: int, token: ResumeToken) -> None:
         reset = set_run_channel_id(chat_id)
         try:
-            await handle_message(
-                ExecBridgeConfig(
-                    transport=transport,
-                    presenter=MarkdownPresenter(),
-                    final_notify=True,
-                ),
-                runner=runner,
-                incoming=IncomingMessage(channel_id=chat_id, message_id=10, text="go"),
-                resume_token=token,
-                running_tasks={},
-            )
+            refused = True
+            while refused:  # a /continue that meets the other one mid-turn: again
+                before = len(transport.send_calls)
+                await handle_message(
+                    ExecBridgeConfig(
+                        transport=transport,
+                        presenter=MarkdownPresenter(),
+                        final_notify=True,
+                    ),
+                    runner=runner,
+                    incoming=IncomingMessage(
+                        channel_id=chat_id, message_id=10, text="go"
+                    ),
+                    resume_token=token,
+                    running_tasks={},
+                )
+                refused = any(
+                    c["channel_id"] == chat_id
+                    and claude_mod.CONTINUE_BUSY_TEXT in c["message"].text
+                    for c in transport.send_calls[before:]
+                )
         finally:
             reset_run_channel_id(reset)
 
