@@ -83,8 +83,8 @@ on 0.170.0, 2026-11-18). `CodexRunner.on_stderr_line` matches that prefix, logs 
 and emits one `⚠️` warning row right after `StartedEvent` (or before the final event if stderr arrives late). Native
 signal surfaced as-is; Untether never grants trust (no `--trust`, refused in `extra_args` by #1040). On app-server
 the same notice arrives as a `configWarning` and gives the same row and footer. Docs:
-[project config](https://developers.openai.com/codex/config-advanced),
-[`projects.<path>.trust_level`](https://developers.openai.com/codex/config-reference).
+[project config](https://learn.chatgpt.com/docs/config-file/config-advanced),
+[`projects.<path>.trust_level`](https://learn.chatgpt.com/docs/config-file/config-reference).
 
 ## App-server drift probe and support gate ([#961](https://github.com/littlebearapps/untether/issues/961))
 
