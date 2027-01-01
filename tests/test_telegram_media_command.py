@@ -89,24 +89,12 @@ async def test_media_group_auto_put_without_caption_delegates(monkeypatch) -> No
     assert calls["count"] == 1
 
 
-class _FakeChatPrefs:
-    """Minimal ChatPrefsStore stub — only ``get_context`` is exercised."""
-
-    def __init__(self, context: RunContext | None) -> None:
-        self._context = context
-
-    async def get_context(self, _chat_id: int) -> RunContext | None:
-        return self._context
-
-
 @pytest.mark.anyio
 async def test_media_group_uses_chat_prefs_bound_context(monkeypatch) -> None:
-    """Media-group uploads must fall back to chat_prefs-bound context.
-
-    Regression for the channelo bug: with no topic binding, no default_project
-    and no chat_map entry, a media group resolved ambient_context=None and
-    failed with "no project context available". The single-file path already
-    consulted chat_prefs; the media-group path did not.
+    """#562: media-group uploads must use the context the loop looked up (which
+    falls back to the chat's own ``/ctx``), or one with no topic binding and no
+    default_project fails with "no project context available". #1960: the loop's
+    part of it is tested in ``test_album_context.py``.
     """
     transport = FakeTransport()
     cfg = replace(make_cfg(transport), files=TelegramFilesSettings(enabled=True))
@@ -118,13 +106,13 @@ async def test_media_group_uses_chat_prefs_bound_context(monkeypatch) -> None:
     ) -> None:
         captured["ambient_context"] = ambient_context
 
+    async def _settled(_msg) -> tuple[bool, RunContext | None]:
+        return False, RunContext(project="auditor-toolkit")
+
     monkeypatch.setattr(media_commands, "_handle_file_put_group", _fake_handle)
 
     await media_commands._handle_media_group(
-        cfg,
-        [msg],
-        topic_store=None,
-        chat_prefs=_FakeChatPrefs(RunContext(project="auditor-toolkit")),
+        cfg, [msg], topic_store=None, settled_in_line=_settled
     )
 
     ambient = captured["ambient_context"]

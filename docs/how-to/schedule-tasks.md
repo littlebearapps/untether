@@ -173,6 +173,7 @@ permission_mode = "auto"
 
     - `default`, `manual`, `acceptEdits`: any tool the mode would ask about is denied.
     - `plan`: the plan approval is denied (the run ends with the plan as its answer), and so are `Edit`, `Write`, `MultiEdit`, `NotebookEdit` and `Bash`. Use `plan-auto` if the cron should plan and then act.
+    - `plan-auto`: the plan is approved, unless something else changed the plan file after Claude wrote it. Then it's denied, and the final says so ([#1961](https://github.com/littlebearapps/untether/issues/1961)).
     - `auto`, `dontAsk`, `bypassPermissions`: routine work runs as before. Only requests the CLI still asks the host about are denied — an `ask` rule, a hook that answers `ask`, a tool that needs a person, a critical-path `rm`, and auto mode falling back to asking after repeated classifier blocks.
     - With diff preview on in the chat, a file edit that would have shown its diff for approval is denied too.
 
