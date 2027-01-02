@@ -43,6 +43,17 @@ paths:
   to `~=0.35` must not get breaking changes. That is why the 0.35.5rc1–rc20 line shipped as **v0.36.0** (rcs continued as
   `0.36.0rcN`; [#947](https://github.com/littlebearapps/untether/issues/947)).
 
+## What blocks a stable release
+
+Nathan's rule, 2 January 2027. It replaces "no stable while any major fault is known".
+
+- **Blocks:** anything worse than in the last stable release; a security or approval control we promise that doesn't
+  hold; something carried out that the user didn't ask for, in ordinary use.
+- **Doesn't block:** a fault the last stable has too that needs rare timing or an unusual setup. It gets an issue on
+  the next milestone and a line under known limits.
+- A failed test stays a FAIL in the report. The rule decides what it means for the release, never whether it happened.
+- Only Nathan widens the scope of a release candidate.
+
 ## MANDATORY integration testing before release
 
 **Every version bump MUST include integration testing via `@untether_dev_bot`.** This is not optional. See `docs/reference/integration-testing.md` for the full playbook.
