@@ -403,6 +403,48 @@ async def test_1955_a_stop_before_the_followups_run_begins(
     assert not any("nothing" in t or "udget" in t for t in replies)
 
 
+@pytest.mark.parametrize("stop", ["/cancel", "button"])
+async def test_1955_a_stop_right_behind_the_card_of_an_idle_chats_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """As seen live: no run before it. A resumed session's message gets a queued
+    card too, and is stopped while its run is still being prepared."""
+    preparing, release = anyio.Event(), anyio.Event()
+    original = telegram_loop._resolve_engine_run_options
+
+    async def options(*args: Any, **kw: Any) -> Any:
+        preparing.set()
+        await release.wait()
+        return await original(*args, **kw)
+
+    monkeypatch.setattr(telegram_loop, "_resolve_engine_run_options", options)
+
+    async def script(runner: HeldRunner, transport: FakeTransport):
+        if stop == "button":
+            yield TelegramCallbackQuery(
+                transport="telegram",
+                chat_id=CHAT,
+                message_id=_card_for(transport, 10).message_id,
+                callback_query_id="q",
+                data=CANCEL_CALLBACK_DATA,
+                sender_id=CHAT,
+            )
+        else:
+            yield _msg("/cancel", 11)
+        await anyio.sleep(0.1)
+        release.set()
+        await anyio.sleep(0.3)
+        if runner.prompts:
+            yield _msg("/cancel", 12)  # missed: end it, so the test can fail
+
+    runner, transport, _ = await _drive(tmp_path, script, first_up=preparing)
+    assert runner.prompts == []
+    card = _card_for(transport, 10)
+    last = [c for c in transport.edit_calls if c["ref"] == card][-1]
+    assert "cancelled" in last["message"].text
+    assert not any("nothing" in t for t in _texts(transport))
+
+
 async def test_a_run_from_before_new_never_saves_its_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
