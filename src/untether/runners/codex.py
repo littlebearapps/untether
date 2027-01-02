@@ -16,6 +16,7 @@ from typing import Any
 import anyio
 import msgspec
 
+from .. import arrival_mode
 from ..backends import EngineBackend, EngineConfig
 from ..config import ConfigError
 from ..context import WEBHOOK_TRIGGER_PREFIX
@@ -43,7 +44,13 @@ from ..utils.env_policy import (
     log_user_extensions_once,
 )
 from ..utils.error_display import redact_error_secrets
-from ..utils.paths import get_run_base_dir, relativize_command, relativize_path
+from ..utils.paths import (
+    get_run_base_dir,
+    get_run_channel_id,
+    get_run_thread_id,
+    relativize_command,
+    relativize_path,
+)
 from ..utils.subprocess import _pid_alive, signal_pid_group
 from .extra_args_guard import (
     SECURITY_DOC_REF,
@@ -1119,6 +1126,17 @@ class _QuestionWait:
         return left if left <= 0 else long_s - (now - self.quiet_since)
 
 
+def stricter_mode_now(options: Any) -> str | None:
+    """#1981: the chat's mode, if it is stricter by now than the one a run with
+    *options* works in. A cron or webhook run keeps its own."""
+    chat_id = get_run_channel_id()
+    if chat_id is None or (options is not None and options.unattended_trigger):
+        return None
+    return arrival_mode.stricter_than_turn(
+        chat_id, get_run_thread_id(), ENGINE, options, None
+    )
+
+
 @dataclass(slots=True)
 class CodexRunState:
     factory: EventFactory
@@ -1144,6 +1162,8 @@ class CodexRunState:
     resume_model: str | None = None
     # #1866: a resumed exec run's folder check: ((folder, config stamp), problem).
     folder_check: tuple[tuple[Any, ...], str | None] | None = None
+    # #1981: the chat's stricter mode, while its goal is being paused for it.
+    goal_mode: str | None = None
     # #1551: why this run can't write, for the final (rows aren't kept there).
     session_notes: list[str] = field(default_factory=list)
     # Duck-typed by the bridge's live-session predicates. ``live_mode``: the
@@ -1559,6 +1579,25 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         out["unattended"] = raw
         return out
 
+    async def pause_goal(self, session_id: str, *, gone: bool = False) -> bool | None:
+        """#1980: pause the thread's goal: True when it is, None when there is
+        none to pause, False when that failed or (``gone`` unset) has to wait
+        until the run's process is ``gone``: exec takes no requests."""
+        if not gone:
+            return False
+        from . import codex_reads
+
+        try:
+            paused = await codex_reads.pause_goal(self, session_id)
+        except codex_reads.CodexReadError as exc:
+            # Nothing said that it has one.
+            logger.warning(
+                "codex.goal.unknown", session_id=session_id, error=f"{exc.kind}"
+            )
+            return None
+        logger.info("codex.goal.stopped", session_id=session_id, paused=paused)
+        return paused
+
     # One line can be up to 10 MB (``utils.streams``).
     _READ_AHEAD_BYTES: int = 16 * 1024 * 1024
     # #1933: how long Codex may do nothing but wait for an answer. The long one
@@ -1594,6 +1633,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         held = 0
         room = anyio.Event()
         send, receive = anyio.create_memory_object_stream[bytes | Exception](math.inf)
+        mode_stopped = False
 
         async def read_ahead() -> None:
             nonlocal held, room
@@ -1656,12 +1696,32 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                             # one turn looks to the bridge as it always has.
                             stream.engine_state = state
                         yield evt
+                    if state.goal_mode is not None and not mode_stopped:
+                        mode_stopped = True
+                        for evt in await self._stop_goal_for_mode(state, pid):
+                            stream.engine_state = state
+                            yield evt
         if state.live_mode and state.turn_open:
             yield self._goal_turn_completed(
                 state,
                 ok=False,
                 error=f"{self.process_label} exited before the turn finished",
             )
+
+    async def _stop_goal_for_mode(
+        self, state: CodexRunState, pid: int
+    ) -> list[UntetherEvent]:
+        """#1981: the goal's next turn would run in the mode this process was
+        started with, so Codex is stopped before it, and the chat is told."""
+        from .codex_reads import goal_notice
+
+        await self._stop_process(pid)
+        resume = state.factory.resume
+        paused = await self.pause_goal(resume.value, gone=True) if resume else None
+        opened = state.factory.turn_started(turn=state.completed_turns + 1)
+        state.live_mode = True
+        state.final_answer = goal_notice(bool(paused), state.goal_mode)
+        return [opened, self._goal_turn_completed(state, ok=True)]
 
     async def _stop_process(self, pid: int) -> None:
         """Exec has no request that ends a turn; on SIGTERM it saves the thread
@@ -1760,6 +1820,14 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         """#1746: the turn boundaries after the run's first turn, and
         nothing between them; None = an event inside a turn."""
         match data:
+            case _ if state.goal_mode is not None:
+                return []  # #1981: it's being stopped
+            case codex_schema.TurnStarted() if mode := stricter_mode_now(
+                get_run_options()
+            ):
+                logger.info("codex.goal.stricter_mode", mode=mode)
+                state.goal_mode = mode
+                return []
             case codex_schema.TurnStarted():
                 state.live_mode = state.turn_open = True
                 state.final_answer = None

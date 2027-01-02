@@ -6642,6 +6642,9 @@ class RunOutcome:
     stream_idle_class: str | None = None
     # #1915: the engine wasn't launched; prepare the run again in this mode.
     stricter: arrival_mode.StricterMode | None = None
+    # #1980: a stop paused the engine's goal (Codex). None: there was none; False:
+    # try again once the process is gone.
+    goal_paused: bool | None = None
 
 
 #: #614/#618: the bound on the shielded early final delivery (#591). 60 s,
@@ -7091,6 +7094,10 @@ async def run_runner_with_cancel(
                     # back to the queue path (and --resume). #1733: a
                     # /continue waits for this process from here on.
                     await live.close_steer_window(task.resume.value, "cancel")
+                pause_goal = getattr(runner, "pause_goal", None)
+                if task.resume is not None and pause_goal is not None:
+                    # #1980: first, or its next turn starts at the interrupt.
+                    outcome.goal_paused = await pause_goal(task.resume.value)
                 # #845: a turn waiting on an approval ends through the CLI's
                 # native interrupt (no further model call); a live session is
                 # then idle and closes cleanly just below.
@@ -10580,7 +10587,36 @@ async def handle_message(
         finally:
             live_notice_sender["busy"] = False
 
+    async def _say_goal(text: str) -> None:
+        with contextlib.suppress(Exception):
+            await cfg.transport.send(
+                channel_id=incoming.channel_id,
+                message=RenderedMessage(text=text),
+                options=SendOptions(
+                    reply_to=turn_router.last_reply_to,
+                    notify=False,
+                    thread_id=incoming.thread_id,
+                ),
+            )
+
+    async def _settle_stopped_goal() -> None:
+        """#1980: after the card, which doesn't wait for it: a stopped goal stays
+        stopped. The chat's next message starts only after this."""
+        paused, resume = outcome.goal_paused, outcome.resume
+        if paused is False and resume is not None and _session_token(resume):
+            paused = await runner.pause_goal(  # type: ignore[attr-defined]
+                resume.value, gone=True
+            )
+        if paused is None or (running_task and running_task.reset.is_set()):
+            return  # after /new nobody goes on with it
+        from .runners.codex_reads import goal_notice
+
+        await _say_goal(goal_notice(paused))
+
     async def _send_live_notice(kind: str, payload: dict[str, Any]) -> None:
+        if kind == "goal":  # #1981
+            await _say_goal(payload["text"])
+            return
         if kind == "not_run":
             # Per turn, the first one included (no #887 gate: it isn't a
             # session notice).
@@ -11664,6 +11700,7 @@ async def handle_message(
                         "elapsed_s": elapsed,
                     }
                 )
+            await _settle_stopped_goal()
             return
 
         if outcome.cancelled:
@@ -11743,6 +11780,7 @@ async def handle_message(
                 delete_tag="cancel",
                 thread_id=incoming.thread_id,
             )
+            await _settle_stopped_goal()
             return
 
         if outcome.completed is None:

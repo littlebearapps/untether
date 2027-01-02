@@ -211,7 +211,12 @@ project; the next message then resumes the same thread. If Codex exits unexpecte
   turns them off for Codex.
 
 On exec, every message is its own `codex exec` run and follow-ups queue. If Codex is working towards a goal, it keeps
-starting turns by itself until the goal is done: each turn's answer arrives as its own message, and `/cancel` stops it.
+starting turns by itself until the goal is done: each turn's answer arrives as its own message.
+
+**Goals, on both transports.** `/cancel` and the Cancel button stop the work and pause the goal, and the chat says so.
+Your next message is answered without it; send *carry on with the goal* to start it again. Switching the chat to a
+stricter mode, such as Safe, pauses a goal that is still working too. The turn at work ends in the old mode, and no
+new one starts in it.
 
 ## Context and compaction
 

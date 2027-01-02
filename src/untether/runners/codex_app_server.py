@@ -88,6 +88,7 @@ from .codex import (
     _warning_display_text,
     _webhook_safe_trigger,
     codex_child_env,
+    stricter_mode_now,
 )
 from .codex_rpc import (
     DECLINE_HANDLERS,
@@ -854,6 +855,14 @@ class AppServerRunState(CodexRunState):
     # #1689: the turn Untether interrupted (/cancel, /new, time limit); its
     # unanswered cards read "Cancelled", not "Withdrawn by Codex".
     interrupted_turn: str | None = None
+    # #1980: the goal's status as Codex last reported it (``thread/goal/updated``,
+    # at a resume too); None: no goal. ``goal_refused``: it wasn't paused.
+    goal_status: str | None = None
+    goal_refused: bool = False
+    # #1981: said to the chat once Codex has answered.
+    goal_notice: str | None = None
+    # The goal's turn that began after the switch to a stricter mode.
+    goal_stopped_turn: str | None = None
     # #1412: the main thread's turn/completed arrived (any status); mirrored
     # onto ``JsonlStreamState.saw_result`` for session.summary.
     saw_result: bool = False
@@ -1345,6 +1354,9 @@ class CodexAppServerRunner(CodexRunner):
                     if state.unread_steers is not None:
                         unread, state.unread_steers = state.unread_steers, None
                         await _notify(state, "not_run", unread)
+                    if state.goal_notice is not None:
+                        text, state.goal_notice = state.goal_notice, None
+                        await _notify(state, "goal", {"text": text})
                     while state.outbox and (
                         state.live_mode or not stream.did_emit_completed
                     ):
@@ -1394,6 +1406,25 @@ class CodexAppServerRunner(CodexRunner):
                 with anyio.CancelScope(shield=True), anyio.move_on_after(5):
                     await _live_ended(state, died=idle_at_eof and not cancelled)
 
+    @staticmethod
+    def _goal_outlived_mode(state: AppServerRunState) -> bool:
+        return (
+            state.goal_status == "active"
+            and state.thread_id is not None
+            and stricter_mode_now(state.spawn_options) is not None
+        )
+
+    async def pause_goal(self, session_id: str, *, gone: bool = False) -> bool | None:
+        if not gone:
+            return await pause_goal(session_id)
+        try:
+            return await codex_reads.pause_goal(self, session_id)
+        except codex_reads.CodexReadError as exc:
+            logger.warning(
+                "codex.goal.pause_failed", session_id=session_id, error=exc.kind
+            )
+            return False  # asked only about one that was active
+
     async def _live_tick(self, state: AppServerRunState) -> bool:
         """#964-3b: one lifecycle check of a live run, between reads. True
         ends the read loop (a close the process didn't honour in the exit
@@ -1407,6 +1438,11 @@ class CodexAppServerRunner(CodexRunner):
                 state.closed_at is not None
                 and now - state.closed_at > self.exit_grace_s
             )
+        if self._goal_outlived_mode(state) and state.goal_mode is None:
+            # #1981: the turn at work ends as it began; none follows it.
+            state.goal_mode = stricter_mode_now(state.spawn_options)
+            with contextlib.suppress(CodexRpcClosed, CodexRpcWriteTimeout):
+                await state.peer.submit(*codex_reads.goal_pause(state.thread_id))
         if state.lock.locked():
             # A follow-up is being written and its answer is read by this
             # task: waiting for the lock here would stall both.
@@ -2643,6 +2679,16 @@ class CodexAppServerRunner(CodexRunner):
         if msg.method == "turn/interrupt":
             # #964-3b: a live /cancel's interrupt; its turn/completed ends it.
             return []
+        if msg.method == "thread/goal/set":
+            paused = msg.error is None
+            if paused:
+                state.goal_status = "paused"
+            else:
+                state.goal_refused = True
+                logger.warning("codex.goal.pause_refused", error=msg.error.message)
+            if state.goal_mode is not None:
+                state.goal_notice = codex_reads.goal_notice(paused, state.goal_mode)
+            return []
         read = state.read_waits.pop(msg.id, None)  # type: ignore[arg-type]
         if read is not None:
             # §16 item 6: a follow-up's trust re-read, never the handshake's.
@@ -3066,6 +3112,13 @@ class CodexAppServerRunner(CodexRunner):
         if msg.method == cas.SETTINGS_NOTIFICATION:
             self._on_thread_settings(msg.params, state)
             return []
+        if msg.method in ("thread/goal/updated", "thread/goal/cleared"):
+            if state.thread_id in (None, msg.params.get("threadId")):
+                goal = msg.params.get("goal")
+                state.goal_status = (
+                    goal.get("status") if isinstance(goal, dict) else None
+                )
+            return []
         if msg.method not in cas.NOTIFICATION_TYPES:
             if msg.method not in state.seen_unknown:
                 state.seen_unknown.add(msg.method)
@@ -3173,6 +3226,21 @@ class CodexAppServerRunner(CodexRunner):
             state.turn_compact = wait.compact
             _settle_start(state, wait)
         state.turn_reason, state.turn_command_uuid = reason, command_uuid
+        if reason == "unknown" and self._goal_outlived_mode(state):
+            # #1981: it began after the switch, in the mode of before.
+            if state.goal_mode is None:
+                state.goal_mode = stricter_mode_now(state.spawn_options)
+                state.outbox.append(
+                    ("request", *codex_reads.goal_pause(state.thread_id))
+                )
+            state.goal_stopped_turn = turn.id
+            state.outbox.append(
+                (
+                    "request",
+                    "turn/interrupt",
+                    {"threadId": state.thread_id, "turnId": turn.id},
+                )
+            )
         logger.info(
             "codex.app_server.turn_started",
             turn=state.completed_turns + 1,
@@ -3548,9 +3616,13 @@ class CodexAppServerRunner(CodexRunner):
         )
         if state.card_stop and turn.status == "interrupted":
             error = _STOPPED_BY_CARD
+        if stopped := state.goal_stopped_turn == turn.id:
+            error = (
+                f"\N{OCTAGONAL SIGN} Stopped: this chat is in {state.goal_mode} now."
+            )
         code = codex_error_code(turn.error.codex_error_info) if turn.error else None
         usage = {"codex_error_info": code} if code else None
-        if error == _STOPPED_BY_CARD:
+        if stopped or error == _STOPPED_BY_CARD:
             # #1443: as on the first turn — a deliberate stop, no "send again".
             usage = {**(usage or {}), "user_stopped": True}
         return [
@@ -4214,6 +4286,33 @@ async def close_steer_window(session_id: str, reason: str) -> bool:
         "codex.live_session.steer_window_closed", session_id=session_id, reason=reason
     )
     return True
+
+
+async def pause_goal(session_id: str, *, bound_s: float = 1.0) -> bool | None:
+    """#1980: pause the goal through the run's own process (~30 ms on 0.180.0),
+    before its turn is interrupted: an interrupt leaves it active, and Codex goes
+    on with it at the next resume. None: no active goal. False: not confirmed."""
+    state = _RUNS_BY_THREAD.get(session_id)
+    if state is None:
+        return False  # no thread yet, or not any more
+    if state.goal_status != "active":
+        return None
+    state.goal_refused = False
+    state.goal_mode = None  # the stop says it
+    try:
+        await state.peer.submit(*codex_reads.goal_pause(session_id))  # type: ignore[union-attr]
+    except (CodexRpcClosed, CodexRpcWriteTimeout):
+        return False
+    # Polled: the reader (another task) takes the answer.
+    with anyio.move_on_after(bound_s):
+        while True:
+            if state.goal_status != "active" or state.goal_refused:
+                break
+            await anyio.sleep(0.02)
+    logger.info("codex.goal.stopped", session_id=session_id, paused=state.goal_status)
+    if state.goal_status == "active":
+        return False
+    return True if state.goal_status == "paused" else None
 
 
 async def interrupt_pending_turn(
