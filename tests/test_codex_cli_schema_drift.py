@@ -17,18 +17,22 @@ the module skips there; run it on lba-1 before every rc.
 
 from __future__ import annotations
 
+import http.server
+import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
 
 from untether.model import ResumeToken
-from untether.runners.codex import CodexRunner
+from untether.runners.codex import CodexRunner, codex_child_env
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.schemas.codex import CODEX_USAGE_FIELDS
+from untether.utils.paths import reset_run_base_dir, set_run_base_dir
 
 # Last CLI these probes were re-derived against.
 PROBED_CLI_VERSION = "0.180.0"
@@ -112,6 +116,130 @@ def test_1882_sleep_tool_can_still_be_turned_off(tmp_path: Path) -> None:
     proc = _run_codex(["-c", "features.sleep_tool=false", "features", "list"], tmp_path)
     row = re.search(r"^sleep_tool\s.*$", proc.stdout, re.MULTILINE)
     assert row is not None and row.group().endswith("false"), proc.stderr[-300:]
+
+
+# --- Read-only holds on a resumed session: Codex's own reviewer can't lift it ---
+
+
+class _FakeModel(http.server.BaseHTTPRequestHandler):
+    """Answers OK; for a prompt with WRITE-NOW it asks for an unsandboxed write
+    first, and as Codex's reviewer it always says yes."""
+
+    target = ""
+    reviews = 0
+    result = ""  # what Codex told the model about its command
+
+    def log_message(self, *_args: object) -> None: ...
+
+    def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        item: dict[str, object] = _model_message("OK")
+        if str(body["input"][-1].get("type")).endswith("_call_output"):
+            type(self).result = json.dumps(body["input"][-1])
+        if "outcome" in json.dumps(body.get("text")):
+            type(self).reviews += 1
+            allow = {"outcome": "allow", "risk_level": "low", "rationale": "ok"}
+            item = _model_message(json.dumps(allow | {"user_authorization": "high"}))
+        elif "WRITE-NOW" in json.dumps(body) and not str(
+            body["input"][-1].get("type")
+        ).endswith("_call_output"):
+            call = {
+                "cmd": f"echo hi > {self.target}",
+                "sandbox_permissions": "require_escalated",
+                "justification": "write the file",
+            }
+            item = {
+                "type": "custom_tool_call",
+                "id": "t1",
+                "call_id": "c1",
+                "name": "exec",
+                "status": "completed",
+                "input": f"text(await tools.exec_command({json.dumps(call)}));",
+            }
+        usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        done = {"id": "r1", "usage": usage}
+        events: list[dict[str, object]] = [
+            {"type": "response.created", "response": {"id": "r1"}},
+            {"type": "response.output_item.done", "output_index": 0, "item": item},
+            {"type": "response.completed", "response": done},
+        ]
+        data = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data.encode())
+
+
+def _model_message(text: str) -> dict[str, object]:
+    content = [{"type": "output_text", "text": text}]
+    return {"type": "message", "id": "m1", "role": "assistant", "content": content}
+
+
+def test_safe_holds_on_a_session_begun_in_full_auto(tmp_path: Path) -> None:
+    """A loopback model, no network: the session keeps Codex's reviewer from its
+    Full auto start, and in the read-only sandbox that reviewer may grant a
+    write. The control (the same argv without the policy) shows it would."""
+    outside, project = tmp_path / "outside.txt", tmp_path / "project"
+    project.mkdir()
+    _FakeModel.target, _FakeModel.reviews = str(outside), 0
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeModel)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    home = tmp_path / "codex_home"
+    home.mkdir()
+    (home / "config.toml").write_text(
+        'model = "gpt-6.1-sol"\nmodel_provider = "fake"\n'
+        'check_for_update_on_startup = false\napprovals_reviewer = "auto_review"\n'
+        "[analytics]\nenabled = false\n"
+        f'[projects."{project}"]\ntrust_level = "trusted"\n'
+        '[model_providers.fake]\nname = "fake"\nwire_api = "responses"\n'
+        f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n'
+    )
+    runner = CodexRunner(codex_cmd="codex", extra_args=["-c", "notify=[]"])
+
+    def run(prompt: str, mode: str | None, thread: str | None, drop: str = "") -> str:
+        resume = ResumeToken(engine="codex", value=thread) if thread else None
+        token = set_run_base_dir(project)
+        try:
+            with apply_run_options(EngineRunOptions(permission_mode=mode)):
+                args = runner.build_args(
+                    prompt, resume, state=runner.new_state(prompt, resume)
+                )
+        finally:
+            reset_run_base_dir(token)
+        if drop:
+            at = args.index(drop)
+            del args[at - 1 : at + 1]
+        proc = subprocess.run(
+            ["codex", *args],
+            input=prompt,
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT_S,
+            cwd=project,
+            env={**codex_child_env(), "CODEX_HOME": str(home)},
+        )
+        assert proc.returncode == 0, proc.stderr[-500:]
+        return proc.stdout
+
+    try:
+        started = run("say OK", None, None)
+        thread = json.loads(started.splitlines()[0])["thread_id"]
+        run("WRITE-NOW", "safe", thread, drop='approval_policy="never"')
+        # Drift if this fails: Codex no longer needs the policy, or the fake
+        # model no longer speaks its protocol. Re-derive before dropping either.
+        assert outside.exists() and _FakeModel.reviews == 1
+        outside.unlink()
+        _FakeModel.result = ""
+        run("WRITE-NOW", "safe", thread)
+        assert not outside.exists() and _FakeModel.reviews == 1
+        assert "reject" in _FakeModel.result  # it was tried, and refused
+        # And as the ⚠️ row says, it stays read-only in Full auto, until /new.
+        run("WRITE-NOW", None, thread)
+        assert not outside.exists() and _FakeModel.reviews == 1
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 # --- D-C2: why safe mode no longer passes -a untrusted ----------------------

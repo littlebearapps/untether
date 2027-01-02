@@ -42,11 +42,16 @@ from untether.runner_bridge import (
     IncomingMessage,
     handle_message,
 )
+from untether.runners import antigravity as agy_mod
 from untether.runners import claude as claude_mod
 from untether.runners.antigravity import AntigravityRunner
 from untether.runners.run_options import EngineRunOptions
 from untether.utils.antigravity_state import CancelledStore
-from untether.utils.paths import reset_run_channel_id, set_run_channel_id
+from untether.utils.paths import (
+    get_run_channel_id,
+    reset_run_channel_id,
+    set_run_channel_id,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -119,15 +124,27 @@ async def test_a_run_keeps_its_turn_over_a_mode_change(
     an earlier message was cancelled."""
     runner, plain = engine
     again = ResumeToken(engine=plain.engine, value="", is_continue=True)
-    changed: list[object] = []
     transport = FakeTransport()
+    first_ready = anyio.Event()
+    contended = anyio.Event()
+    starts: list[int] = []
+    lock_for = runner.lock_for
 
-    async def at_start(chat_id: Any, _thread: Any, _engine: str, _options: Any) -> Any:
-        if chat_id != 1 or changed:
-            return None
-        changed.append(chat_id)
-        await anyio.sleep(0.3)  # the other one is waiting by now
-        return EngineRunOptions(permission_mode="plan"), "Runs in plan mode"
+    def observe_lock(token: ResumeToken) -> anyio.Semaphore:
+        lock = lock_for(token)
+        if get_run_channel_id() == 2 and token == plain and lock.value == 0:
+            contended.set()
+        return lock
+
+    monkeypatch.setattr(runner, "lock_for", observe_lock)
+
+    async def at_start(chat_id: int, _thread: Any, _engine: str, _options: Any) -> Any:
+        starts.append(chat_id)
+        if len(starts) == 1:
+            first_ready.set()
+            await contended.wait()  # chat 2 has tried the same session lock
+            return EngineRunOptions(permission_mode="plan"), "Runs in plan mode"
+        return None
 
     monkeypatch.setattr(arrival_mode, "_AT_START", at_start)
     if plain.engine == "claude":
@@ -158,9 +175,21 @@ async def test_a_run_keeps_its_turn_over_a_mode_change(
     with anyio.fail_after(40), structlog.testing.capture_logs() as logs:
         async with anyio.create_task_group() as tg:
             tg.start_soon(one, 1, again if continue_first else plain)
-            await anyio.sleep(0.1)
+            await first_ready.wait()
             tg.start_soon(one, 2, plain if continue_first else again)
-    assert changed
+
+        # A /continue can meet a live Claude turn or time out waiting for
+        # the lock. Only resend chat 2's refused /continue, once both runs
+        # have ended. A resume by id must always wait.
+        engine_mod = claude_mod if plain.engine == "claude" else agy_mod
+        if not continue_first and any(
+            c["channel_id"] == 2 and engine_mod.CONTINUE_BUSY_TEXT in c["message"].text
+            for c in transport.send_calls
+        ):
+            assert starts == [1, 1]
+            await one(2, again)
+    assert starts == [1, 1, 2]
+    assert sum(e["event"] == "runner.start" for e in logs) == 2
     assert (tmp_path / "log").read_text().split() == ["run", "run"]
     finals = [
         c["channel_id"] for c in transport.send_calls if "done" in c["message"].text

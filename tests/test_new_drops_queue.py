@@ -26,14 +26,14 @@ from untether.runner_bridge import ExecBridgeConfig, IncomingMessage, handle_mes
 from untether.runners.mock import MockRunner, Return, ScriptRunner
 from untether.scheduler import ThreadJob, ThreadScheduler
 from untether.settings import TelegramTopicsSettings
-from untether.telegram.bridge import TelegramBridgeConfig
+from untether.telegram.bridge import CANCEL_CALLBACK_DATA, TelegramBridgeConfig
 from untether.telegram.chat_sessions import ChatSessionStore, resolve_sessions_path
 from untether.telegram.commands.topics import (
     _handle_chat_new_command,
     _handle_new_command,
 )
 from untether.telegram.topic_state import TopicStateStore
-from untether.telegram.types import TelegramIncomingMessage
+from untether.telegram.types import TelegramCallbackQuery, TelegramIncomingMessage
 from untether.transport import MessageRef
 from untether.transport_runtime import TransportRuntime
 
@@ -309,6 +309,165 @@ async def test_new_drops_a_job_taken_off_the_queue_but_not_running_yet(
     assert runner.prompts == ["A"]
     assert stored is None
     assert any(t.startswith(NOTICE) for t in _texts(transport))
+
+
+@pytest.mark.parametrize("stop", ["/cancel", "/cancel to the card", "button", "/new"])
+@pytest.mark.parametrize(
+    ("before_run", "refused"),
+    [
+        ("preparing", None),
+        ("preparing", "budget"),
+        ("preparing", "restart"),
+        ("handing over", None),
+    ],
+)
+async def test_1955_a_stop_before_the_followups_run_begins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+    before_run: str,
+    refused: str | None,
+) -> None:
+    """B has left the queue and its run isn't registered yet. The card keeps
+    saying it was stopped when the run would have been refused anyway."""
+    from untether import live_sessions
+
+    waiting, release = anyio.Event(), anyio.Event()
+    first_done = anyio.Event()
+
+    async def wait() -> None:
+        if first_done.is_set():
+            waiting.set()
+            await release.wait()
+
+    if before_run == "preparing":
+        original = telegram_loop._resolve_engine_run_options
+
+        async def options(*args: Any, **kw: Any) -> Any:
+            await wait()
+            return await original(*args, **kw)
+
+        monkeypatch.setattr(telegram_loop, "_resolve_engine_run_options", options)
+    else:
+
+        async def handoff(session_id: str, timeout_s: float) -> str:
+            await wait()
+            return "free"
+
+        monkeypatch.setattr(
+            live_sessions.live_backend("claude"),
+            "wait_for_handoff",
+            handoff,
+            raising=False,
+        )
+
+    async def script(runner: HeldRunner, transport: FakeTransport):
+        yield _msg("B", 11)
+        # A has had a queued card as well.
+        await _wait_for(lambda: "".join(_texts(transport)).count("queued") == 2)
+        card = _card_for(transport, 11)
+        first_done.set()
+        yield _msg("/cancel", 12)  # A ends; B is next
+        with anyio.fail_after(5):
+            await waiting.wait()
+        await anyio.sleep(0.1)
+        sent.append(len(transport.send_calls))
+        if stop == "button":
+            yield TelegramCallbackQuery(
+                transport="telegram",
+                chat_id=CHAT,
+                message_id=card.message_id,
+                callback_query_id="q",
+                data=CANCEL_CALLBACK_DATA,
+                sender_id=CHAT,
+            )
+        else:
+            reply_to = card.message_id if stop.endswith("card") else None
+            yield _msg(stop.split()[0], 13, reply_to_message_id=reply_to)
+        await anyio.sleep(0.1)
+        if refused == "budget":
+            monkeypatch.setattr("untether.budget_gate.daily_gate", lambda _: (9.0, 5.0))
+        elif refused == "restart":
+            monkeypatch.setattr("untether.shutdown.is_shutting_down", lambda: True)
+        release.set()
+
+    sent: list[int] = []
+    runner, transport, _ = await _drive(tmp_path, script, engine="claude")
+
+    assert runner.prompts == ["A"]
+    card = _card_for(transport, 11)
+    last = [c for c in transport.edit_calls if c["ref"] == card][-1]
+    assert ("cancelled" if stop != "/new" else NOTICE) in last["message"].text
+    assert card not in transport.delete_calls
+    replies = [c["message"].text for c in transport.send_calls[sent[0] :]]
+    assert not any("nothing" in t or "udget" in t for t in replies)
+
+
+@pytest.mark.parametrize("stop", ["/cancel", "button"])
+async def test_1955_a_stop_right_behind_the_card_of_an_idle_chats_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """As seen live: no run before it. A resumed session's message gets a queued
+    card too, and is stopped while its run is still being prepared."""
+    preparing, release = anyio.Event(), anyio.Event()
+    original = telegram_loop._resolve_engine_run_options
+
+    async def options(*args: Any, **kw: Any) -> Any:
+        preparing.set()
+        await release.wait()
+        return await original(*args, **kw)
+
+    monkeypatch.setattr(telegram_loop, "_resolve_engine_run_options", options)
+
+    async def script(runner: HeldRunner, transport: FakeTransport):
+        if stop == "button":
+            yield TelegramCallbackQuery(
+                transport="telegram",
+                chat_id=CHAT,
+                message_id=_card_for(transport, 10).message_id,
+                callback_query_id="q",
+                data=CANCEL_CALLBACK_DATA,
+                sender_id=CHAT,
+            )
+        else:
+            yield _msg("/cancel", 11)
+        await anyio.sleep(0.1)
+        release.set()
+        await anyio.sleep(0.3)
+        if runner.prompts:
+            yield _msg("/cancel", 12)  # missed: end it, so the test can fail
+
+    runner, transport, _ = await _drive(tmp_path, script, first_up=preparing)
+    assert runner.prompts == []
+    card = _card_for(transport, 10)
+    last = [c for c in transport.edit_calls if c["ref"] == card][-1]
+    assert "cancelled" in last["message"].text
+    assert not any("nothing" in t for t in _texts(transport))
+
+
+@pytest.mark.parametrize("dropped", [True, False])
+async def test_1955_a_stopped_message_gets_no_engine_unavailable_error(
+    dropped: bool,
+) -> None:
+    from untether.telegram import arrival_order
+    from untether.telegram.commands.executor import _send_runner_unavailable
+
+    transport = FakeTransport()
+    token = arrival_order.SETTLED.set(lambda: dropped)
+    try:
+        await _send_runner_unavailable(
+            ExecBridgeConfig(
+                transport=transport, presenter=MarkdownPresenter(), final_notify=True
+            ),
+            chat_id=CHAT,
+            user_msg_id=11,
+            resume_token=None,
+            runner=HeldRunner("codex"),
+            reason="not installed",
+        )
+    finally:
+        arrival_order.SETTLED.reset(token)
+    assert len(transport.send_calls) == (0 if dropped else 1)
 
 
 async def test_a_run_from_before_new_never_saves_its_session(
