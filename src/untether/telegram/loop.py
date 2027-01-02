@@ -83,6 +83,7 @@ from .chat_prefs import ChatPrefsStore, resolve_prefs_path, shared_prefs_store
 from .chat_sessions import ChatSessionStore, resolve_sessions_path
 from .client import poll_incoming
 from .commands.cancel import (
+    INTERRUPTED,
     goal_checked,
     handle_callback_cancel,
     handle_cancel,
@@ -1435,7 +1436,7 @@ async def _cleanup_orphan_progress(cfg: TelegramBridgeConfig) -> None:
                 text=(
                     f"\u26a0\ufe0f {trigger_hint}"
                     if trigger_hint
-                    else "\u26a0\ufe0f Interrupted by an Untether restart \u2014"
+                    else f"\u26a0\ufe0f {INTERRUPTED} \u2014"
                     " send your message again to carry on."
                 ),
             )
@@ -5579,6 +5580,8 @@ async def run_main_loop(
                 await settings_barrier.wait_before(
                     msg.chat_id, msg.message_id, waiter="cancel"
                 )
+                if thread_filter_for(msg) is None:  # a reply's chain is no topic
+                    msg = replace(msg, thread_id=None)
                 topic_key = resolve_topic_key(msg)
                 _, ambient = await resolve_ambient_context(msg.chat_id, topic_key)
                 context = cfg.runtime.resolve_message(

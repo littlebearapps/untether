@@ -686,6 +686,7 @@ async def handle_callback_cancel(
         await _say_loop_goes_on(cfg, query.chat_id, query.message_id, running_task)
 
 
+INTERRUPTED = "Interrupted by an Untether restart"  # a card left by a restart
 # #1993: what ``pause_saved_goal`` is looking at: (chat, thread, over).
 _GOAL_CHECKS: list[tuple[int, int | None, anyio.Event]] = []
 _GOAL_UNCHECKED = (
@@ -741,24 +742,38 @@ async def _pause_saved_goal(
     runner = cfg.runtime.resolve_runner(resume_token=saved, engine_override=None).runner
     if not isinstance(runner, CodexRunner):
         return None
-    # A reply is about that card only: not another session's, or another engine's
-    # with its resume line hidden.
+    # A reply is about that card only. With its resume line hidden, it still has
+    # to be a card that this session can have left.
     card = msg.routing_reply_text or ""
     named = cfg.runtime.resolve_message(
         text="", reply_text=msg.routing_reply_text
     ).resume_token
-    if named not in (None, saved) or (
-        is_finished_message(card) and card.split(HEADER_SEP, 2)[1] != saved.engine
+    if (
+        msg.reply_to_message_id is not None
+        and named != saved
+        and not (
+            named is None
+            and (
+                INTERRUPTED in card
+                or (
+                    is_finished_message(card)
+                    and card.split(HEADER_SEP, 2)[1] == saved.engine
+                )
+            )
+        )
     ):
         return None
     tf = thread_filter_for(msg)
     lock = runner.lock_for(saved)
     # A run is at work on it (here or in another chat), or this /cancel is for
     # another one: each pauses its own goal.
-    if lock.value == 0 or any(
-        task.resume != saved
-        for ref, task in running_tasks.items()
-        if ref.channel_id == msg.chat_id and (tf is None or tf(task.thread_id))
+    if lock.value == 0 or (
+        named != saved
+        and any(
+            task.resume != saved
+            for ref, task in running_tasks.items()
+            if ref.channel_id == msg.chat_id and (tf is None or tf(task.thread_id))
+        )
     ):
         return None
     async with lock:  # the chat's next message waits for it

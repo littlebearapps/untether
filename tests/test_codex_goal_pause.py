@@ -1261,11 +1261,25 @@ async def test_cancel_leaves_a_session_alone_that_a_run_is_using(
         # Resume lines are hidden.
         ("error · codex · 3s\n\nhi", True),
         ("done · claude · 3s\n\nhi", False),
+        ("working · claude · 3s\n\nhi", False),
+        ("⚠️ Interrupted by an Untether restart — send your message again", True),
+        ("🏓 pong — up 3m", False),
+        (None, False),
     ],
-    ids=["its own", "another session", "claude", "codex, hidden", "claude, hidden"],
+    ids=[
+        "its own",
+        "another session",
+        "claude",
+        "codex, hidden",
+        "claude, hidden",
+        "claude at work",
+        "a restart",
+        "pong",
+        "another person",
+    ],
 )
 async def test_a_reply_is_about_that_card_only(
-    saved_chat: _SavedChat, card: str, mine: bool
+    saved_chat: _SavedChat, card: str | None, mine: bool
 ) -> None:
     chat = saved_chat
     chat.beside_claude("codex")
@@ -1275,10 +1289,48 @@ async def test_a_reply_is_about_that_card_only(
 
     async def script() -> Any:
         msg = _msg("/cancel", 11, reply_to_message_id=3)
-        yield replace(msg, reply_to_text=card, reply_to_is_self=True)
+        yield replace(
+            msg, reply_to_text=card or "hi", reply_to_is_self=card is not None
+        )
 
     await chat.run(script)
     assert chat.paused == ([SAVED.value] if mine else [])
+
+
+async def test_a_reply_in_a_supergroup_finds_the_senders_session(
+    saved_chat: _SavedChat,
+) -> None:
+    """There, a reply's thread is its chain of replies, not a topic."""
+    chat = saved_chat
+    await chat.save(owner=5)
+    group = {"chat_type": "supergroup", "sender_id": 5, "thread_id": 6}
+
+    async def script() -> Any:
+        msg = _msg("/cancel", 11, reply_to_message_id=8)
+        card = f"error · codex · 3s\n\n↩️ codex resume {_ex.THREAD}"
+        yield replace(msg, reply_to_text=card, reply_to_is_self=True, **group)
+
+    await chat.run(script)
+    assert chat.paused == [SAVED.value]
+
+
+async def test_a_reply_to_its_own_card_counts_beside_another_run(
+    saved_chat: _SavedChat,
+) -> None:
+    chat = saved_chat
+
+    async def saved(_msg: Any) -> ResumeToken:
+        return SAVED
+
+    cfg = make_cfg(chat.transport, chat.runner)
+    other = RunningTask(resume=ResumeToken("codex", OTHER))
+    running = {MessageRef(channel_id=CHAT, message_id=3): other}
+    for card in ("error · codex · 3s\n\nhi", f"↩️ codex resume {_ex.THREAD}"):
+        assert chat.paused == []
+        msg = _msg("/cancel", 11, reply_to_message_id=8)
+        msg = replace(msg, reply_to_text=card, reply_to_is_self=True)
+        await pause_saved_goal(cfg, msg, running, saved, lambda: False)
+    assert chat.paused == [SAVED.value]
 
 
 @pytest.mark.parametrize("mine", [True, False])
