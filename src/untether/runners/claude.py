@@ -2489,9 +2489,12 @@ class ClaudeStreamState:
     # outline card since. None: can't be told, so it's no longer Claude's.
     plan_written: dict[str, str | None] = field(default_factory=dict)
     # #1961: those known only from an Edit: the plan is older than this process.
+    # #1990: or from a full Write over a text that wasn't as Claude left it.
     plan_older: set[str] = field(default_factory=set)
     # #1979: of those, the ones Claude's Edit found as an earlier process left them.
     plan_resumed: set[str] = field(default_factory=set)
+    # #1990: the full Writes that seemed to find such a text. Their result tells.
+    plan_unsure: set[str] = field(default_factory=set)
     # #1961, #1978: plan-auto found a plan that wasn't Claude's. It approves none
     # until the person has approved one on a card (cron or webhook run: until the
     # next turn). A message is no approval: it may have been sent before the card.
@@ -8159,13 +8162,20 @@ def _observe_plan_file_write(
         return
     content = raw_input.get("content") if tool_name == "Write" else None
     # An Edit/MultiEdit changes part of the file: read it from disk later.
-    state.plan_writes[tool_use_id] = (
-        file_path,
-        # Line endings as when it's read back.
-        content.replace("\r\n", "\n") if isinstance(content, str) else None,
-        False,
-    )
+    # Line endings as when it's read back.
+    content = content.replace("\r\n", "\n") if isinstance(content, str) else None
+    state.plan_writes[tool_use_id] = file_path, content, False
     state.plan_file_path = file_path
+    absent = not os.path.lexists(file_path)
+    found = _read_plan_file(file_path)
+    if content is not None and not _plan_untouched(
+        state,
+        file_path,
+        found,
+        # Read late, it's on disk already, and only the result tells what it found.
+        absent=absent or found == content,
+    ):
+        state.plan_unsure.add(tool_use_id)
 
 
 def _note_plan_basis(
@@ -8270,6 +8280,25 @@ def _plan_as_left(path: str, text: Any) -> bool:
     )
 
 
+def _plan_untouched(
+    state: ClaudeStreamState, path: str, found: Any, *, absent: bool
+) -> bool:
+    """#1990: what a full Write *found* is as Claude left it, or there was no file.
+    If not, Claude may have carried on a text that nobody was shown."""
+    if (path in state.plan_older and path not in state.plan_resumed) or (
+        state.plan_written.get(path, "") is None
+    ):
+        return False  # until the person has approved it on a card
+    if absent:
+        return True
+    if path in state.plan_written:
+        return (
+            isinstance(found, str)
+            and found.replace("\r\n", "\n") == state.plan_written[path]
+        )
+    return _plan_as_left(path, found)
+
+
 def _set_plan_written(state: ClaudeStreamState, path: str, text: str | None) -> None:
     state.plan_written[path] = text
     if path in state.plan_older and path not in state.plan_resumed:
@@ -8328,6 +8357,7 @@ def _plan_is_claudes(state: ClaudeStreamState, request_id: str) -> bool:
     stand for a change by something else. True when there is nothing to compare:
     no write in this process, or one without a result yet."""
     path, before = state.plan_bases.get(request_id, (None, frozenset()))
+    before -= state.plan_unsure
     if path not in state.plan_written or any(
         file == path and not done and use_id in before
         for use_id, (file, _, done) in state.plan_writes.items()
@@ -8345,7 +8375,7 @@ def _plan_from_before(state: ClaudeStreamState, request_id: str) -> bool:
     if path in state.plan_written and path not in state.plan_older:
         return False
     if any(
-        file == path and text and use_id in before
+        file == path and text and use_id in before - state.plan_unsure
         for use_id, (file, text, _) in state.plan_writes.items()
     ):
         return False  # one without a result yet
@@ -8364,9 +8394,9 @@ def _plan_file_write_done(
     """A plan-file write has its result. A failed one never was the plan. The
     result can come after a card for a request in the same message: one that
     no longer shows the plan is taken back, and Claude asks again."""
-    if tool_use_id not in state.plan_writes:
+    path, content, done = state.plan_writes.get(tool_use_id, ("", None, True))
+    if done:  # no such write, or its text was approved on a card before this
         return []
-    path, content, _ = state.plan_writes[tool_use_id]
     if ok:  # it stands on its own: that file's writes before it are history
         for older in list(state.plan_writes):
             if older == tool_use_id:
@@ -8374,7 +8404,17 @@ def _plan_file_write_done(
             if state.plan_writes[older][0] == path:
                 del state.plan_writes[older]
         if content is not None:
-            state.plan_older.discard(path)
+            found = report if isinstance(report, dict) else {}
+            if _plan_untouched(
+                state,
+                path,
+                found.get("originalFile"),
+                absent=found.get("type") == "create",
+            ):
+                state.plan_older.discard(path)
+            else:  # #1990: shown in full on its card, also in plan-auto
+                state.plan_older.add(path)
+                state.plan_resumed.discard(path)
             _set_plan_written(state, path, content)
         else:
             if path not in state.plan_written:  # see ``_plan_from_before``
@@ -8556,6 +8596,9 @@ def _note_plan_approved(state: ClaudeStreamState, request_id: str) -> None:
         return
     if _plan_file_holds(path, shown):
         now = shown
+        for use_id, (file, text, _) in state.plan_writes.items():
+            if file == path and text == shown:  # #1990: its result changes nothing
+                state.plan_writes[use_id] = file, text, True
     elif path in state.plan_written:  # blank or gone: the request's own plan
         now = _read_plan_file(path) or ""
     else:
@@ -8635,7 +8678,7 @@ def _plan_auto_may_approve(state: ClaudeStreamState, request_id: str) -> bool:
     waits = [
         content
         for use_id, (file, content, done) in state.plan_writes.items()
-        if file == path and use_id in before and not done
+        if file == path and use_id in before - state.plan_unsure and not done
     ]
     if path is None or not waits:
         return _plan_is_claudes(state, request_id)
@@ -8647,14 +8690,9 @@ def _plan_auto_may_approve(state: ClaudeStreamState, request_id: str) -> bool:
 def _plan_unvouched(state: ClaudeStreamState, request_id: str) -> bool:
     """#1979: a plan from before this process that isn't as Claude left it, or
     nobody knows. Nothing shows who changed it, so plan-auto asks the person."""
-    path, before = state.plan_bases.get(request_id, (None, frozenset()))
-    if path in state.plan_older:
-        # Claude edited it here. A full write on its way vouches for its own text.
-        return path not in state.plan_resumed and not any(
-            _plan_file_holds(path, text)
-            for use_id, (file, text, done) in state.plan_writes.items()
-            if file == path and use_id in before and not done
-        )
+    path, _ = state.plan_bases.get(request_id, (None, frozenset()))
+    if path in state.plan_older:  # Claude changed it here
+        return path not in state.plan_resumed
     return (
         path is not None
         and _plan_from_before(state, request_id)

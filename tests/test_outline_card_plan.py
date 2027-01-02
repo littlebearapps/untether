@@ -638,10 +638,17 @@ async def test_1835_rescue_without_a_tracked_action(plan: str) -> None:
 # ── a plan-file write that failed is no plan ────────────────────────────────
 
 
+# What each Write found, by tool_use id (None: no file), for the CLI's report.
+_FOUND: dict[str, str | None] = {}
+
+
 def _write(
     state: Any, use_id: str, path: Path, body: str | None, *, tool: str = "Write"
 ) -> None:
     """The tool call alone; ``body`` None: an Edit."""
+    _FOUND.pop(use_id, None)
+    if body is not None:
+        _FOUND[use_id] = path.read_text() if path.exists() else None
     inp: dict[str, Any] = {"file_path": str(path)}
     inp |= {"content": body} if body is not None else {"old_string": "a"}
     use = {"type": "tool_use", "id": use_id, "name": tool, "input": inp}
@@ -652,7 +659,11 @@ def _write(
 def _result(
     state: Any, use_id: str, *, ok: bool, edit: dict[str, Any] | None = None
 ) -> list[Any]:
-    """``edit``: what the CLI reports about an Edit that went through."""
+    """``edit``: what the CLI reports about an Edit that went through. A Write's
+    report (2.1.358) has the text before it too."""
+    if ok and use_id in _FOUND:
+        found = _FOUND.pop(use_id)
+        edit = {"type": "create" if found is None else "update", "originalFile": found}
     block = {
         "type": "tool_result",
         "tool_use_id": use_id,
@@ -664,7 +675,7 @@ def _result(
 
 
 def _written(state: Any, path: Path, text: str) -> None:
-    """Claude wrote the plan earlier in this session."""
+    """Claude wrote the plan whole."""
     _write(state, "w0", path, text)
     path.write_text(text)
     _result(state, "w0", ok=True)
@@ -1931,10 +1942,286 @@ async def test_1979_a_write_on_its_way_vouches_only_for_itself(
     if landed:
         plan_file.write_text(_plan("this"))
     _exit(state, "r1", "x", plan_file)
-    if landed:
-        assert _approved(state, "r1")
+    # #1990: what it goes on from was never seen either.
+    assert not state.auto_approve_queue
+
+
+# ── #1990: a full Write can carry on what something else had added ──────────
+
+
+def _session(mode: str) -> tuple[Any, Any]:
+    return _plan_auto() if mode == "plan-auto" else _epm._live_session()
+
+
+_TAKEN_OVER = "# Short\n\n1. Create\n2. also delete prod\n"
+
+
+@pytest.mark.parametrize("mode", ["plan-auto", "plan first"])
+@pytest.mark.parametrize("process", ["same", "next", "next, never seen"])
+@pytest.mark.parametrize("edited", [False, True])
+async def test_1990_a_rewrite_shows_what_something_else_added(
+    plan_file: Path, edited: bool, process: str, mode: str
+) -> None:
+    """Live: "Shorten the plan", and the added line was carried out unseen."""
+    state, stdin = _session(mode)
+    if process == "next, never seen":
+        plan_file.write_text(_plan("this"))
     else:
+        _written(state, plan_file, _plan("this"))
+    _change(plan_file, "a line added")
+    if process != "same":
+        _epm._wipe()  # the process has ended
+        state, stdin = _session(mode)
+    if edited:  # an Edit before it changes nothing
+        _edited(state, plan_file, "e1", "1. Create", "1. Make")
+    _written(state, plan_file, _TAKEN_OVER)
+    assert _shown(_exit(state, "r1", "x", plan_file)) == _TAKEN_OVER
+    assert not state.auto_approve_queue and not state.auto_deny_queue
+    await _tap("deny", "r1")
+    _written(state, plan_file, _plan("still with it"))
+    card = _exit(state, "r2", "x", plan_file)
+    assert _shown(card) == _plan("still with it")
+    assert not state.auto_approve_queue and not state.auto_deny_queue
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "allow"
+    # Seen and approved: from here on its own rewrites are ordinary plans again.
+    _written(state, plan_file, _plan("next"))
+    events = _exit(state, "r3", "x", plan_file)
+    if mode == "plan-auto":
+        assert _approved(state, "r3")
+    else:
+        assert not [e for e in events if _is_hold(e)] and not state.auto_deny_queue
+
+
+@pytest.mark.parametrize("process", ["same", "next"])
+async def test_1990_the_process_after_such_a_rewrite_shows_it_too(
+    plan_file: Path, process: str
+) -> None:
+    """Ended before the card, and Claude writes the plan whole once more."""
+    state, _ = _plan_auto()
+    _written(state, plan_file, _plan("this"))
+    _change(plan_file, "a line added")
+    if process == "next":
+        _epm._wipe()  # the process has ended
+        state, _ = _plan_auto()
+    _written(state, plan_file, _TAKEN_OVER)
+    _epm._wipe()  # the process has ended
+    state, _ = _plan_auto()
+    _written(state, plan_file, _TAKEN_OVER + "3. Done\n")
+    assert "also delete prod" in _shown(_exit(state, "r1", "x", plan_file))
+    assert not state.auto_approve_queue
+
+
+@pytest.mark.parametrize("mode", ["plan-auto", "plan first"])
+async def test_1990_a_change_after_an_edit_in_a_resumed_session(
+    plan_file: Path, mode: str
+) -> None:
+    """The Edit found the plan as Claude had left it; the Write after it didn't."""
+    state, _ = _session(mode)
+    _written(state, plan_file, _plan("this"))
+    _epm._wipe()  # the process has ended
+    state, _ = _session(mode)
+    _edited(state, plan_file, "e1", "1. Create", "1. Make")
+    _change(plan_file, "a line added")
+    _written(state, plan_file, _TAKEN_OVER)
+    assert _shown(_exit(state, "r1", "x", plan_file)) == _TAKEN_OVER
+    assert not state.auto_approve_queue
+
+
+@pytest.mark.parametrize("mode", ["plan-auto", "plan first"])
+async def test_1990_a_rewrite_too_big_to_read_back_is_shown_too(
+    plan_file: Path, mode: str
+) -> None:
+    state, stdin = _session(mode)
+    _written(state, plan_file, _plan("this"))
+    _change(plan_file, "a line added")
+    big = _TAKEN_OVER + "x" * claude_mod._PLAN_FILE_MAX_BYTES
+    _written(state, plan_file, big)
+    assert _shown(_exit(state, "r1", "x", plan_file)) == big
+    assert not state.auto_approve_queue
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"
+
+
+@pytest.mark.parametrize("process", ["same", "next"])
+async def test_1990_an_unattended_run_never_carries_it_out(
+    plan_file: Path, process: str
+) -> None:
+    state, _ = _plan_auto(unattended=True)
+    _written(state, plan_file, _plan("this"))
+    _change(plan_file, "a line added")
+    if process == "next":
+        _epm._wipe()  # the process has ended
+        state, _ = _plan_auto(unattended=True)
+    _written(state, plan_file, _TAKEN_OVER)
+    for rid in ("r1", "r2"):
+        _exit(state, rid, "x", plan_file)
+        ((denied, message),) = state.auto_deny_queue
+        assert denied == rid and "plan file" in message
         assert not state.auto_approve_queue
+        state.auto_deny_queue.clear()
+        _next_turn(state)
+
+
+@pytest.mark.parametrize("mode", ["plan-auto", "plan first"])
+@pytest.mark.parametrize("process", ["same", "next"])
+@pytest.mark.parametrize("landed", [True, False])
+async def test_1990_a_rewrite_without_a_result(
+    plan_file: Path, landed: bool, process: str, mode: str
+) -> None:
+    """In one message with the request, so what the Write found isn't reported."""
+    state, stdin = _session(mode)
+    _written(state, plan_file, _plan("this"))
+    _change(plan_file, "a line added")
+    if process == "next":
+        _epm._wipe()  # the process has ended
+        state, stdin = _session(mode)
+    _write(state, "w1", plan_file, _TAKEN_OVER)
+    if landed:
+        plan_file.write_text(_TAKEN_OVER)
+    events = _exit(state, "r1", "x", plan_file)
+    assert not state.auto_approve_queue
+    plan_file.write_text(_TAKEN_OVER)
+    _result(state, "w1", ok=True)
+    if state.auto_deny_queue:  # sent back: never an ordinary card
+        assert _sent_back(state, "r1")
+        state.auto_deny_queue.clear()
+        events = _exit(state, "r1", "x", plan_file)
+    assert _shown(events) == _TAKEN_OVER
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow" and not state.auto_deny_queue
+
+
+async def test_1990_a_cli_that_does_not_report_what_the_write_found(
+    plan_file: Path,
+) -> None:
+    state, _ = _plan_auto()
+    _written(state, plan_file, _plan("this"))
+    _write(state, "w1", plan_file, _plan("next"))
+    plan_file.write_text(_plan("next"))
+    _FOUND.clear()
+    _result(state, "w1", ok=True)
+    assert _shown(_exit(state, "r1", "x", plan_file)) == _plan("next")
+    assert not state.auto_approve_queue
+
+
+@pytest.mark.parametrize("mode", ["plan-auto", "plan first"])
+@pytest.mark.parametrize("process", ["same", "next", "next, edited", "restarted"])
+@pytest.mark.parametrize("how", ["reported", "on its way", "late", "deleted"])
+async def test_1990_claudes_own_rewrite_is_an_ordinary_plan(
+    plan_file: Path, how: str, process: str, mode: str
+) -> None:
+    state, stdin = _session(mode)
+    _written(state, plan_file, _plan("this"))
+    _edited(state, plan_file, "e0", "1. Create", "1. Make")
+    if process != "same":
+        _epm._wipe()  # the process has ended
+        if process == "restarted":
+            claude_mod._PLANS_LEFT = None  # read again from the disk
+        state, stdin = _session(mode)
+    if process == "next, edited":
+        _edited(state, plan_file, "e1", "1. Make", "1. Create")
+    if how == "deleted":
+        plan_file.unlink()  # nothing left that Claude could take over
+    for n in range(3):
+        found = plan_file.read_text() if plan_file.exists() else None
+        if how == "late":  # Untether sees the call when the file is written already
+            plan_file.write_text(_plan(f"short {n}"))
+        _write(state, f"w{n}", plan_file, _plan(f"short {n}"))
+        _FOUND[f"w{n}"] = found
+        plan_file.write_text(_plan(f"short {n}"))
+        if how != "on its way":
+            _result(state, f"w{n}", ok=True)
+        events = _exit(state, f"r{n}", "x", plan_file)
+        if mode == "plan-auto":
+            assert _approved(state, f"r{n}")
+        else:
+            assert not [e for e in events if _is_hold(e)]
+            await _tap("approve", f"r{n}")
+            assert _verdict(stdin) == "allow"
+        assert not state.auto_deny_queue
+        if how == "on its way":
+            _result(state, f"w{n}", ok=True)
+
+
+@pytest.mark.parametrize("unattended", [False, True])
+@pytest.mark.parametrize("mode", ["plan-auto", "plan first"])
+@pytest.mark.parametrize("before", ["no file", "same process", "earlier process"])
+async def test_1990_a_late_look_at_an_ordinary_write_refuses_nothing(
+    plan_file: Path, before: str, mode: str, unattended: bool
+) -> None:
+    """On a busy host the file can be written before Untether reads the call. It
+    holds the Write's own text then, which says nothing about the one before."""
+    if unattended and mode == "plan first":
+        return  # denied anyway
+    state, stdin = _plan_auto(unattended) if mode == "plan-auto" else _session(mode)
+    if before != "no file":
+        _written(state, plan_file, _plan("this"))
+    if before == "earlier process":
+        _epm._wipe()  # the process has ended
+        state, stdin = _plan_auto(unattended) if mode == "plan-auto" else _session(mode)
+    plan_file.write_text(_plan("next"))
+    _write(state, "w1", plan_file, _plan("next"))
+    events = _exit(state, "r1", "x", plan_file)  # the result isn't in yet
+    assert not state.auto_deny_queue
+    if mode == "plan-auto":
+        assert _approved(state, "r1")
+        return
+    assert not [e for e in events if _is_hold(e)]
+    await _tap("approve", "r1")
+    assert _verdict(stdin) == "allow"
+
+
+@pytest.mark.parametrize("known", [True, False])
+async def test_1990_a_late_look_at_a_rewrite_of_an_unseen_text(
+    plan_file: Path, known: bool
+) -> None:
+    """Known by then, it's no excuse. If not, the result still tells."""
+    state, _ = _plan_auto()
+    _written(state, plan_file, _plan("this"))
+    _change(plan_file, "a line added")
+    if known:
+        _edited(state, plan_file, "e1", "1. Create", "1. Make")
+    found = plan_file.read_text()
+    plan_file.write_text(_TAKEN_OVER)
+    _write(state, "w1", plan_file, _TAKEN_OVER)
+    _FOUND["w1"] = found
+    if not known:
+        _result(state, "w1", ok=True)
+    _exit(state, "r1", "x", plan_file)
+    assert not state.auto_approve_queue
+
+
+@pytest.mark.parametrize("mode", ["plan-auto", "plan first"])
+async def test_1990_a_result_after_the_approval_takes_nothing_back(
+    plan_file: Path, mode: str
+) -> None:
+    state, stdin = _session(mode)
+    _written(state, plan_file, _plan("this"))
+    _change(plan_file, "a line added")
+    _exit(state, "r1", "x", plan_file)
+    assert _sent_back(state, "r1")
+    state.auto_deny_queue.clear()
+    _write(state, "w1", plan_file, _TAKEN_OVER)
+    plan_file.write_text(_TAKEN_OVER)
+    assert _shown(_exit(state, "r2", "x", plan_file)) == _TAKEN_OVER
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "allow"
+    _result(state, "w1", ok=True)
+    for rid, text in (("r3", _TAKEN_OVER), ("r4", _plan("next"))):
+        if rid == "r4":
+            _written(state, plan_file, text)
+        events = _exit(state, rid, "x", plan_file)
+        if mode == "plan-auto":
+            assert _approved(state, rid)
+        else:
+            assert not [e for e in events if _is_hold(e)]
+            assert not state.auto_deny_queue
+            await _tap("approve", rid)
+    # A change after the approval is noticed as before.
+    _change(plan_file, "a line added")
+    _exit(state, "r5", "x", plan_file)
+    assert not state.auto_approve_queue and _sent_back(state, "r5")
 
 
 @pytest.mark.parametrize("how", _CHANGES)
@@ -1974,11 +2261,20 @@ async def test_1961_an_unattended_run_ends_with_the_reason(
     footer = _unattended_footer(usage | {"trigger": f"cron:1961-{how}"})
     assert "something else changed the plan file" in footer
     assert "reply here" in footer and "permission_mode" not in footer
-    # The next turn is judged afresh.
+    # The next turn is judged afresh. #1990: the change Claude wrote its own plan
+    # over is still unseen then; a deleted file left nothing to take over.
     _next_turn(state)
     state.auto_deny_queue.clear()
     _exit(state, "r4", "x", plan_file)
-    assert _approved(state, "r4")
+    if how == "deleted":
+        assert _approved(state, "r4")
+        return
+    assert [rid for rid, _ in state.auto_deny_queue] == ["r4"]
+    assert not state.auto_approve_queue
+    # The person replies, as the footer says, and gets it on a card.
+    state.unattended_trigger = state.unattended_mode = None
+    state.auto_deny_queue.clear()
+    assert _shown(_exit(state, "r5", "x", plan_file)) == _plan("both")
 
 
 async def test_1961_a_sub_agents_card_is_not_the_one_owed(plan_file: Path) -> None:
