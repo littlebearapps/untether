@@ -214,9 +214,17 @@ On exec, every message is its own `codex exec` run and follow-ups queue. If Code
 starting turns by itself until the goal is done: each turn's answer arrives as its own message.
 
 **Goals, on both transports.** `/cancel`, the Cancel button and Stop on an approval card stop the work and pause the goal, and the chat says so.
-Your next message is answered without it; send *carry on with the goal* to start it again. Switching the chat to a
-stricter mode, such as Safe, pauses a goal that is still working too. The turn at work ends in the old mode, and no
-new one starts in it.
+Your next message is answered without it. *carry on with the goal* does the goal's next step and then stops, because
+Codex can't set its own goal going again ([#1994](https://github.com/littlebearapps/untether/issues/1994)). To have it run
+through again, send `/new` and set the goal again.
+
+`/cancel` also works when nothing is running: if a restart or a crash cut the goal off, Untether pauses it then, so that
+your next message doesn't set it going again ([#1993](https://github.com/littlebearapps/untether/issues/1993)). Without a
+`/cancel`, the goal goes on with your next message.
+
+Switching the chat to a stricter mode, such as Safe, pauses a goal that is still working too. The turn at work ends in
+the old mode. If you switch in the last moment of a turn, one more can still start in the old mode before the pause
+([#1995](https://github.com/littlebearapps/untether/issues/1995)); send `/cancel` to stop at once.
 
 ## Context and compaction
 

@@ -257,7 +257,8 @@ def goal_notice(paused: bool, mode: str | None = None) -> str:
     why = f", because this chat is in {mode} now" if mode else ""
     return (
         f"\N{DOUBLE VERTICAL BAR}\N{VARIATION SELECTOR-16} Codex's goal is paused{why}."
-        " To go on with it, send: carry on with the goal"
+        " To have it run through again, send /new and set the goal again."
+        " For its next step only, send: carry on with the goal"
     )
 
 
