@@ -445,6 +445,31 @@ async def test_1955_a_stop_right_behind_the_card_of_an_idle_chats_message(
     assert not any("nothing" in t for t in _texts(transport))
 
 
+@pytest.mark.parametrize("dropped", [True, False])
+async def test_1955_a_stopped_message_gets_no_engine_unavailable_error(
+    dropped: bool,
+) -> None:
+    from untether.telegram import arrival_order
+    from untether.telegram.commands.executor import _send_runner_unavailable
+
+    transport = FakeTransport()
+    token = arrival_order.SETTLED.set(lambda: dropped)
+    try:
+        await _send_runner_unavailable(
+            ExecBridgeConfig(
+                transport=transport, presenter=MarkdownPresenter(), final_notify=True
+            ),
+            chat_id=CHAT,
+            user_msg_id=11,
+            resume_token=None,
+            runner=HeldRunner("codex"),
+            reason="not installed",
+        )
+    finally:
+        arrival_order.SETTLED.reset(token)
+    assert len(transport.send_calls) == (0 if dropped else 1)
+
+
 async def test_a_run_from_before_new_never_saves_its_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

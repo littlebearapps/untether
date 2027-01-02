@@ -160,6 +160,14 @@ def _model_log_fields(meta: dict[str, Any] | None) -> dict[str, object]:
     return {"model": model, "model_display": _short_model_name(model)}
 
 
+def _engine_hook(runner: Any, name: str) -> Any:
+    """An engine's own optional method, also through the executor's wrappers (no
+    resume line, a reasoning warning), which pass on only the ``Runner`` API."""
+    while (inner := getattr(runner, "runner", None)) is not None:
+        runner = inner
+    return getattr(runner, name, None)
+
+
 def _passed_model(runner: Any) -> str | None:
     """#1155: the model this run hands the engine — the chat/topic override
     (run options), else the runner's configured ``model`` — or None when
@@ -3109,6 +3117,9 @@ class RunningTask:
     resume_ready: anyio.Event = field(default_factory=anyio.Event)
     cancel_requested: anyio.Event = field(default_factory=anyio.Event)
     done: anyio.Event = field(default_factory=anyio.Event)
+    # #1980: the chat's next message may resume the session: with ``done``, or
+    # once a stopped goal is paused.
+    session_free: anyio.Event = field(default_factory=anyio.Event)
     context: RunContext | None = None
     # #690: live ProgressEdits for this run — exposes the engine subprocess
     # PID (edits.pid) so the drain's self-restart evidence scan can walk the
@@ -6810,7 +6821,7 @@ async def run_runner_with_cancel(
         )
         outcome.cancelled = True
         outcome.resume = resume_token
-        if hasattr(runner, "pause_goal"):
+        if _engine_hook(runner, "pause_goal") is not None:
             outcome.goal_paused = False  # #1980: of the session it would resume
         if on_spawn is not None:
             on_spawn(False)
@@ -6919,7 +6930,7 @@ async def run_runner_with_cancel(
                                 try:
                                     if on_thread_known is not None:
                                         await on_thread_known(
-                                            evt.resume, running_task.done
+                                            evt.resume, running_task.session_free
                                         )
                                 finally:
                                     running_task.resume_ready.set()
@@ -7096,7 +7107,7 @@ async def run_runner_with_cancel(
                     # back to the queue path (and --resume). #1733: a
                     # /continue waits for this process from here on.
                     await live.close_steer_window(task.resume.value, "cancel")
-                pause_goal = getattr(runner, "pause_goal", None)
+                pause_goal = _engine_hook(runner, "pause_goal")
                 session = task.resume or _session_token(resume_token)
                 if session is not None and pause_goal is not None:
                     # #1980: first, or its next turn starts at the interrupt. The
@@ -7217,7 +7228,7 @@ async def run_runner_with_cancel(
 
             tg.start_soon(run_runner)
             tg.start_soon(thread_pid)
-            if (watch := getattr(runner, "watch_goal_mode", None)) is not None:
+            if (watch := _engine_hook(runner, "watch_goal_mode")) is not None:
                 tg.start_soon(watch, stream_handle)  # #1981
             if running_task is not None:
                 edits.cancel_event = running_task.cancel_requested
@@ -9251,6 +9262,7 @@ async def handle_message(
                 if not sent:
                     # Anyone waiting on this run (a reply routed to it) moves on.
                     running_task.done.set()
+                    running_task.session_free.set()
         progress_ref = progress_state.ref
         last_rendered = progress_state.last_rendered
 
@@ -10606,18 +10618,38 @@ async def handle_message(
                 ),
             )
 
+    def _goal_to_settle() -> bool | None:
+        """#1980: True: paused, to be said. False: to be paused now that the
+        process is gone. None: no goal."""
+        # Codex's last word counts, it may have come during the interrupt.
+        status = getattr(
+            getattr(edits.stream, "engine_state", None), "goal_status", None
+        )
+        if status == "active":
+            return False
+        if status == "paused" and outcome.goal_paused is False:
+            return True
+        return outcome.goal_paused
+
     async def _settle_stopped_goal() -> None:
-        """#1980: after the card, which doesn't wait for it: a stopped goal stays
-        stopped. The chat's next message starts only after this."""
-        # A resumed run may have been stopped before Codex named its session.
-        paused, resume = outcome.goal_paused, outcome.resume or resume_token
-        engine_state = getattr(edits.stream, "engine_state", None)
-        if active := getattr(engine_state, "goal_status", None) == "active":
-            paused = False  # Codex's last word, maybe during the interrupt
-        if paused is False and resume is not None and _session_token(resume):
-            paused = await runner.pause_goal(  # type: ignore[attr-defined]
-                resume.value, gone=True, known=active
-            )
+        """#1980: a stopped goal stays stopped. After the card, which doesn't wait
+        for it; the chat's next message does (``session_free``)."""
+        paused = _goal_to_settle()
+        try:
+            # A resumed run may have been stopped before Codex named its session.
+            resume = _session_token(outcome.resume or resume_token)
+            if paused is False and resume is not None:
+                engine_state = getattr(edits.stream, "engine_state", None)
+                paused = await _engine_hook(runner, "pause_goal")(
+                    resume.value,
+                    gone=True,
+                    known=getattr(engine_state, "goal_status", None) == "active",
+                )
+            elif paused is False:
+                paused = None
+        finally:
+            if running_task is not None:
+                running_task.session_free.set()
         if paused is None or (running_task and running_task.reset.is_set()):
             return  # after /new nobody goes on with it
         from .runners.codex_reads import goal_notice
@@ -11586,6 +11618,8 @@ async def handle_message(
             unregister_live_count_source(_bg_count_token)
             if running_task is not None and running_tasks is not None:
                 running_task.done.set()
+                if not outcome.cancelled or _goal_to_settle() is None:
+                    running_task.session_free.set()
                 if task_ref is not None and running_tasks.get(task_ref) is running_task:
                     running_tasks.pop(task_ref, None)
             if not outcome.cancelled and error is None:
@@ -11596,7 +11630,12 @@ async def handle_message(
             await edits.drop_starting_card()
             edits_scope.cancel()
     turn_task_group["tg"] = None  # it takes no more tasks
-    await _close_dead_cards(cfg.transport, resume_token, outcome.resume)
+    try:
+        await _close_dead_cards(cfg.transport, resume_token, outcome.resume)
+    except BaseException:
+        if running_task is not None:
+            running_task.session_free.set()
+        raise
 
     # #810 (D-9): one release for every way out of the run below — final,
     # error, cancel, and the auto-resend / auto-continue / stream-idle retry
@@ -12235,6 +12274,8 @@ async def handle_message(
         release_reason = None
         raise
     finally:
+        if running_task is not None:
+            running_task.session_free.set()
         if release_reason is not None:
             _release_progress(progress_ref, reason=release_reason)
         # #1412: a held first-result line nothing overrode (no-op if written).

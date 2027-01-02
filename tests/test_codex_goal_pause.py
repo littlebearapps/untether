@@ -252,6 +252,122 @@ async def test_a_goal_first_heard_of_during_the_interrupt_is_paused_too(
     assert tried == [THREAD] and sum("goal is paused" in t for t in texts) == 1
 
 
+@pytest.mark.parametrize("wrapper", ["no resume line", "reasoning warning", "both"])
+async def test_the_wrappers_around_a_runner_hide_nothing(
+    tmp_path: Path, project: Path, gate_calls: list[str], wrapper: str
+) -> None:
+    from untether.telegram.commands.executor import _PreludeRunner, _ResumeLineProxy
+
+    fake = Fake(tmp_path, goal="active")
+    runner: Any = _live(fake)
+    if wrapper != "reasoning warning":
+        runner = _ResumeLineProxy(runner)
+    if wrapper != "no resume line":
+        runner = _PreludeRunner(runner, [])
+
+    async def act(transport: Any, running: dict[Any, Any]) -> None:
+        await _turn(2)
+        _switch_to("Safe")
+        while not any("goal is paused" in t for t in _ex._texts(transport)):
+            await anyio.sleep(0.01)
+        gate._RUNS_BY_THREAD[THREAD].goal_status = "active"  # started again
+        _switch_to(None)
+        _stop(running)
+
+    texts = await _chat(runner, act)
+    assert fake.requests("thread/goal/set") == [PAUSE] * 2
+    assert sum("goal is paused" in t for t in texts) == 2
+
+
+async def test_a_pause_confirmed_only_during_the_teardown_is_said(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def too_late(session_id: str, **_: Any) -> bool:
+        gate._RUNS_BY_THREAD[session_id].goal_status = "paused"
+        return False
+
+    monkeypatch.setattr(gate, "pause_goal", too_late)
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        await _turn(2)
+        _stop(running)
+
+    texts = await _chat(_live(Fake(tmp_path, goal="active")), act)
+    assert sum("goal is paused" in t for t in texts) == 1
+
+
+async def test_the_next_message_waits_until_the_goal_is_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A chat's first run holds its session through the event it hands out. The
+    card doesn't wait."""
+    runner = _ex._codex(tmp_path, *_ex.ONE, _ex.TURN, 60)
+    transport, cfg, running = _ex._bridge(runner)
+    free: list[anyio.Event] = []
+    seen: list[tuple[bool, bool]] = []
+
+    async def known(_token: ResumeToken, event: anyio.Event) -> None:
+        free.append(event)
+
+    async def pause(_runner: Any, _thread_id: str) -> bool:
+        card = any("cancelled" in c["message"].text for c in transport.edit_calls)
+        seen.append((free[0].is_set(), card))
+        return True
+
+    monkeypatch.setattr(codex_reads, "pause_goal", pause)
+
+    async def stop() -> None:
+        while not free:
+            await anyio.sleep(0.01)
+        await anyio.sleep(0.1)
+        _stop(running)
+
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(stop)
+            await handle_message(
+                cfg,
+                runner=runner,
+                incoming=IncomingMessage(channel_id=123, message_id=10, text="goal"),
+                resume_token=None,
+                running_tasks=running,
+                on_thread_known=known,
+            )
+    assert [held for held, _ in seen] == [False]
+    assert free[0].is_set()
+
+
+async def test_a_turn_that_turns_out_to_be_the_goals_is_stopped_too() -> None:
+    """Taken for the written follow-up's until Codex's answer names another."""
+    runner = _rt._bare_runner()
+    state = _rt._app_state(runner)
+    state.thread_id, state.live_mode, state.completed_turns = THREAD, True, 1
+    state.goal_status = "active"
+    wait = gate._StartWait(command_uuid="f1", text="x")
+    wait.rid, wait.sent = 7, True
+    state.pending_start = wait
+    state.followup_rids.add(7)
+    token = set_run_channel_id(123)
+    _switch_to("Safe")
+    try:
+        runner._on_turn_started(
+            gate.cas.Turn(id="goal", status="inProgress"), state=state
+        )
+        assert state.turn_reason == "followup" and not state.outbox
+        answer = gate.Response(
+            id=7, method="turn/start", result={"turn": {"id": "mine"}}, error=None
+        )
+        runner._on_response(answer, state=state, resume=None)
+    finally:
+        reset_run_channel_id(token)
+    assert ("request", "thread/goal/set", PAUSE) in state.outbox
+    stop = {"threadId": THREAD, "turnId": "goal"}
+    assert ("request", "turn/interrupt", stop) in state.outbox
+
+
 @pytest.mark.parametrize("live", [True, False])
 async def test_stop_on_an_approval_card_pauses_the_goal(live: bool) -> None:
     """Before Codex ends the turn: without live sessions nothing goes out after."""

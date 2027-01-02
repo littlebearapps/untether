@@ -2844,6 +2844,7 @@ class CodexAppServerRunner(CodexRunner):
             )
             if state.turn_open and state.turn_id == wait.turn_id:
                 state.turn_reason, state.turn_command_uuid = "unknown", None
+                self._stop_goal_turn(state, state.turn_id)
             wait.turn_id, wait.started = None, False
         if msg.error is not None or not isinstance(turn_id, str):
             wait.error = msg.error.message if msg.error else "no turn id"
@@ -3215,6 +3216,17 @@ class CodexAppServerRunner(CodexRunner):
         state.goal_asked, state.goal_mode = True, mode
         state.outbox.append(("request", *codex_reads.goal_pause(state.thread_id or "")))
 
+    def _stop_goal_turn(self, state: AppServerRunState, turn_id: str) -> None:
+        """#1981: a turn of the goal's that began after the switch to a stricter
+        mode (or after Stop), in the mode of before."""
+        mode = stricter_mode_now(state.spawn_options)
+        if state.goal_status != "active" or (mode is None and not state.goal_asked):
+            return
+        self._pause_goal_soon(state, mode or state.goal_mode)
+        state.goal_stopped_turn = turn_id, state.goal_mode
+        params = {"threadId": state.thread_id, "turnId": turn_id}
+        state.outbox.append(("request", "turn/interrupt", params))
+
     def _on_turn_started(
         self, turn: cas.Turn, *, state: AppServerRunState
     ) -> list[UntetherEvent]:
@@ -3251,22 +3263,8 @@ class CodexAppServerRunner(CodexRunner):
             state.turn_compact = wait.compact
             _settle_start(state, wait)
         state.turn_reason, state.turn_command_uuid = reason, command_uuid
-        mode = stricter_mode_now(state.spawn_options)
-        if (
-            reason == "unknown"
-            and state.goal_status == "active"
-            and (mode is not None or state.goal_asked)
-        ):
-            # #1981: it began after the switch, in the mode of before.
-            self._pause_goal_soon(state, mode or state.goal_mode)
-            state.goal_stopped_turn = turn.id, state.goal_mode
-            state.outbox.append(
-                (
-                    "request",
-                    "turn/interrupt",
-                    {"threadId": state.thread_id, "turnId": turn.id},
-                )
-            )
+        if reason == "unknown":
+            self._stop_goal_turn(state, turn.id)
         logger.info(
             "codex.app_server.turn_started",
             turn=state.completed_turns + 1,

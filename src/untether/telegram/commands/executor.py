@@ -216,7 +216,8 @@ async def _send_runner_unavailable(
         status="error",
         answer=error_reply(reason, ENGINE_UNAVAILABLE_NEXT_STEP),
     )
-    arrival_order.answer_settled()
+    if arrival_order.answer_settled():
+        return  # cancelled before, and its card says so
     reply_to = MessageRef(channel_id=chat_id, message_id=user_msg_id)
     await exec_cfg.transport.send(
         channel_id=chat_id,
