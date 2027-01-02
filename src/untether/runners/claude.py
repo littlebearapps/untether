@@ -11,6 +11,7 @@ import collections
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import json
 import os
 import pty
@@ -2489,9 +2490,14 @@ class ClaudeStreamState:
     plan_written: dict[str, str | None] = field(default_factory=dict)
     # #1961: those known only from an Edit: the plan is older than this process.
     plan_older: set[str] = field(default_factory=set)
-    # #1961: plan-auto found a plan that wasn't Claude's. It approves none until
-    # the next one was on a card (cron or webhook run: until the next turn).
+    # #1979: of those, the ones Claude's Edit found as an earlier process left them.
+    plan_resumed: set[str] = field(default_factory=set)
+    # #1961, #1978: plan-auto found a plan that wasn't Claude's. It approves none
+    # until the person approved one on a card, or wrote again after seeing one
+    # (cron or webhook run: until the next turn).
     plan_auto_held: bool = False
+    # The newest card that showed one since (not a sub-agent's).
+    plan_held_card: str | None = None
     # The plan on the newest outline card for that file, approved or not.
     plan_shown: dict[str, str | None] = field(default_factory=dict)
     # #1860: per ExitPlanMode request, its plan file and the writes before it.
@@ -8230,6 +8236,59 @@ def _plan_after_edit(state: ClaudeStreamState, path: str, report: Any) -> str | 
     return after if known in (before, after) else None
 
 
+# #1979: per plan file, a hash of its text as Claude last left it, for the process
+# that resumes the session. On disk too: a restart must not hold every plan back.
+_PLANS_LEFT: dict[str, str] | None = None
+_PLANS_LEFT_MAX = 512
+
+
+def _plans_left_path() -> Path:
+    return _resolve_config_path(None).with_name("claude_plans.json")
+
+
+def _plans_left() -> dict[str, str]:
+    global _PLANS_LEFT
+    if _PLANS_LEFT is None:
+        _PLANS_LEFT = {}
+        try:
+            data = json.loads(_plans_left_path().read_text(encoding="utf-8"))
+            _PLANS_LEFT = {k: v for k, v in data.items() if isinstance(v, str)}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, AttributeError) as exc:
+            logger.warning("claude.plans_left.load_failed", error=str(exc))
+    return _PLANS_LEFT
+
+
+def _plan_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def _plan_as_left(path: str, text: Any) -> bool:
+    return isinstance(text, str) and _plans_left().get(path) == _plan_hash(
+        text.replace("\r\n", "\n")
+    )
+
+
+def _set_plan_written(state: ClaudeStreamState, path: str, text: str | None) -> None:
+    state.plan_written[path] = text
+    if path in state.plan_older and path not in state.plan_resumed:
+        return  # Claude edited a text that nobody vouches for
+    left = _plans_left()
+    new = None if text is None else _plan_hash(text)
+    if left.get(path) == new:
+        return
+    left.pop(path, None)
+    if new is not None:
+        left[path] = new
+        while len(left) > _PLANS_LEFT_MAX:
+            del left[next(iter(left))]
+    try:
+        atomic_write_json(_plans_left_path(), left)
+    except OSError as exc:
+        logger.warning("claude.plans_left.save_failed", error=str(exc))
+
+
 def _plan_file_gone(path: str) -> bool:
     """Deleted, as far as can be told (Claude may run with another home)."""
     return not os.path.lexists(path) and Path(path).parent.is_dir()
@@ -8303,12 +8362,16 @@ def _plan_file_write_done(
             if state.plan_writes[older][0] == path:
                 del state.plan_writes[older]
         if content is not None:
-            state.plan_written[path] = content
             state.plan_older.discard(path)
+            _set_plan_written(state, path, content)
         else:
             if path not in state.plan_written:  # see ``_plan_from_before``
                 state.plan_older.add(path)
-            state.plan_written[path] = _plan_after_edit(state, path, report)
+                if isinstance(report, dict) and _plan_as_left(
+                    path, report.get("originalFile")
+                ):
+                    state.plan_resumed.add(path)
+            _set_plan_written(state, path, _plan_after_edit(state, path, report))
         if _read_plan_file(path) is not None:  # from now on the file decides
             content = None
         state.plan_writes[tool_use_id] = path, content, True
@@ -8480,12 +8543,13 @@ def _note_plan_approved(state: ClaudeStreamState, request_id: str) -> None:
     if path is None or request_id not in state.outline_shown:
         return
     if _plan_file_holds(path, shown):
-        state.plan_written[path] = shown
+        now = shown
     elif path in state.plan_written:  # blank or gone: the request's own plan
-        state.plan_written[path] = _read_plan_file(path) or ""
+        now = _read_plan_file(path) or ""
     else:
         return
     state.plan_older.discard(path)
+    _set_plan_written(state, path, now)
 
 
 def _waiting_plan(
@@ -8566,6 +8630,17 @@ def _plan_auto_may_approve(state: ClaudeStreamState, request_id: str) -> bool:
     )
 
 
+def _plan_unvouched(state: ClaudeStreamState, request_id: str) -> bool:
+    """#1979: a plan from before this process that isn't as Claude left it, or
+    nobody knows. Nothing shows who changed it, so plan-auto asks the person."""
+    if not _plan_from_before(state, request_id):
+        return False
+    path, _ = state.plan_bases[request_id]
+    if path is None or path in state.plan_written:
+        return path not in state.plan_resumed
+    return not _plan_as_left(path, _read_plan_file(path))
+
+
 def _reset_outline(state: ClaudeStreamState) -> None:
     state.max_text_len_since_cooldown = 0
     state.outline_text = None
@@ -8586,6 +8661,8 @@ def _approve_exitplanmode_plan(
         return
     if source != "plan_auto":  # there nobody reads the plan first
         state.plan_approved_at = time.monotonic()
+    if source == "discuss_approved" or request_id == state.plan_held_card:
+        state.plan_auto_held, state.plan_held_card = False, None  # #1978
     body, plan_source = _resolve_exitplanmode_plan(
         state, request_id, input_body, session_id=session_id, decision="approved"
     )
@@ -9460,8 +9537,10 @@ def _open_followup_turn(
     # Per-turn scalars (see their field docs) start fresh for the new turn.
     state.safeguard = SafeguardTurn()
     state.unattended_denials = []  # #835
-    if state.unattended_trigger is not None:
-        state.plan_auto_held = False  # #1961
+    if state.unattended_trigger is not None or (
+        reason == "followup" and state.plan_held_card is not None
+    ):
+        state.plan_auto_held, state.plan_held_card = False, None  # #1961, #1978
     state.last_assistant_text = None
     state.main_text = None
     state.pre_stop_text = None
@@ -10793,6 +10872,23 @@ def _translate_claude_event_base(
                                 request,
                                 reason="plan_changed",
                             )
+                    elif _plan_unvouched(state, request_id):
+                        auto, state.plan_auto_held = False, True
+                        logger.info(
+                            "control_request.plan_from_before",
+                            request_id=request_id,
+                            session_id=factory.resume.value if factory.resume else None,
+                        )
+                        if state.unattended_trigger is not None:
+                            return _unattended_deny(
+                                state,
+                                factory,
+                                request_id,
+                                request,
+                                reason="plan_changed",
+                            )
+                        if factory.resume:  # shown in full on its card
+                            _OUTLINE_PENDING.add(factory.resume.value)
                 if auto and state.plan_overruled_by is None:
                     logger.debug(
                         "control_request.auto_approve_exit_plan_mode",
@@ -10975,8 +11071,8 @@ def _translate_claude_event_base(
                             text_chars=text_len,
                         )
                         _OUTLINE_PENDING.discard(session_id)
-                        if not request.agent_id:
-                            state.plan_auto_held = False
+                        if state.plan_auto_held and not request.agent_id:
+                            state.plan_held_card = request_id
                         # Store as pending so the 5-min timeout safety net
                         # applies.  Register session/input/tool-name mappings
                         # here because the early return below skips the normal

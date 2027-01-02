@@ -87,6 +87,14 @@ def _isolated_daily_cost() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _no_plans_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1979: each test reads its own (absent) ``claude_plans.json``."""
+    from untether.runners import claude
+
+    monkeypatch.setattr(claude, "_PLANS_LEFT", None)
+
+
+@pytest.fixture(autouse=True)
 def _isolated_codex_reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """#966/#846: the Codex read caches are module state, and the DEC-27
     warm-up would spawn an unexpected ``app-server`` from a fake ``codex``.
