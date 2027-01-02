@@ -744,7 +744,9 @@ async def _pause_saved_goal(
     # A reply is about that card only: not another session's, or another engine's
     # with its resume line hidden.
     card = msg.routing_reply_text or ""
-    named = cfg.runtime.resolve_message(text="", reply_text=card).resume_token
+    named = cfg.runtime.resolve_message(
+        text="", reply_text=msg.routing_reply_text
+    ).resume_token
     if named not in (None, saved) or (
         is_finished_message(card) and card.split(HEADER_SEP, 2)[1] != saved.engine
     ):
