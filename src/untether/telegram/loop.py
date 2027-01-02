@@ -82,7 +82,13 @@ from .budget_notice import handle_budget_run_callback, is_run_anyway_callback
 from .chat_prefs import ChatPrefsStore, resolve_prefs_path, shared_prefs_store
 from .chat_sessions import ChatSessionStore, resolve_sessions_path
 from .client import poll_incoming
-from .commands.cancel import handle_callback_cancel, handle_cancel
+from .commands.cancel import (
+    INTERRUPTED,
+    goal_checked,
+    handle_callback_cancel,
+    handle_cancel,
+    pause_saved_goal,
+)
 from .commands.file_transfer import FILE_PUT_USAGE, PROMPT_NOT_SENT
 from .commands.handlers import (
     dispatch_callback,
@@ -1430,7 +1436,7 @@ async def _cleanup_orphan_progress(cfg: TelegramBridgeConfig) -> None:
                 text=(
                     f"\u26a0\ufe0f {trigger_hint}"
                     if trigger_hint
-                    else "\u26a0\ufe0f Interrupted by an Untether restart \u2014"
+                    else f"\u26a0\ufe0f {INTERRUPTED} \u2014"
                     " send your message again to carry on."
                 ),
             )
@@ -5313,9 +5319,15 @@ async def run_main_loop(
                 #1959: before any other message that won't join it too, with all
                 that waits with it. /cancel and /new drop it."""
                 key = _forward_key(msg)
-                command = classification.command_id
+                # #2000: an album's caption isn't run as a command.
+                album = classification.is_media_group_document
+                command = None if album else classification.command_id
                 pending = state.pending_prompts.get(key)
-                if pending is None or classification.is_cancel or command == "new":
+                if (
+                    pending is None
+                    or (classification.is_cancel and not album)
+                    or command == "new"
+                ):
                     return
                 if command != "continue":
                     followup, text = split_followup_command(
@@ -5562,6 +5574,38 @@ async def run_main_loop(
                     followup_override=pending.followup_override,
                 )
 
+            async def saved_session(msg: TelegramIncomingMessage) -> ResumeToken | None:
+                """What the sender's next message here would go on with: after the
+                settings sent before *msg*, and in the project a prompt gets."""
+                if not await settings_barrier.wait_before(
+                    msg.chat_id, msg.message_id, waiter="cancel"
+                ):
+                    raise TimeoutError("settings are still being saved")
+                if thread_filter_for(msg) is None:  # a reply's chain is no topic
+                    msg = replace(msg, thread_id=None)
+                topic_key = resolve_topic_key(msg)
+                _, ambient = await resolve_ambient_context(msg.chat_id, topic_key)
+                context = cfg.runtime.resolve_message(
+                    text="",
+                    reply_text=None,
+                    ambient_context=ambient,
+                    chat_id=msg.chat_id,
+                ).context
+                resolution = await resolve_engine_defaults(
+                    explicit_engine=None,
+                    context=context,
+                    chat_id=msg.chat_id,
+                    topic_key=topic_key,
+                )
+                return await resume_resolver.stored_token(
+                    chat_session_key=_chat_session_key(
+                        msg, store=state.chat_session_store
+                    ),
+                    topic_key=topic_key,
+                    engine_for_session=resolution.engine,
+                    context=context,
+                )
+
             async def _dispatch_continue(
                 msg: TelegramIncomingMessage,
                 prompt_text: str,
@@ -5606,6 +5650,8 @@ async def run_main_loop(
                         chat_id=ctx.chat_id,
                         topic_key=ctx.topic_key,
                     )
+                    if engine_resolution.engine == "codex":
+                        await goal_checked(msg)  # #1993
                     continue_token = ResumeToken(
                         engine=engine_resolution.engine,
                         value="",
@@ -6095,6 +6141,14 @@ async def run_main_loop(
                             or album_dropped
                             or dropped_in_line,
                         )
+                    )
+                    tg.start_soon(
+                        pause_saved_goal,
+                        cfg,
+                        msg,
+                        state.running_tasks,
+                        saved_session,
+                        scheduler.reset_guard(chat_id, msg.thread_id),
                     )
                     return
 

@@ -3,8 +3,11 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, cast
 
+import anyio
+
 from ... import loop_scheduler
 from ...logging import get_logger
+from ...markdown import HEADER_SEP, is_finished_message
 from ...progress import ProgressTracker
 from ...runner_bridge import (
     RunningTask,
@@ -27,6 +30,7 @@ from .reply import make_reply
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from ...model import ResumeToken
     from ...utils.antigravity_plan import PendingPlan
     from ..bridge import TelegramBridgeConfig
     from ..topics import ThreadFilter
@@ -680,6 +684,123 @@ async def handle_callback_cancel(
     )
     if goes_on:
         await _say_loop_goes_on(cfg, query.chat_id, query.message_id, running_task)
+
+
+INTERRUPTED = "Interrupted by an Untether restart"  # a card left by a restart
+# #1993: what ``pause_saved_goal`` is looking at: (chat, thread, over).
+_GOAL_CHECKS: list[tuple[int, int | None, anyio.Event]] = []
+_GOAL_UNCHECKED = (
+    "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Untether couldn't check whether Codex"
+    " still has a goal here. If it has, it may go on after your next message; /new"
+    " leaves it behind."
+)
+
+
+async def goal_checked(msg: TelegramIncomingMessage) -> None:
+    """A ``/continue`` names no session, so it can't wait for its lock."""
+    tf = thread_filter_for(msg)
+    for chat_id, thread_id, over in [*_GOAL_CHECKS]:
+        if chat_id == msg.chat_id and (tf is None or tf(thread_id)):
+            await over.wait()
+
+
+async def pause_saved_goal(
+    cfg: TelegramBridgeConfig,
+    msg: TelegramIncomingMessage,
+    running_tasks: RunningTasks,
+    saved_session: Callable[[TelegramIncomingMessage], Awaitable[ResumeToken | None]],
+    superseded: Callable[[], bool],
+) -> None:
+    """#1993: beside :func:`handle_cancel`, whose answer doesn't wait for it. A
+    goal whose run is gone (a restart, a Codex that died) is still active in the
+    chat's saved session, and the next message would set it going again."""
+    check, notice = (msg.chat_id, msg.thread_id, anyio.Event()), None
+    _GOAL_CHECKS.append(check)
+    try:
+        notice = await _pause_saved_goal(cfg, msg, running_tasks, saved_session)
+    except Exception:  # noqa: BLE001 - it must not end the main loop
+        logger.warning("cancel.saved_goal_failed", exc_info=True)
+        notice = _GOAL_UNCHECKED
+    finally:
+        _GOAL_CHECKS.remove(check)
+        check[2].set()
+    if notice is not None and not superseded():  # after /new nobody goes on with it
+        await make_reply(cfg, msg)(text=notice)
+
+
+async def _pause_saved_goal(
+    cfg: TelegramBridgeConfig,
+    msg: TelegramIncomingMessage,
+    running_tasks: RunningTasks,
+    saved_session: Callable[[TelegramIncomingMessage], Awaitable[ResumeToken | None]],
+) -> str | None:
+    saved = await saved_session(msg)
+    if saved is None or saved.engine != "codex":
+        return None
+    from ...runners import codex_reads
+    from ...runners.codex import CodexRunner
+
+    runner = cfg.runtime.resolve_runner(resume_token=saved, engine_override=None).runner
+    if not isinstance(runner, CodexRunner):
+        return None
+    # A reply is about that card only. With its resume line hidden, it still has
+    # to be a card that this session can have left.
+    card = msg.routing_reply_text or ""
+    named = cfg.runtime.resolve_message(
+        text="", reply_text=msg.routing_reply_text
+    ).resume_token
+    if (
+        msg.reply_to_message_id is not None
+        and named != saved
+        and not (
+            named is None
+            and (
+                INTERRUPTED in card
+                or (
+                    is_finished_message(card)
+                    and card.split(HEADER_SEP, 2)[1] == saved.engine
+                )
+            )
+        )
+    ):
+        return None
+    tf = thread_filter_for(msg)
+    lock = runner.lock_for(saved)
+    # A run is at work on it (here or in another chat), or this /cancel is for
+    # another one: each pauses its own goal.
+    if lock.value == 0 or (
+        named != saved
+        and any(
+            task.resume != saved
+            for ref, task in running_tasks.items()
+            if ref.channel_id == msg.chat_id and (tf is None or tf(task.thread_id))
+        )
+    ):
+        return None
+    async with lock:  # the chat's next message waits for it
+        try:
+            paused = await codex_reads.pause_goal(runner, saved.value)
+        except Exception as exc:  # noqa: BLE001 - whatever it was, it's said
+            kind = getattr(exc, "kind", type(exc).__name__)
+            code = getattr(exc, "code", None)
+            logger.warning(
+                "cancel.saved_goal_unknown",
+                chat_id=msg.chat_id,
+                session_id=saved.value,
+                error=kind,
+                code=code,
+            )
+            # Too old for goals, or Codex's own answer: it knows no such thread,
+            # or its goals are switched off.
+            none = kind == "unsupported" or code in (-32600, -32601)
+            return None if none else _GOAL_UNCHECKED
+    logger.info(
+        "cancel.saved_goal",
+        chat_id=msg.chat_id,
+        session_id=saved.value,
+        paused=paused,
+    )
+    return None if paused is None else codex_reads.goal_notice(paused)
 
 
 async def _remove_unconfirmed_progress(

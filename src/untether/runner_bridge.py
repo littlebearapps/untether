@@ -79,6 +79,7 @@ from .runner import (
     Runner,
     RunStreamHandle,
     _sanitise_stderr,
+    hold_folder,
     hold_over_retry,
     note_pending_retire,
     note_review_card_ref,
@@ -10631,25 +10632,30 @@ async def handle_message(
             return True
         return outcome.goal_paused
 
-    async def _settle_stopped_goal() -> None:
-        """#1980: a stopped goal stays stopped. After the card, which doesn't wait
-        for it; the chat's next message does (``session_free``)."""
+    async def _pause_stopped_goal() -> None:
+        """#1980: a stopped goal stays stopped. #1991: as soon as the process is
+        gone, before any card, and nobody gets at the session until then."""
         paused = _goal_to_settle()
-        try:
-            # A resumed run may have been stopped before Codex named its session.
-            resume = _session_token(outcome.resume or resume_token)
-            if paused is False and resume is not None:
-                engine_state = getattr(edits.stream, "engine_state", None)
-                paused = await _engine_hook(runner, "pause_goal")(
-                    resume.value,
-                    gone=True,
-                    known=getattr(engine_state, "goal_status", None) == "active",
-                )
-            elif paused is False:
-                paused = None
-        finally:
-            if running_task is not None:
-                running_task.session_free.set()
+        # A resumed run may have been stopped before Codex named its session.
+        resume = _session_token(outcome.resume or resume_token)
+        if paused is False:
+            engine_state = getattr(edits.stream, "engine_state", None)
+            known = getattr(engine_state, "goal_status", None) == "active" or getattr(
+                edits.stream, "own_turn_started", False
+            )
+            paused = False if known else None
+            if resume is not None:
+                try:
+                    with hold_folder(str(runner.engine)):
+                        paused = await _engine_hook(runner, "pause_goal")(
+                            resume.value, gone=True, known=known
+                        )
+                except Exception:  # noqa: BLE001 - the run still has to end
+                    logger.warning("handle.goal_pause_failed", exc_info=True)
+        outcome.goal_paused = paused
+
+    async def _say_stopped_goal() -> None:
+        paused = outcome.goal_paused
         if paused is None or (running_task and running_task.reset.is_set()):
             return  # after /new nobody goes on with it
         from .runners.codex_reads import goal_notice
@@ -11574,7 +11580,10 @@ async def handle_message(
                 run_since=run_outbox_since,  # #1412
                 on_spawn=on_spawn,
             )
-            with hold_over_retry():
+            has_goals = _engine_hook(runner, "pause_goal") is not None
+            with hold_over_retry(
+                running_task.cancel_requested if running_task and has_goals else None
+            ):
                 outcome = await launch(prompt=runner_text)
                 while (
                     change := outcome.stricter
@@ -11590,6 +11599,8 @@ async def handle_message(
                         }
                     await edits.on_event(_mode_row(runner.engine, change.note))
                     outcome = await launch(prompt=_prepare_text())
+                if outcome.cancelled:
+                    await _pause_stopped_goal()
             if (
                 on_spawn is not None
                 and outcome.completed is not None
@@ -11618,8 +11629,7 @@ async def handle_message(
             unregister_live_count_source(_bg_count_token)
             if running_task is not None and running_tasks is not None:
                 running_task.done.set()
-                if not outcome.cancelled or _goal_to_settle() is None:
-                    running_task.session_free.set()
+                running_task.session_free.set()
                 if task_ref is not None and running_tasks.get(task_ref) is running_task:
                     running_tasks.pop(task_ref, None)
             if not outcome.cancelled and error is None:
@@ -11745,7 +11755,7 @@ async def handle_message(
                         "elapsed_s": elapsed,
                     }
                 )
-            await _settle_stopped_goal()
+            await _say_stopped_goal()
             return
 
         if outcome.cancelled:
@@ -11827,7 +11837,7 @@ async def handle_message(
                     thread_id=incoming.thread_id,
                 )
             finally:
-                await _settle_stopped_goal()
+                await _say_stopped_goal()
             return
 
         if outcome.completed is None:

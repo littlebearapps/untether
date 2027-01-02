@@ -156,6 +156,11 @@ COMMANDS: dict[str, dict[str, Any]] = {
 UPLOADS: dict[str, dict[str, Any]] = {
     "upload": {"text": "read this", "document": DOC},
     "album": {"text": "read this", "document": DOC, "media_group_id": "a"},
+    # #2000: its caption isn't run as a command, so nothing ahead is dropped.
+    **{
+        f"album {text}": {"text": text, "document": DOC, "media_group_id": "a"}
+        for text in ("/new", "/continue", "/cancel")
+    },
 }
 ALL = PROMPTS | COMMANDS | UPLOADS
 
@@ -189,6 +194,19 @@ async def test_1959_it_is_for_the_project_sent_just_before_it(
     )
     assert len(chat.runner.ran) == ("do this" in before) + (name not in COMMANDS)
     assert chat.dropped() == []
+
+
+async def test_2000_an_albums_caption_drops_no_text_sent_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = Topic(tmp_path, monkeypatch)
+    await chat.updates(
+        _in_topic("/beta", 10, **GROUP),
+        _in_topic("do this", 11, **GROUP),
+        _then("album /continue", **GROUP),
+        settle_s=0.1,
+    )
+    assert ("do this", "beta") in chat.runner.ran and chat.dropped() == []
 
 
 @pytest.mark.parametrize("name", COMMANDS)

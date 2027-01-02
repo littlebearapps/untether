@@ -1656,6 +1656,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                     async for raw_line in self.iter_json_lines(stdout):
                         if _starts_turn(raw_line):
                             turns += 1
+                            stream.own_turn_started = turns > 1
                             # #1981: here, as the consumer may be busy sending.
                             if turns > 1 and (mode := stricter_mode_now(options)):
                                 logger.info("codex.goal.stricter_mode", mode=mode)

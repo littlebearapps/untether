@@ -671,16 +671,21 @@ _FOLDER_RUNS: dict[tuple[str, str], list[_FolderRun]] = {}
 class _RunHold:
     """What keeps other runs off this one's conversation: its place in the
     folder, and its session locks. ``over_retry``: kept when the run is
-    prepared again in a stricter mode. ``claimed``: see ``claim_session``."""
+    prepared again in a stricter mode. ``stop``: kept once it's set, as well
+    (#1991). ``claimed``: see ``claim_session``."""
 
     over_retry: bool = False
+    stop: anyio.Event | None = None
     claimed: str | None = None
     place: tuple[tuple[str, str], _FolderRun] | None = None
     locks: list[anyio.Semaphore] = field(default_factory=list)
 
+    def stopped(self) -> bool:
+        return self.stop is not None and self.stop.is_set()
+
     def kept(self) -> bool:
-        return self.over_retry and isinstance(
-            sys.exception(), arrival_mode.StricterMode
+        return self.stopped() or (
+            self.over_retry and isinstance(sys.exception(), arrival_mode.StricterMode)
         )
 
     def free_locks(self) -> None:
@@ -712,15 +717,29 @@ def _run_hold() -> _RunHold:
 
 
 @contextlib.contextmanager
-def hold_over_retry() -> Iterator[None]:
-    """#1915: round a run and its retries, so nobody gets in between."""
-    hold = _RunHold(over_retry=True)
+def hold_over_retry(stop: anyio.Event | None = None) -> Iterator[None]:
+    """#1915: round a run and its retries, so nobody gets in between. ``stop``
+    (#1991): set when it's stopped; what follows in here belongs to it, too."""
+    hold = _RunHold(over_retry=True, stop=stop)
     token = _RUN_HOLD.set(hold)
     try:
         yield
     finally:
         hold.free()
         _RUN_HOLD.reset(token)
+
+
+@contextlib.contextmanager
+def hold_folder(engine: str) -> Iterator[None]:
+    """#1991: round the pause of a stopped goal: a ``/continue`` in this folder
+    would go on with it, so it waits as for a run that is about to exit."""
+    folder = os.path.realpath(get_run_base_dir() or os.getcwd())
+    key, place = (engine, folder), _FolderRun(answered=True)
+    _FOLDER_RUNS.setdefault(key, []).append(place)
+    try:
+        yield
+    finally:
+        _RunHold(place=(key, place)).free()
 
 
 class BaseRunner(SessionLockMixin):
@@ -800,6 +819,7 @@ class BaseRunner(SessionLockMixin):
                         mine.answered = evt.phase == "completed"
                     yield evt
         finally:
+            mine.answered = mine.answered or hold.stopped()
             if not hold.kept():
                 hold.free()
 
@@ -934,6 +954,7 @@ class JsonlStreamState:
     # #1746: the process can start another turn by itself and has no native
     # close (Codex exec with a goal), so a cancel has to stop it at once.
     starts_own_turns: bool = False
+    own_turn_started: bool = False  # it has: there is a goal (#1992)
     event_count: int = 0
     recent_events: deque[tuple[float, str]] = field(
         default_factory=lambda: deque(maxlen=10)
