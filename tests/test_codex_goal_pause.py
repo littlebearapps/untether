@@ -7,6 +7,8 @@ exec against the one of ``test_codex_exec_goal``; recorded on codex-cli 0.180.0.
 
 from __future__ import annotations
 
+import os
+import signal
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -20,17 +22,35 @@ import pytest
 import untether.runner as runner_module
 from tests import test_codex_app_server_runner as _rt
 from tests import test_codex_exec_goal as _ex
-from tests.telegram_fakes import _empty_projects, _make_router
+from tests.telegram_fakes import FakeBot, _empty_projects, _make_router, make_cfg
 from tests.test_codex_app_server_runner import THREAD, Fake
+from tests.test_new_drops_queue import _msg, _wait_for
 from tests.test_prespawn_guard_coverage import _guard_settings
 from untether import arrival_mode
+from untether.config import ProjectConfig, ProjectsConfig
+from untether.context import RunContext
+from untether.markdown import MarkdownPresenter
 from untether.model import ResumeToken
-from untether.runner_bridge import IncomingMessage, handle_message
+from untether.runner_bridge import (
+    ExecBridgeConfig,
+    IncomingMessage,
+    RunningTask,
+    handle_message,
+)
+from untether.runner_bridge import running_task_is_idle_after_result as _idle_now
 from untether.runners import codex_app_server as gate
 from untether.runners import codex_reads
 from untether.runners.codex import CodexRunner
 from untether.runners.codex_reads import CodexReadError
+from untether.runners.mock import Return, ScriptRunner
 from untether.runners.run_options import EngineRunOptions, apply_run_options
+from untether.settings import TelegramTopicsSettings
+from untether.telegram import loop as telegram_loop
+from untether.telegram.bridge import TelegramBridgeConfig
+from untether.telegram.chat_sessions import ChatSessionStore, resolve_sessions_path
+from untether.telegram.commands.cancel import handle_cancel, pause_saved_goal
+from untether.telegram.topic_state import TopicStateStore, resolve_state_path
+from untether.transport import MessageRef
 from untether.transport_runtime import TransportRuntime
 from untether.utils import subprocess
 from untether.utils.paths import (
@@ -1018,3 +1038,330 @@ async def test_a_goal_started_again_is_paused_at_the_next_switch_too(
     with anyio.fail_after(8):
         await _chat(_live(fake), act)
     assert fake.requests("thread/goal/set") == [PAUSE] * 3
+
+
+# --- /cancel with no run at work (#1993) --------------------------------------
+
+SAVED = ResumeToken("codex", _ex.THREAD)
+CHAT = 123
+
+
+class _SavedChat:
+    """The main loop after a restart: no run, and the saved session's goal is
+    active. ``pause`` stands in for the short-lived process."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.runner: Any = _ex._codex(tmp_path, *_ex.ONE)
+        self.transport = _ex.FakeTransport()
+        self.path = tmp_path / "untether.toml"
+        self.paused: list[str] = []
+        self.started_before: list[bool] = []
+        self.pausing, self.release = anyio.Event(), anyio.Event()
+        self.release.set()
+        self.outcome: Any = True
+        self.cfg_changes: dict[str, Any] = {}
+        (tmp_path / "alpha").mkdir()
+        alpha = ProjectConfig("alpha", tmp_path / "alpha", Path(".worktrees"))
+        self.projects = ProjectsConfig({"alpha": alpha}, None)
+        monkeypatch.setattr(codex_reads, "pause_goal", self.pause)
+
+    async def pause(self, _runner: Any, thread_id: str) -> bool | None:
+        self.paused.append(thread_id)
+        self.pausing.set()
+        await anyio.sleep(0.2)
+        await self.release.wait()
+        self.started_before.append(getattr(self.runner, "last_pid", None) is not None)
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+    async def save(self, token: ResumeToken = SAVED, owner: int | None = None) -> None:
+        store = ChatSessionStore(resolve_sessions_path(self.path))
+        await store.set_session_resume(CHAT, owner, token)
+
+    async def run(self, script: Callable[[], Any]) -> list[str]:
+        cfg = TelegramBridgeConfig(
+            bot=FakeBot(),
+            runtime=TransportRuntime(
+                router=_make_router(self.runner),
+                projects=self.projects,
+                config_path=self.path,
+            ),
+            chat_id=CHAT,
+            startup_msg="",
+            exec_cfg=ExecBridgeConfig(
+                transport=self.transport,
+                presenter=MarkdownPresenter(),
+                final_notify=True,
+            ),
+            forward_coalesce_s=0.0,
+            media_group_debounce_s=0.0,
+            **{"session_mode": "chat", **self.cfg_changes},
+        )
+
+        async def poller(_cfg: Any) -> Any:
+            async for msg in script():
+                yield msg
+            await anyio.sleep(0.6)
+
+        with anyio.fail_after(20):
+            await telegram_loop.run_main_loop(cfg, poller)
+        return _ex._texts(self.transport)
+
+    def says(self, text: str) -> int:
+        return sum(text in t for t in _ex._texts(self.transport))
+
+
+@pytest.fixture
+def saved_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _SavedChat:
+    return _SavedChat(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("show_resume_line", [True, False])
+@pytest.mark.parametrize("then", ["name a fruit", "/continue name a fruit"])
+@pytest.mark.parametrize("where", ["private", "group", "topic"])
+async def test_cancel_pauses_the_goal_of_a_run_that_is_gone(
+    saved_chat: _SavedChat, where: str, then: str, show_resume_line: bool
+) -> None:
+    chat, kw = saved_chat, {}
+    chat.cfg_changes["show_resume_line"] = show_resume_line
+    if where == "private":
+        await chat.save()
+    elif where == "group":
+        kw = {"chat_type": "group", "sender_id": 5}
+        await chat.save(owner=5)
+    else:
+        kw = {"chat_type": "supergroup", "is_forum": True, "thread_id": 7}
+        chat.cfg_changes["topics"] = TelegramTopicsSettings(enabled=True, scope="all")
+        store = TopicStateStore(resolve_state_path(chat.path))
+        await store.set_context(CHAT, 7, RunContext("alpha"))
+        await store.set_session_resume(CHAT, 7, SAVED)
+
+    async def script() -> Any:
+        yield replace(_msg("/cancel", 11), **kw)
+        yield replace(_msg(then, 12), **kw)
+        await _wait_for(lambda: chat.says("ONE"), 10)
+
+    await chat.run(script)
+    assert chat.paused == [SAVED.value] and chat.started_before == [False]
+    assert chat.says("nothing running in this") == 1
+    assert chat.says("goal is paused") == 1
+
+
+async def test_cancel_answers_before_the_check_is_over(saved_chat: _SavedChat) -> None:
+    chat = saved_chat
+    await chat.save()
+    chat.release, chat.outcome = anyio.Event(), None
+
+    async def script() -> Any:
+        yield _msg("/cancel", 11)
+        await chat.pausing.wait()
+        await _wait_for(lambda: chat.says("nothing running in this chat."), 1)
+        chat.release.set()
+
+    texts = await chat.run(script)
+    assert [t for t in texts if "goal" in t] == []  # an ordinary chat
+
+
+@pytest.mark.parametrize(
+    ("outcome", "said"),
+    [
+        (False, "couldn't pause Codex's goal"),
+        (CodexReadError("prespawn_blocked"), "couldn't check"),
+        (CodexReadError("timeout"), "couldn't check"),
+        (RuntimeError("anything"), "couldn't check"),
+        # Codex's own answers: no goal can go on there.
+        (CodexReadError("unsupported"), None),
+        (CodexReadError("error", code=-32600, detail="thread not found"), None),
+    ],
+)
+async def test_cancel_says_so_when_the_goal_could_not_be_paused(
+    saved_chat: _SavedChat, outcome: Any, said: str | None
+) -> None:
+    chat = saved_chat
+    await chat.save()
+    chat.outcome = outcome
+
+    async def script() -> Any:
+        yield _msg("/cancel", 11)
+        yield _msg("name a fruit", 12)  # never held for ever
+        await _wait_for(lambda: chat.says("ONE"), 10)
+
+    texts = await chat.run(script)
+    assert chat.says("nothing running in this chat.") == 1
+    told = [t for t in texts if "goal" in t]
+    assert len(told) == (said is not None) and all(str(said) in t for t in told)
+
+
+@pytest.mark.parametrize(
+    "why", ["nothing saved", "stateless", "another engine", "another sender's"]
+)
+async def test_cancel_looks_only_at_the_chats_own_codex_session(
+    saved_chat: _SavedChat, why: str
+) -> None:
+    chat, kw = saved_chat, {}
+    if why == "stateless":
+        chat.cfg_changes["session_mode"] = "stateless"
+        await chat.save()
+    elif why == "another engine":
+        chat.runner = ScriptRunner([Return(answer="ok")], engine="claude")
+        await chat.save()
+        await chat.save(ResumeToken("claude", "c"))
+    elif why == "another sender's":
+        kw = {"chat_type": "group", "sender_id": 6}
+        await chat.save(owner=5)
+
+    async def script() -> Any:
+        yield replace(_msg("/cancel", 11), **kw)
+
+    texts = await chat.run(script)
+    assert chat.paused == [] and texts[-1] == "nothing running in this chat."
+
+
+async def test_cancel_leaves_a_session_alone_that_a_run_is_using(
+    saved_chat: _SavedChat,
+) -> None:
+    """In another chat, say: its goal isn't this chat's to pause."""
+    chat = saved_chat
+    await chat.save()
+
+    async def script() -> Any:
+        async with chat.runner.lock_for(SAVED):
+            yield _msg("/cancel", 11)
+            await _wait_for(lambda: chat.says("nothing running"))
+            await anyio.sleep(0.2)
+
+    await chat.run(script)
+    assert chat.paused == []
+
+
+@pytest.mark.parametrize("named", [OTHER, _ex.THREAD])
+async def test_a_reply_to_another_sessions_card_is_not_for_the_saved_one(
+    saved_chat: _SavedChat, named: str
+) -> None:
+    chat = saved_chat
+    await chat.save()
+
+    async def script() -> Any:
+        yield replace(
+            _msg("/cancel", 11, reply_to_message_id=3),
+            reply_to_text=f"error · codex\n`codex resume {named}`",
+            reply_to_is_self=True,
+        )
+
+    await chat.run(script)
+    assert chat.paused == ([] if named == OTHER else [SAVED.value])
+
+
+async def test_two_cancels_in_a_row_pause_it_once(saved_chat: _SavedChat) -> None:
+    chat = saved_chat
+    await chat.save()
+
+    async def script() -> Any:
+        yield _msg("/cancel", 11)
+        yield _msg("/cancel", 12)
+
+    await chat.run(script)
+    assert chat.paused == [SAVED.value]
+    assert chat.says("nothing running") == 2 and chat.says("goal is paused") == 1
+
+
+async def test_new_right_behind_the_cancel_starts_at_once(
+    saved_chat: _SavedChat,
+) -> None:
+    chat = saved_chat
+    await chat.save(ResumeToken("codex", OTHER))
+    chat.release = anyio.Event()
+
+    async def script() -> Any:
+        yield _msg("/cancel", 11)
+        await chat.pausing.wait()
+        yield _msg("/new", 12)
+        await _wait_for(lambda: chat.says("cleared"))
+        yield _msg("name a fruit", 13)
+        await _wait_for(lambda: chat.says("ONE"), 10)
+        chat.release.set()
+
+    await chat.run(script)
+    assert chat.says("goal is paused") == 0  # nobody goes on with it
+
+
+@pytest.mark.parametrize("ended", ["crashed", "starting"])
+async def test_cancel_beside_a_run_that_is_still_listed(
+    saved_chat: _SavedChat, ended: str
+) -> None:
+    """Its process died and its last card is still being sent: /cancel can't reach
+    Codex through it any more. One that is starting stops its own goal."""
+    chat = saved_chat
+    task = RunningTask(resume=SAVED if ended == "crashed" else None)
+
+    async def saved(_msg: Any) -> ResumeToken:
+        return SAVED
+
+    cfg = make_cfg(chat.transport, chat.runner)
+    running = {MessageRef(channel_id=CHAT, message_id=3): task}
+    await pause_saved_goal(cfg, _msg("/cancel", 11), running, saved, lambda: False)
+    assert chat.paused == ([SAVED.value] if ended == "crashed" else [])
+
+
+@pytest.mark.parametrize("goal", ["active", "complete"])
+async def test_cancel_after_codex_died_on_app_server(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    goal: str,
+) -> None:
+    """The whole way: a goal at work, Codex's process killed, then /cancel."""
+    fake = Fake(tmp_path, goal=goal)
+    runner = _live(fake)
+    support = gate.AppServerSupport(version="0.180.0", problems=())
+    monkeypatch.setattr(gate, "codex_app_server_support", lambda _cmd: support)
+    monkeypatch.setattr(codex_reads, "pause_goal", _pause_goal)
+
+    async def act(_transport: Any, _running: dict[Any, Any]) -> None:
+        await _turn(2)
+        os.kill(runner.last_pid, signal.SIGKILL)
+
+    await _chat(runner, act)
+    assert not fake.requests("thread/goal/set")
+
+    async def saved(_msg: Any) -> ResumeToken:
+        return ResumeToken("codex", THREAD)
+
+    transport = _ex.FakeTransport()
+    cfg = make_cfg(transport, runner)
+    await pause_saved_goal(cfg, _msg("/cancel", 11), {}, saved, lambda: False)
+    assert fake.requests("thread/goal/set") == ([PAUSE] if goal == "active" else [])
+    assert len(_ex._texts(transport)) == (goal == "active")
+
+
+async def test_an_idle_live_session_pauses_its_goal_itself(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    saved_chat: _SavedChat,
+) -> None:
+    """App-server between two turns, the thread still open: /cancel closes it."""
+    fake = Fake(tmp_path)
+
+    async def saved(_msg: Any) -> ResumeToken:
+        return ResumeToken("codex", THREAD)
+
+    replies = _ex.FakeTransport()
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        state = await _turn(1)
+        while state.turn_open or not all(map(_idle_now, running.values())):
+            await anyio.sleep(0.01)
+        state.goal_status = "active"
+        msg = _msg("/cancel", 11)
+        async with anyio.create_task_group() as tg:
+            cfg = make_cfg(replies, runner)
+            tg.start_soon(handle_cancel, cfg, msg, running)
+            tg.start_soon(pause_saved_goal, cfg, msg, running, saved, lambda: False)
+
+    runner = _live(fake)
+    texts = await _chat(runner, act)
+    assert fake.requests("thread/goal/set") == [PAUSE] and not saved_chat.paused
+    assert sum("goal is paused" in t for t in [*texts, *_ex._texts(replies)]) == 1

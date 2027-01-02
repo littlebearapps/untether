@@ -82,7 +82,12 @@ from .budget_notice import handle_budget_run_callback, is_run_anyway_callback
 from .chat_prefs import ChatPrefsStore, resolve_prefs_path, shared_prefs_store
 from .chat_sessions import ChatSessionStore, resolve_sessions_path
 from .client import poll_incoming
-from .commands.cancel import handle_callback_cancel, handle_cancel
+from .commands.cancel import (
+    goal_checked,
+    handle_callback_cancel,
+    handle_cancel,
+    pause_saved_goal,
+)
 from .commands.file_transfer import FILE_PUT_USAGE, PROMPT_NOT_SENT
 from .commands.handlers import (
     dispatch_callback,
@@ -5562,6 +5567,25 @@ async def run_main_loop(
                     followup_override=pending.followup_override,
                 )
 
+            async def saved_session(msg: TelegramIncomingMessage) -> ResumeToken | None:
+                """What the sender's next message here would go on with."""
+                topic_key = resolve_topic_key(msg)
+                _, context = await resolve_ambient_context(msg.chat_id, topic_key)
+                resolution = await resolve_engine_defaults(
+                    explicit_engine=None,
+                    context=context,
+                    chat_id=msg.chat_id,
+                    topic_key=topic_key,
+                )
+                return await resume_resolver.stored_token(
+                    chat_session_key=_chat_session_key(
+                        msg, store=state.chat_session_store
+                    ),
+                    topic_key=topic_key,
+                    engine_for_session=resolution.engine,
+                    context=context,
+                )
+
             async def _dispatch_continue(
                 msg: TelegramIncomingMessage,
                 prompt_text: str,
@@ -5606,6 +5630,7 @@ async def run_main_loop(
                         chat_id=ctx.chat_id,
                         topic_key=ctx.topic_key,
                     )
+                    await goal_checked(msg)  # #1993
                     continue_token = ResumeToken(
                         engine=engine_resolution.engine,
                         value="",
@@ -6095,6 +6120,14 @@ async def run_main_loop(
                             or album_dropped
                             or dropped_in_line,
                         )
+                    )
+                    tg.start_soon(
+                        pause_saved_goal,
+                        cfg,
+                        msg,
+                        state.running_tasks,
+                        saved_session,
+                        scheduler.reset_guard(chat_id, msg.thread_id),
                     )
                     return
 
