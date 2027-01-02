@@ -2493,8 +2493,8 @@ class ClaudeStreamState:
     # #1979: of those, the ones Claude's Edit found as an earlier process left them.
     plan_resumed: set[str] = field(default_factory=set)
     # #1961, #1978: plan-auto found a plan that wasn't Claude's. It approves none
-    # until the person approved one on a card, or wrote again after seeing one
-    # (cron or webhook run: until the next turn).
+    # until the person has approved one on a card (cron or webhook run: until the
+    # next turn). A message is no approval: it may have been sent before the card.
     plan_auto_held: bool = False
     # The newest card that showed one since (not a sub-agent's).
     plan_held_card: str | None = None
@@ -8275,7 +8275,8 @@ def _set_plan_written(state: ClaudeStreamState, path: str, text: str | None) -> 
     if path in state.plan_older and path not in state.plan_resumed:
         return  # Claude edited a text that nobody vouches for
     left = _plans_left()
-    new = None if text is None else _plan_hash(text)
+    # One that is owed a card is owed it in the session's next process too.
+    new = None if text is None or state.plan_auto_held else _plan_hash(text)
     if left.get(path) == new:
         return
     left.pop(path, None)
@@ -8284,9 +8285,16 @@ def _set_plan_written(state: ClaudeStreamState, path: str, text: str | None) -> 
         while len(left) > _PLANS_LEFT_MAX:
             del left[next(iter(left))]
     try:
-        atomic_write_json(_plans_left_path(), left)
+        atomic_write_json(_plans_left_path(), left, sort_keys=False)  # oldest first
     except OSError as exc:
         logger.warning("claude.plans_left.save_failed", error=str(exc))
+
+
+def _hold_plan_auto(state: ClaudeStreamState, request_id: str) -> None:
+    state.plan_auto_held = True
+    path, _ = state.plan_bases.get(request_id, (None, None))
+    if path is not None and path in state.plan_written:
+        _set_plan_written(state, path, state.plan_written[path])
 
 
 def _plan_file_gone(path: str) -> bool:
@@ -8548,6 +8556,8 @@ def _note_plan_approved(state: ClaudeStreamState, request_id: str) -> None:
         now = _read_plan_file(path) or ""
     else:
         return
+    if request_id == state.plan_held_card:
+        state.plan_auto_held, state.plan_held_card = False, None  # #1978
     state.plan_older.discard(path)
     _set_plan_written(state, path, now)
 
@@ -8633,12 +8643,19 @@ def _plan_auto_may_approve(state: ClaudeStreamState, request_id: str) -> bool:
 def _plan_unvouched(state: ClaudeStreamState, request_id: str) -> bool:
     """#1979: a plan from before this process that isn't as Claude left it, or
     nobody knows. Nothing shows who changed it, so plan-auto asks the person."""
-    if not _plan_from_before(state, request_id):
-        return False
-    path, _ = state.plan_bases[request_id]
-    if path is None or path in state.plan_written:
-        return path not in state.plan_resumed
-    return not _plan_as_left(path, _read_plan_file(path))
+    path, before = state.plan_bases.get(request_id, (None, frozenset()))
+    if path in state.plan_older:
+        # Claude edited it here. A full write on its way vouches for its own text.
+        return path not in state.plan_resumed and not any(
+            _plan_file_holds(path, text)
+            for use_id, (file, text, done) in state.plan_writes.items()
+            if file == path and use_id in before and not done
+        )
+    return (
+        path is not None
+        and _plan_from_before(state, request_id)
+        and not _plan_as_left(path, _read_plan_file(path))
+    )
 
 
 def _reset_outline(state: ClaudeStreamState) -> None:
@@ -9537,10 +9554,8 @@ def _open_followup_turn(
     # Per-turn scalars (see their field docs) start fresh for the new turn.
     state.safeguard = SafeguardTurn()
     state.unattended_denials = []  # #835
-    if state.unattended_trigger is not None or (
-        reason == "followup" and state.plan_held_card is not None
-    ):
-        state.plan_auto_held, state.plan_held_card = False, None  # #1961, #1978
+    if state.unattended_trigger is not None:
+        state.plan_auto_held = False  # #1961
     state.last_assistant_text = None
     state.main_text = None
     state.pre_stop_text = None
@@ -10862,8 +10877,8 @@ def _translate_claude_event_base(
                             _OUTLINE_PENDING.add(factory.resume.value)
                     elif not _plan_auto_may_approve(state, request_id):
                         # #1961: sent back below, and the next one gets a card.
-                        auto, state.plan_auto_held = False, True
-                        plan_not_claudes = True
+                        auto, plan_not_claudes = False, True
+                        _hold_plan_auto(state, request_id)
                         if state.unattended_trigger is not None:
                             return _unattended_deny(
                                 state,
@@ -10873,7 +10888,8 @@ def _translate_claude_event_base(
                                 reason="plan_changed",
                             )
                     elif _plan_unvouched(state, request_id):
-                        auto, state.plan_auto_held = False, True
+                        auto = False
+                        _hold_plan_auto(state, request_id)
                         logger.info(
                             "control_request.plan_from_before",
                             request_id=request_id,

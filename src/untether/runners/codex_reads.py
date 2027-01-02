@@ -274,19 +274,29 @@ async def pause_goal(runner: CodexRunner, thread_id: str) -> bool | None:
     once no other process works on it. False: Codex refused. Raises
     ``CodexReadError`` when it couldn't even be asked."""
 
+    has_one = False
+
     def if_active(results: dict[str, Any]) -> list[tuple[str, Any]]:
+        nonlocal has_one
         got = results["thread/goal/get"]
         goal = got.get("goal") if isinstance(got, dict) else None
-        active = isinstance(goal, dict) and goal.get("status") == "active"
-        return [goal_pause(thread_id)] if active else []
+        has_one = isinstance(goal, dict) and goal.get("status") == "active"
+        return [goal_pause(thread_id)] if has_one else []
 
     results = None
-    with anyio.move_on_after(PAUSE_TIMEOUT_S):
-        _, results = await app_server_read(
-            runner, [("thread/goal/get", {"threadId": thread_id})], then=if_active
-        )
-    if results is None:
-        raise CodexReadError("timeout")
+    try:
+        with anyio.move_on_after(PAUSE_TIMEOUT_S):
+            _, results = await app_server_read(
+                runner, [("thread/goal/get", {"threadId": thread_id})], then=if_active
+            )
+        if results is None:
+            raise CodexReadError("timeout")
+    except (CodexReadError, OSError) as exc:
+        if has_one:
+            return False  # asked, and nobody knows whether it was done
+        if isinstance(exc, OSError):  # e.g. no room for the temporary folder
+            raise CodexReadError("spawn", detail=type(exc).__name__) from exc
+        raise
     if isinstance(got := results["thread/goal/get"], RpcError):
         raise CodexReadError("error", code=got.code, detail=got.message)
     done = results.get("thread/goal/set")

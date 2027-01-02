@@ -549,6 +549,8 @@ for line in sys.stdin:
                  "item": {"type": "agentMessage", "id": f"m{i}", "text": text, "phase": phase}}})
         if SC.get("exit_before_complete"):
             sys.exit(0)
+        if SC.get("goal_before_end"):  # as 0.180.0 does
+            goal_update(tid, SC["goal"])
         if SC.get("complete_delay"):
             time.sleep(SC["complete_delay"])  # #964-3b: a long first turn
         out({"method": "turn/completed", "params": {"threadId": tid, "turn": {

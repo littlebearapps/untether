@@ -1126,6 +1126,15 @@ class _QuestionWait:
         return left if left <= 0 else long_s - (now - self.quiet_since)
 
 
+def _starts_turn(raw_line: bytes) -> bool:
+    if len(raw_line) > 1000 or b"turn.started" not in raw_line:
+        return False
+    with contextlib.suppress(msgspec.DecodeError):
+        event = msgspec.json.decode(raw_line)
+        return isinstance(event, dict) and event.get("type") == "turn.started"
+    return False
+
+
 def stricter_mode_now(options: Any) -> str | None:
     """#1981: the chat's mode, if it is stricter by now than the one a run with
     *options* works in. A cron or webhook run keeps its own."""
@@ -1162,7 +1171,7 @@ class CodexRunState:
     resume_model: str | None = None
     # #1866: a resumed exec run's folder check: ((folder, config stamp), problem).
     folder_check: tuple[tuple[Any, ...], str | None] | None = None
-    # #1981: the chat's stricter mode, while its goal is being paused for it.
+    # #1981: the chat's stricter mode that its goal is, or was, paused for.
     goal_mode: str | None = None
     # #1551: why this run can't write, for the final (rows aren't kept there).
     session_notes: list[str] = field(default_factory=list)
@@ -1633,13 +1642,22 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         held = 0
         room = anyio.Event()
         send, receive = anyio.create_memory_object_stream[bytes | Exception](math.inf)
-        mode_stopped = False
+
+        options, turns = get_run_options(), 0
 
         async def read_ahead() -> None:
-            nonlocal held, room
+            nonlocal held, room, turns
             async with send:
                 try:
                     async for raw_line in self.iter_json_lines(stdout):
+                        if _starts_turn(raw_line):
+                            turns += 1
+                            # #1981: here, as the consumer may be busy sending.
+                            if turns > 1 and (mode := stricter_mode_now(options)):
+                                logger.info("codex.goal.stricter_mode", mode=mode)
+                                await self._stop_process(pid)
+                                state.goal_mode = mode
+                                break
                         held += len(raw_line)
                         send.send_nowait(raw_line)
                         if held > self._READ_AHEAD_BYTES:
@@ -1696,26 +1714,22 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                             # one turn looks to the bridge as it always has.
                             stream.engine_state = state
                         yield evt
-                    if state.goal_mode is not None and not mode_stopped:
-                        mode_stopped = True
-                        for evt in await self._stop_goal_for_mode(state, pid):
-                            stream.engine_state = state
-                            yield evt
         if state.live_mode and state.turn_open:
             yield self._goal_turn_completed(
                 state,
                 ok=False,
                 error=f"{self.process_label} exited before the turn finished",
             )
+        if state.goal_mode is not None:
+            stream.engine_state = state
+            for evt in await self._goal_stopped_for_mode(state):
+                yield evt
 
-    async def _stop_goal_for_mode(
-        self, state: CodexRunState, pid: int
-    ) -> list[UntetherEvent]:
-        """#1981: the goal's next turn would run in the mode this process was
-        started with, so Codex is stopped before it, and the chat is told."""
+    async def _goal_stopped_for_mode(self, state: CodexRunState) -> list[UntetherEvent]:
+        """#1981: the goal's next turn began in the mode this process was started
+        with, so Codex was stopped. Pause the goal, and tell the chat."""
         from .codex_reads import goal_notice
 
-        await self._stop_process(pid)
         resume = state.factory.resume
         paused = await self.pause_goal(resume.value, gone=True) if resume else None
         opened = state.factory.turn_started(turn=state.completed_turns + 1)
@@ -1820,14 +1834,6 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         """#1746: the turn boundaries after the run's first turn, and
         nothing between them; None = an event inside a turn."""
         match data:
-            case _ if state.goal_mode is not None:
-                return []  # #1981: it's being stopped
-            case codex_schema.TurnStarted() if mode := stricter_mode_now(
-                get_run_options()
-            ):
-                logger.info("codex.goal.stricter_mode", mode=mode)
-                state.goal_mode = mode
-                return []
             case codex_schema.TurnStarted():
                 state.live_mode = state.turn_open = True
                 state.final_answer = None

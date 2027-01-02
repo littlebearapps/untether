@@ -1867,20 +1867,57 @@ async def test_1978_after_deny_the_next_plan_comes_as_a_card_too(
     assert _approved(state, "r5")
 
 
-async def test_1978_the_persons_next_message_ends_the_hold(plan_file: Path) -> None:
+async def test_1978_a_message_after_deny_is_no_approval(plan_file: Path) -> None:
+    """It can have been sent before the card, and wait in the queue since."""
     state, _ = _plan_auto()
     _written(state, plan_file, _plan("this"))
     _change(plan_file, "replaced")
     _exit(state, "r1", "x", plan_file)
     state.auto_deny_queue.clear()
-    _persons_turn(state)  # no card yet: still owed
     _written(state, plan_file, _plan("both"))
     _exit(state, "r2", "x", plan_file)
     await _tap("deny", "r2")
     _persons_turn(state)
     _written(state, plan_file, _plan("new"))
+    assert _shown(_exit(state, "r3", "x", plan_file)) == _plan("new")
+    assert not state.auto_approve_queue
+
+
+async def test_1978_a_plan_owed_a_card_gets_one_in_the_next_process_too(
+    plan_file: Path,
+) -> None:
+    """The process can end before the card, and the session go on by itself."""
+    state, _ = _plan_auto()
+    _written(state, plan_file, _plan("this"))
+    _change(plan_file, "replaced")
+    _exit(state, "r1", "x", plan_file)
+    _written(state, plan_file, _plan("both"))
+    _epm._wipe()  # the process has ended
+    state, stdin = _plan_auto()
+    assert _shown(_exit(state, "r2", "x", plan_file)) == _plan("both")
+    await _tap("approve", "r2")
+    assert _verdict(stdin) == "allow"
+    _epm._wipe()  # the process has ended
+    state, _ = _plan_auto()
     _exit(state, "r3", "x", plan_file)
     assert _approved(state, "r3")
+
+
+@pytest.mark.parametrize("landed", [False, True])
+async def test_1979_a_write_on_its_way_vouches_only_for_itself(
+    plan_file: Path, landed: bool
+) -> None:
+    plan_file.write_text(_plan("never seen"))
+    state, _ = _plan_auto()
+    _edited(state, plan_file, "e1", "1. Create", "1. Make")
+    _write(state, "w1", plan_file, _plan("this"))
+    if landed:
+        plan_file.write_text(_plan("this"))
+    _exit(state, "r1", "x", plan_file)
+    if landed:
+        assert _approved(state, "r1")
+    else:
+        assert not state.auto_approve_queue
 
 
 @pytest.mark.parametrize("how", _CHANGES)

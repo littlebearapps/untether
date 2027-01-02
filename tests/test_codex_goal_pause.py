@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from tests import test_codex_app_server_runner as _rt
 from tests import test_codex_exec_goal as _ex
 from tests.test_codex_app_server_runner import THREAD, Fake
 from untether import arrival_mode
+from untether.model import ResumeToken
 from untether.runner_bridge import IncomingMessage, handle_message
 from untether.runners import codex_app_server as gate
 from untether.runners import codex_reads
@@ -51,10 +53,17 @@ def _switch_to(mode: str | None) -> None:
 
 
 async def _chat(
-    runner: CodexRunner, act: Act, options: EngineRunOptions | None = None
+    runner: CodexRunner,
+    act: Act,
+    options: EngineRunOptions | None = None,
+    *,
+    transport: Any = None,
+    resume: ResumeToken | None = None,
 ) -> list[str]:
     """One message to *runner*; ``act`` runs beside it. Returns what was sent."""
-    transport, cfg, running = _ex._bridge(runner)
+    default, cfg, running = _ex._bridge(runner)
+    transport = transport or default
+    cfg = replace(cfg, transport=transport)
     token = set_run_channel_id(123)
     with anyio.fail_after(20), apply_run_options(options):
         async with anyio.create_task_group() as tg:
@@ -63,7 +72,7 @@ async def _chat(
                 cfg,
                 runner=runner,
                 incoming=IncomingMessage(channel_id=123, message_id=10, text="goal"),
-                resume_token=None,
+                resume_token=resume,
                 running_tasks=running,
             )
     reset_run_channel_id(token)
@@ -187,6 +196,83 @@ async def test_exec_pauses_it_once_its_process_is_gone(
     assert not any("couldn't pause" in t for t in texts)
 
 
+@pytest.mark.parametrize("transport", ["app-server", "exec"])
+async def test_a_resumed_run_stopped_before_codex_named_its_session(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    transport: str,
+) -> None:
+    runner: CodexRunner = (
+        _live(Fake(tmp_path, hang_after_init=True))
+        if transport == "app-server"
+        else _ex._codex(tmp_path, 60)
+    )
+    tried: list[str] = []
+
+    async def pause(_runner: Any, thread_id: str) -> bool:
+        tried.append(thread_id)
+        return True
+
+    monkeypatch.setattr(codex_reads, "pause_goal", pause)
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        while runner.last_pid is None:
+            await anyio.sleep(0.01)
+        _stop(running)
+
+    await _chat(runner, act, resume=ResumeToken("codex", THREAD))
+    assert tried == [THREAD]
+
+
+async def test_a_goal_first_heard_of_during_the_interrupt_is_paused_too(
+    tmp_path: Path,
+    project: Path,
+    gate_calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    update = {"threadId": THREAD, "goal": {"status": "active"}}
+    note = {"method": "thread/goal/updated", "params": update}
+    fake = Fake(tmp_path, hold_turn=True, on_interrupt=[note])
+    tried: list[str] = []
+
+    async def pause(_runner: Any, thread_id: str) -> bool:
+        tried.append(thread_id)
+        return True
+
+    monkeypatch.setattr(codex_reads, "pause_goal", pause)
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        await _turn(1)
+        _stop(running)
+
+    texts = await _chat(_live(fake), act)
+    assert tried == [THREAD] and sum("goal is paused" in t for t in texts) == 1
+
+
+async def test_stop_on_an_approval_card_pauses_the_goal(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    fake = Fake(tmp_path, goal="active", turn_3_after=str(tmp_path / "stopped"))
+
+    async def act(transport: Any, running: dict[Any, Any]) -> None:
+        state = await _turn(2)
+        state.card_stop = True  # as ``_close_card`` notes the tap
+        turn = gate.cas.Turn(id="turn-2", status="interrupted")
+        runner._on_turn_completed(turn, state=state, resume=None, found_session=None)
+        (tmp_path / "stopped").touch()
+        while not any("goal is paused" in t for t in _ex._texts(transport)):
+            await anyio.sleep(0.01)
+        _stop(running)
+
+    runner = _live(fake)
+    texts = await _chat(runner, act)
+    assert fake.requests("thread/goal/set")[0] == PAUSE
+    assert sum("goal is paused" in t for t in texts) == 1
+    assert not any("this chat is in" in t for t in texts)
+
+
 # --- the chat goes to a stricter mode ----------------------------------------
 
 
@@ -231,6 +317,73 @@ async def test_a_goals_turn_that_starts_after_the_switch_is_stopped(
     texts = await _chat(_live(fake, live_poll_s=30), act)
     assert fake.requests("thread/goal/set") == [PAUSE]
     assert fake.requests("turn/interrupt") == [{"threadId": THREAD, "turnId": "turn-3"}]
+    assert sum("goal is paused" in t for t in texts) == 1
+
+
+class _SlowTransport(_ex.FakeTransport):
+    """Telegram takes its time with the first answer."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self.text, self.sending, self.release = text, anyio.Event(), anyio.Event()
+
+    async def send(self, *, channel_id: Any, message: Any, options: Any = None) -> Any:
+        if self.text in message.text:
+            self.sending.set()
+            await self.release.wait()
+        return await super().send(
+            channel_id=channel_id, message=message, options=options
+        )
+
+
+async def test_a_switch_counts_while_an_answer_is_still_being_sent(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    fake = Fake(tmp_path, goal="active", goal_before_end=True)
+    transport = _SlowTransport("done")
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        await transport.sending.wait()
+        _switch_to("Safe")
+        while not fake.requests("thread/goal/set"):
+            await anyio.sleep(0.01)
+        transport.release.set()
+        await anyio.sleep(0.2)
+        _stop(running)
+
+    await _chat(_live(fake), act, transport=transport)
+    assert fake.requests("thread/goal/set")[0] == PAUSE
+
+
+async def test_exec_a_switch_counts_while_an_answer_is_still_being_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wrote = tmp_path / "wrote"
+    runner = _ex._codex(
+        tmp_path,
+        *_ex.ONE,
+        *_ex.TWO,
+        1.0,
+        _ex.TURN,
+        tail=f"time.sleep(0.7)\nopen({str(wrote)!r}, 'w').close()",
+    )
+    transport = _SlowTransport("ONE")
+
+    async def pause(_runner: Any, _thread_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(codex_reads, "pause_goal", pause)
+
+    async def act(_transport: Any, _running: dict[Any, Any]) -> None:
+        await transport.sending.wait()
+        await anyio.sleep(0.4)  # turn 2 is over by now, in the mode of before
+        _switch_to("Safe")
+        await anyio.sleep(2)
+        transport.release.set()
+
+    texts = await _chat(runner, act, transport=transport)
+    assert not wrote.exists()
+    assert any("TWO" in t for t in texts)  # that answer isn't lost
     assert sum("goal is paused" in t for t in texts) == 1
 
 
@@ -306,6 +459,49 @@ async def test_the_short_lived_process_pauses_only_an_active_goal(
     assert await _pause_goal(runner, THREAD) is result
     assert _methods(fake) == asked
     assert not fake.requests("thread/start") and not fake.requests("turn/start")
+
+
+async def test_a_refused_pause_is_tried_again_at_the_goals_next_turn(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    after = tmp_path / "after"
+    fake = Fake(tmp_path, goal="active", goal_error="busy", turn_3_after=str(after))
+
+    async def act(transport: Any, running: dict[Any, Any]) -> None:
+        await _turn(2)
+        _switch_to("Safe")
+        await anyio.sleep(0.3)
+        after.touch()
+        state = await _turn(3)
+        while state.turn_open:
+            await anyio.sleep(0.01)
+        _stop(running)
+
+    texts = await _chat(_live(fake), act)
+    # Once for the switch, once for that turn (stopped as well), once for the stop.
+    assert len(fake.requests("thread/goal/set")) == 3
+    assert {"threadId": THREAD, "turnId": "turn-3"} in fake.requests("turn/interrupt")
+    told = [t for t in texts if "couldn't pause" in t and "Safe" in t]
+    assert len(told) == 1
+
+
+@pytest.mark.parametrize("error", ["lost", "disk full"])
+async def test_an_error_on_the_way_is_a_read_error_or_a_failed_pause(
+    monkeypatch: pytest.MonkeyPatch, error: str
+) -> None:
+    async def read(_runner: Any, _calls: Any, *, then: Any) -> Any:
+        if error == "disk full":
+            raise OSError(28, "No space left on device")
+        assert then({"thread/goal/get": {"goal": {"status": "active"}}})
+        raise CodexReadError("exited")
+
+    monkeypatch.setattr(codex_reads, "app_server_read", read)
+    runner = CodexRunner(codex_cmd="codex", extra_args=[])
+    if error == "lost":  # it has an active goal, and nobody knows
+        assert await _pause_goal(runner, THREAD) is False
+    else:
+        with pytest.raises(CodexReadError):
+            await _pause_goal(runner, THREAD)
 
 
 async def test_a_codex_that_hangs_does_not_hold_the_chats_next_message(

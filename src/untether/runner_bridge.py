@@ -7095,9 +7095,12 @@ async def run_runner_with_cancel(
                     # /continue waits for this process from here on.
                     await live.close_steer_window(task.resume.value, "cancel")
                 pause_goal = getattr(runner, "pause_goal", None)
-                if task.resume is not None and pause_goal is not None:
-                    # #1980: first, or its next turn starts at the interrupt.
-                    outcome.goal_paused = await pause_goal(task.resume.value)
+                session = task.resume or _session_token(resume_token)
+                if session is not None and pause_goal is not None:
+                    # #1980: first, or its next turn starts at the interrupt. The
+                    # run may end meanwhile: then it's asked once more after that.
+                    outcome.goal_paused = False
+                    outcome.goal_paused = await pause_goal(session.value)
                 # #845: a turn waiting on an approval ends through the CLI's
                 # native interrupt (no further model call); a live session is
                 # then idle and closes cleanly just below.
@@ -7212,6 +7215,8 @@ async def run_runner_with_cancel(
 
             tg.start_soon(run_runner)
             tg.start_soon(thread_pid)
+            if (watch := getattr(runner, "watch_goal_mode", None)) is not None:
+                tg.start_soon(watch, stream_handle)  # #1981
             if running_task is not None:
                 edits.cancel_event = running_task.cancel_requested
                 tg.start_soon(wait_cancel, running_task)
@@ -10604,6 +10609,9 @@ async def handle_message(
         stopped. The chat's next message starts only after this."""
         # A resumed run may have been stopped before Codex named its session.
         paused, resume = outcome.goal_paused, outcome.resume or resume_token
+        engine_state = getattr(edits.stream, "engine_state", None)
+        if not paused and getattr(engine_state, "goal_status", None) == "active":
+            paused = False  # first heard of during the interrupt
         if paused is False and resume is not None and _session_token(resume):
             paused = await runner.pause_goal(  # type: ignore[attr-defined]
                 resume.value, gone=True
