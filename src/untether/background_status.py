@@ -1221,6 +1221,8 @@ class BackgroundStatusManager:
                 reason=reason,
                 already_announced=already_announced,
             ):
+                # Fold a later unattributed ack without spending this panel's notice.
+                self._unpanelled_announced = True
                 return
             panel.breakouts += 1
             return

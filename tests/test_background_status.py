@@ -1891,3 +1891,40 @@ async def test_1950_foreign_active_recovery_preserves_active_panel_credit_and_si
         )
         is False
     )
+
+
+async def test_1950_foreign_push_folds_late_noop_and_keeps_own_notice() -> None:
+    transport = FakeTransport()
+    c = _bash("c", "task C", started=0.0, status="completed", ended=2.0)
+    d = _agent("d", "task D", started=10.0)
+    manager = _manager(transport, _Store([c, d]))
+    await manager.after_turn()
+    panel = manager.panel
+    assert panel is not None and list(panel.tasks) == ["d"]
+
+    # C's first send failed. Only its long repeat pushed, while D was live.
+    manager.note_breakout(
+        task_ids=["c"], turn=4, reason="task_finished", already_announced=True
+    )
+    assert panel.breakouts == 0
+    assert not manager.is_batch_announced(panel)
+
+    d.status, d.ended_at = "completed", 15.0
+    await manager.poll_once()
+    assert panel.finalised
+    assert (
+        _decide(
+            reason="unknown",
+            answer="Nothing new.",
+            live_tasks_remaining=manager.live_count(),
+            batch_announced=manager.is_batch_announced(panel),
+        )
+        == "fold"
+    )
+    assert await manager.fold("Nothing new.")
+    assert not manager.is_batch_announced(panel, task_ids=["d"])
+    assert panel.owes_quiet_notice
+    await manager.aclose(None)
+    pushed = [call for call in transport.send_calls if call["options"].notify]
+    assert len(pushed) == 1
+    assert "background task done" in pushed[0]["message"].text
