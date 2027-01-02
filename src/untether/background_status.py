@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +105,29 @@ def format_bg_elapsed(seconds: float) -> str:
     if minutes:
         return f"{minutes}m{secs:02d}s"
     return f"{secs}s"
+
+
+def _task_id(task: Any) -> str:
+    return str(getattr(task, "task_id", "") or id(task))
+
+
+def _task_generation(task: Any) -> int:
+    """#801/#1950: revived tasks reuse their ``task_id`` with a higher
+    ``revived_count`` — each revival is a distinct run instance."""
+    revived = getattr(task, "revived_count", 0)
+    return revived if isinstance(revived, int) and not isinstance(revived, bool) else 0
+
+
+def _normalise_task_generations(
+    task_generations: Mapping[str, int] | None,
+) -> dict[str, int]:
+    if not task_generations:
+        return {}
+    return {
+        str(tid): gen
+        for tid, gen in task_generations.items()
+        if isinstance(gen, int) and not isinstance(gen, bool)
+    }
 
 
 def is_top_level_background(task: Any) -> bool:
@@ -493,17 +516,49 @@ class BackgroundStatusPanel:
         self.breakouts = 0
         self.reply_to: MessageRef | None = None
         self.quiet_notice_sent = False
+        # #1950: task revival generation tracked while live and snapshotted at
+        # finalisation so a finalised panel only owns its own batch's task
+        # instances (#801), even if a task revives and ends rapidly before the
+        # panel finalises.
+        self._tracked_generations: dict[str, int] = {}
+        self._finalised_generations: dict[str, int] = {}
 
     # ── model ────────────────────────────────────────────────────────────
     def track(self, tasks: Iterable[Any]) -> bool:
         """Add the listed live background tasks not yet on the panel."""
         added = False
         for task in live_shown(tasks):
-            tid = str(getattr(task, "task_id", "") or id(task))
+            tid = _task_id(task)
+            gen = _task_generation(task)
             if tid not in self.tasks:
                 self.tasks[tid] = task
+                self._tracked_generations[tid] = gen
                 added = True
+            elif not self.finalised and self._tracked_generations.get(tid) != gen:
+                self._tracked_generations[tid] = gen
         return added
+
+    def owns_task(
+        self,
+        tid: str,
+        task: Any | None = None,
+        *,
+        generation: int | None = None,
+    ) -> bool:
+        """#1950: True if *tid* (at the reported revival generation when
+        provided, else its current revival generation, #801) belongs to this
+        panel's batch."""
+        if tid not in self.tasks:
+            return False
+        if not self.finalised:
+            return True
+        recorded = self._finalised_generations.get(tid)
+        if recorded is None:
+            return True
+        if generation is not None and not isinstance(generation, bool):
+            return generation == recorded
+        current = self.tasks[tid] if task is None else task
+        return _task_generation(current) == recorded
 
     def live(self) -> list[Any]:
         return [t for t in self.tasks.values() if is_live(t)]
@@ -573,7 +628,7 @@ class BackgroundStatusPanel:
         return text
 
     def _tid(self, task: Any) -> str:
-        return str(getattr(task, "task_id", "") or id(task))
+        return _task_id(task)
 
     def _all_done(self) -> bool:
         return all(_end_mark(t)[1] == "done" for t in self.tasks.values())
@@ -640,6 +695,7 @@ class BackgroundStatusPanel:
         already_announced: bool = False,
         turn: int | None = None,
         announced_turns: Iterable[int] = (),
+        task_generations: Mapping[str, int] | None = None,
     ) -> bool:
         """#785 part 2: record a short wake-turn answer on this message
         instead of a new pushed one. False (nothing changed) when it can't be
@@ -652,8 +708,9 @@ class BackgroundStatusPanel:
             dict(self._note_turns),
             set(self._interim_notes),
         )
+        ids = [str(t) for t in task_ids]
         ack = _one_line(_ack_plain(text))
-        target = next((tid for tid in task_ids if tid in self.tasks), None)
+        target = next((tid for tid in ids if tid in self.tasks), None)
         if target is not None and already_announced:
             self._claim_turn_notes(target, announced_turns)
         if ack:
@@ -672,6 +729,17 @@ class BackgroundStatusPanel:
             self.acks, self.notes, self._note_turns, self._interim_notes = saved
             return False
         self.folds += 1
+        if not self.finalised and task_generations:
+            # #1950: an active panel that accepts a folded report for a task
+            # revived between polls owns that reported generation at
+            # finalisation (monotonic — a delayed older generation never
+            # overwrites a newer one, and rejected folds never update it).
+            gens = _normalise_task_generations(task_generations)
+            for tid in ids:
+                if tid in self.tasks and tid in gens:
+                    prior = self._tracked_generations.get(tid)
+                    if prior is None or gens[tid] > prior:
+                        self._tracked_generations[tid] = gens[tid]
         if not self.finalised and not self.live():
             await self.finalise()
         else:
@@ -760,6 +828,10 @@ class BackgroundStatusPanel:
             _end_mark(t)[1] != "done" for t in self.tasks.values()
         ):
             self.close_reason = reason
+        self._finalised_generations = {
+            tid: self._tracked_generations.get(tid, _task_generation(task))
+            for tid, task in self.tasks.items()
+        }
         self.finalised = True
         if self._interim_notes and self._all_done():
             self._drop_interim_notes()
@@ -877,6 +949,18 @@ class BackgroundStatusManager:
         self._sleep = sleep
         self.panel: BackgroundStatusPanel | None = None
         self.panels_opened = 0
+        # #1950: an unpanelled rapid task pushed since the latest panel
+        # opened/finalised — lets a later unattributed short ``unknown`` no-op
+        # fold without pushing a second buzz or cancelling an older quiet
+        # panel's owed completion notice.
+        self._unpanelled_announced = False
+        # #1950: genuine pushed breakouts tracked per reported
+        # ``(task_id, generation)`` and per turn number so an unpanelled task
+        # paired only with a silently folded turn (e.g. when opening its panel
+        # failed) still gets its first completion push while genuinely pushed
+        # repeats remain deduped by task/generation.
+        self._pushed_task_instances: set[tuple[str, int]] = set()
+        self._pushed_turns: set[int] = set()
         self._lock = anyio.Lock()
         # The poll loop sleeps until a status message exists (most runs
         # never open one).
@@ -934,6 +1018,7 @@ class BackgroundStatusManager:
             if await panel.open(self._anchor_for(live)):
                 self.panel = panel
                 self.panels_opened += 1
+                self._unpanelled_announced = False
                 self._opened.set()
 
     async def poll_once(self) -> None:
@@ -988,18 +1073,189 @@ class BackgroundStatusManager:
         panel = self.panel
         return panel if panel is not None and panel.ref is not None else None
 
-    def note_breakout(self) -> None:
-        if (panel := self.fold_target) is not None:
+    def fold_target_for(
+        self,
+        *,
+        task_ids: Iterable[str] = (),
+        tasks: Iterable[Any] | None = None,
+        task_generations: Mapping[str, int] | None = None,
+    ) -> BackgroundStatusPanel | None:
+        """#1950: the status message that owns this wake turn's batch, or
+        None when the latest panel was finalised for an earlier batch.
+
+        An active panel always owns the live batch. A finalised panel owns
+        turns naming only its own tasks (at the reported revival generation
+        when supplied, else the live generation, #801) and unattributed
+        follow-ups / no-ops (#785). A turn naming a task the finalised panel
+        does not own belongs to a later batch and must never inherit that old
+        panel's breakouts or fold onto it."""
+        panel = self.fold_target
+        if panel is None:
+            return None
+        if not getattr(panel, "finalised", False):
+            return panel
+        ids = [str(t) for t in task_ids]
+        if not ids:
+            return panel
+        gens = _normalise_task_generations(task_generations)
+        source = self._tasks() if tasks is None else list(tasks)
+        by_id = {_task_id(t): t for t in source}
+        return (
+            panel
+            if all(
+                panel.owns_task(tid, by_id.get(tid), generation=gens.get(tid))
+                for tid in ids
+            )
+            else None
+        )
+
+    def is_batch_announced(
+        self, panel: BackgroundStatusPanel, *, task_ids: Iterable[str] = ()
+    ) -> bool:
+        """True if the batch this wake turn follows has already pushed (#785/#1950).
+
+        After an unpanelled rapid task pushes while an older finalised panel
+        still has 0 breakouts, an unattributed turn (empty ``task_ids``) sees
+        ``True`` so a short ``unknown`` no-op folds without a second push or
+        suppressing the older quiet panel's owed completion notice."""
+        if panel.breakouts > 0:
+            return True
+        return (
+            getattr(panel, "finalised", False)
+            and not any(True for _ in task_ids)
+            and self._unpanelled_announced
+        )
+
+    def _task_instance_keys(
+        self,
+        ids: list[str],
+        gens: dict[str, int],
+        tasks: Iterable[Any] | None = None,
+    ) -> list[tuple[str, int]]:
+        source = self._tasks() if tasks is None else list(tasks)
+        by_id = {_task_id(t): t for t in source}
+        keys: list[tuple[str, int]] = []
+        for tid in ids:
+            if tid in gens:
+                gen = gens[tid]
+            elif (task := by_id.get(tid)) is not None:
+                gen = _task_generation(task)
+            else:
+                gen = 0
+            keys.append((tid, gen))
+        return keys
+
+    def is_unpanelled_announced(
+        self,
+        *,
+        task_ids: Iterable[str] = (),
+        task_generations: Mapping[str, int] | None = None,
+        announced_turns: Iterable[int] = (),
+    ) -> bool:
+        """True if an unpanelled wake turn's task instance(s) already received
+        a genuine pushed notification (#1950): either directly for the same
+        reported ``(task_id, generation)`` via ``note_breakout``, or because
+        every paired turn in ``announced_turns`` actually pushed rather than
+        folding silently."""
+        ids = [str(t) for t in task_ids]
+        if not ids:
+            return self._unpanelled_announced
+        gens = _normalise_task_generations(task_generations)
+        keys = self._task_instance_keys(ids, gens)
+        if all(key in self._pushed_task_instances for key in keys):
+            return True
+        turns = {
+            t for t in announced_turns if isinstance(t, int) and not isinstance(t, bool)
+        }
+        return bool(turns) and turns <= self._pushed_turns
+
+    def is_foreign_active_recovery(
+        self,
+        panel: BackgroundStatusPanel,
+        *,
+        task_ids: Iterable[str] = (),
+        reason: str | None = None,
+        already_announced: bool = False,
+    ) -> bool:
+        """#1950: True when an ``already_announced`` ``task_finished`` turn
+        names only task IDs foreign to a currently active panel (e.g. a
+        recovered late report of an earlier task whose first push failed
+        before this panel opened). Such a turn must neither be suppressed by
+        the active panel's own pushes nor consume its breakout credit."""
+        if (
+            getattr(panel, "finalised", False)
+            or reason != "task_finished"
+            or not already_announced
+        ):
+            return False
+        ids = [str(t) for t in task_ids]
+        return bool(ids) and not any(tid in panel.tasks for tid in ids)
+
+    def note_breakout(
+        self,
+        *,
+        task_ids: Iterable[str] = (),
+        task_generations: Mapping[str, int] | None = None,
+        turn: int | None = None,
+        already_announced: bool = False,
+        reason: str | None = None,
+    ) -> None:
+        if isinstance(turn, int) and not isinstance(turn, bool):
+            self._pushed_turns.add(turn)
+        panel = self.fold_target
+        ids = [str(t) for t in task_ids]
+        gens = _normalise_task_generations(task_generations)
+        source: list[Any] | None = None
+        if ids:
+            source = self._tasks()
+            for key in self._task_instance_keys(ids, gens, tasks=source):
+                self._pushed_task_instances.add(key)
+        if panel is None:
+            if ids:
+                self._unpanelled_announced = True
+            return
+        if not getattr(panel, "finalised", False):
+            if self.is_foreign_active_recovery(
+                panel,
+                task_ids=ids,
+                reason=reason,
+                already_announced=already_announced,
+            ):
+                # Fold a later unattributed ack without spending this panel's notice.
+                self._unpanelled_announced = True
+                return
             panel.breakouts += 1
+            return
+        if not ids:
+            if not self._unpanelled_announced:
+                panel.breakouts += 1
+            return
+        by_id = {_task_id(t): t for t in (self._tasks() if source is None else source)}
+        owned = [
+            tid
+            for tid in ids
+            if panel.owns_task(tid, by_id.get(tid), generation=gens.get(tid))
+        ]
+        if owned:
+            panel.breakouts += 1
+        if len(owned) < len(ids):
+            self._unpanelled_announced = True
 
     async def attribute_turn_notes(
-        self, task_ids: Iterable[str], announced_turns: Iterable[int]
+        self,
+        task_ids: Iterable[str],
+        announced_turns: Iterable[int],
+        *,
+        task_generations: Mapping[str, int] | None = None,
     ) -> None:
         async with self._lock:
-            if (panel := self.fold_target) is not None:
-                await panel.attribute_turn_notes(
-                    [str(t) for t in task_ids], list(announced_turns)
+            ids = [str(t) for t in task_ids]
+            if (
+                panel := self.fold_target_for(
+                    task_ids=ids, task_generations=task_generations
                 )
+            ) is not None:
+                await panel.attribute_turn_notes(ids, list(announced_turns))
 
     async def fold(
         self,
@@ -1009,31 +1265,47 @@ class BackgroundStatusManager:
         already_announced: bool = False,
         turn: int | None = None,
         announced_turns: Iterable[int] = (),
+        task_generations: Mapping[str, int] | None = None,
     ) -> bool:
         async with self._lock:
-            panel = self.fold_target
+            tasks = self._tasks()
+            ids = [str(t) for t in task_ids]
+            gens = _normalise_task_generations(task_generations)
+            panel = self.fold_target_for(
+                task_ids=ids, tasks=tasks, task_generations=gens
+            )
             if panel is None:
                 return False
+            added_tids: list[str] = []
             if not panel.finalised:
                 # Pick up tasks launched since the last poll first, or a fold
                 # could finalise a message while new work still runs.
-                panel.track(self._tasks())
-            ids = [str(t) for t in task_ids]
-            by_id = {
-                str(getattr(t, "task_id", "")): t
-                for t in self._tasks()
-                if getattr(t, "is_backgrounded", False)
-            }
-            for tid in ids:
-                if tid not in panel.tasks and tid in by_id:
-                    panel.tasks[tid] = by_id[tid]
-            return await panel.fold(
+                panel.track(tasks)
+                by_id = {
+                    _task_id(t): t
+                    for t in tasks
+                    if getattr(t, "is_backgrounded", False)
+                }
+                for tid in ids:
+                    if tid not in panel.tasks and tid in by_id:
+                        panel.tasks[tid] = by_id[tid]
+                        panel._tracked_generations[tid] = (
+                            gens[tid] if tid in gens else _task_generation(by_id[tid])
+                        )
+                        added_tids.append(tid)
+            folded = await panel.fold(
                 text,
                 task_ids=ids,
                 already_announced=already_announced,
                 turn=turn,
                 announced_turns=list(announced_turns),
+                task_generations=gens,
             )
+            if not folded and added_tids:
+                for tid in added_tids:
+                    panel.tasks.pop(tid, None)
+                    panel._tracked_generations.pop(tid, None)
+            return folded
 
     async def session_died(self, task_ids: Iterable[str]) -> None:
         """#1001: the live session's process died without a close. The dying

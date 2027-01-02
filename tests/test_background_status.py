@@ -1312,3 +1312,619 @@ async def test_813_no_turn_key_leaves_note_unattributed() -> None:
     assert "💬 One of them is back." in (
         transport.edit_calls[-1]["message"].text.splitlines()
     )
+
+
+# ── #1950: task identity across panel, wake and task map ─────────────────────
+
+
+async def test_1950_finalised_panel_rejects_foreign_task_and_preserves_batch_noops() -> (
+    None
+):
+    """#1950: after Batch 1's panel finalises, a turn naming a foreign task
+    outside that panel must never inherit its breakouts or fold into it, while
+    Batch 1's own tasks and unattributed #785 no-ops still target it."""
+    transport = FakeTransport()
+    b1 = _bash("b1", "batch one", started=0.0)
+    store = _Store([b1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    b1.status, b1.ended_at = "completed", 10.0
+    await manager.poll_once()
+    assert manager.panel is not None and manager.panel.finalised
+    manager.note_breakout(task_ids=["b1"])
+    assert manager.panel.breakouts == 1
+
+    # Batch 1's own tasks and unattributed no-ops still target panel.
+    assert manager.fold_target_for() is manager.panel
+    assert manager.fold_target_for(task_ids=["b1"]) is manager.panel
+
+    # Batch 2 launches and finishes rapidly outside Panel 1.
+    b2 = _bash("b2", "batch two rapid", started=20.0, status="completed", ended=21.0)
+    b2.origin_turn = 3
+    store.tasks.append(b2)
+    edits_before = len(transport.edit_calls)
+
+    assert manager.fold_target_for(task_ids=["b2"]) is None
+    assert await manager.fold("b2 done.", task_ids=["b2"]) is False
+    assert "b2" not in manager.panel.tasks
+    assert len(transport.edit_calls) == edits_before
+    manager.note_breakout(task_ids=["b2"])
+    assert manager.panel.breakouts == 1
+    # Explicit Batch 1 tasks and unattributed #785 no-ops still target Panel 1.
+    assert manager.fold_target_for(task_ids=["b1"]) is manager.panel
+    assert manager.fold_target_for() is manager.panel
+    assert await manager.fold("Still nothing new.") is True
+
+
+async def test_1950_revived_task_outside_finalised_panel_is_new_instance() -> None:
+    """#1950 x #801: a task on a finalised panel that is later revived reuses
+    its ``task_id`` with a higher ``revived_count`` — a distinct run instance."""
+    transport = FakeTransport()
+    a1 = _agent("a1", "sweep one", started=0.0)
+    store = _Store([a1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    a1.status, a1.ended_at = "completed", 10.0
+    await manager.poll_once()
+    assert manager.panel is not None and manager.panel.finalised
+    assert manager.panel.owns_task("a1", a1) is True
+    assert manager.fold_target_for(task_ids=["a1"]) is manager.panel
+
+    # Revived in a later turn and finishes rapidly.
+    a1.revived_count = 1
+    a1.origin_turn = 3
+    a1.started_at, a1.ended_at = 20.0, 21.0
+    assert manager.panel.owns_task("a1", a1) is False
+    assert manager.fold_target_for(task_ids=["a1"]) is None
+    assert await manager.fold("revived done", task_ids=["a1"]) is False
+    manager.note_breakout(task_ids=["a1"])
+    assert manager.panel.breakouts == 0
+
+
+async def test_1950_new_panel_owns_its_own_batch_and_folds_own_noops() -> None:
+    """A later panel owns only its own batch's tasks, rejecting earlier batch
+    ids while still folding its own unattributed #785 no-ops."""
+    transport = FakeTransport()
+    a1 = _bash("a1", "batch one", started=0.0, status="completed", ended=5.0)
+    b2 = _bash("b2", "rapid two", started=10.0, status="completed", ended=11.0)
+    c3 = _bash("c3", "batch three", started=20.0, status="running")
+    store = _Store([a1, b2, c3])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    assert manager.panel is not None
+    c3.status, c3.ended_at = "completed", 30.0
+    await manager.poll_once()
+    assert manager.panel.finalised
+    manager.note_breakout(task_ids=["c3"])
+
+    assert manager.fold_target_for() is manager.panel
+    assert manager.fold_target_for(task_ids=["c3"]) is manager.panel
+    assert manager.fold_target_for(task_ids=["a1"]) is None
+    assert manager.fold_target_for(task_ids=["b2"]) is None
+    assert await manager.fold("Nothing new for batch three.") is True
+    assert transport.edit_calls[-1]["message"].text.endswith(
+        "💬 Nothing new for batch three."
+    )
+
+
+async def test_1950_active_panel_still_owns_batch_and_accepts_late_fold() -> None:
+    transport = FakeTransport()
+    b1 = _bash("b1", "live job", started=0.0, status="running")
+    store = _Store([b1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    assert manager.panel is not None
+    b2 = _bash("b2", "fast sibling", started=1.0, status="completed", ended=2.0)
+    store.tasks.append(b2)
+    assert manager.fold_target_for(task_ids=["b2"]) is manager.panel
+    assert await manager.fold("fast sibling ack", task_ids=["b2"]) is True
+    assert "b2" in manager.panel.tasks
+
+
+async def test_1950_mixed_owned_and_foreign_task_ids_never_fold_onto_finalised_panel() -> (
+    None
+):
+    """#1950: a mixed turn naming both an owned task and a foreign task never
+    folds onto the earlier finalised panel, yet still credits the matching
+    panel's real push via ``note_breakout``."""
+    transport = FakeTransport()
+    b1 = _bash("b1", "batch one", started=0.0)
+    store = _Store([b1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    assert await manager.fold("b1 ack", task_ids=["b1"]) is True
+    b1.status, b1.ended_at = "completed", 5.0
+    await manager.poll_once()
+    assert manager.panel is not None and manager.panel.finalised
+    assert manager.panel.owes_quiet_notice is True
+
+    b2 = _bash("b2", "batch two", started=6.0, status="completed", ended=7.0)
+    store.tasks.append(b2)
+    assert manager.fold_target_for(task_ids=["b1", "b2"]) is None
+    assert await manager.fold("mixed finish", task_ids=["b1", "b2"]) is False
+    manager.note_breakout(task_ids=["b1", "b2"])
+    assert manager.panel.breakouts == 1
+    assert manager.panel.owes_quiet_notice is False
+
+
+async def test_1950_quiet_panel_after_unpanelled_breakout_folds_unknown_noop_without_cancelling_quiet_notice() -> (
+    None
+):
+    """#1950 x #785: when an older finalised panel has 0 breakouts (owes a
+    quiet notice) and an unpanelled rapid task pushes, a subsequent unattributed
+    turn sees ``is_batch_announced(...) is True`` without incrementing the old
+    panel's breakouts — while Batch 1's own ids and later unrelated rapid tasks
+    keep their distinct semantics, and opening a new panel resets the flag."""
+    transport = FakeTransport()
+    a1 = _bash("a1", "batch one", started=0.0)
+    store = _Store([a1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    assert await manager.fold("a1 ack", task_ids=["a1"]) is True
+    a1.status, a1.ended_at = "completed", 5.0
+    await manager.poll_once()
+    assert manager.panel is not None and manager.panel.finalised
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+    assert manager.is_batch_announced(manager.panel, task_ids=[]) is False
+
+    # Unpanelled rapid task b2 pushes: leaves Panel 1 quiet (breakouts=0)
+    # while marking the unpanelled batch announced for unattributed no-ops.
+    b2 = _bash("b2", "rapid two", started=6.0, status="completed", ended=7.0)
+    store.tasks.append(b2)
+    manager.note_breakout(task_ids=["b2"])
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+    assert manager.is_batch_announced(manager.panel, task_ids=[]) is True
+    assert manager.is_batch_announced(manager.panel, task_ids=["a1"]) is False
+    assert manager.fold_target_for(task_ids=["b3"]) is None
+
+    # Even an unattributed breakout afterwards must not steal Panel 1's quiet notice.
+    manager.note_breakout(task_ids=[])
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+
+    # Opening a new panel resets the unpanelled-announced latch for the new batch.
+    c3 = _bash("c3", "batch three", started=10.0, status="running")
+    store.tasks.append(c3)
+    await manager.after_turn()
+    assert manager.panel is not None and not manager.panel.finalised
+    c3.status, c3.ended_at = "completed", 15.0
+    await manager.poll_once()
+    assert manager.panel.finalised
+    assert manager.is_batch_announced(manager.panel, task_ids=[]) is False
+
+
+async def test_1950_reported_generation_matches_and_credits_finalised_panel_after_revival() -> (
+    None
+):
+    """#1950 (b): after a two-task gen-0 panel finalises quietly (0 breakouts)
+    and one task revives and finishes gen 1, ``fold_target_for`` and
+    ``note_breakout`` match and credit only the reported generation — a gen-1
+    report never folds into or credits the gen-0 panel, a gen-0 report still
+    matches and discharges the gen-0 panel's quiet notice, and a mixed
+    gen-0/gen-1 turn refuses to fold while crediting the gen-0 panel and
+    marking the unpanelled gen-1 breakout."""
+    transport = FakeTransport()
+    a1 = _agent("a1", "batch one", started=0.0)
+    a2 = _agent("a2", "batch one b", started=0.0)
+    store = _Store([a1, a2])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    a1.status, a1.ended_at = "completed", 5.0
+    assert await manager.fold("a1 done, waiting on a2.", task_ids=["a1"]) is True
+    a2.status, a2.ended_at = "completed", 8.0
+    await manager.poll_once()
+    assert manager.panel is not None and manager.panel.finalised
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+
+    # a2 revives and finishes gen 1 while the gen-0 panel is already finalised.
+    a2.revived_count = 1
+    a2.started_at, a2.ended_at = 9.0, 10.0
+
+    # True gen-1 report cannot fold into or credit the gen-0 panel.
+    assert manager.fold_target_for(task_ids=["a2"], task_generations={"a2": 1}) is None
+    assert (
+        await manager.fold("gen 1 finish", task_ids=["a2"], task_generations={"a2": 1})
+        is False
+    )
+    manager.note_breakout(task_ids=["a2"], task_generations={"a2": 1})
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+    assert manager.is_batch_announced(manager.panel, task_ids=[]) is True
+    assert manager.is_batch_announced(manager.panel, task_ids=["a2"]) is False
+
+    # Mixed [a1@0, a2@1] refuses to fold, yet credits gen-0 panel via a1@0.
+    assert (
+        manager.fold_target_for(
+            task_ids=["a1", "a2"], task_generations={"a1": 0, "a2": 1}
+        )
+        is None
+    )
+
+    # Gen-0 report for a2 STILL matches the gen-0 panel and discharges its notice.
+    assert (
+        manager.fold_target_for(task_ids=["a2"], task_generations={"a2": 0})
+        is manager.panel
+    )
+    manager.note_breakout(task_ids=["a2"], task_generations={"a2": 0})
+    assert manager.panel.breakouts == 1
+    assert manager.panel.owes_quiet_notice is False
+
+    # Older callers omitting task_generations keep live-generation fallback.
+    assert manager.fold_target_for(task_ids=["a2"]) is None
+
+
+async def test_1950_rapid_revival_before_finalise_keeps_gen_zero_panel_ownership() -> (
+    None
+):
+    """#1950 (b): if an active gen-0 panel has not yet polled when a task ends
+    gen 0, revives and finishes gen 1 rapidly without ever being seen live at
+    gen 1, finalising the panel still snapshots gen 0 so a gen-1 report never
+    folds into it."""
+    transport = FakeTransport()
+    a1 = _agent("a1", "batch one", started=0.0)
+    a2 = _agent("a2", "batch one b", started=0.0)
+    store = _Store([a1, a2])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    assert manager.panel is not None
+    a1.status, a1.ended_at = "completed", 5.0
+    a2.status, a2.ended_at = "completed", 6.0
+    # a2 revives and completes gen 1 rapidly before poll_once/after_turn runs.
+    a2.revived_count = 1
+    a2.started_at, a2.ended_at = 7.0, 8.0
+    await manager.after_turn()
+    assert manager.panel.finalised
+    assert (
+        manager.fold_target_for(task_ids=["a2"], task_generations={"a2": 0})
+        is manager.panel
+    )
+    assert manager.fold_target_for(task_ids=["a2"], task_generations={"a2": 1}) is None
+
+
+async def test_1950_unpanelled_announced_tracks_reported_generations_and_pushed_turns() -> (
+    None
+):
+    """#1950: when opening a new panel fails behind an older quiet finalised
+    panel, ``is_unpanelled_announced`` distinguishes a silently folded paired
+    turn (False -> first report promotes and pushes) from a genuinely pushed
+    task/generation or genuinely pushed paired turn (True -> deduped), while
+    leaving the older quiet panel's owed notice, newer generations and
+    unrelated tasks unaffected."""
+    transport = FakeTransport()
+    a1 = _agent("a1", "batch one", started=0.0)
+    store = _Store([a1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    a1.status, a1.ended_at = "completed", 5.0
+    assert await manager.fold("a1 ack", task_ids=["a1"]) is True
+    await manager.poll_once()
+    assert manager.panel is not None and manager.panel.finalised
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+
+    # Task c1 runs without a panel; Turn 4 folded silently (never called note_breakout).
+    c1 = _agent("c1", "task C", started=6.0, status="completed", ended=8.0)
+    store.tasks.append(c1)
+    assert manager.fold_target_for(task_ids=["c1"], task_generations={"c1": 0}) is None
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["c1"], task_generations={"c1": 0}, announced_turns=[4]
+        )
+        is False
+    )
+
+    # First meaningful completion for c1@0 pushes via note_breakout(turn=5).
+    manager.note_breakout(task_ids=["c1"], task_generations={"c1": 0}, turn=5)
+    assert manager.panel.breakouts == 0
+    assert manager.panel.owes_quiet_notice is True
+    # Repeat for c1@0 is deduped even if it still carries announced_turns=[4].
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["c1"], task_generations={"c1": 0}, announced_turns=[4]
+        )
+        is True
+    )
+    # Revived c1@1 and unrelated d1@0 are NOT suppressed by c1@0's push.
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["c1"], task_generations={"c1": 1}, announced_turns=[6]
+        )
+        is False
+    )
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["d1"], task_generations={"d1": 0}, announced_turns=[6]
+        )
+        is False
+    )
+    # A task paired only with a genuinely pushed turn (turn 5) IS deduped,
+    # whereas mixed pushed+folded turns ([5, 6]) still promote.
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["d1"], task_generations={"d1": 0}, announced_turns=[5]
+        )
+        is True
+    )
+    assert (
+        manager.is_unpanelled_announced(
+            task_ids=["d1"], task_generations={"d1": 0}, announced_turns=[5, 6]
+        )
+        is False
+    )
+
+
+async def test_1950_folded_revival_on_active_panel_updates_generation_monotonically() -> (
+    None
+):
+    """#1950: when an active panel tracks A and B at gen 0, A completes a
+    revival (gen 1) between polls while B is still live, and the panel accepts
+    a folded report for A at gen 1, a delayed A@0 fold must not overwrite A@1
+    and finalisation must snapshot A@1 (while B stays at gen 0). Extra
+    unreferenced generation entries are ignored."""
+    transport = FakeTransport()
+    a1 = _agent("a1", "task A", started=0.0)
+    b1 = _agent("b1", "task B", started=0.0)
+    store = _Store([a1, b1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    assert manager.panel is not None and not manager.panel.finalised
+
+    # A finishes gen 0, revives and finishes gen 1 between polls while B stays live.
+    a1.status, a1.ended_at = "completed", 5.0
+    a1.revived_count = 1
+    a1.started_at, a1.ended_at = 6.0, 7.0
+
+    # Accepted fold for A@1 advances A's tracked generation (ignoring extra b1 key).
+    assert (
+        await manager.fold(
+            "A gen-1 ack.",
+            task_ids=["a1"],
+            task_generations={"a1": 1, "b1": 1},
+        )
+        is True
+    )
+    assert not manager.panel.finalised
+    assert manager.panel._tracked_generations == {"a1": 1, "b1": 0}
+
+    # Delayed A@0 fold must not regress A's tracked generation back to 0.
+    assert (
+        await manager.fold(
+            "Delayed A gen-0 ack.",
+            task_ids=["a1"],
+            task_generations={"a1": 0},
+        )
+        is True
+    )
+    assert manager.panel._tracked_generations == {"a1": 1, "b1": 0}
+
+    # B completes and the panel finalises owning A@1 and B@0.
+    b1.status, b1.ended_at = "completed", 10.0
+    await manager.poll_once()
+    assert manager.panel.finalised
+    assert (
+        manager.fold_target_for(task_ids=["a1"], task_generations={"a1": 1})
+        is manager.panel
+    )
+    assert manager.fold_target_for(task_ids=["a1"], task_generations={"a1": 0}) is None
+    assert (
+        manager.fold_target_for(task_ids=["b1"], task_generations={"b1": 0})
+        is manager.panel
+    )
+    assert manager.fold_target_for(task_ids=["b1"], task_generations={"b1": 1}) is None
+
+
+async def test_1950_folded_revival_immediate_finalisation_and_size_rejection_bounds() -> (
+    None
+):
+    """#1950: an accepted A@1 fold that triggers immediate internal
+    finalisation inside ``panel.fold`` updates tracked generation before
+    ``finalise()`` snapshots ownership; conversely, a size-rejected A@1 fold
+    leaves tracked generation (and any speculatively added ended task)
+    untouched so finalisation keeps A@0."""
+    # Immediate internal finalisation when B also ended before the A@1 fold.
+    transport_imm = FakeTransport()
+    a1 = _agent("a1", "task A", started=0.0)
+    b1 = _agent("b1", "task B", started=0.0)
+    store_imm = _Store([a1, b1])
+    mgr_imm = _manager(transport_imm, store_imm)
+    await mgr_imm.after_turn()
+    assert mgr_imm.panel is not None
+    a1.status, a1.ended_at = "completed", 5.0
+    a1.revived_count = 1
+    a1.started_at, a1.ended_at = 6.0, 7.0
+    b1.status, b1.ended_at = "completed", 8.0
+
+    assert (
+        await mgr_imm.fold(
+            "A gen-1 final ack.",
+            task_ids=["a1"],
+            task_generations={"a1": 1},
+        )
+        is True
+    )
+    assert mgr_imm.panel.finalised
+    assert (
+        mgr_imm.fold_target_for(task_ids=["a1"], task_generations={"a1": 1})
+        is mgr_imm.panel
+    )
+    assert mgr_imm.fold_target_for(task_ids=["a1"], task_generations={"a1": 0}) is None
+    assert (
+        mgr_imm.fold_target_for(task_ids=["b1"], task_generations={"b1": 0})
+        is mgr_imm.panel
+    )
+
+    # Size-rejected fold must not bump A's tracked generation or keep added ended C.
+    transport_rej = FakeTransport()
+    a2 = _agent("a2", "task A", started=0.0)
+    b2 = _agent("b2", "task B", started=0.0)
+    store_rej = _Store([a2, b2])
+    mgr_rej = _manager(transport_rej, store_rej)
+    await mgr_rej.after_turn()
+    assert mgr_rej.panel is not None
+    a2.status, a2.ended_at = "completed", 5.0
+    a2.revived_count = 1
+    a2.started_at, a2.ended_at = 6.0, 7.0
+    c2 = _agent("c2", "task C", started=6.0, status="completed", ended=7.0)
+    store_rej.tasks.append(c2)
+
+    assert (
+        await mgr_rej.fold(
+            "x" * 3500,
+            task_ids=["a2", "c2"],
+            task_generations={"a2": 1, "c2": 0},
+        )
+        is False
+    )
+    assert "c2" not in mgr_rej.panel.tasks
+    assert mgr_rej.panel._tracked_generations == {"a2": 0, "b2": 0}
+    b2.status, b2.ended_at = "completed", 10.0
+    await mgr_rej.poll_once()
+    assert mgr_rej.panel.finalised
+    assert (
+        mgr_rej.fold_target_for(task_ids=["a2"], task_generations={"a2": 0})
+        is mgr_rej.panel
+    )
+    assert mgr_rej.fold_target_for(task_ids=["a2"], task_generations={"a2": 1}) is None
+
+
+async def test_1950_foreign_active_recovery_preserves_active_panel_credit_and_sibling_semantics() -> (
+    None
+):
+    """#1950: a recovered ``already_announced`` ``task_finished`` push naming
+    only task IDs foreign to a currently active panel records its pushed
+    ``(task_id, generation)`` and turn without incrementing the active panel's
+    breakouts, while fresh active siblings, mixed owned+foreign turns,
+    unattributed turns, own generations, and finalised panels keep existing
+    semantics."""
+    transport = FakeTransport()
+    d1 = _agent("d1", "task D", started=10.0)
+    c1 = _bash("c1", "task C", started=0.0, status="completed", ended=2.0)
+    store = _Store([c1, d1])
+    manager = _manager(transport, store)
+    await manager.after_turn()
+    assert manager.panel is not None and not manager.panel.finalised
+    assert list(manager.panel.tasks) == ["d1"]
+
+    # Recovered already_announced foreign task_finished skips active panel credit.
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=["c1"],
+            reason="task_finished",
+            already_announced=True,
+        )
+        is True
+    )
+    manager.note_breakout(
+        task_ids=["c1"],
+        task_generations={"c1": 0},
+        turn=4,
+        already_announced=True,
+        reason="task_finished",
+    )
+    assert manager.panel.breakouts == 0
+    assert (
+        manager.is_unpanelled_announced(task_ids=["c1"], task_generations={"c1": 0})
+        is True
+    )
+    assert manager.is_unpanelled_announced(task_ids=["x1"], announced_turns=[4]) is True
+
+    # Non-recovery / non-foreign shapes still credit the active panel.
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=["d2"],
+            reason="task_finished",
+            already_announced=False,
+        )
+        is False
+    )
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=["c1", "d1"],
+            reason="task_finished",
+            already_announced=True,
+        )
+        is False
+    )
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=[],
+            reason="unknown",
+            already_announced=True,
+        )
+        is False
+    )
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=["d1"],
+            reason="task_finished",
+            already_announced=True,
+        )
+        is False
+    )
+    manager.note_breakout(
+        task_ids=["c1", "d1"],
+        task_generations={"c1": 0, "d1": 0},
+        turn=5,
+        already_announced=True,
+        reason="task_finished",
+    )
+    assert manager.panel.breakouts == 1
+
+    # Finalised panels are never classified as foreign active recoveries.
+    d1.status, d1.ended_at = "completed", 15.0
+    await manager.poll_once()
+    assert manager.panel.finalised
+    assert (
+        manager.is_foreign_active_recovery(
+            manager.panel,
+            task_ids=["c1"],
+            reason="task_finished",
+            already_announced=True,
+        )
+        is False
+    )
+
+
+async def test_1950_foreign_push_folds_late_noop_and_keeps_own_notice() -> None:
+    transport = FakeTransport()
+    c = _bash("c", "task C", started=0.0, status="completed", ended=2.0)
+    d = _agent("d", "task D", started=10.0)
+    manager = _manager(transport, _Store([c, d]))
+    await manager.after_turn()
+    panel = manager.panel
+    assert panel is not None and list(panel.tasks) == ["d"]
+
+    # C's first send failed. Only its long repeat pushed, while D was live.
+    manager.note_breakout(
+        task_ids=["c"], turn=4, reason="task_finished", already_announced=True
+    )
+    assert panel.breakouts == 0
+    assert not manager.is_batch_announced(panel)
+
+    d.status, d.ended_at = "completed", 15.0
+    await manager.poll_once()
+    assert panel.finalised
+    assert (
+        _decide(
+            reason="unknown",
+            answer="Nothing new.",
+            live_tasks_remaining=manager.live_count(),
+            batch_announced=manager.is_batch_announced(panel),
+        )
+        == "fold"
+    )
+    assert await manager.fold("Nothing new.")
+    assert not manager.is_batch_announced(panel, task_ids=["d"])
+    assert panel.owes_quiet_notice
+    await manager.aclose(None)
+    pushed = [call for call in transport.send_calls if call["options"].notify]
+    assert len(pushed) == 1
+    assert "background task done" in pushed[0]["message"].text

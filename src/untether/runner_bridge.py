@@ -7448,6 +7448,7 @@ async def finalise_progress_after_lost_final(
     state: ProgressState,
     elapsed_s: float,
     status: str,
+    unconfirmed: bool | None = None,
 ) -> bool:
     """#1166: finish the progress card in place when the final's send
     returned nothing, so a finished run never keeps a live cancel button.
@@ -7460,7 +7461,8 @@ async def finalise_progress_after_lost_final(
     one-line notice instead of the answer, and no keyboard — an idempotent
     edit. Returns whether the edit landed.
     """
-    unconfirmed = _pop_unconfirmed_send(cfg.transport, channel_id)
+    if unconfirmed is None:
+        unconfirmed = _pop_unconfirmed_send(cfg.transport, channel_id)
     rendered = presenter.render_final(
         state,
         elapsed_s=elapsed_s,
@@ -8420,6 +8422,13 @@ class FollowupTurnRouter:
                 turn=ctx.turn,
                 header=ctx.header,
             )
+        elif (
+            ctx.reason == "task_finished"
+            and evt.reason == "task_finished"
+            and "task_generations" not in ctx.detail
+            and isinstance(raw_gens := (evt.detail or {}).get("task_generations"), dict)
+        ):
+            ctx.detail["task_generations"] = dict(raw_gens)
         ctx.delivery["ended"] = True  # #1815: /export has this turn's ending
         if self._on_turn_ended is not None:
             self._on_turn_ended(ctx)
@@ -10352,6 +10361,9 @@ async def handle_message(
         except Exception:
             delivery["sent"] = False
             raise
+        final_unconfirmed = final_ref is None and _pop_unconfirmed_send(
+            cfg.transport, incoming.channel_id
+        )
         if final_ref is not None:
             if not getattr(cfg.transport, "private", False):  # a captured run
                 config_hold.final_out()
@@ -10367,6 +10379,7 @@ async def handle_message(
                 state=state,
                 elapsed_s=elapsed_final,
                 status=status,
+                unconfirmed=final_unconfirmed,
             )
         await _retire_review_cards(cfg.transport, completed.usage)
         await _queue_auto_approved(cfg.transport, completed.usage, reply_to=t_reply_to)
@@ -10380,9 +10393,24 @@ async def handle_message(
             capped_wake_error.update(
                 head=capped_head, ref=final_ref, rendered=final_rendered, repeats=0
             )
-        if turn is not None and turn.notify and turn.reason in FOLDABLE_REASONS:
-            # #785 part 2: this batch of background work has pushed once.
-            bg_status.note_breakout()
+        if (
+            turn is not None
+            and turn.notify
+            and turn.reason in FOLDABLE_REASONS
+            and (final_ref is not None or final_unconfirmed)
+        ):
+            # #785 part 2 / #1950: this batch of background work has pushed
+            # (or may have pushed on an unconfirmed send); a definitive send
+            # failure must not record pushed task/turn state or consume a
+            # panel breakout.
+            turn_task_ids, turn_task_generations = _turn_task_descriptors(turn.detail)
+            bg_status.note_breakout(
+                task_ids=turn_task_ids,
+                task_generations=turn_task_generations,
+                turn=turn.turn,
+                already_announced=bool((turn.detail or {}).get("already_announced")),
+                reason=turn.reason,
+            )
 
         # Unregister progress persistence after the final message is sent.
         # Must happen AFTER send_result_message() so a crash between
@@ -11360,12 +11388,34 @@ async def handle_message(
         # nor a few read-only result-collection calls (#813).
         return count_substantive_actions(a.action for a in tracker.snapshot().actions)
 
+    def _turn_task_descriptors(
+        detail: dict[str, Any] | None,
+    ) -> tuple[list[str], dict[str, int]]:
+        if not isinstance(detail, dict):
+            return [], {}
+        task_ids = [t for t in detail.get("task_ids", []) if isinstance(t, str)]
+        raw_gens = detail.get("task_generations")
+        task_generations = (
+            {
+                k: v
+                for k, v in raw_gens.items()
+                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+            }
+            if isinstance(raw_gens, dict)
+            else {}
+        )
+        return task_ids, task_generations
+
     async def _fold_wake_turn(ctx: _TurnCtx, completed: CompletedEvent) -> bool:
-        target = bg_status.fold_target
+        detail = ctx.detail or {}
+        task_ids, task_generations = _turn_task_descriptors(detail)
+        target = bg_status.fold_target_for(
+            task_ids=task_ids, task_generations=task_generations
+        )
         if target is None or not _consolidating():
             return False
-        detail = ctx.detail or {}
         already = bool(detail.get("already_announced"))
+        batch_announced = bg_status.is_batch_announced(target, task_ids=task_ids)
         decision = wake_fold_decision(
             reason=ctx.reason,
             ok=completed.ok and not completed.error,
@@ -11373,9 +11423,8 @@ async def handle_message(
             substantive_actions=_substantive_actions(ctx.tracker),
             already_announced=already,
             live_tasks_remaining=len(live_shown(_bg_tasks())),
-            batch_announced=target.breakouts > 0,
+            batch_announced=batch_announced,
         )
-        task_ids = [t for t in detail.get("task_ids", []) if isinstance(t, str)]
         # #813: the wake turn(s) the runner paired this task's end with.
         announced_turns = [
             t
@@ -11387,15 +11436,20 @@ async def handle_message(
             # unattributed ack (the ack turn raced the task's end): that ack
             # belongs on the task's row, whatever this turn's own outcome.
             # (A breakout's push comes from _promote_quiet_breakout.)
-            await bg_status.attribute_turn_notes(task_ids, announced_turns)
+            await bg_status.attribute_turn_notes(
+                task_ids,
+                announced_turns,
+                task_generations=task_generations,
+            )
         folded = decision == "fold" and await bg_status.fold(
             completed.answer or "",
             task_ids=task_ids,
             already_announced=already,
             turn=ctx.turn,
             announced_turns=announced_turns,
+            task_generations=task_generations,
         )
-        if decision == "fold" and not folded and target.breakouts > 0:
+        if decision == "fold" and not folded and batch_announced:
             # An ack the status message couldn't take, after the batch has
             # pushed: deliver it, but never as a second push for a no-op.
             ctx.notify = False
@@ -11459,27 +11513,62 @@ async def handle_message(
         return True
 
     def _promote_quiet_breakout(ctx: _TurnCtx) -> None:
-        """#785: while consolidating, a wake turn that is delivered as its own
-        message (any non-fold outcome — report, long answer, tools, approval,
-        error, a budget notice) pushes if its batch hasn't pushed yet. Its
-        ``already_announced`` flag (router: no push) may refer to a finish that
-        was only folded silently — or was paired with an unrelated ``unknown``
-        turn — so it must never leave a batch with content but no push."""
-        target = bg_status.fold_target
-        if (
-            ctx.notify
-            or target is None
-            or target.breakouts > 0
-            or ctx.reason not in FOLDABLE_REASONS
-            or not _consolidating()
-        ):
+        """#785/#1950: while consolidating, a wake turn that is delivered as
+        its own message (any non-fold outcome — report, long answer, tools,
+        approval, error, a budget notice) pushes if its batch hasn't pushed
+        yet. Its ``already_announced`` flag (router: no push) may refer to a
+        finish that was only folded silently — or was paired with an unrelated
+        ``unknown`` turn, including when opening a new panel failed so no
+        matching fold target exists (``task_finished`` only, so unpanelled
+        ``monitor_event`` ticks remain silent) — so it must never leave a
+        batch with content but no push. Conversely, a quiet ``task_finished``
+        repeat whose reported ``(task_id, generation)`` instances already
+        pushed stays silent even while another panel is active, so it neither
+        pushes twice nor consumes that panel's breakout."""
+        detail = ctx.detail or {}
+        if ctx.notify or ctx.reason not in FOLDABLE_REASONS or not _consolidating():
             return
+        task_ids, task_generations = _turn_task_descriptors(detail)
+        target = bg_status.fold_target_for(
+            task_ids=task_ids, task_generations=task_generations
+        )
+        if target is not None and not bg_status.is_foreign_active_recovery(
+            target,
+            task_ids=task_ids,
+            reason=ctx.reason,
+            already_announced=bool(detail.get("already_announced")),
+        ):
+            if bg_status.is_batch_announced(target, task_ids=task_ids):
+                return
+            if (
+                ctx.reason == "task_finished"
+                and task_ids
+                and bg_status.is_unpanelled_announced(
+                    task_ids=task_ids,
+                    task_generations=task_generations,
+                )
+            ):
+                return
+        else:
+            if ctx.reason != "task_finished" or not task_ids:
+                return
+            announced_turns = [
+                t
+                for t in detail.get("announced_turns", [])
+                if isinstance(t, int) and not isinstance(t, bool)
+            ]
+            if bg_status.is_unpanelled_announced(
+                task_ids=task_ids,
+                task_generations=task_generations,
+                announced_turns=announced_turns,
+            ):
+                return
         ctx.notify = True
         logger.info(
             "live_turn.push_promoted",
             turn=ctx.turn,
             reason=ctx.reason,
-            already_announced=bool((ctx.detail or {}).get("already_announced")),
+            already_announced=bool(detail.get("already_announced")),
         )
 
     def _bg_close_reason() -> str | None:
