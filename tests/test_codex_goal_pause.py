@@ -17,6 +17,7 @@ from typing import Any
 import anyio
 import pytest
 
+import untether.runner as runner_module
 from tests import test_codex_app_server_runner as _rt
 from tests import test_codex_exec_goal as _ex
 from tests.telegram_fakes import _empty_projects, _make_router
@@ -30,7 +31,12 @@ from untether.runners.codex import CodexRunner
 from untether.runners.codex_reads import CodexReadError
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.transport_runtime import TransportRuntime
-from untether.utils.paths import reset_run_channel_id, set_run_channel_id
+from untether.utils.paths import (
+    reset_run_base_dir,
+    reset_run_channel_id,
+    set_run_base_dir,
+    set_run_channel_id,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -304,19 +310,17 @@ async def test_a_pause_confirmed_only_during_the_teardown_is_said(
 async def test_the_next_message_waits_until_the_goal_is_paused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A chat's first run holds its session through the event it hands out. The
-    card doesn't wait."""
+    """A chat's first run holds its session through the event it hands out."""
     runner = _ex._codex(tmp_path, *_ex.ONE, _ex.TURN, 60)
-    transport, cfg, running = _ex._bridge(runner)
+    _, cfg, running = _ex._bridge(runner)
     free: list[anyio.Event] = []
-    seen: list[tuple[bool, bool]] = []
+    held: list[bool] = []
 
     async def known(_token: ResumeToken, event: anyio.Event) -> None:
         free.append(event)
 
     async def pause(_runner: Any, _thread_id: str) -> bool:
-        card = any("cancelled" in c["message"].text for c in transport.edit_calls)
-        seen.append((free[0].is_set(), card))
+        held.append(not free[0].is_set())
         return True
 
     monkeypatch.setattr(codex_reads, "pause_goal", pause)
@@ -338,8 +342,189 @@ async def test_the_next_message_waits_until_the_goal_is_paused(
                 running_tasks=running,
                 on_thread_known=known,
             )
-    assert [held for held, _ in seen] == [False]
-    assert free[0].is_set()
+    assert held == [True] and free[0].is_set()
+
+
+class _BusyGroup(_ex.FakeTransport):
+    """A group at Telegram's limit: the "cancelled" card waits in the queue."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = anyio.Event()
+
+    async def edit(self, *, ref: Any, message: Any, wait: bool = True) -> Any:
+        if "cancelled" in message.text:
+            await self.release.wait()
+        return await super().edit(ref=ref, message=message, wait=wait)
+
+    async def send(self, *, channel_id: Any, message: Any, options: Any = None) -> Any:
+        if "cancelled" in message.text:
+            await self.release.wait()
+        return await super().send(
+            channel_id=channel_id, message=message, options=options
+        )
+
+
+CONTINUE = ResumeToken("codex", "", is_continue=True)
+OTHER = "0199a213-81c0-7800-8aa1-bbab2a035a54"
+
+
+async def _idle(_transport: Any, _running: dict[Any, Any]) -> None:
+    return
+
+
+async def _stop_in(turn: str, runner: CodexRunner, running: dict[Any, Any]) -> None:
+    """Once *turn* is at work; back when Codex is gone."""
+    while not any(task.resume for task in running.values()):
+        await anyio.sleep(0.01)
+    while turn == "turn 2" and not getattr(
+        getattr(runner.current_stream, "engine_state", None), "turn_open", False
+    ):
+        await anyio.sleep(0.01)
+    _stop(running)
+    while _ex._alive(runner.last_pid):
+        await anyio.sleep(0.01)
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["", "no resume line"])
+@pytest.mark.parametrize("turn", ["turn 1", "turn 2"])
+async def test_continue_behind_a_stop_starts_after_the_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turn: str, wrapped: bool
+) -> None:
+    """#1991: it names no session, so the goal it would go on with has to be
+    paused first, and that doesn't wait for the card."""
+    from untether.telegram.commands.executor import _ResumeLineProxy
+
+    (tmp_path / "next").mkdir()
+    steps = _ex.ONE[:2] if turn == "turn 1" else [*_ex.ONE, _ex.TURN]
+    runner = _ex._codex(tmp_path, *steps, 60)
+    after = _ex._codex(tmp_path / "next", *_ex.ONE)
+    transport, pausing = _BusyGroup(), anyio.Event()
+    started_before: list[bool] = []
+    answers: list[str] = []
+
+    async def pause(_runner: Any, _thread_id: str) -> bool:
+        pausing.set()
+        await anyio.sleep(0.3)
+        started_before.append(after.last_pid is not None)
+        return True
+
+    monkeypatch.setattr(codex_reads, "pause_goal", pause)
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        await _stop_in(turn, runner, running)
+        with anyio.move_on_after(1):
+            await pausing.wait()
+        answers.extend(await _chat(after, _idle, resume=CONTINUE))
+        transport.release.set()
+
+    shown: Any = _ResumeLineProxy(runner) if wrapped else runner
+    texts = await _chat(shown, act, transport=transport)
+    assert started_before == [False]
+    assert any("ONE" in t for t in answers)
+    assert sum("goal is paused" in t for t in texts) == 1
+    cards = [*texts, *(c["message"].text for c in transport.edit_calls)]
+    assert sum("cancelled" in t for t in cards) == 1
+    assert not runner_module._FOLDER_RUNS
+
+
+async def test_continue_behind_a_stop_before_the_launch_waits_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "next").mkdir()
+    runner = _ex._codex(tmp_path, *_ex.ONE)
+    after = _ex._codex(tmp_path / "next", *_ex.ONE)
+    transport, pausing = _SlowTransport("starting"), anyio.Event()
+    started_before: list[bool] = []
+
+    async def pause(_runner: Any, _thread_id: str) -> bool:
+        pausing.set()
+        await anyio.sleep(0.3)
+        started_before.append(after.last_pid is not None)
+        return True
+
+    monkeypatch.setattr(codex_reads, "pause_goal", pause)
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        await transport.sending.wait()
+        _stop(running)
+        transport.release.set()
+        await pausing.wait()
+        await _chat(after, _idle, resume=CONTINUE)
+
+    await _chat(runner, act, transport=transport, resume=ResumeToken("codex", THREAD))
+    assert started_before == [False] and after.last_pid is not None
+
+
+@pytest.mark.parametrize("other", ["project", "session"])
+async def test_a_pause_holds_up_nothing_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other: str
+) -> None:
+    (tmp_path / "next").mkdir()
+    runner = _ex._codex(tmp_path, *_ex.ONE, _ex.TURN, 60)
+    started = {**_ex.STARTED, "thread_id": OTHER}
+    beside = _ex._codex(tmp_path / "next", started, *_ex.TWO)
+    pausing, release = anyio.Event(), anyio.Event()
+    answers: list[str] = []
+
+    async def pause(_runner: Any, _thread_id: str) -> bool:
+        pausing.set()
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(codex_reads, "pause_goal", pause)
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        await _stop_in("turn 2", runner, running)
+        await pausing.wait()
+        base = set_run_base_dir(tmp_path / "next" if other == "project" else None)
+        resume = CONTINUE if other == "project" else ResumeToken("codex", OTHER)
+        with anyio.fail_after(4):
+            answers.extend(await _chat(beside, _idle, resume=resume))
+        reset_run_base_dir(base)
+        release.set()
+
+    await _chat(runner, act)
+    assert any("TWO" in t for t in answers)
+
+
+@pytest.mark.parametrize("how", ["error", "cancelled"])
+async def test_a_pause_that_breaks_off_holds_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    runner = _ex._codex(tmp_path, *_ex.ONE[:2], 60)
+    transport, cfg, running = _ex._bridge(runner)
+    free: list[anyio.Event] = []
+    whole = anyio.CancelScope()
+
+    async def known(_token: ResumeToken, event: anyio.Event) -> None:
+        free.append(event)
+
+    async def pause(_runner: Any, _thread_id: str) -> bool:
+        if how == "error":
+            raise RuntimeError("anything")
+        whole.cancel()
+        await anyio.sleep(5)
+        return True
+
+    monkeypatch.setattr(codex_reads, "pause_goal", pause)
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_stop_in, "turn 1", runner, running)
+            with whole:
+                await handle_message(
+                    cfg,
+                    runner=runner,
+                    incoming=IncomingMessage(channel_id=123, message_id=10, text="go"),
+                    resume_token=None,
+                    running_tasks=running,
+                    on_thread_known=known,
+                )
+    assert free[0].is_set() and not running
+    assert not runner_module._FOLDER_RUNS
+    assert runner.lock_for(ResumeToken("codex", _ex.THREAD)).value == 1
+    if how == "error":
+        assert any("cancelled" in c["message"].text for c in transport.edit_calls)
 
 
 async def test_a_card_that_cannot_be_sent_does_not_skip_the_pause(
