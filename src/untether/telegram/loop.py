@@ -5568,9 +5568,19 @@ async def run_main_loop(
                 )
 
             async def saved_session(msg: TelegramIncomingMessage) -> ResumeToken | None:
-                """What the sender's next message here would go on with."""
+                """What the sender's next message here would go on with: after the
+                settings sent before *msg*, and in the project a prompt gets."""
+                await settings_barrier.wait_before(
+                    msg.chat_id, msg.message_id, waiter="cancel"
+                )
                 topic_key = resolve_topic_key(msg)
-                _, context = await resolve_ambient_context(msg.chat_id, topic_key)
+                _, ambient = await resolve_ambient_context(msg.chat_id, topic_key)
+                context = cfg.runtime.resolve_message(
+                    text="",
+                    reply_text=None,
+                    ambient_context=ambient,
+                    chat_id=msg.chat_id,
+                ).context
                 resolution = await resolve_engine_defaults(
                     explicit_engine=None,
                     context=context,
@@ -5630,7 +5640,8 @@ async def run_main_loop(
                         chat_id=ctx.chat_id,
                         topic_key=ctx.topic_key,
                     )
-                    await goal_checked(msg)  # #1993
+                    if engine_resolution.engine == "codex":
+                        await goal_checked(msg)  # #1993
                     continue_token = ResumeToken(
                         engine=engine_resolution.engine,
                         value="",

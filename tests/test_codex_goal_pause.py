@@ -31,6 +31,7 @@ from untether.config import ProjectConfig, ProjectsConfig
 from untether.context import RunContext
 from untether.markdown import MarkdownPresenter
 from untether.model import ResumeToken
+from untether.router import AutoRouter, RunnerEntry
 from untether.runner_bridge import (
     ExecBridgeConfig,
     IncomingMessage,
@@ -40,6 +41,7 @@ from untether.runner_bridge import (
 from untether.runner_bridge import running_task_is_idle_after_result as _idle_now
 from untether.runners import codex_app_server as gate
 from untether.runners import codex_reads
+from untether.runners.claude import ClaudeRunner
 from untether.runners.codex import CodexRunner
 from untether.runners.codex_reads import CodexReadError
 from untether.runners.mock import Return, ScriptRunner
@@ -47,6 +49,7 @@ from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.settings import TelegramTopicsSettings
 from untether.telegram import loop as telegram_loop
 from untether.telegram.bridge import TelegramBridgeConfig
+from untether.telegram.chat_prefs import ChatPrefsStore
 from untether.telegram.chat_sessions import ChatSessionStore, resolve_sessions_path
 from untether.telegram.commands.cancel import handle_cancel, pause_saved_goal
 from untether.telegram.topic_state import TopicStateStore, resolve_state_path
@@ -1060,6 +1063,7 @@ class _SavedChat:
         self.release.set()
         self.outcome: Any = True
         self.cfg_changes: dict[str, Any] = {}
+        self.router: AutoRouter | None = None
         (tmp_path / "alpha").mkdir()
         alpha = ProjectConfig("alpha", tmp_path / "alpha", Path(".worktrees"))
         self.projects = ProjectsConfig({"alpha": alpha}, None)
@@ -1075,6 +1079,19 @@ class _SavedChat:
             raise self.outcome
         return self.outcome
 
+    def beside_claude(self, default: str, project: str | None = None) -> None:
+        """Both engines; *project*: the one of the default project."""
+        claude = ScriptRunner([Return(answer="CLAUDE")], engine="claude")
+        self.router = AutoRouter(
+            entries=[
+                RunnerEntry(engine=r.engine, runner=r) for r in (self.runner, claude)
+            ],
+            default_engine=default,
+        )
+        if project is not None:
+            alpha = replace(self.projects.projects["alpha"], default_engine=project)
+            self.projects = ProjectsConfig({"alpha": alpha}, "alpha")
+
     async def save(self, token: ResumeToken = SAVED, owner: int | None = None) -> None:
         store = ChatSessionStore(resolve_sessions_path(self.path))
         await store.set_session_resume(CHAT, owner, token)
@@ -1083,7 +1100,7 @@ class _SavedChat:
         cfg = TelegramBridgeConfig(
             bot=FakeBot(),
             runtime=TransportRuntime(
-                router=_make_router(self.runner),
+                router=self.router or _make_router(self.runner),
                 projects=self.projects,
                 config_path=self.path,
             ),
@@ -1235,22 +1252,96 @@ async def test_cancel_leaves_a_session_alone_that_a_run_is_using(
     assert chat.paused == []
 
 
-@pytest.mark.parametrize("named", [OTHER, _ex.THREAD])
-async def test_a_reply_to_another_sessions_card_is_not_for_the_saved_one(
-    saved_chat: _SavedChat, named: str
+@pytest.mark.parametrize(
+    ("card", "mine"),
+    [
+        (f"error · codex · 3s\n\n↩️ codex resume {_ex.THREAD}", True),
+        (f"error · codex · 3s\n\n↩️ codex resume {OTHER}", False),
+        (f"done · claude · 3s\n\nhi\n\n↩️ claude --resume {OTHER}", False),
+        # Resume lines are hidden.
+        ("error · codex · 3s\n\nhi", True),
+        ("done · claude · 3s\n\nhi", False),
+    ],
+    ids=["its own", "another session", "claude", "codex, hidden", "claude, hidden"],
+)
+async def test_a_reply_is_about_that_card_only(
+    saved_chat: _SavedChat, card: str, mine: bool
 ) -> None:
     chat = saved_chat
+    chat.beside_claude("codex")
+    claude = chat.router.entry_for_engine("claude").runner  # type: ignore[union-attr]
+    claude.extract_resume = ClaudeRunner(claude_cmd="claude").extract_resume
     await chat.save()
 
     async def script() -> Any:
-        yield replace(
-            _msg("/cancel", 11, reply_to_message_id=3),
-            reply_to_text=f"error · codex\n`codex resume {named}`",
-            reply_to_is_self=True,
-        )
+        msg = _msg("/cancel", 11, reply_to_message_id=3)
+        yield replace(msg, reply_to_text=card, reply_to_is_self=True)
 
     await chat.run(script)
-    assert chat.paused == ([] if named == OTHER else [SAVED.value])
+    assert chat.paused == ([SAVED.value] if mine else [])
+
+
+@pytest.mark.parametrize("mine", [True, False])
+async def test_cancel_resolves_the_engine_as_a_prompt_does(
+    saved_chat: _SavedChat, mine: bool
+) -> None:
+    """The default project's engine counts, not the global one."""
+    chat = saved_chat
+    chat.beside_claude(*(("claude", "codex") if mine else ("codex", "claude")))
+    await chat.save()
+
+    async def script() -> Any:
+        yield _msg("/cancel", 11)
+        yield _msg("name a fruit", 12)
+        await _wait_for(lambda: chat.says("ONE" if mine else "CLAUDE"), 10)
+
+    await chat.run(script)
+    assert chat.paused == ([SAVED.value] if mine else [])
+
+
+async def test_cancel_reads_the_settings_sent_just_before_it(
+    saved_chat: _SavedChat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = saved_chat
+    chat.beside_claude("claude")
+    await chat.save()
+    original, saving = ChatPrefsStore.set_default_engine, anyio.Event()
+
+    async def slow(*args: Any, **kw: Any) -> None:
+        await saving.wait()
+        await original(*args, **kw)
+
+    monkeypatch.setattr(ChatPrefsStore, "set_default_engine", slow)
+
+    async def script() -> Any:
+        yield _msg("/agent set codex", 10)
+        yield _msg("/cancel", 11)
+        yield _msg("name a fruit", 12)
+        await _wait_for(lambda: chat.says("nothing running"), 2)  # doesn't wait
+        assert not chat.paused
+        saving.set()
+        await _wait_for(lambda: chat.says("ONE"), 10)
+
+    await chat.run(script)
+    assert chat.paused == [SAVED.value] and chat.started_before == [False]
+
+
+async def test_another_engines_continue_does_not_wait_for_the_check(
+    saved_chat: _SavedChat,
+) -> None:
+    chat = saved_chat
+    chat.beside_claude("codex")
+    await chat.save()
+    chat.release = anyio.Event()
+
+    async def script() -> Any:
+        yield _msg("/cancel", 11)
+        await chat.pausing.wait()
+        yield _msg("/continue /claude hi", 12)
+        await _wait_for(lambda: chat.says("CLAUDE"))
+        chat.release.set()
+
+    await chat.run(script)
 
 
 async def test_two_cancels_in_a_row_pause_it_once(saved_chat: _SavedChat) -> None:

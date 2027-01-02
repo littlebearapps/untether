@@ -7,6 +7,7 @@ import anyio
 
 from ... import loop_scheduler
 from ...logging import get_logger
+from ...markdown import HEADER_SEP, is_finished_message
 from ...progress import ProgressTracker
 from ...runner_bridge import (
     RunningTask,
@@ -740,8 +741,14 @@ async def _pause_saved_goal(
     runner = cfg.runtime.resolve_runner(resume_token=saved, engine_override=None).runner
     if not isinstance(runner, CodexRunner):
         return None
-    if runner.extract_resume(msg.routing_reply_text) not in (None, saved):
-        return None  # a reply to another session's card
+    # A reply is about that card only: not another session's, or another engine's
+    # with its resume line hidden.
+    card = msg.routing_reply_text or ""
+    named = cfg.runtime.resolve_message(text="", reply_text=card).resume_token
+    if named not in (None, saved) or (
+        is_finished_message(card) and card.split(HEADER_SEP, 2)[1] != saved.engine
+    ):
+        return None
     tf = thread_filter_for(msg)
     lock = runner.lock_for(saved)
     # A run is at work on it (here or in another chat), or this /cancel is for
