@@ -7,6 +7,7 @@ exec against the one of ``test_codex_exec_goal``; recorded on codex-cli 0.180.0.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ project = _rt.project
 gate_calls = _rt.gate_calls
 _fresh_cache = _rt._fresh_cache
 
+_pause_goal = codex_reads.pause_goal  # conftest replaces it per test
 PAUSE = {"threadId": THREAD, "status": "paused", "origin": "user"}
 Act = Callable[[Any, dict[Any, Any]], Any]
 
@@ -301,6 +303,38 @@ async def test_the_short_lived_process_pauses_only_an_active_goal(
     support = gate.AppServerSupport(version="0.180.0", problems=())
     monkeypatch.setattr(gate, "codex_app_server_support", lambda _cmd: support)
     runner = CodexRunner(codex_cmd=str(fake.cmd), extra_args=[])
-    assert await codex_reads.pause_goal(runner, THREAD) is result
+    assert await _pause_goal(runner, THREAD) is result
     assert _methods(fake) == asked
     assert not fake.requests("thread/start") and not fake.requests("turn/start")
+
+
+async def test_a_codex_that_hangs_does_not_hold_the_chats_next_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def hangs(_cmd: str) -> Any:
+        time.sleep(3)
+
+    monkeypatch.setattr(gate, "codex_app_server_support", hangs)
+    monkeypatch.setattr(codex_reads, "PAUSE_TIMEOUT_S", 0.2)
+    with anyio.fail_after(1.5), pytest.raises(CodexReadError, match="timeout"):
+        await _pause_goal(CodexRunner(codex_cmd="codex", extra_args=[]), THREAD)
+
+
+async def test_a_goal_started_again_is_paused_at_the_next_switch_too(
+    tmp_path: Path, project: Path, gate_calls: list[str]
+) -> None:
+    fake = Fake(tmp_path, goal="active")
+
+    async def act(transport: Any, running: dict[Any, Any]) -> None:
+        state = await _turn(2)
+        for n in (1, 2):
+            _switch_to("Safe")
+            while sum("is paused" in t for t in _ex._texts(transport)) < n:
+                await anyio.sleep(0.01)
+            _switch_to(None)
+            state.goal_status = "active"  # "carry on with the goal"
+        _stop(running)
+
+    with anyio.fail_after(8):
+        await _chat(_live(fake), act)
+    assert fake.requests("thread/goal/set") == [PAUSE] * 3

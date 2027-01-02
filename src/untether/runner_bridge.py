@@ -10602,7 +10602,8 @@ async def handle_message(
     async def _settle_stopped_goal() -> None:
         """#1980: after the card, which doesn't wait for it: a stopped goal stays
         stopped. The chat's next message starts only after this."""
-        paused, resume = outcome.goal_paused, outcome.resume
+        # A resumed run may have been stopped before Codex named its session.
+        paused, resume = outcome.goal_paused, outcome.resume or resume_token
         if paused is False and resume is not None and _session_token(resume):
             paused = await runner.pause_goal(  # type: ignore[attr-defined]
                 resume.value, gone=True

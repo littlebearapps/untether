@@ -54,6 +54,8 @@ logger = get_logger(__name__)
 
 READ_TIMEOUT_S = 10.0
 _EXIT_WAIT_S = 2.0
+# #1980: all of ``pause_goal``, the CLI check included: a chat's next message waits.
+PAUSE_TIMEOUT_S = 15.0
 USAGE_TTL_S = 60.0
 USAGE_FAILURE_TTL_S = 30.0
 CATALOGUE_TTL_S = 3600.0
@@ -159,7 +161,9 @@ async def app_server_read(
     from .codex_app_server import OPT_OUT_NOTIFICATIONS, codex_app_server_support
 
     cmd = runner.command()
-    support = await anyio.to_thread.run_sync(codex_app_server_support, cmd)
+    support = await anyio.to_thread.run_sync(
+        codex_app_server_support, cmd, abandon_on_cancel=True
+    )
     _require_support(support)
     # #838: a read is a spawn too — refuse on a host short of memory or at
     # its run limit, like every engine run.
@@ -276,9 +280,13 @@ async def pause_goal(runner: CodexRunner, thread_id: str) -> bool | None:
         active = isinstance(goal, dict) and goal.get("status") == "active"
         return [goal_pause(thread_id)] if active else []
 
-    _, results = await app_server_read(
-        runner, [("thread/goal/get", {"threadId": thread_id})], then=if_active
-    )
+    results = None
+    with anyio.move_on_after(PAUSE_TIMEOUT_S):
+        _, results = await app_server_read(
+            runner, [("thread/goal/get", {"threadId": thread_id})], then=if_active
+        )
+    if results is None:
+        raise CodexReadError("timeout")
     if isinstance(got := results["thread/goal/get"], RpcError):
         raise CodexReadError("error", code=got.code, detail=got.message)
     done = results.get("thread/goal/set")

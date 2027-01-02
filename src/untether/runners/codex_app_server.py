@@ -862,7 +862,7 @@ class AppServerRunState(CodexRunState):
     # #1981: said to the chat once Codex has answered.
     goal_notice: str | None = None
     # The goal's turn that began after the switch to a stricter mode.
-    goal_stopped_turn: str | None = None
+    goal_stopped_turn: tuple[str, str] | None = None  # (its id, that mode)
     # #1412: the main thread's turn/completed arrived (any status); mirrored
     # onto ``JsonlStreamState.saw_result`` for session.summary.
     saw_result: bool = False
@@ -2688,6 +2688,8 @@ class CodexAppServerRunner(CodexRunner):
                 logger.warning("codex.goal.pause_refused", error=msg.error.message)
             if state.goal_mode is not None:
                 state.goal_notice = codex_reads.goal_notice(paused, state.goal_mode)
+            if paused:
+                state.goal_mode = None  # it may be started again, and switched again
             return []
         read = state.read_waits.pop(msg.id, None)  # type: ignore[arg-type]
         if read is not None:
@@ -3233,7 +3235,7 @@ class CodexAppServerRunner(CodexRunner):
                 state.outbox.append(
                     ("request", *codex_reads.goal_pause(state.thread_id))
                 )
-            state.goal_stopped_turn = turn.id
+            state.goal_stopped_turn = turn.id, state.goal_mode
             state.outbox.append(
                 (
                     "request",
@@ -3616,10 +3618,11 @@ class CodexAppServerRunner(CodexRunner):
         )
         if state.card_stop and turn.status == "interrupted":
             error = _STOPPED_BY_CARD
-        if stopped := state.goal_stopped_turn == turn.id:
-            error = (
-                f"\N{OCTAGONAL SIGN} Stopped: this chat is in {state.goal_mode} now."
-            )
+        stopped = state.goal_stopped_turn
+        if stopped is not None and stopped[0] == turn.id:
+            error = f"\N{OCTAGONAL SIGN} Stopped: this chat is in {stopped[1]} now."
+        else:
+            stopped = None
         code = codex_error_code(turn.error.codex_error_info) if turn.error else None
         usage = {"codex_error_info": code} if code else None
         if stopped or error == _STOPPED_BY_CARD:
