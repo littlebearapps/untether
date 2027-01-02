@@ -954,6 +954,7 @@ class JsonlStreamState:
     # #1746: the process can start another turn by itself and has no native
     # close (Codex exec with a goal), so a cancel has to stop it at once.
     starts_own_turns: bool = False
+    own_turn_started: bool = False  # it has: there is a goal (#1992)
     event_count: int = 0
     recent_events: deque[tuple[float, str]] = field(
         default_factory=lambda: deque(maxlen=10)

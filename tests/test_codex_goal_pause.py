@@ -22,6 +22,7 @@ from tests import test_codex_app_server_runner as _rt
 from tests import test_codex_exec_goal as _ex
 from tests.telegram_fakes import _empty_projects, _make_router
 from tests.test_codex_app_server_runner import THREAD, Fake
+from tests.test_prespawn_guard_coverage import _guard_settings
 from untether import arrival_mode
 from untether.model import ResumeToken
 from untether.runner_bridge import IncomingMessage, handle_message
@@ -31,6 +32,7 @@ from untether.runners.codex import CodexRunner
 from untether.runners.codex_reads import CodexReadError
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.transport_runtime import TransportRuntime
+from untether.utils import subprocess
 from untether.utils.paths import (
     reset_run_base_dir,
     reset_run_channel_id,
@@ -176,33 +178,96 @@ async def test_a_refused_pause_is_tried_again_once_codex_is_gone(
     assert any("couldn't pause" in t for t in texts) is (second_try is False)
 
 
+@pytest.mark.parametrize("turn", ["turn 1", "turn 2"])
 @pytest.mark.parametrize("outcome", [True, None, "failed"])
 async def test_exec_pauses_it_once_its_process_is_gone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: Any
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: Any, turn: str
 ) -> None:
-    """Exec takes no requests. A read that fails says nothing about a goal."""
-    runner = _ex._codex(tmp_path, *_ex.ONE, _ex.TURN, _ex.COMMAND, 60)
+    """Exec takes no requests. A read that fails says nothing about a goal, but a
+    second turn does (#1992)."""
+    steps = _ex.ONE[:2] if turn == "turn 1" else [*_ex.ONE, _ex.TURN, _ex.COMMAND]
+    runner = _ex._codex(tmp_path, *steps, 60)
     tried: list[tuple[str, bool]] = []
 
     async def pause(_runner: Any, thread_id: str) -> bool | None:
         tried.append((thread_id, _ex._alive(runner.last_pid)))
         if outcome == "failed":
-            raise CodexReadError("unsupported")
+            raise CodexReadError("prespawn_blocked")
         return outcome
 
     monkeypatch.setattr(codex_reads, "pause_goal", pause)
 
     async def act(_transport: Any, running: dict[Any, Any]) -> None:
-        while not getattr(
-            getattr(runner.current_stream, "engine_state", None), "turn_open", False
-        ):
-            await anyio.sleep(0.02)
-        _stop(running)
+        await _stop_in(turn, runner, running)
 
     texts = await _chat(runner, act)
     assert tried == [(_ex.THREAD, False)]
     assert sum("goal is paused" in t for t in texts) == (outcome is True)
-    assert not any("couldn't pause" in t for t in texts)
+    failed = outcome == "failed" and turn == "turn 2"
+    assert sum("couldn't pause" in t for t in texts) == failed
+
+
+async def test_exec_a_goal_turn_counts_before_its_lines_are_handled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1992: the bridge is still sending the first answer."""
+    begun = tmp_path / "begun"
+    runner = _ex._codex(
+        tmp_path,
+        *_ex.ONE,
+        _ex.TURN,
+        tail=f"open({str(begun)!r}, 'w').close()\ntime.sleep(60)",
+    )
+    transport = _SlowTransport("ONE")
+
+    async def pause(_runner: Any, _thread_id: str) -> bool | None:
+        raise CodexReadError("prespawn_blocked")
+
+    monkeypatch.setattr(codex_reads, "pause_goal", pause)
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        await transport.sending.wait()
+        while not begun.exists():
+            await anyio.sleep(0.01)
+        await anyio.sleep(0.2)
+        _stop(running)
+        transport.release.set()
+
+    texts = await _chat(runner, act, transport=transport)
+    assert sum("couldn't pause" in t for t in texts) == 1
+
+
+@pytest.mark.parametrize("others", [0, 1])
+async def test_the_stopped_run_does_not_count_against_its_own_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, others: int
+) -> None:
+    """#1992: with ``max_concurrent_engine_runs = 1``, and another run at work."""
+    runner = _ex._codex(tmp_path, *_ex.ONE, _ex.TURN, 60)
+    fake = Fake(tmp_path, goal="active")
+    support = gate.AppServerSupport(version="0.180.0", problems=())
+    monkeypatch.setattr(gate, "codex_app_server_support", lambda _cmd: support)
+    helper = CodexRunner(codex_cmd=str(fake.cmd), extra_args=[])
+    monkeypatch.setattr(
+        codex_reads,
+        "pause_goal",
+        lambda _runner, thread_id: _pause_goal(helper, THREAD),
+    )
+    monkeypatch.setattr(subprocess, "_LIVE_ENGINE_SUBPROCESSES", 0)
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        while not any(task.resume for task in running.values()):
+            await anyio.sleep(0.01)
+        limit = {"max_concurrent_engine_runs": 1, "prespawn_ram_block_mb": 0}
+        _guard_settings(monkeypatch, tmp_path, **limit)
+        subprocess._incr_live_engine_subprocesses(others)
+        await _stop_in("turn 2", runner, running)
+
+    texts = await _chat(runner, act)
+    assert fake.requests("thread/goal/set") == ([] if others else [PAUSE])
+    assert sum("goal is paused" in t for t in texts) == 1 - others
+    assert sum("couldn't pause" in t for t in texts) == others
+    refused = runner._check_prespawn_ram_guard(None)
+    assert (refused is not None) == bool(others)  # an ordinary run
 
 
 @pytest.mark.parametrize("transport", ["app-server", "exec"])

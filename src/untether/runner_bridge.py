@@ -10640,7 +10640,9 @@ async def handle_message(
         resume = _session_token(outcome.resume or resume_token)
         if paused is False:
             engine_state = getattr(edits.stream, "engine_state", None)
-            known = getattr(engine_state, "goal_status", None) == "active"
+            known = getattr(engine_state, "goal_status", None) == "active" or getattr(
+                edits.stream, "own_turn_started", False
+            )
             paused = False if known else None
             if resume is not None:
                 try:
