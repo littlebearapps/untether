@@ -8284,8 +8284,12 @@ def _set_plan_written(state: ClaudeStreamState, path: str, text: str | None) -> 
         left[path] = new
         while len(left) > _PLANS_LEFT_MAX:
             del left[next(iter(left))]
-    try:
-        atomic_write_json(_plans_left_path(), left, sort_keys=False)  # oldest first
+    _save_plans_left()
+
+
+def _save_plans_left() -> None:
+    try:  # oldest first
+        atomic_write_json(_plans_left_path(), _plans_left(), sort_keys=False)
     except OSError as exc:
         logger.warning("claude.plans_left.save_failed", error=str(exc))
 
@@ -8293,8 +8297,8 @@ def _set_plan_written(state: ClaudeStreamState, path: str, text: str | None) -> 
 def _hold_plan_auto(state: ClaudeStreamState, request_id: str) -> None:
     state.plan_auto_held = True
     path, _ = state.plan_bases.get(request_id, (None, None))
-    if path is not None and path in state.plan_written:
-        _set_plan_written(state, path, state.plan_written[path])
+    if path is not None and _plans_left().pop(path, None) is not None:
+        _save_plans_left()
 
 
 def _plan_file_gone(path: str) -> bool:

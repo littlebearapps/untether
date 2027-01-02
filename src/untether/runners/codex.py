@@ -1127,7 +1127,7 @@ class _QuestionWait:
 
 
 def _starts_turn(raw_line: bytes) -> bool:
-    if len(raw_line) > 1000 or b"turn.started" not in raw_line:
+    if b"turn.started" not in raw_line:
         return False
     with contextlib.suppress(msgspec.DecodeError):
         event = msgspec.json.decode(raw_line)
@@ -1588,10 +1588,13 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         out["unattended"] = raw
         return out
 
-    async def pause_goal(self, session_id: str, *, gone: bool = False) -> bool | None:
+    async def pause_goal(
+        self, session_id: str, *, gone: bool = False, known: bool = False
+    ) -> bool | None:
         """#1980: pause the thread's goal: True when it is, None when there is
         none to pause, False when that failed or (``gone`` unset) has to wait
-        until the run's process is ``gone``: exec takes no requests."""
+        until the run's process is ``gone``: exec takes no requests. ``known``:
+        it has had one, so a read that fails is a failure."""
         if not gone:
             return False
         from . import codex_reads
@@ -1599,11 +1602,10 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         try:
             paused = await codex_reads.pause_goal(self, session_id)
         except codex_reads.CodexReadError as exc:
-            # Nothing said that it has one.
             logger.warning(
-                "codex.goal.unknown", session_id=session_id, error=f"{exc.kind}"
+                "codex.goal.unknown", session_id=session_id, error=exc.kind, known=known
             )
-            return None
+            return False if known else None
         logger.info("codex.goal.stopped", session_id=session_id, paused=paused)
         return paused
 

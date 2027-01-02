@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -251,26 +252,67 @@ async def test_a_goal_first_heard_of_during_the_interrupt_is_paused_too(
     assert tried == [THREAD] and sum("goal is paused" in t for t in texts) == 1
 
 
-async def test_stop_on_an_approval_card_pauses_the_goal(
-    tmp_path: Path, project: Path, gate_calls: list[str]
+@pytest.mark.parametrize("live", [True, False])
+async def test_stop_on_an_approval_card_pauses_the_goal(live: bool) -> None:
+    """Before Codex ends the turn: without live sessions nothing goes out after."""
+    runner = _rt._bare_runner()
+    state = _rt._app_state(runner)
+    state.thread_id, state.live_mode = THREAD, live
+    state.goal_status = "active"
+    card = SimpleNamespace(
+        answer="stop",
+        method="item/commandExecution/requestApproval",
+        label="ls",
+        action_id="a",
+        turn_id="turn-1",
+    )
+    runner._close_card(state, "r1", card)
+    assert state.outbox == [("request", "thread/goal/set", PAUSE)]
+    answer = gate.Response(id=9, method="thread/goal/set", result={}, error=None)
+    runner._on_response(answer, state=state, resume=None)
+    assert state.goal_notice == codex_reads.goal_notice(True)
+
+
+async def test_a_resumed_run_stopped_before_its_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake = Fake(tmp_path, goal="active", turn_3_after=str(tmp_path / "stopped"))
+    runner = _ex._codex(tmp_path, *_ex.ONE)
+    transport = _SlowTransport("starting")
+    tried: list[str] = []
 
-    async def act(transport: Any, running: dict[Any, Any]) -> None:
-        state = await _turn(2)
-        state.card_stop = True  # as ``_close_card`` notes the tap
-        turn = gate.cas.Turn(id="turn-2", status="interrupted")
-        runner._on_turn_completed(turn, state=state, resume=None, found_session=None)
-        (tmp_path / "stopped").touch()
-        while not any("goal is paused" in t for t in _ex._texts(transport)):
-            await anyio.sleep(0.01)
+    async def pause(_runner: Any, thread_id: str) -> bool:
+        tried.append(thread_id)
+        return True
+
+    monkeypatch.setattr(codex_reads, "pause_goal", pause)
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        await transport.sending.wait()
         _stop(running)
+        transport.release.set()
 
-    runner = _live(fake)
-    texts = await _chat(runner, act)
-    assert fake.requests("thread/goal/set")[0] == PAUSE
-    assert sum("goal is paused" in t for t in texts) == 1
-    assert not any("this chat is in" in t for t in texts)
+    resume = ResumeToken("codex", THREAD)
+    texts = await _chat(runner, act, transport=transport, resume=resume)
+    assert tried == [THREAD] and not any("ONE" in t for t in texts)
+
+
+def test_what_codex_says_last_about_the_goal_counts() -> None:
+    runner = _rt._bare_runner()
+    state = _rt._app_state(runner)
+    state.thread_id = THREAD
+
+    def update(status: str | None) -> gate.Notification:
+        goal = {"status": status} if status else None
+        params = {"threadId": THREAD, "goal": goal}
+        return gate.Notification(method="thread/goal/updated", params=params)
+
+    runner._note_goal(update("active"), state)
+    assert state.goal_status == "active"
+    # A refused pause isn't owed to the goal after this one.
+    state.goal_asked = state.goal_refused = True
+    runner._note_goal(update(None), state)
+    assert state.goal_status is None
+    assert not state.goal_asked and not state.goal_refused
 
 
 # --- the chat goes to a stricter mode ----------------------------------------

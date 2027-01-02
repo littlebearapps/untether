@@ -6810,6 +6810,8 @@ async def run_runner_with_cancel(
         )
         outcome.cancelled = True
         outcome.resume = resume_token
+        if hasattr(runner, "pause_goal"):
+            outcome.goal_paused = False  # #1980: of the session it would resume
         if on_spawn is not None:
             on_spawn(False)
         return outcome
@@ -10610,11 +10612,11 @@ async def handle_message(
         # A resumed run may have been stopped before Codex named its session.
         paused, resume = outcome.goal_paused, outcome.resume or resume_token
         engine_state = getattr(edits.stream, "engine_state", None)
-        if not paused and getattr(engine_state, "goal_status", None) == "active":
-            paused = False  # first heard of during the interrupt
+        if active := getattr(engine_state, "goal_status", None) == "active":
+            paused = False  # Codex's last word, maybe during the interrupt
         if paused is False and resume is not None and _session_token(resume):
             paused = await runner.pause_goal(  # type: ignore[attr-defined]
-                resume.value, gone=True
+                resume.value, gone=True, known=active
             )
         if paused is None or (running_task and running_task.reset.is_set()):
             return  # after /new nobody goes on with it

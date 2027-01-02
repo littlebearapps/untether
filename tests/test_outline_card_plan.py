@@ -1903,6 +1903,23 @@ async def test_1978_a_plan_owed_a_card_gets_one_in_the_next_process_too(
     assert _approved(state, "r3")
 
 
+async def test_1979_an_old_text_put_back_is_still_owed_its_card(
+    plan_file: Path,
+) -> None:
+    state, _ = _plan_auto()
+    _written(state, plan_file, _plan("this"))
+    _epm._wipe()  # the process has ended
+    plan_file.write_text(_plan("this").replace("1. Create", "1. Drop"))
+    state, _ = _plan_auto()
+    _edited(state, plan_file, "e1", "1. Drop", "1. Create")
+    _exit(state, "r1", "x", plan_file)
+    await _tap("deny", "r1")
+    _epm._wipe()  # the process has ended
+    state, _ = _plan_auto()
+    _exit(state, "r2", "x", plan_file)
+    assert not state.auto_approve_queue
+
+
 @pytest.mark.parametrize("landed", [False, True])
 async def test_1979_a_write_on_its_way_vouches_only_for_itself(
     plan_file: Path, landed: bool

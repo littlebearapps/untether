@@ -1417,6 +1417,8 @@ class CodexAppServerRunner(CodexRunner):
         ):
             goal = msg.params.get("goal")
             state.goal_status = goal.get("status") if isinstance(goal, dict) else None
+            if state.goal_status is None:  # the next goal owes nothing for it
+                state.goal_asked = state.goal_refused = False
 
     async def watch_goal_mode(self, handle: Any) -> None:
         """#1981: pause the goal once the chat is in a stricter mode. The turn at
@@ -1429,6 +1431,7 @@ class CodexAppServerRunner(CodexRunner):
                 not isinstance(state, AppServerRunState)
                 or not _accepting(state)
                 or state.steer_closed  # it's being stopped
+                or state.thread_id is None
                 or state.goal_status != "active"
                 or state.goal_asked
                 or (mode := stricter_mode_now(state.spawn_options)) is None
@@ -1438,16 +1441,12 @@ class CodexAppServerRunner(CodexRunner):
             with contextlib.suppress(CodexRpcClosed, CodexRpcWriteTimeout):
                 await state.peer.submit(*codex_reads.goal_pause(state.thread_id))
 
-    async def pause_goal(self, session_id: str, *, gone: bool = False) -> bool | None:
+    async def pause_goal(
+        self, session_id: str, *, gone: bool = False, known: bool = False
+    ) -> bool | None:
         if not gone:
             return await pause_goal(session_id)
-        try:
-            return await codex_reads.pause_goal(self, session_id)
-        except codex_reads.CodexReadError as exc:
-            logger.warning(
-                "codex.goal.pause_failed", session_id=session_id, error=exc.kind
-            )
-            return False  # asked only about one that was active
+        return await super().pause_goal(session_id, gone=True, known=known)
 
     async def _live_tick(self, state: AppServerRunState) -> bool:
         """#964-3b: one lifecycle check of a live run, between reads. True
@@ -1545,7 +1544,9 @@ class CodexAppServerRunner(CodexRunner):
         ):
             try:
                 while target is None:
-                    target = self._started_turn(await self._read_message(state), state)
+                    msg = await self._read_message(state)
+                    self._note_goal(msg, state)
+                    target = self._started_turn(msg, state)
                 # Never await the answer: this loop is the only reader.
                 await peer.submit(
                     "turn/interrupt", {"threadId": state.thread_id, "turnId": target}
@@ -2189,6 +2190,8 @@ class CodexAppServerRunner(CodexRunner):
             title = f"{approvals.ANSWER_TITLES[pending.answer]}: {pending.label}"
             ok = pending.answer in {"approve", "session", "always"}
             state.card_stop = state.card_stop or pending.answer == "stop"
+            if pending.answer == "stop" and state.goal_status == "active":
+                self._pause_goal_soon(state, None)  # #1980
         return state.factory.action_completed(
             action_id=pending.action_id,
             kind="warning",
@@ -3528,8 +3531,6 @@ class CodexAppServerRunner(CodexRunner):
         state.saw_result = True  # sub-agent turns are filtered out upstream
         self._note_unread_steers(turn, state)
         cards = self._retire_cards(state, turn.id)  # #963: none keep buttons
-        if state.card_stop and state.goal_status == "active":
-            self._pause_goal_soon(state, None)  # #1980: Stop on an approval card
         state.live_wakeups.clear()
         if state.live_mode and state.completed_turns:
             return [*cards, *self._later_turn_completed(turn, state)]
