@@ -13,6 +13,7 @@
 
 ### fixes
 
+- **fix(codex):** on the exec transport, every read-only run (Safe, or a session continued in a project that Codex doesn't trust) now also passes `approval_policy="never"`, so nothing it asks for is allowed outside the read-only sandbox, whatever the session was started with. The docs say what Full auto allows on exec with codex-cli 0.180.0 and later [#1987](https://github.com/littlebearapps/untether/issues/1987)
 - **fix(codex):** stopping Codex now stops its goal too. After `/cancel`, Cancel or a time limit, Codex went on with the goal at your next message, whatever it was, and did what you had stopped. Untether now pauses the goal and says so; *carry on with the goal* starts it again. On both transports [#1980](https://github.com/littlebearapps/untether/issues/1980)
 - **fix(codex):** a goal that is still working when you switch the chat to a stricter mode, such as Safe, is now paused, and the chat says so. It kept starting turns in the old mode and could write files. The turn at work still ends as it began. On both transports [#1981](https://github.com/littlebearapps/untether/issues/1981)
 - **fix(claude):** with Plan & auto-approve, a plan that comes after you tapped **Deny** on a changed one has a card with buttons too. It was approved by itself [#1978](https://github.com/littlebearapps/untether/issues/1978)
