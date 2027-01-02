@@ -156,6 +156,11 @@ COMMANDS: dict[str, dict[str, Any]] = {
 UPLOADS: dict[str, dict[str, Any]] = {
     "upload": {"text": "read this", "document": DOC},
     "album": {"text": "read this", "document": DOC, "media_group_id": "a"},
+    # #2000: its caption isn't run as a command, so nothing ahead is dropped.
+    **{
+        f"album {text}": {"text": text, "document": DOC, "media_group_id": "a"}
+        for text in ("/new", "/continue", "/cancel")
+    },
 }
 ALL = PROMPTS | COMMANDS | UPLOADS
 

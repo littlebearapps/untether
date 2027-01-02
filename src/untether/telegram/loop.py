@@ -5318,9 +5318,15 @@ async def run_main_loop(
                 #1959: before any other message that won't join it too, with all
                 that waits with it. /cancel and /new drop it."""
                 key = _forward_key(msg)
-                command = classification.command_id
+                # #2000: an album's caption isn't run as a command.
+                album = classification.is_media_group_document
+                command = None if album else classification.command_id
                 pending = state.pending_prompts.get(key)
-                if pending is None or classification.is_cancel or command == "new":
+                if (
+                    pending is None
+                    or (classification.is_cancel and not album)
+                    or command == "new"
+                ):
                     return
                 if command != "continue":
                     followup, text = split_followup_command(
