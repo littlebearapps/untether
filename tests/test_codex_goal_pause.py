@@ -48,6 +48,7 @@ from untether.runners.mock import Return, ScriptRunner
 from untether.runners.run_options import EngineRunOptions, apply_run_options
 from untether.settings import TelegramTopicsSettings
 from untether.telegram import loop as telegram_loop
+from untether.telegram import settings_barrier
 from untether.telegram.bridge import TelegramBridgeConfig
 from untether.telegram.chat_prefs import ChatPrefsStore
 from untether.telegram.chat_sessions import ChatSessionStore, resolve_sessions_path
@@ -234,13 +235,7 @@ async def test_exec_a_goal_turn_counts_before_its_lines_are_handled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#1992: the bridge is still sending the first answer."""
-    begun = tmp_path / "begun"
-    runner = _ex._codex(
-        tmp_path,
-        *_ex.ONE,
-        _ex.TURN,
-        tail=f"open({str(begun)!r}, 'w').close()\ntime.sleep(60)",
-    )
+    runner = _ex._codex(tmp_path, *_ex.ONE, _ex.TURN, 60)
     transport = _SlowTransport("ONE")
 
     async def pause(_runner: Any, _thread_id: str) -> bool | None:
@@ -250,9 +245,8 @@ async def test_exec_a_goal_turn_counts_before_its_lines_are_handled(
 
     async def act(_transport: Any, running: dict[Any, Any]) -> None:
         await transport.sending.wait()
-        while not begun.exists():
+        while not getattr(runner.current_stream, "own_turn_started", False):
             await anyio.sleep(0.01)
-        await anyio.sleep(0.2)
         _stop(running)
         transport.release.set()
 
@@ -1068,6 +1062,15 @@ class _SavedChat:
         alpha = ProjectConfig("alpha", tmp_path / "alpha", Path(".worktrees"))
         self.projects = ProjectsConfig({"alpha": alpha}, None)
         monkeypatch.setattr(codex_reads, "pause_goal", self.pause)
+        self.checks = 0  # under way
+        monkeypatch.setattr(telegram_loop, "pause_saved_goal", self.check)
+
+    async def check(self, *args: Any) -> None:
+        self.checks += 1
+        try:
+            await pause_saved_goal(*args)
+        finally:
+            self.checks -= 1
 
     async def pause(self, _runner: Any, thread_id: str) -> bool | None:
         self.paused.append(thread_id)
@@ -1120,8 +1123,9 @@ class _SavedChat:
             async for msg in script():
                 yield msg
             await anyio.sleep(0.6)
+            await _wait_for(lambda: not self.checks, 10)
 
-        with anyio.fail_after(20):
+        with anyio.fail_after(30):
             await telegram_loop.run_main_loop(cfg, poller)
         return _ex._texts(self.transport)
 
@@ -1349,6 +1353,30 @@ async def test_cancel_resolves_the_engine_as_a_prompt_does(
 
     await chat.run(script)
     assert chat.paused == ([SAVED.value] if mine else [])
+
+
+@pytest.mark.parametrize("why", ["settings", "removed project"])
+async def test_cancel_says_so_when_the_session_cannot_be_looked_up(
+    saved_chat: _SavedChat, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    chat, kw = saved_chat, {}
+    await chat.save()
+    if why == "settings":
+
+        async def not_landed(*_args: Any, **_kw: Any) -> bool:
+            return False
+
+        monkeypatch.setattr(settings_barrier, "wait_before", not_landed)
+    else:
+        card = f"error · codex · 3s\n\n🏷 dir: gone\n\n↩️ codex resume {_ex.THREAD}"
+        kw = {"reply_to_text": card, "reply_to_is_self": True}
+
+    async def script() -> Any:
+        msg = _msg("/cancel", 11, reply_to_message_id=3 if kw else None)
+        yield replace(msg, **kw)
+
+    await chat.run(script)
+    assert chat.paused == [] and chat.says("couldn't check") == 1
 
 
 async def test_cancel_reads_the_settings_sent_just_before_it(

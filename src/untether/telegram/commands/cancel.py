@@ -720,6 +720,7 @@ async def pause_saved_goal(
         notice = await _pause_saved_goal(cfg, msg, running_tasks, saved_session)
     except Exception:  # noqa: BLE001 - it must not end the main loop
         logger.warning("cancel.saved_goal_failed", exc_info=True)
+        notice = _GOAL_UNCHECKED
     finally:
         _GOAL_CHECKS.remove(check)
         check[2].set()

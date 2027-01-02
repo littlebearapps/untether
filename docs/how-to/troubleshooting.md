@@ -707,7 +707,7 @@ Since v0.36.0 `/browse` only works in a chat bound to a project (`chat_id` under
 
 **Symptoms:** `/cancel` said it stopped something, or that nothing was running, and one of your messages ran anyway.
 
-Two rare cases are known. Send `/cancel` again once its card appears.
+Two rare cases are known. Once the card of that message appears, reply `/cancel` to it.
 
 - **The first message of a new conversation, while Untether adds a git worktree for its branch.** The chat says "nothing running", then the run starts ([#1996](https://github.com/littlebearapps/untether/issues/1996)).
 - **Two messages waiting at once.** `/cancel` may stop only the older one ([#1997](https://github.com/littlebearapps/untether/issues/1997)).

@@ -196,6 +196,19 @@ async def test_1959_it_is_for_the_project_sent_just_before_it(
     assert chat.dropped() == []
 
 
+async def test_2000_an_albums_caption_drops_no_text_sent_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = Topic(tmp_path, monkeypatch)
+    await chat.updates(
+        _in_topic("/beta", 10, **GROUP),
+        _in_topic("do this", 11, **GROUP),
+        _then("album /continue", **GROUP),
+        settle_s=0.1,
+    )
+    assert ("do this", "beta") in chat.runner.ran and chat.dropped() == []
+
+
 @pytest.mark.parametrize("name", COMMANDS)
 async def test_1959_a_ctx_set_still_being_saved_counts_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str

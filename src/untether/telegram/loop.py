@@ -5577,9 +5577,10 @@ async def run_main_loop(
             async def saved_session(msg: TelegramIncomingMessage) -> ResumeToken | None:
                 """What the sender's next message here would go on with: after the
                 settings sent before *msg*, and in the project a prompt gets."""
-                await settings_barrier.wait_before(
+                if not await settings_barrier.wait_before(
                     msg.chat_id, msg.message_id, waiter="cancel"
-                )
+                ):
+                    raise TimeoutError("settings are still being saved")
                 if thread_filter_for(msg) is None:  # a reply's chain is no topic
                     msg = replace(msg, thread_id=None)
                 topic_key = resolve_topic_key(msg)
