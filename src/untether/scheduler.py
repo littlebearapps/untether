@@ -341,10 +341,10 @@ class ThreadScheduler:
                 token.cancelled = True
 
     def begin(self, job: ThreadJob) -> bool:
-        """#1948: a tapped answer has no card for its run, so it stays listed for
-        /cancel and /new until that run is a running task: called in the same
-        step. False: dropped before, and said."""
-        if job.answers is None or job.listed_as is None:
+        """#1948, #1955: a job stays listed for /cancel and /new until its run is
+        a running task: called in the same step. False: dropped before, and
+        said."""
+        if job.listed_as is None:
             return True
         key = (job.chat_id, job.listed_as.message_id)
         self._held.discard(key)
@@ -388,9 +388,13 @@ class ThreadScheduler:
         """#1822: "not started yet" ends in the same step as the run begins."""
         self._mark_unstarted(key, -1)
         if job.fresh is not None:
-            job.fresh.start(job.progress_ref)
+            if self.begin(job):
+                job.fresh.start(job.progress_ref)
         else:
-            await self._run_job(job)
+            try:
+                await self._run_job(job)
+            finally:
+                self.begin(job)  # over: not listed, whether it began or not
 
     async def _run_job_with_live_pump(self, key: str, job: ThreadJob) -> None:
         """Run ``job``; meanwhile offer the thread's next queued jobs to the
@@ -568,11 +572,8 @@ class ThreadScheduler:
                 if hold is not None and not superseded():
                     hold.acknowledge()
                 if job.listed_as is not None:
-                    listed = (job.chat_id, job.listed_as.message_id)
-                    if job.answers is not None:
-                        self._held.add(listed)  # until ``begin``
-                    else:
-                        self._queued_by_progress.pop(listed, None)
+                    # until ``begin``
+                    self._held.add((job.chat_id, job.listed_as.message_id))
                 return False
             queue.appendleft(job)
             self._pending_by_thread[key] = queue

@@ -59,21 +59,22 @@ PLAN_C2 = "## Plan C2\n\n1. Create deny-me.txt\n2. Write 'hello' into it\n"
 PLAN_C1B = "## Plan C1b\n\n1. Create approve-me.txt\n2. Write 'ok' into it\n"
 
 
+def _wipe() -> None:
+    _ACTIVE_RUNNERS.clear()
+    _SESSION_STDIN.clear()
+    _SESSION_BG_STATE.clear()
+    _REQUEST_TO_SESSION.clear()
+    _REQUEST_TO_INPUT.clear()
+    _REQUEST_TO_TOOL_NAME.clear()
+    _HANDLED_REQUESTS.clear()
+    _PLAN_EXIT_APPROVED.clear()
+    _DISCUSS_APPROVED.clear()
+    _OUTLINE_PENDING.clear()
+    _DISCUSS_FEEDBACK_REFS.clear()
+
+
 @pytest.fixture(autouse=True)
 def _clear_registries():
-    def _wipe() -> None:
-        _ACTIVE_RUNNERS.clear()
-        _SESSION_STDIN.clear()
-        _SESSION_BG_STATE.clear()
-        _REQUEST_TO_SESSION.clear()
-        _REQUEST_TO_INPUT.clear()
-        _REQUEST_TO_TOOL_NAME.clear()
-        _HANDLED_REQUESTS.clear()
-        _PLAN_EXIT_APPROVED.clear()
-        _DISCUSS_APPROVED.clear()
-        _OUTLINE_PENDING.clear()
-        _DISCUSS_FEEDBACK_REFS.clear()
-
     _wipe()
     yield
     _wipe()

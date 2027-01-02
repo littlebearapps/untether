@@ -87,6 +87,14 @@ def _isolated_daily_cost() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _no_plans_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1979: each test reads its own (absent) ``claude_plans.json``."""
+    from untether.runners import claude
+
+    monkeypatch.setattr(claude, "_PLANS_LEFT", None)
+
+
+@pytest.fixture(autouse=True)
 def _isolated_codex_reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """#966/#846: the Codex read caches are module state, and the DEC-27
     warm-up would spawn an unexpected ``app-server`` from a fake ``codex``.
@@ -99,6 +107,11 @@ def _isolated_codex_reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         """#1866: no read before a resume; ``test_codex_reads.py`` has them."""
 
     monkeypatch.setattr(codex_reads, "folder_problem", trusted)
+
+    async def no_goal(_runner: object, _thread_id: str) -> None:
+        """#1980: not asked after a stop; ``test_codex_goal_pause.py`` has it."""
+
+    monkeypatch.setattr(codex_reads, "pause_goal", no_goal)
     for store in ("_UNTRUSTED_THREADS", "_RESTRICTED_THREADS"):
         monkeypatch.setattr(f"untether.runners.codex.{store}", {})
     # #964: build_runner sets the app-server steer flag; restore it per test.

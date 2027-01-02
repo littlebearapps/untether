@@ -297,6 +297,16 @@ def out(msg):
 def thread(tid):
     return {"id": tid, "source": "vscode", "model": None}
 
+def goal_update(tid, status):
+    out({"method": "thread/goal/updated", "params": {"threadId": tid, "turnId": None,
+         "goal": {"threadId": tid, "objective": "o", "status": status}}})
+
+def own_turn(tid, n):
+    # #1980: with an active goal Codex starts the next turn by itself.
+    CUR["turn"], CUR["n"] = "turn-%d" % n, n
+    out({"method": "turn/started", "params": {"threadId": tid, "turn": {
+        "id": CUR["turn"], "status": "inProgress", "items": []}}})
+
 def completed(tid, turn_id, status="completed"):
     out({"method": "turn/completed", "params": {"threadId": tid, "turn": {
         "id": turn_id, "status": status, "items": [], "error": None}}})
@@ -470,6 +480,16 @@ for line in sys.stdin:
         out({"method": "turn/completed", "params": {"threadId": tid, "turn": {
             "id": "turn-c", "status": SC.get("status", "completed"), "items": [],
             "error": SC.get("turn_error")}}})
+    elif method == "thread/goal/get":  # #1980 (0.180.0)
+        goal = {"status": SC["goal"]} if SC.get("goal") else None
+        out({"id": rid, "result": {"goal": goal}})
+    elif method == "thread/goal/set":
+        if SC.get("goal_error"):
+            out({"id": rid, "error": {"code": -32600, "message": SC["goal_error"]}})
+            continue
+        tid = msg["params"]["threadId"]
+        goal_update(tid, msg["params"]["status"])
+        out({"id": rid, "result": {"goal": {"status": msg["params"]["status"]}}})
     elif method == "thread/list":
         out({"id": rid, "result": {"data": [thread(t) for t in SC.get("listed", [])]}})
     elif method == "turn/start":
@@ -529,11 +549,23 @@ for line in sys.stdin:
                  "item": {"type": "agentMessage", "id": f"m{i}", "text": text, "phase": phase}}})
         if SC.get("exit_before_complete"):
             sys.exit(0)
+        if SC.get("goal_before_end"):  # as 0.180.0 does
+            goal_update(tid, SC["goal"])
         if SC.get("complete_delay"):
             time.sleep(SC["complete_delay"])  # #964-3b: a long first turn
         out({"method": "turn/completed", "params": {"threadId": tid, "turn": {
             "id": "turn-1", "status": SC.get("status", "completed"), "items": [],
             "error": SC.get("turn_error")}}})
+        if SC.get("goal"):
+            goal_update(tid, SC["goal"])
+            goal_update("subagent", "complete")
+            own_turn(tid, 2)
+            gate = SC.get("turn_3_after")
+            while gate and not os.path.exists(gate):
+                time.sleep(0.01)
+            if gate:
+                completed(tid, "turn-2")
+                own_turn(tid, 3)
         if SC.get("chatter"):  # #964-3b: steady stdout, never reading stdin
             end = time.time() + SC["chatter"]
             while time.time() < end:

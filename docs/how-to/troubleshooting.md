@@ -361,7 +361,7 @@ Free memory is below `[watchdog] prespawn_ram_block_mb` (plus a reserve for each
 
 ### Codex: approval hang
 
-`codex exec` (Untether's default Codex transport) always runs with approval `never` and never waits for terminal approval, so an approval hang is not expected on any recent Codex CLI. Untether v0.36.0+ no longer passes `--ask-for-approval` at all; the Codex **safe** policy picks the read-only sandbox instead (`--sandbox read-only`). If Codex still stalls, check the stall diagnostics and your MCP servers.
+`codex exec` (Untether's default Codex transport) never waits for terminal approval, so an approval hang is not expected on any recent Codex CLI. Untether v0.36.0+ no longer passes `--ask-for-approval` at all; the Codex **safe** policy picks the read-only sandbox instead (`--sandbox read-only`, with `-c approval_policy="never"`). If Codex still stalls, check the stall diagnostics and your MCP servers.
 
 With `transport = "app-server"`, Ask me and Ask before writes do wait: Codex's requests show as approval cards in Telegram, and a card waiting for your tap is an expected wait, not a stall. See [Interactive approval](interactive-approval.md).
 

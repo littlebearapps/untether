@@ -184,8 +184,8 @@ Toggle via `/config` → **Approval policy**. Which policies you get depends on 
 
 | Policy | Transport | What Codex gets | Behaviour |
 |--------|-----------|-----------------|-----------|
-| **Full auto** (default) | both | exec: no flag; app-server: `approvalPolicy: never`, no `sandbox` | Codex uses your own Codex sandbox setting (`sandbox_mode` in `~/.codex/config.toml`, or the project's trust level). For a trusted project that is usually `workspace-write`, so Codex can edit files there. No prompts |
-| **Safe** | both | exec: `--sandbox read-only`; app-server: `sandbox: read-only` | Reads and read-only commands only. Edits and writes fail and are reported back to the model; shell network access is blocked. No prompts |
+| **Full auto** (default) | both | exec: no flag; app-server: `approvalPolicy: never`, no `sandbox` | Codex uses your own Codex sandbox setting (`sandbox_mode` in `~/.codex/config.toml`, or the project's trust level). For a trusted project that is usually `workspace-write`, so Codex can edit files there. No prompts. On exec, codex-cli 0.180.0 and later let Codex's own reviewer allow a command outside the project folder or on the network; use Safe, or set `approval_policy = "never"` in `~/.codex/config.toml`, if you don't want that |
+| **Safe** | both | exec: `--sandbox read-only` and `-c approval_policy="never"`; app-server: `sandbox: read-only` | Reads and read-only commands only. Edits and writes fail and are reported back to the model; shell network access is blocked. No prompts |
 | **Ask me** | app-server | `on-request` + `workspace-write` | Edits files in this project on its own; asks you here before network access, files outside the project, or commands its rules flag |
 | **Ask before writes** | app-server | `on-request` + `read-only` | Read-only; asks you before every file change and every command that needs more |
 | **Auto-review** | app-server | `on-request` + `workspace-write` + Codex's reviewer | Like Ask me, but Codex's own reviewer decides instead of you (extra Codex usage). Each review shows as a 🛡️ row; nothing waits for you |

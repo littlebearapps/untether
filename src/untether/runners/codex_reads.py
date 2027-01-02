@@ -54,6 +54,8 @@ logger = get_logger(__name__)
 
 READ_TIMEOUT_S = 10.0
 _EXIT_WAIT_S = 2.0
+# #1980: all of ``pause_goal``, the CLI check included: a chat's next message waits.
+PAUSE_TIMEOUT_S = 15.0
 USAGE_TTL_S = 60.0
 USAGE_FAILURE_TTL_S = 30.0
 CATALOGUE_TTL_S = 3600.0
@@ -147,16 +149,21 @@ async def app_server_read(
     calls: list[tuple[str, dict[str, Any] | None]],
     *,
     timeout_s: float | None = None,
+    then: Callable[[dict[str, Any]], list[tuple[str, dict[str, Any] | None]]]
+    | None = None,
 ) -> tuple[str | None, dict[str, Any]]:
     """Spawn ``codex app-server``, send *calls* (method, params) after the
     handshake, return ``(cli_version, {method: result | RpcError})``.
+    ``then``: the calls to send once those are answered, if any.
 
     Runs in a fresh empty temp dir (no project config, hooks or MCP), with the
     runner's filtered env. Raises ``CodexReadError``."""
     from .codex_app_server import OPT_OUT_NOTIFICATIONS, codex_app_server_support
 
     cmd = runner.command()
-    support = await anyio.to_thread.run_sync(codex_app_server_support, cmd)
+    support = await anyio.to_thread.run_sync(
+        codex_app_server_support, cmd, abandon_on_cancel=True
+    )
     _require_support(support)
     # #838: a read is a spawn too — refuse on a host short of memory or at
     # its run limit, like every engine run.
@@ -212,6 +219,10 @@ async def app_server_read(
                     method = waiting.pop(msg.id, None)
                     if method is not None:
                         results[method] = msg.error if msg.error else msg.result
+                    if not waiting and then is not None:
+                        more, then = then(results), None
+                        for method, params in more:
+                            waiting[await peer.submit(method, params)] = method
                     if not waiting:
                         break
                 await proc.stdin.aclose()
@@ -233,6 +244,63 @@ async def app_server_read(
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return support.version, results
+
+
+def goal_notice(paused: bool, mode: str | None = None) -> str:
+    """What the chat is told; ``mode``: the stricter one it was switched to."""
+    if not paused:
+        why = f", and this chat is in {mode} now" if mode else ""
+        return (
+            f"\N{WARNING SIGN}\N{VARIATION SELECTOR-16} Untether couldn't pause Codex's"
+            f" goal{why}. It may go on after your next message; /new leaves it behind."
+        )
+    why = f", because this chat is in {mode} now" if mode else ""
+    return (
+        f"\N{DOUBLE VERTICAL BAR}\N{VARIATION SELECTOR-16} Codex's goal is paused{why}."
+        " To go on with it, send: carry on with the goal"
+    )
+
+
+def goal_pause(thread_id: str) -> tuple[str, dict[str, Any]]:
+    """#1980: the native request (stable tier) that stops a goal's turns."""
+    return (
+        "thread/goal/set",
+        {"threadId": thread_id, "status": "paused", "origin": "user"},
+    )
+
+
+async def pause_goal(runner: CodexRunner, thread_id: str) -> bool | None:
+    """#1980: pause the saved thread's goal, if it has an active one (else None),
+    once no other process works on it. False: Codex refused. Raises
+    ``CodexReadError`` when it couldn't even be asked."""
+
+    has_one = False
+
+    def if_active(results: dict[str, Any]) -> list[tuple[str, Any]]:
+        nonlocal has_one
+        got = results["thread/goal/get"]
+        goal = got.get("goal") if isinstance(got, dict) else None
+        has_one = isinstance(goal, dict) and goal.get("status") == "active"
+        return [goal_pause(thread_id)] if has_one else []
+
+    results = None
+    try:
+        with anyio.move_on_after(PAUSE_TIMEOUT_S):
+            _, results = await app_server_read(
+                runner, [("thread/goal/get", {"threadId": thread_id})], then=if_active
+            )
+        if results is None:
+            raise CodexReadError("timeout")
+    except (CodexReadError, OSError) as exc:
+        if has_one:
+            return False  # asked, and nobody knows whether it was done
+        if isinstance(exc, OSError):  # e.g. no room for the temporary folder
+            raise CodexReadError("spawn", detail=type(exc).__name__) from exc
+        raise
+    if isinstance(got := results["thread/goal/get"], RpcError):
+        raise CodexReadError("error", code=got.code, detail=got.message)
+    done = results.get("thread/goal/set")
+    return None if done is None else not isinstance(done, RpcError)
 
 
 # --- parsed shapes -----------------------------------------------------------
