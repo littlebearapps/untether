@@ -452,6 +452,7 @@ async def _run_engine(
         run_context_token = set_run_context(context)
         launching_token = arrival_mode.RUNNER.set(entry.runner)
         run_hold_token = config_hold.run_started()
+        session_free: list[anyio.Event] = []
         try:
             run_fields = {
                 "chat_id": chat_id,
@@ -482,6 +483,12 @@ async def _run_engine(
             # engine spawns), registered against the run's cwd so a
             # concurrent same-project run can't quarantine this run's files.
             outbox_since = time.time()
+
+            async def thread_known(token: ResumeToken, free: anyio.Event) -> None:
+                session_free.append(free)
+                if on_thread_known is not None:
+                    await on_thread_known(token, free)
+
             with (
                 apply_run_options(run_options),
                 outbox_run_scope(cwd, outbox_since),
@@ -495,7 +502,7 @@ async def _run_engine(
                     context_line=context_line,
                     strip_resume_line=runtime.is_resume_line,
                     running_tasks=running_tasks,
-                    on_thread_known=on_thread_known,
+                    on_thread_known=thread_known if on_thread_known else None,
                     on_resume_failed=on_resume_failed,
                     progress_ref=progress_ref,
                     outbox_since=outbox_since,
@@ -503,6 +510,8 @@ async def _run_engine(
                     on_spawn=on_spawn,
                 )
         finally:
+            for free in session_free:
+                free.set()  # #1980: however the run ended, or the next one waits
             reset_run_base_dir(run_base_token)
             reset_run_channel_id(run_channel_token)
             reset_run_thread_id(run_thread_token)

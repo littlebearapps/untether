@@ -19,6 +19,7 @@ import pytest
 
 from tests import test_codex_app_server_runner as _rt
 from tests import test_codex_exec_goal as _ex
+from tests.telegram_fakes import _empty_projects, _make_router
 from tests.test_codex_app_server_runner import THREAD, Fake
 from untether import arrival_mode
 from untether.model import ResumeToken
@@ -28,6 +29,7 @@ from untether.runners import codex_reads
 from untether.runners.codex import CodexRunner
 from untether.runners.codex_reads import CodexReadError
 from untether.runners.run_options import EngineRunOptions, apply_run_options
+from untether.transport_runtime import TransportRuntime
 from untether.utils.paths import reset_run_channel_id, set_run_channel_id
 
 pytestmark = pytest.mark.anyio
@@ -340,7 +342,76 @@ async def test_the_next_message_waits_until_the_goal_is_paused(
     assert free[0].is_set()
 
 
-async def test_a_turn_that_turns_out_to_be_the_goals_is_stopped_too() -> None:
+async def test_a_card_that_cannot_be_sent_does_not_skip_the_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import untether.runner_bridge as bridge
+
+    runner = _ex._codex(tmp_path, *_ex.ONE[:2], 60)
+    tried: list[str] = []
+    original = bridge.send_result_message
+
+    async def pause(_runner: Any, thread_id: str) -> bool:
+        tried.append(thread_id)
+        return True
+
+    async def send(*args: Any, **kw: Any) -> Any:
+        if kw.get("delete_tag") == "cancel":
+            raise RuntimeError("Telegram is down")
+        return await original(*args, **kw)
+
+    monkeypatch.setattr(codex_reads, "pause_goal", pause)
+    monkeypatch.setattr(bridge, "send_result_message", send)
+
+    async def act(_transport: Any, running: dict[Any, Any]) -> None:
+        while not any(task.resume for task in running.values()):
+            await anyio.sleep(0.01)
+        _stop(running)
+
+    with pytest.raises(ExceptionGroup) as failed:
+        await _chat(runner, act)
+    assert failed.group_contains(RuntimeError, match="Telegram is down")
+    assert tried == [_ex.THREAD]
+
+
+async def test_a_run_that_breaks_off_still_frees_its_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise the chat's next message waits for ever."""
+    from untether.telegram.commands import executor
+
+    event = anyio.Event()
+    known: list[anyio.Event] = []
+
+    async def breaks_off(*_args: Any, on_thread_known: Any, **_kw: Any) -> None:
+        await on_thread_known(ResumeToken("codex", THREAD), event)
+        raise RuntimeError("anything")
+
+    async def on_thread_known(_token: ResumeToken, free: anyio.Event) -> None:
+        known.append(free)
+
+    monkeypatch.setattr(executor, "handle_message", breaks_off)
+    runner = _ex._codex(tmp_path, *_ex.ONE)
+    _, cfg, running = _ex._bridge(runner)
+    runtime = TransportRuntime(router=_make_router(runner), projects=_empty_projects())
+    await executor._run_engine(
+        exec_cfg=cfg,
+        runtime=runtime,
+        running_tasks=running,
+        chat_id=123,
+        user_msg_id=10,
+        text="go",
+        resume_token=None,
+        context=None,
+        on_thread_known=on_thread_known,
+    )
+    assert known == [event] and event.is_set()
+
+
+@pytest.mark.parametrize("switched", ["before", "before, already paused", "after"])
+async def test_a_turn_that_turns_out_to_be_the_goals_is_stopped_too(
+    switched: str,
+) -> None:
     """Taken for the written follow-up's until Codex's answer names another."""
     runner = _rt._bare_runner()
     state = _rt._app_state(runner)
@@ -351,21 +422,26 @@ async def test_a_turn_that_turns_out_to_be_the_goals_is_stopped_too() -> None:
     state.pending_start = wait
     state.followup_rids.add(7)
     token = set_run_channel_id(123)
-    _switch_to("Safe")
     try:
-        runner._on_turn_started(
-            gate.cas.Turn(id="goal", status="inProgress"), state=state
-        )
+        if switched != "after":
+            _switch_to("Safe")
+        turn = gate.cas.Turn(id="goal", status="inProgress")
+        runner._on_turn_started(turn, state=state)
         assert state.turn_reason == "followup" and not state.outbox
+        _switch_to("Safe")
+        if switched == "before, already paused":
+            state.goal_status = "paused"
         answer = gate.Response(
             id=7, method="turn/start", result={"turn": {"id": "mine"}}, error=None
         )
         runner._on_response(answer, state=state, resume=None)
     finally:
         reset_run_channel_id(token)
-    assert ("request", "thread/goal/set", PAUSE) in state.outbox
     stop = {"threadId": THREAD, "turnId": "goal"}
-    assert ("request", "turn/interrupt", stop) in state.outbox
+    interrupted = ("request", "turn/interrupt", stop) in state.outbox
+    assert interrupted is (switched != "after")  # that one was at work already
+    asked = ("request", "thread/goal/set", PAUSE) in state.outbox
+    assert asked is (switched == "before")
 
 
 @pytest.mark.parametrize("live", [True, False])

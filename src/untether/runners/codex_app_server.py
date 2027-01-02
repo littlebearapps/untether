@@ -865,6 +865,8 @@ class AppServerRunState(CodexRunState):
     goal_notice: str | None = None
     # The goal's turn that began after that: (its id, that mode).
     goal_stopped_turn: tuple[str, str | None] | None = None
+    # Whether the open turn began after it, in case it is the goal's: (the mode,).
+    goal_turn_late: tuple[str | None] | None = None
     # #1412: the main thread's turn/completed arrived (any status); mirrored
     # onto ``JsonlStreamState.saw_result`` for session.summary.
     saw_result: bool = False
@@ -3219,11 +3221,12 @@ class CodexAppServerRunner(CodexRunner):
     def _stop_goal_turn(self, state: AppServerRunState, turn_id: str) -> None:
         """#1981: a turn of the goal's that began after the switch to a stricter
         mode (or after Stop), in the mode of before."""
-        mode = stricter_mode_now(state.spawn_options)
-        if state.goal_status != "active" or (mode is None and not state.goal_asked):
+        if state.goal_turn_late is None:
             return
-        self._pause_goal_soon(state, mode or state.goal_mode)
-        state.goal_stopped_turn = turn_id, state.goal_mode
+        (mode,) = state.goal_turn_late
+        if state.goal_status == "active":
+            self._pause_goal_soon(state, mode)
+        state.goal_stopped_turn = turn_id, mode
         params = {"threadId": state.thread_id, "turnId": turn_id}
         state.outbox.append(("request", "turn/interrupt", params))
 
@@ -3263,6 +3266,9 @@ class CodexAppServerRunner(CodexRunner):
             state.turn_compact = wait.compact
             _settle_start(state, wait)
         state.turn_reason, state.turn_command_uuid = reason, command_uuid
+        mode = stricter_mode_now(state.spawn_options)
+        late = state.goal_status == "active" and (mode or state.goal_asked)
+        state.goal_turn_late = (mode or state.goal_mode,) if late else None
         if reason == "unknown":
             self._stop_goal_turn(state, turn.id)
         logger.info(

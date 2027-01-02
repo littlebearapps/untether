@@ -11630,12 +11630,7 @@ async def handle_message(
             await edits.drop_starting_card()
             edits_scope.cancel()
     turn_task_group["tg"] = None  # it takes no more tasks
-    try:
-        await _close_dead_cards(cfg.transport, resume_token, outcome.resume)
-    except BaseException:
-        if running_task is not None:
-            running_task.session_free.set()
-        raise
+    await _close_dead_cards(cfg.transport, resume_token, outcome.resume)
 
     # #810 (D-9): one release for every way out of the run below — final,
     # error, cancel, and the auto-resend / auto-continue / stream-idle retry
@@ -11815,22 +11810,24 @@ async def handle_message(
                 elapsed_s=elapsed,
                 label=_TIME_LIMIT_LABEL if time_limit else "`cancelled`",
             )
-            await send_result_message(
-                cfg,
-                channel_id=incoming.channel_id,
-                reply_to=user_ref,
-                progress_ref=progress_ref,
-                message=final_rendered,
-                # #1125: nobody asked for this stop, so the chat is told.
-                # #1412: as a new message replacing the card — an edit of
-                # the card would not push.
-                notify=time_limit,
-                edit_ref=None if time_limit else progress_ref,
-                replace_ref=progress_ref,
-                delete_tag="cancel",
-                thread_id=incoming.thread_id,
-            )
-            await _settle_stopped_goal()
+            try:
+                await send_result_message(
+                    cfg,
+                    channel_id=incoming.channel_id,
+                    reply_to=user_ref,
+                    progress_ref=progress_ref,
+                    message=final_rendered,
+                    # #1125: nobody asked for this stop, so the chat is told.
+                    # #1412: as a new message replacing the card — an edit of
+                    # the card would not push.
+                    notify=time_limit,
+                    edit_ref=None if time_limit else progress_ref,
+                    replace_ref=progress_ref,
+                    delete_tag="cancel",
+                    thread_id=incoming.thread_id,
+                )
+            finally:
+                await _settle_stopped_goal()
             return
 
         if outcome.completed is None:
