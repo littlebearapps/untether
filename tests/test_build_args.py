@@ -671,6 +671,10 @@ class TestCodexBuildRunnerDenylist:
 # ---------------------------------------------------------------------------
 
 
+# Read-only, and nobody (Codex's own reviewer included) may lift it.
+_SAFE_ARGS = ("--sandbox", "read-only", "-c", 'approval_policy="never"')
+
+
 class TestCodexBuildArgs:
     def _runner(self, **kwargs: Any):
         from untether.runners.codex import CodexRunner
@@ -774,7 +778,7 @@ class TestCodexBuildArgs:
     def test_permission_mode_safe_uses_read_only_sandbox(self) -> None:
         args = self._safe_args()
         i = args.index("--sandbox")
-        assert args[i : i + 2] == ["--sandbox", "read-only"]
+        assert args[i : i + 4] == [*_SAFE_ARGS]
         # Exec-level: after `exec`, so it outranks any root-level sandbox flag.
         assert i > args.index("exec")
         assert args[-1] == "-"
@@ -786,19 +790,12 @@ class TestCodexBuildArgs:
     def test_permission_mode_safe_resume_sandbox_before_resume(self) -> None:
         args = self._safe_args(ResumeToken(engine="codex", value=_CODEX_THREAD))
         folder = f"--cd={Path.cwd()}"
-        assert args[-6:] == [
-            "--sandbox",
-            "read-only",
-            folder,
-            "resume",
-            _CODEX_THREAD,
-            "-",
-        ]
+        assert args[-8:] == [*_SAFE_ARGS, folder, "resume", _CODEX_THREAD, "-"]
 
     def test_permission_mode_safe_continue(self) -> None:
         args = self._safe_args(ResumeToken(engine="codex", value="", is_continue=True))
         folder = f"--cd={Path.cwd()}"
-        assert args[-6:] == ["--sandbox", "read-only", folder, "resume", "--last", "-"]
+        assert args[-8:] == [*_SAFE_ARGS, folder, "resume", "--last", "-"]
 
     def test_safe_sandbox_is_exec_level_despite_root_extra_args(self) -> None:
         from untether.runners.codex import CodexRunner
@@ -826,6 +823,7 @@ class TestCodexBuildArgs:
         assert "--ask-for-approval" not in args
         assert "-a" not in args
         assert "--sandbox" not in args
+        assert "approval_policy" not in str(args)  # Full auto is Codex's own
 
     def test_run_options_none_passes_no_policy_flags(self) -> None:
         """No /config overrides: full auto, Codex's own sandbox setting."""

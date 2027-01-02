@@ -170,11 +170,12 @@ def take_answer(
     return ticket
 
 
-def answer_settled() -> None:
+def answer_settled() -> bool:
     """#1948: what is left to say or edit can wait long for Telegram's send
-    limit, and a ``/cancel`` sent meanwhile isn't for this answer."""
-    if (settled := SETTLED.get()) is not None:
-        settled()
+    limit, and a ``/cancel`` sent meanwhile isn't for this answer. True: its
+    job was dropped before (#1955), and said."""
+    settled = SETTLED.get()
+    return settled is not None and settled() is True
 
 
 def answer_beaten() -> None:

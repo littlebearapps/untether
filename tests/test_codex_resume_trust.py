@@ -296,7 +296,11 @@ class _Exec:
         flagged = "--sandbox" in argv
         if flagged:
             at = argv.index("--sandbox")
-            assert argv[at + 1] == "read-only"
+            assert argv[at + 1 : at + 4] == [
+                "read-only",
+                "-c",
+                'approval_policy="never"',
+            ]
             assert resume is None or at < argv.index("resume")
         rows = [
             e.action.title

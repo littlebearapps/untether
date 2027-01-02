@@ -34,6 +34,7 @@ Listed alphabetically by first name:
 - [quantum F](https://github.com/rahshaun44-byte)
 - [Richard](https://github.com/richardliang2015)
 - [Sebastian N. Fernandez](https://github.com/snf)
+- [Soham Aggarwal](https://github.com/Soham1660)
 - [tirasgo](https://github.com/tirasgo)
 - [XorDu](https://github.com/XorDu)
 - [ysfce](https://github.com/ysfce)

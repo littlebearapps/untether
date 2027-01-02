@@ -16,6 +16,7 @@ from typing import Any
 import anyio
 import msgspec
 
+from .. import arrival_mode
 from ..backends import EngineBackend, EngineConfig
 from ..config import ConfigError
 from ..context import WEBHOOK_TRIGGER_PREFIX
@@ -43,7 +44,13 @@ from ..utils.env_policy import (
     log_user_extensions_once,
 )
 from ..utils.error_display import redact_error_secrets
-from ..utils.paths import get_run_base_dir, relativize_command, relativize_path
+from ..utils.paths import (
+    get_run_base_dir,
+    get_run_channel_id,
+    get_run_thread_id,
+    relativize_command,
+    relativize_path,
+)
 from ..utils.subprocess import _pid_alive, signal_pid_group
 from .extra_args_guard import (
     SECURITY_DOC_REF,
@@ -126,9 +133,8 @@ _RECONNECTING_RE = re.compile(
     re.IGNORECASE,
 )
 # Flags Untether manages, rejected in ``extra_args`` (#407). NB the name is
-# historical: ``--ask-for-approval`` is top-level only — ``codex exec`` never
-# reads it and forces approval=never itself (#830), so Untether no longer
-# passes it at all. #209's `find_blocked_codex_args` rejects every spelling
+# historical: ``--ask-for-approval`` is top-level only and ``codex exec`` never
+# reads it (#830), so Untether no longer passes it at all. #209's `find_blocked_codex_args` rejects every spelling
 # (`-a`, `-aVALUE`, `--ask-for-approval=…`).
 _EXEC_ONLY_FLAGS = {
     "--ask-for-approval",
@@ -146,14 +152,17 @@ _EXEC_ONLY_PREFIXES = (
 )
 
 
-# #830: Codex ``safe`` approval policy. `codex exec` hard-codes
-# approval=never and ignores the root ``-a`` (and codex-cli 0.149.0 removed
-# ``untrusted`` outright), so the only lever exec enforces is the sandbox.
+# #830: Codex ``safe`` approval policy. `codex exec` ignores the root ``-a``
+# (and codex-cli 0.149.0 removed ``untrusted`` outright).
 CODEX_SAFE_PERMISSION_MODE = "safe"
 # Exec-level (after ``exec``, before ``resume``) so it outranks any root-level
 # --sandbox / --yolo / --approve-for-me in extra_args (upstream
 # shared_options.rs inherit_exec_root_options) and config.toml sandbox_mode.
-_CODEX_SAFE_SANDBOX = "read-only"
+# The policy goes with it: exec stopped forcing ``never`` in 0.174.0, and a
+# session keeps the approval policy and reviewer it was started with (since
+# 0.180.0 Codex's own reviewer in a writable one), which may grant a command
+# that asks to leave the sandbox. ``-c`` here outranks extra_args and profiles.
+_CODEX_READ_ONLY_ARGS = ("--sandbox", "read-only", "-c", 'approval_policy="never"')
 # Values that mean "full auto" (no sandbox flag). `/config` maps its Full auto
 # button to "auto" (stored as None); engine_overrides documents it too.
 _CODEX_FULL_AUTO_MODES = frozenset({"auto"})
@@ -1119,6 +1128,26 @@ class _QuestionWait:
         return left if left <= 0 else long_s - (now - self.quiet_since)
 
 
+def _starts_turn(raw_line: bytes) -> bool:
+    if b"turn.started" not in raw_line:
+        return False
+    with contextlib.suppress(msgspec.DecodeError):
+        event = msgspec.json.decode(raw_line)
+        return isinstance(event, dict) and event.get("type") == "turn.started"
+    return False
+
+
+def stricter_mode_now(options: Any) -> str | None:
+    """#1981: the chat's mode, if it is stricter by now than the one a run with
+    *options* works in. A cron or webhook run keeps its own."""
+    chat_id = get_run_channel_id()
+    if chat_id is None or (options is not None and options.unattended_trigger):
+        return None
+    return arrival_mode.stricter_than_turn(
+        chat_id, get_run_thread_id(), ENGINE, options, None
+    )
+
+
 @dataclass(slots=True)
 class CodexRunState:
     factory: EventFactory
@@ -1144,6 +1173,8 @@ class CodexRunState:
     resume_model: str | None = None
     # #1866: a resumed exec run's folder check: ((folder, config stamp), problem).
     folder_check: tuple[tuple[Any, ...], str | None] | None = None
+    # #1981: the chat's stricter mode that its goal is, or was, paused for.
+    goal_mode: str | None = None
     # #1551: why this run can't write, for the final (rows aren't kept there).
     session_notes: list[str] = field(default_factory=list)
     # Duck-typed by the bridge's live-session predicates. ``live_mode``: the
@@ -1314,8 +1345,8 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         web_search = run_options.web_search if run_options is not None else None
         if web_search is not None:
             args.extend(["-c", f'web_search="{"live" if web_search else "disabled"}"'])
-        # No --ask-for-approval: `codex exec` never reads the root -a and forces
-        # approval=never itself; `untrusted` is rejected from 0.149.0 (#830).
+        # No --ask-for-approval: `codex exec` never reads the root -a, and
+        # `untrusted` is rejected from 0.149.0 (#830).
         args.extend(
             [
                 "exec",
@@ -1333,7 +1364,7 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         if mode == CODEX_SAFE_PERMISSION_MODE or (check and check[1]):
             # Must sit before `resume`: `codex exec resume` has no --sandbox.
             # #1866: also for a session moved to a folder Codex doesn't trust.
-            args.extend(["--sandbox", _CODEX_SAFE_SANDBOX])
+            args.extend(_CODEX_READ_ONLY_ARGS)
         if mode is not None and _is_unknown_permission_mode(mode):
             _warn_unknown_permission_mode(mode)
         if resume:
@@ -1559,6 +1590,27 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         out["unattended"] = raw
         return out
 
+    async def pause_goal(
+        self, session_id: str, *, gone: bool = False, known: bool = False
+    ) -> bool | None:
+        """#1980: pause the thread's goal: True when it is, None when there is
+        none to pause, False when that failed or (``gone`` unset) has to wait
+        until the run's process is ``gone``: exec takes no requests. ``known``:
+        it has had one, so a read that fails is a failure."""
+        if not gone:
+            return False
+        from . import codex_reads
+
+        try:
+            paused = await codex_reads.pause_goal(self, session_id)
+        except codex_reads.CodexReadError as exc:
+            logger.warning(
+                "codex.goal.unknown", session_id=session_id, error=exc.kind, known=known
+            )
+            return False if known else None
+        logger.info("codex.goal.stopped", session_id=session_id, paused=paused)
+        return paused
+
     # One line can be up to 10 MB (``utils.streams``).
     _READ_AHEAD_BYTES: int = 16 * 1024 * 1024
     # #1933: how long Codex may do nothing but wait for an answer. The long one
@@ -1595,11 +1647,21 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
         room = anyio.Event()
         send, receive = anyio.create_memory_object_stream[bytes | Exception](math.inf)
 
+        options, turns = get_run_options(), 0
+
         async def read_ahead() -> None:
-            nonlocal held, room
+            nonlocal held, room, turns
             async with send:
                 try:
                     async for raw_line in self.iter_json_lines(stdout):
+                        if _starts_turn(raw_line):
+                            turns += 1
+                            # #1981: here, as the consumer may be busy sending.
+                            if turns > 1 and (mode := stricter_mode_now(options)):
+                                logger.info("codex.goal.stricter_mode", mode=mode)
+                                await self._stop_process(pid)
+                                state.goal_mode = mode
+                                break
                         held += len(raw_line)
                         send.send_nowait(raw_line)
                         if held > self._READ_AHEAD_BYTES:
@@ -1662,6 +1724,22 @@ class CodexRunner(ResumeTokenMixin, JsonlSubprocessRunner):
                 ok=False,
                 error=f"{self.process_label} exited before the turn finished",
             )
+        if state.goal_mode is not None:
+            stream.engine_state = state
+            for evt in await self._goal_stopped_for_mode(state):
+                yield evt
+
+    async def _goal_stopped_for_mode(self, state: CodexRunState) -> list[UntetherEvent]:
+        """#1981: the goal's next turn began in the mode this process was started
+        with, so Codex was stopped. Pause the goal, and tell the chat."""
+        from .codex_reads import goal_notice
+
+        resume = state.factory.resume
+        paused = await self.pause_goal(resume.value, gone=True) if resume else None
+        opened = state.factory.turn_started(turn=state.completed_turns + 1)
+        state.live_mode = True
+        state.final_answer = goal_notice(bool(paused), state.goal_mode)
+        return [opened, self._goal_turn_completed(state, ok=True)]
 
     async def _stop_process(self, pid: int) -> None:
         """Exec has no request that ends a turn; on SIGTERM it saves the thread

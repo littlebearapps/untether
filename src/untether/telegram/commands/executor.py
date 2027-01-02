@@ -216,7 +216,8 @@ async def _send_runner_unavailable(
         status="error",
         answer=error_reply(reason, ENGINE_UNAVAILABLE_NEXT_STEP),
     )
-    arrival_order.answer_settled()
+    if arrival_order.answer_settled():
+        return  # cancelled before, and its card says so
     reply_to = MessageRef(channel_id=chat_id, message_id=user_msg_id)
     await exec_cfg.transport.send(
         channel_id=chat_id,
@@ -305,6 +306,8 @@ async def _run_engine(
     from ...shutdown import is_shutting_down
 
     if is_shutting_down():
+        if arrival_order.answer_settled():
+            return
         text = "Untether is restarting — try again shortly."
         # #1935: on its queued card, if it has one: nothing else ever ends that.
         if progress_ref is None or not await exec_cfg.transport.edit(
@@ -321,6 +324,8 @@ async def _run_engine(
 
         blocked = daily_gate(run_options)
         if blocked is not None:
+            if arrival_order.answer_settled():
+                return  # its card says so
             from ..budget_notice import refuse_run
 
             rerun = partial(
@@ -354,7 +359,6 @@ async def _run_engine(
                     user_msg_id=user_msg_id,
                     thread_id=thread_id,
                 )
-            arrival_order.answer_settled()
             await refuse_run(
                 exec_cfg.transport,
                 chat_id=chat_id,
@@ -448,6 +452,7 @@ async def _run_engine(
         run_context_token = set_run_context(context)
         launching_token = arrival_mode.RUNNER.set(entry.runner)
         run_hold_token = config_hold.run_started()
+        session_free: list[anyio.Event] = []
         try:
             run_fields = {
                 "chat_id": chat_id,
@@ -478,6 +483,12 @@ async def _run_engine(
             # engine spawns), registered against the run's cwd so a
             # concurrent same-project run can't quarantine this run's files.
             outbox_since = time.time()
+
+            async def thread_known(token: ResumeToken, free: anyio.Event) -> None:
+                session_free.append(free)
+                if on_thread_known is not None:
+                    await on_thread_known(token, free)
+
             with (
                 apply_run_options(run_options),
                 outbox_run_scope(cwd, outbox_since),
@@ -491,7 +502,7 @@ async def _run_engine(
                     context_line=context_line,
                     strip_resume_line=runtime.is_resume_line,
                     running_tasks=running_tasks,
-                    on_thread_known=on_thread_known,
+                    on_thread_known=thread_known if on_thread_known else None,
                     on_resume_failed=on_resume_failed,
                     progress_ref=progress_ref,
                     outbox_since=outbox_since,
@@ -499,6 +510,8 @@ async def _run_engine(
                     on_spawn=on_spawn,
                 )
         finally:
+            for free in session_free:
+                free.set()  # #1980: however the run ended, or the next one waits
             reset_run_base_dir(run_base_token)
             reset_run_channel_id(run_channel_token)
             reset_run_thread_id(run_thread_token)
